@@ -2035,6 +2035,23 @@ object ExtensionMCPToolAccess {
 }
 
 /**
+ * The tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is omitted the class
+ * is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes outside Persona
+ * (mail_send, message_send…); it may stay in a fixed core set. high is an S2 tool: privileged execution, credential
+ * stores, network/host operations, desktop or device control, or endpoint probing. High tools never enter a fixed
+ * core set and are excluded from tools/list, search and call by default in ordinary, Space and coding-Agent
+ * conversations unless the owner explicitly allowlists the name in MCP tool visibility; in the main conversation they
+ * stay folded and discoverable. Declare high for credential-manager, network-operations, remote-control and
+ * endpoint-probing tools; the hub keeps an exact built-in S2 table and never guesses from names.
+ */
+object ExtensionMCPToolSensitivity {
+    const val NORMAL = "normal"
+    const val OUTWARD = "outward"
+    const val HIGH = "high"
+    val ALL = listOf("normal", "outward", "high")
+}
+
+/**
  * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
  * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
  * values.
@@ -2055,6 +2072,7 @@ data class ExtensionMCPToolItem(
     val description: String = "",
     @SerialName("input_schema") val inputSchema: ExtensionMCPToolInputSchema = JsonNull,
     val access: String = "",
+    val sensitivity: String? = null,
     /**
      * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
      * one under extension dev. Without it only the assistant's conversations get it.
@@ -3714,6 +3732,14 @@ data class ExtensionView(
      * for none. The card's root only: a detail page carries none, and extension views leave it out.
      */
     val counts: List<ExtensionViewCount>? = null,
+    /**
+     * The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+     * #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+     * card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+     * already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it:
+     * the entry then shows no number. The card's root only.
+     */
+    @SerialName("entry_count") val entryCount: Int? = null,
     /**
      * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
      * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)

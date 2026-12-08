@@ -895,6 +895,12 @@ func (ft *fleetTest) sessions(machine string, list ...proto.Session) {
 	ft.event(machine, "sessions.changed", map[string]any{"sessions": list})
 }
 
+// listed lists machine's sessions on its node (sessions), then in the fake hub's copy, as the fixtures set both.
+func (ft *fleetTest) listed(machine string, list ...proto.Session) {
+	ft.sessions(machine, list...)
+	ft.f.setSessions(machine, list...)
+}
+
 // waitPending waits for n pending interactions.
 func (ft *fleetTest) waitPending(n int) []proto.Interaction {
 	ft.t.Helper()
@@ -3171,12 +3177,10 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		f.known[id] = true
 		convs = append(convs, proto.Session{SessionID: id, MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle})
 	}
-	e.sessions("server", convs...)
-	f.setSessions("server", convs...)
+	e.listed("server", convs...)
 	idle := supAgentSession()
 	idle.MachineID, idle.Status = "mac", proto.StatusIdle
-	e.sessions("mac", idle)
-	f.setSessions("mac", idle)
+	e.listed("mac", idle)
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID, v.Leaders = "conv1", "server", []string{"lead1"}
 		off := false
@@ -5134,6 +5138,8 @@ func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
 	return s.bindInteractionTodo(context.Background(), ix)
 }
 
+// Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.
+// They live in this untagged testkit file so every shard build can resolve them (TestAssistantShardRefs).
 func pendingAgentSendWakes(s *Service) []superviseSignal {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
@@ -5162,4 +5168,10 @@ func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ..
 
 func agentSendWakeSession(id, title string) proto.Session {
 	return proto.Session{SessionID: id, Title: title, Cwd: "/code/app", Status: proto.StatusIdle, Rev: 1}
+}
+
+func itemReads(f *fakeHub) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.itemReads
 }

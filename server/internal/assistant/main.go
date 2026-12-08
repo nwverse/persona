@@ -399,7 +399,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	var ext *extmgr.Manager
 	machineAliases := loadMachineAliases(o.ConfigFile, logf)
 	// ConfigFile: its usage section (the account-pool gateways and their keys) is the devices', read and written there.
-	devs := devices.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, TailcatKey: o.TailcatKey, ManagerID: o.ID,
+	devs := devices.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, SecretKey: o.SecretKey, TailcatKey: o.TailcatKey, ManagerID: o.ID,
 		MachineAliases: machineAliases,
 		Logf:           log.New(stderr, "devices: ", log.LstdFlags).Printf,
 		ProjectState:   func(st devicewire.States) devicewire.States { return svc.logicalProjectStates(st) },
@@ -589,6 +589,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
 		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
+	if filepath.IsAbs(o.HostDataDir) {
+		svc.decisionScratchRoot = filepath.Join(o.HostDataDir, "assistant", ".scratch")
+	}
 	// A node can reconnect before the scheduler starts. Its restored approval
 	// timers and storage retries belong to this manager's lifetime too.
 	svc.running.Store(&ctx)

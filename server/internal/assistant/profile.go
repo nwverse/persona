@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -156,13 +157,13 @@ type Settings struct {
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
-	// AutopullIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy == "model_led" and this flag is true, Persona periodically
-	// scans active directions with open capacity and quietly wakes idle direction
-	// leaders that have unattended-eligible ready to-dos.
+	// AutopullIdleDirections is opt-in (nil/false by default): active when
+	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode is
+	// "all" or "outcomes", and this flag is true; periodically wakes idle direction
+	// leaders with open capacity and unattended-eligible ready to-dos.
 	AutopullIdleDirections *bool `json:"autopull_idle_directions,omitempty"`
 	// AutopullReplenishIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy == "model_led", auto_supervision_mode == "all",
+	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode == "all",
 	// autopull_idle_directions == true, and this flag is true, Persona quietly wakes
 	// idle repo-bound directions with zero active agents and zero unattended-eligible
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
@@ -402,9 +403,9 @@ type Settings struct {
 	// LoadAllTools: every Persona tool of an assistant conversation is loaded up front, as before #7317. nil is off
 	// (the default): only the frequently used ones are, the rest wait behind ToolSearch (tool_loading.go).
 	LoadAllTools *bool `json:"load_all_tools,omitempty"`
-	// ToolFolding is the ST1 MCP tool-folding switch (#23568); nil/false is off (default, legacy marks byte-identical).
+	// ToolFolding is the MCP tool-folding switch (#23568); ST4 defaults nil to on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
 	ToolFolding *bool `json:"tool_folding,omitempty"`
-	// ToolFoldingSensitive selects S2 treatment at ST4: "exclude" (default) or "fold"; ST1 stores/validates only.
+	// ToolFoldingSensitive selects the ST4 S2 treatment: "exclude" (default scene baseline) or "fold" (fold-only).
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
 	// runtimes) get the next message suggested by the suggest.next model after a turn (#4644, suggest_next.go). nil is
@@ -491,6 +492,7 @@ type settingsBook struct {
 	at          time.Time
 	gen         uint64 // counts the changes saved: a read begun before one does not replace what it saved
 	mcpLanguage string
+	autonomy    *autonomy.Engine
 }
 
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
@@ -1589,6 +1591,7 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
+	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what
 	// the main conversation still needs.

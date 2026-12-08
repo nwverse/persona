@@ -273,7 +273,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		}
 		var out itemTags
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		err := e.modelFor("kb.items").JSONMax(cctx, prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
+		err := jsonMaxNoThinking(cctx, e.modelFor("kb.items"), prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
 		cancel()
 		if err != nil {
 			if deferred(ctx, err) {
@@ -352,6 +352,9 @@ func (e *Engine) SearchFiltered(query string, messages bool, limit int, skipPath
 		if s.full() {
 			break
 		}
+		if readable, _ := e.extraDirAnswers(dir); !readable {
+			continue
+		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return nil
@@ -395,6 +398,9 @@ func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, sk
 	for _, dir := range e.ExtraDirs {
 		if s.full() {
 			break
+		}
+		if readable, _ := e.extraDirAnswers(dir); !readable {
+			continue
 		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
