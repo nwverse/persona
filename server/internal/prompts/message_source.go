@@ -124,8 +124,12 @@ func IsSideConversation(text string) bool {
 // next instruction, the owner's words a task card routes, a task's first prompt. A side conversation's when text
 // carries RenderSideConversation's wrapping, else another conversation's (conversation may be empty when the sender
 // is not one conversation). The block MessageSourceText makes of it tells the Agent's computer the line is not the
-// owner typing there (docs/assistant/owner-utterances.md), as an A2A delivery's does.
+// owner typing there (docs/assistant/owner-utterances.md), as an A2A delivery's does. nil for a slash command (/exit,
+// /compact…): a block in front would stop the runtime reading it as one, and a command is no one's words anyway.
 func SentSource(conversation, text string) *proto.MessageSource {
+	if strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return nil
+	}
 	if IsSideConversation(text) {
 		return &proto.MessageSource{Kind: proto.SourceSideConversation, ConversationID: conversation}
 	}

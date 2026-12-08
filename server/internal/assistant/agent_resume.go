@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -310,14 +310,15 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		Session proto.Session `json:"session"`
 	}
 	full := contextFull(c) // resumeAllowed let only a compactable one through
-	src, _ := params["message_source"].(*proto.MessageSource)
-	startParams := resumeParams(c, prompts.MessageSourceText(text, src))
+	startParams := resumeParams(c, text)
 	if full {
 		// Resumed without a first message, then the text sent with compact_if_full: the node compacts it with its own
 		// /compact first and sends once that is done (#11137).
 		delete(startParams, "prompt")
-	} else if id, ok := params["client_msg_id"]; ok {
-		startParams["client_msg_id"] = id
+	} else {
+		// The text goes through Persona's route with its source, as an A2A start's: never the owner typing (#26538).
+		id, _ := params["client_msg_id"].(string)
+		startParams["client_msg_id"], startParams["message_source"] = cmp.Or(id, "agent-resume:"+randomHex(16)), params["message_source"]
 	}
 	if task != nil {
 		sctx = context.WithValue(sctx, placementTaskKey{}, task.todo.ID)

@@ -269,4 +269,7 @@ func TestSentSourceIsReadBackOffTheText(t *testing.T) {
 			t.Errorf("ItemSource of %q sent by a conversation = %+v, want kind %s from conv-1", c.text, got, c.kind)
 		}
 	}
+	if got := MessageSourceText("/exit", SentSource("conv-1", "/exit")); got != "/exit" {
+		t.Errorf("a command sent by a conversation = %q, want it as it is", got)
+	}
 }

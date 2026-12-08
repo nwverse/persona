@@ -1427,6 +1427,14 @@ func startCalls(f *fakeHub) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
+		// A resume's or a task's own route id and source (#26538) are checked by
+		// TestAssistantResumesAStoppedAgentOnATask and TestTaskAssignmentAndFrameworkInstructions.
+		if id, _ := p["client_msg_id"].(string); strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:") {
+			delete(p, "client_msg_id")
+		}
+		if src, ok := p["message_source"].(map[string]any); p["message_source"] == nil || ok && src["title"] == nil {
+			delete(p, "message_source")
+		}
 		out = append(out, p)
 	}
 	return out
@@ -2500,7 +2508,7 @@ func (f *fakeHub) sentToAgents() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, p := range f.agentSent {
-		out = append(out, p["session_id"].(string)+": "+p["text"].(string))
+		out = append(out, p["session_id"].(string)+": "+agentWords(p))
 	}
 	return out
 }
