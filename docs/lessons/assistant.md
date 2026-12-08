@@ -1536,3 +1536,19 @@ Three more things the pictures of channel answers ran into:
   open it through `os.Root`, which keeps a link swapped in meanwhile from leading out.
 - `strings.TrimSpace` on an answer turns indented code on its first line into text, and a Markdown picture in it into
   one to send: answers are trimmed with `channel.TrimAnswer`, which keeps that indent.
+
+## An answer's shape belongs in the call's structured output, not only in the prompt (#25964)
+
+The owner-words triage asked for its answer's JSON in the prompt only. Through a Responses gateway, a reasoning model
+wrote 10 to 18 lines of each two-week replay (about 400 lines) as an attach row with no `reason` and the reason's words
+in `task`; the checks rightly made each one a "not sure" line on the owner's confirm page, and rewording the prompt had
+not stopped it. A strict JSON Schema sent with the call (`ai.Request.Schema`: Responses `text.format`, Chat Completions
+`response_format`) leaves the model no way to write such a row. What the first schema got wrong, and what to keep:
+
+- A choice that depends on the line needs the line's own list. One list of joins (`new:<line>`) shared by every line
+  let the model join a line to its own id where it meant to open a task (4 of 25 lines in the first probe); each line
+  now has its own attach with the other lines only.
+- The gateway wrote each object's properties in alphabetical order, not the schema's, so "the reason before the
+  decision" cannot be had by ordering a schema. Never rely on the order.
+- Keep checking what a schema cannot say (a join to a line that opens nothing, a title's length), and measure the
+  change with the same-window replay, not with tests alone: a schema only shows its effect on the model's real answers.

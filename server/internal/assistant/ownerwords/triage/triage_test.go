@@ -103,8 +103,20 @@ func taskShown(in prompts.OwnerWordsTriageInput, title string) string {
 	return ""
 }
 
-// rows is an answer of the given rows: {"lines":[…]}.
-func rows(lines ...string) string { return `{"lines":[` + strings.Join(lines, ",") + `]}` }
+// rows is an answer of the given rows, each written {"id":"m1",…}: {"lines":{"m1":{…},…}}, the rows in order and each
+// keyed by its id.
+func rows(lines ...string) string {
+	keyed := make([]string, len(lines))
+	for i, l := range lines {
+		rest, ok := strings.CutPrefix(l, `{"id":"`)
+		id, fields, cut := strings.Cut(rest, `",`)
+		if !ok || !cut {
+			panic("a row that does not start with its id: " + l)
+		}
+		keyed[i] = strconv.Quote(id) + `:{` + fields
+	}
+	return `{"lines":{` + strings.Join(keyed, ",") + `}}`
+}
 
 // world is a manager with a queue and its triage, its loop running (as the Task Workspace's job runs it).
 type world struct {
@@ -211,8 +223,10 @@ func TestARoundSortsEachLineIntoTheWorkspace(t *testing.T) {
 }
 
 // Whatever of the model's answer does not hold makes its line not sure, with a reason in the owner's language, never
-// dropped: a row with a field it should not have, an unknown outcome, a task not offered, a line the answer forgets;
-// and an answer that is not the expected object at all makes every line of the batch not sure.
+// dropped: a row with a field it should not have, an unknown outcome, a task not offered, a line the answer forgets, a
+// line answered twice, an attach with no reason and words where the task's id goes (what a model without the answer's
+// schema wrote for 10 to 18 lines a run in v6); and an answer that is not the expected object at all (the list v6
+// asked for among them) makes every line of the batch not sure.
 func TestAnAnswerThatDoesNotHoldMakesItsLinesNotSure(t *testing.T) {
 	doubt := func(key string) string { return i18n.T(i18n.En, "assistant-owner_words.doubt_"+key) }
 	for _, tc := range []struct {
@@ -226,6 +240,14 @@ func TestAnAnswerThatDoesNotHoldMakesItsLinesNotSure(t *testing.T) {
 				`{"id":"`+in.Lines[1].ID+`","outcome":"maybe","reason":"x"}`,
 				`{"id":"`+in.Lines[2].ID+`","outcome":"attach","task":"todo_gone","reason":"x"}`)
 		}, []string{doubt("invalid"), doubt("invalid"), doubt("task_not_offered"), doubt("missing")}},
+		{"a line twice, words for a task", func(in prompts.OwnerWordsTriageInput) string {
+			return `{"lines":{"` + in.Lines[0].ID + `":{"reason":"x","outcome":"not_task"},"` + in.Lines[0].ID +
+				`":{"reason":"y","outcome":"not_task"},"` + in.Lines[1].ID + `":{"outcome":"attach","task":"the login fix again"},"` +
+				in.Lines[2].ID + `":{"reason":"x","outcome":"attach","task":"the login fix again"}}}`
+		}, []string{doubt("repeated"), doubt("invalid"), doubt("task_not_offered"), doubt("missing")}},
+		{"the list v6 asked for", func(in prompts.OwnerWordsTriageInput) string {
+			return `{"lines":[{"id":"` + in.Lines[0].ID + `","outcome":"not_task","reason":"x"}]}`
+		}, []string{doubt("invalid"), doubt("invalid"), doubt("invalid"), doubt("invalid")}},
 		{"no JSON", func(prompts.OwnerWordsTriageInput) string { return "I would put these into a few tasks." },
 			[]string{doubt("invalid"), doubt("invalid"), doubt("invalid"), doubt("invalid")}},
 		{"another object", func(prompts.OwnerWordsTriageInput) string { return `{"answers":[]}` },
