@@ -576,7 +576,7 @@ export function Repositories({ manager, owner, defaultExpanded = false }: {
           }
           onRetry={loadMirrorDefaults}
         />
-        <p className="px-4 py-2 text-[11.5px] leading-relaxed text-ink-3">
+        <p className="px-4 py-2 text-xs leading-relaxed text-ink-3">
           {t("settings-repositories.mirror_defaults_scope_note")}
         </p>
       </div>
