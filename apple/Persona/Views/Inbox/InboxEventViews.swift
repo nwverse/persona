@@ -869,7 +869,7 @@ struct InboxChainSection: View {
 
     private func line(_ e: InboxItem.ChainEntry, target: InboxChainTarget, open: Bool, showsLiveState: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            Text(WhenText.text(of: e.at)).font(Theme.Font.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
+            Text(LarkTime.short(e.at)).font(Theme.Font.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
             chainIcon(e)
             if e.kind == "reported" {
                 Chip(text: InboxEventText.assistantSays, look: .neutral, compact: true)

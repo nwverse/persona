@@ -22,10 +22,12 @@ struct LarkNameTag: View {
     }
 }
 
-/// Feishu's time tiers, for the time separators inside a chat (`LarkChatLayout.dayLabel`). A list's times say when
-/// something happened through `WhenText` instead (`docs/design/DESIGN_SYSTEM.md` "5.8 Times", #25677).
+/// Feishu's time tiers, for the time separators inside a chat (`LarkChatLayout.dayLabel`) and the steps of an Inbox
+/// item's processing chain (`short`), which keep their clock times until the owner decides how they read (#25677). A
+/// list's times say when something happened through `WhenText` instead (`docs/design/DESIGN_SYSTEM.md` "5.8 Times").
 nonisolated enum LarkTime {
-    /// How far back a time is, as Feishu tiers it: the chat's separators word each tier their own way.
+    /// How far back a time is, as Feishu tiers it: the chain's steps and the chat's separators word each tier their
+    /// own way.
     enum Tier: Equatable { case today, yesterday, thisWeek, thisYear, older }
 
     /// Today, yesterday, two to six days back (a weekday), earlier this year, or before that. Days are calendar
@@ -37,6 +39,18 @@ nonisolated enum LarkTime {
         case 1: return .yesterday
         case 2...6: return .thisWeek
         default: return cal.component(.year, from: d) == cal.component(.year, from: now) ? .thisYear : .older
+        }
+    }
+
+    /// Feishu's feed times: 05:59, Yesterday, Wednesday, Oct 21, 2025/10/21. Only the processing chain's steps use it.
+    static func short(_ d: Date?, now: Date = AppClock.now, calendar: Calendar = .current) -> String {
+        guard let d, d.isMeaningful else { return "" }
+        return switch tier(of: d, now: now, calendar: calendar) {
+        case .today: d.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        case .yesterday: String(localized: "Yesterday")
+        case .thisWeek: d.formatted(.dateTime.weekday(.wide))
+        case .thisYear: d.formatted(.dateTime.month().day())
+        case .older: d.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits))
         }
     }
 }
