@@ -105,7 +105,6 @@ import { sessionRelations, SessionRelations, unavailableSessionSources } from '.
 import {
   applyOptimisticArchivedToRows,
   canDeleteSessionRecord,
-  isUnanswerableClaudeBg,
   acceptConversationTrayRecord,
   parseConversationTrayRecord,
   SessionArchive
@@ -6928,7 +6927,6 @@ export class ClientModel {
     if (nextSessions.changed || nextDirectory.changed || nextConversations.changed) this.publishDirectory();
   }
 
-  isUnanswerableClaudeBgRow(row: ResourceRow): boolean { return isUnanswerableClaudeBg(row); }
   canDeleteSessionRow(row: ResourceRow): boolean { return canDeleteSessionRecord(row); }
   viewRevision(key: string): number { return this.local.revision(this.viewKey(key)); }
   /** Outcome bookkeeping stays on the admitted scope, even after navigation; Forget retires the captured epoch. */

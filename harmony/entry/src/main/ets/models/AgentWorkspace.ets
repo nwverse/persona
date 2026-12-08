@@ -910,7 +910,6 @@ export class AgentWorkspace {
     if (!this.canMutateSession(row)) return false;
     const data = row.data(), source = Wire.text(data, 'source_kind'), capabilities = Wire.object(data, 'capabilities');
     if (Wire.has(capabilities, 'close')) return Wire.bool(capabilities, 'close');
-    if (this.client?.isUnanswerableClaudeBgRow?.(row)) return true;
     return !source || Wire.bool(capabilities, 'terminal');
   }
 

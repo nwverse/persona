@@ -7,7 +7,7 @@ import { registerHooks, stripTypeScriptTypes } from 'node:module';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier.startsWith('@kit.') || specifier.startsWith('@ohos.') || specifier === 'libpersona_ssh.so' || specifier === 'libpersona_core.so') {
+    if (specifier.startsWith('@kit.') || specifier.startsWith('@ohos.') || specifier === 'libpersona_ssh.so' || specifier === 'libpersona_core.so' || specifier === 'libpersona_core_ohos.so') {
       return { url: 'wave43d-kit:///' + encodeURIComponent(specifier), shortCircuit: true };
     }
     if (context.parentURL && (context.parentURL.endsWith('.ets') || context.parentURL.endsWith('.ts')) && specifier.startsWith('.')) {
@@ -44,6 +44,9 @@ registerHooks({
           source: 'export const i18n = { System: { getSystemLanguage: () => "en-US", getFirstDayOfWeek: () => 1, is24HourClock: () => true }, getSystemLanguage: () => "en-US" }; export const intl = { RelativeTimeFormat: Intl.RelativeTimeFormat }; export default { i18n, intl };',
           shortCircuit: true
         };
+      }
+      if (spec === 'libpersona_core_ohos.so') {
+        return { format: 'module', source: 'export default { coreProjectSort: () => "[]" };', shortCircuit: true };
       }
       return { format: 'module', source: 'export default {};', shortCircuit: true };
     }
@@ -266,6 +269,8 @@ test('Wave43D Area 1: Live ConversationTray wiring in AssistantFeed, AssistantCa
   assert.match(cardsSrc, /parseConversationTray\(/);
   assert.match(cardsSrc, /acceptConversationTray\(/);
   assert.match(cardsSrc, /keptServerTray/);
+  assert.match(cardsSrc, /if \(!this\.feed\.serverTraySnapshot\) \{\s*this\.keptServerTray = undefined;\s*return;\s*\}/);
+  assert.match(cardsSrc, /if \(!this\.feed\.serverTraySnapshot\) \{\s*this\.keptServerTray = undefined;\s*return undefined;\s*\}/);
   assert.match(cardsSrc, /projectTrayWithServerEntries\(/);
   assert.match(cardsSrc, /allActionSlots\(/);
   assert.match(cardsSrc, /performPageAction\(/);
@@ -413,7 +418,7 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   assert.match(clientSrc, /applyOptimisticArchiveState\(/);
   assert.match(clientSrc, /reconcileOptimisticArchiveSnapshot\(/);
   assert.match(clientSrc, /canDeleteSessionRow\(/);
-  assert.match(clientSrc, /isUnanswerableClaudeBgRow\(/);
+  assert.doesNotMatch(clientSrc, /isUnanswerableClaudeBgRow/);
 
   // Optimistic archive/unarchive across ArchivedConversationsSheet, AutoConversationsSheet, AllChatActions & AgentWorkspace
   const archivedSheetSrc = readEts('components/ArchivedConversationsSheet.ets');
@@ -426,8 +431,48 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   assert.match(allActionsSrc, /setConversationArchived\?\.\(target\.machine,target\.session,true\)/);
   assert.match(allActionsSrc, /setConversationArchived\?\.\(target\.machine,target\.session,false\)/);
   const agentWsSrc = readEts('models/AgentWorkspace.ets');
-  assert.match(agentWsSrc, /isUnanswerableClaudeBgRow\?\.\(row\)/);
   assert.match(agentWsSrc, /this\.client\.canDeleteSessionRow\(row\)/);
+  assert.doesNotMatch(agentWsSrc, /isUnanswerableClaudeBgRow/);
+
+  // AgentWorkspace: blocked headless claude_bg session cannot close (no terminal pane), but CAN delete (#26069)
+  const { AgentWorkspace } = await import('../entry/src/main/ets/models/AgentWorkspace.ets');
+  const ws = new AgentWorkspace();
+  const bgRow = ResourceRow.from({
+    session_id: 'bg-1',
+    machine_id: 'm1',
+    manager: 'work',
+    source_kind: 'claude_bg',
+    agent: 'claude_bg',
+    status: 'blocked',
+    pending_interactions: 0,
+    capabilities: { read: true }
+  }, 'session');
+  bgRow.group = 'hub-1';
+  const termRow = ResourceRow.from({
+    session_id: 'term-1',
+    machine_id: 'm1',
+    manager: 'work',
+    source_kind: 'claude',
+    agent: 'claude',
+    status: 'idle',
+    capabilities: { terminal: true }
+  }, 'session');
+  termRow.group = 'hub-1';
+  const m1 = ResourceRow.from({ id: 'm1', manager: 'work', name: 'M1', online: true, trust: 'personal' }, 'machine');
+  const wsClient = {
+    connected: true,
+    demo: false,
+    profile: { id: 'hub-1', manager: 'work' },
+    machines: [m1],
+    sessions: [bgRow, termRow],
+    canDeleteSessionRow: archiveMod.canDeleteSessionRecord
+  };
+  wsClient.directoryOwnerFor = () => wsClient;
+  ws.client = wsClient;
+  ws.sourceRows = [bgRow, termRow];
+  assert.equal(ws.canClose(termRow), true, 'control check: terminal session canClose works');
+  assert.equal(ws.canClose(bgRow), false, 'headless claude_bg has no terminal pane so canClose must stay false');
+  assert.equal(ws.canDelete(bgRow), true, 'unanswerable blocked claude_bg unlocks canDelete via ClientModel.canDeleteSessionRow');
 
   // PinnedProgressCard live wiring + TodoWorkspace projectPersonalDueSections + #25989 alignment
   const pinnedSrc = readEts('components/PinnedProgressCard.ets');

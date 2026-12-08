@@ -216,7 +216,7 @@ export struct AssistantCards {
   @Local private trayVerifyDrawerRow: Record<string, Object> | undefined = undefined;
   @Local private boardBucketFilter: string = '';
   @Local private waveTrayInputFocused: boolean = false;
-  @Local private keptServerTray: TraySyncSnapshot | undefined = undefined;
+  private keptServerTray: TraySyncSnapshot | undefined = undefined;
   private keptServerTrayScope: string = '';
   @Local private decisionImagePixels: Record<string, image.PixelMap> = {};
   @Local private decisionImageFailed: Record<string, boolean> = {};
@@ -368,7 +368,11 @@ export struct AssistantCards {
       this.keptServerTray = undefined;
       this.keptServerTrayScope = this.active ? scope : '';
     }
-    const raw = this.feed.serverTraySnapshot?.tray as Object | undefined;
+    if (!this.feed.serverTraySnapshot) {
+      this.keptServerTray = undefined;
+      return;
+    }
+    const raw = this.feed.serverTraySnapshot.tray as Object | undefined;
     const parsed = parseConversationTray(raw);
     const decision: TraySyncDecision = acceptConversationTray(this.keptServerTray, parsed);
     if (decision.accepted && decision.snapshot) {
@@ -417,8 +421,12 @@ export struct AssistantCards {
   }
   private resolvedServerTray(): ConversationTray | undefined {
     void this.feed.serverTrayRevision;
+    if (!this.feed.serverTraySnapshot) {
+      this.keptServerTray = undefined;
+      return undefined;
+    }
     const baseSnapshot = this.keptServerTrayScope === this.trayScope() ? this.keptServerTray : undefined;
-    const raw = this.feed.serverTraySnapshot?.tray as Object | undefined;
+    const raw = this.feed.serverTraySnapshot.tray as Object | undefined;
     const parsed = parseConversationTray(raw);
     const decision: TraySyncDecision = acceptConversationTray(baseSnapshot, parsed);
     return decision.accepted ? decision.snapshot?.tray : baseSnapshot?.tray;
