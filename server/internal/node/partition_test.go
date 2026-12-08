@@ -40,7 +40,12 @@ func testPartitions() int {
 	if n, err := strconv.Atoi(os.Getenv("NODE_TEST_PARTITIONS")); err == nil {
 		return n
 	}
-	return partitionCount(runtime.NumCPU())
+	cpus := runtime.NumCPU()
+	// GO_PARTITION_CPUS, as scripts/test/go_partitions.py reads it: the hub machine's test-server.sh sets 4 (#26368).
+	if n, err := strconv.Atoi(os.Getenv("GO_PARTITION_CPUS")); err == nil && n > 0 {
+		cpus = n
+	}
+	return partitionCount(cpus)
 }
 
 func partitionCount(cpus int) int {
@@ -56,8 +61,13 @@ func TestPartitionDefaultMatchesCI(t *testing.T) {
 		}
 	}
 	t.Setenv("NODE_TEST_PARTITIONS", "")
+	t.Setenv("GO_PARTITION_CPUS", "")
 	if got := testPartitions(); got != partitionCount(runtime.NumCPU()) {
 		t.Fatalf("default partitions = %d, want %d", got, partitionCount(runtime.NumCPU()))
+	}
+	t.Setenv("GO_PARTITION_CPUS", "4")
+	if got := testPartitions(); got != 6 {
+		t.Fatalf("GO_PARTITION_CPUS=4 gave %d partitions, want 6 (the hub machine keeps today's count)", got)
 	}
 	for _, count := range []string{"1", "3"} {
 		t.Setenv("NODE_TEST_PARTITIONS", count)

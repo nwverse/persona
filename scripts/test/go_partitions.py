@@ -77,7 +77,13 @@ def has_race_flag(flags):
 
 
 def usable_cpus():
-    """The CPUs this process may run on (its affinity on Linux: a pinned or limited run counts what it has)."""
+    """The CPUs this process may run on (its affinity on Linux: a pinned or limited run counts what it has), or
+    GO_PARTITION_CPUS when set: scripts/test/test-server.sh sets 4 on the hub machine, whose whole suite shares the
+    live Postgres (max_connections 100) and keeps today's counts there (#26368). Not PERSONA_-prefixed, so
+    server_test_env.py lets it through."""
+    value = os.environ.get("GO_PARTITION_CPUS", "")
+    if value.isdigit() and int(value) > 0:
+        return int(value)
     try:
         return len(os.sched_getaffinity(0)) or 1
     except AttributeError:  # macOS

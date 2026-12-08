@@ -87,6 +87,16 @@ class PartitionTests(unittest.TestCase):
             if package not in gp.UP_TO:
                 self.assertEqual(gp.partition_count(package, 1000, cpus=64), base, package)
 
+    def test_go_partition_cpus_overrides_the_machines_cpus(self):
+        """test-server.sh sets GO_PARTITION_CPUS=4 on the hub machine: today's counts there (#26368)."""
+        with mock.patch.dict(gp.os.environ, {"GO_PARTITION_CPUS": "4"}):
+            self.assertEqual(gp.usable_cpus(), 4)
+            self.assertEqual(gp.partition_count("./internal/assistant", 12000), 8)
+            self.assertEqual(gp.partition_count("./internal/node", 7000), 6)
+        for bad in ("", "0", "x"):
+            with mock.patch.dict(gp.os.environ, {"GO_PARTITION_CPUS": bad}):
+                self.assertGreaterEqual(gp.usable_cpus(), 1)
+
     def test_list_patterns_forwards_wrapper_prefix_and_build_flags(self):
         listing = "TestA\nTestB\nok  \texample\t0.1s\n"
         prefix = ["python3", "server_test_env.py", "--database-file", "/tmp/db.json", "--"]
