@@ -34185,29 +34185,6 @@
         }
       }
     },
-    "Approve Command Watches Without Asking": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Approve Command Watches Without Asking"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "コマンド監視を確認なしで許可"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "监控命令免审批"
-          }
-        }
-      }
-    },
     "Approve it by tapping on screen": {
       "localizations": {
         "en": {
@@ -57018,29 +56995,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "随下一次简报一起给你"
-          }
-        }
-      }
-    },
-    "Command watches [Agent Follow-Up]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Command watches"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "コマンド監視"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "命令监控"
           }
         }
       }
@@ -154234,29 +154188,6 @@
         }
       }
     },
-    "Off by default. When on, permitted watch commands run without review or approval cards. Forbidden credential reads, destructive or privileged operations, redirection and shell pipelines stay refused. Applies to new and restored watches.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off by default. When on, watch commands run without review or approval cards, except commands that read credentials, secrets or protected paths; those are always refused. Applies to new and restored watches."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "既定はオフです。オンにすると、許可された監視コマンドが確認カードなしで実行されます。禁止された認証情報の読み取り、破壊的・特権操作、リダイレクト、シェルパイプは引き続き拒否されます。新規および復元された監視に適用されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "默认关闭。开启后，未禁止的监控命令不再经过审核或审批卡；读取凭据、破坏性或提权操作、重定向和 shell 管道仍会被拒绝。对新建和恢复的监控都生效。"
-          }
-        }
-      }
-    },
     "Off by default. When on, you can send this phone's clipboard to this computer and get the computer's here. Nothing is kept on the hub.": {
       "extractionState": "manual",
       "localizations": {
@@ -183471,10 +183402,16 @@
           }
         },
         "ja": {
-          "stringUnit": { "state": "translated", "value": "Herdr のアイドル状態のエージェント端末を閉じる" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "Herdr のアイドル状態のエージェント端末を閉じる"
+          }
         },
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "自动回收停下 Agent 的终端" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动回收停下 Agent 的终端"
+          }
         }
       }
     },
@@ -183535,10 +183472,16 @@
           }
         },
         "ja": {
-          "stringUnit": { "state": "translated", "value": "端末を閉じるまでの猶予時間" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末を閉じるまでの猶予時間"
+          }
         },
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "终端回收宽限期" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端回收宽限期"
+          }
         }
       }
     },

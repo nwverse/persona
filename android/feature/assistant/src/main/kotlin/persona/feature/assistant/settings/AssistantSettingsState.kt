@@ -987,7 +987,7 @@ internal class AssistantSettingsState(
 
     // ------------------------------------------------------------------ High-frequency governance
 
-    private suspend fun updateGovernanceConfig(
+    internal suspend fun updateGovernanceConfig(
         requireOwnerMatch: Boolean = false,
         optimistic: (AssistantConfig) -> AssistantConfig,
         rollback: (AssistantConfig) -> AssistantConfig,
@@ -1083,18 +1083,6 @@ internal class AssistantSettingsState(
             rollback = { it.copy(agentTasks = was) },
             update = AssistantConfigUpdate(agentTasks = on),
             verify = { it.agentTasks == null || it.agentTasks == on },
-        )
-    }
-
-    suspend fun setParkWatchAutoApprove(on: Boolean): Boolean {
-        val config = state.value.config ?: return false
-        val was = config.parkWatchAutoApprove ?: return false
-        if (was == on) return false
-        return updateGovernanceConfig(
-            optimistic = { it.copy(parkWatchAutoApprove = on) },
-            rollback = { it.copy(parkWatchAutoApprove = was) },
-            update = AssistantConfigUpdate(parkWatchAutoApprove = on),
-            verify = { it.parkWatchAutoApprove == null || it.parkWatchAutoApprove == on },
         )
     }
 

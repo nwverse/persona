@@ -103,7 +103,6 @@ const fullAssistantProfile = {
   main_supervises_own_tasks: false,
   auto_supervision_mode: "all",
   supervision_triage: false,
-  park_watch_auto_approve: false,
   delivery_gate: "merged",
   orchestration_policy: "guided",
   claude_interactive: false,

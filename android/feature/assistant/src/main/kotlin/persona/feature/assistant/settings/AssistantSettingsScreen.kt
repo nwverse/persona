@@ -234,7 +234,6 @@ private fun AssistantSettingsDetails(
         onWorkspacePreference = { pref -> scope.launch { val _ = controller.setTaskWorkspacePreference(pref) } },
         onTaskLessons = { on -> scope.launch { val _ = controller.setTaskLessons(on, expectedOwner = owner) } },
         onAgentTasks = { on -> scope.launch { val _ = controller.setAgentTasks(on) } },
-        onParkWatchAutoApprove = { on -> scope.launch { val _ = controller.setParkWatchAutoApprove(on) } },
         onFoldRoutineRelayReplies = { on -> scope.launch { val _ = controller.setFoldRoutineRelayReplies(on) } },
         onClaudeInteractive = { on -> scope.launch { val _ = controller.setClaudeInteractive(on) } },
         onInboxSignals = { on -> scope.launch { val _ = controller.setInboxSignals(on) } },
@@ -752,6 +751,11 @@ private fun SettingsHome(
             if (governance != null) {
                 assistantGovernanceSections(state, config, owner, governance)
             }
+            parkWatchAutoApproveSection(
+                config = config,
+                busy = state.busy,
+                onToggle = { on -> scope.launch { val _ = controller.setParkWatchAutoApprove(on) } },
+            )
 
             item("zone") { JSectionHeader(stringResource(R.string.assistant_settings_zone)) }
             val hubZone = config.timezone?.takeIf { it.isNotBlank() }
