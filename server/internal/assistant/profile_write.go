@@ -47,6 +47,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		Permission                   json.RawMessage `json:"default_permission_mode"`
 		Readonly                     json.RawMessage `json:"readonly_mode"`
 		OrchestrationPolicyRaw       json.RawMessage `json:"orchestration_policy"`
+		ConfirmAutonomous            *bool           `json:"confirm_autonomous"`
 		OwnerWordsTriagePatch        json.RawMessage `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
@@ -108,14 +109,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tasksKernelTouched := in.TasksKernel.isSet() || jsonHasKey(raw, "tasks_kernel")
-	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
-		tasksKernelTouched || in.SettingsV2.isSet() ||
+	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
+		in.TodosV2 != nil || in.RestartAutoResume != nil || tasksKernelTouched || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
-		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -132,11 +133,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if in.OrchestrationPolicyRaw != nil {
-		if err := json.Unmarshal(in.OrchestrationPolicyRaw, &in.OrchestrationPolicy); err != nil || !validOrchestrationPolicy(in.OrchestrationPolicy) {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_orchestration_policy"))
+		if !s.explicitSettingsTarget(w, r) {
 			return
 		}
-		if !s.explicitSettingsTarget(w, r) {
+		if code, err := settings.ValidateOrchestrationPolicyHTTP(in.OrchestrationPolicyRaw, in.ConfirmAutonomous, &in.OrchestrationPolicy); err != nil {
+			apierr.WriteCode(w, http.StatusBadRequest, code, err)
 			return
 		}
 	}
@@ -608,6 +609,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ConversationTopicsContext != nil {
 			v.ConversationTopicsContext = in.ConversationTopicsContext
 		}
+		if in.ConversationTopicsAuto != nil {
+			v.ConversationTopicsAuto = in.ConversationTopicsAuto
+		}
 		if tasksKernelTouched {
 			v.TasksKernel = in.TasksKernel
 		}
@@ -724,6 +728,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.MemoryDreaming != nil {
 			v.MemoryDreaming = in.MemoryDreaming
+		}
+		if in.MemoryEntityNonMain != nil {
+			v.MemoryEntityNonMain = in.MemoryEntityNonMain
 		}
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals

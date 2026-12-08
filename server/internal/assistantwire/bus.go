@@ -114,6 +114,10 @@ const (
 	// which acknowledges it before the first turn (#6240). The hub lists the feature only for the default manager and
 	// refuses an explicit tier sent to a manager that does not name this capability.
 	CapabilityAssistantStartServiceTier = "assistant_start_service_tier"
+	// CapabilityAssistantStartOpID: the manager deduplicates POST /api/v1/assistant/conversations by X-Persona-Op-Id
+	// across the receipt lifetime, so the hub can release assistant_in_doubt for assistant_start and let retries
+	// reconcile to the original started conversation without starting a second one (#23538).
+	CapabilityAssistantStartOpID = "assistant_start_op_id"
 	// CapabilityHTTPBodyStream: the manager takes MethodHTTPStreamed, a forwarded request whose body comes on a relay
 	// stream of its own instead of inside the bus message (#6574). The hub sends a large body that way only to a
 	// manager that names it; any other gets MethodHTTP as before.
@@ -170,6 +174,19 @@ type ManagerStatus struct {
 	PendingRestart bool `json:"pending_restart"`
 }
 
+// TodoAnswerDelivery is EventTodoAnswerDelivery's params (#25289): how the way to its Agent ended for an owner's answer
+// the manager recorded and answered with delivered "pending", said as the answer to the write would have said it.
+// Ref is that answer's delivery_ref. Delivered "yes": its Agent has it. "none" with Handed: no Agent could take it
+// and the to-do's supervisor has it (as a 200 that says delivered "none": delivered on the hub). "none" alone: the
+// Agent's computer refused it before anything was typed (as a refusal that says delivered "none": failed). The hub
+// settles the receipts of the app writes answered with Ref and tells their final todo_send_state; telling it again
+// changes nothing. Sent only to a hub whose Hello says TodoAnswerDelivery.
+type TodoAnswerDelivery struct {
+	Ref       string `json:"ref"`
+	Delivered string `json:"delivered"`
+	Handed    bool   `json:"handed,omitempty"`
+}
+
 // BodyStream is where MethodHTTPStreamed's body comes from: the relay the hub holds with ID (devicewire.RelayPath
 // ?id=, only the manager the request is for may take it), which carries exactly Size bytes as a body stream
 // (bus.WriteBody) and then closes normally.
@@ -191,6 +208,8 @@ const (
 	MethodSnapshot     = "manager.snapshot"
 	EventBroadcast     = "ws.broadcast"   // one way
 	EventManagerStatus = "manager.status" // one way: ManagerStatus (live roster status, e.g. pending_restart)
+	// EventTodoAnswerDelivery is one way: TodoAnswerDelivery, a recorded answer's delivery settled.
+	EventTodoAnswerDelivery = "todo.answer_delivery"
 
 	// The hub calls the assistant (Handler).
 	MethodHTTP = "http.request" // HTTPRequest → HTTPResponse

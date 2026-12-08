@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,6 +45,50 @@ type decisionAnswerReceipt struct {
 	// before sending again; an unknown echo result leaves the answer pending rather than risking duplicate input.
 	NeedsReconcile bool      `json:"needs_reconcile,omitempty"`
 	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// answerBlocked: a's recorded answer was refused by the Agent's computer before anything was typed (#25490).
+func answerBlocked(a *acceptAsk) bool {
+	return a.Answer != nil && a.Answer.Delivery == decisionAnswerBlocked
+}
+
+// answerRecorded refuses any other answer to a blocked round (#25534): only its recorded answer can be sent again.
+type answerRecorded struct{ error }
+
+func (e answerRecorded) Unwrap() error { return e.error }
+
+func errAnswerRecorded(a *acceptAsk) error {
+	return answerRecorded{i18n.Err("assistant-reports.answer_recorded", i18n.Args{"answer": clip(oneLine(a.Answer.Choice), 80)})}
+}
+
+// blockedDecisionAnswer is round asked of task id when its recorded answer is blocked, else nil.
+func (s *Service) blockedDecisionAnswer(ctx context.Context, id, asked string) (*acceptAsk, error) {
+	a, err := s.storedDecisionAnswer(ctx, id, asked)
+	if err != nil || a == nil || !answerBlocked(a) {
+		return nil, err
+	}
+	return a, nil
+}
+
+// handBlockedAnswer is Don't handle on a blocked round (#25534): the supervisor passes its recorded answer on, as one
+// no Agent could take (delivered none), and the round leaves the owner's asks. errAskStale once it is not blocked.
+func (s *Service) handBlockedAnswer(ctx context.Context, id, asked string) (acceptResult, error) {
+	at, err := time.Parse(timeKeyLayout, asked)
+	if err != nil || !s.beginDecisionAnswerSend(decisionAnswerSendKey(id, at)) {
+		return acceptResult{}, errAskStale // a resend of it is on its way
+	}
+	defer s.endDecisionAnswerSend(decisionAnswerSendKey(id, at))
+	a, err := s.blockedDecisionAnswer(ctx, id, asked)
+	if err != nil || a == nil {
+		return acceptResult{}, cmp.Or(err, errAskStale)
+	}
+	receipt := *a.Answer
+	receipt.Delivery = decisionAnswerNone
+	if err := s.updateDecisionAnswerDelivery(ctx, id, a.AskedAt, receipt); err != nil {
+		return acceptResult{}, err
+	}
+	s.handUndeliveredDecision(ctx, id, a.AskedAt, receipt.Choice, receipt.LastError)
+	return acceptResult{taken: true, undelivered: errors.New(receipt.LastError)}, nil
 }
 
 func decisionReceiptKey(askedAt time.Time) string {
@@ -95,7 +142,9 @@ func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice st
 	if choice == "" {
 		choice = a.Recommend // the one-click accept omits option and means this round's recommendation
 	}
-	if a.Answer.Choice != choice {
+	if a.Answer.Choice != choice && answerBlocked(a) {
+		return acceptResult{}, true, errAnswerRecorded(a)
+	} else if a.Answer.Choice != choice {
 		return acceptResult{}, true, errDecisionOption
 	}
 	if a.Answer.Delivery == decisionAnswerPending || a.Answer.Delivery == decisionAnswerBlocked {
@@ -471,6 +520,7 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 		b.mu.Unlock()
 		return nil
 	}
+	settled := cur.Answer.Delivery == decisionAnswerPending // a write may have been answered pending: tell the hub (#25289)
 	cur.Answer = &receipt
 	switch receipt.Delivery {
 	case decisionAnswerSent:
@@ -488,12 +538,26 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 	b.mu.Unlock()
 	s.askChanged(ctx)
 	s.updateAskCards(ctx, id, cp)
+	if settled {
+		s.tellAnswerDelivery(id, askedAt, receipt.Delivery)
+	}
 	return nil
 }
 
+// tellAnswerDelivery tells a hub whose hello takes it how the way to its Agent ended for the answer to task id's round
+// asked at askedAt (#25289), so it settles the receipts of the writes that were answered pending. Telling it again
+// changes nothing there.
+func (s *Service) tellAnswerDelivery(id string, askedAt time.Time, delivery string) {
+	if d, handed, ok := agentdelivery.AnswerDelivered(delivery); ok && s.hello(context.Background()).TodoAnswerDelivery {
+		_ = s.hub.Tell(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: decisionAnswerSendKey(id, askedAt), Delivered: d, Handed: handed})
+	}
+}
+
 // replayPendingDecisionAnswers resumes durable outbox entries after a manager restart. Only answered rounds with an
-// explicit receipt are eligible; historical asks and automatic defaults retain their old recovery paths.
-func (s *Service) replayPendingDecisionAnswers(ctx context.Context) {
+// explicit receipt are eligible; historical asks and automatic defaults retain their old recovery paths. The receipts
+// settled within retell are told to the hub again (#25289): one whose write it was still keeping as the delivery
+// settled, or that it missed while away (a reconnect tells the last day's), settles now.
+func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.Duration) {
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -501,13 +565,19 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context) {
 		return
 	}
 	var pending [][2]any
+	var settled [][3]any
 	for id, a := range b.asks {
 		if a != nil && a.Answer != nil && a.Answer.Delivery == decisionAnswerPending {
 			pending = append(pending, [2]any{id, a.AskedAt})
+		} else if a != nil && a.Answer != nil && time.Since(a.Answer.UpdatedAt) < retell {
+			settled = append(settled, [3]any{id, a.AskedAt, a.Answer.Delivery})
 		}
 	}
 	b.mu.Unlock()
 	for _, item := range pending {
 		s.scheduleDecisionAnswer(item[0].(string), item[1].(time.Time))
+	}
+	for _, item := range settled {
+		s.tellAnswerDelivery(item[0].(string), item[1].(time.Time), item[2].(string))
 	}
 }

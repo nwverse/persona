@@ -183,7 +183,7 @@ func (s *Service) decisionImageContent(ctx context.Context, todoID, imageID stri
 	if !ok || atErr != nil || indexErr != nil || index < 0 {
 		return db.TodoImage{}, db.ErrTodoImageNotFound
 	}
-	for _, round := range s.acceptanceRoundsOf(ctx, false, map[string]bool{todoID: true}) {
+	for _, round := range s.acceptanceRoundsOf(ctx, false, map[string]bool{todoID: true}, false) {
 		ask := &round.ask
 		if round.todo != todoID || !decideAsk(ask) || !ask.AskedAt.Equal(at) ||
 			ask.VisualEvidence == nil || index >= len(ask.VisualEvidence.Screenshots) || s.askPolicyBlocked(ctx, task, ask) {

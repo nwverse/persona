@@ -914,6 +914,29 @@
         }
       }
     },
+    "%@ (Default) [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (Default)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（デフォルト）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（默认）"
+          }
+        }
+      }
+    },
     "%@ (HTTP %lld)": {
       "extractionState": "manual",
       "localizations": {
@@ -1005,6 +1028,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "%@ (Unavailable) [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (Unavailable)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（利用不可）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（不可用）"
+          }
+        }
+      }
     },
     "%@ (byte %lld)": {
       "localizations": {
@@ -2296,6 +2342,29 @@
       },
       "extractionState": "manual"
     },
+    "%@ expanded [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ expanded"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展開後 %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解压后 %@"
+          }
+        }
+      }
+    },
     "%@ failed": {
       "localizations": {
         "en": {
@@ -2957,6 +3026,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ はオフラインです。戻ったらメッセージを送れます。"
+          }
+        }
+      }
+    },
+    "%@ is offline. Reconnect it to inspect live CLI skills. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ is offline. Reconnect it to inspect live CLI skills."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ はオフラインです。ライブ CLI スキルを確認するには再接続してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 当前离线，重新连接后即可查看实时 CLI 技能。"
           }
         }
       }
@@ -7668,6 +7760,42 @@
       },
       "extractionState": "manual"
     },
+    "%lld Files [Reply Files]": {
+      "comment": "A chip under an answer that opens the files it names other than its pictures (#25541); always two or more.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld File"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld Files"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld個のファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个文件"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld Forwarded Messages": {
       "localizations": {
         "en": {
@@ -9392,41 +9520,6 @@
         }
       }
     },
-    "%lld didn't go through": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%1$lld didn't go through"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%1$lld didn't go through"
-                }
-              }
-            }
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld件が未達"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld 件没成"
-          }
-        }
-      }
-    },
     "%lld done [Knowledge Inbox]": {
       "extractionState": "manual",
       "localizations": {
@@ -9820,6 +9913,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "%lld files [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld ファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个文件"
+          }
+        }
+      }
     },
     "%lld files going in": {
       "extractionState": "manual",
@@ -14510,7 +14626,8 @@
         }
       }
     },
-    "%lld tasks done": {
+    "%lld tasks in progress [Today Card]": {
+      "comment": "A Today card row: how many tasks are under way; it opens the In Progress tray",
       "localizations": {
         "en": {
           "variations": {
@@ -14518,13 +14635,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%1$lld task done"
+                  "value": "%lld task in progress"
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%1$lld tasks done"
+                  "value": "%lld tasks in progress"
                 }
               }
             }
@@ -14533,48 +14650,13 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld件のタスクが完了"
+            "value": "%lld件のタスクが進行中"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已完成 %1$lld 个任务"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "%lld tasks in progress": {
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%1$lld task in progress"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%1$lld tasks in progress"
-                }
-              }
-            }
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld件のタスクが作業中"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld 个任务工作中"
+            "value": "%lld 个任务进行中"
           }
         }
       },
@@ -17383,6 +17465,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "1 天"
+          }
+        }
+      }
+    },
+    "1 file [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 file"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 ファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 个文件"
           }
         }
       }
@@ -22009,6 +22114,29 @@
       },
       "extractionState": "manual"
     },
+    "Active CLI Skills [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active CLI Skills"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アクティブな CLI スキル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前 CLI 技能"
+          }
+        }
+      }
+    },
     "Active [Agent Sharing]": {
       "extractionState": "manual",
       "localizations": {
@@ -23014,6 +23142,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Add Repository [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Repository"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリを追加"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加仓库"
+          }
+        }
+      }
     },
     "Add Rule": {
       "localizations": {
@@ -24776,6 +24927,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Additional Sources [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Additional Sources"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他のソース"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他来源"
+          }
+        }
+      }
     },
     "Address": {
       "localizations": {
@@ -26605,6 +26779,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "Persona 发来的提醒和没响铃的通知会显示在这里。"
+          }
+        }
+      }
+    },
+    "Aliases, comma-separated (optional) [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aliases, comma-separated (optional)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エイリアス（カンマ区切り、任意）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "别名（逗号分隔，可选）"
+          }
+        }
+      }
+    },
+    "Aliases: %@ [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aliases: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エイリアス: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "别名：%@"
           }
         }
       }
@@ -34378,6 +34598,29 @@
         }
       }
     },
+    "Archive history files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive history files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴ファイルをアーカイブ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档历史文件"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Archive Is Too Large to Preview": {
       "localizations": {
         "en": {
@@ -34422,6 +34665,29 @@
           }
         }
       }
+    },
+    "Archive programs and computer packages": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive programs and computer packages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プログラムとコンピュータ用パッケージを保存"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档程序与电脑安装包"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Archive.zip": {
       "extractionState": "manual",
@@ -37996,6 +38262,29 @@
         }
       }
     },
+    "Available [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用可能"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用"
+          }
+        }
+      }
+    },
     "Available [Source Subscriptions]": {
       "localizations": {
         "en": {
@@ -39421,6 +39710,29 @@
       },
       "extractionState": "manual"
     },
+    "Backing up…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backing up…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップ中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在备份…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Balanced": {
       "localizations": {
         "en": {
@@ -39835,6 +40147,29 @@
           }
         }
       }
+    },
+    "Beta (prereleases)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta (prereleases)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta（プレリリース）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta（预发布）"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Beta Updates": {
       "localizations": {
@@ -41671,6 +42006,75 @@
         }
       }
     },
+    "Build Updated": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Build Updated"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ビルド日時"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "构建时间"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Build Web app and public sharing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Build Web app and public sharing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web と公開共有をビルド"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "构建网页与公开分享"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Building…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Building…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ビルド中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在编译…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Built At [Debug Info]": {
       "extractionState": "manual",
       "localizations": {
@@ -42640,6 +43044,168 @@
       },
       "extractionState": "manual"
     },
+    "CLI Engine [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CLI Engine"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CLI エンジン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CLI 引擎"
+          }
+        }
+      }
+    },
+    "CLI: %@ · Shared: %@ [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CLI: %1$@ · Shared: %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CLI: %1$@ · 共有: %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CLI：%1$@ · 共享：%2$@"
+          }
+        }
+      }
+    },
+    "Can Wait [Brief Card]": {
+      "comment": "A briefing's section for the questions Agents left for it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can wait"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "後でよいもの"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可稍后处理"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Cancel Update": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel Update"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートをキャンセル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消更新"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Cancelling…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancelling…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャンセル中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在取消…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Chat Mention [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Mention"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットでの呼び出し"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聊天引用"
+          }
+        }
+      }
+    },
+    "Check backup settings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check backup settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップ設定を確認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查备份设置"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "CI": {
       "extractionState": "manual",
       "localizations": {
@@ -42750,6 +43316,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "默认分支和你自己开着的 PR 的 CI 失败算「需要你」，其他分支的算「知悉即可」。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Checking reads metadata and files only. Install packages only from sources you trust. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking reads metadata and files only. Install packages only from sources you trust."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "検査ではメタデータとファイルのみを読み取ります。信頼できる提供元のパッケージのみをインストールしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查仅读取元数据和文件内容，不会执行脚本。请仅安装来自可信来源的技能包。"
+          }
+        }
+      }
+    },
+    "Checking skill package… [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking skill package…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキルパッケージを確認中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查技能包…"
+          }
+        }
+      }
+    },
+    "Choose ZIP File [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose ZIP File"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP ファイルを選択"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择 ZIP 文件"
+          }
+        }
+      }
+    },
+    "Compile programs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compile programs"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プログラムをコンパイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编译程序"
           }
         }
       },
@@ -43837,29 +44495,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Can wait (%lld)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Can wait (%1$lld)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "後で答えてよいもの（%1$lld）"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可以晚点答（%1$lld）"
-          }
-        }
-      }
     },
     "Can wait [To-dos List]": {
       "extractionState": "manual",
@@ -48189,6 +48824,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Changes take effect immediately. [Settings Labs]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changes take effect immediately."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "変更はすぐに反映されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更改立即生效。"
+          }
+        }
+      }
     },
     "Changes the extension ID from %@ to %@. Needs your confirmation; its settings and data stay.": {
       "localizations": {
@@ -57859,6 +58517,29 @@
         }
       }
     },
+    "Computer [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピュータ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑"
+          }
+        }
+      }
+    },
     "Computer [Standing Authorization]": {
       "extractionState": "manual",
       "localizations": {
@@ -61160,6 +61841,29 @@
         }
       }
     },
+    "Contents [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contents"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内容"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含内容"
+          }
+        }
+      }
+    },
     "Context": {
       "localizations": {
         "en": {
@@ -64399,6 +65103,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法加载已发布网页"
+          }
+        }
+      }
+    },
+    "Couldn't Load Repositories": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't Load Repositories"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリを読み込めませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载代码仓库"
           }
         }
       }
@@ -73517,6 +74244,29 @@
         }
       }
     },
+    "Custom code-host sources connected through your extensions or computers. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom code-host sources connected through your extensions or computers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能やコンピュータ経由で接続されたカスタムコードホストのソースです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过扩展或你的电脑连接的自定义代码托管来源。"
+          }
+        }
+      }
+    },
     "Custom compatible gateway": {
       "localizations": {
         "zh-Hans": {
@@ -73631,6 +74381,99 @@
           }
         }
       }
+    },
+    "Databases %lld/%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Databases %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "データベース %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据库 %1$lld/%2$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Details [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "詳細"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "详细信息"
+          }
+        }
+      }
+    },
+    "Detect Automatically [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detect Automatically"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動検出"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动识别"
+          }
+        }
+      }
+    },
+    "Did not start [Digest]": {
+      "comment": "How a task that did not start ended, on a Today card or briefing row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Did not start"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開始できませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能启动"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "DMs": {
       "localizations": {
@@ -79190,29 +80033,6 @@
       },
       "extractionState": "manual"
     },
-    "Did not start · %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Did not start · %1$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "開始できませんでした・%1$@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没开起来 · %1$@"
-          }
-        }
-      }
-    },
     "Didn't Start": {
       "localizations": {
         "en": {
@@ -79301,29 +80121,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "没能完成"
-          }
-        }
-      }
-    },
-    "Didn't go through: %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Didn't go through: %1$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未達：%1$@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没成：%1$@"
           }
         }
       }
@@ -81185,6 +81982,29 @@
       },
       "extractionState": "manual"
     },
+    "Display name (optional) [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Display name (optional)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示名（任意）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示名称（可选）"
+          }
+        }
+      }
+    },
     "Display name; empty uses “%@”": {
       "localizations": {
         "zh-Hans": {
@@ -82967,29 +83787,6 @@
         }
       }
     },
-    "Done: %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Done: %1$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "完了：%1$@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已完成：%1$@"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Done: %@ [Meeting Topic]": {
       "extractionState": "manual",
       "localizations": {
@@ -84735,6 +85532,29 @@
         }
       }
     },
+    "Dump databases": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dump databases"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "データベースをダンプ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出数据库"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Duplicate": {
       "extractionState": "manual",
       "localizations": {
@@ -85118,6 +85938,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "每次会议录音都按这里开始。只想改一场，开始前在「录音」页上另选。"
+          }
+        }
+      }
+    },
+    "Each new task runs independently in its own space, keeping changes separate. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each new task runs independently in its own space, keeping changes separate."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいタスクはそれぞれ独立したスペースで実行され、変更が分離されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每个新任务都在各自独立的空间中运行，变更互不干扰。"
           }
         }
       }
@@ -85828,6 +86671,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "编辑提示词"
+          }
+        }
+      }
+    },
+    "Edit Repository [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Repository"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリを編集"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑仓库"
           }
         }
       }
@@ -86584,6 +87450,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "不管哪一种，现在主对话都还要在你的一台电脑上运行：只粘贴 API Key、不接电脑，还开始不了。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Elapsed %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elapsed %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "経過 %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已用时 %1$@"
           }
         }
       },
@@ -87843,6 +88732,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Engine Built-in [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engine Built-in"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジン組み込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引擎内置"
+          }
+        }
+      }
     },
     "English": {
       "localizations": {
@@ -91904,6 +92816,29 @@
         }
       }
     },
+    "Extension [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extension"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扩展"
+          }
+        }
+      }
+    },
     "Extension [Source Relationships]": {
       "extractionState": "manual",
       "localizations": {
@@ -92357,6 +93292,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个版本的 node 多报的项"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Fetch commit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fetch commit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コミットを取得"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "获取提交"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Files %lld/%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイル %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件 %1$lld/%2$lld"
           }
         }
       },
@@ -96146,6 +97127,29 @@
         }
       }
     },
+    "Follow-up tasks reuse the same space and wait in line when it is busy. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow-up tasks reuse the same space and wait in line when it is busy."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "後続のタスクは同じスペースを再利用し、使用中の場合は順番待ちします。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后续任务会复用同一空间，忙碌时自动排队等待。"
+          }
+        }
+      }
+    },
     "Follow-up · new chat": {
       "localizations": {
         "en": {
@@ -99645,6 +100649,30 @@
           }
         }
       }
+    },
+    "Go Through [Today Card]": {
+      "comment": "The Today card's button that asks Persona to go through the chats that @ the user",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go through"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "梳理一下"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Go through it with Persona? Pick a time:": {
       "comment": "Weekly review presenter: the review meeting (#19126).",
@@ -106520,6 +107548,29 @@
       },
       "extractionState": "manual"
     },
+    "Import Skill ZIP [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Skill ZIP"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキル ZIP をインポート"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入技能 ZIP"
+          }
+        }
+      }
+    },
     "Import a shared template, preview its changes and apply the native Agent console. Default restores Persona.": {
       "extractionState": "manual",
       "localizations": {
@@ -106539,6 +107590,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "导入共享模板，预览更改并应用原生 Agent 控制台。选择「默认」可恢复 Persona 的原始界面。"
+          }
+        }
+      }
+    },
+    "Import a skill ZIP package or place skills in ~/.persona/skills/ on the assistant's computer. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import a skill ZIP package or place skills in ~/.persona/skills/ on the assistant's computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキル ZIP パッケージをインポートするか、アシスタントを実行するコンピュータの ~/.persona/skills/ に配置してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入技能 ZIP 包，或将技能目录放到助手所在电脑的 ~/.persona/skills/ 中。"
           }
         }
       }
@@ -107131,6 +108205,30 @@
         }
       }
     },
+    "In Progress [Brief Card]": {
+      "comment": "A briefing's section for the tasks under way",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In progress"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "In Progress [Direction Page]": {
       "extractionState": "manual",
       "localizations": {
@@ -107423,29 +108521,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "进行中"
-          }
-        }
-      }
-    },
-    "In progress (%lld)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "In progress (%1$lld)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "進行中（%1$lld）"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "进行中（%1$lld）"
           }
         }
       }
@@ -109240,6 +110315,29 @@
       },
       "extractionState": "manual"
     },
+    "Install Location [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install Location"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インストール先"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装位置"
+          }
+        }
+      }
+    },
     "Install Persona Link on that Mac. There is no installer yet: you build it from source.": {
       "localizations": {
         "en": {
@@ -109285,6 +110383,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Install Skill [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install Skill"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキルをインストール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装技能"
+          }
+        }
+      }
     },
     "Install and Offload": {
       "extractionState": "manual",
@@ -109630,6 +110751,29 @@
       },
       "extractionState": "manual"
     },
+    "Install Web dependencies": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install Web dependencies"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web の依存関係をインストール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装 Web 依赖"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Install “%@”": {
       "localizations": {
         "en": {
@@ -109648,6 +110792,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "安装「%@」"
+          }
+        }
+      }
+    },
+    "Installation undone [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installation undone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インストールを取り消しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已撤销安装"
+          }
+        }
+      }
+    },
+    "Installed %@ [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ をインストールしました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装 %@"
+          }
+        }
+      }
+    },
+    "Installed %@. Start a new chat to use it. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed %@. Start a new chat to use it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ をインストールしました。新しいチャットから利用できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装 %@，新建对话即可使用。"
           }
         }
       }
@@ -112711,6 +113924,29 @@
       },
       "extractionState": "manual"
     },
+    "Items %lld/%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目 %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目 %1$lld/%2$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Items set aside for later appear here. [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -115121,19 +116357,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "For knowledge sync, also approve these user scopes: offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:readonly, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly. Publish the permissions, get admin approval if required, then authorize again to add missing permissions. Sender-name repair retries automatically after authorization."
+            "value": "For knowledge sync, also approve these user scopes: offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:read, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly. Publish the permissions, get admin approval if required, then authorize again to add missing permissions. Sender-name repair retries automatically after authorization."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "如需知识同步，还要开通以下用户权限：offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:readonly, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly。发布权限并完成所需的管理员审批后，需要重新授权以补齐权限；人名补救会在授权后自动重跑。"
+            "value": "如需知识同步，还要开通以下用户权限：offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:read, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly。发布权限并完成所需的管理员审批后，需要重新授权以补齐权限；人名补救会在授权后自动重跑。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ナレッジ同期には、次のユーザー権限も許可します：offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:readonly, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly。権限を公開し、必要な管理者承認を得た後、不足する権限を追加するため再認可してください。送信者名の補完は認可後に自動で再試行されます。"
+            "value": "ナレッジ同期には、次のユーザー権限も許可します：offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:read, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly。権限を公開し、必要な管理者承認を得た後、不足する権限を追加するため再認可してください。送信者名の補完は認可後に自動で再試行されます。"
           }
         }
       }
@@ -116337,7 +117573,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "过去 %1$lld 小时：做完 %2$lld · 没成 %3$lld"
+            "value": "过去 %1$lld 小时：已完成 %2$lld · 未成功 %3$lld"
           }
         }
       }
@@ -120407,6 +121643,29 @@
         }
       }
     },
+    "Live skills discovered from the selected CLI on the assistant's computer, matching @skill in chat. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live skills discovered from the selected CLI on the assistant's computer, matching @skill in chat."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントのコンピュータ上で選択中の CLI から検出されたライブスキルです。チャットでの @skill と一致します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从助手所在电脑的所选 CLI 实时发现的技能，与聊天中的 @skill 目录一致。"
+          }
+        }
+      }
+    },
     "Load": {
       "localizations": {
         "en": {
@@ -121931,6 +123190,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Personaを開いていないときの位置情報"
+          }
+        }
+      }
+    },
+    "Location [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "路径"
           }
         }
       }
@@ -127974,6 +129256,30 @@
           }
         }
       }
+    },
+    "Messages [Today Card]": {
+      "comment": "The Today card's section for the chats that @ the user",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Messages Go To": {
       "localizations": {
@@ -134240,29 +135546,6 @@
       },
       "extractionState": "manual"
     },
-    "Needs you: %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Needs you: %1$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "要対応：%1$@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "需要你：%1$@"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Needs your call": {
       "localizations": {
         "en": {
@@ -134718,6 +136001,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@ の新しい項目が受信トレイに表示されます。コネクタのページの「受信トレイに表示」と同じスイッチです。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "New [Summary]": {
+      "comment": "Said on the Summary entry and its transcript line while the summary still needs the owner's look",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新着あり"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有新情况"
           }
         }
       },
@@ -135659,6 +136966,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "New Settings layout [Settings Labs]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Settings layout"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい設定レイアウト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新版设置布局"
+          }
+        }
+      }
     },
     "New Tab": {
       "localizations": {
@@ -137382,6 +138712,29 @@
       },
       "extractionState": "manual"
     },
+    "Next, choose a computer, folder and launcher. This task and the notes below are sent together as the first message.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next, choose a computer, folder and launcher. This task and the notes below are sent together as the first message."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次にコンピューター、フォルダ、ランチャーを選びます。このタスクと下のメモは最初のメッセージとして一緒に送信されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一步选电脑、目录和启动器。这个任务和下面的说明会作为第一条消息一起发过去。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Next, your iPhone will ask whether Persona may read this data": {
       "localizations": {
         "en": {
@@ -138799,6 +140152,29 @@
       },
       "extractionState": "manual"
     },
+    "No Repositories Yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Repositories Yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリはまだありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无代码仓库"
+          }
+        }
+      }
+    },
     "No Results for “%@”": {
       "localizations": {
         "en": {
@@ -139072,6 +140448,30 @@
           }
         }
       }
+    },
+    "No summary yet. [Action Bar]": {
+      "comment": "The Summary tray when the conversation has no summary card",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No summary yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まとめはまだありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有汇总。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "No Tasks Yet [Tasks Kernel]": {
       "extractionState": "manual",
@@ -140032,6 +141432,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "キーはどのコンピューターにも渡さず、ハブに残ります。ハブは振り分けや翻訳などの直接 API 呼び出しに引き続き使います。"
+          }
+        }
+      }
+    },
+    "No computer is assigned to this assistant yet. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No computer is assigned to this assistant yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアシスタントにはまだコンピュータが割り当てられていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未为当前助手分配执行电脑。"
           }
         }
       }
@@ -141273,6 +142696,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "No local skills discovered for this CLI yet. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No local skills discovered for this CLI yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この CLI のローカルスキルはまだ見つかっていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该 CLI 暂未发现本地技能。"
+          }
+        }
+      }
     },
     "No longer all-day": {
       "extractionState": "manual",
@@ -160097,6 +161543,30 @@
       },
       "extractionState": "manual"
     },
+    "Open “%@” [Summary]": {
+      "comment": "VoiceOver: the transcript line that opens the progress summary; the argument is its title",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open “%1$@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开「%1$@」"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Open: %@": {
       "extractionState": "manual",
       "localizations": {
@@ -161840,6 +163310,29 @@
         }
       }
     },
+    "Other [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他"
+          }
+        }
+      }
+    },
     "Other [Usage Map]": {
       "extractionState": "manual",
       "localizations": {
@@ -162805,6 +164298,75 @@
           }
         }
       }
+    },
+    "Package checks passed [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Package checks passed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パッケージの確認が完了しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能包检查通过"
+          }
+        }
+      }
+    },
+    "Package runtime assets": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Package runtime assets"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ランタイムをパッケージ化"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打包运行时资源"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Pause writers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause writers"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き込みを一時停止"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停写入"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "PDF document": {
       "localizations": {
@@ -166055,6 +167617,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Persona Shared Skills [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona Shared Skills"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 共有スキル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 共享技能"
+          }
+        }
+      }
     },
     "Persona Status": {
       "localizations": {
@@ -171066,30 +172651,6 @@
       },
       "extractionState": "manual"
     },
-    "Pinned": {
-      "comment": "The title of a card pinned to the top of a conversation when the card has none (#23000).",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pinned"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ピン留め"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "置顶"
-          }
-        }
-      }
-    },
     "Pinned Messages": {
       "localizations": {
         "en": {
@@ -172514,6 +174075,29 @@
       },
       "extractionState": "manual"
     },
+    "Preparing backup programs…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing backup programs…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップのプログラムを準備中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备备份程序…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Preparing your review…": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {
@@ -173012,7 +174596,53 @@
       },
       "extractionState": "manual"
     },
+    "Preview Identity [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview Identity"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリ情報をプレビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览仓库标识"
+          }
+        }
+      }
+    },
     "Preview [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览"
+          }
+        }
+      }
+    },
+    "Preview [Settings Skills]": {
       "extractionState": "manual",
       "localizations": {
         "en": {
@@ -174292,6 +175922,29 @@
       },
       "extractionState": "manual"
     },
+    "Prompts [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompts"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロンプト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提示词"
+          }
+        }
+      }
+    },
     "Protect %lld%%": {
       "localizations": {
         "en": {
@@ -174429,6 +176082,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Provider [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロバイダ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码托管平台"
+          }
+        }
+      }
     },
     "Provider configuration": {
       "localizations": {
@@ -175116,6 +176792,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Purpose (optional) [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Purpose (optional)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用途（任意）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用途说明（可选）"
+          }
+        }
+      }
     },
     "Purpose Bindings [Model Profiles]": {
       "localizations": {
@@ -177004,6 +178703,329 @@
           "stringUnit": {
             "state": "translated",
             "value": "引用 自己"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Reference [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reference"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用"
+          }
+        }
+      }
+    },
+    "References for this assistant only. Saving a repository does not grant access or identify a checkout. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "References for this assistant only. Saving a repository does not grant access or identify a checkout."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアシスタント専用の参照です。リポジトリを保存してもアクセス権限の付与やローカルチェックアウトの指定にはなりません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅供当前助手参考。保存仓库不会授予访问权限，也不会绑定本地代码目录。"
+          }
+        }
+      }
+    },
+    "Reminder · %@ [Today Card]": {
+      "comment": "The line under a Today card row for a reminder due today; the argument is its time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reminder · %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リマインダー · %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提醒 · %1$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Remove Repository [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Repository"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリを削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除仓库"
+          }
+        }
+      }
+    },
+    "Remove Repository? [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Repository?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリを削除しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除仓库？"
+          }
+        }
+      }
+    },
+    "Remove [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
+          }
+        }
+      }
+    },
+    "Removed %@. You can restore it now. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed %@. You can restore it now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ を削除しました。今すぐ復元できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移除 %@，现在可以撤销恢复。"
+          }
+        }
+      }
+    },
+    "Removes the saved reference from this assistant only. The remote repository is untouched. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removes the saved reference from this assistant only. The remote repository is untouched."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアシスタントから保存済みの参照のみを削除します。リモートリポジトリには影響しません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅从当前助手移除已保存的引用，不会修改或删除远程仓库。"
+          }
+        }
+      }
+    },
+    "Repository Address [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository Address"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリのアドレス"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仓库地址"
+          }
+        }
+      }
+    },
+    "Repository URL or path [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository URL or path"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリのURLまたはパス"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仓库链接或路径"
+          }
+        }
+      }
+    },
+    "Repository [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仓库"
+          }
+        }
+      }
+    },
+    "Repository restored [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository restored"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリを復元しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复仓库"
+          }
+        }
+      }
+    },
+    "Resolved Identity [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolved Identity"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解決されたリポジトリ情報"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解析结果"
+          }
+        }
+      }
+    },
+    "Resume writers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume writers"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き込みを再開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复写入"
           }
         }
       },
@@ -186176,6 +188198,29 @@
         }
       }
     },
+    "Repositories": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repositories"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码仓库"
+          }
+        }
+      }
+    },
     "Repository": {
       "localizations": {
         "en": {
@@ -188914,6 +190959,29 @@
         }
       }
     },
+    "Reusable slash prompt templates shared across your devices. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reusable slash prompt templates shared across your devices."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバイス間で共有される再利用可能なスラッシュプロンプトテンプレートです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在各设备间同步复用的斜杠提示词模板。"
+          }
+        }
+      }
+    },
     "Review": {
       "localizations": {
         "en": {
@@ -189233,29 +191301,6 @@
           }
         }
       }
-    },
-    "Review [Today Card 1f01e5]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Review"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "確認"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "过一遍"
-          }
-        }
-      },
-      "extractionState": "manual"
     },
     "Review [Todo Models 747dd8]": {
       "localizations": {
@@ -191544,6 +193589,30 @@
         }
       }
     },
+    "Run failed [Digest]": {
+      "comment": "How a scheduled run that failed ended, on a Today card or briefing row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行に失敗"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行失败"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Run History": {
       "localizations": {
         "en": {
@@ -191769,29 +193838,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "選択したハブの拡張が提供するアクションを実行します。"
-          }
-        }
-      }
-    },
-    "Run failed · %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Run failed · %1$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "実行に失敗・%1$@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "运行失败 · %1$@"
           }
         }
       }
@@ -192860,6 +194906,284 @@
           "stringUnit": {
             "state": "translated",
             "value": "SF Mono（系统）"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Save as unverified reference [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save as unverified reference"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未確認の参照として保存"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存为未验证引用"
+          }
+        }
+      }
+    },
+    "Save repository addresses and aliases so this assistant and your Agents can reference them on demand. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save repository addresses and aliases so this assistant and your Agents can reference them on demand."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリのアドレスやエイリアスを保存すると、このアシスタントやエージェントが必要なときに参照できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存仓库地址和别名，方便当前助手和 Agent 按需引用。"
+          }
+        }
+      }
+    },
+    "Saved Repositories [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved Repositories"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みのリポジトリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的仓库"
+          }
+        }
+      }
+    },
+    "Select a ZIP archive up to 4 MB containing a SKILL.md file. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a ZIP archive up to 4 MB containing a SKILL.md file."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SKILL.md を含む 4 MB 以下の ZIP アーカイブを選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择不超过 4 MB 且包含 SKILL.md 的 ZIP 压缩包。"
+          }
+        }
+      }
+    },
+    "Separate isolated tasks [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Separate isolated tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立したタスクとして実行"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立隔离任务"
+          }
+        }
+      }
+    },
+    "Shared feature branch [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared feature branch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有機能ブランチ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享功能分支"
+          }
+        }
+      }
+    },
+    "Showing local skill directories discovered by this CLI. Runtime-only or remote commands may not appear here. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing local skill directories discovered by this CLI. Runtime-only or remote commands may not appear here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この CLI が検出したローカルスキルディレクトリを表示しています。ランタイム専用またはリモートコマンドは表示されない場合があります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前展示该 CLI 发现的本地技能目录，仅限运行时或远程提供的命令可能未在此列出。"
+          }
+        }
+      }
+    },
+    "Since Last Night [Today Card]": {
+      "comment": "The Today card's section for what finished or did not go through since last night",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Since last night"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "昨夜から"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "昨晚以来"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Skill Package [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill Package"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキルパッケージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能包"
+          }
+        }
+      }
+    },
+    "Skill ZIP exceeds the 4 MB safety limit. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill ZIP exceeds the 4 MB safety limit."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキル ZIP が 4 MB の上限を超えています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能 ZIP 超过 4 MB 安全限制。"
+          }
+        }
+      }
+    },
+    "Skills are shared by assistants using the same computer and user account. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skills are shared by assistants using the same computer and user account."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキルは同じコンピュータとユーザーアカウントを使うアシスタント間で共有されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用同一台电脑和系统账号的助手会共享这些技能。"
+          }
+        }
+      }
+    },
+    "Skipped [Digest]": {
+      "comment": "How a scheduled run that was skipped ended, on a Today card or briefing row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップしました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过"
           }
         }
       },
@@ -197270,6 +199594,144 @@
           "stringUnit": {
             "state": "translated",
             "value": "分组（可选）"
+          }
+        }
+      }
+    },
+    "Search Tasks [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索任务"
+          }
+        }
+      }
+    },
+    "Only the titles of tasks loaded so far were searched (%lld). [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the titles of tasks loaded so far were searched (%lld)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み込み済みのタスクのタイトルだけを検索しました（%lld 件）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只搜了已加载任务的标题（%lld 个）。"
+          }
+        }
+      }
+    },
+    "Only the titles of tasks loaded so far in %@ were searched (%lld). [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the titles of tasks loaded so far in %1$@ were searched (%2$lld)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」で読み込み済みのタスクのタイトルだけを検索しました（%2$lld 件）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只搜了「%1$@」里已加载任务的标题（%2$lld 个）。"
+          }
+        }
+      }
+    },
+    "Searched the titles and notes of every task in %@. [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searched the titles and notes of every task in %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」のすべてのタスクのタイトルとメモを検索しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜了「%@」里所有任务的标题和备注。"
+          }
+        }
+      }
+    },
+    "Search Personal To-dos [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Personal To-dos"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人ToDoを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索个人待办"
+          }
+        }
+      }
+    },
+    "Searched titles, notes, sections and checklists in %@ only. [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searched titles, notes, sections and checklists in %@ only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」のタイトル、メモ、セクション、チェックリストだけを検索しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只搜了「%@」里的标题、备注、分组和清单。"
           }
         }
       }
@@ -202943,28 +205405,6 @@
         }
       }
     },
-    "Settings preview [Settings Labs]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Settings preview"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "设置预览"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "設定のプレビュー"
-          }
-        }
-      }
-    },
     "Settings saved. [Integrations Editor]": {
       "extractionState": "manual",
       "localizations": {
@@ -208366,29 +210806,6 @@
       },
       "extractionState": "manual"
     },
-    "Skipped · %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Skipped · %1$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "スキップ・%1$@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "被跳过 · %1$@"
-          }
-        }
-      }
-    },
     "Skips signed-in computers": {
       "extractionState": "manual",
       "localizations": {
@@ -209556,6 +211973,29 @@
         }
       }
     },
+    "Source [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ソース"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源"
+          }
+        }
+      }
+    },
     "Source: %@": {
       "localizations": {
         "en": {
@@ -210645,6 +213085,29 @@
         }
       }
     },
+    "Stage programs and computer packages": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stage programs and computer packages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブとノードのプログラムを準備"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "准备程序与电脑安装包"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Stage: %@ (step %lld of %lld)": {
       "localizations": {
         "zh-Hans": {
@@ -211727,6 +214190,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Start a new chat to use this skill. Existing chats may keep their previous skills. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start a new chat to use this skill. Existing chats may keep their previous skills."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このスキルを使うには新しいチャットを開始してください。既存のチャットは以前のスキルを保持する場合があります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请新建对话以使用该技能，进行中的对话可能仍保留之前的技能列表。"
+          }
+        }
+      }
     },
     "Start a new side chat. I can see your computers, iPhone, email, Lark, and organized projects, and I can keep an eye on things and remind you when it's time.": {
       "localizations": {
@@ -215531,6 +218017,29 @@
         }
       }
     },
+    "Stored in ~/.persona/skills/ on %@ and shared across assistants using the same computer. Changes apply from the next new chat. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stored in ~/.persona/skills/ on %@ and shared across assistants using the same computer. Changes apply from the next new chat."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の ~/.persona/skills/ に保存され、同じコンピュータを使うアシスタント間で共有されます。変更は次の新しいチャットから反映されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存储在 %@ 的 ~/.persona/skills/ 中，并由同一台电脑上的助手共享。更改将从下一次新对话生效。"
+          }
+        }
+      }
+    },
     "Stored in ~/.persona/skills/ on %@, one directory each (with a SKILL.md inside). Updating personad leaves them alone; changes take effect from the next new chat.": {
       "localizations": {
         "en": {
@@ -215553,6 +218062,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Stored in ~/.persona/skills/ on the assistant's computer and shared across assistants using the same computer. Changes apply from the next new chat. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stored in ~/.persona/skills/ on the assistant's computer and shared across assistants using the same computer. Changes apply from the next new chat."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントのコンピュータの ~/.persona/skills/ に保存され、同じコンピュータを使うアシスタント間で共有されます。変更は次の新しいチャットから反映されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存储在助手所在电脑的 ~/.persona/skills/ 中，并由同一台电脑上的助手共享。更改将从下一次新对话生效。"
+          }
+        }
+      }
     },
     "Stored in ~/.persona/skills/ on the computer that runs the assistant, one directory each (with a SKILL.md inside). Updating personad leaves them alone; changes take effect from the next new chat.": {
       "localizations": {
@@ -217109,6 +219641,30 @@
           }
         }
       }
+    },
+    "Summary [Action Bar]": {
+      "comment": "The capsule and tray for the progress summary the hub keeps current (the web's tray_summary)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Summary"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まとめ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "汇总"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Summary [Hand-Off Card]": {
       "extractionState": "manual",
@@ -221178,6 +223734,29 @@
         }
       }
     },
+    "Task Follow-Up [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task Follow-Up"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクの引き継ぎ方式"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务跟进方式"
+          }
+        }
+      }
+    },
     "Task Model": {
       "localizations": {
         "en": {
@@ -221334,6 +223913,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待中"
+          }
+        }
+      }
+    },
+    "Task Workflow [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task Workflow"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクワークフロー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务工作流"
           }
         }
       }
@@ -230560,6 +233162,29 @@
       },
       "extractionState": "manual"
     },
+    "The imported files were moved out of ~/.persona/skills/. Start a new chat for changes to apply. [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The imported files were moved out of ~/.persona/skills/. Start a new chat for changes to apply."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インポートされたファイルは ~/.persona/skills/ から移動されました。変更を反映するには新しいチャットを開始してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将导入的文件移出 ~/.persona/skills/，新建对话后生效。"
+          }
+        }
+      }
+    },
     "The inference service has no GPU available right now": {
       "comment": "Why a model request failed: the first line of the error card in a chat (PersonaKit, #5758)",
       "localizations": {
@@ -232233,6 +234858,29 @@
         }
       }
     },
+    "The new Settings layout is on by default. [Settings Labs]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The new Settings layout is on by default."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい設定レイアウトはデフォルトでオンです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新版设置布局默认开启。"
+          }
+        }
+      }
+    },
     "The new chat is ready. You can archive the previous one.": {
       "localizations": {
         "en": {
@@ -233049,28 +235697,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "The preview takes effect immediately. [Settings Labs]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The preview takes effect immediately."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "预览会立即生效。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "プレビューはすぐに反映されます。"
-          }
-        }
-      }
     },
     "The proxy accepts neither no login nor a username and password": {
       "extractionState": "manual",
@@ -245649,6 +248275,29 @@
         }
       }
     },
+    "This removes %@ from saved repositories. You can undo immediately afterward. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This removes %@ from saved repositories. You can undo immediately afterward."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ を保存済みリポジトリから削除します。直後であれば取り消せます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将从已保存的仓库中移除 %@，移除后可立即撤销。"
+          }
+        }
+      }
+    },
     "This removes %@ from your computers and revokes its Persona Link pairing immediately. Running agents on the computer aren't stopped, and browser logins or app permissions on it aren't changed. To connect it again later, pair it as a new computer.": {
       "localizations": {
         "en": {
@@ -249158,29 +251807,6 @@
       },
       "extractionState": "manual"
     },
-    "To verify (%lld)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "To verify (%1$lld)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "確認待ち（%1$lld）"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待验收（%1$lld）"
-          }
-        }
-      }
-    },
     "To-Do Actions [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -249960,24 +252586,49 @@
         }
       }
     },
-    "Today at a Glance": {
+    "Today [Today Card Title]": {
+      "comment": "The title of the Today card at the top of the day in the main conversation (the web's today_title)",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Today at a Glance"
+            "value": "Today"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "今日のポイント"
+            "value": "今日の確認事項"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "今天要知道的"
+            "value": "今日概览"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Today [Today Card]": {
+      "comment": "The Today card's section for today: the work under way, meetings and reminders",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Today"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天"
           }
         }
       },
@@ -251716,6 +254367,75 @@
       },
       "extractionState": "manual"
     },
+    "Tracks Web development builds from the configured branch. Auto-update checks hourly, backs up before installing, and turns off if you switch sources. An update in progress must finish before switching sources.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tracks Web development builds from the configured branch. Auto-update checks hourly, backs up before installing, and turns off if you switch sources. An update in progress must finish before switching sources."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定されたブランチの Web開発版ビルドを追跡します。自動アップデートは毎時確認してインストール前にバックアップを作成し、更新元を切り替えるとオフになります。進行中のアップデートが完了するまで更新元は切り替えられません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟踪已配置分支上的 Web 开发版构建。开启自动更新后会每小时检查并在安装前备份，切换来源时会自动关闭。正在进行的更新完成后才能切换来源。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Tracks prereleases from the beta channel. Choose Release to return to stable updates. An update in progress must finish before switching sources.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tracks prereleases from the beta channel. Choose Release to return to stable updates. An update in progress must finish before switching sources."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta チャンネルのプレリリースを追跡します。安定版に戻すには「リリース版」を選択してください。進行中のアップデートが完了するまで更新元は切り替えられません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟踪 Beta 渠道的预发布版本。选择「发布版」即可切回稳定更新。正在进行的更新完成后才能切换来源。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Tracks stable releases. When auto-update is on, new versions install once the assistant and all agents are idle. An update in progress must finish before switching sources.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tracks stable releases. When auto-update is on, new versions install once the assistant and all agents are idle. An update in progress must finish before switching sources."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安定リリースを追跡します。自動アップデートがオンのとき、新しいバージョンはアシスタントとすべてのエージェントがアイドルになるとインストールされます。進行中のアップデートが完了するまで更新元は切り替えられません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟踪稳定发布版。开启自动更新后，有新版本会在助手和所有 Agent 空闲时自动安装。正在进行的更新完成后才能切换来源。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Transcribe Meetings": {
       "extractionState": "manual",
       "localizations": {
@@ -253378,28 +256098,6 @@
       },
       "extractionState": "manual"
     },
-    "Try the upcoming Settings layout. [Settings Labs]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Try the upcoming Settings layout."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "提前体验新的设置布局。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新しい設定画面を先行体験できます。"
-          }
-        }
-      }
-    },
     "Tue [Assistant Proactive Views 084b42]": {
       "comment": "Weekday, short: Tuesday",
       "localizations": {
@@ -254134,24 +256832,25 @@
         }
       }
     },
-    "Turn it off to return to the standard Settings. [Settings Labs]": {
+    "Turn it off to return to standard Settings. [Settings Labs]": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn it off to return to the standard Settings."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭后即可返回标准设置。"
+            "value": "Turn it off to return to standard Settings."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "オフにすると通常の設定画面に戻ります。"
+            "value": "オフにすると標準の設定レイアウトに戻ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭后可返回标准设置布局。"
           }
         }
       }
@@ -255917,6 +258616,29 @@
         }
       }
     },
+    "Unavailable [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用不可"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不可用"
+          }
+        }
+      }
+    },
     "Unavailable here": {
       "extractionState": "manual",
       "localizations": {
@@ -256282,6 +259004,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Undo Installation [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo Installation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インストールを取り消す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "撤销安装"
+          }
+        }
+      }
     },
     "Undo Revision": {
       "extractionState": "manual",
@@ -257568,6 +260313,29 @@
       },
       "extractionState": "manual"
     },
+    "Unnamed Skill [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unnamed Skill"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称未設定のスキル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未命名技能"
+          }
+        }
+      }
+    },
     "Unnamed permission": {
       "localizations": {
         "en": {
@@ -258415,6 +261183,29 @@
         }
       }
     },
+    "Unverified [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unverified"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未確認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未验证"
+          }
+        }
+      }
+    },
     "Up": {
       "localizations": {
         "en": {
@@ -259251,6 +262042,29 @@
           }
         }
       }
+    },
+    "Update Source": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Source"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新来源"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Update This Computer to Preview": {
       "localizations": {
@@ -261886,6 +264700,29 @@
       },
       "extractionState": "manual"
     },
+    "Use an HTTPS or Git SSH repository address without credentials. Preview resolves the canonical identity before saving. [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use an HTTPS or Git SSH repository address without credentials. Preview resolves the canonical identity before saving."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報を含まない HTTPS または Git SSH のリポジトリ URL を入力してください。プレビューで保存前に正規の識別情報を確認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入不含凭据的 HTTPS 或 Git SSH 仓库地址。保存前可通过预览确认规范标识。"
+          }
+        }
+      }
+    },
     "Use another provider": {
       "comment": "Provider wizard: the key test says the provider does not serve this region; back to the provider list (#4526)",
       "extractionState": "manual",
@@ -262440,6 +265277,29 @@
       },
       "extractionState": "manual"
     },
+    "User Directory [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User Directory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ユーザーディレクトリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户目录"
+          }
+        }
+      }
+    },
     "User [Agent Search Scope]": {
       "extractionState": "manual",
       "localizations": {
@@ -262750,6 +265610,75 @@
           }
         }
       }
+    },
+    "Verified [Settings Repositories]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已验证"
+          }
+        }
+      }
+    },
+    "Verify package checksums": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify package checksums"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パッケージのチェックサムを検証"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "校验软件包"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Verify snapshot": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify snapshot"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スナップショットを検証"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "校验快照"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "VNC": {
       "shouldTranslate": true,
@@ -264069,52 +266998,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "查看"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "View [Task Views d87059]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "View"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "見る"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "看看"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "View [Today Card 88f472]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "View"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "見る"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "去看"
           }
         }
       },
@@ -266310,52 +269193,6 @@
         }
       }
     },
-    "Waiting for you (%lld)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for you (%1$lld)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "あなた待ち（%1$lld）"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等你处理（%1$lld）"
-          }
-        }
-      }
-    },
-    "Waiting for you (?)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for you (?)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "あなた待ち（?）"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等你处理（?）"
-          }
-        }
-      }
-    },
     "Waiting for you [Chat View 99e510]": {
       "localizations": {
         "en": {
@@ -266677,6 +269514,30 @@
           }
         }
       }
+    },
+    "Waiting for your check [Today Card]": {
+      "comment": "The line under a Today card row for a task waiting for the user's review",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for your check"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等你验收"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Waiting for your consent": {
       "localizations": {
@@ -267963,6 +270824,29 @@
         }
       }
     },
+    "Web development updates need a Linux or macOS hub that starts the built-in assistant.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web development updates need a Linux or macOS hub that starts the built-in assistant."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web開発版の更新には、内蔵アシスタントを起動する Linux または macOS のハブが必要です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web 开发版更新需要运行内置助手的 Linux 或 macOS 服务端。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Web Pages": {
       "localizations": {
         "en": {
@@ -268050,6 +270934,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "网页搜索"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Web development": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web development"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web開発版"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web 开发版"
           }
         }
       },
@@ -272481,6 +275388,29 @@
         }
       }
     },
+    "Will stop after backup finishes…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Will stop after backup finishes…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップが完了したら停止します…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将在备份完成后停止…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Window Size": {
       "localizations": {
         "en": {
@@ -273491,6 +276421,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Workspace [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペース"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区"
+          }
+        }
+      }
     },
     "Workspace [Tasks Kernel]": {
       "extractionState": "manual",
@@ -286854,6 +289807,29 @@
         }
       }
     },
+    "skill [Settings Skills]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "skill"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能"
+          }
+        }
+      }
+    },
     "spend money [Standing Authorization phrase]": {
       "extractionState": "manual",
       "localizations": {
@@ -292064,6 +295040,1133 @@
           "stringUnit": {
             "state": "translated",
             "value": "任务：%@"
+          }
+        }
+      }
+    },
+    "Shared material [Meeting After]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared material"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有資料"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享材料"
+          }
+        }
+      }
+    },
+    "Shared material [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared material"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有資料"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享材料"
+          }
+        }
+      }
+    },
+    "Referenced material [Recording Minutes]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Referenced material"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参照資料"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用材料"
+          }
+        }
+      }
+    },
+    "Material %lld [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Material %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料%lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "材料 %lld"
+          }
+        }
+      }
+    },
+    "Magic Share [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Magic Share"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Magic Share"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "妙享"
+          }
+        }
+      }
+    },
+    "Meeting chat [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting chat"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会議チャット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会中聊天"
+          }
+        }
+      }
+    },
+    "Document excerpt [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Document excerpt"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドキュメント内容"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文档内容"
+          }
+        }
+      }
+    },
+    "Cited in the minutes [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cited in the minutes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "議事録で引用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要已引用"
+          }
+        }
+      }
+    },
+    "Content unavailable: %@ [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Content unavailable: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文を取得できませんでした：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正文不可读：%@"
+          }
+        }
+      }
+    },
+    "View shared image %lld [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View shared image %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有画像%lldを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看共享图片 %lld"
+          }
+        }
+      }
+    },
+    "Go to referenced material: %@ [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go to referenced material: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参照資料へ移動：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳转至引用材料：%@"
+          }
+        }
+      }
+    },
+    "The transcript has expired. Only the shared materials kept with the minutes remain. [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transcript has expired. Only the shared materials kept with the minutes remain."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしは保存期間を過ぎました。議事録で参照されている共有資料のみ残っています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转写已过保留期，仅保留纪要引用的共享材料。"
+          }
+        }
+      }
+    },
+    "No shared material in this meeting. [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No shared material in this meeting."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会議の共有資料はありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次会议没有共享材料。"
+          }
+        }
+      }
+    },
+    "Loading shared material… [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading shared material…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有資料を読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载共享材料…"
+          }
+        }
+      }
+    },
+    "Feishu meeting bot [Meeting Device]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feishu meeting bot"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feishu 会議ボット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "飞书会议机器人"
+          }
+        }
+      }
+    },
+    "Recorded by [Recording Meta]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recorded by"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录制来源"
+          }
+        }
+      }
+    },
+    "Duration [Recording Meta]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duration"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長さ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "时长"
+          }
+        }
+      }
+    },
+    "%lld messages [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件のメッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共 %lld 条消息"
+          }
+        }
+      }
+    },
+    "%@ – %@ [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        }
+      }
+    },
+    "Choose where the shared page opens for readers. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose where the shared page opens for readers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有リンクを開いたときに最初に表示する位置を選びます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择查看者打开分享链接时默认定位到的位置。"
+          }
+        }
+      }
+    },
+    "Claim conversation [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を帰属"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "认领会话"
+          }
+        }
+      }
+    },
+    "Claim this conversation to share [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim this conversation to share"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有するにはこの会話を帰属してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "认领此会话后即可分享"
+          }
+        }
+      }
+    },
+    "Close [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閉じる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
+    "Copy this link now or anytime later from Existing links until it expires or is revoked. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy this link now or anytime later from Existing links until it expires or is revoked."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリンクは今すぐコピーでき、期限切れまたは失効するまで「既存のリンク」からいつでも再コピーできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在即可复制此链接，之后也可随时在「已有链接」中再次复制，直到到期或撤销。"
+          }
+        }
+      }
+    },
+    "Copyable link ready. Your previous link keeps working until this share expires or is revoked. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copyable link ready. Your previous link keeps working until this share expires or is revoked."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピー用リンクを用意しました。元のリンクも期限切れまたは失効まで引き続き使えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可复制链接已就绪，旧链接在到期或撤销前仍可继续使用。"
+          }
+        }
+      }
+    },
+    "Created before link recovery was added. Get a copyable link—your existing link keeps working until this share expires or is revoked. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Created before link recovery was added. Get a copyable link—your existing link keeps working until this share expires or is revoked."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンク再取得への対応前に作成されました。コピー用リンクを取得しても、元のリンクは期限切れまたは失効まで引き続き使えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此分享创建于支持找回链接之前。一键获取可复制链接后，旧链接在到期或撤销前仍可继续使用。"
+          }
+        }
+      }
+    },
+    "Credentials are hidden automatically, and images and attachments aren't included. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credentials are hidden automatically, and images and attachments aren't included."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報は自動で隠され、画像や添付ファイルは含まれません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "凭据会自动隐藏，图片和附件不会包含在内。"
+          }
+        }
+      }
+    },
+    "Credentials are hidden automatically, and images, attachments, and tool output aren't included. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credentials are hidden automatically, and images, attachments, and tool output aren't included."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報は自動で隠され、画像・添付ファイル・ツール出力は含まれません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "凭据会自动隐藏，图片、附件和工具输出不会包含在内。"
+          }
+        }
+      }
+    },
+    "External or incomplete tool records not stored inline [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External or incomplete tool records not stored inline"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文内に保存されていない外部または不完全なツール記録"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未内联保存的外部或不完整工具记录"
+          }
+        }
+      }
+    },
+    "Future sharing paused because the conversation was cleared with /clear. Sealed history is kept; save with future messages on to resume. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Future sharing paused because the conversation was cleared with /clear. Sealed history is kept; save with future messages on to resume."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "/clear により会話がクリアされたため、今後の共有を一時停止しました。保存済みの履歴は保持されます。「今後のメッセージを含める」をオンにして保存すると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话已通过 /clear 清空，后续分享已暂停。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
+          }
+        }
+      }
+    },
+    "Future sharing paused because the conversation was edited, rewound, or changed. Sealed history is kept; save with future messages on to resume. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Future sharing paused because the conversation was edited, rewound, or changed. Sealed history is kept; save with future messages on to resume."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話が編集・巻き戻しまたは変更されたため、今後の共有を一時停止しました。保存済みの履歴は保持されます。「今後のメッセージを含める」をオンにして保存すると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话已被编辑、回退或变更，后续分享已暂停。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
+          }
+        }
+      }
+    },
+    "Get copyable link [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get copyable link"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピー用リンクを取得"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "获取可复制链接"
+          }
+        }
+      }
+    },
+    "Latest message [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新のメッセージから"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新消息"
+          }
+        }
+      }
+    },
+    "Latest messages [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新のメッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新消息"
+          }
+        }
+      }
+    },
+    "Load older messages [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load older messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "古いメッセージを読み込む"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更早的消息"
+          }
+        }
+      }
+    },
+    "Loading older messages… [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading older messages…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "古いメッセージを読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载更早的消息…"
+          }
+        }
+      }
+    },
+    "Messages whose source couldn't be verified [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages whose source couldn't be verified"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出所を確認できないメッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核验来源的消息"
+          }
+        }
+      }
+    },
+    "Open at [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open at"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最初に表示する位置"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开位置"
+          }
+        }
+      }
+    },
+    "Ownership claiming is only available on the primary hub. Open this conversation on the primary hub to claim it. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ownership claiming is only available on the primary hub. Open this conversation on the primary hub to claim it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の帰属はメインハブでのみ利用できます。メインハブでこの会話を開いて帰属してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅中心 hub 支持认领会话，请前往中心 hub 认领后再分享。"
+          }
+        }
+      }
+    },
+    "Records exceeding the 1 MB per-item limit [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Records exceeding the 1 MB per-item limit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1件あたり1 MBの上限を超える記録"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超过单条 1 MB 限制的记录"
+          }
+        }
+      }
+    },
+    "Reply still in progress (wait for it to finish, then refresh) [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply still in progress (wait for it to finish, then refresh)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成中の返信（完了後に更新すると含まれます）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍在生成中的回复（等待完成后刷新即可包含）"
+          }
+        }
+      }
+    },
+    "Sharing changed elsewhere or this snapshot expired. Refresh and try again. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sharing changed elsewhere or this snapshot expired. Refresh and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有が別の場所で変更されたか、スナップショットが期限切れです。更新してやり直してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分享设置已在其他地方更新或快照已过期，请刷新后重试。"
+          }
+        }
+      }
+    },
+    "Some records aren't included in shared links: [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some records aren't included in shared links:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以下の記録は共有リンクに含まれません："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以下记录不会包含在分享链接中："
+          }
+        }
+      }
+    },
+    "Start of conversation [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start of conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の最初から"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从头开始"
+          }
+        }
+      }
+    },
+    "The conversation changed while claiming ownership. Try again. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The conversation changed while claiming ownership. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帰属処理中に会話が変更されました。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "认领期间会话已发生变化，请重试。"
+          }
+        }
+      }
+    },
+    "The source changed or its limits were reached. Sealed history is kept; save with future messages on to resume. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source changed or its limits were reached. Sealed history is kept; save with future messages on to resume."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の記録が変わったか、上限に達しました。保存済みの履歴は保持します。「今後のメッセージを含める」をオンにして保存すると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源已变更或已达上限。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
+          }
+        }
+      }
+    },
+    "This conversation was started on your behalf by an assistant. Claim it under your account to create a sharing link. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation was started on your behalf by an assistant. Claim it under your account to create a sharing link."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話はアシスタントが代わりに開始しました。自分のアカウントに帰属すると共有リンクを作成できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此会话由助手代你开启，点击下方按钮将其归属到你的名下即可创建分享链接。"
+          }
+        }
+      }
+    },
+    "Tool output not linked to a message [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tool output not linked to a message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージに紐付いていないツール出力"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未关联到消息的工具输出"
+          }
+        }
+      }
+    },
+    "Unsupported item types (such as search cards or subagent events) [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported item types (such as search cards or subagent events)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未対応の記録形式（検索カードや子タスクのイベントなど）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不支持的记录类型（如搜索卡片或子任务事件）"
           }
         }
       }

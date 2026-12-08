@@ -1466,11 +1466,17 @@ Agent a party dispatched without a to-do too: its session's title is the task, a
 
 **What reaches a conversation in its turn.** An A2A child's report (a question, completion, progress) waits while its
 parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy, and a card on its way up (a chain card's
-relay, a to-do card's supervision entry) waits for its rung's turn to end. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
+relay, a to-do card's supervision entry) waits for its rung's turn to end. A cross-conversation message from the
+reporting chain sent with `conversation_send` while the receiver is running is queued in the relay queue as usual and
+also kept in the same in-turn book under its stable relay id. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
 result (a report's body budgeted as an `expand_event`), and are marked delivered then, so each is shown once: a card
-shown there leaves its relay or supervision entry, and its rung's hold starts then, though the turn goes on. Several
+shown there leaves its relay or supervision entry, a conversation relay is claimed out of the durable relay queue (the
+end-of-turn drain is the fallback and never redelivers it), and its rung's hold starts then, though the turn goes on.
+Receipt events for one A2A task are gated by event sequence so an `auth_required` receipt cannot overtake a later
+`resumed work` receipt. Several
 kept for one conversation come together as one block, and a wake that delivers one report to an idle conversation
-carries the others kept for it (`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`). A
+carries the report/card entries kept for it (conversation relays stay for the tool-result path)
+(`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`, `server/internal/assistant/convinturn`). A
 dispatched task's end notice names the conversation supervising it.
 
 #### Repeated card burst coalescing and fail-closed circuit breaker
@@ -1809,8 +1815,8 @@ Hub-inserted chat entries do not enter Claude's transcript (that would trigger a
 | `message` | AI twin drafts a reply to an Inbox message related to a task | Inbox item ID; task, source, chat, sender, original message, draft |
 | `today` | First opening of this chat that day (App calls `POST …/today`) | Date; tasks completed overnight, waiting tasks, open supervised tasks awaiting review (`pending_review`, excluded from waiting / working / done), working count, remaining Lark meetings today, chats mentioning me, other unread counts, unsuccessful items since yesterday at 18:00 (failed-start tasks, failed / skipped scheduled tasks, #4124) |
 
-- The web Today card lists each task in `pending_review` (#4889) as a row under **Needs you**, after the waiting tasks, saying it waits for the owner's check; the row opens its task. The field is omitted when empty; older clients, including the unchanged iOS and Android Today cards, ignore it. Supervision state `needs_user` keeps its existing behavior.
-- The web Today card and a routine's brief share one digest look (the card audit's S16, the owner's decision of 2026-12-07; `views/assistant/Digest.tsx`): the head with the card's time by the one time rule, sections each headed by one line naming it and how many it holds (an empty section is that line alone, so a brief keeps the Lark card's fixed sections), and one compact row per thing (mark, what it is, one line under it, its time, and › when the whole row opens it). The Today card's sections are **Needs you**, **Since last night**, **Today** and **Messages**, three rows each and "N more" past them; only actions that are not opening keep a button (**Prepare**, **Go through**, a brief's **Handled**), and "N tasks in progress" opens the In progress tray over the composer. The data stay the hub's two items (`today`, `brief`); iOS follows in its own change.
+- The web Today card lists each task in `pending_review` (#4889) as a row under **Needs you**, after the waiting tasks, saying it waits for the owner's check; the row opens its task; iOS does too since #25225. The field is omitted when empty; older clients, including the unchanged Android Today card, ignore it. Supervision state `needs_user` keeps its existing behavior.
+- The web Today card and a routine's brief share one digest look (the card audit's S16, the owner's decision of 2026-12-07; `views/assistant/Digest.tsx`): the head with the card's time by the one time rule, sections each headed by one line naming it and how many it holds (an empty section is that line alone, so a brief keeps the Lark card's fixed sections), and one compact row per thing (mark, what it is, one line under it, its time, and › when the whole row opens it). The Today card's sections are **Needs you**, **Since last night**, **Today** and **Messages**, three rows each and "N more" past them; only actions that are not opening keep a button (**Prepare**, **Go through**, a brief's **Handled**), and "N tasks in progress" opens the In progress tray over the composer. The data stay the hub's two items (`today`, `brief`). iOS draws the same since #25225 (`Digest.swift`, the tray's row as `TaskRowLine`; `TodayDigest` works out the Today card's sections), keeping two things of its own: the Today card's rows for the phone's reminders due today (under **Today**) and, in compact width, a brief's last hours folding behind their line.
 - `GET /api/v1/assistant/conversations/{id}/feed?since=`; WebSocket `assistant_feed` pushes new entries. The App merges them with the transcript by time.
 - Live plan-card / task-card state is not stored in the feed. Cards read current plan / to-do / session state by `ref`, updating in place.
 
