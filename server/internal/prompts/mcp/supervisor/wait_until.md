@@ -1,4 +1,4 @@
-Register a durable wait for this Agent's own current task and end the turn instead of polling. Use it for a deployment, batch job, pull request, another Agent or any other externally observable result. The hub performs read-only checks without a model and resumes this exact session when the condition is met or `until` passes; on timeout the supervisor is notified too. While the wait is active, ordinary stalled/no-progress nudges for this task are suppressed. Exactly one condition is required: `watch` (an existing command check), `url` with `pr_event`, or `deploy_contains`. Command watches use the same computer/command approval rules as blocked reports and run at least 60 seconds apart. Do not use this for a short local sleep, an owner decision, or work this Agent can still do now. Repeating the call for the same active wait returns the existing registration.{{template "shared/mcp_language" .}}
+Register a durable wait for this Agent's own task, then end the turn instead of polling. Use it for an external result, not a short sleep, owner decision or work still doable now. The hub checks without a model and resumes this exact session on a hit, timeout, repeated watch failure or cancellation; timeout also notifies the supervisor. Ordinary stalled nudges are suppressed while active. Give exactly one condition: `watch`, `url` with `pr_event`, or `deploy_contains`. For `watch`, omit `machine` for this Agent's computer or use its registered id/name/UID; unknown values are refused at admission. Watches keep the existing approval rules and run at least 60 seconds apart. Repeating the call returns the active registration.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -11,9 +11,9 @@ Register a durable wait for this Agent's own current task and end the turn inste
     "watch": {
       "type": "object",
       "description": "A read-only command observation. Its first changed result establishes the baseline; match and exit_code=0 require a successful command.",
-      "required": ["machine", "command", "trigger"],
+      "required": ["command", "trigger"],
       "properties": {
-        "machine": {"type": "string", "minLength": 1},
+        "machine": {"type": "string", "description": "Optional; defaults to the calling Agent's computer. Registered id, display name or node UID."},
         "command": {"type": "string", "minLength": 1, "maxLength": 4096},
         "interval_s": {"type": "integer", "minimum": 60, "maximum": 2592000, "description": "Defaults to 300."},
         "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "description": "Defaults to 30."},

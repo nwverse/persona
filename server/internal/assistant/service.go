@@ -131,6 +131,7 @@ type Service struct {
 	parkWatchSweep        sync.Mutex
 	agentWaitSweep        sync.Mutex
 	agentWaitWg           sync.WaitGroup
+	agentWaitWakeLocks    sync.Map   // todoID + NUL + review time: one delivery attempt per wait round
 	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
 

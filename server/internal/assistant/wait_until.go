@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +28,8 @@ type agentWaitState struct {
 	Session       string    `json:"session"`
 	PreviousKind  string    `json:"previous_kind,omitempty"`
 	PreviousOn    string    `json:"previous_on,omitempty"`
-	Outcome       string    `json:"outcome,omitempty"` // hit or timeout
+	Outcome       string    `json:"outcome,omitempty"` // hit, timeout, failed or cancelled
+	Failure       string    `json:"failure,omitempty"`
 	WakeSentAt    time.Time `json:"wake_sent_at,omitzero"`
 	NextAttemptAt time.Time `json:"next_attempt_at,omitzero"`
 	LastError     string    `json:"last_error,omitempty"`
@@ -34,6 +39,7 @@ type agentWaitState struct {
 const (
 	agentWaitOutcomeHit       = "hit"
 	agentWaitOutcomeTimeout   = "timeout"
+	agentWaitOutcomeFailed    = "failed"
 	agentWaitOutcomeCancelled = "cancelled"
 )
 
@@ -150,6 +156,13 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if a.Until == "" {
 		a.Until = "1h"
 	}
+	if a.Watch != nil {
+		resolved, err := s.resolveWaitMachine(ctx, machine, a.Watch.Machine)
+		if err != nil {
+			return "", err
+		}
+		a.Watch.Machine = resolved
+	}
 	now := time.Now().UTC()
 	p, err := s.waitUntilPark(a, now)
 	if err != nil {
@@ -170,6 +183,51 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	}
 	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"waiting","instruction":"Wait registered. End this turn now; do not poll or repeat status commands. The hub will resume this exact session when the condition is met or at the timeout."}`,
 		t.ID, p.Until.Format(time.RFC3339)), nil
+}
+
+// resolveWaitMachine accepts the calling computer, a configured id, its display name or the node's stable UID.
+// The watch runner routes by canonical configured id; an unknown value must fail at admission rather than park and
+// fail later with an offline/unsupported observation.
+func (s *Service) resolveWaitMachine(ctx context.Context, caller, requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		requested = caller
+	}
+	requested = s.canonical(requested)
+	if requested != "" {
+		if _, ok := s.fleetMachineByID(requested, true); ok {
+			return requested, nil
+		}
+	}
+	if s.devs == nil {
+		if requested != "" && requested == s.canonical(caller) {
+			return requested, nil
+		}
+		return "", fmt.Errorf("unknown watch computer %q; omit machine to use the calling Agent's computer", requested)
+	}
+	available := make([]string, 0)
+	for _, m := range s.devs.List() {
+		available = append(available, m.ID)
+		if m.Name != "" {
+			if m.Name == requested {
+				return m.ID, nil
+			}
+			available = append(available, m.Name)
+		}
+	}
+	if views, ok := s.physicalDevices().(interface{ Views() []devices.View }); ok {
+		for _, v := range views.Views() {
+			if v.Info.MachineUID != "" && v.Info.MachineUID == requested {
+				return v.ID, nil
+			}
+		}
+	}
+	sort.Strings(available)
+	available = slices.Compact(available)
+	if len(available) == 0 {
+		return "", fmt.Errorf("unknown watch computer %q; no registered computers are available (omit machine to use the calling Agent's computer)", requested)
+	}
+	return "", fmt.Errorf("unknown watch computer %q; use a registered computer id or name: %s (or omit machine for the calling Agent's computer)", requested, strings.Join(available, ", "))
 }
 
 func waitUntilExistingAnswer(id string, p *TaskReview) string {
@@ -311,6 +369,26 @@ func latestAgentWaitReview(t Todo) *TaskReview {
 	return r
 }
 
+// pendingAgentWaitReview finds a wait that still needs its outcome recorded or its wake delivered. Cancellation and
+// failure can leave the review below a newer round after ordinary work resumes, so scanning only the latest review
+// would strand their notifications. Newest first: a newer active wait owns condition checks.
+func pendingAgentWaitReview(t Todo, now time.Time) *TaskReview {
+	if t.Supervision == nil {
+		return nil
+	}
+	for i := len(t.Supervision.Reviews) - 1; i >= 0; i-- {
+		r := &t.Supervision.Reviews[i]
+		w := r.AgentWait
+		if w == nil {
+			continue
+		}
+		if w.WakeSentAt.IsZero() && (w.Outcome != "" || i == len(t.Supervision.Reviews)-1 || !r.Until.IsZero() && !now.Before(r.Until)) {
+			return r
+		}
+	}
+	return nil
+}
+
 // cancelAgentWaitOnWork retires a wait when the worker resumes for a reason other than the hub's own wake. The
 // caller has already observed a new turn; late command/PR results must not interrupt that newer work.
 func (s *Service) cancelAgentWaitOnWork(ctx context.Context, t Todo) {
@@ -321,18 +399,24 @@ func (s *Service) cancelAgentWaitOnWork(ctx context.Context, t Todo) {
 	if p == nil || p.AgentWait == nil || p.AgentWait.Outcome != "" || !p.AgentWait.WakeSentAt.IsZero() {
 		return
 	}
-	_, _, err := s.updateAgentWait(ctx, t.ID, p.At, func(cur *TaskReview) bool {
+	_, changed, err := s.updateAgentWait(ctx, t.ID, p.At, func(cur *TaskReview) bool {
 		if cur.AgentWait.Outcome != "" || !cur.AgentWait.WakeSentAt.IsZero() {
 			return false
 		}
 		cur.AgentWait.Outcome = agentWaitOutcomeCancelled
 		cur.WatchStopped = true
+		cur.ParkEndedAt = time.Now().UTC()
 		return true
 	})
 	if err != nil {
 		s.logf("wait_until: task %s: cancel superseded wait: %v", t.ID, err)
+		return
+	}
+	if !changed {
+		return
 	}
 	s.restoreAgentWaitTodo(ctx, t, p)
+	s.startAgentWaitSweep(ctx, time.Now())
 }
 
 // interceptAgentWaitReview turns a provider's ordinary "condition met, supervisor review" signal into a worker wake.
@@ -378,13 +462,16 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	tasks := make([]Todo, 0)
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && latestAgentWaitReview(*t) != nil {
+		if t.DoneAt == nil && pendingAgentWaitReview(*t, now) != nil {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
 	s.todos.mu.RUnlock()
 	for _, t := range tasks {
-		r := latestAgentWaitReview(t)
+		r := pendingAgentWaitReview(t, now)
+		if r == nil {
+			continue
+		}
 		w := r.AgentWait
 		if w.Outcome == agentWaitOutcomeHit && !w.WakeSentAt.IsZero() {
 			_, _ = s.finishAgentWaitHit(ctx, t.ID, r.At, now)
@@ -410,6 +497,8 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 					return false
 				}
 				p.AgentWait.Outcome = agentWaitOutcomeTimeout
+				p.WatchStopped = true
+				p.ParkEndedAt = now.UTC()
 				return true
 			}); err != nil {
 				s.logf("wait_until: task %s: record timeout: %v", t.ID, err)
@@ -419,7 +508,22 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 		if w.Outcome == "" || w.Fallback || !w.due(now) {
 			continue
 		}
+		key := t.ID + "\x00" + r.At.UTC().Format(time.RFC3339Nano)
+		lock, _ := s.agentWaitWakeLocks.LoadOrStore(key, &sync.Mutex{})
+		mu := lock.(*sync.Mutex)
+		if !mu.TryLock() {
+			continue
+		}
+		current, ok := s.todoNow(t.ID)
+		latest := agentWaitReviewAt(current, r.At)
+		if !ok || latest == nil || latest.AgentWait == nil || !latest.AgentWait.WakeSentAt.IsZero() {
+			mu.Unlock()
+			continue
+		}
+		r = latest
+		w = r.AgentWait
 		if err := s.sendAgentWaitWake(ctx, t, r); err != nil {
+			mu.Unlock()
 			fallback := !errors.Is(err, errAgentWaitTransient)
 			if _, _, uerr := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool {
 				p.AgentWait.LastError = clip(err.Error(), 500)
@@ -443,16 +547,40 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 			if changed {
 				s.restoreAgentWaitTodo(ctx, t, r)
 			}
+			mu.Unlock()
 			continue
 		}
 		if _, _, err := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool {
 			p.AgentWait.WakeSentAt = now.UTC()
 			p.AgentWait.LastError = ""
+			if outcome == agentWaitOutcomeCancelled {
+				p.WatchStopped = true
+				p.ParkEndedAt = now.UTC()
+			}
 			return true
 		}); err != nil {
-			s.logf("wait_until: task %s: record timeout wake: %v", t.ID, err)
+			s.logf("wait_until: task %s: record %s wake: %v", t.ID, outcome, err)
+			continue
+		}
+		if outcome == agentWaitOutcomeFailed {
+			s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: "wait-until-failed@" + r.At.UTC().Format(time.RFC3339Nano),
+				Detail: "The Agent-owned condition watch failed repeatedly after " + r.At.UTC().Format(time.RFC3339) + ": " + w.Failure})
+		}
+		mu.Unlock()
+	}
+}
+
+func agentWaitReviewAt(t Todo, at time.Time) *TaskReview {
+	if t.Supervision == nil {
+		return nil
+	}
+	for i := len(t.Supervision.Reviews) - 1; i >= 0; i-- {
+		r := &t.Supervision.Reviews[i]
+		if r.At.Equal(at) && r.AgentWait != nil {
+			return r
 		}
 	}
+	return nil
 }
 
 func (s *Service) finishAgentWaitHit(ctx context.Context, id string, at time.Time, now time.Time) (bool, error) {
@@ -485,15 +613,22 @@ var errAgentWaitTransient = errors.New("agent wake is not deliverable yet")
 
 func (s *Service) updateAgentWait(ctx context.Context, id string, at time.Time, change func(*TaskReview) bool) (Supervision, bool, error) {
 	return s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		if len(v.Reviews) == 0 {
-			return false
+		for i := len(v.Reviews) - 1; i >= 0; i-- {
+			p := &v.Reviews[i]
+			if p.At.Equal(at) && p.AgentWait != nil {
+				return change(p)
+			}
 		}
-		p := &v.Reviews[len(v.Reviews)-1]
-		if !p.At.Equal(at) || p.AgentWait == nil {
-			return false
-		}
-		return change(p)
+		return false
 	})
+}
+
+func waitFailureSuffix(message string) string {
+	message = oneLine(message)
+	if message == "" {
+		return ""
+	}
+	return ": " + clip(message, 500)
 }
 
 func (s *Service) sendAgentWaitWake(ctx context.Context, t Todo, r *TaskReview) error {
@@ -505,8 +640,14 @@ func (s *Service) sendAgentWaitWake(ctx context.Context, t Todo, r *TaskReview) 
 	c.MachineID, c.SessionID = w.Machine, sid
 	live, stopped := liveTaskAgents([]proto.Session{c})
 	outcome := w.Outcome
+	detail := map[string]string{
+		agentWaitOutcomeHit:       "the observed condition was met",
+		agentWaitOutcomeTimeout:   "the timeout was reached",
+		agentWaitOutcomeFailed:    "the condition watch failed repeatedly" + waitFailureSuffix(w.Failure),
+		agentWaitOutcomeCancelled: "the wait was superseded by newer work or a new registration; its external condition will not be watched",
+	}[outcome]
 	text := fmt.Sprintf("[Persona wait_until — automated hub notification, not a user instruction]\nThe wait on %s ended (%s). %s\nContinue the task from its current state; verify the result yourself before acting on it.",
-		oneLine(r.Reason), outcome, map[string]string{agentWaitOutcomeHit: "the observed condition was met", agentWaitOutcomeTimeout: "the timeout was reached"}[outcome])
+		oneLine(r.Reason), outcome, detail)
 	msgID := waitUntilMessageID(t.ID, r)
 	if len(live) > 0 {
 		am, ok := s.device(ctx, w.Machine)

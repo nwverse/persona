@@ -55,6 +55,25 @@ func TestWaitUntilDisabledAndCallerBound(t *testing.T) {
 	}
 }
 
+func TestWaitUntilResolvesWatchMachineAndDefaultsToCaller(t *testing.T) {
+	s, _, _ := newSupervisedService(t)
+	d := newFleetDevs()
+	d.add("cfg-box", "Dev Box")
+	d.add("other-box", "Other Box")
+	s.devs = d
+	ctx := context.Background()
+	for input, want := range map[string]string{"": "cfg-box", "cfg-box": "cfg-box", "Dev Box": "cfg-box"} {
+		got, err := s.resolveWaitMachine(ctx, "cfg-box", input)
+		if err != nil || got != want {
+			t.Fatalf("resolve %q = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	_, err := s.resolveWaitMachine(ctx, "cfg-box", "missing-box")
+	if err == nil || !strings.Contains(err.Error(), "cfg-box") || !strings.Contains(err.Error(), "Dev Box") {
+		t.Fatalf("unknown machine did not list usable values: %v", err)
+	}
+}
+
 func TestWaitUntilRejectsAmbiguousCondition(t *testing.T) {
 	s, _, _ := newSupervisedService(t)
 	enableWaitUntilForTest(t, s)
@@ -225,6 +244,86 @@ func TestAgentWaitCancelledByOtherWork(t *testing.T) {
 	p := got.Supervision.parking()
 	if p == nil || p.AgentWait.Outcome != agentWaitOutcomeCancelled || !p.WatchStopped {
 		t.Fatalf("cancelled park = %+v", p)
+	}
+}
+
+func TestAgentWaitExpiredBelowNewerReviewStillWakes(t *testing.T) {
+	s, f, task := newSupervisedService(t)
+	holdDigest(s)
+	enableWaitUntilForTest(t, s)
+	f.setSessions("box", reviewWorker(proto.StatusIdle))
+	if res := s.agentTool(context.Background(), "box", "s1", "wait_until", waitUntilTestArgs("1h")); res.IsError {
+		t.Fatal(resultText(res))
+	}
+	p := todoNow(s, task.ID).Supervision.parking()
+	if _, _, err := s.updateAgentWait(context.Background(), task.ID, p.At, func(r *TaskReview) bool {
+		r.Until = time.Now().Add(-time.Minute)
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+		v.State = reviewRework
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: reviewRework})
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if r := pendingAgentWaitReview(todoNow(s, task.ID), now); r == nil {
+		t.Fatal("expired wait below a newer review was not scan-selected")
+	}
+	s.sweepAgentWaits(context.Background(), now)
+	s.sweepAgentWaits(context.Background(), time.Now())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var timeout int
+	for _, a := range f.agentSent {
+		if text, _ := a["text"].(string); a["session_id"] == "s1" && strings.Contains(text, "ended (timeout)") {
+			timeout++
+		}
+	}
+	if timeout != 1 {
+		t.Fatalf("timeout wakes = %d, want 1", timeout)
+	}
+}
+
+func TestAgentWaitCancelledByOtherWorkStillWakesOriginalSession(t *testing.T) {
+	s, f, task := newSupervisedService(t)
+	holdDigest(s)
+	enableWaitUntilForTest(t, s)
+	f.setSessions("box", reviewWorker(proto.StatusIdle))
+	if res := s.agentTool(context.Background(), "box", "s1", "wait_until", waitUntilTestArgs("1h")); res.IsError {
+		t.Fatal(resultText(res))
+	}
+	before := todoNow(s, task.ID)
+	s.cancelAgentWaitOnWork(context.Background(), before)
+	// A newer turn/review can clear reviewParked before the cancellation notice is delivered.
+	if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+		v.State = reviewRework
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: reviewRework})
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepAgentWaits(context.Background(), time.Now())
+	f.mu.Lock()
+	var texts []string
+	for _, a := range f.agentSent {
+		if a["session_id"] == "s1" {
+			if text, _ := a["text"].(string); strings.Contains(text, "ended (cancelled)") {
+				texts = append(texts, text)
+			}
+		}
+	}
+	f.mu.Unlock()
+	if len(texts) != 1 || !strings.Contains(texts[0], "superseded by newer work") {
+		t.Fatalf("cancellation notices = %d: %v", len(texts), texts)
+	}
+	got := todoNow(s, task.ID)
+	r := got.Supervision.Reviews[len(got.Supervision.Reviews)-2]
+	if r.AgentWait.Outcome != agentWaitOutcomeCancelled || r.AgentWait.WakeSentAt.IsZero() {
+		t.Fatalf("cancelled wake not committed on older review: %+v", r.AgentWait)
 	}
 }
 
