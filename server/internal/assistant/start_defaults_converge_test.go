@@ -461,15 +461,14 @@ func TestStartDefaultsPreviewValidationLanguageFallbacks(t *testing.T) {
 	}
 }
 
-// Tier-resolution errors used by both resolveStart and preview keep their legacy English Error() text and expose the
-// same typed message in every client language.
+// Tier-resolution errors used by both resolveStart and preview expose a typed message in every client language.
 func TestTierModelResolutionErrorsLocalized(t *testing.T) {
 	for _, tc := range []struct {
 		name, tier, key, wantEN string
 		args                    i18n.Args
 		setup                   func(*testing.T, *Service)
 	}{
-		{name: "no active profile", tier: "quick", key: "assistant-model_profiles.err_no_active_profile", wantEN: "no model profile is in use: switch to one with model_profile_switch, or leave tier out", setup: func(t *testing.T, s *Service) {
+		{name: "unknown standalone role", tier: "typo", key: "assistant-model_profiles.err_live_role_not_found", wantEN: "No collaboration role uses typo. Available roles: daily, dev, fast, review, supervise, writing.", args: i18n.Args{"tier": i18n.Verbatim("typo"), "tiers": i18n.Verbatim("daily, dev, fast, review, supervise, writing")}, setup: func(t *testing.T, s *Service) {
 			if err := s.models().PutSetting(context.Background(), models.ModelProfileStateKey, models.ModelProfileState{}); err != nil {
 				t.Fatal(err)
 			}
@@ -477,7 +476,7 @@ func TestTierModelResolutionErrorsLocalized(t *testing.T) {
 		{name: "deleted active profile", tier: "quick", key: "assistant-model_profiles.err_active_profile_missing", wantEN: "the model profile in use (gone) no longer exists: switch to another with model_profile_switch, or leave tier out", args: i18n.Args{"profile": i18n.Verbatim("gone")}, setup: func(t *testing.T, s *Service) {
 			putTierProfiles(t, s, "gone", map[string]models.ModelTier{"quick": {Launcher: "claude"}}, nil)
 		}},
-		{name: "unknown tier", tier: "typo", key: "assistant-model_profiles.err_tier_not_found", wantEN: "the model profile in use (P) has no tier typo; its tiers: deep, plain, quick", args: i18n.Args{"profile": i18n.Verbatim("P"), "tier": i18n.Verbatim("typo"), "tiers": i18n.Verbatim("deep, plain, quick")}},
+		{name: "unknown tier", tier: "typo", key: "assistant-model_profiles.err_tier_not_found", wantEN: "the model profile in use (P) has no tier typo; its tiers: deep, plain, quick, supervise", args: i18n.Args{"profile": i18n.Verbatim("P"), "tier": i18n.Verbatim("typo"), "tiers": i18n.Verbatim("deep, plain, quick, supervise")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := defaultsHub(t)
@@ -844,7 +843,7 @@ func TestStartDefaultsPreviewCallerErrorsLocalized(t *testing.T) {
 			name, caller, key string
 			args              i18n.Args
 		}{
-			{name: "unknown tier", caller: `{"tier":"typo"}`, key: "assistant-model_profiles.err_tier_not_found", args: i18n.Args{"profile": i18n.Verbatim("P"), "tier": i18n.Verbatim("typo"), "tiers": i18n.Verbatim("deep, plain, quick")}},
+			{name: "unknown tier", caller: `{"tier":"typo"}`, key: "assistant-model_profiles.err_tier_not_found", args: i18n.Args{"profile": i18n.Verbatim("P"), "tier": i18n.Verbatim("typo"), "tiers": i18n.Verbatim("deep, plain, quick, supervise")}},
 			{name: "invalid model", caller: `{"model":"--bad"}`, key: "assistant-models.err_model_invalid", args: i18n.Args{"model": strconv.Quote("--bad")}},
 		} {
 			t.Run(string(lang)+"/"+tc.name, func(t *testing.T) {

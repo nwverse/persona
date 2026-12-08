@@ -135,10 +135,15 @@ func (c *Component) pickTierCandidateIn(ctx context.Context, p *ModelProfile, ac
 func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile, active bool, tier string, facts TierFacts) (TierPick, error) {
 	name, ok := p.LookupTier(tier)
 	if !ok {
-		return TierPick{}, i18n.ErrEnglish("assistant-model_profiles.err_tier_not_found", i18n.Args{
-			"profile": i18n.Verbatim(cmp.Or(p.Name, p.ID)), "tier": i18n.Verbatim(strings.TrimSpace(tier)),
+		args := i18n.Args{
+			"tier":  i18n.Verbatim(strings.TrimSpace(tier)),
 			"tiers": i18n.Verbatim(strings.Join(slices.Sorted(maps.Keys(p.Tiers)), ", ")),
-		})
+		}
+		if p.ID == "" {
+			return TierPick{}, i18n.ErrEnglish("assistant-model_profiles.err_live_role_not_found", args)
+		}
+		args["profile"] = i18n.Verbatim(cmp.Or(p.Name, p.ID))
+		return TierPick{}, i18n.ErrEnglish("assistant-model_profiles.err_tier_not_found", args)
 	}
 	t := p.Tiers[name]
 	configured := slices.Clone(s.ReprojectCandidates(ctx, t.List()))

@@ -34,8 +34,6 @@
   "err_tier_model_not_listed": "プロバイダー {launcher} はモデル {model} を提供していません。",
   "err_tier_models": "階層 {tier} に使用できるモデルがありません：{reasons}",
   "err_tier_description": "プリセット {tier} の説明は 1 行、{max} 文字以内にしてください。",
-  "tier_core": "このプロファイル作成時のメインチャットのモデル：中核の設計と実装、レビュー、難しい問題。",
-  "tier_dev": "このプロファイル作成時の新規 Agent のモデル：開発、調査、リサーチ。",
   "err_permission_mode": "{where} の権限モード {mode} は無効です。選択肢：{modes}。",
   "err_tier_candidates": "階層 {tier} の候補が {max} 個を超えています。",
   "err_tier_alias": "階層 {tier}：{alias} は別名にできません。階層名の形式で、ほかの階層の名前や別名と重ならないものにしてください。",
@@ -59,5 +57,6 @@
   "err_role_builtin": "バックグラウンド監督ロールの名前の変更や削除はできません。",
   "err_role_inherit": "継承に戻せるのはバックグラウンド監督ロールだけです。",
   "err_role_not_found": "そのハンドルを持つロールはありません。",
+  "err_live_role_not_found": "協力ロール {tier} が見つかりません。利用可能なロール：{tiers}。",
   "err_role_taken": "ハンドル {tier} は別のロールで使われています。"
 }
