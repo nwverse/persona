@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // daySpeakerUpload is a day recording with three long lines on the hour and coverage past that hour, so the recap
@@ -131,6 +133,25 @@ func TestRenderDayLinesWithAndWithoutSpeakers(t *testing.T) {
 	lines[0].Speaker, lines[0].Unsure = "s2", true
 	if got, want := renderDayLines(lines, start, goldenZone), "[7] 08:01 〔S2?〕 keep the original text"; got != want {
 		t.Fatalf("labelled day line = %q, want %q", got, want)
+	}
+}
+
+// The speaker-aware variants keep the existing output-language directive and render for every supported language.
+func TestDayRecapSpeakerPromptLanguages(t *testing.T) {
+	for _, tc := range []struct{ language, want string }{
+		{"English", "都用English写"},
+		{"日本語", "都用日本語写"},
+		{"", "都用中文写"},
+	} {
+		owner := prompts.KBOwner{Owner: "Owner", Language: tc.language, Speakers: true, MeSpeaker: "S2"}
+		for name, got := range map[string]string{
+			"chunk": prompts.RenderKBDayRecap(owner),
+			"merge": prompts.RenderKBDayRecapMerge(owner),
+		} {
+			if !strings.Contains(got, tc.want) || !strings.Contains(got, "〔S2〕是 Owner") {
+				t.Errorf("%s/%s: language or owner mapping missing:\n%s", name, tc.language, got)
+			}
+		}
 	}
 }
 
