@@ -30,6 +30,11 @@ func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid
 	if !s.larkAgentConversation(ctx, machine, sid) {
 		return false, nil
 	}
+	if s.larkAgentChannelOrigin(ctx, machine, sid) && !s.larkAgentOverrideSaved(ctx) {
+		// Before #25834 the unified channel kept an existing topic's own launcher/model while its override was empty.
+		// Do not make this new source follow assistant on every message merely because its purpose is now known.
+		return false, nil
+	}
 	binding, err := s.models().ResolveModel(ctx, models.PurposeLarkAgent)
 	if err != nil {
 		return false, err

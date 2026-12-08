@@ -85,6 +85,17 @@ func TestLarkxChannelNewConversationUsesLarkPurpose(t *testing.T) {
 		t.Fatalf("scheduled conversation purpose = %q, want assistant (task start uses schedule/task binding)", got)
 	}
 
+	// After clearing the override, an existing unified-channel topic returns to its pre-change behavior instead of
+	// having every send overwritten by the inherited assistant binding.
+	setModel(t, s, models.PurposeLarkAgent, ModelBinding{})
+	params = map[string]any{"session_id": sid, "text": "back to inherited behavior"}
+	if err := s.sendModel(ctx, "server", sid, params, s.lang(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if params["model"] == "kuka-next" || params["launcher"] == "lark-cheap" {
+		t.Fatalf("empty override still forced the Lark purpose on a later send: %+v", params)
+	}
+
 	// The main conversation itself keeps Main chat's purpose; this source never rewrites it.
 	if got := s.conversationModelPurpose(ctx, "server", "m1"); got != models.PurposeMain {
 		t.Fatalf("main purpose = %q, want %q", got, models.PurposeMain)
