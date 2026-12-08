@@ -38,7 +38,7 @@ func isFormerMain(cfg Settings, id string) bool {
 // under ledger v. Only the task's current supervisor (or a task leader's parent / legacy background) may review it;
 // main chat cannot review a task another conversation supervises.
 func (s *Service) canReviewLedger(ctx context.Context, self string, t Todo, v *Supervision) bool {
-	if self == "" || t.Origin == "" {
+	if self == "" || (t.Origin == "" && (v == nil || v.Supervisor == "")) {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -432,6 +432,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
 	var delivery *reviewDelivery
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
+		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID); err != nil {
+			return "", err
+		}
+	}
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
 		ctx = withFollowupWatchHints(ctx)
 		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Waits != nil && !withdraw {
@@ -442,6 +447,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			var err error
 			if modelLed {
 				err = taskapp.ModelLedReviewCriteriaError(t.Supervision.DoneWhen, note, a.Checks)
+			} else if !a.UserCheck {
+				err = completeGapReviewCriteriaError(t.Supervision.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 			} else {
 				err = taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, a.Checks)
 			}
@@ -697,6 +704,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if verdict == reviewAccepted && a.Outcome != outcomeCannot {
 				if modelLed {
 					criteriaErr = taskapp.ModelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
+				} else if !a.UserCheck {
+					criteriaErr = completeGapReviewCriteriaError(v.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 				} else {
 					criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, a.Checks)
 				}
@@ -905,7 +914,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if background { // it took no turn of t.Origin: the apps may draw this entry there as the only word of it
 		body.By = reviewByBackground
 	}
-	_, _ = s.appendFeed(ctx, t.Origin, feedReview, t.ID, body)
+	_, _ = s.appendFeed(ctx, cmp.Or(t.Origin, v.Supervisor), feedReview, t.ID, body)
 	if wasNeedsUser && !(verdict == reviewNeedsUser && priorReply != nil) {
 		// Supersede and clear any previous pending needs_user card across clients before posting any replacement card (#13112).
 		s.supersedeDecision(ctx, t.ID, supersededReason)
@@ -1614,7 +1623,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text}, nil); err != nil {
 			return err
 		}
-		_, err := s.appendFeed(ctx, t.Origin, feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
+		_, err := s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
 			"machine_id": c.MachineID, "session_id": c.SessionID}) // the run it told (#10465)
 		if err != nil && event != nil {
 			// The node already accepted this event; a feed failure cannot revoke delivery.
@@ -1664,7 +1673,7 @@ func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Se
 		return "", errors.New("its machine is offline")
 	}
 	reviewer, _ := ctx.Value(reworkReviewerKey{}).(resumeReview)
-	if err := s.resumeAllowed(ctx, t.Origin, am, c, "rework of this task", nil, reviewer); err != nil {
+	if err := s.resumeAllowed(ctx, cmp.Or(t.Origin, supervisorOf(t)), am, c, "rework of this task", nil, reviewer); err != nil {
 		return "", err
 	}
 	// Thread the deterministic idempotency key through session.start when the caller has one (the sentinel recovery
@@ -1674,7 +1683,7 @@ func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Se
 	if clientMsgID != "" {
 		params["client_msg_id"] = clientMsgID
 	}
-	return s.resumeAndSend(ctx, t.Origin, am, c, params, "rework of this task", text, "", nil)
+	return s.resumeAndSend(ctx, cmp.Or(t.Origin, supervisorOf(t)), am, c, params, "rework of this task", text, "", nil)
 }
 
 // ownerWaitError refuses accepting task id while its latest stretch of work stopped on a decision only the owner can

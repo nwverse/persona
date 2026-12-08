@@ -1154,9 +1154,7 @@ func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, s
 	for _, todo := range s.todosOf(context.Background(), "conv1") {
 		known[todo.ID] = true
 	}
-	f.mu.Lock()
-	f.failStart = startErr
-	f.mu.Unlock()
+	f.setFailStart(startErr)
 	raw, err := json.Marshal(briefTask(over))
 	if err != nil {
 		t.Fatal(err)
@@ -1185,9 +1183,7 @@ func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, s
 		}
 		return false
 	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	return found
 }
 
@@ -2244,4 +2240,36 @@ func pendingSuperviseSignal(s *Service, todoID, kind string) (superviseSignal, b
 	defer s.supervise.mu.Unlock()
 	g, ok := s.supervise.pending[todoID+"|"+kind]
 	return g, ok
+}
+
+// A supervised task waiting for review, after its agent stopped with lastText as its last reply. The done judge says
+// it finished, so the ledger is in pending_review.
+func guardedReviewTask(t *testing.T, lastText string) (*Service, *fakeHub, Todo) {
+	t.Helper()
+	s, f, todo := newSupervisedService(t)
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	agentTurn(s, f, proto.StatusDone, lastText, 0)
+	waitFor(t, "wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	return s, f, todo
+}
+
+func reviewRaw(t *testing.T, todoID string, fields map[string]any) json.RawMessage {
+	t.Helper()
+	args := map[string]any{"todo_id": todoID}
+	for k, v := range fields {
+		args[k] = v
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// metChecks are the task's two done_when criteria, each met with evidence, so a bare accept passes the criteria check.
+func metChecks() []ReviewCheck {
+	return []ReviewCheck{
+		{Criterion: "PR 合并到 master", Met: true, Evidence: "pull/901 merged"},
+		{Criterion: "浅色 / 深色截图贴进 PR", Met: true, Evidence: "both attached"},
+	}
 }

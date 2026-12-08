@@ -2769,7 +2769,9 @@ type cardNode struct {
 	err       error
 	screen    string
 	dialogRev *string
-	keysErr   error // what session.keys answers
+	owned     bool           // the node says the captured Codex approval belongs to its app-server
+	keysErr   error          // what session.keys answers
+	held      map[string]any // what session.screen says of a message the session holds (#25941)
 }
 
 func (c *cardNode) setScreen(s string) {
@@ -2798,7 +2800,7 @@ func newCardFleet(t *testing.T, store bool) (*fleetTest, *cardNode) {
 			if c.screen == "node-error" {
 				return nil, errNode
 			}
-			res := map[string]any{"text": c.screen}
+			res := map[string]any{"text": c.screen, "codex_approval_owned": c.owned, "held": c.held}
 			if c.dialogRev != nil {
 				if *c.dialogRev != "" {
 					res["dialog_rev"] = *c.dialogRev
@@ -5174,4 +5176,35 @@ func itemReads(f *fakeHub) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.itemReads
+}
+
+// taskLedger is every todo as stored (the user's own included: todosOf leaves them out) and every item of these
+// conversations' feeds, for a before and after that a send must leave alone.
+func taskLedger(t *testing.T, s *Service, convs ...string) string {
+	t.Helper()
+	s.todos.mu.RLock()
+	todos := make([]Todo, 0, len(s.todos.todos))
+	for _, td := range s.todos.todos {
+		copy := copyTodoLocked(td)
+		if copy.Supervision != nil {
+			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
+			copy.Supervision.FollowedUpAt = nil
+		}
+		todos = append(todos, copy)
+	}
+	s.todos.mu.RUnlock()
+	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	feeds := map[string][]FeedItem{}
+	for _, c := range convs {
+		items, _, err := s.feed(t.Context(), c, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feeds[c] = items
+	}
+	b, err := json.Marshal(map[string]any{"todos": todos, "feeds": feeds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

@@ -7,7 +7,7 @@ import { t } from "../../i18n";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { reset } from "../../lib/store";
+import { applyCompleteSessions, reset } from "../../lib/store";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
   resetTasksRailCollapsedForTest,
@@ -402,6 +402,90 @@ describe("TasksBasicPage", () => {
     await flush();
     expect(location.pathname).toBe("/tasks/todo_created");
     expect(new Set(taskManagers)).toEqual(new Set([target]));
+  });
+
+  // The search (#25604): on the managers with `q` once typing pauses where the roster says they search; on the loaded
+  // titles, saying so, on an older hub or when the hub refuses it, until the words are cleared.
+  it.each([
+    { name: "searches on the managers", search: true, refuse: false },
+    { name: "searches the loaded titles on an older hub", search: false, refuse: false },
+    { name: "falls back to the loaded titles when the hub refuses the search", search: true, refuse: true },
+  ])("$name", async ({ search, refuse }) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true, tasks_search_v1: search }],
+    };
+    setRoster(roster);
+    const queries: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url === "/api/v1/managers") return json(roster);
+        if (!url.startsWith("/api/v1/tasks")) return json({});
+        const q = new URL(url, "http://hub").searchParams.get("q") ?? "";
+        queries.push(q);
+        if (q && refuse) return json({ code: "task_search_unavailable", error: "can't search" }, 409);
+        if (q === "release") {
+          return json({ tasks: [{ id: "todo_notes", manager: "assistant", title: "Tidy up", phase: "idle", updated_at: "2026-12-01T10:00:00Z" }], counts: { open: 2, closed: 0, needs_you: 0 } });
+        }
+        if (q) return json({ tasks: [], counts: { open: 2, closed: 0, needs_you: 0 } });
+        return json({
+          tasks: [
+            { id: "todo_release", manager: "assistant", title: "Release checklist", phase: "idle", updated_at: "2026-12-01T11:00:00Z" },
+            { id: "todo_other", manager: "assistant", title: "Other work", phase: "idle", updated_at: "2026-12-01T09:00:00Z" },
+          ],
+          counts: { open: 2, closed: 0, needs_you: 0 },
+        });
+      }),
+    );
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const input = host.querySelector<HTMLInputElement>(`input[placeholder="${t("tasks-core.search_placeholder")}"]`)!;
+    const type = (value: string) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    type("release");
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    const rows = () => [...host.querySelectorAll("[data-task-row]")].map((el) => el.getAttribute("data-task-row"));
+    const loadedOnly = () => host.querySelector('[data-testid="tasks-search-loaded-only"]');
+    if (search && !refuse) {
+      // The managers' answer: a notes match the loaded titles could not find; the counts stay whole.
+      expect(queries).toEqual(["", "release"]);
+      expect(rows()).toEqual(["todo_notes"]);
+      expect(loadedOnly()).toBeNull();
+    } else {
+      // A refused search reads the whole list again (a revalidation of the page shown), as the iPhone does.
+      expect(queries).toEqual(search ? ["", "release", ""] : [""]);
+      expect(rows()).toEqual(["todo_release"]);
+      expect(loadedOnly()?.textContent).toBe(t("tasks-core.search_loaded_only", { count: 2 }));
+    }
+    type("kyoto");
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    const empty = host.querySelector('[data-testid="tasks-list-empty"]')!;
+    expect(empty.textContent).toContain(t("tasks-core.search_none_title", { query: "kyoto" }));
+    const filterLabel = t("tasks-core.filter_active");
+    expect(empty.textContent).toContain(
+      search && !refuse
+        ? t("tasks-core.search_none_hub", { filter: filterLabel })
+        : t("tasks-core.search_none_loaded", { filter: filterLabel, count: 2 }),
+    );
+    // A refused search stays on the loaded rows: no second request with q.
+    if (refuse) expect(queries.filter(Boolean)).toEqual(["release"]);
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-search-clear"]')!.click());
+    await flush();
+    expect(input.value).toBe("");
+    expect(rows()).toEqual(["todo_release", "todo_other"]);
+    vi.useRealTimers();
   });
 
   it("shows calm kernel-off state when backend returns 409 tasks_contracts_unavailable", async () => {
@@ -2466,5 +2550,105 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     const doneBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
     expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
+  });
+
+  it("folds finished unreleased sessions under past sessions with Ended pill instead of Active", async () => {
+    applyCompleteSessions([
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_running",
+        title: "Running worker",
+        cwd: "/repo",
+        status: "working",
+        state: "working",
+      },
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_asking",
+        title: "Asking worker",
+        cwd: "/repo",
+        status: "blocked",
+        state: "needs_you",
+      },
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_finished",
+        title: "Finished worker",
+        cwd: "/repo",
+        status: "done",
+        state: "idle",
+      },
+    ]);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/timeline")) return json({ events: [] });
+      if (url.endsWith("/repositories") || url.includes("/external-bindings") || url.includes("/assistant")) {
+        return json({ repositories: [], bindings: [], communications: [] });
+      }
+      return json({
+        ...makeRichDetail({
+          id: "todo_agent_states",
+          title: "Check agent status split",
+          agents: [
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_running",
+              linked_at: "2026-12-01T09:00:00Z",
+              title: "Running worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_asking",
+              linked_at: "2026-12-01T08:30:00Z",
+              title: "Asking worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_finished",
+              linked_at: "2026-12-01T08:00:00Z",
+              title: "Finished worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_released",
+              linked_at: "2026-12-01T07:00:00Z",
+              released_at: "2026-12-01T07:30:00Z",
+              title: "Released worker",
+              agent: "codex",
+            },
+          ],
+        }),
+        links: [],
+        gates: [],
+      });
+    });
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_states" manager="team-mgr" />));
+    await flush();
+
+    const activeRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-active-list"] [data-testid="task-agent-row"]')];
+    expect(activeRows).toHaveLength(2);
+    expect(activeRows[0].textContent).toContain("Running worker");
+    expect(activeRows[0].textContent).toContain(t("tasks-core.agent_active"));
+    expect(activeRows[1].textContent).toContain("Asking worker");
+    expect(activeRows[1].textContent).toContain(t("tasks-core.phase_needs_you"));
+
+    const toggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
+    expect(toggle.textContent).toContain("2");
+    act(() => toggle.click());
+    await flush();
+
+    const historyRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-history-list"] [data-testid="task-agent-row"]')];
+    expect(historyRows).toHaveLength(2);
+    expect(historyRows[0].textContent).toContain("Finished worker");
+    expect(historyRows[0].textContent).toContain(t("tasks-core.agent_ended"));
+    expect(historyRows[1].textContent).toContain("Released worker");
+    expect(historyRows[1].textContent).toContain(t("tasks-core.agent_released"));
   });
 });

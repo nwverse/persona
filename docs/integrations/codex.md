@@ -182,9 +182,11 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
   - The thread's turn on the app-server counts over herdr's state: a pane herdr calls done / idle / unknown is listed Working while the app-server runs a turn in it,
     from the reply to `turn/start` on (#4865, `docs/protocol/agent-states.md`, "Codex").
   - Thinking effort can be changed on the phone (permission mode cannot); see "Thinking effort" below.
-  - Computer answers first: `serverRequest/resolved` removes the card (`interaction.dismiss`); a later phone answer does nothing. Phone answers first: the TUI prompt closes.
+  - Computer answers first: `serverRequest/resolved` removes the card (`interaction.dismiss`); a later phone answer does nothing. Phone answers first: the app-server settles the request.
     Simultaneous answers: app-server accepts only the first, and runs the command only once. Observers never auto-answer (`codex_remote_asks.go`).
-  - Disable the terminal route for these panes: do not inspect their screens for approvals or recognize blocking questions from their rollout. One question must not produce two cards or two answers.
+  - On a shared pane, the root TUI can display a child's approval, and it can keep drawing it after the app-server has settled it.
+    The node identifies app-server approval overlays in screen-card reads, and the hub withdraws their screen copies.
+    Independent terminal dialogs such as folder trust and Hooks Review still use their existing screen-card behavior.
 - **Panes that cannot join**: launches with `-c` / `--profile` and similar arguments (0.163 runs in its own process rather than the daemon in this case), already-running non-daemon sessions, 0.153 (auto-connects only
   if the socket already exists), and TRAE CLI retain the terminal route.
 - **Daemon restart, disconnect, or version change**: disconnect clears join state, and these panes immediately fall back to the terminal route (screen cards, typing), with existing cards removed. The TUI displays
@@ -658,6 +660,20 @@ Code: `node/archive.go` (`session.archive` / `session.unarchive`), `assistant/ag
 
 ## Questions and approvals (structured cards)
 
+The node follows native asynchronous questions in the thread's rollout across writer changes.
+The session list, card lookup and native receipts honor the same working-directory rules. A directory
+change takes effect for cached desktop questions and live terminal panes before the next list refresh.
+A partial inventory or an unreadable rollout keeps the same question pending and temporarily disables answering.
+Once the user submits, the hub stores the selection before sending. The node reports each native answer or
+withdrawal by thread, call, occurrence and question index, including answers delivered together or after the
+delivery timeout. The hub reconciles those reports without resending an uncertain submission. A submitted
+question leaves the owner's actionable count immediately. A Codex hook trust review remains in its original terminal.
+
+When the owner interrupts a turn to deliver an already queued selection, the hub records that authorization
+with the original selection. A native `turn_aborted` can precede the actual answer. The hub keeps waiting for
+the matching indices across transport timeouts and restarts. A subsequent ordinary user message supersedes
+the question. An interrupted delivery is never replayed during recovery.
+
 Compatible terminal nodes let the manager accept one asynchronous question answer per occurrence (#18265). The
 manager holds it when the node cannot safely deliver. During an active terminal turn, a recognized native queued-question
 pane can receive an answer without interrupting the turn (#19397). The node opens it with Shift+Left only from an
@@ -666,6 +682,7 @@ the selected choice before submitting. Unknown layouts, multiple open questions 
 fallback. The node checks the current question and waits for the matching answer envelope in the rollout before reporting delivery.
 For joined app-server threads, a capable node sends the answer through `turn/steer` against the observed active turn,
 without `thread/queue/add`, terminal keys, a new turn, or interruption. It still requires the exact reply envelope receipt.
+Desktop async questions also wait for a matching reply in the original conversation. A running desktop thread can accept the answer through its observed app-server turn. With only the desktop start or queue route available, Persona retains the selection until idle and checks that the same question is still open before sending. The terminal picker may render inline code in the question. Persona compares its visible wording and verifies each option in order.
 The card stays visible during this wait. Only a refusal before typing is retried. An uncertain submission requires
 checking the conversation or terminal. The queue lives in the manager process. The manager projects the accepted-at time and the node's preflight wait
 reason. Web displays the reason and elapsed seconds. Its explicit **Interrupt and deliver** action signals the existing
