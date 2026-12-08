@@ -3,22 +3,25 @@ import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markd
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import type { PluggableList } from "unified";
-import { clickLink, linkHref, linkRoute, prefetchLink } from "../lib/links";
+import { clickLink, linkHref, linkRoute, prefetchLink, type LinkRoute } from "../lib/links";
 import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef } from "../lib/files";
-import { useLinkManager } from "../lib/manager-choice";
+import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
+import { useStore } from "../lib/store";
+import { useReviewSourceContext } from "./review-source-context";
 import remarkMath from "remark-math";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
 import { t } from "../i18n";
-import { Icon } from "./icons";
+import { Icon, type IconName } from "./icons";
 import { lazyPage } from "../lib/lazy-page";
+import { lazyOverlay } from "../views/LazyOverlay";
 import { ExternalImage } from "./ExternalImage";
 import { outwardPlace } from "./outward-place";
 import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES } from "./AssistantCard";
-import { MachinePathLink, rehypePathLinks, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, openPathRef, pathHref, prefixGlyph, rehypePathLinks, textPaths, writtenText } from "./PathLinks";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
 import { splitChunks } from "./stream/chunks";
@@ -33,6 +36,7 @@ import { createWordFadeState, rememberShown, remainingMs, shownBefore, type Word
 import { cachedMarkdown, markdownCache, markdownKey } from "./markdown-cache";
 import { MarkdownFileLinks, MarkdownOverride } from "./markdown-context";
 import { MarkdownText } from "./markdown-text";
+import "./markdown-links.css";
 import "./stream/stream.css";
 import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
 import { CodeTerminal, isShellLanguage } from "./code-terminal";
@@ -359,6 +363,13 @@ export function sharePreviewUrl(url: string): string {
   return "";
 }
 
+const ENTITY_GLYPHS: Partial<Record<LinkRoute["kind"], IconName>> = {
+  task: "todo",
+  agent: "agent",
+  conversation: "chat",
+  doc: "file",
+};
+
 // A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
@@ -385,21 +396,157 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
       </a>
     );
   }
-  const title = textOf(children).trim();
-  if (mid && href && resolveRef(cwd ?? "", href)) {
-    return <MachinePathLink mid={mid} cwd={cwd} path={href} line={line ?? linkLine(href)} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
+  const sourceCtx = useReviewSourceContext();
+  const activeAssistantSid = sourceCtx.assistant ? sourceCtx.sid : undefined;
+  const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
+  const targetLine = line ?? (path && href ? linkLine(href) : undefined);
+  if (path && mid && !readOnly && MD_LINK_PATH.test(path)) {
+    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
   }
+  if (mid && href && resolveRef(cwd ?? "", href)) {
+    return <MachinePathLink mid={mid} cwd={cwd} path={href} line={targetLine} sid={activeAssistantSid} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
+  }
+  const route = href ? linkRoute(href) : undefined;
+  const glyph = route && ENTITY_GLYPHS[route.kind];
+  const label = typeof children === "string" ? children.trim() : undefined;
+  const link = { href, hover, glyph, manager, children };
+  if (route?.kind === "task" && route.id.startsWith("todo_") && label &&
+      (label === route.id || label === href || label === `/todos/${route.id}`)) {
+    return <CachedTodoLink {...link} id={route.id} manager={route.manager ?? manager} />;
+  }
+  return <InlineLink {...link} />;
+}
+
+type InlineLinkProps = {
+  href?: string;
+  hover?: string;
+  glyph?: IconName;
+  manager?: string;
+  children?: React.ReactNode;
+};
+
+// A bare to-do label can follow a cached row even after the surrounding Markdown tree has been kept.
+function CachedTodoLink({ id, manager, ...link }: InlineLinkProps & { id: string }) {
+  const title = useStore((s) => s.todos.find((todo) => todo.id === id && (!manager || sameManager(todo.manager, manager)))?.title?.trim());
+  return <InlineLink {...link} manager={manager} hover={title ? id : link.hover}>{title || link.children}</InlineLink>;
+}
+
+function InlineLink({ href, hover, glyph, manager, children }: InlineLinkProps) {
+  const title = textOf(children).trim();
   return (
     <a
       href={href ? linkHref(href) : undefined}
       title={hover}
+      className={glyph ? "entity-link" : undefined}
       target="_blank"
       rel="noreferrer noopener"
       onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
       onPointerEnter={() => prefetchLink(href, manager)}
     >
-      {children}
+      {glyph ? prefixGlyph(children, <Icon name={glyph} className="path-link-glyph" />) : children}
     </a>
+  );
+}
+
+const MD_LINK_PATH = /[^/\\]\.(?:md|markdown|mdx|mkd)$/i;
+export const MarkdownReviewPopover = lazyOverlay(() => import("./MarkdownReviewPopover").then((m) => m.MarkdownReviewPopover));
+
+function MarkdownReviewLink({
+  mid,
+  cwd,
+  path,
+  targetLine,
+  hover,
+  detected,
+  sourceSession,
+  children,
+}: {
+  mid: string;
+  cwd?: string;
+  path: string;
+  targetLine?: number;
+  hover?: string;
+  detected?: boolean;
+  sourceSession?: string;
+  children?: React.ReactNode;
+}) {
+  const [pop, setPop] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const anchorRef = useRef<HTMLAnchorElement>(null);
+  const timer = useRef(0);
+  const touchRef = useRef(false);
+
+  const open = () => {
+    clearTimeout(timer.current);
+    setMounted(true);
+    setPop(true);
+  };
+  const closeSoon = () => {
+    clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setPop(false), 150);
+  };
+  const closeNow = () => {
+    clearTimeout(timer.current);
+    setPop(false);
+  };
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  return (
+    <>
+      <a
+        ref={anchorRef}
+        href={pathHref(mid, cwd, path, targetLine)}
+        title={pop ? undefined : hover}
+        aria-label={detected ? hover : undefined}
+        className={detected ? "path-link" : undefined}
+        data-path={path}
+        target="_blank"
+        rel="noreferrer noopener"
+        onPointerDown={(e) => {
+          if (e.pointerType === "touch") touchRef.current = true;
+          closeNow();
+        }}
+        onClick={(e) => {
+          closeNow();
+          openPathRef(e, mid, cwd, path, targetLine, undefined, sourceSession);
+        }}
+        onPointerEnter={(e) => {
+          if (e.pointerType !== "touch") open();
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType !== "touch") closeSoon();
+        }}
+        onFocus={() => {
+          if (touchRef.current) {
+            touchRef.current = false;
+            return;
+          }
+          open();
+        }}
+        onBlur={(e) => {
+          if (e.relatedTarget instanceof Element && e.relatedTarget.closest("[data-markdown-review-popover]")) return;
+          closeSoon();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") closeNow();
+        }}
+      >
+        {children}
+      </a>
+      {mounted && (
+        <MarkdownReviewPopover
+          open={pop}
+          anchorRef={anchorRef}
+          mid={mid}
+          cwd={cwd}
+          path={path}
+          sourceSession={sourceSession}
+          onKeepOpen={open}
+          onLeaveSoon={closeSoon}
+          onClose={closeNow}
+        />
+      )}
+    </>
   );
 }
 

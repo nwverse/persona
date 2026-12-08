@@ -139,12 +139,13 @@ type Node struct {
 	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
 	usageMap usageMapState
 
-	home         string
-	sessionScope *nodeSessionScope
-	dir          string // ~/.persona
-	exe          string // this program's file, links followed: what an update replaces ("" in tests: bin)
-	bin          string // the spelling of this program handed to the processes it starts (selfprogram.go)
-	uid          string // the computer's own id (machineuid.go); empty when it could not be read or made
+	home          string
+	listHomeAlias listHomeAlias
+	sessionScope  *nodeSessionScope
+	dir           string // ~/.persona
+	exe           string // this program's file, links followed: what an update replaces ("" in tests: bin)
+	bin           string // the spelling of this program handed to the processes it starts (selfprogram.go)
+	uid           string // the computer's own id (machineuid.go); empty when it could not be read or made
 
 	// signingOnce caches the darwin code-signing probe behind node.info (#21415); signingProbe is a test seam.
 	signingOnce   sync.Once
@@ -243,7 +244,7 @@ type Node struct {
 	agyCleared      map[string]map[string]bool   // pane -> previous conversations excluded after session.clear
 	hostAgyRaw      map[string]map[string]string // host kind -> pane -> pre-enrichment host-reported agy conversation
 	agyRoots        agyRootsState                // agy data directories besides the default (agyroots.go)
-	agyTitles       *agyTitleBook                // agy's own conversation titles, as last read (agytitle.go)
+	agyTitles       map[string]*agyTitleBook     // metadata path -> agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
 	pumping bool
 	// waiting: watches of sessions with no transcript yet (watchFor), so session.unwatch finds them (#5389).
@@ -840,6 +841,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			case <-reaped:
 			case <-time.After(reaperStopWait()):
 			}
+			n.ownerLineReport().stop()
 		}()
 	}
 	go n.meterUsage(ctx, n.stateReady)
@@ -2875,9 +2877,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		ctx = context.WithValue(ctx, sendTraceKey{}, opts.ClientMsgID)
 		ctx = withSupervisionDelivery(ctx, p.MessageSource)
-		ctx, waits := withComputerWait(ctx)    // claudebg.go: an outside Claude took it behind a dialog
-		ctx, queued := withSendQueued(ctx)     // codex_desktop_queue.go: it waits behind the turn under way
-		ctx, compacted := withCompactNote(ctx) // compact_before_send.go: compacted first, or held for it (#11137)
+		ctx = withRelayFrom(ctx, opts.RelayFrom) // claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox
+		ctx, waits := withComputerWait(ctx)      // claudebg.go: an outside Claude took it behind a dialog
+		ctx, queued := withSendQueued(ctx)       // codex_desktop_queue.go: it waits behind the turn under way
+		ctx, compacted := withCompactNote(ctx)   // compact_before_send.go: compacted first, or held for it (#11137)
 		var owner *ownerDelivery
 		if opts.OwnerInput && ownerInputExact(params) {
 			ctx, owner = withOwnerDelivery(ctx) // ccplugin.go: which way the owner's message went in
