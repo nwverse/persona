@@ -28,7 +28,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
   ["persona", { category: "automation" }, [
     "inbox-twin", "routines", "watches", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
-    "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-naming", "task-trust",
+    "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust",
     "agents", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "delivery-gate", "orchestration-policy", "claude-interactive", "main-auto-rotate", "triage", "triage-decide",
     "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
@@ -39,7 +39,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
   ["persona", { category: "modules", subpage: "voice-meetings" }, ["meetings", "meeting-reminders", "voice-dictation", "recordings"]],
   ["persona", { category: "memory" }, ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"]],
-  ["persona", { category: "repositories" }, ["repositories"]],
+  ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults"]],
   ["persona", { category: "skills" }, ["skills"]],
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
@@ -140,7 +140,7 @@ describe("Settings v2 search destinations", () => {
     const directions = SEARCH_INDEX.find(({ anchor }) => anchor === "direction-notes")!;
     verifyResult(directions, { category: "modules", subpage: "task-workspace" }, false, true);
 
-    for (const anchor of ["workspace-preference", "workspace-naming"]) {
+    for (const anchor of ["workspace-preference", "workspace-cleanup-retention", "workspace-naming"]) {
       const entry = SEARCH_INDEX.find((item) => item.anchor === anchor)!;
       verifyResult(entry, { category: "automation" }, false, false);
       verifyResult(entry, { category: "automation" }, false, true);
