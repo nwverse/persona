@@ -408,6 +408,7 @@ The authenticated WS `hello.features` lists server capabilities. Trusted `/healt
   - `todo_images` only while every manager whose to-dos `GET /api/v1/todos` merges is connected and names it in its `manager.hello` capabilities, the same way (#11084): `POST /api/v1/todos` persists images and serves their private bytes. The Web shows the image picker only with it, because an older manager would ignore the additive field and create an image-less to-do. The flag does not gate reading existing metadata or bytes, which remain available on capable managers.
   - `tasks_contracts_v1` signals that the default manager and every other connected manager offer the Core Task wire contract when the hub creates the hello (#19908). Use the manager roster to negotiate with an explicit target or set of targets.
   - `tasks_write_routes_v1` signals that the default manager and every other connected manager offer the Core Task command routes (#19908). Check the target manager's roster entry before sending a command.
+  - `tasks_search_v1` signals that the default manager and every other connected manager filter `GET /api/v1/tasks` by `q`, the words in a task's title or notes, before paging (#24893). Without it clients search only the rows they have loaded and say so; a read with `q` that would ask a manager without it gets `409 task_search_unavailable`.
   - The assistant's cards, always listed since #5509 (an older hub lists them only with its `assistant.persona_view` / `assistant.html_views` switches on): `assistant_views` (declarative actions carry `expected_version`, live cards, and the APIs registered by in-body cards are available), `assistant_html_bridge` (`…/html-actions` is available; whether a client runs HTML still depends on its own security sign-off, and it does not run JS based on this flag). See the card APIs in the REST table and [assistant-views.md](../assistant/assistant-views.md).
   - `preview_origin` only when `preview.domain` is validly configured in `hub.json` (an extension's report cannot add it; #17857): `POST /api/v1/machines/{mid}/preview/grant` issues a short-lived one-time redemption URL on an isolated wildcard preview origin `https://<label>.<preview.domain>[:port]` that proxies HTTP and WebSocket (HMR) over the existing `port.dial` + `streams.Mux` tunnel ([preview.md](../web/preview.md) "Isolated preview origin"). Without it web clients use the headless browser stream (`GET …/preview/connect`).
   - `sandbox_origin` only when `sandbox.origin` is validly configured in `hub.json` (cross-origin HTTPS with no credentials, path, query, or fragment; an extension's report cannot add it): advertises the optional isolated sandbox origin (`hello.sandbox_origin`) for Lane 2C non-sensitive HTML/MCP views ([assistant-views.md](../assistant/assistant-views.md) "Context sensitivity, sandbox origin, and MCP `ui://`"). Zero-config single-domain hubs omit both the feature and `hello.sandbox_origin`.
@@ -1222,46 +1223,38 @@ and Branch to new chat forks one.
 
 ## Assistant side chats (`assistant_aside`)
 
-An assistant chat (the main chat, a direction's lead, an ordinary chat) can have a **side chat** too: a question asked
-beside it without interrupting it. Unlike an Agent's side chat (above), an assistant side chat is **read-only**: the
-chat it is opened from may supervise tasks, and a second copy of it with every tool would be a second conductor (it
-would supervise what it starts, send to Agents and leads, and raise its own cards). Its one write path is the owner's:
-the clients bring one of its replies into the parent chat's composer, where the owner reads it and sends it.
+Assistant side questions may explicitly relay a concise handover to their recorded source with `conversation_send` and `wake: true`, on user request or when the source clearly needs to take over. The relay preserves the side sender and wakes the source through the ordinary conversation relay flow. Other side messages stay private to the side; the existing Send to main chat button remains available.
 
-- **Request.** `POST /api/v1/assistant/conversations/{id}/aside` with `{"text": "<question>", "lang"?, "client_msg_id"?,
-  "machine_id"?}` → `{"session_id": "<the side>", "send_error"?}`. `{id}` is the chat's public id. `text` is required
-  (`400 aside_text_required`), at most 32000 characters (`400 aside_text_too_long`). Refused with `409 aside_unsupported`:
-  a chat this manager does not list as an assistant chat, archived, in a space (health), a guest's or a meeting's room,
-  an Inbox handling chat, a scheduled task's own chat, the background supervisor, a side chat itself, a chat run by a
-  runtime (Antigravity and the others; a later change), and any chat on a computer whose node did not announce
-  `assistant_aside_v1` (never a plain branch instead). A full device's credential only.
-- **How it is made** (`server/internal/assistant/aside.go`, `server/internal/node/assistant_aside.go`). The manager notes
-  the side's origin first (`aside`, `origin_ref` the chat's public id) under an id it chooses, then asks the node
-  (`assistant.aside`). A Claude Code chat is copied as Branch copies it (`/fork`), under that id: the whole conversation
-  when it is idle, and up to its last finished turn when it is answering (the copy is bounded by the transcript's size when
-  it starts and ends at the last turn's close; the parent's file is only read). The question then goes in as the copy's
-  first message. A Codex chat, which has no fork, is told as a read-only record (the engine-switch handoff's builder) in the
-  first message of a new chat on the same launcher, which the node then links (`assistant.aside_link`). The question goes
-  behind one `<persona-context kind="context" title="Side chat">` block (`prompts/assistant/aside.md`) telling the model it
-  is a read-only side chat, not the conversation, and how the owner brings a reply back.
-- **Read-only, enforced by the manager.** Every model entry point (`mcp.call`, the assistant's tool calls) refuses a side
-  chat every Persona tool outside a closed read list (`server/internal/assistant/aside_policy.go`: the knowledge base's,
-  Agents', conversations', to-dos' and repositories' reads, the phone's reads, and extension tools registered read-only).
-  A tool added later is refused until it is put on the list. The origin comes from the node's attestation on each call
-  (`origin: "aside"`), the side's tool set (`tool_set: "aside"` on `mcp.tools`), or the manager's book; a recorded side
-  is never taken for an ordinary chat, and an unreadable book refuses the call. `mcp.tools` lists only what may be called.
-  A side chat never supervises (`liveSideSupervisor`), takes no `conversation_send`, is not in `conversations_list`, and
-  its finished turns are not pushed.
-- **On the node.** A Claude side gets `--tools Bash,Read,Glob,Grep,WebFetch,WebSearch,ToolSearch` and
-  `--strict-mcp-config` with only Persona's server: no Write, Edit, subagents or `SendMessage`. The shell stays, for
-  read-only commands; the Persona command line from it is the side's own MCP identity, so its writes are refused as
-  above, and `personad ask`, `notify`, `decision raise` / `withdraw` and the direction writes are refused to a caller the
-  node finds inside a side's process. A Codex side's turns run in a read-only sandbox with no network and approval
-  `never`. The side gets none of its chat's roles: no supervision instructions, not main, not following the main chat's
-  model setting.
-- **Where it shows.** The node records `side_of` and names the chat as the side's `parent_agent_id`, so the managers fold
-  it under its chat as a side (`folded_as: "side"`; an assistant side folds only under an assistant chat, an Agent side only
-  under an Agent). The clients show it in the chat's Side sessions panel, marked read-only, never in Recent or the sidebar.
+An assistant chat (main, a direction lead or an ordinary chat) can have a **side chat** without interrupting its turn
+or adding side messages to its history. The side inherits the source's model, permission mode and tools. Its prompt
+requests reading, searching and answering by default; an explicit user request in the side may authorize an action
+within the existing permissions. Dispatched tasks and Agent answers use the source conversation's authority.
+
+- **Request.** `POST /api/v1/assistant/conversations/{id}/aside` accepts `text`, optional `lang`, `client_msg_id` and
+  `machine_id`, and returns `session_id` plus an optional `send_error`. The source id is public. Text is required
+  (`400 aside_text_required`) and limited to 32000 characters (`400 aside_text_too_long`). A full device is required.
+  Unsupported or archived chats, guests, meeting rooms, Inbox handling chats, scheduled-task chats, background
+  supervisors, nested sides and unsupported runtime engines return `409 aside_unsupported`. The node must announce
+  `assistant_aside_v1`. Space conversations may open sides.
+- **Creation.** The manager records `origin: aside` and `origin_ref` before requesting `assistant.aside`. Claude copies
+  the completed transcript under the manager's chosen id; a running source contributes only completed turns. Codex
+  uses a new conversation with a source record. The node's response includes optional `cwd`, `permission_mode`,
+  `effort` and `config_dir` alongside `launcher` and `model`, preserving the source's execution settings. The manager
+  links a new Codex id through `assistant.aside_link`. See `server/internal/assistant/aside.go` and
+  `server/internal/node/assistant_aside.go`.
+- **Authority.** `server/internal/assistant/aside_policy.go` resolves the manager-recorded source for tool discovery
+  and execution, including the source's tool visibility restrictions. Its origin is re-attested on sends. Discovery's
+  `tool_set: aside` identifies a side whose new id may not yet be registered; it no longer selects a read-only tool
+  catalog. Missing source registration or an unreadable origin book refuses the call until recovery. Exact live
+  permission proofs remain bound to their tool name and arguments when attributed to the source.
+- **Node execution.** Claude sides use ordinary assistant built-ins and configured MCP servers. Codex sides inherit
+  ordinary approval and sandbox settings for the selected permission mode. Scripts use the same permission flow as
+  the source. A side is never main, gets no independent supervision policy and does not follow future main-model picks.
+- **History and presentation.** The node saves `side_of` and the source's `parent_agent_id`; the side folds under its
+  assistant source as `folded_as: side`. It appears in the source's side panel with a read-only-by-default label.
+  Its questions, tool calls and answers stay separate. Dispatched work produces ordinary task cards and supervision
+  notices in the source. `conversation_send` cannot target a side, lists omit sides, and side replies are not pushed.
+  **Send to main chat** inserts a selected reply into the source's composer for the owner to send.
 
 ## Model providers and per-purpose configuration
 
@@ -2710,8 +2703,8 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | PUT | `/api/v1/assistant/dispatch-policy` | Replace the dispatch policy with `{"dispatch_policy":{…}}`; empty `rules` clears it (`{"rules":[]}`). A full-credential write may omit `expires_at`; an extension write must name an `expires_at` no more than one hour ahead (a past or later one is 400), so a stopped or uninstalled extension leaves nothing in force. An unknown class or action, a repeated class, an empty `deny` or an over-long `message` is 400; read-only devices are 403. The same field may be written with `PUT /api/v1/assistant` (full credentials, expiry optional). Full credentials, or an extension token granted `assistant.dispatch_policy`; see "Dispatch policy" below |
 | GET / PUT | `/api/v1/assistant/dispatch-guard` | The explicit-target dispatch guard: `{"dispatch_guard":{"enabled","expires_at"?,"targets":[{"machine_id","session_id","deny"}]}}`, where `deny` may contain only `task_plan`, `agent_start`, `conversation_new` and `conversation_send`. Empty `targets` clears it; `enabled:false` or an expired policy is inert. Full credentials, or an extension token granted `dispatch.guard`. An extension-written enabled policy must expire within one hour; read-only devices and unscoped extensions are 403. See "Explicit dispatch guard" below |
 | GET | `/api/v1/assistant/worker-presets?machine=<id>` | The Agent presets (the active model profile's tiers) a task can start with on that computer: `{"presets":[{"name","launcher","model"?,"effort"?,"speed"?,"description"?,"unavailable"?}]}`, only those whose launcher the machine has; `unavailable` says its latest health check fails right now (for example a usage limit), and an absent check leaves it false. Full credentials, or an extension token granted `assistant.start_defaults`; read-only, it carries no credentials. Unknown machine 404 |
-| GET | `/api/v1/assistant/start-defaults` | The start-defaults policy: `{"start_defaults":{"rules":[{"applies_when":{"supervisor"?,"role"?,"readonly"?},"then":{"candidates"?,"effort"?,"ultracode"?,"agy_mode"?,"goal"?,"plan_first"?}}],"expires_at"?,"by"?}}`, with each candidate `{"name","priority"?,"weight"?}`; with no policy in force `{"start_defaults":{"rules":[]}}`. The pre-convergence names `when` and `presets` are answered too, carrying the same values, so an older reader keeps the rules and candidates it understands; it does not know `priority` and drops it on re-encode, so a prioritized policy comes back from an older reader with every priority 0 (#11719). Full credentials, or an extension token granted `assistant.start_defaults`. See "Start defaults" below |
-| PUT | `/api/v1/assistant/start-defaults` | Replace it with `{"start_defaults":{…}}`; empty `rules` clears it. A full-credential write may omit `expires_at`; an extension write must name one no more than one hour ahead (a past or later one is 400). The old names `when` and `presets` are accepted on every decode, stored policies included; naming both generations with different values is 400, with the same values it reads back as one. An unknown field, class, role, effort, `agy_mode` (`boost`/`goal`/`teamwork`) or goal source, a rule whose `then` names nothing, more than 16 rules or candidates, a candidate name over 64 characters or containing NUL, a weight outside 0–1000, a priority outside 0–1000 or more distinct supervisor classes than exist is 400; `applies_when.supervisor` is stored as its distinct classes, so a repeated class is accepted and deduped rather than rejected. Candidate names are trimmed of surrounding whitespace before validation and storage, so the dual-name read remains writable under the same body limit. Read-only devices are 403. `by` is set by the manager (the extension's id, or `owner`), never taken from the body. See "Start defaults" below |
+| GET | `/api/v1/assistant/start-defaults` | The start-defaults policy: `{"start_defaults":{"rules":[{"applies_when":{"supervisor"?,"role"?,"readonly"?,"directions"?,"projects"?},"then":{"candidates"?,"effort"?,"ultracode"?,"agy_mode"?,"goal"?,"plan_first"?}}],"expires_at"?,"by"?}}`, with each candidate `{"name","priority"?,"weight"?}`; with no policy in force `{"start_defaults":{"rules":[]}}`. The pre-convergence names `when` and `presets` are answered too, carrying the same values, so an older reader keeps the rules and candidates it understands; it does not know `priority` and drops it on re-encode, so a prioritized policy comes back from an older reader with every priority 0 (#11719). Full credentials, or an extension token granted `assistant.start_defaults`. See "Start defaults" below |
+| PUT | `/api/v1/assistant/start-defaults` | Replace it with `{"start_defaults":{…}}`; empty `rules` clears it. A full-credential write may omit `expires_at`; an extension write must name one no more than one hour ahead (a past or later one is 400). The old names `when` and `presets` are accepted on every decode, stored policies included; naming both generations with different values is 400, with the same values it reads back as one. An unknown field, class, role, effort, `agy_mode` (`boost`/`goal`/`teamwork`) or goal source, a rule whose `then` names nothing, more than 16 rules, candidates, directions or projects, a duplicate or invalid `directions`/`projects` identifier (1–128 bytes of letters, digits or `-_.:`), a candidate name over 64 characters or containing NUL, a weight outside 0–1000, a priority outside 0–1000 or more distinct supervisor classes than exist is 400; `applies_when.supervisor` is stored as its distinct classes, so a repeated class is accepted and deduped rather than rejected. Candidate names are trimmed of surrounding whitespace before validation and storage, so the dual-name read remains writable under the same body limit. Read-only devices are 403. `by` is set by the manager (the extension's id, or `owner`), never taken from the body. See "Start defaults" below |
 | POST | `/api/v1/assistant/start-defaults/preview` | Read-only: what a policy would do for a task, decided by the same matching, goal and candidate selection a real start uses. Body `{"task":{"machine","role"?,"readonly"?,"supervisor"?,"done_when"?,"origin"?,"guest"?,"workload"?,"permission"?,"work_mode"?},"caller"?{"launcher"?,"model"?,"tier"?,"effort"?,"ultracode"?,"agy_mode"?},"start_defaults"?{…}}`; `task.role` omitted means `worker` as a real start reads it, and `start_defaults` is a draft policy to evaluate instead of the one in force, only decoded and validated (as the owner's write, but with no `expires_at` required), never stored — an empty `rules` draft previews the no-policy start and does not clear the stored policy. The illustrative start goes through the same read-only resolve → machine fit → speed validation as a real plan edit, including explicit-hidden launcher metadata and machine fallback, never a free-form agent input. Deterministic resolve/fit refusals are 400 (coded refusals keep their code and data); operational store/configuration read failures are 500. Answer `{"matched","rule_index"?,"applies_when"?,"by"?,"usable"?[{"name","priority","weight","launcher","agent"}],"passed_over"?[{"name","reason"}],"sample"?,"sample_agent"?,"preset_blocked_by_caller"?,"effort"?,"ultracode"?,"agy_mode"?,"agy_mode_ignored_reason"?,"goal"?,"goal_by_default"?,"plan_first"?,"caller_wins"?["effort","ultracode","agy_mode"],"candidates_error"?}`: `usable` is the winning priority group's candidates with the agent each one's launcher runs, `sample` one illustrative weighted pick and `sample_agent` the agent that pick resolves to (not a promise of a later start's roll), `caller_wins` only the fields the caller's own values keep the policy from filling where the rule actually offers them on that agent. `effort` and `ultracode` appear only when the resolved agent is `claude`; `ultracode` only when the rule turns it on (a rule's `false` is never applied, so it is not shown); `agy_mode` appears only when the resolved agent is `agy` and the rule passes the safety guardrails (`origin:inbox`, guest, and no auto-`teamwork` on read-only/lightweight tasks), otherwise `agy_mode_ignored_reason` says why; `caller.effort` is checked against the fitted agent's vocabulary (Codex includes `minimal` and `ultra`; a launcher whose agent the hub cannot tell takes any Claude Code or Codex level, the node checking it at start); `goal` follows `startGoalSource` (absent with no `done_when`, `goal_by_default: true` for a new Codex start no rule names a goal for unless `defaultGoalRefusedOn` already excludes that launcher, and `goal: "off"` suppressing even that). Nothing is written: no policy change, no task or plan, no Agent start, no admission claim, no note on any task. Full credentials, or an extension token granted `assistant.start_defaults`; a missing `task.machine` 400, unknown machine 404, unknown field or invalid draft 400 |
 | GET | `/api/v1/assistant/directions/tree` | The direction tree (#4352) every client's sidebar, To-dos grouping and Agents grouping read: `{"directions":[{"id","name","external"?,"machine_id"?,"session_id"?,"secretary"?,"counts":{"working","needs_you","stuck","review","planned"},"running","tasks":[{"id","title","state","agents":[{"machine_id","session_id","title","agent","state","children"?}]}],"sessions"?[{"machine_id","session_id","title","source","at","state"}]}]}`. Current directions in the order `GET /api/v1/assistant/leaders` lists them, then the secretary group last (`secretary: true`, `id` the main conversation's, `name` `""`, always present). An outside direction has `external: true` and optionally its complete coding-Agent target; those fields add no task aggregation or supervision. `tasks` are the open to-dos (the To-dos page's open count) whose supervisor is that direction; the main conversation's, no supervisor's, an ended or unknown conversation's go to the secretary group; a worker of a task leader is not listed or counted, its Agents are `children` of the leader's Agent. `state` is `needs_you`, `review`, `planned` (no Agent has worked on it yet, #5846; `counts.planned` absent or 0 from an older hub), `stuck` or `working` (first match), tasks listed needs_you, review, stuck, working, planned, newest activity first; `counts` counts the listed tasks per state. `running` (#6626, always sent): an Agent of the direction's listed tasks, or one under it, has a `working` session, whatever the task's state — the one rule for a direction row's spinner on every client (a client reading a tree without it, from an older hub, uses `counts.working > 0`). An Agent's `state` is its session's as on session rows (`""`: not found); `children` are the Agents it spawned, its workers' Agents, its current snapshot of in-session sub-agents (nested under their reported launchers, `session_id` `"<parent>@<id>"`, `title` the description, `state` `working` or `idle`) and its Codex sub-agent sessions still going. `sessions` (#11391) is additive and omitted when empty: the sessions placed in the direction as `GET /api/v1/assistant/directions/{id}` places them whose computer is connected and lists them `working` or `needs_you`, never a direction's own leader. Quiet sessions, and those whose computer is offline or gone or whose list is not known or lacks them, remain available on the single-direction read. A session the tree lists under a task (an Agent, one under it, its sub-agent sessions) is not repeated here (#11458); in particular, an owner's own unsupervised to-do stays with its Agent in the secretary group even when that Agent also appears in a direction's read. Filings do not change `counts`, `running` or `tasks`. Answered by the default manager alone (not merged over managers like `GET /api/v1/todos`). Full devices only (the hub refuses an answer-only device and an extension, as for the single-direction read); to-dos not loaded 503; an older hub 404 (clients keep the flat direction rows). Rules: `docs/assistant/unified-entry.md` "The direction tree" |
 | GET | `/api/v1/assistant/organization/snapshot` | The owner-only, read-only organization runtime snapshot (#11774): one owner → main → direction → worker → subagent tree with one `generated_at`, owner-local `day` and `time_zone`, open to-dos, machine and direction concurrency, dated actual-model observations and complete or explicitly incomplete current-P0 paths. Full credentials only; no extension scope. See "Organization runtime snapshot (#11774)" |
@@ -2819,7 +2812,9 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | GET / PUT | `/api/v1/machines/{mid}/codex-settings` | Allow-listed Codex settings (a few top-level entries of this machine's `~/.codex/config.toml`): GET → `{"settings":[{key, title, detail, type, options?, default, value}]}`; PUT `{"key","value"}`, same as `claude-settings` |
 | GET / PUT | `/api/v1/machines/{mid}/grok-settings` | Allow-listed Grok CLI settings (#8353) in this machine's `$GROK_HOME/config.toml` (default `~/.grok/config.toml`): `models.default`, `models.default_reasoning_effort`, `ui.permission_mode` (`default`, `ask`, `auto`, `always-approve`), `ui.yolo`, `ui.compact_mode`. Same shape as `codex-settings`; keys are `table.key`, written in their TOML table (created when missing) with every other line, table and comment kept. Unknown keys and values outside an enum are refused; a machine without the file returns the defaults. An older node answers an error, which the web shows in place of the rows |
 | GET | `/api/v1/machines/{mid}/claude-dirs` | This machine's Claude Code config directories and block rules: `{"dirs":[{"path","default"?,"blocked"?,"blocked_by"?,"source","running","sessions"?}],"blocked":[…],"home","live"}` (`docs/integrations/claude-integration.md` ("Blocking configuration directories")) |
-| PUT | `/api/v1/machines/{mid}/claude-dirs/blocked` | Replace the block rules wholesale `{"blocked":["~/.automation/*", …]}` (paths or globs starting with `/` or `~/`, otherwise 400); returns the same state as GET |
+| PUT | `/api/v1/machines/{mid}/claude-dirs/blocked` | Replace the block rules wholesale `{"blocked":["~/.automation/*", …]}` (paths or globs starting with `/`, `~/` or `*`, otherwise 400); returns the same state as GET |
+| GET | `/api/v1/machines/{mid}/codex-dirs` | This machine's Codex home directories (`CODEX_HOME`) and block rules (#24650): `{"dirs":[{"path","default"?,"blocked"?,"blocked_by"?,"source","running","sessions"?}],"blocked":[…],"home","live"}`. Full credentials only |
+| PUT | `/api/v1/machines/{mid}/codex-dirs/blocked` | Replace the blocked `CODEX_HOME` rules wholesale `{"blocked":["~/multica_workspaces_*/**/codex-home", …]}` (paths or globs starting with `/`, `~/` or `*`, supporting recursive `**` segments, otherwise 400). Prunes matching homes and servers from `codex_inventory/<mid>`, pushes `node.configure` (`codex_dirs_blocked` and pruned `codex`), and returns the same state as GET. The machine's default `~/.codex` / `legacy_home` is never blocked. Full credentials only |
 | GET / PUT | `/api/v1/machines/{mid}/claude-live-replies` | **Settings › Claude Code › Live replies** (#1309): whether the Claude sessions Persona starts on this machine load the live replies plugin (the `MessageDisplay` hook; their replies reach the apps as `delta` while Claude writes them, and the computer's terminal shows a reply a few lines at a time). PUT `{"on":bool}` → 200 `{"on"}`; GET also returns `{"on"}`. Stored per machine in the hub's settings table (key `claude_live_replies/<machine id>`); on when never set; works while offline, and a PUT sends `node.configure {"claude_live_replies", "claude_dirs"}` right away (`claude_dirs` so the node keeps its directories). Reaches the sessions started after it; a running one changes when Claude restarts. Missing `on` 400; an older hub 404, and clients hide the switch (`docs/integrations/claude-integration.md` "Live replies (MessageDisplay)") |
 | GET | `/api/v1/interactions/history?machine_id=&session_id=&limit=&since=&before=&before_id=&kind=` | `{"interactions":[{"interaction","status","resolution","resolved_at","reanswerable","ended_by","answered_via"}],"next_before","next_before_id"}`, newest first (`ended_by` and `answered_via`: "Who answered a card"). With `since`, `before` or `kind` it pages back by time (the cursor is set while a page is full); `reanswerable` marks an answer the assistant gave that the user may still change. An extension's token is never shown private or health-space cards, card field values, or the answering device's id and name (`docs/extensions/extensions.md` "Question history") |
 | GET | `/api/v1/interactions` | `{"interactions":[Interaction]}` (pending) |
@@ -2964,6 +2959,13 @@ members, takes the earliest `next_boundary`, and keeps `zone` only when every ma
 contributing board lacks `due`, the merged board omits it. An older manager omits `due`; clients then keep the status
 sections and do not offer the due grouping.
 
+**Personal To-dos (#24893).** `GET /api/v1/modules/personal-todos/items` carries `due` in the same shape and by the
+same rule for its active items (not done, and not set aside for Someday past now): `todo_ids` are the items' IDs in
+the list. The module computes it in the owner's time zone (`server/internal/modules/personal-todos/due.go`); the
+board's buckets and the module's pass the same cases (`spec/fixtures/due-groups/cases.json`). The module has no list
+cache, so a read at `next_boundary` sees the moved buckets. A module from before it omits `due`, and clients keep the
+plain list.
+
 ### Moving work between computers (#18021)
 
 A manager that returns `machine_handoffs: true` from `GET /api/v1/assistant` accepts an owner-only
@@ -3078,9 +3080,12 @@ below (rules and behaviour: `docs/assistant/assistant.md` "Start defaults"). It 
 - `applies_when`: every field optional, an empty one matches anything. `supervisor` takes the dispatch policy's classes
   (`main`, `leader`, `background_supervisor`, `scheduled`, `other`) for the conversation that follows the task up,
   stored as its distinct classes (a repeated class is accepted and deduped, so an accepted policy always fits the
-  write body limit on its dual-name read); `role` is `worker` or `leader`; `readonly` true or false. `when` is the
-  same field's pre-convergence name (#11719): writes accept either, reads answer both with the same value, and a body
-  that names both must make them agree.
+  write body limit on its dual-name read); `role` is `worker` or `leader`; `readonly` true or false; `directions`
+  matches the task's authoritative direction ID (at most 16 distinct identifiers, 1–128 bytes each); `projects`
+  matches the task's authoritative KB project slug (explicit task/to-do project, else its direction's bound project;
+  at most 16 distinct identifiers, 1–128 bytes each, never inferred from titles or working directories) (#24057).
+  `when` is the same field's pre-convergence name (#11719): writes accept either, reads answer both with the same
+  value, and a body that names both must make them agree.
 - `then`: every field optional. `candidates` are Agent presets (the active model profile's tiers, see
   `GET /api/v1/assistant/worker-presets`): the highest `priority` with at least one usable candidate wins, and within
   it the first usable one, or one of them by `weight` when weights differ. An omitted `priority` is 0, so a list that
@@ -3108,7 +3113,8 @@ below (rules and behaviour: `docs/assistant/assistant.md` "Start defaults"). It 
   whatever a rule filled in the task in `TaskPlan` keeps its own value, never the policy's (its `why` names a preset the
   policy picked).
 - `POST /api/v1/assistant/start-defaults/preview` answers what a policy would do for a task without doing any of it:
-  the rule that fits (an omitted `task.role` is `worker`), the winning priority group's usable candidates and why the
+  the rule that fits (an omitted `task.role` is `worker`; optional `task.direction` and `task.project` supply explicit
+  direction/project facts without probing stored direction bindings), the winning priority group's usable candidates and why the
   rest were passed over (each with the agent its own launcher runs), the extras, and which of them the caller's own
   values win where the rule actually offers them. The effective agent is resolved from the caller's launcher or tier,
   the sampled candidate's launcher, or the agent.new default — never a free-form input — and goal, effort and
@@ -6440,7 +6446,8 @@ Both fields are omitted when either value is unknown, while the manager is offli
 
 A manager's roster entry carries `tasks_contracts_v1: true` when its current connection names the contract and
 read-route capabilities and reports `tasks_kernel: true`. It also carries `tasks_write_routes_v1: true` when that
-connection names the write-route capability. Older, offline and opted-out managers omit the respective fields.
+connection names the write-route capability, and `tasks_search_v1: true` when its Task list takes `q`.
+Older, offline and opted-out managers omit the respective fields.
 Commands use the target entry. Merged Core Task reads require the read contract on each participating entry.
 Re-read the roster on the `managers` event, including when an opt-in changes. See
 `docs/assistant/todos.md` "Core Task write API" for the command contracts.
@@ -6490,7 +6497,8 @@ The roster records `host`, `machine_uid` (the host's `~/.persona/machine-uid` wh
 `capabilities` (at most 32 names) are stable names of what the manager supports, never renamed or reused. `conversation_topics`: the manager persists logical-conversation review boards, answers their four routes and emits versioned invalidations; the hub advertises the feature only for the connected default manager. `config.own`: it reads its own sections of the configuration from its `manager.json` (`docs/operations/config.md` ("manager.json")). For a manager without it, the hub logs once that it runs on its built-in defaults (the answer no longer carries them), and `GET /api/v1/managers` marks it `needs_update` while it is online. `http_body_stream`: it takes `http.request_streamed` (a large request body on a relay stream of its own, "Forwarding App requests" below); a manager without it gets every body inside `http.request`. `assistant_start_service_tier`: the manager forwards a new conversation's optional native `service_tier` to the node for acknowledgment before its first turn (#6240); the hub advertises the same feature only while the default manager names it and rejects an explicit tier sent to a manager that does not. `mcp_wait_v1`: it accepts and emits `mcp.wait` through `devices.notify` for explicitly opted-in MCP calls; the hub sends hub-mediated approval updates only to a manager whose current connection names it.
 
 A manager names `tasks_contracts_v1` in `manager.hello.capabilities` when it supports the Core Task wire contract.
-It names `tasks_read_routes_v1` and `tasks_write_routes_v1` when it serves the respective HTTP routes.
+It names `tasks_read_routes_v1` and `tasks_write_routes_v1` when it serves the respective HTTP routes, and
+`tasks_search_v1` when its `GET /api/v1/tasks` takes `q`.
 It sends its effective setting as `tasks_kernel: true` in `manager.snapshot` when the Task Kernel is on. Omission in a
 later snapshot clears the flag for that connection. A new connection needs its own snapshot before the hub publishes it.
 
@@ -8382,13 +8390,13 @@ the devices layer's settings beside each other (`claude_dirs_blocked/<machine id
 the second keeps the name it had when hiding was its only action), and use one pattern syntax and matcher
 (`proto.DirPatternMatchedBy`). They differ in what they do:
 
-| | Blocked Claude config directories | Agent folder rules |
-| --- | --- | --- |
-| Matches | a Claude Code `CLAUDE_CONFIG_DIR` | a session's working directory (`cwd`), any runtime |
-| Effect | the node does not scan it; its sessions are never collected | `action: "block"`: the node does not collect the sessions (below); `"hide"`: sessions stay collected and recorded, the manager leaves them out of Agents and the assistant's view |
-| Switch | delete the rule | each rule has `enabled`; off keeps the rule and does nothing |
-| HTTP | `GET /api/v1/machines/{mid}/claude-dirs`, `PUT …/claude-dirs/blocked {"blocked": [...]}` | `GET /api/v1/machines/{mid}/agent-dirs/hidden`, `PUT …/agent-dirs/hidden {"rules": [...]}` |
-| `persona_settings` | `agents.blocked_claude_dirs` get / add / remove | `agents.hidden_dirs` get / add / remove |
+| | Blocked Claude config directories | Blocked Codex home directories (#24650) | Agent folder rules |
+| --- | --- | --- | --- |
+| Matches | a Claude Code `CLAUDE_CONFIG_DIR` | a Codex `CODEX_HOME` (never the default `~/.codex` / `legacy_home`) | a session's working directory (`cwd`), any runtime |
+| Effect | the node does not scan it; its sessions are never collected | the node does not discover, remember, hook (`hooks.json`), scan with `sqlite3`, or list sessions from it; the hub prunes matching homes and servers from `codex_inventory/<mid>` | `action: "block"`: the node does not collect the sessions (below); `"hide"`: sessions stay collected and recorded, the manager leaves them out of Agents and the assistant's view |
+| Switch | delete the rule | delete the rule | each rule has `enabled`; off keeps the rule and does nothing |
+| HTTP | `GET /api/v1/machines/{mid}/claude-dirs`, `PUT …/claude-dirs/blocked {"blocked": [...]}` | `GET /api/v1/machines/{mid}/codex-dirs`, `PUT …/codex-dirs/blocked {"blocked": [...]}` | `GET /api/v1/machines/{mid}/agent-dirs/hidden`, `PUT …/agent-dirs/hidden {"rules": [...]}` |
+| `persona_settings` | `agents.blocked_claude_dirs` get / add / remove | `agents.blocked_codex_dirs` get / add / remove | `agents.hidden_dirs` get / add / remove |
 
 `GET /api/v1/machines/{mid}/agent-dirs/hidden` returns `{rules: [{pattern, enabled, action}], home?}` (`home` is the
 computer's home for showing `~`, absent before its node first said). `PUT` replaces the computer's whole list and
@@ -9012,3 +9020,9 @@ The node's `launchers.check` optionally accepts `refresh_quota: true`, forwarded
 ## Criterion evidence
 
 Criterion artifacts and their server-projected observations are defined in `schema/wire/criterion-evidence.schema.json`. Criteria are read-only evidence; whole-task Accept and verification feedback use their existing task routes. The manager does not publish `todo_criterion_review` or `POST /api/v1/todos/{id}/criteria/review` as a current capability. Older peers may retain decoding compatibility for historical criterion review fields, but must not offer per-criterion decisions based on a capability this hub no longer announces.
+
+### Promoting a side question (#24882)
+
+An owner may explicitly turn an idle side question into an ordinary conversation. Agent clients post `{"promote_side":true}` to the existing session fork endpoint. The hub relays the distinct `session.side_promote` node method; an old node refuses that method and never interprets promotion as a fork. Assistant clients post to `POST /api/v1/assistant/conversations/{id}/aside/promote`, which requires a full device and calls `assistant.aside_promote`. The response is `{"session_id":"<same conversation id>"}`. Promotion preserves the transcript, clears the node's side-parent link and records a durable retry marker. A working or blocked side is refused with `conversation_busy`. An Assistant's idle process is retired before its origin changes to `user`; the manager persists the ordinary origin before acknowledging. Until explicit promotion, existing read-only Assistant aside policy is unchanged.
+
+The existing node-state settings persist `side_of` and the monotonic `side_promoted` marker, without a schema migration. Loading state restores saved membership after an early process observation; a stored or fresh promotion cannot be reattached by stale writes. Assistant list decoration can also recover pre-upgrade side membership from its manager-recorded `origin_ref`.
