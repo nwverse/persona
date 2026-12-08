@@ -2007,6 +2007,8 @@ nonisolated struct APIClient: Sendable {
         var supervisionBatchMinutes: Int?
         var supervisionTodoIntervalMinutes: Int?
         var supervisionDedupWindowMinutes: Int?
+        /// Opt-in: non-forbidden command watches need no reviewer/owner card; nil from an older hub.
+        var parkWatchAutoApprove: Bool?
         /// Suggest the next message after replies in open chats (#4696). Off by default; nil from a hub without the
         /// setting, which hides the switch.
         var nextSuggestions: Bool?
@@ -2095,6 +2097,7 @@ nonisolated struct APIClient: Sendable {
             case mainSupervisesOwnTasks = "main_supervises_own_tasks", backgroundSupervisor = "background_supervisor"
             case supervisionDigestEnabled = "supervision_digest_enabled", supervisionBatchMinutes = "supervision_batch_minutes"
             case supervisionTodoIntervalMinutes = "supervision_todo_interval_minutes", supervisionDedupWindowMinutes = "supervision_dedup_window_minutes"
+            case parkWatchAutoApprove = "park_watch_auto_approve"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case meetingTranscriptionReady = "meeting_transcription_ready"
@@ -2267,6 +2270,7 @@ nonisolated struct APIClient: Sendable {
         var supervisionBatchMinutes: Int?
         var supervisionTodoIntervalMinutes: Int?
         var supervisionDedupWindowMinutes: Int?
+        var parkWatchAutoApprove: Bool?
         /// Hub transcription's settings (phase 5); `[]` clears the glossary. `meeting_transcription_ready` is read-only.
         var meetingTranscriptionDefault: String?
         var meetingGlossary: [String]?
@@ -2316,6 +2320,7 @@ nonisolated struct APIClient: Sendable {
             case mainBackgroundFolded = "main_background_folded", mainSupervisesOwnTasks = "main_supervises_own_tasks"
             case supervisionDigestEnabled = "supervision_digest_enabled", supervisionBatchMinutes = "supervision_batch_minutes"
             case supervisionTodoIntervalMinutes = "supervision_todo_interval_minutes", supervisionDedupWindowMinutes = "supervision_dedup_window_minutes"
+            case parkWatchAutoApprove = "park_watch_auto_approve"
             case recentTaskChats = "recent_task_chats", conversationOrder = "conversation_order"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"

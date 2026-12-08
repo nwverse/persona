@@ -1086,6 +1086,18 @@ internal class AssistantSettingsState(
         )
     }
 
+    suspend fun setParkWatchAutoApprove(on: Boolean): Boolean {
+        val config = state.value.config ?: return false
+        val was = config.parkWatchAutoApprove ?: return false
+        if (was == on) return false
+        return updateGovernanceConfig(
+            optimistic = { it.copy(parkWatchAutoApprove = on) },
+            rollback = { it.copy(parkWatchAutoApprove = was) },
+            update = AssistantConfigUpdate(parkWatchAutoApprove = on),
+            verify = { it.parkWatchAutoApprove == null || it.parkWatchAutoApprove == on },
+        )
+    }
+
     suspend fun setFoldRoutineRelayReplies(on: Boolean): Boolean {
         val config = state.value.config ?: return false
         val was = config.foldRoutineRelayReplies ?: return false

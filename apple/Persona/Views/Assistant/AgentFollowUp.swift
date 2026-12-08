@@ -39,6 +39,7 @@ import SwiftUI
         case digestBatch(Int)
         case digestTodoInterval(Int)
         case digestDedupWindow(Int)
+        case parkWatchAutoApprove(Bool)
         case agentTasks(Bool)
         case closeEndedTerminals(Bool)
         case herdrTerminalReclaim(Bool)
@@ -49,7 +50,7 @@ import SwiftUI
         case namingMax(Int)
         case namingInterval(Int)
 
-        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
+        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, parkWatchAutoApprove, agentTasks, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
 
         var field: Field {
             switch self {
@@ -62,6 +63,7 @@ import SwiftUI
             case .digestBatch: .digestBatch
             case .digestTodoInterval: .digestTodoInterval
             case .digestDedupWindow: .digestDedupWindow
+            case .parkWatchAutoApprove: .parkWatchAutoApprove
             case .agentTasks: .agentTasks
             case .closeEndedTerminals: .closeEndedTerminals
             case .herdrTerminalReclaim: .herdrTerminalReclaim
@@ -89,6 +91,7 @@ import SwiftUI
             case .digestBatch(let n): b.supervisionBatchMinutes = n
             case .digestTodoInterval(let n): b.supervisionTodoIntervalMinutes = n
             case .digestDedupWindow(let n): b.supervisionDedupWindowMinutes = n
+            case .parkWatchAutoApprove(let on): b.parkWatchAutoApprove = on
             case .agentTasks(let on): b.agentTasks = on
             case .closeEndedTerminals(let on): b.closeEndedTerminals = on
             case .herdrTerminalReclaim(let on): b.herdrTerminalReclaim = on
@@ -113,6 +116,7 @@ import SwiftUI
             case .digestBatch(let n): s.supervisionBatchMinutes = n
             case .digestTodoInterval(let n): s.supervisionTodoIntervalMinutes = n
             case .digestDedupWindow(let n): s.supervisionDedupWindowMinutes = n
+            case .parkWatchAutoApprove(let on): s.parkWatchAutoApprove = on
             case .agentTasks(let on): s.agentTasks = on
             case .closeEndedTerminals(let on): s.closeEndedTerminals = on
             case .herdrTerminalReclaim(let on): s.herdrTerminalReclaim = on
@@ -138,6 +142,7 @@ import SwiftUI
         case .digestBatch: if let v = source.supervisionBatchMinutes { target.supervisionBatchMinutes = v }
         case .digestTodoInterval: if let v = source.supervisionTodoIntervalMinutes { target.supervisionTodoIntervalMinutes = v }
         case .digestDedupWindow: if let v = source.supervisionDedupWindowMinutes { target.supervisionDedupWindowMinutes = v }
+        case .parkWatchAutoApprove: if let v = source.parkWatchAutoApprove { target.parkWatchAutoApprove = v }
         case .agentTasks: if let v = source.agentTasks { target.agentTasks = v }
         case .closeEndedTerminals: if let v = source.closeEndedTerminals { target.closeEndedTerminals = v }
         case .herdrTerminalReclaim: if let v = source.herdrTerminalReclaim { target.herdrTerminalReclaim = v }
@@ -214,7 +219,7 @@ import SwiftUI
     static func offered(_ s: APIClient.AssistantState?) -> Bool {
         guard let s else { return false }
         return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || !(s.orchestrationPolicy ?? "").isEmpty || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
-            || s.supervisionDigestEnabled != nil || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
+            || s.supervisionDigestEnabled != nil || s.parkWatchAutoApprove != nil || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
     }
 
     func load() async {
@@ -608,6 +613,7 @@ struct AgentFollowUpView: View {
                 orchestrationSection(s)
                 followUpSection(s)
                 digestSection(s)
+                parkWatchSection(s)
                 tidyingSection(s)
                 terminalsSection(s)
                 if page.namesShown { namesSection(s) }
@@ -761,6 +767,20 @@ struct AgentFollowUpView: View {
                 Text("Routine reminders [Agent Follow-Up]")
             } footer: {
                 Text("Off by default. Only routine progress waits for one combined message. Completed work, acceptance, settled Agent replies, parked-time reminders, decisions, failures and uncertain urgency still wake the supervisor at once. Times are whole minutes from 0 to 1440.")
+            }
+        }
+    }
+
+    @ViewBuilder private func parkWatchSection(_ s: APIClient.AssistantState) -> some View {
+        if let on = s.parkWatchAutoApprove {
+            Section {
+                SettingsSwitchRow(title: String(localized: "Approve Command Watches Without Asking"), symbol: Theme.Icon.supervised, titleLines: 2,
+                                  accessibilityID: "assistant-park-watch-auto-approve", isOn: binding(on) { .parkWatchAutoApprove($0) })
+                    .disabled(page.saving.contains(.parkWatchAutoApprove))
+            } header: {
+                Text("Command watches [Agent Follow-Up]")
+            } footer: {
+                Text("Off by default. When on, permitted watch commands run without review or approval cards. Forbidden credential reads, destructive or privileged operations, redirection and shell pipelines stay refused. Applies to new and restored watches.")
             }
         }
     }

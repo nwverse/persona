@@ -37,7 +37,7 @@ beforeEach(async () => {
   stored = {
     manager: "assistant", notes: "", agent_tasks: false,
     main_supervises_own_tasks: false, auto_supervision_mode: "all", auto_supervision_messages: true,
-    supervision_triage: false, delivery_gate: "merged", orchestration_policy: "guided", claude_interactive: false,
+    supervision_triage: false, park_watch_auto_approve: false, delivery_gate: "merged", orchestration_policy: "guided", claude_interactive: false,
     cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24, work_guide: true,
   };
   writes = [];
@@ -79,7 +79,7 @@ describe("Settings › Assistant › Advanced automation", () => {
     expect(card.className).toContain("bg-surface");
     expect(row("cache-keepalive")).toBeNull();
     expect(row("work-guide")).toBeNull();
-    for (const key of ["main-supervises", "auto-supervision-mode", "supervision-triage", "delivery-gate", "orchestration-policy", "claude-interactive"]) {
+    for (const key of ["main-supervises", "auto-supervision-mode", "supervision-triage", "park-watch-auto-approve", "delivery-gate", "orchestration-policy", "claude-interactive"]) {
       expect(host.querySelector(`[data-settings-row="${key}"]`)).not.toBeNull();
     }
     await click(mainSupervises()!);
@@ -97,6 +97,20 @@ describe("Settings › Assistant › Advanced automation", () => {
     expect(mainSupervises()?.getAttribute("aria-checked")).toBe("true");
     expect(triage.getAttribute("aria-checked")).toBe("true");
     expect(writes).toEqual([{ main_supervises_own_tasks: true }, { supervision_triage: true }]);
+  });
+
+  it("saves the command-watch switch and rolls it back when the hub refuses", async () => {
+    await render();
+    await click(disclosure()!);
+    const toggle = host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-assistantsettings.park_watch_auto_approve")}"]`)!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    await click(toggle);
+    expect(writes).toEqual([{ park_watch_auto_approve: true }]);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    writeStatus = 400;
+    await click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
   });
 
   it("marks non-default values before the disclosure is opened", async () => {
@@ -216,7 +230,7 @@ describe("Settings › Assistant › Advanced automation", () => {
   });
 
   it("omits the disclosure when the hub has no advanced automation controls", async () => {
-    for (const key of ["main_supervises_own_tasks", "auto_supervision_mode", "auto_supervision_messages", "supervision_triage", "delivery_gate", "orchestration_policy", "claude_interactive"]) delete stored[key];
+    for (const key of ["main_supervises_own_tasks", "auto_supervision_mode", "auto_supervision_messages", "supervision_triage", "park_watch_auto_approve", "delivery_gate", "orchestration_policy", "claude_interactive"]) delete stored[key];
     await render();
     expect(disclosure()).toBeNull();
     expect(host.textContent).toContain(t("settings-assistantsettings.agents_title"));

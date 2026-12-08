@@ -200,6 +200,8 @@ data class AssistantConfig(
     @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
     @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
     @SerialName("agent_tasks") val agentTasks: Boolean? = null,
+    /** Opt-in: non-forbidden command watches need no approval card; null on older hubs. */
+    @SerialName("park_watch_auto_approve") val parkWatchAutoApprove: Boolean? = null,
     @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
     @SerialName("inbox_todo_forward") val inboxTodoForward: Boolean? = null,
     @SerialName("idle_close_hours") val idleCloseHours: Int? = null,
@@ -392,6 +394,8 @@ data class AssistantConfigUpdate(
     @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
     @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
     @SerialName("agent_tasks") val agentTasks: Boolean? = null,
+    /** Opt-in: non-forbidden command watches need no approval card; null on older hubs. */
+    @SerialName("park_watch_auto_approve") val parkWatchAutoApprove: Boolean? = null,
     @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
     @SerialName("inbox_todo_forward") val inboxTodoForward: Boolean? = null,
     @SerialName("idle_close_hours") val idleCloseHours: Int? = null,

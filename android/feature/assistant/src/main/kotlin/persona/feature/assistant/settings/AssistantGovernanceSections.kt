@@ -34,6 +34,7 @@ internal class GovernanceActions(
     val onWorkspacePreference: (String) -> Unit,
     val onTaskLessons: (Boolean) -> Unit,
     val onAgentTasks: (Boolean) -> Unit,
+    val onParkWatchAutoApprove: (Boolean) -> Unit,
     val onFoldRoutineRelayReplies: (Boolean) -> Unit,
     val onClaudeInteractive: (Boolean) -> Unit,
     val onInboxSignals: (Boolean) -> Unit,
@@ -231,6 +232,19 @@ internal fun LazyListScope.assistantGovernanceSections(
                         leadingIcon = PersonaIcons.todo,
                         enabled = !busy,
                         modifier = Modifier.testTag("governance-switch-agent-tasks"),
+                    )
+                }
+            }
+            config.parkWatchAutoApprove?.let { on ->
+                add {
+                    JSwitchRow(
+                        title = stringResource(R.string.assistant_governance_park_watch_auto_approve),
+                        checked = on,
+                        onCheckedChange = actions.onParkWatchAutoApprove,
+                        subtitle = stringResource(R.string.assistant_governance_park_watch_auto_approve_caption),
+                        leadingIcon = PersonaIcons.askFirst,
+                        enabled = !busy,
+                        modifier = Modifier.testTag("governance-switch-park-watch-auto-approve"),
                     )
                 }
             }
