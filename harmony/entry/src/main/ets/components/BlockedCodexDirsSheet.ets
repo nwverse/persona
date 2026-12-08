@@ -18,7 +18,6 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
-import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
@@ -51,20 +50,39 @@ export struct BlockedCodexDirsSheet {
     live: true
   };
   private loadSeq: number = 0;
+  private saveSeq: number = 0;
+  private mounted: boolean = false;
 
   @Computed get isCompact(): boolean {
     return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth);
   }
 
   aboutToAppear(): void {
+    this.mounted = true;
     void this.loadDirs();
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.loadSeq++;
+    this.saveSeq++;
+    this.loading = false;
+    this.saving = false;
   }
 
   @Monitor('machineId')
   machineChanged(): void {
+    this.loadSeq++;
+    this.saveSeq++;
     this.patternDraft = '';
     this.error = '';
+    this.saving = false;
     void this.loadDirs();
+  }
+
+  private defaultLegacyHome(): string {
+    const def = this.state.dirs.find((d: CodexDirEntry) => d.isDefault);
+    return def ? def.path : '';
   }
 
   private ownerClient(): ClientModel {
@@ -92,8 +110,9 @@ export struct BlockedCodexDirsSheet {
   }
 
   private async loadDirs(): Promise<void> {
-    if (!this.machineId) return;
+    if (!this.machineId || !this.mounted) return;
     const seq = ++this.loadSeq;
+    const targetMid = this.machineId;
     const owner = this.ownerClient();
     if (!owner.connected && !owner.demo) {
       this.error = 'codex_dirs_unavailable';
@@ -102,31 +121,34 @@ export struct BlockedCodexDirsSheet {
     this.loading = true;
     this.error = '';
     try {
-      const resp = await owner.repo().call(codexDirsGetPath(this.machineId));
-      if (seq !== this.loadSeq) return;
-      this.state = parseBlockedCodexDirsState(this.machineId, resp as Object as JsonObject);
+      const resp = await owner.repo().call(codexDirsGetPath(targetMid));
+      if (!this.mounted || seq !== this.loadSeq || targetMid !== this.machineId) return;
+      this.state = parseBlockedCodexDirsState(targetMid, resp as Object as JsonObject);
     } catch (e) {
-      if (seq !== this.loadSeq) return;
+      if (!this.mounted || seq !== this.loadSeq || targetMid !== this.machineId) return;
       this.error = this.extractError(e as Object);
     } finally {
-      if (seq === this.loadSeq) this.loading = false;
+      if (this.mounted && seq === this.loadSeq) this.loading = false;
     }
   }
 
   private async saveBlocked(nextPatterns: string[], removedPatterns: string[] = []): Promise<boolean> {
-    if (!this.machineId || !this.canEdit || this.saving) return false;
+    if (!this.machineId || !this.canEdit || this.saving || !this.mounted) return false;
+    const seq = ++this.saveSeq;
+    const targetMid = this.machineId;
     const owner = this.ownerClient();
     this.saving = true;
     this.error = '';
     try {
       const body = buildBlockedCodexDirsPayload(nextPatterns);
       const resp = await owner.repo().call(
-        codexDirsBlockedPutPath(this.machineId),
+        codexDirsBlockedPutPath(targetMid),
         'PUT',
         body,
         util.generateRandomUUID()
       );
-      this.state = parseBlockedCodexDirsState(this.machineId, resp as Object as JsonObject);
+      if (!this.mounted || seq !== this.saveSeq || targetMid !== this.machineId) return false;
+      this.state = parseBlockedCodexDirsState(targetMid, resp as Object as JsonObject);
       if (removedPatterns.length > 0) {
         toastCenter.success(tr('codex_dirs_rules_updated'));
       } else {
@@ -135,17 +157,24 @@ export struct BlockedCodexDirsSheet {
       this.onUpdated();
       return true;
     } catch (e) {
+      if (!this.mounted || seq !== this.saveSeq || targetMid !== this.machineId) return false;
       this.error = this.extractError(e as Object);
       return false;
     } finally {
-      this.saving = false;
+      if (seq === this.saveSeq) this.saving = false;
     }
   }
 
   private handleToggleEntry(entry: CodexDirEntry): void {
-    if (!this.canEdit || entry.isDefault || this.saving) return;
+    if (!this.canEdit || entry.isDefault || this.saving || !this.mounted) return;
     Haptics.selection();
-    const res = toggleCodexDirBlocked(this.state.blocked, entry.path, this.state.home, !entry.blocked);
+    const res = toggleCodexDirBlocked(
+      this.state.blocked,
+      entry.path,
+      this.state.home,
+      !entry.blocked,
+      this.defaultLegacyHome()
+    );
     if (res.rejectedReason) {
       this.error = this.validationMessage(res.rejectedReason);
       return;
@@ -154,28 +183,39 @@ export struct BlockedCodexDirsSheet {
   }
 
   private handleRemovePattern(pattern: string): void {
-    if (!this.canEdit || this.saving) return;
+    if (!this.canEdit || this.saving || !this.mounted) return;
     Haptics.tap();
     const next = this.state.blocked.filter((p: string) => p !== pattern);
     void this.saveBlocked(next, [pattern]);
   }
 
   private handleAddPattern(): void {
-    if (!this.canEdit || this.saving) return;
-    const check = validateCodexDirPatternInput(this.patternDraft, this.state.blocked, this.state.home);
+    if (!this.canEdit || this.saving || !this.mounted) return;
+    const check = validateCodexDirPatternInput(
+      this.patternDraft,
+      this.state.blocked,
+      this.state.home,
+      this.defaultLegacyHome()
+    );
     if (!check.valid) {
       this.error = this.validationMessage(check.reason);
       return;
     }
+    const targetMid = this.machineId;
     Haptics.tap();
     void this.saveBlocked(this.state.blocked.concat([check.normalized])).then((ok: boolean) => {
-      if (ok) this.patternDraft = '';
+      if (ok && this.mounted && this.machineId === targetMid) this.patternDraft = '';
     });
   }
 
   private draftProblem(): string {
     if (!this.patternDraft.trim()) return '';
-    const check = validateCodexDirPatternInput(this.patternDraft, this.state.blocked, this.state.home);
+    const check = validateCodexDirPatternInput(
+      this.patternDraft,
+      this.state.blocked,
+      this.state.home,
+      this.defaultLegacyHome()
+    );
     return check.valid ? '' : this.validationMessage(check.reason);
   }
 

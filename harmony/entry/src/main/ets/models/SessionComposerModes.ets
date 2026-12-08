@@ -137,10 +137,27 @@ function effortValues(data: Fields): string[] {
 
 function catalogEntryMatchesModel(entry: Fields, modelId: string): boolean {
   const id = Wire.text(entry, 'id').trim();
-  if (!id || !modelId) return false;
-  if (id === modelId) return true;
+  const clean = (modelId || '').trim();
+  if (!id || !clean) return false;
+  if (id === clean) return true;
   const provider = Wire.text(entry, 'provider').trim();
-  return !!provider && (provider + '/' + id) === modelId;
+  if (provider && (provider + '/' + id) === clean) return true;
+  // Live Pi catalogs emit id as "<provider>/<model.id>" while session rows report bare "<model.id>".
+  const slash = id.indexOf('/');
+  return slash > 0 && !clean.includes('/') && id.slice(slash + 1) === clean;
+}
+
+function findCatalogEntry(catalog: Fields[], modelId: string, skipPlaceholderDefault: boolean = true): Fields | undefined {
+  const clean = (modelId || '').trim();
+  if (!clean) return undefined;
+  const eligible = catalog.filter((c: Fields) => !skipPlaceholderDefault || Wire.text(c, 'id').trim() !== 'default');
+  const exact = eligible.find((c: Fields) => {
+    const id = Wire.text(c, 'id').trim();
+    const provider = Wire.text(c, 'provider').trim();
+    return id === clean || (!!provider && (provider + '/' + id) === clean);
+  });
+  if (exact) return exact;
+  return eligible.find((c: Fields) => catalogEntryMatchesModel(c, clean));
 }
 
 function mapSessionModeSwitchError(err: Fields): string {
@@ -304,7 +321,7 @@ export class SessionComposerModes {
       const pickedLauncher = Wire.text(pick, 'launcher').trim();
       return pickedLauncher ? composerModelName(pickedLauncher) : '';
     }
-    const match = this.catalog.find((c: Fields) => !Wire.bool(c, 'default') && catalogEntryMatchesModel(c, id));
+    const match = findCatalogEntry(this.catalog, id, true);
     return match && Wire.text(match, 'name') || composerModelName(id);
   }
 
@@ -356,8 +373,8 @@ export class SessionComposerModes {
 
   chosenModel(client: ClientModel): string {
     const id = this.currentModel(client);
-    const exact = this.catalog.find((c: Fields) => catalogEntryMatchesModel(c, id));
-    const resolved = this.catalog.find((c: Fields) => !Wire.bool(c, 'default') && Wire.text(c, 'resolved') === id);
+    const exact = findCatalogEntry(this.catalog, id, false);
+    const resolved = this.catalog.find((c: Fields) => Wire.text(c, 'id').trim() !== 'default' && Wire.text(c, 'resolved') === id);
     return Wire.text(exact || resolved || {}, 'id') || id;
   }
 

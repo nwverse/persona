@@ -47,9 +47,6 @@ export function shouldSkipPreTranscriptModelPick(session: JsonObject | undefined
   return active.toLowerCase() === picked;
 }
 
-/** Ordered thinking effort levels advertised by Pi runtimes (#25768). */
-export const PI_THINKING_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-
 /** Returns true when the session or launcher row runs under the Pi engine. */
 export function isPiSessionRow(session: JsonObject | undefined): boolean {
   if (!session) return false;

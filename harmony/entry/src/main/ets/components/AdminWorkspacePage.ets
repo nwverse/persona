@@ -78,7 +78,7 @@ export struct AdminWorkspacePage {
 
   aboutToAppear(): void { this.attachEventObserver(); this.syncRoute(); }
   aboutToDisappear(): void {
-    this.activePage = false; this.cardSheetOpen = false; this.routeRevision++;
+    this.activePage = false; this.cardSheetOpen = false; this.codexDirsSheetOpen = false; this.routeRevision++;
     this.detachEventObserver();
     this.workspace.hide();
   }
@@ -105,11 +105,11 @@ export struct AdminWorkspacePage {
   }
 
   @Monitor('refreshRevision') refreshChanged(): void { if (this.activePage) this.workspace.refresh().catch(() => undefined); }
-  @Monitor('active') activeChanged(): void { this.attachEventObserver(); this.syncRoute(); }
-  @Monitor('page') pageChanged(): void { if (this.activePage) this.syncRoute(); }
+  @Monitor('active') activeChanged(): void { if (!this.active) this.codexDirsSheetOpen = false; this.attachEventObserver(); this.syncRoute(); }
+  @Monitor('page') pageChanged(): void { this.codexDirsSheetOpen = false; if (this.activePage) this.syncRoute(); }
   @Monitor('row') rowChanged(): void { if (this.activePage) this.syncRoute(); }
-  @Monitor('model.profile') profileChanged(): void { if (this.activePage) this.syncRoute(); }
-  @Monitor('model') modelChanged(): void { this.attachEventObserver(); if (this.activePage) this.syncRoute(); }
+  @Monitor('model.profile') profileChanged(): void { this.codexDirsSheetOpen = false; if (this.activePage) this.syncRoute(); }
+  @Monitor('model') modelChanged(): void { this.codexDirsSheetOpen = false; this.attachEventObserver(); if (this.activePage) this.syncRoute(); }
   @Monitor('model.connected') connectionChanged(): void {
     if (this.activePage && this.model.connected) this.syncRoute();
   }
@@ -143,7 +143,7 @@ export struct AdminWorkspacePage {
   }
   private chooseMachine(index: number): void {
     const row = this.machineChoices()[index];
-    if (row) { this.workspace.selectMachine(row.id); this.workspace.refresh().catch(() => undefined); }
+    if (row) { this.codexDirsSheetOpen = false; this.workspace.selectMachine(row.id); this.workspace.refresh().catch(() => undefined); }
   }
   private machineSelectOptions(): SelectOption[] {
     return this.machineChoices().map((row: ResourceRow): SelectOption => ({ value: this.machineLabel(row) + ' · ' + (row.manager || this.model.profile.manager) }));

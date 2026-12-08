@@ -1,7 +1,7 @@
 import type { JsonObject } from './Domain';
 
-export const MAX_CODEX_DIR_PATTERNS = 100;
-export const MAX_CODEX_DIR_PATTERN_BYTES = 512;
+const MAX_CODEX_DIR_PATTERNS = 100;
+const MAX_CODEX_DIR_PATTERN_BYTES = 512;
 
 export type CodexDirPatternValidationReason =
   | ''
@@ -82,7 +82,7 @@ function utf8ByteLength(text: string): number {
 }
 
 /** Normalizes POSIX path segments, `.` and `..`, matching Go `filepath.Clean` on POSIX hosts (preserving glob `\` escapes). */
-export function cleanPosixPath(raw: string): string {
+function cleanPosixPath(raw: string): string {
   const slash = raw || '';
   if (!slash) return '.';
   const absolute = slash.startsWith('/');
@@ -123,7 +123,7 @@ function posixDir(path: string): string {
 }
 
 /** Expands leading `~` or `~/` using `home`, matching Go `proto.ExpandHome`. */
-export function expandCodexHome(dir: string, home: string): string {
+function expandCodexHome(dir: string, home: string): string {
   const trimmed = (dir || '').trim();
   const cleanHome = (home || '').trim().replace(/\/+$/, '');
   if (!trimmed || !cleanHome) return trimmed;
@@ -204,7 +204,7 @@ function globMatchSinglePath(pattern: string, candidate: string): boolean {
 }
 
 /** Reports whether `pattern` syntax matches Go `ValidCodexDirPattern` (`ValidDirPattern`). */
-export function validCodexDirPattern(pattern: string): boolean {
+function validCodexDirPattern(pattern: string): boolean {
   const p = pattern || '';
   if (!p.startsWith('/') && !p.startsWith('~/') && !p.startsWith('*')) {
     return false;
@@ -233,7 +233,7 @@ function blocksEverything(raw: string): boolean {
 }
 
 /** Trims and normalizes one block pattern while rejecting catch-alls (`*`, `**`, `/*`, `/**`, `~/**`). */
-export function cleanCodexDirPattern(raw: string): { ok: boolean; pattern: string; reason: CodexDirPatternValidationReason } {
+function cleanCodexDirPattern(raw: string): { ok: boolean; pattern: string; reason: CodexDirPatternValidationReason } {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
     return { ok: false, pattern: '', reason: 'empty' };
@@ -258,7 +258,7 @@ export function cleanCodexDirPattern(raw: string): { ok: boolean; pattern: strin
 }
 
 /** Cleans, deduplicates, and filters invalid/catch-all Codex directory patterns preserving order. */
-export function cleanCodexDirPatterns(patterns: string[]): string[] {
+function cleanCodexDirPatterns(patterns: string[]): string[] {
   const out: string[] = [];
   for (const raw of patterns || []) {
     const res = cleanCodexDirPattern(raw);
@@ -270,7 +270,7 @@ export function cleanCodexDirPatterns(patterns: string[]): string[] {
 }
 
 /** Recursive `**` glob matcher matching Go `dirGlobMatch` in `server/internal/proto/agentdirs.go`. */
-export function dirGlobMatch(pattern: string, candidate: string): boolean {
+function dirGlobMatch(pattern: string, candidate: string): boolean {
   const pSlash = pattern || '';
   if (!pSlash.includes('**')) {
     return globMatchSinglePath(pattern, candidate);
@@ -305,7 +305,7 @@ export function dirGlobMatch(pattern: string, candidate: string): boolean {
 }
 
 /** Returns the first pattern blocking `dir` or its ancestors (matching Go `CodexDirBlockedBy`). */
-export function codexDirBlockedBy(dir: string, home: string, patterns: string[]): string {
+function codexDirBlockedBy(dir: string, home: string, patterns: string[]): string {
   if (!dir || !patterns || !patterns.length) return '';
   const d = cleanPosixPath(expandCodexHome(dir, home));
   for (const raw of patterns) {
@@ -327,7 +327,7 @@ export function codexDirBlockedBy(dir: string, home: string, patterns: string[])
 }
 
 /** Returns true when `dir` refers to the machine's protected default Codex home (`~/.codex` or `legacy_home`). */
-export function isDefaultCodexDir(dir: string, home: string = '', legacyHome: string = ''): boolean {
+function isDefaultCodexDir(dir: string, home: string = '', legacyHome: string = ''): boolean {
   const clean = cleanPosixPath(expandCodexHome(dir, home));
   if (legacyHome && clean === cleanPosixPath(expandCodexHome(legacyHome, home))) return true;
   if (home) {

@@ -213,6 +213,7 @@ export struct MachineDirectory {
     this.revision++;
     if (this.timer !== -1) clearTimeout(this.timer);
     this.timer = -1; this.loading = false; this.refreshing = false;
+    this.codexDirsSheetOpen = false;
   }
   private sync(roster:boolean):void {
     this.stop();

@@ -94,9 +94,9 @@ import type { OccupiedTerminalOffer } from '../core/OccupiedTerminalClose';
 import { formatOccupiedTerminalConsequence } from '../core/OccupiedTerminalClose';
 import type { JsonObject } from '../core/Domain';
 import {
-  ResolvedStartDefaults,
   START_DEFAULTS_ENDPOINT,
   StartDefaultsPolicy,
+  formatStartDefaultsSummary,
   parseStartDefaultsPolicy,
   resolveStartDefaults
 } from '../core/StartDefaults';
@@ -282,6 +282,8 @@ export struct AgentListPage {
   @Local private focusedRowIndex: number = -1;
   @Local private startDefaultsPolicy: StartDefaultsPolicy | undefined = undefined;
   private startDefaultsScope: string = '';
+  private startDefaultsPendingScope: string = '';
+  private startDefaultsLoadSeq: number = 0;
   private searchInputFocused: boolean = false;
   private renameTitleInputFocused: boolean = false;
   private renameTabInputFocused: boolean = false;
@@ -408,7 +410,7 @@ export struct AgentListPage {
     else this.environment.leaveTextInput();
   }
 
-  aboutToDisappear(): void { this.pinnedReordering = false; this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+  aboutToDisappear(): void { this.pinnedReordering = false; this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.startDefaultsLoadSeq++; this.startDefaultsPendingScope = ''; this.startDefaultsPolicy = undefined; this.startDefaultsScope = ''; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -514,13 +516,27 @@ export struct AgentListPage {
       if (this.active && this.model === client && client.owns(generation,scope) && this.workspace.isBoundTo(client))
         this.workspace.updateGroupingSupport(this.taskGrouping.supportsTodos,this.taskGrouping.supportsDirections);
     }).catch(() => {});
-    if (client.connected && !client.demo && this.startDefaultsScope !== scope) {
-      this.startDefaultsScope = scope;
+    if (this.startDefaultsScope && this.startDefaultsScope !== scope) {
+      this.startDefaultsPolicy = undefined;
+      this.startDefaultsScope = '';
+      this.startDefaultsPendingScope = '';
+      this.startDefaultsLoadSeq++;
+    }
+    if (client.connected && !client.demo && this.startDefaultsScope !== scope && this.startDefaultsPendingScope !== scope) {
+      this.startDefaultsPendingScope = scope;
+      const seq = ++this.startDefaultsLoadSeq;
       client.repo().call(START_DEFAULTS_ENDPOINT).then((raw: Record<string, Object>) => {
-        if (this.active && this.model === client && client.owns(generation, scope)) {
+        if (this.active && this.startDefaultsLoadSeq === seq && this.model === client && client.owns(generation, scope)) {
           this.startDefaultsPolicy = parseStartDefaultsPolicy(raw as Object as JsonObject);
+          this.startDefaultsScope = scope;
         }
-      }).catch(() => {});
+      }).catch(() => {
+        // Keep retry available on subsequent refreshes.
+      }).finally(() => {
+        if (this.startDefaultsPendingScope === scope && this.startDefaultsLoadSeq === seq) {
+          this.startDefaultsPendingScope = '';
+        }
+      });
     }
   }
 
@@ -549,7 +565,7 @@ export struct AgentListPage {
       project: projectSlug
     });
     if (resolved.scope === 'none' || resolved.scope === 'global') return '';
-    const detail = [resolved.machineId, resolved.launcher, resolved.model, resolved.workspace].filter((v: string) => !!v).join(' · ');
+    const detail = formatStartDefaultsSummary(resolved);
     if (!detail) return '';
     return tr('start_defaults_context_summary').replace('{value}', detail);
   }

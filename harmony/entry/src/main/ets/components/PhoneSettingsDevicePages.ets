@@ -72,8 +72,14 @@ export struct PhoneSettingsDevicePages {
     this.codexDirsSheetOpen = true;
   }
   aboutToAppear():void { this.active=true;this.load().catch(() => {}); }
-  aboutToDisappear():void {this.active=false;this.healthRevision++;}
+  aboutToDisappear():void {
+    this.active=false;this.healthRevision++;
+    this.codexDirsSheetOpen=false;this.codexDirsMachineId='';this.codexDirsMachineName='';
+  }
   @Monitor('page') changed():void { this.load().catch(() => {}); }
+  @Monitor('page','model.profile') resetCodexDirsSheet():void {
+    this.codexDirsSheetOpen=false;this.codexDirsMachineId='';this.codexDirsMachineName='';
+  }
   private hostContext():common.Context | undefined {
     try { return this.getUIContext().getHostContext(); }
     catch (_) { return undefined; }
@@ -476,19 +482,6 @@ export struct PhoneSettingsDevicePages {
           this.action(tr('phone_machines'),'settings.pairing.machines',()=>this.onOpen('machines'))
           if (this.model.machines.length > 0) this.action(tr('codex_dirs_manage'),'settings.pairing.codex_dirs',()=>this.openMachineCodexDirs())
           this.action(tr('devices'),'settings.pairing.devices',()=>this.onOpen('devices'))
-        } else if (this.page==='phone_codex_dirs') {
-          if (this.model.machines.length > 0) {
-            ForEach(this.model.machines,(machineRow:ResourceRow)=>{
-              this.action(machineRow.title || machineRow.machine || machineRow.id,'settings.codex_dirs.'+(machineRow.machine || machineRow.id),()=>this.openMachineCodexDirs(machineRow))
-            },(machineRow:ResourceRow)=>machineRow.key())
-          } else {
-            Text(tr('machine_empty_title'))
-              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.secondary)
-              .padding(16)
-          }
         }
       }.width('100%').backgroundColor(Colors.card(this.elevated)).borderRadius(PhoneStyle.cardRadius).clip(true) }
       ListItem() {

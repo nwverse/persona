@@ -2,11 +2,14 @@ import { LengthMetrics } from '@kit.ArkUI';
 import type { JsonObject } from '../core/Domain';
 import {
   ResolvedStartDefaults,
+  START_DEFAULTS_ENDPOINT,
   StartDefaultsPolicy,
+  formatStartDefaultsSummary,
   parseStartDefaultsPolicy,
   resolveStartDefaults,
   startDefaultValueForPickerKind
 } from '../core/StartDefaults';
+import type { ClientModel } from '../models/ClientModel';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Tokens } from '../design/Tokens';
 import { AgentLaunchChoices, LaunchChoice, typedAgentDirectory } from '../models/AgentLaunchChoices';
@@ -26,8 +29,10 @@ export struct AgentStartPicker {
   @Param manual:boolean = false;
   @Param directionId:string = '';
   @Param projectSlug:string = '';
+  @Param model: ClientModel | undefined = undefined;
   @Param startDefaultsPolicy: StartDefaultsPolicy | undefined = undefined;
   @Param rawStartDefaults: JsonObject | undefined = undefined;
+  @Local private loadedStartDefaultsPolicy: StartDefaultsPolicy | undefined = undefined;
   @Local query:string = '';
   @Local address:string = '';
   @Local typingModel:boolean = false;
@@ -36,14 +41,68 @@ export struct AgentStartPicker {
   @Local private paneWidth: number = 0;
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
   private confirmedModel:string = '';
+  private startDefaultsMounted: boolean = false;
+  private startDefaultsLoadSeq: number = 0;
+  private startDefaultsScope: string = '';
+  private startDefaultsPendingScope: string = '';
   private searchField:SearchController = new SearchController();
   private folderField:TextInputController = new TextInputController();
   @Event back:() => void = () => {};
   @Event choose:(id:string) => void = () => {};
   @Event browse:(path:string) => void = () => {};
-  aboutToAppear():void { this.address = this.choices.path; }
+  aboutToAppear():void {
+    this.startDefaultsMounted = true;
+    this.address = this.choices.path;
+    void this.loadStartDefaultsIfNeeded();
+  }
+  aboutToDisappear():void {
+    this.startDefaultsMounted = false;
+    this.startDefaultsLoadSeq++;
+    this.startDefaultsPendingScope = '';
+  }
   @Monitor('choices.path','choices.loading') resolved():void {
     if (!this.choices.loading) this.address = this.choices.path;
+  }
+  @Computed get startDefaultsOwnerKey(): string {
+    return this.model
+      ? this.model.scope() + ':' + (this.model.connected ? '1' : '0') + ':' + String(this.model.connectionGeneration())
+      : '';
+  }
+  @Monitor('startDefaultsOwnerKey', 'startDefaultsPolicy', 'rawStartDefaults')
+  startDefaultsSourceChanged(): void {
+    const currentScope = this.model ? this.model.scope() : '';
+    if (this.startDefaultsScope && currentScope !== this.startDefaultsScope) {
+      this.loadedStartDefaultsPolicy = undefined;
+      this.startDefaultsScope = '';
+      this.startDefaultsPendingScope = '';
+      this.startDefaultsLoadSeq++;
+    }
+    void this.loadStartDefaultsIfNeeded();
+  }
+  private async loadStartDefaultsIfNeeded(): Promise<void> {
+    if (!this.startDefaultsMounted || this.startDefaultsPolicy || this.rawStartDefaults) return;
+    const client = this.model;
+    if (!client || !client.connected || client.demo) return;
+    const scope = client.scope();
+    const generation = client.connectionGeneration();
+    if (this.startDefaultsScope === scope && this.loadedStartDefaultsPolicy) return;
+    if (this.startDefaultsPendingScope === scope) return;
+    this.startDefaultsPendingScope = scope;
+    const seq = ++this.startDefaultsLoadSeq;
+    try {
+      const raw = await client.repo().call(START_DEFAULTS_ENDPOINT);
+      if (!this.startDefaultsMounted || this.startDefaultsLoadSeq !== seq || this.model !== client || !client.owns(generation, scope)) {
+        return;
+      }
+      this.loadedStartDefaultsPolicy = parseStartDefaultsPolicy(raw as Object as JsonObject);
+      this.startDefaultsScope = scope;
+    } catch (_) {
+      // Transient failures keep retry enabled without blocking picker usage.
+    } finally {
+      if (this.startDefaultsPendingScope === scope && this.startDefaultsLoadSeq === seq) {
+        this.startDefaultsPendingScope = '';
+      }
+    }
   }
   private goToTypedFolder():void {
     const target = typedAgentDirectory(this.address,this.choices.path);
@@ -58,7 +117,9 @@ export struct AgentStartPicker {
   }
 
   @Computed get effectiveStartDefaults(): ResolvedStartDefaults {
-    const policy = this.startDefaultsPolicy || (this.rawStartDefaults ? parseStartDefaultsPolicy(this.rawStartDefaults) : undefined);
+    const policy = this.startDefaultsPolicy ||
+      (this.rawStartDefaults ? parseStartDefaultsPolicy(this.rawStartDefaults) : undefined) ||
+      this.loadedStartDefaultsPolicy;
     return resolveStartDefaults(policy, {
       supervisor: '',
       role: 'worker',
@@ -74,7 +135,8 @@ export struct AgentStartPicker {
   }
 
   private resolvedScopeBanner(): string {
-    const matched = startDefaultValueForPickerKind(this.effectiveStartDefaults, this.kind);
+    const matched = startDefaultValueForPickerKind(this.effectiveStartDefaults, this.kind) ||
+      formatStartDefaultsSummary(this.effectiveStartDefaults);
     if (!matched || this.effectiveStartDefaults.scope === 'none') return '';
     if (this.effectiveStartDefaults.scope === 'direction_project') {
       return tr('start_defaults_scope_direction_project').replace('{value}', matched);

@@ -3,7 +3,7 @@ import { Wire } from './Wire';
 import { segment } from './HubRepository';
 import { HARMONY_VIEW_UI_VERSION } from '../core/SurfaceStream';
 
-export const INBOX_SOURCE_OPTIONS_ENDPOINT: string = '/api/v1/inbox/sources';
+const INBOX_SOURCE_OPTIONS_ENDPOINT: string = '/api/v1/inbox/sources';
 
 export interface InboxSourceVisibility {
   lark: boolean;
@@ -49,7 +49,7 @@ export class InboxStoredSourcesState {
 }
 
 /** Parses `source_options` items while retaining entries with omitted `source_label` or `name`. */
-export function parseInboxSourceChoiceEntries(raw: Record<string, Object> | undefined): InboxSourceChoiceEntry[] {
+function parseInboxSourceChoiceEntries(raw: Record<string, Object> | undefined): InboxSourceChoiceEntry[] {
   if (!raw) return [];
   const rows = Wire.rows(raw, 'source_options');
   const out: InboxSourceChoiceEntry[] = [];
@@ -70,13 +70,8 @@ export function parseInboxSourceChoiceEntries(raw: Record<string, Object> | unde
   return out;
 }
 
-/** Formats human-readable label matching `spec/fixtures/inbox-sources/options.json`. */
-export function formatInboxSourceChoiceLabel(entry: InboxSourceChoiceEntry): string {
-  return entry.displayLabel();
-}
-
 /** Parses `stored_sources` field; omitted/null defaults to `known: false` (preserving older-hub visibility). */
-export function parseInboxStoredSourcesState(raw: Record<string, Object> | undefined): InboxStoredSourcesState {
+function parseInboxStoredSourcesState(raw: Record<string, Object> | undefined): InboxStoredSourcesState {
   if (!raw || !Wire.has(raw, 'stored_sources')) {
     return new InboxStoredSourcesState(false, true, true);
   }
@@ -149,9 +144,19 @@ export class InboxSourcesGraph {
   @Trace loading: boolean = false;
   @Trace error: string = '';
   @Trace sourceOptions: InboxSourceChoiceEntry[] = [];
+  @Trace storedSources: InboxStoredSourcesState = new InboxStoredSourcesState(false, true, true);
   private revision: number = 0;
 
-  clear():void { this.revision++; this.data={}; this.selected=''; this.filter='all'; this.loading=false; this.error=''; this.sourceOptions=[]; }
+  clear():void {
+    this.revision++;
+    this.data={};
+    this.selected='';
+    this.filter='all';
+    this.loading=false;
+    this.error='';
+    this.sourceOptions=[];
+    this.storedSources = new InboxStoredSourcesState(false, true, true);
+  }
   sources():Record<string,Object>[] { return Wire.rows(this.data,'sources'); }
   item(kind:string,id:string):Record<string,Object> {
     return Wire.rows(this.data,kind).find((entry:Record<string,Object>)=>Wire.text(entry,'id')===id) || {};
@@ -186,6 +191,9 @@ export class InboxSourcesGraph {
       const next=await model.repo().call('/api/v1/subscriptions/-/graph?ui_version='+String(HARMONY_VIEW_UI_VERSION)+suffix);
       if (!current()) return;
       this.data=next;
+      if (Wire.has(next, 'stored_sources')) {
+        this.storedSources = parseInboxStoredSourcesState(next);
+      }
       if (this.selected && !this.sources().some((source:Record<string,Object>)=>Wire.text(source,'id')===this.selected)) this.selected='';
     } catch (failure) {
       if (current() && !Object.keys(this.data).length) this.error='failed';
@@ -205,6 +213,9 @@ export class InboxSourcesGraph {
       if (!current()) return [];
       const parsed = parseInboxSourceChoiceEntries(raw);
       this.sourceOptions = parsed;
+      if (Wire.has(raw, 'stored_sources')) {
+        this.storedSources = parseInboxStoredSourcesState(raw);
+      }
       return parsed;
     } catch (_) {
       return [];

@@ -143,6 +143,22 @@ export struct ConversationTopicsSection {
   @Local private resolveResolution: string = '';
   @Local private resolveBusy: boolean = false;
   @Local private resolveError: string = '';
+  private mounted: boolean = false;
+  private formSeq: number = 0;
+  private formScope: string = '';
+
+  private resetForms(): void {
+    this.formSeq++;
+    this.resolvingTopic = null;
+    this.resolveResolution = '';
+    this.resolveError = '';
+    this.resolveBusy = false;
+    this.addOpen = false;
+    this.addTitle = '';
+    this.addResolved = false;
+    this.addResolution = '';
+    this.addBusy = false;
+  }
 
   private topicLocale(): string {
     return this.model.language === 'default' ? i18n.getSystemLanguage() : this.model.language;
@@ -169,13 +185,25 @@ export struct ConversationTopicsSection {
   }
 
   aboutToAppear(): void {
+    this.mounted = true;
+    this.formScope = this.groupId() + ':' + this.conversationId;
     if (this.conversationId) {
       void conversationTopicsStore.load(this.model, this.conversationId, false);
     }
   }
 
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.resetForms();
+  }
+
   @Monitor('conversationId', 'model.profile', 'model.connected', 'model.features')
   conversationChanged(): void {
+    const nextScope = this.groupId() + ':' + this.conversationId;
+    if (nextScope !== this.formScope) {
+      this.formScope = nextScope;
+      this.resetForms();
+    }
     if (this.conversationId) {
       void conversationTopicsStore.load(this.model, this.conversationId, false);
     }
@@ -514,18 +542,34 @@ export struct ConversationTopicsSection {
             .id('overview.topics.add.outcome_hint')
         }
 
+        if (this.cell.actionError) {
+          Text(trError(this.cell.actionError))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('overview.topics.add.error')
+        }
+
         Button(tr('add'), { type: ButtonType.Capsule })
           .attributeModifier(ButtonStyles.primary)
           .width('100%')
           .enabled(!this.addBusy && !!this.addTitle.trim() && (!this.addResolved || validTopicResolutionNote(this.addResolution)))
           .onClick(() => {
             if (this.addBusy) return;
+            const seq = ++this.formSeq;
+            const targetConv = this.conversationId;
+            const targetGroup = this.groupId();
             const title = this.addTitle;
             const resolved = this.addResolved;
             const resolution = this.addResolution;
             this.addBusy = true;
-            void conversationTopicsStore.addTopic(this.model, this.conversationId, title, resolved, resolution)
+            void conversationTopicsStore.addTopic(this.model, targetConv, title, resolved, resolution)
               .then((ok: boolean) => {
+                if (!this.mounted || seq !== this.formSeq || targetConv !== this.conversationId || targetGroup !== this.groupId()) {
+                  return;
+                }
                 this.addBusy = false;
                 if (ok) {
                   this.addOpen = false;
@@ -636,10 +680,16 @@ export struct ConversationTopicsSection {
               this.resolveError = 'topics_resolve_note_required';
               return;
             }
+            const seq = ++this.formSeq;
+            const targetConv = this.conversationId;
+            const targetGroup = this.groupId();
             this.resolveBusy = true;
             this.resolveError = '';
-            void conversationTopicsStore.resolveTopic(this.model, this.conversationId, target, res)
+            void conversationTopicsStore.resolveTopic(this.model, targetConv, target, res)
               .then((ok: boolean) => {
+                if (!this.mounted || seq !== this.formSeq || targetConv !== this.conversationId || targetGroup !== this.groupId()) {
+                  return;
+                }
                 this.resolveBusy = false;
                 if (ok) {
                   this.resolvingTopic = null;
