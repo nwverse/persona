@@ -11,10 +11,19 @@ struct ToastCapsule: View {
     let toast: Toast
     /// Closes the toast after its button (Undo) ran.
     var dismiss: () -> Void = {}
-    /// Told where its button is, in global coordinates (the shell's toast window lets touches through but there).
+    /// Told where its buttons are, as one rectangle in global coordinates (the shell's toast window lets touches through
+    /// but there).
     var onActionFrame: ((CGRect) -> Void)?
     /// Where VoiceOver is on the toast (`ToastOverlay` holds the toast while it is); nil: not followed.
     var focus: AccessibilityFocusState<ToastFocus?>.Binding?
+    /// Where its buttons are, in global coordinates (each null while not drawn).
+    @State private var frames = ButtonFrames()
+
+    private struct ButtonFrames {
+        var secondary = CGRect.null
+        var action = CGRect.null
+        var both: CGRect { secondary.union(action) }
+    }
 
     var body: some View {
         let row = Group {
@@ -74,17 +83,20 @@ struct ToastCapsule: View {
             .toastFocus(focus, .message)
     }
 
+    /// Both buttons take a touch in the shell's toast window (`onActionFrame` gets the two as one rectangle): with only
+    /// the action's, a tap on View beside Undo went through to the page under it (#25811).
     @ViewBuilder private var buttons: some View {
         if let second = toast.secondary {
-            button(second, frame: nil)
+            button(second, frame: onActionFrame.map { told in { frames.secondary = $0; told(frames.both) } })
                 .accessibilityIdentifier("toast-secondary")
                 .toastFocus(focus, .secondary)
+                .onDisappear { frames.secondary = .null; onActionFrame?(frames.both) }
         }
         if let action = toast.action {
-            button(action, frame: onActionFrame)
+            button(action, frame: onActionFrame.map { told in { frames.action = $0; told(frames.both) } })
                 .accessibilityIdentifier("toast-action")
                 .toastFocus(focus, .action)
-                .onDisappear { onActionFrame?(.null) }
+                .onDisappear { frames.action = .null; onActionFrame?(frames.both) }
         }
     }
 

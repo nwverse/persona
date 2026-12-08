@@ -163,8 +163,23 @@ final class StillRunningUITests: XCTestCase {
         if deny.waitForExistence(timeout: 3) { deny.tap() }
     }
 
+    /// The V1 To-dos list. The page picks V1 or today's list once, as it is made, by whether the hub's hello has come:
+    /// opened at launch it can be made first, so when today's list came up the page is opened again from the drawer,
+    /// by way of the Inbox, as `TodosV1ListTests` does.
     @MainActor private func launchTodos(_ hub: String, _ look: String) {
         launch(hub, look, ["-openShellPage", "todos", "-app.navigation", "sidebar", "-showTodosV1", "YES"])
+        let v1 = element("todos.v1")
+        for place in ["sidebar-inbox", "sidebar-todos"] where !v1.waitForExistence(timeout: 10) {
+            let menu = element("shell-place-sidebar"), row = element(place)
+            guard menu.waitForExistence(timeout: 10) else { break }
+            for _ in 0..<3 where !row.exists {
+                if menu.isHittable { menu.tap() }
+                _ = row.waitForExistence(timeout: 5)
+            }
+            if row.exists { row.tap() }
+            sleep(2)
+        }
+        XCTAssertTrue(v1.waitForExistence(timeout: 20), "no V1 list:\n\(app.debugDescription)")
     }
 
     @MainActor private func launchMain(_ hub: String, _ look: String) {
