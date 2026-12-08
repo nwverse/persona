@@ -258,12 +258,7 @@ func (ph *pluginHost) status() proto.PluginNodeStates {
 // older call and older Hub unchanged. A mismatch is explicit: the old program must not silently answer with the old
 // behavior while the Hub already speaks the new contract.
 func pluginCallRevisionCurrent(r *pluginRun, p proto.PluginNodeCall) error {
-	if r == nil {
-		return nil
-	}
-	versionMismatch := p.Version != "" && r.spec.Version != p.Version
-	revisionMismatch := p.Revision != 0 && r.spec.Revision != p.Revision
-	if !versionMismatch && !revisionMismatch {
+	if r == nil || p.ProgramMatches(r.spec.Version, r.spec.Revision) {
 		return nil
 	}
 	return &rpc.Error{

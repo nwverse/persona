@@ -189,6 +189,18 @@ type PluginNodeCall struct {
 	Revision int64  `json:"identity_revision,omitempty"`
 }
 
+// ProgramMatches reports whether the running program's version and identity revision satisfy this call's optional
+// fence. Empty expected fields impose no requirement, so ordinary calls and older Hubs keep their old behavior.
+func (c PluginNodeCall) ProgramMatches(version string, revision int64) bool {
+	if c.Version != "" && c.Version != version {
+		return false
+	}
+	if c.Revision != 0 && c.Revision != revision {
+		return false
+	}
+	return true
+}
+
 // PluginNodeRenew: plugin.node.renew, the hub is still there: the programs it keeps on a lease go on.
 type PluginNodeRenew struct {
 	IDs          []PluginNodeExtensionID `json:"ids"`
