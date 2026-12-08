@@ -563,6 +563,8 @@ export interface Session {
   origin?: string;
   /** What it was opened for: the inbox item, the task, the conversation, the channel, the extension. */
   origin_ref?: string;
+  /** The former conversation when the hub identifies this chat as a continuation. */
+  continued_from?: string;
   /** The extension whose token opened it, by id (docs/protocol/protocol.md "Origin of assistant chats"): noted when it
    *  opened, never backfilled; absent for any other and on older hubs. */
   opened_by?: string;
@@ -1297,7 +1299,7 @@ export interface Interaction {
   /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
   detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
-  fields?: { key: string; label: string; secret?: boolean }[];
+  fields?: { key: string; label: string; placeholder?: string; secret?: boolean; optional?: boolean }[];
   /** The assistant is deciding whether it may answer this question for the user (docs/assistant/assistant.md "Assistant
    *  answers questions first"): nothing was pushed yet, and an answer given here wins. The same card comes again without it. */
   delegating?: boolean;

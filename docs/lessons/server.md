@@ -31,8 +31,11 @@ the startup and shutdown concurrently under the race detector.
 - A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
   the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
   `io.ReadAll(r.Body)` first.
-- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
-  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+- `assistantwire.DeviceIDHeader` previously used the non-canonical spelling `X-Persona-Device-ID` while `bus_forward`
+  wrote raw map keys and manager `serveHTTP` cast `HTTPRequest.Header` directly to `http.Header`, making `r.Header.Get`
+  miss the value. `DeviceIDHeader` is now canonical (`X-Persona-Device-Id`) and both hub and manager canonicalize bus
+  HTTP headers via `assistantwire.CanonicalizeHeader`, so routes read `r.Header.Get(assistantwire.DeviceIDHeader)`
+  directly without per-route workarounds.
 
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
@@ -3604,3 +3607,10 @@ transaction per attempt. Every failed credential now goes through one function (
 the block once the credential has failed, then the source's count and the proxy's total. A code the lookup saw as
 traded fails without the transaction. When a limiter check moves, search for every caller of the limiter
 (`failures.fail(`), not only the middleware, and test a credential the middleware accepts but the handler refuses.
+
+## Resume multi-repository workspace cleanup from the Node receipt (2026-12-08, #25963)
+
+Scheduled cleanup and cross-machine dispatch both need a fresh identity and occupancy check. Dispatch needs a
+complete checkout. A cleanup retry can use the same operation after the Node records `Removed` for one member and
+a later removal fails. Check the remaining worktrees and send the original operation back to the Node. A test that
+calls Node cleanup directly misses the Manager gate that can prevent the retry from reaching the Node.
