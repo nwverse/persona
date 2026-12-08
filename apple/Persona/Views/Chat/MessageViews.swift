@@ -1191,7 +1191,7 @@ struct ThinkingRow: View {
                         .font(Theme.Font.label)
                         .lineLimit(1)
                     Spacer(minLength: 0)
-                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.label).rotationEffect(.degrees(open ? 90 : 0))
+                    DisclosureChevron(open: open).font(Theme.Font.label)
                 }
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, compact ? 10 : 0)
@@ -1388,7 +1388,7 @@ struct CompactDivider: View {
                     rule
                     HStack(spacing: Theme.Space.xs) {
                         Text(title).lineLimit(1)
-                        ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand).font(Theme.Font.caption)
+                        DisclosureChevron(open: open).font(Theme.Font.caption)
                     }
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)
