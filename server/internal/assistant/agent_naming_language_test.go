@@ -52,8 +52,8 @@ func TestAgentTitleLanguageHint(t *testing.T) {
 		{"この会議の議事録をまとめて", "Japanese"},
 		// Other scripts must not be misclassified as English via the old < 0x2FF0 range.
 		{"Создай протокол встречи и поделись им", ""}, // Russian (Cyrillic)
-		{"أنشئ محضر الاجتماع وشاركه", ""},              // Arabic
-		{"צור פרוטוקול פגישה", ""},                     // Hebrew
+		{"أنشئ محضر الاجتماع وشاركه", ""},             // Arabic
+		{"צור פרוטוקול פגישה", ""},                    // Hebrew
 		// An English request that quotes Chinese: the quoted span is stripped before counting, so the
 		// outer English request wins instead of the quoted Chinese (round 2 finding 3).
 		{`Translate "请把报告翻译成英文" to English`, "English"},
