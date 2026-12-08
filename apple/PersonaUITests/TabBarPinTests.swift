@@ -126,7 +126,8 @@ final class TabBarPinTests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 10), "no replace alert:\n\(app.debugDescription)")
         XCTAssertTrue(alert.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消", "キャンセル"])).firstMatch.exists,
                       "the replace prompt has no visible Cancel:\n\(app.debugDescription)")
-        let byID = alert.buttons["pins-replace-inbox"]
+        // The alert lists the button's id twice (the action and its label); one match is the one to tap.
+        let byID = alert.buttons.matching(identifier: "pins-replace-inbox").firstMatch
         let replaceInbox = byID.exists ? byID
             : alert.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "收件箱", "Inbox")).firstMatch
         XCTAssertTrue(replaceInbox.exists, "no Replace for the Inbox pin:\n\(app.debugDescription)")
