@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The tagging prompt (#13246), byte for byte, with and without a track's focus; the text goes as the user message
@@ -115,18 +116,17 @@ func TestInfoTagTurn(t *testing.T) {
 	if got := infoTagTurn("", ""); got != "" {
 		t.Errorf("empty turn = %q", got)
 	}
-	long := infoTagTurn("q", string(make([]rune, 2000)))
-	if n := len([]rune(long)); n != infoTagTurnText {
+	if n := len([]rune(infoTagTurn("q", string(make([]rune, 2000))))); n != infoTagTurnText {
 		t.Errorf("long turn has %d runes", n)
 	}
 }
 
-// A completed turn may be tagged by a slow Responses stream after the old 30-second deadline: every budget at 1/5.
+// A completed turn may be tagged by a slow Responses stream after the old 30-second deadline (every budget at 1/k: testkit.Scale).
 func TestInfoTagSettledTurnWaitsForSlowResponse(t *testing.T) {
-	turn, gate := infoTagTurnTimeout, outboundPrivacyTimeout // the stream still outlasts gate/5 and infoTagExitTimeout
-	infoTagTurnTimeout, outboundPrivacyTimeout = turn/5, gate/5
+	turn, gate, k := infoTagTurnTimeout, outboundPrivacyTimeout, testkit.Scale(5) // the stream still outlasts gate/k and infoTagExitTimeout
+	infoTagTurnTimeout, outboundPrivacyTimeout = turn/k, gate/k
 	t.Cleanup(func() { infoTagTurnTimeout, outboundPrivacyTimeout = turn, gate })
-	testInfoTagSettledResponse(t, 45*time.Second/5, 31*time.Second/5, true)
+	testInfoTagSettledResponse(t, 45*time.Second/k, 31*time.Second/k, true)
 }
 
 func TestInfoTagSettledTurnHonorsParentDeadline(t *testing.T) {
