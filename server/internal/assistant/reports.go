@@ -392,15 +392,17 @@ type todoStage struct {
 	CreationRun *db.TodoRun `json:"creation_run,omitempty"`
 	// Readonly: its latest start handed it out read-only; Change: a reply showed a change made without its PR's link (a
 	// closeout's commit or branch, a delivery held at a PR or a merge). What taskStageKind keeps reading (restage).
-	Readonly bool          `json:"readonly,omitempty"`
-	Change   bool          `json:"change,omitempty"`
-	PR       string        `json:"pr,omitempty"`
-	PRs      []string      `json:"prs,omitempty"`       // the PRs named before PR, newest last, at most stagePRsKept (#6507)
-	Delivery *TodoDelivery `json:"delivery,omitempty"`  // delivery.go
-	Deploy   *deployWatch  `json:"deploy,omitempty"`    // deploy_check.go: held until the running hub has the work
-	Verified bool          `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
-	Check    *TodoCheck    `json:"check,omitempty"`     // task_check.go
-	PRStatus *TodoPRStatus `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
+	Readonly bool `json:"readonly,omitempty"`
+	// ReadonlyAt is the latest read-only dispatch. Owner approval to widen scope must postdate it.
+	ReadonlyAt time.Time     `json:"readonly_at,omitzero"`
+	Change     bool          `json:"change,omitempty"`
+	PR         string        `json:"pr,omitempty"`
+	PRs        []string      `json:"prs,omitempty"`       // the PRs named before PR, newest last, at most stagePRsKept (#6507)
+	Delivery   *TodoDelivery `json:"delivery,omitempty"`  // delivery.go
+	Deploy     *deployWatch  `json:"deploy,omitempty"`    // deploy_check.go: held until the running hub has the work
+	Verified   bool          `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
+	Check      *TodoCheck    `json:"check,omitempty"`     // task_check.go
+	PRStatus   *TodoPRStatus `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
 	// EarlierPRStatus: the same facts for the PRs in PRs, by URL (#7935): work that spans several PRs waits for merge
 	// while any of them is open, not only the last one named.
 	EarlierPRStatus map[string]TodoPRStatus      `json:"prs_status,omitempty"`

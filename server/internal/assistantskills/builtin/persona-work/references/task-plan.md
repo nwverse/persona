@@ -30,6 +30,7 @@
 - With `readonly`, Claude uses `bypassPermissions` with the read-only brief. Codex uses `plan` unless `assistant.readonly_mode=prompt`. Pi and Cursor refuse.
 - Antigravity (`agy`) refuses a read-only start when the launcher has no supported read-only mode. Eligible companion or managed launches can use `bypassPermissions` with the read-only brief. A companion start in `plan` requires advertised read-only support.
 - On `continues`, a `plan` predecessor stays `plan` for read-only work (even in prompt mode). With `permission` omitted, `bypassPermissions` carries over only to an eligible allow-all target. Codex keeps `plan` (or `default` in prompt mode).
+- A writable continuation of a read-only to-do needs the owner's explicit approval after that read-only start, or the owner's Start. A current owner decision choosing a writable Agent or approving implementation satisfies it; an Agent's own decision note or an unrelated answer does not. Without it, use `needs_user` and then `task_decided` for the owner's actual answer. After `task_scope` records the authorized `work_mode`/scope change, continue on the original to-do; do not open a duplicate or use `agent_start` to bypass the gate.
 - `work_mode` (new task only): `execute`, `research` or `coordinate`; defaults to `research` for read-only and `execute` otherwise.
 - Respect an organization's read-only refusals.
 

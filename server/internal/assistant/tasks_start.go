@@ -202,7 +202,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				if providerSwitch && task.Permission == "plan" {
 					task.Readonly = true
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch); err != nil {
+				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
 					return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 				}
 				if providerSwitch && task.HandoffOperationID == "" {
@@ -465,7 +465,13 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		s.briefStarted(ctx, p, t, todo) // what was asked, kept from now on (task_brief_plan.go)
 		// Its stage kind from that brief; how it is handed out is kept for every later look (task_stage_kind.go).
-		s.restage(ctx, todo.ID, func(st *todoStage) { st.Readonly = t.Readonly })
+		s.restage(ctx, todo.ID, func(st *todoStage) {
+			st.Readonly = t.Readonly
+			st.ReadonlyAt = time.Time{}
+			if t.Readonly {
+				st.ReadonlyAt = time.Now().UTC()
+			}
+		})
 		// The planning lead owns its task from the first dispatch; main owns its own plans. A task leader's worker
 		// keeps its leader Agent through supervisors[i].
 		if sup := supervisors[i]; sup != "" {

@@ -3,6 +3,9 @@ package taskapp
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
@@ -24,6 +27,44 @@ func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
 				t.Fatalf("approval = %v, error = %v", approval, err)
 			}
 		})
+	}
+}
+
+func TestOwnerReadonlyApproval(t *testing.T) {
+	at := time.Now().UTC()
+	for _, tc := range []struct {
+		name           string
+		source         string
+		question       string
+		choice, reason string
+		at             time.Time
+		want           bool
+	}{
+		{name: "writable option", source: db.DecisionManual, choice: "Approve and use a writable Agent", at: at.Add(time.Minute), want: true},
+		{name: "implementation words", source: db.DecisionThread, choice: "Investigation done", reason: "直接修复并提交", at: at.Add(time.Minute), want: true},
+		{name: "card yes to writable scope", source: db.DecisionCard, question: "Allow a writable implementation Agent?", choice: "Yes", at: at.Add(time.Minute), want: true},
+		{name: "agent note", source: db.DecisionAgent, choice: "Use writable permissions", at: at.Add(time.Minute)},
+		{name: "outcome", source: db.DecisionOutcome, choice: "Approved writable implementation", at: at.Add(time.Minute)},
+		{name: "unrelated yes", source: db.DecisionManual, question: "Which region?", choice: "Yes", at: at.Add(time.Minute)},
+		{name: "keep readonly", source: db.DecisionManual, choice: "Proceed with the fix", reason: "Do not edit yet; keep it read-only", at: at.Add(time.Minute)},
+		{name: "investigate only", source: db.DecisionManual, choice: "直接修复", reason: "先调查，不要改", at: at.Add(time.Minute)},
+		{name: "before start", source: db.DecisionManual, choice: "Approve writable implementation", at: at.Add(-time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := tc.at
+			if created.IsZero() {
+				created = at
+			}
+			_, got := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: tc.source, Question: tc.question, Choice: tc.choice,
+				Reason: tc.reason, CreatedAt: created}}, at)
+			if got != tc.want {
+				t.Fatalf("approved = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionManual, Choice: "Approve writable Agent",
+		CreatedAt: at.Add(time.Minute)}}, time.Time{}); ok {
+		t.Fatal("legacy read-only start without a timestamp must fail closed")
 	}
 }
 

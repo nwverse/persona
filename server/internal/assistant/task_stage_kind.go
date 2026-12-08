@@ -204,7 +204,7 @@ func (s *Service) restage(ctx context.Context, id string, mark func(*todoStage))
 	case repoErr == nil:
 		cur.Kind = "general"
 	}
-	if cur.Kind == was.Kind && cur.Readonly == was.Readonly && cur.Change == was.Change {
+	if cur.Kind == was.Kind && cur.Readonly == was.Readonly && cur.ReadonlyAt.Equal(was.ReadonlyAt) && cur.Change == was.Change {
 		b.mu.Unlock()
 		return
 	}
