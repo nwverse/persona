@@ -26,22 +26,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Where a card goes: one function (the unified dispatch and supervision design, section 3.3.2). A card an Agent raises
-// is settled in three steps, the same for every way the Agent was started:
+// An Agent's card is settled in three steps (unified dispatch and supervision, section 3.3.2):
 //
 //  1. Its session's level decides (capability.Decide, capabilityDecide): within the level it is allowed, past a
 //     read-only level it is refused with the reason; neither becomes a card. This runs in nodeInteraction, before the
 //     card exists. A standing authorization answers next.
-//  2. A card that is the owner's own (the six kinds: direction and goals, what only the owner knows, acting in the
-//     owner's name, spending, what cannot be undone, the owner's own action; and an owner proposal) goes to the owner
-//     (ownersOwnCard). Closing or stopping an agent within the asker's own custody is not "cannot be undone".
-//  3. Every other card of an agent a party dispatched (a permission, a question, a plan) climbs that agent's custody
-//     chain (custody.Chain): any agent that started it (asked on its A2A task, chainCardToAgent), the conversation that
-//     dispatched it, its space's supervisor, and the main conversation. Each conversation gets the card as a relay, in
-//     its turn too (a2aAttachInTurn), and answers it itself (interaction_answer); one that does not within askHoldFor of
-//     being shown it, or ends its turns without acting on it, hands it up. The chain stops at the main conversation: there the card waits for the
-//     main conversation, and no timeout ever hands it to the owner (askTick, climbChainCardLocked). The owner is not on
-//     the chain.
+//  2. The owner's six decision classes and owner proposals go to the owner (ownersOwnCard). An asker may still close
+//     or stop an agent within its custody.
+//  3. A dispatched agent's other cards climb its custody chain: the launching agent and its A2A task, the dispatching
+//     conversation, its space's supervisor, and the main conversation. Each can answer with interaction_answer while
+//     it holds the relay. An unhandled card climbs on a turn end or timeout (askTick, climbChainCardLocked). At main
+//     it stays there for a decision. Inherited routes require a Node that can apply the supervisor's answer.
 //
 // The owner's switch "Agents' cards to me" (Settings.AgentCardSupervision "off") short-cuts step 3 to the owner; it is
 // the owner's choice, never a timeout's. A supervised to-do's agent still has its cards delivered through its to-do's
@@ -101,7 +96,7 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 	if err != nil || level != "" {
 		return level, err
 	}
-	if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != ix.SessionID {
+	if dispatch := s.dispatchForCard(ctx, ix, false); dispatch != "" && dispatch != ix.SessionID {
 		ix.SessionID = dispatch
 		// Inherit a parent's read-only restriction. Its other modes cannot grant the child a capability.
 		level, err := s.directSessionLevel(ctx, ix)
@@ -173,9 +168,12 @@ func (s *Service) dispatchedAgent(ctx context.Context, machine, session string) 
 	return len(s.custodyRows(ctx, s.canonical(machine), session)) > 0
 }
 
-// cardDispatch returns the recorded dispatch used for this card. Native Codex children inherit their nearest
-// dispatched worker's card route without becoming directly linked to its to-do or gaining general tool custody.
+// cardDispatch finds a card's dispatch. Codex children can inherit the route of their nearest dispatched ancestor.
 func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string {
+	return s.dispatchForCard(ctx, ix, true)
+}
+
+func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction, forRouting bool) string {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
 	if s.dispatchedAgent(ctx, machine, session) {
 		return session
@@ -184,8 +182,9 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 		return ""
 	}
 	parent := s.nativeCodexParent(ctx, ix)
-	if parent == "" && ix.Agent == "codex" && ix.Kind == proto.IxPermission && strings.HasPrefix(ix.ID, "codex-") {
-		return "" // Older app-server observers cannot apply a supervisor's answer.
+	if parent == "" && ix.Agent == "codex" && (forRouting || ix.Kind == proto.IxPermission) &&
+		(strings.HasPrefix(ix.ID, "codex-") || ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_")) {
+		return "" // Observers need a native parent to accept supervisor answers. Plans must still inherit read-only policy.
 	}
 	return cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
 		return s.nodeSession(machine, id)
