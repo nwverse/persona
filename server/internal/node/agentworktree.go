@@ -291,6 +291,7 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 		}
 	}
 	n.harvestWorktreeTargetCache(ctx, st.Path)
+	seeded := prepareSeededWorktreeRemoval(st.Path)
 	args := []string{"worktree", "remove"}
 	if force {
 		args = append(args, "--force")
@@ -300,7 +301,7 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 		return err
 	}
 	if err := runRemove(); err != nil {
-		if !removeSeededWorktreeTarget(st.Path) {
+		if !removeSeededPaths(seeded) {
 			return res, refusal("worktree_failed", gitFailure(err), nil)
 		}
 		if retryErr := runRemove(); retryErr != nil {

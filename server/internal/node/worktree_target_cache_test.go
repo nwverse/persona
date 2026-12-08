@@ -284,8 +284,8 @@ func TestWorktreeTargetCacheExt4HardlinkRoAndEvictionAndRollback(t *testing.T) {
 	}
 	_ = os.Chmod(lockedDir, 0o555)
 	n.worktreeBuildCache.Store(false)
-	if !removeSeededWorktreeTarget(wt2) {
-		t.Fatal("expected removeSeededWorktreeTarget to clean seeded target even when toggle is off")
+	if !removeSeededPaths(prepareSeededWorktreeRemoval(wt2)) {
+		t.Fatal("expected prepareSeededWorktreeRemoval + removeSeededPaths to clean seeded target even when toggle is off")
 	}
 	if _, err := os.Stat(filepath.Join(wt2, "target")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected seeded target removed cleanly, err=%v", err)

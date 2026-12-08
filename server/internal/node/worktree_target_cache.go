@@ -47,9 +47,16 @@ var cargoHashSuffixRE = regexp.MustCompile(`-([0-9a-f]{16})$`)
 // (or directly from src/target on a cold CoW/non-CoW miss) when worktree_build_cache is enabled.
 // It preserves .worktreeclone precedence and never fails worktree creation.
 func (n *Node) seedWorktreeTargetCache(ctx context.Context, src, dest string) {
-	if n == nil || !n.worktreeBuildCache.Load() || !hasCargoManifest(dest) {
+	if n == nil || !n.worktreeBuildCache.Load() {
 		return
 	}
+	if hasCargoManifest(dest) {
+		n.seedWorktreeCargoTarget(ctx, src, dest)
+	}
+	n.seedWorktreeNodeCaches(ctx, src, dest)
+}
+
+func (n *Node) seedWorktreeCargoTarget(ctx context.Context, src, dest string) {
 	if _, err := os.Lstat(filepath.Join(dest, "target")); err == nil || !errors.Is(err, os.ErrNotExist) {
 		return
 	}
@@ -87,6 +94,10 @@ func (n *Node) seedWorktreeTargetCache(ctx context.Context, src, dest string) {
 	if src == "" || !hasWarmCargoTarget(srcTarget) {
 		return
 	}
+	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+		n.logf("worktree %s: mkdir target cache root: %v", dest, err)
+		return
+	}
 	var seededLive bool
 	err = withTargetCacheLock(targetCacheLockPath(cacheRoot, desiredKey), func() error {
 		// Another concurrent worktree creation may have populated the cache while waiting on the lock.
@@ -110,9 +121,16 @@ func (n *Node) seedWorktreeTargetCache(ctx context.Context, src, dest string) {
 // harvestWorktreeTargetCache saves a warm target/ build cache from wtDir into <commonGitDir>/persona-worktree-cache
 // before a worktree is deleted, so subsequent worktrees reuse 3rd-party builds. It never fails deletion.
 func (n *Node) harvestWorktreeTargetCache(ctx context.Context, wtDir string) {
-	if n == nil || !n.worktreeBuildCache.Load() || wtDir == "" || !hasCargoManifest(wtDir) {
+	if n == nil || !n.worktreeBuildCache.Load() || wtDir == "" {
 		return
 	}
+	if hasCargoManifest(wtDir) {
+		n.harvestWorktreeCargoTarget(ctx, wtDir)
+	}
+	n.harvestWorktreeNodeCaches(ctx, wtDir)
+}
+
+func (n *Node) harvestWorktreeCargoTarget(ctx context.Context, wtDir string) {
 	wtTarget := filepath.Join(wtDir, "target")
 	if !hasWarmCargoTarget(wtTarget) {
 		return
@@ -152,20 +170,54 @@ func withTargetCacheLock(lockPath string, fn func() error) error {
 	return fn()
 }
 
-// removeSeededWorktreeTarget removes <wtPath>/target only when it carries our marker file,
-// restoring write bits on directories/files first so seeded read-only 3p artifacts never wedge removal
-// even after worktree_build_cache has been toggled back off.
-func removeSeededWorktreeTarget(wtPath string) bool {
+// seededWorktreeCachePaths returns all <wtPath>/target and <wtPath>/[subdir/]node_modules directories
+// that carry our .persona-worktree-cache marker file.
+func seededWorktreeCachePaths(wtPath string) []string {
 	if wtPath == "" {
+		return nil
+	}
+	var paths []string
+	if isCacheRegularFile(filepath.Join(wtPath, "target", targetCacheMarker)) {
+		paths = append(paths, filepath.Join(wtPath, "target"))
+	}
+	paths = append(paths, seededNodeModulesPaths(wtPath)...)
+	return paths
+}
+
+// prepareSeededWorktreeRemoval makes directories inside any seeded cache trees writable (0700)
+// before worktree deletion runs so read-only subdirs never block git/os removal while shared cache
+// file inodes keep their read-only permissions intact.
+func prepareSeededWorktreeRemoval(wtPath string) []string {
+	paths := seededWorktreeCachePaths(wtPath)
+	for _, p := range paths {
+		chmodDirsWritable(p)
+	}
+	return paths
+}
+
+func removeSeededPaths(paths []string) bool {
+	if len(paths) == 0 {
 		return false
 	}
-	targetDir := filepath.Join(wtPath, "target")
-	marker := filepath.Join(targetDir, targetCacheMarker)
-	info, err := os.Lstat(marker)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
+	removed := false
+	for _, p := range paths {
+		if removeTreeForced(p) == nil {
+			removed = true
+		}
 	}
-	return removeTreeForced(targetDir) == nil
+	return removed
+}
+
+func chmodDirsWritable(root string) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
 }
 
 func seedFromLiveCheckout(ctx context.Context, src, dest, cacheRoot, key, srcCommit, headCommit string) error {
@@ -1035,10 +1087,14 @@ func findBestWarmTargetCache(cacheRoot, desiredKey string) (key, cacheDir string
 }
 
 func pruneWarmTargetCaches(cacheRoot string, maxEntries int) {
+	pruneWarmCachesByPrefix(cacheRoot, "cargo-", maxEntries)
+}
+
+func pruneWarmCachesByPrefix(cacheRoot, prefix string, maxEntries int) {
 	if maxEntries <= 0 {
 		return
 	}
-	unlock, err := acquireTargetCacheLock(filepath.Join(cacheRoot, ".prune.lock"))
+	unlock, err := acquireTargetCacheLock(filepath.Join(cacheRoot, ".prune-"+prefix+".lock"))
 	if err != nil {
 		return
 	}
@@ -1055,7 +1111,7 @@ func pruneWarmTargetCaches(cacheRoot string, maxEntries int) {
 	}
 	var items []entry
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "cargo-") {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
 			continue
 		}
 		dir := filepath.Join(cacheRoot, e.Name())
@@ -1233,6 +1289,11 @@ func removeTreeForced(root string) error {
 	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	chmodDirsWritable(root)
+	if err := os.RemoveAll(root); err == nil {
+		return nil
+	}
+	// Fallback for platforms (such as Windows) that require clearing read-only bits on files before unlinking.
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil

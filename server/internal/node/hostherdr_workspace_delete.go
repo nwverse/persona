@@ -190,10 +190,12 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 	composerDeletions.Unlock()
 
 	target := current.herdr
+	var seeded []string
 	if in.CloseOnly {
 		err = target.route.c.WorkspaceClose(ctx, target.route.id)
 	} else {
 		n.harvestWorktreeTargetCache(ctx, target.workspace.Cwd)
+		seeded = prepareSeededWorktreeRemoval(target.workspace.Cwd)
 		err = target.route.c.WorktreeRemove(ctx, target.route.id, in.Force)
 	}
 	result := n.reconcileHerdrDeletion(ctx, prior)
@@ -205,7 +207,7 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 		if errors.As(err, &native) && native.Code == "workspace_group_close_required" {
 			return nil, refusal("worktree_herdr_children", composerError(ctx, "herdr_children").Error(), nil)
 		}
-		if !in.CloseOnly && removeSeededWorktreeTarget(target.workspace.Cwd) {
+		if !in.CloseOnly && removeSeededPaths(seeded) {
 			err = target.route.c.WorktreeRemove(ctx, target.route.id, in.Force)
 			result = n.reconcileHerdrDeletion(ctx, prior)
 			if result.Removed {

@@ -177,6 +177,7 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		result.Removed, result.BranchDeleted = removed.Removed, removed.BranchDeleted
 	} else {
 		n.harvestWorktreeTargetCache(ctx, w.Path)
+		seeded := prepareSeededWorktreeRemoval(w.Path)
 		callRM := func() error {
 			return o.c.Call(ctx, 2*time.Minute, "worktree.rm", map[string]any{"worktree": "id:" + id, "hostId": "local",
 				"deleteBranch": in.DeleteBranch, "force": in.Force, "runHooks": true, "waitForBackgroundRemoval": true}, &result)
@@ -184,7 +185,7 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		err = callRM()
 		if err != nil {
 			var rpcErr *orcart.Error
-			if errors.As(err, &rpcErr) && rpcErr.Code != "runtime_timeout" && removeSeededWorktreeTarget(w.Path) {
+			if errors.As(err, &rpcErr) && rpcErr.Code != "runtime_timeout" && removeSeededPaths(seeded) {
 				err = callRM()
 			}
 		}
