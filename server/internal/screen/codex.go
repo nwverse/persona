@@ -52,6 +52,32 @@ type CodexApprovalDialog struct {
 	Rev string
 }
 
+// NativeCodexApproval recognizes app-server approval overlays. Other Codex menus,
+// including folder trust, hooks review and the plan-mode switch, are terminal dialogs.
+func NativeCodexApproval(text string) *CodexApprovalDialog {
+	a := ReadCodex(text).Approval
+	if a.Native() {
+		return a
+	}
+	return nil
+}
+
+// Native reports whether a is an app-server approval overlay.
+func (a *CodexApprovalDialog) Native() bool {
+	if a == nil || a.Role(RoleAllow) == nil {
+		return false
+	}
+	switch a.Title {
+	case "Would you like to run the following command?",
+		"Would you like to make the following edits?",
+		"Would you like to grant these permissions?",
+		"Would you like to send input to the existing terminal?":
+		return true
+	}
+	return strings.HasPrefix(a.Title, "Do you want to approve network access to ") ||
+		strings.HasPrefix(a.Title, "Would you like to send input to terminal ")
+}
+
 // CodexOption is a numbered option of a Codex dialog.
 type CodexOption struct {
 	Key         string // its number, which picks it
