@@ -11,8 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage select ledger and
-// extension entries for standing, recall, hand-off and Inbox; memoryEntryUses/memoryExtensionUses classify sources.
+// The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage select ledger and extension entries for standing, recall, hand-off and Inbox; memoryEntryUses/memoryExtensionUses classify sources.
 
 // assembleRole is who an assembly is for.
 type assembleRole int
@@ -24,8 +23,7 @@ const (
 	assembleInbox
 )
 
-// Byte budgets for entry text (#15312): ledger and memory-extension entries spend apart. See docs/assistant/health.md
-// "Budgets" for the standing tiers and the scene rules.
+// Byte budgets for entry text (#15312): ledger and memory-extension entries spend apart. See docs/assistant/health.md "Budgets" for the standing tiers and the scene rules.
 const (
 	memoryStandingSpaceMax    = 1536
 	memoryStandingPersonalMax = 1536
@@ -87,9 +85,8 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 		e := entries[i]
 		u := info(e)
 		ext := strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix)
-		if ext && f.MemoryCheck && (e.Where != nil || e.Who != nil || e.When != nil) {
-			// H2: a triple-carrying entry reports the actual role instead of the hardcoded "any".
-			e.Scope.Executor = f.MemoryRole
+		if ext {
+			e.Scope.Executor = memoryExecutor(e, f)
 		}
 		if !entryCarried(e, u, f) {
 			continue
@@ -140,6 +137,14 @@ func entryScene(info infoUse, f assembleFor) scene {
 		return sceneSourceTrack
 	}
 	return sceneElsewhere
+}
+
+// memoryExecutor keeps the historical "any" unless H2 is on and this entry carries a triple.
+func memoryExecutor(e proto.AssistantEntry, f assembleFor) string {
+	if f.MemoryCheck && (e.Where != nil || e.Who != nil || e.When != nil) {
+		return f.MemoryRole
+	}
+	return "any"
 }
 
 // entryApplicable checks an extension entry's H2 triple; ledger entries and the off path are unchanged.

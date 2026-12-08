@@ -187,6 +187,14 @@ func TestPlaceCoordCollapsesInternalWhitespace(t *testing.T) {
 	}
 }
 
+func TestTodoIDCurrentPlaceNormalizes(t *testing.T) {
+	todo := CurrentPlace(SystemPersona, "", "", " TODO_AbC\t123 ")
+	ref := qaPlace(proto.AssistantEntryPlaceTask, "todo_abc 123")
+	if depth := placeCoverDepth(ref, todo, false); depth != PlaceTask {
+		t.Fatalf("normalized TodoID cover depth = %d, want %d", depth, PlaceTask)
+	}
+}
+
 func TestWhereReincludedNearestDepthWins(t *testing.T) {
 	spaceX := qaPlace(proto.AssistantEntryPlaceSpace, "qa-space-x")
 	projectY := qaPlace(proto.AssistantEntryPlaceProject, "qa-project-y")

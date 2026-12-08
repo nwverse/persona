@@ -196,8 +196,7 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 		{http.MethodPatch, "/api/v1/assistant/memory/note-1", `{"revision":"rev","title":"Travel"}`},
 		{http.MethodDelete, "/api/v1/assistant/memory/note-1", ``},
 	} {
-		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all
-		// requests, so they answer 200 rather than failing somewhere past the gate).
+		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all requests, so they answer 200 rather than failing somewhere past the gate).
 		for _, role := range []string{"answer", roleExtension} {
 			if code := do(tc.method, tc.path, role, tc.body); code != http.StatusForbidden {
 				t.Fatalf("%s %s as %s: %d, want 403", tc.method, tc.path, role, code)
@@ -285,8 +284,7 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 }
 
-// Conversation launcher/model resolution: unknown non-main keeps its runtime, main follows main, a gone launcher is
-// refused, a dropped model falls back, and a fresh main carries the old runtime once.
+// Conversation launcher/model resolution: unknown non-main keeps its runtime, main follows main, a gone launcher is refused, a dropped model falls back, and a fresh main carries the old runtime once.
 func TestSendParams(t *testing.T) {
 	fastLauncherRecovery(t)
 	ctx := context.Background()
@@ -361,8 +359,7 @@ func TestRename(t *testing.T) {
 	}
 }
 
-// The legacy persona_settings list includes assistant and hub settings. The assistant changes its own settings after
-// phone approval and forwards the hub's settings to the hub.
+// The legacy persona_settings list includes assistant and hub settings. The assistant changes its own settings after phone approval and forwards the hub's settings to the hub.
 func TestSettingsTool(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -484,8 +481,7 @@ func TestBoolSettingsSet(t *testing.T) {
 			t.Fatalf("%s approved: %s", key, out)
 		}
 	}
-	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default
-	// merged tier, setting false disables the gate to off instead of reporting unchanged.
+	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default merged tier, setting false disables the gate to off instead of reporting unchanged.
 	{
 		const key = "assistant.done_needs_delivery"
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
@@ -524,8 +520,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	}
 }
 
-// The approval card names the new relay preference in the owner's language, rather than falling back to the English
-// description shown to the assistant. Declining each card leaves the setting ready for the next language case.
+// The approval card names the new relay preference in the owner's language, rather than falling back to the English description shown to the assistant. Declining each card leaves the setting ready for the next language case.
 func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()

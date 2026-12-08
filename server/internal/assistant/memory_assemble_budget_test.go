@@ -33,8 +33,7 @@ func knownGeneral(proto.AssistantEntry) infoUse { return infoUse{Known: true} }
 
 var standingMain = assembleFor{Role: assembleStanding, SpaceKnown: true}
 
-// H2: off, and entries without a triple, keep the old "any" scope; on filters a known role mismatch and replaces
-// "any" with the actual role only on triple-carrying entries.
+// H2: off, and entries without a triple, keep the old "any" scope; on filters a known role mismatch and replaces "any" with the actual role only on triple-carrying entries.
 func TestMemoryApplicabilityAssembly(t *testing.T) {
 	who := func(role string) *proto.AssistantEntryWho {
 		return &proto.AssistantEntryWho{Mode: proto.AssistantEntryApplicabilityLimited, Executors: []string{role}}
@@ -47,6 +46,9 @@ func TestMemoryApplicabilityAssembly(t *testing.T) {
 	off := assembleEntries(entries, standingMain, knownGeneral)
 	if got := strings.Join(off.IDs(), ","); got != "memory-extension:qa-leader,memory-extension:qa-plain,memory-extension:qa-worker" {
 		t.Fatalf("off ids = %s", got)
+	}
+	if off.Entries[0].Scope.Executor != "any" {
+		t.Fatalf("off executor = %q", off.Entries[0].Scope.Executor)
 	}
 	f := standingMain
 	f.MemoryCheck, f.MemoryRole = true, "worker"
@@ -81,8 +83,7 @@ func TestMemoryStandingBudgetsApart(t *testing.T) {
 	if got := entryIDList(a.Entries); !slices.Equal(got, want) {
 		t.Errorf("standing, the ledger's oldest = %v, want %v", got, want)
 	}
-	// An extension entry from elsewhere (personal, general) spends the same extension budget, not the ledger's
-	// personal one.
+	// An extension entry from elsewhere (personal, general) spends the same extension budget, not the ledger's personal one.
 	elsewhere := func(e proto.AssistantEntry) infoUse {
 		if strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) {
 			return infoUse{Known: true, SourceTrack: "qa-plain"}

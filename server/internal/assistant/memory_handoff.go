@@ -38,7 +38,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	f := assembleFor{Role: assembleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
 	s.checkMemoryApplicability(ctx, &f, t.Supervisor, "worker", t.Project)
 	if f.MemoryCheck && t.TodoID != "" {
-		f.MemoryPlace[memoryapp.PlaceTask] = t.TodoID
+		f.MemoryPlace = memoryapp.CurrentPlace(f.MemoryPlace[memoryapp.PlaceSystem], f.MemoryPlace[memoryapp.PlaceSpace], f.MemoryPlace[memoryapp.PlaceProject], t.TodoID)
 	}
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true

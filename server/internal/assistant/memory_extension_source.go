@@ -16,8 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache
-// serves standing, dispatch, Inbox and recall assemblies.
+// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
 
 // memorySourceReader is the extensions' manager as the memory source reads it.
 type memorySourceReader interface {
@@ -30,16 +29,14 @@ var _ memorySourceReader = (*extmgr.Manager)(nil)
 const (
 	memoryExtensionFresh = memrecall.CacheFresh
 	memoryExtensionRetry = memrecall.CacheRetryBase
-	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important
-	// first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
+	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
 	memoryRecallMax = 3072
 	memoryInboxMax  = 1 << 10
 	// memoryProjectRecallBoost is added to the recall score of entries matching the active project scope.
 	memoryProjectRecallBoost = 200
 )
 
-// memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate
-// caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
+// memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
 type memoryExtensionCache struct {
 	r    memorySourceReader
 	now  func() time.Time
@@ -50,8 +47,7 @@ type memoryExtensionCache struct {
 // memoryExtensionWait is the longest an assembly waits for a read when it has no batch of the current generation.
 const memoryExtensionWait = 3 * time.Second
 
-// errMemorySourcesSlow: the memory sources did not answer within memoryExtensionWait; the read goes on for the next
-// assembly.
+// errMemorySourcesSlow: the memory sources did not answer within memoryExtensionWait; the read goes on for the next assembly.
 var errMemorySourcesSlow = errors.New("the memory sources did not answer in time")
 
 // setMemorySources makes the extensions' manager e the memory extension's source when it reads memory sources.
@@ -92,8 +88,7 @@ func memoryReadBounds() extmgr.MemoryReadBounds {
 		CallTimeout: memoryExtensionCallTimeout, AnswerMost: memoryExtensionAnswerMost}
 }
 
-// memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes
-// no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
+// memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
 func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool) {
 	out := memoryExtensionBatch{Tagged: true}
 	failed := false
@@ -125,8 +120,7 @@ func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch
 	return out, failed
 }
 
-// standingOnly is b with its standing entries only: only those are meant for a standing channel; the others come in
-// by relevance in a recall, a hand-off or the Inbox.
+// standingOnly is b with its standing entries only: only those are meant for a standing channel; the others come in by relevance in a recall, a hand-off or the Inbox.
 func (b memoryExtensionBatch) standingOnly() memoryExtensionBatch {
 	out := memoryExtensionBatch{Tagged: b.Tagged, Names: b.Names, StandingBytes: b.StandingBytes}
 	for _, e := range b.Entries {
@@ -150,8 +144,7 @@ func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memory
 	return assembleEntries(all, f, info)
 }
 
-// extensionMemoryBatch is the memory extension's entries for one of the owner's own assemblies; none without a source.
-// The callers check the receiver may see personal entries before any of them goes anywhere.
+// extensionMemoryBatch is the memory extension's entries for one of the owner's own assemblies; none without a source. The callers check the receiver may see personal entries before any of them goes anywhere.
 func (s *Service) extensionMemoryBatch(ctx context.Context) memoryExtensionBatch {
 	if s.memoryExtension == nil {
 		return memoryExtensionBatch{}
@@ -164,9 +157,7 @@ type memoryExtensionCached interface {
 	CachedMemoryExtensionEntries(ctx context.Context) memoryExtensionBatch
 }
 
-// cachedExtensionMemoryBatch is extensionMemoryBatch without waiting for a read, for the standing context of an
-// owner's message: what the source keeps for the current generation, or none until its read is done. A source that
-// keeps nothing (a test's) answers at once anyway.
+// cachedExtensionMemoryBatch is extensionMemoryBatch without waiting for a read, for the standing context of an owner's message: what the source keeps for the current generation, or none until its read is done. A source that keeps nothing (a test's) answers at once anyway.
 func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensionBatch {
 	if c, ok := s.memoryExtension.(memoryExtensionCached); ok {
 		return c.CachedMemoryExtensionEntries(ctx)
@@ -219,9 +210,7 @@ func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, 
 	return appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup))
 }
 
-// agentStartMemory is the context block of the memory extension's entries an Agent started outside a plan carries
-// on machine (an agent the assistant starts, a to-do handed to a new Agent): general entries query (what it is asked)
-// bears on, only on the owner's own computer; never a sensitive one, as no confirmed plan named their categories.
+// agentStartMemory is the context block of the memory extension's entries an Agent started outside a plan carries on machine (an agent the assistant starts, a to-do handed to a new Agent): general entries query (what it is asked) bears on, only on the owner's own computer; never a sensitive one, as no confirmed plan named their categories.
 func (s *Service) agentStartMemory(ctx context.Context, machine, query string) string {
 	if machine == "" || machine != s.settings(ctx).MachineID {
 		return ""
@@ -240,8 +229,7 @@ func (s *Service) agentStartMemory(ctx context.Context, machine, query string) s
 	return s.renderMemoryEntries(ctx, a)
 }
 
-// inboxMemoryContext is the Inbox helper's background block of the memory extension's entries for the item query
-// (scene 5): general entries the item bears on, never a sensitive one, the most important within memoryInboxMax.
+// inboxMemoryContext is the Inbox helper's background block of the memory extension's entries for the item query (scene 5): general entries the item bears on, never a sensitive one, the most important within memoryInboxMax.
 func (s *Service) inboxMemoryContext(ctx context.Context, query string) []prompts.ExtensionContext {
 	b := s.extensionMemoryBatch(ctx)
 	if len(b.Entries) == 0 {
@@ -270,9 +258,7 @@ type recalledMemory struct {
 	Extension string `json:"-"`
 }
 
-// resolveRecallProject determines the effective project filter (slug and optional KB display name) for a recall call:
-// explicitProject always wins; when empty, a leader conversation falls back to its bound direction project while main
-// chat and unbound sessions stay empty.
+// resolveRecallProject determines the effective project filter (slug and optional KB display name) for a recall call: explicitProject always wins; when empty, a leader conversation falls back to its bound direction project while main chat and unbound sessions stay empty.
 func (s *Service) resolveRecallProject(ctx context.Context, session, explicitProject string) (string, string) {
 	var boundSlug, boundName string
 	isLeader := s.isLeader(ctx, session)
@@ -287,9 +273,7 @@ func (s *Service) recallExtensionMemory(ctx context.Context, session, tag, proje
 	return s.recallExtensionMemoryFor(ctx, session, tag, project, "")
 }
 
-// recallExtensionMemoryFor recalls extension memory entries for session (scene 2), applying visibility checks, unified
-// project-scope filtering/boost (memrecall.EntryProjectMatch), existing recall sort keys, unchanged memoryRecallMax
-// byte budget, and atomic per-turn deduplication via TurnRecallLedger.
+// recallExtensionMemoryFor recalls extension memory entries for session (scene 2), applying visibility checks, unified project-scope filtering/boost (memrecall.EntryProjectMatch), existing recall sort keys, unchanged memoryRecallMax byte budget, and atomic per-turn deduplication via TurnRecallLedger.
 func (s *Service) recallExtensionMemoryFor(ctx context.Context, session, tag, projectSlug, projectName string) []recalledMemory {
 	b := s.extensionMemoryBatch(ctx)
 	if len(b.Entries) == 0 {

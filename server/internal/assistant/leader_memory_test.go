@@ -108,3 +108,25 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 		t.Fatalf("wrong machine received leader memory: %+v", wrong)
 	}
 }
+
+func TestLeaderProjectProvenanceTailAndWholeLineBudget(t *testing.T) {
+	ctx := context.Background()
+	s, _ := notesEnv(t)
+	on := true
+	setSettings(t, s, func(v *Settings) { v.MemoryApplicability = &on })
+	where := &wire.MemoryWhere{Mode: "unstated", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "qa-origin", Name: "QA Origin"}}}
+	setEntry := func(text string) {
+		s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{{Tagged: true,
+			Entries: []wire.MemoryEntry{{ID: "qa-tail", Text: text, Subjects: []string{"天气-app"}, Status: "active", Where: where}}}})}
+	}
+	setEntry("qa leader rule")
+	_, entries := s.leaderProjectMemoryEntriesWith(ctx, "server", "conv_lead", nil)
+	if len(entries) != 1 || !strings.Contains(entries[0].Text, "qa leader rule") || !strings.Contains(entries[0].Text, "QA Origin") {
+		t.Fatalf("leader provenance tail missing: %+v", entries)
+	}
+	setEntry(strings.Repeat("x", 1520))
+	_, entries = s.leaderProjectMemoryEntriesWith(ctx, "server", "conv_lead", nil)
+	if len(entries) != 0 {
+		t.Fatalf("over-budget leader line was clipped or carried: %+v", entries)
+	}
+}

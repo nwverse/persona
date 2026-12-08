@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -29,11 +30,10 @@ const (
 
 // nonSensitiveExtensionEntries returns the entries from b that conversation session may use and that carry no
 // sensitive category (strictly non-sensitive and known).
-func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session string, b memoryExtensionBatch) []memoryExtensionEntry {
+func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session string, b memoryExtensionBatch, f assembleFor) []memoryExtensionEntry {
 	if len(b.Entries) == 0 {
 		return nil
 	}
-	f := s.assembleForConversation(ctx, session, assembleStanding)
 	info := s.memoryExtensionUses(ctx, b.Tagged)
 	var out []memoryExtensionEntry
 	for _, e := range b.Entries {
@@ -43,10 +43,11 @@ func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session stri
 			OriginSpace: e.OriginSpace,
 			Category:    e.Categories,
 			Tag:         e.Tags,
-			Scope:       proto.AssistantEntryScope{Executor: f.MemoryRole, Personal: true},
+			Scope:       proto.AssistantEntryScope{Executor: "any", Personal: true},
 			Status:      "active",
 			Where:       e.Where, Who: e.Who, When: e.When, MemoryExtension: e.Source,
 		}
+		ae.Scope.Executor = memoryExecutor(ae, f)
 		if !entryApplicable(ae, f) {
 			continue
 		}
@@ -136,22 +137,27 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		if checkDedup == nil {
 			checkDedup = s.standingTurnDedup(ctx, session, b)
 		}
-		visible := s.nonSensitiveExtensionEntries(ctx, session, b)
-		sourceByID := map[string]string{}
+		f := s.assembleForConversation(ctx, session, assembleStanding)
+		visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
+		byID := map[string]memoryExtensionEntry{}
 		candidates := make([]memrecall.EntityEntry, 0, len(visible))
 		for idx, e := range visible {
 			id := memoryExtensionIDPrefix + e.ID
-			sourceByID[id] = e.Source
+			byID[id] = e
 			candidates = append(candidates, memrecall.NewEntityEntry(id, e.Text, e.Tags, e.Rank, idx))
 		}
 		for _, m := range memrecall.MatchEntityEntries(queryLower, candidates, checkDedup, normalizeMemoryLine) {
 			if left == 0 {
 				break
 			}
-			if appendLine(m.Entry().Text()) {
-				id := m.Entry().ID()
+			id := m.Entry().ID()
+			text := m.Entry().Text()
+			if f.MemoryCheck {
+				text += memoryapp.ProvenanceTail(byID[id].Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
+			}
+			if appendLine(text) {
 				checkDedup.Add(id, normalizeMemoryLine(m.Entry().Text()))
-				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: sourceByID[id]})
+				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: byID[id].Source})
 			}
 		}
 	}

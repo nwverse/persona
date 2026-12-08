@@ -10,17 +10,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Ledger-entry classification for the assembler (#13532, docs/assistant/health.md "Memory by scene"): the one
-// place reading an entry's source space and categories.
+// Ledger-entry classification for the assembler (#13532, docs/assistant/health.md "Memory by scene"): the one place reading an entry's source space and categories.
 
-// memoryEntrySource lists ledger entries newest first (each page the next older one): the manager database, or a
-// test's.
+// memoryEntrySource lists ledger entries newest first (each page the next older one): the manager database, or a test's.
 type memoryEntrySource interface {
 	NewestAssistantEntries(context.Context, proto.AssistantEntriesParams, bool) (proto.AssistantEntriesResult, error)
 }
 
-// memoryEntrySrc is where the assembler reads entries: Service.memoryEntries when a test set one, else the manager
-// database; nil when there is none.
+// memoryEntrySrc is where the assembler reads entries: Service.memoryEntries when a test set one, else the manager database; nil when there is none.
 func (s *Service) memoryEntrySrc() memoryEntrySource {
 	if s.memoryEntries != nil {
 		return s.memoryEntries
@@ -32,8 +29,7 @@ func (s *Service) memoryEntrySrc() memoryEntrySource {
 // entryTrackUnknown marks an entry whose track cannot be told: it is in no conversation's own track and not known.
 const entryTrackUnknown = "-"
 
-// memoryEntryUses computes source track, own/track-default categories and untagged conversation tags; unknown
-// category or track makes an entry not known (info_use.go holds the scene rules).
+// memoryEntryUses computes source track, own/track-default categories and untagged conversation tags; unknown category or track makes an entry not known (info_use.go holds the scene rules).
 func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.AssistantEntry) func(proto.AssistantEntry) infoUse {
 	tagging := s.infoTagging(ctx)
 	type floor struct {
@@ -115,11 +111,9 @@ func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.Assistant
 	}
 }
 
-// The memory extension is the assembler's second source (#13586): memory.entries supplies origin_space, categories,
-// standing/rank and the optional applicability triple; memoryExtensionUses applies the same scene rules as the ledger.
+// The memory extension is the assembler's second source (#13586): memory.entries supplies origin_space, categories, standing/rank and the optional applicability triple; memoryExtensionUses applies the same scene rules as the ledger.
 
-// memoryExtensionIDPrefix starts the id of every entry of the memory extension as the assembler carries it, so a
-// to-do's brief tells them from the ledger's.
+// memoryExtensionIDPrefix starts the id of every entry of the memory extension as the assembler carries it, so a to-do's brief tells them from the ledger's.
 const memoryExtensionIDPrefix = memoryapp.ExtensionEntryIDPrefix
 
 // memoryExtensionEntry is an entry of the memory extension as a source hands it over.
@@ -140,8 +134,7 @@ type memoryExtensionEntry struct {
 	Source string
 }
 
-// memoryExtensionBatch is one source's batch. Tagged promises origin_space/categories were written on every entry;
-// otherwise a missing field means nothing is known (an older extension).
+// memoryExtensionBatch is one source's batch. Tagged promises origin_space/categories were written on every entry; otherwise a missing field means nothing is known (an older extension).
 type memoryExtensionBatch struct {
 	Entries       []memoryExtensionEntry
 	Tagged        bool
@@ -149,8 +142,7 @@ type memoryExtensionBatch struct {
 	StandingBytes int      // stated standing budget; 0 none
 }
 
-// standingBudget is the extension's own standing budget (#15312): its stated bytes up to the larger of the owner's
-// valid choice and memoryExtensionStandingMost, or the owner choice when it states none. The assembler applies the ceiling.
+// standingBudget is the extension's own standing budget (#15312): its stated bytes up to the larger of the owner's valid choice and memoryExtensionStandingMost, or the owner choice when it states none. The assembler applies the ceiling.
 func (b memoryExtensionBatch) standingBudget(owner int) int {
 	if !slices.Contains(memoryExtensionStandingOptions, owner) {
 		owner = memoryExtensionStandingDefault
@@ -161,8 +153,7 @@ func (b memoryExtensionBatch) standingBudget(owner int) int {
 	return min(b.StandingBytes, max(owner, memoryExtensionStandingMost))
 }
 
-// memoryExtensionSource hands the assembler the memory extension's entries: personal says the receiver may see what
-// is about the owner (every one of them is).
+// memoryExtensionSource hands the assembler the memory extension's entries: personal says the receiver may see what is about the owner (every one of them is).
 type memoryExtensionSource interface {
 	MemoryExtensionEntries(ctx context.Context, personal bool) (memoryExtensionBatch, error)
 }
@@ -191,8 +182,7 @@ func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
 	return out
 }
 
-// memoryExtensionUses applies the same strict rules: tagged entries keep their track and inherit defaults;
-// untagged ones are unknown-track and sensitive elsewhere; unknown category/track is not known.
+// memoryExtensionUses applies the same strict rules: tagged entries keep their track and inherit defaults; untagged ones are unknown-track and sensitive elsewhere; unknown category/track is not known.
 func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(proto.AssistantEntry) infoUse {
 	return func(e proto.AssistantEntry) infoUse {
 		cats, ok := normalCategories(e.Category)
@@ -205,8 +195,7 @@ func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(pro
 	}
 }
 
-// memorySources are the assembler's sources together, oldest first: the memory extension's entries, then the
-// ledger's. Each entry is seen by its own source's rules and spends its own source's budget (assembleEntries).
+// memorySources are the assembler's sources together, oldest first: the memory extension's entries, then the ledger's. Each entry is seen by its own source's rules and spends its own source's budget (assembleEntries).
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
 	extEntries := ext.assistantEntries()
 	if len(extEntries) == 0 {
