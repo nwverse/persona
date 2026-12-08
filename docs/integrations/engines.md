@@ -454,6 +454,10 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   - no Agent is in it or bound to it (working, idle or waiting for an answer), no start is in flight, no failed start keeps it for a retry and no Codex waits for its thread there;
   - only a shell is in front (herdr `pane.process_info`), and on Orca nothing else is in the terminal at all: Orca's `terminal.inspectProcess`, fenced to the terminal's incarnation, proves the shell idle (`idleShellProven`: no program in front, no job behind the shell or stopped, no output since it looked). A quiet dev server, an editor, a CLI Persona doesn't recognize (pi, opencode), a background job, an answer Orca marks unverifiable and an Orca without the call all keep the terminal (#17039; before, "no agent process carries the pane's key" let those count as only a shell). No client has its terminal open;
   - its screen has not changed for the whole grace period; new output restarts the clock.
+  - for a Herdr pane with a known session, the manager confirms it has no open to-do or pending interaction and has passed the grace period since its latest activity, task completion, or archive change. If the manager cannot answer, the pane stays open.
+
+  For connected Herdr nodes, the App's Agent Follow-Up settings can disable reclamation or set its grace period in minutes (default 30). A node with `PERSONA_AGENT_TERMINAL_GRACE=off` or `0` also keeps its terminals. When both controls permit reclamation, an explicit node environment duration takes precedence over the App duration.
+  Before reclaiming a Herdr pane, the node saves its latest 24 lines in `finished-terminal-tails` in the node data directory. The files are local to the computer and use a hash of the session and pane IDs as their name. A read or write failure keeps the pane open.
 
   Terminals the user opened, a pane picked for Run Agent Here and the panes of other engines (Tern, Herdr App) are never touched. A workspace is never closed directly: closing the pane closes its tab when it was the only pane, and the engine drops a workspace with its last tab, so a workspace goes only when everything in it was such a terminal (the first shell of a worktree the assistant creates for an Agent is marked too, #10624: `worktree.create` with `for_agent`, herdr's `persona_worktree` token or the node's in-memory record; it closes with the same checks once every other pane of its workspace is a finished Agent terminal, so the whole workspace goes; a worktree the user creates is never marked). When the engine does not answer nothing is closed that round; a failed close is retried on a later round; the clocks live in memory, so a node restart closes later, never sooner. Closing never changes the session's stop cause: an Agent the hub stopped as `task_completed` or `idle` can still be resumed by the assistant afterwards (an Agent stopped by hand waits for the user's Resume; one that exited by itself has no cause, which the assistant may resume on purpose since #11528). Resume needs nothing new: within the grace period it runs in the kept shell (the same recovery lock keeps the two apart), after it in a new tab. Running the Agent with `exec` so the pane exits with it was rejected: the last output and the screen a failed start is diagnosed from would go at once, Resume could not reuse the shell, and the typed start's `&&` chains and per-shell quoting do not survive `exec` in fish or PowerShell.
 - **Orca terminal ownership** (#17041): Persona records a new Agent tab's original handle, incarnation and PTY root
@@ -560,14 +564,17 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   so its conversation is also a Claude transcript on this computer, which the node used to list a second time as a session not running;
   a message to that row asked T3 Code to take a session over, which the bridge cannot, and was refused. T3 Code's MCP tools and command
   line do not say which Claude session a thread runs; its state database does (`statev2.sqlite` beside `server-runtime.json`: the
-  latest provider thread of each thread, its driver and native session). The bridge reads it read-only with the system `sqlite3`, again
+  provider threads of each thread, their driver and native session). The bridge reads it read-only with the system `sqlite3`, again
   only when a Claude thread's latest run or status changes, and the thread's row names that transcript (`transcript`, as Paseo's rows
   do, [runtimes.md](runtimes.md)): the thread is listed once, its content (messages, tools, pictures, sub-Agents) is read from the
   transcript as for an agent in a terminal, and a message or a Resume addressed to the transcript goes to the thread
   (`takeOverInRuntime`). A thread whose latest provider thread is not Claude's names none, and a database the bridge cannot read (no
   `sqlite3`, another schema) names none: those threads are listed and read through `/mcp` as before. A Claude session no thread runs
-  is still refused, nothing sent. Only the latest Claude session of a thread is named: an earlier one (a thread whose provider thread
-  T3 Code replaced) stays listed as a session not running.
+  is still refused, nothing sent. A thread whose provider thread T3 Code replaced (its first message edited and sent again, its provider
+  session started again) went on in a new Claude session; the bridge reads every provider thread of the thread and names the Claude sessions
+  of its earlier ones too, newest first (`earlier_transcripts`, [runtimes.md](runtimes.md)), so the node lists none of them as a session
+  not running beside the thread and the manager shows no archive record under them (#26214). A thread whose latest provider thread is not
+  Claude's still names none, earlier ones included.
 - **Waiting on the user**: a run that asks a question or wants an approval keeps running in T3 Code, and its thread's status says only
   `running`; T3 Code's `waiting` means background work the run still holds. So for each live thread the bridge reads `pendingRequestCount`
   (`t3_thread_read`, as T3 Code's own command line does), and a thread with one or more is Needs you; `waiting` with none is working. A server
