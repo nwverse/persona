@@ -1679,6 +1679,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.ultracode" {
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
+	if method == "session.side_promote" {
+		return n.promoteSide(ctx, p.SessionID, false)
+	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
 		if _, _, held := n.agyOpenCall(method, p.SessionID); held { // its native fork would load it in the companion's agy
 			return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
@@ -1848,6 +1851,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ClaudeConfigDirs *[]string `json:"claude_config_dirs"`
 			// ClaudeDirsBlocked: patterns of config directories kept out (claudedirs.go); nil leaves them as they are.
 			ClaudeDirsBlocked *[]string `json:"claude_dirs_blocked"`
+			// CodexDirsBlocked: patterns of CODEX_HOME directories kept out (codexdirs.go, #24650); nil leaves them as they are.
+			CodexDirsBlocked *[]string `json:"codex_dirs_blocked"`
 			// AgentDirsBlocked: patterns of working folders whose sessions are kept out (agentdirs.go, #10053); nil
 			// leaves them as they are.
 			AgentDirsBlocked *[]string `json:"agent_dirs_blocked"`
@@ -1952,11 +1957,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
 		}
-		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil) { // partial updates leave the directories
+		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
 			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
+		}
+		if c.CodexDirsBlocked != nil {
+			n.setBlockedCodexDirs(*c.CodexDirsBlocked)
 		}
 		if c.Codex != nil {
 			n.configureCodex(*c.Codex)
@@ -2698,6 +2706,26 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		sctx = withSupervisionDelivery(sctx, p.MessageSource)
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
 		sctx, queued := withSendQueued(sctx)
+		if p.SessionID == "" && p.NewSessionID == "" && p.OpID != "" {
+			existing, finishOp, err := n.beginStartOp(ctx, p.OpID)
+			if err != nil {
+				return nil, err
+			}
+			if existing != nil {
+				return n.assistantSendResult(existing.SessionID, false), nil
+			}
+			defer func() {
+				var sess *proto.Session
+				if resultErr == nil {
+					if out, ok := result.(map[string]any); ok {
+						if sid, _ := out["session_id"].(string); sid != "" {
+							sess = &proto.Session{SessionID: sid, Launcher: p.Launcher, Cwd: p.Cwd, Assistant: true}
+						}
+					}
+				}
+				finishOp(sess)
+			}()
+		}
 		send := func() (string, error) {
 			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole))
 		}

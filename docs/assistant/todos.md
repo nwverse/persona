@@ -289,7 +289,7 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 
 | Read | Response |
 | --- | --- |
-| `GET /api/v1/tasks` | Flat `tasks` summaries with `counts` and an optional `next_cursor`. Pages have 50 rows by default. Set `limit` to 1–200 and pass `next_cursor` as `cursor` on the next read. Order is `updated_at` descending, then Manager and task ID ascending. |
+| `GET /api/v1/tasks` | Flat `tasks` summaries with `counts` and an optional `next_cursor`. Pages have 50 rows by default. Set `limit` to 1–200 and pass `next_cursor` as `cursor` on the next read. Order is `updated_at` descending, then Manager and task ID ascending. `q` (at most 200 characters, else `400 invalid_task_search`) keeps the tasks whose title or notes contain its words, case and surrounding spaces ignored, before paging; `counts` still cover every task. A cursor goes on only with the `q` it was made with (`400 invalid_task_cursor` otherwise). Managers that take `q` name `tasks_search_v1` (#24893); the hub answers a read with `q` `409 task_search_unavailable` when a manager it would ask does not, rather than mix unfiltered rows into the page. |
 | `GET /api/v1/tasks/revision` | Lightweight `{"revision": tag}` validator for the visible device list. |
 | `GET /api/v1/tasks/{id}` | The task and its brief, acceptance criteria, retained conversation rounds and decisions. Full credentials also see stored links, gates and handoff history. A task whose Agent did not start also carries `start_failure` (`code`, `args`, `machine`, `retry`) and `retry_with` ("Retrying on another launcher", #24265). |
 | `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
@@ -2030,7 +2030,7 @@ Routes under `/api/v1/modules/personal-todos`:
 
 | Request | Input and response |
 | --- | --- |
-| `GET /items` | Personal checklist items in newest-first order, as `{"items": [...]}`. |
+| `GET /items` | Personal checklist items in newest-first order, as `{"items": [...], "due": {...}}`. `due` splits the active items (not done, not set aside for Someday) into overdue, due today and later in the owner's time zone, the To-dos board's due buckets in the same shape and by the same rule (`docs/protocol/protocol.md` "Due buckets on the to-do board (#19376)"). The assistant's `personal_todo_list` tool returns the items without it. |
 | `POST /items` | Title, optional notes, section and checklist, plus the legacy `due_at`, `due_date`, `remind_at` and `priority` fields. Returns 201 with `{"item": ...}`. |
 | `GET /items/{id}` | One item by its original to-do ID. |
 | `PATCH /items/{id}` | Edit supported fields, including `done`. Omitted fields keep their values. To clear a due date or reminder, send null. |
