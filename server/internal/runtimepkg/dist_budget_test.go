@@ -308,7 +308,21 @@ func TestDistBudget(t *testing.T) {
 	// `antigravity/lib/{map,runtime,desktop}.js`) adds 16,242 B (436,988 B -> 453,230 B, measured with Go 1.27.1).
 	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
 	// `antigravity/lib/runtime.js` (#25962) adds 185 B (453,230 B -> 453,415 B).
-	const budget = 453_415
+	// Unwrapping Antigravity lazy-loaded `call_mcp_tool` / `default_api:call_mcp_tool` and folded `persona_call` /
+	// `persona_tool_call` calls for exact `ServerName === "persona"` with fail-closed Inbox/Guest auto-allow gates,
+	// prototype/own-property guards, envelope-smuggling checks, and dual-name/dual-container conflict handling
+	// (`antigravity/lib/{map,inbox-policy}.js`, #26003) adds 1,209 B (453,415 B -> 454,624 B, measured with Go 1.27.1).
+	// Auto-allowing attested Antigravity Inbox reads/greps of a session's own `.system_generated/steps/<N>/` outputs
+	// and media via `allow_once` only (`isInboxOwnStepsReadAllowed` with fail-closed structured-name, prototype/own-prop,
+	// non-read-key, expanded path-key, absolute/trimmed path, and strict field/location checks in
+	// `antigravity/lib/{inbox-policy,runtime}.js`) adds 1,007 B (454,624 B -> 455,631 B, measured with Go 1.27.1).
+	// Clearing model-discovery backoffs, channel catalogs, and the 24h `usage --json` blacklist on
+	// `runtime.binary_update` in `antigravity/lib/runtime.js` (#26007) adds 127 B (455,631 B -> 455,758 B).
+	// Accepting `agy 1.5.26` nameless `kind:"read"` `"Read <target>"` titles, cwd-relative `"File ..."` titles,
+	// strict `rawToolCall.args` & non-empty raw-path checks, path-like `"Read <path>"` hard-deny extraction,
+	// and bidirectional symlinked `$HOME` / `policyDir` / `brain` resolution in `antigravity/lib/inbox-policy.js`
+	// adds 1,053 B (455,758 B -> 456,811 B, measured with Go 1.27.1).
+	const budget = 456_811
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

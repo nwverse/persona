@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
@@ -618,7 +619,7 @@ func New(o Options) *Service {
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
-	s.conversationTagRoutes()
+	convtags.Routes(s.handle, tagsHost{s})
 	s.conversationTopicRoutes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
@@ -1596,7 +1597,8 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	go s.viewsComp().RegisterInlineTurn(context.WithoutCancel(ctx), r)
 	s.afterSettle(context.WithoutCancel(ctx), s.viewsComp().RegisterInlineTurnSettled, r.MachineID, r.SessionID)
 	if !meeting {
-		s.infoTagTurnEnded(ctx, r.SessionID) // its categories are not known until it is tagged (info_use.go)
+		s.infoTagTurnEnded(ctx, r.SessionID)              // its categories are not known until it is tagged (info_use.go)
+		s.infoTagTurnStart(ctx, r.MachineID, r.SessionID) // and its tagging starts now, not after the done delay
 		s.backgroundRoundTurnEnded(ctx, r.SessionID, time.Now())
 		s.availability().AvailTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability/availability.go)
 		s.viewsComp().PageTurnEnded(r.MachineID, r.SessionID, time.Now())          // the taps on pages it took up are answered (views/pages_actions.go)

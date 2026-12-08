@@ -213,8 +213,19 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		delete(b.Recs, oldKey)
 		b.Recs[key] = rec
 	}
-	limited := rec != nil && rec.Kind == ErrKindUsageLimit && rec.Failing() &&
-		(rec.QuotaScope == r.Scope || (rec.AgyQuota() && (rec.QuotaScope == "" || r.Scope == "")))
+	multiProtoEndpoints := target.multiProto && target.protocol != "" && rec != nil && len(rec.Endpoints) > 0
+	scopeMatches := rec != nil && (rec.QuotaScope == r.Scope || ((rec.AgyQuota() || target.runtime == "agy") && (rec.QuotaScope == "" || r.Scope == "")))
+	limited := false
+	if rec != nil && scopeMatches {
+		if multiProtoEndpoints {
+			if idx := findEndpointIndex(rec.Endpoints, target.protocol); idx >= 0 {
+				ep := rec.Endpoints[idx]
+				limited = ep.Kind == assistantwire.LauncherErrorKind(ErrKindUsageLimit) && rec.withEndpoint(ep, target.launcher).Failing()
+			}
+		} else {
+			limited = rec.Kind == ErrKindUsageLimit && rec.Failing()
+		}
+	}
 	// The raw error is what the terminal or the CLI printed, colour, prompt marks and shell startup noise included:
 	// clean it once, before anything reads its words (the classification among them).
 	cleanErr := r.Err
@@ -265,7 +276,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	}
 	if o := r.Observed; o != nil {
 		stale := false
-		if target.multiProto && target.protocol != "" && rec != nil {
+		if multiProtoEndpoints {
 			if idx := findEndpointIndex(rec.Endpoints, target.protocol); idx >= 0 {
 				stale = !rec.Endpoints[idx].CheckedAt.Equal(o.CheckedAt)
 			} else {
@@ -321,8 +332,25 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 			rec.TransientMisses = nil
 		}
 	}
+	otherUsageLimited := false
+	var keepEndpoints []assistantwire.EndpointHealth
+	if target.multiProto && target.protocol != "" {
+		keepEndpoints = make([]assistantwire.EndpointHealth, 0, len(old.Endpoints))
+		for _, existing := range old.Endpoints {
+			if existing.Protocol != target.protocol &&
+				existing.Kind == assistantwire.LauncherErrorKind(ErrKindUsageLimit) {
+				if old.withEndpoint(existing, "").Failing() {
+					otherUsageLimited = true
+				} else {
+					// Drop expired sibling usage-limit endpoints so clearing or replacing shared reset metadata cannot resurrect them.
+					continue
+				}
+			}
+			keepEndpoints = append(keepEndpoints, existing)
+		}
+	}
 	rec.CheckedAt, rec.Source, rec.Millis, rec.QuotaScope = at, r.Source, r.Millis, r.Scope
-	if limited && old.AgyQuota() && r.Scope == "" {
+	if (limited && old.AgyQuota() || otherUsageLimited) && r.Scope == "" {
 		rec.QuotaScope = old.QuotaScope
 	}
 	if limited && old.CheckedAt.After(at) {
@@ -336,7 +364,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	rec.ResetsAt, rec.LimitModels, rec.LimitResets = nil, nil, nil
 	foldUsageLimit := func() {
 		merged := LauncherHealth{}
-		if limited {
+		if limited || otherUsageLimited {
 			merged = old
 		}
 		FoldLimit(&merged, families, LimitResetOf(r, at))
@@ -383,7 +411,10 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 				foldUsageLimit()
 			}
 		}
-		rec.Endpoints = upsertEndpointHealth(rec.Endpoints, ep)
+		if (r.Ok || kind != ErrKindUsageLimit) && otherUsageLimited {
+			rec.LimitModels, rec.LimitResets, rec.ResetsAt = old.LimitModels, old.LimitResets, old.ResetsAt
+		}
+		rec.Endpoints = upsertEndpointHealth(keepEndpoints, ep)
 		aggregateEndpoints(rec, launcher)
 	} else if r.Ok {
 		rec.State, rec.Kind, rec.Error, rec.Fails, rec.Repairs, rec.BlockedReason = HealthOK, "", "", 0, 0, ""

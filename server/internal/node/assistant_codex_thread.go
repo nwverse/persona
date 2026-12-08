@@ -117,7 +117,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.call(ctx, method, params, &res); err != nil {
 		if resume && isCodexArchivedError(err) {
 			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
-			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": id}, nil); unarchiveErr != nil {
+			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": rawID}, nil); unarchiveErr != nil {
 				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
 			}
 			if retryErr := c.call(ctx, method, params, &res); retryErr != nil {
@@ -268,13 +268,16 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
 	}
-	_, effort := n.modesOf(c.p.id)
-	mode := n.codexPermissionMode(c.p.id)
 	c.p.mu.Lock()
-	if c.p.model.UseEffort {
-		effort = c.p.model.Effort
-	}
+	sessionID := c.p.id
+	model := c.p.model.Model
+	useEffort, modelEffort := c.p.model.UseEffort, c.p.model.Effort
 	c.p.mu.Unlock()
+	_, effort := n.modesOf(sessionID)
+	mode := n.codexPermissionMode(sessionID)
+	if useEffort {
+		effort = modelEffort
+	}
 	params := map[string]any{"threadId": thread, "input": input}
 	if c.p.agent == traexAgent {
 		mode = traexPermissionMode(c.p.origin, mode)
@@ -287,8 +290,8 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if model != "" {
+		params["model"] = model
 	}
 	if effort != "" && effort != effortAuto { // auto: the model's own default, which is no effort at all for Codex
 		params["effort"] = effort
@@ -305,7 +308,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if c.p != nil {
 		c.p.printed()
 	}
-	n.ttft.arm(c.p.id, sentAt, res.Turn.ID)
+	n.ttft.arm(sessionID, sentAt, res.Turn.ID)
 	c.mu.Lock()
 	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
 		c.turnID = res.Turn.ID

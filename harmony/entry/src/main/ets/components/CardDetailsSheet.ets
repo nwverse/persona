@@ -3,7 +3,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { outwardPlainText, outwardSafeMarkdown } from '../core/CardActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
-import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
+import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
@@ -24,13 +24,16 @@ export type CardDetailsFormat = 'text' | 'code' | 'terminal' | 'markdown';
 export struct CardDetailsSheet {
   @Require @Param title: string;
   @Param subtitle: string = '';
+  @Param senderText: string = '';
   @Param bodyText: string = '';
   @Param bodyFormat: CardDetailsFormat = 'text';
   @Param outwardWrite: boolean = false;
   @Param explanationLabel: string = '';
   @Param explanationText: string = '';
+  @Param referencesText: string = '';
   @Param rawLabel: string = '';
   @Param rawText: string = '';
+  @Param hideOriginal: boolean = false;
   @Param requestKey: string = '';
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Event onClose: () => void = () => {};
@@ -115,6 +118,15 @@ export struct CardDetailsSheet {
             .id('card.details.outward_notice')
           }
 
+          if (this.senderText) {
+            PersonaStatusPill({
+              tone: 'neutral',
+              label: this.senderText,
+              showDot: true,
+              identity: 'card.details.sender'
+            })
+          }
+
           if (this.explanationText) {
             Column({ space: Tokens.spaceXs }) {
               if (this.explanationLabel) {
@@ -139,6 +151,18 @@ export struct CardDetailsSheet {
             .width('100%')
             .alignItems(HorizontalAlign.Start)
             .id('card.details.explanation')
+          }
+
+          if (this.referencesText) {
+            Text(this.referencesText)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.secondary)
+              .wordBreak(WordBreak.BREAK_WORD)
+              .width('100%')
+              .id('card.details.references')
           }
 
           if (this.bodyText) {
@@ -225,7 +249,7 @@ export struct CardDetailsSheet {
             .alignItems(HorizontalAlign.Start)
           }
 
-          if (this.rawText) {
+          if (!this.hideOriginal && this.rawText) {
             Column({ space: Tokens.spaceS }) {
               Disclosure({
                 open: this.originalOpen,
