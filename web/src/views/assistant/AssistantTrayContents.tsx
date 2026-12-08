@@ -17,6 +17,7 @@ import { stateName } from "../../lib/state-labels";
 import { useStore } from "../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../lib/todos";
 import { latestReview, reviewState } from "../../lib/supervision";
+import { latestTaskConclusion, projectedWaitingReason } from "../../lib/needs-you-summary";
 import { useCachedDirectionNames } from "../../lib/direction-names";
 import type { InboxItem } from "../../lib/inbox";
 import type { Interaction, Session } from "../../lib/types";
@@ -65,6 +66,11 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   }
   if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t("assistant-tasks.review_user_check") };
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+  if (item.todo.view?.reason === "stopped_unfinished") {
+    // Say why it waits while folded too; the opened body repeats the conclusion in full (#26204).
+    const line = projectedWaitingReason(item.todo) || latestTaskConclusion(item.todo) || t("assistant-tasks.stopped_unfinished_hint");
+    return { title: item.todo.title, line, kicker: t("assistant-tasks.stopped_unfinished_status") };
+  }
   return { title: item.todo.title, kicker: waitsLabel(item.todo, item.status), danger: item.status === "failed" || item.status === "interrupted" };
 }
 
