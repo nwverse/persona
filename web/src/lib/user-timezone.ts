@@ -9,9 +9,11 @@ import { api, getToken, isTemporaryViewSession, onCredentialChange } from "./api
 let syncedZone: string | undefined;
 let inFlight: Promise<void> | undefined;
 let started = false;
-// Settles after the first sync attempt that had a credential. Usage history reads await it so the profile zone
-// write is ordered before the first usage query (review finding 3).
-let firstSync: Promise<void> | null = null;
+// The sync promise usage reads await. It is replaced on every new credentialed attempt (the on-demand
+// startup sync, a credential/owner change, or a retry), so a usage read after an owner switch waits
+// for the NEW owner's zone write instead of the first owner's settled promise (independent review
+// round 2, finding 1). The promise never rejects: a failed write is swallowed and clears syncedZone.
+let currentSync: Promise<void> | null = null;
 
 /** The browser's IANA zone (e.g. "Asia/Shanghai"), falling back to UTC when Intl is unavailable. */
 export function browserTimeZone(): string {
@@ -31,35 +33,51 @@ function hasCredential(): boolean {
   }
 }
 
-/** Resolves once the first credentialed timezone sync has settled; resolves immediately when there is no
- *  credential (the usage reads then fail/empty on their own auth path). */
-export function timezoneSyncReady(): Promise<void> {
-  return firstSync ?? Promise.resolve();
+/**
+ * Ordering gate for usage history reads: resolves once the current credentialed timezone sync has
+ * settled. Starts the sync on demand when the shell's post-render starter has not run yet — a lazy
+ * Resources/Token Calendar chunk can issue its first usage read before `app-after-render` loads
+ * (`main.tsx` renders App first and dynamically imports the post-render module afterwards).
+ */
+export function ensureBrowserTimezoneSynced(): Promise<void> {
+  return currentSync ?? syncBrowserTimezone();
 }
 
-/** Report this browser's zone once per page session. Failures are swallowed: the page works with the hub zone.
- *  With no token (or a temporary/read-only session) it sends nothing; the credential listener retries after login. */
+/** Readiness gate kept for existing callers/tests; delegates to the on-demand ensure. */
+export function timezoneSyncReady(): Promise<void> {
+  return ensureBrowserTimezoneSynced();
+}
+
+/** Report this browser's zone. Failures are swallowed: the page works with the hub zone. With no token
+ *  (or a temporary/read-only session) it sends nothing and settles the gate so usage reads take their own
+ *  auth path; the credential listener retries after login. Joins an in-flight write before the zone
+ *  early-return because `syncedZone` is marked before the PUT starts. */
 export function syncBrowserTimezone(): Promise<void> {
   const zone = browserTimeZone();
-  if (!zone || !hasCredential()) return Promise.resolve();
-  if (zone === syncedZone) return Promise.resolve();
+  if (!zone || !hasCredential()) {
+    currentSync = Promise.resolve();
+    return currentSync;
+  }
   if (inFlight) return inFlight;
+  if (zone === syncedZone && currentSync) return currentSync;
   syncedZone = zone;
   const p = api<unknown>("/assistant", { method: "PUT", json: { timezone: zone } })
     .then(() => undefined)
     .catch(() => {
-      // Allow a later startup/credential retry to report again after a transient failure.
+      // Allow a later startup/credential/retry attempt to report again after a transient failure.
       syncedZone = undefined;
     })
     .finally(() => {
       inFlight = undefined;
     });
-  if (!firstSync) firstSync = p.catch(() => {});
+  inFlight = p;
+  currentSync = p; // the catch above makes p never reject
   return p;
 }
 
 /** Start the one-time device sync from the post-render shell, and re-sync when the credential/owner changes
- *  (e.g. a fresh login after the shell first mounted, or sign-out/sign-in). Safe to call once. */
+ *  (e.g. a fresh login after the shell first mounted, or sign-out/sign-in). Safe to call once; an on-demand
+ *  sync already started by a usage read is joined rather than duplicated. */
 export function startBrowserTimezoneSync(): void {
   if (started) return;
   started = true;
