@@ -201,6 +201,66 @@ test('ConversationTray monotonic epoch/rev guard and views.json samples replay a
   );
   assert.equal(projFallback.source, 'fallback');
   assert.equal(projFallback.running.fromServer, false);
+
+  // parseConversationTray rejects malformed / non-integer wire inputs
+  assert.equal(trays.parseConversationTray({ epoch: 'e1', rev: 1.5, as_of: 1000, entries: {} }), undefined);
+  assert.equal(trays.parseConversationTray({ epoch: 'e1', rev: 1, entries: {} }), undefined);
+  assert.equal(trays.parseConversationTray({ epoch: 'e1', rev: 1, as_of: 1000, entries: [] }), undefined);
+  assert.deepEqual(trays.parseConversationTray({ epoch: 'e1', rev: 1, as_of: 1000, entries: { running: { n: 1.2 } } }), {
+    epoch: 'e1',
+    rev: 1,
+    as_of: 1000,
+    entries: {}
+  });
+
+  // Server-claimed review / verify / parked task must NOT duplicate inside needsRows
+  const nowStr = '2026-12-08T05:00:00Z';
+  const contestedTodos = [
+    {
+      id: 't-rev-overdue',
+      title: 'Overdue supervisor review',
+      origin: 'c1',
+      supervision: { state: 'pending_review', pending_since: '2026-12-08T01:00:00Z' },
+      agents: []
+    },
+    {
+      id: 't-user-check',
+      title: 'Optional check task',
+      origin: 'c1',
+      done_at: '2026-12-08T04:00:00Z',
+      supervision: { state: 'user_check' },
+      agents: []
+    }
+  ];
+  const dedupServerTray = trays.parseConversationTray({
+    epoch: 'e2',
+    rev: 1,
+    as_of: Date.parse(nowStr),
+    entries: {
+      running: { n: 0 },
+      verify: { n: 1, rows: [{ key: 'task:t-user-check' }] },
+      parked: { n: 0 },
+      review: { n: 1, rows: [{ key: 'task:t-rev-overdue' }] },
+      finished: { n: 0 }
+    }
+  });
+  const dedupProj = trays.projectTrayWithServerEntries(
+    dedupServerTray,
+    contestedTodos,
+    [],
+    [],
+    {},
+    [],
+    'work',
+    'g1',
+    'c1',
+    'main',
+    Date.parse(nowStr)
+  );
+  assert.deepEqual(dedupProj.needsRows.map((r) => r.wireKey), []);
+  assert.deepEqual(dedupProj.review.rows.map((r) => [r.wireKey, r.status]), [['task:t-rev-overdue', 'followup']]);
+  assert.deepEqual(dedupProj.verify.rows.map((r) => [r.wireKey, r.status]), [['task:t-user-check', 'checking']]);
+  assert.equal(dedupProj.rows.length, 2);
 });
 
 test('ConversationTray replays all shared spec/fixtures/entries/tray/cases.json & expected.tray cases', () => {
@@ -236,6 +296,19 @@ test('ConversationTray replays all shared spec/fixtures/entries/tray/cases.json 
       Date.parse(input.now)
     );
     assert.equal(proj.source, 'server', `${tc.name}: source should be server`);
+
+    // Assert every wireKey appears at most once across proj.rows and never duplicates server-claimed keys in needsRows
+    const allWireKeys = proj.rows.map((r) => r.wireKey || trays.trayWireKeyForRow(r));
+    assert.equal(new Set(allWireKeys).size, allWireKeys.length, `${tc.name}: duplicate wireKeys in proj.rows`);
+    const serverClaimedKeys = new Set();
+    for (const bucketName of ['running', 'verify', 'parked', 'review', 'finished']) {
+      for (const r of proj[bucketName].rows) serverClaimedKeys.add(r.wireKey);
+      for (const r of proj[bucketName].shelved) serverClaimedKeys.add(r.wireKey);
+    }
+    for (const r of proj.needsRows) {
+      const wk = r.wireKey || trays.trayWireKeyForRow(r);
+      assert.equal(serverClaimedKeys.has(wk), false, `${tc.name}: needsRows contains server-claimed key ${wk}`);
+    }
 
     for (const bucketName of ['running', 'verify', 'parked', 'review', 'finished']) {
       const exp = expectedTray[bucketName];
@@ -326,6 +399,10 @@ test('Core Tasks search capability follows roster strictly, sends q=, handles 40
   assert.equal(tasksKernel.normalizeRememberedCoreTasksFilter('closed'), 'closed');
   assert.equal(tasksKernel.normalizeRememberedCoreTasksFilter('later_choice'), 'active');
   assert.equal(tasksKernel.normalizeRememberedCoreTasksFilter(''), 'active');
+
+  // isTodoItemOverdue: completed items must never be overdue even if passed in overdueBucket
+  assert.equal(dueBuckets.isTodoItemOverdue(Date.now() - 10000, true, Date.now(), true), false);
+  assert.equal(dueBuckets.isTodoItemOverdue(Date.now() + 10000, false, Date.now(), true), true);
 });
 
 // ── 3. Personal To-dos Search + Active Due Groups + Reopen Where It Was (#25601/#25695/#25915) ─
@@ -555,6 +632,18 @@ test('PinnedProgressModel collects row menu undo actions, sort action, and sorti
   assert.equal(pinnedModel.hasProgressSortButton(readyCard), true);
   assert.equal(pinnedModel.isProgressConfirmSorting(readyCard), false);
 
+  // Loading row in unrelated/unnamed section does not trigger confirm-sorting state
+  const nonConfirmLoading = {
+    view: {
+      sections: [
+        { key: 'working', items: [{ type: 'loading', title: 'Working…' }] },
+        { items: [{ type: 'loading', title: 'Unnamed loading' }] }
+      ]
+    }
+  };
+  assert.equal(pinnedModel.isProgressConfirmSorting(nonConfirmLoading), false);
+  assert.equal(pinnedModel.extractProgressSortingLabel(nonConfirmLoading), '');
+
   // Summary invalidates cleanly at same version if sorting toggles
   const initialMap = pinnedModel.mergePinnedAwareViews({}, { view_prog_1: readyCard }, 'main');
   const nextMap = pinnedModel.mergePinnedAwareViews(initialMap, { view_prog_1: card }, 'main');
@@ -640,6 +729,11 @@ test('Owned ETS sources keep zero hex literals, zero JSON.stringify in CoreTasks
   assert.match(coreTasksSrc, /isTaskSearchUnavailable/);
   assert.match(coreTasksSrc, /CORE_TASKS_FILTER_STORAGE_KEY/);
   assert.match(coreTasksSrc, /core_tasks\.search\.loaded_only/);
+  assert.match(coreTasksSrc, /loadedHubQuery/);
+  assert.match(coreTasksSrc, /isSearchPending/);
+  assert.match(coreTasksSrc, /filterSeq/);
+  assert.match(coreTasksSrc, /restoreFilterAndLoad/);
+  assert.match(coreTasksSrc, /\.accessibilityText\(tr\('core_tasks_search_placeholder'\)\)/);
   assert.match(labsPageSrc, /settings\.labs\.sidebar_derived_nav/);
   assert.match(todoPageSrc, /shouldShowDerivedTodoLineage/);
   assert.match(pinnedCardSrc, /summary-line\.sorting/);

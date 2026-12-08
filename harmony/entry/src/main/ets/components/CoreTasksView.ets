@@ -157,6 +157,7 @@ export struct CoreTasksView {
   @Local private filter: CoreTasksTabFilter = 'active';
   @Local private query: string = '';
   @Local private hubQuery: string = '';
+  @Local private loadedHubQuery: string = '';
   @Local private searchRefused: boolean = false;
   @Local private tasks: TasksKernelItemSummary[] = [];
   @Local private counts: TasksKernelCounts = { open: 0, closed: 0, needs_you: 0 };
@@ -193,6 +194,7 @@ export struct CoreTasksView {
   private mounted: boolean = false;
   private lastScope: string = '';
   private listSeq: number = 0;
+  private filterSeq: number = 0;
   private detailSeq: number = 0;
   private opCounter: number = 0;
   private searchTimer: number = -1;
@@ -390,14 +392,24 @@ export struct CoreTasksView {
   }
 
   private async restoreFilterAndLoad(): Promise<void> {
-    if (this.model.profile?.id && typeof this.model.captureView === 'function') {
+    const owner = this.model;
+    const gen = owner.connectionGeneration();
+    const scope = owner.scope();
+    const fSeq = ++this.filterSeq;
+    if (owner.profile?.id && typeof owner.captureView === 'function') {
       try {
-        const saved = await this.model.captureView(CORE_TASKS_FILTER_STORAGE_KEY).read();
-        if (!this.mounted) return;
+        const saved = await owner.captureView(CORE_TASKS_FILTER_STORAGE_KEY).read();
+        if (!this.mounted || this.filterSeq !== fSeq || owner !== this.model || !owner.owns(gen, scope)) {
+          return;
+        }
         this.filter = normalizeRememberedCoreTasksFilter(saved);
-      } catch (_) {}
+      } catch (_) {
+        if (!this.mounted || this.filterSeq !== fSeq || owner !== this.model || !owner.owns(gen, scope)) {
+          return;
+        }
+      }
     }
-    if (this.mounted && !this.directDetailOnly) {
+    if (this.mounted && !this.directDetailOnly && this.filterSeq === fSeq && owner === this.model && owner.owns(gen, scope)) {
       void this.loadList(true);
     }
   }
@@ -425,14 +437,17 @@ export struct CoreTasksView {
     this.clearSearchDebounce();
     this.clearTextInputsFocus();
     this.mounted = false;
+    this.filterSeq++;
     this.listSeq++;
     this.detailSeq++;
   }
 
   private resetScopeState(): void {
     this.clearSearchDebounce();
+    this.filterSeq++;
     this.query = '';
     this.hubQuery = '';
+    this.loadedHubQuery = '';
     this.searchRefused = false;
     this.tasks = [];
     this.counts = { open: 0, closed: 0, needs_you: 0 };
@@ -468,7 +483,7 @@ export struct CoreTasksView {
       this.lastScope = currentScope;
       this.resetScopeState();
       if (!this.directDetailOnly) {
-        void this.loadList(true);
+        void this.restoreFilterAndLoad();
       }
       this.openInitialTaskDetail(false);
       return;
@@ -601,9 +616,18 @@ export struct CoreTasksView {
     this.onQueryChanged('');
   }
 
+  private isSearchPending(): boolean {
+    if (this.loadError) return false;
+    const words = this.activeSearchWords();
+    if (words && this.searchOnHub() && !this.searchRefused) {
+      return this.searchTimer !== -1 || this.hubQuery !== words || this.loadedHubQuery !== words;
+    }
+    return this.loading && this.loadedHubQuery !== '';
+  }
+
   private visibleTasks(): TasksKernelItemSummary[] {
     const words = this.activeSearchWords();
-    const localQuery = this.hubQuery && this.hubQuery === words && !this.searchRefused ? '' : words;
+    const localQuery = this.loadedHubQuery && this.loadedHubQuery === words && !this.searchRefused ? '' : words;
     return filterCoreTaskSummaries(this.tasks, this.filter, localQuery);
   }
 
@@ -666,6 +690,7 @@ export struct CoreTasksView {
         this.counts = parsed.counts;
         this.nextCursor = parsed.next_cursor;
       }
+      this.loadedHubQuery = activeHubQuery;
       if (!activeHubQuery && parsed.etag) this.etag = parsed.etag;
       if (parsed.revision) this.revision = parsed.revision;
       this.loading = false;
@@ -678,6 +703,7 @@ export struct CoreTasksView {
         if (isTaskSearchUnavailable(err.status, err.code) && (!!activeHubQuery || !!this.activeSearchWords())) {
           this.searchRefused = true;
           this.hubQuery = '';
+          this.loadedHubQuery = '';
           this.loadError = '';
           void this.loadList(true);
           return;
@@ -732,6 +758,7 @@ export struct CoreTasksView {
         this.loadingMore = false;
         this.searchRefused = true;
         this.hubQuery = '';
+        this.loadedHubQuery = '';
         this.loadError = '';
         void this.loadList(true);
         return;
@@ -1002,6 +1029,7 @@ export struct CoreTasksView {
         .onClick(() => {
           if (this.filter === tab) return;
           Haptics.selection();
+          this.filterSeq++;
           this.filter = tab;
           this.rememberFilter(tab);
           void this.loadList(true);
@@ -1115,6 +1143,7 @@ export struct CoreTasksView {
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) })
           .minFontScale(Tokens.typeMinScale('bodyUi'))
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .accessibilityText(tr('core_tasks_search_placeholder'))
           .onFocus(() => { this.setTextFieldFocused('search', true); })
           .onBlur(() => { this.setTextFieldFocused('search', false); })
           .onChange((val: string) => { this.onQueryChanged(val); })
@@ -1180,7 +1209,8 @@ export struct CoreTasksView {
 
       Refresh({ refreshing: $$this.refreshing }) {
         List({ space: Tokens.spaceS }) {
-          if (this.loading && !this.tasks.length) {
+          if ((this.loading && (!this.tasks.length || (!this.activeSearchWords() && this.loadedHubQuery !== ''))) ||
+              (!this.visibleTasks().length && this.isSearchPending())) {
             ListItem() {
               PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'core_tasks.skeleton' })
             }

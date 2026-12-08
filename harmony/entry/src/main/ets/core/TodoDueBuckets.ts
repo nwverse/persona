@@ -357,8 +357,9 @@ export function isTodoItemOverdue(
   nowMs: number,
   inOverdueBucket: boolean = false
 ): boolean {
+  if (isDone) return false;
   if (inOverdueBucket) return true;
-  return !isDone && Number.isFinite(dueByMs) && dueByMs < nowMs;
+  return Number.isFinite(dueByMs) && dueByMs < nowMs;
 }
 
 export interface DueGroupsWireItem {

@@ -528,7 +528,7 @@ export function extractProgressSortingLabel(rawView: Record<string, Object> | un
   for (const rawSec of rawSections) {
     const sec = asRec(rawSec);
     const secKey = (asStr(sec, 'key') || asStr(sec, 'id')).toLowerCase();
-    if (secKey && secKey !== 'confirm' && secKey !== 'to_sort') continue;
+    if (secKey !== 'confirm' && secKey !== 'to_sort') continue;
     const items = Array.isArray(sec['items']) ? (sec['items'] as Object[]) : [];
     for (const rawItem of items) {
       const it = asRec(rawItem);
