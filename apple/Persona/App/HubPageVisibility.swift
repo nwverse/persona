@@ -92,6 +92,7 @@ extension AppModel {
         controller.onConfirmedChange = { [weak self] arrangement, group, linkID in
             self?.pageVisibility.adopt(hidden: SidebarNavigationCatalog.hiddenHubPages(in: arrangement), group: group, link: linkID)
         }
+        controller.loadOwnTabs()
         controller.bind(hub: hub, hasFullAccess: !(hub?.isDemo ?? true))
         if refresh {
             _ = controller.refresh()

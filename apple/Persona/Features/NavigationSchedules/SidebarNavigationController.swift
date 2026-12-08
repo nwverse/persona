@@ -422,8 +422,10 @@ enum SidebarNavigationCatalog {
     /// The pages pinned to the tab bar, in order: the hub's where it keeps them (`navigation_tabs` in `hello.features`),
     /// this device's own where it does not. The whole list, pages this app cannot show included: a device skips those
     /// (`NavigationTabs.shown`) and writes them back where they were, so a newer version's page is never lost here.
-    private(set) var tabs = SidebarNavigationController.ownTabs
+    private(set) var tabs = NavigationTabs.none
     @ObservationIgnored private var tabsClient: NavigationClient?
+    /// The device's own copy is read once, when the app first binds (`loadOwnTabs`), never while this is created (P3).
+    @ObservationIgnored private var ownLoaded = false
     /// Counts the writes: an answer, or a read, that a later write has overtaken is not adopted.
     @ObservationIgnored private var tabsWrites = 0
 
@@ -437,6 +439,14 @@ enum SidebarNavigationCatalog {
         UserDefaults.standard.set(tabs.pages.map(\.rawValue), forKey: Self.ownTabsKey)
     }
 
+    /// The pins this device kept, before the hub has said anything: the bar shows them from the first frame.
+    func loadOwnTabs() {
+        guard !ownLoaded else { return }
+        ownLoaded = true
+        let own = Self.ownTabs
+        if tabs != own { tabs = own }
+    }
+
     private func adoptTabs(_ kept: NavigationTabs) {
         if tabs != kept { tabs = kept }
         keepOwn(kept)
@@ -448,6 +458,7 @@ enum SidebarNavigationCatalog {
     /// them up, but neither writes over pins the hub already keeps.
     @discardableResult
     func refreshTabs(hubKeepsTabs: Bool) -> Task<Void, Never>? {
+        loadOwnTabs()
         guard hubKeepsTabs, let client = tabsClient else { return nil }
         let gen = generation
         let writes = tabsWrites
@@ -475,6 +486,7 @@ enum SidebarNavigationCatalog {
     /// that fails puts the pins back as they were, so the bar never shows what the hub did not take.
     @discardableResult
     func setTabs(_ next: NavigationTabs, hubKeepsTabs: Bool) -> Task<Void, Never>? {
+        loadOwnTabs()
         let before = tabs
         tabsWrites += 1
         let mine = tabsWrites

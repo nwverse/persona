@@ -94,12 +94,7 @@ struct MorePage: View {
         .sheet(isPresented: $reordering) {
             NavigationStack {
                 SidebarPagesSettingsView()
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button(String(localized: "Done")) { reordering = false }
-                                .accessibilityIdentifier("more-reorder-done")
-                        }
-                    }
+                    .toolbar { SheetClose(id: "more-reorder-done") { reordering = false } }
             }
         }
     }

@@ -29,6 +29,7 @@ import PersonaNavigationSchedules
     /// Pins `id` after the others. False when there is no room — both shown places taken, or the list at the hub's most —
     /// and the caller asks which pin it replaces instead.
     @discardableResult static func pin(_ id: String, model: AppModel) -> Bool {
+        nav.loadOwnTabs()
         let page = NavigationPageID(rawValue: id)
         guard !nav.tabs.contains(page) else { return true }
         guard shown(model: model).count < room, let next = nav.tabs.pinning(page) else { return false }
