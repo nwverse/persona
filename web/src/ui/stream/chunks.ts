@@ -152,7 +152,7 @@ export function longMarkdownBlocks(md: string, maxChars: number): { blocks: Long
       const indentedCode = /^(?: {4}| {0,3}\t)/.test(line);
       const heading = (container !== "list" || !indented) && ATX_HEADING.test(line);
       const listItem = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[\t ]|$)/.test(line);
-      const startsList = container !== "list" && /^(?:[-+*]|1[.)])[\t ]+\S/.test(line);
+      const startsList = container !== "list" && /^ {0,3}(?:[-+*]|1[.)])[\t ]+\S/.test(line);
       const startsQuote = container === null && quoted;
       // A blank without a quote marker ends a block quote, even before another quoted line.
       const continuing = container === "list" ? (listItem || indented) : container === "code" && indentedCode;
@@ -174,7 +174,7 @@ export function longMarkdownBlocks(md: string, maxChars: number): { blocks: Long
         html = htmlBlockEnd(line, afterBlank);
         if (html?.test(line.trim())) html = null;
         math = /^ {0,3}(?:\$\$|\\\$\\\$|\\\[)[\t ]*$/.test(line);
-        if ((afterBlank || start === definitionEnd) && !(container === "list" && indented) && !html && !math && /^ {0,3}\[/.test(line)) {
+        if ((afterBlank || start === at || start === definitionEnd) && !(container === "list" && indented) && !html && !math && /^ {0,3}\[/.test(line)) {
           const definition = REFERENCE_DEFINITION.exec(md.slice(start))?.[0];
           if (definition) {
             definitions.push(definition);

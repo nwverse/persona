@@ -25,7 +25,7 @@ import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assis
 import { MachinePathLink, openPathRef, pathHref, prefixGlyph, rehypePathLinks, textPaths, writtenText } from "./PathLinks";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
-import { longMarkdownBlocks, splitChunks } from "./stream/chunks";
+import { longMarkdownBlocks, splitChunks, type LongMarkdownBlock } from "./stream/chunks";
 import { canHighlightCode, codeHighlight, hasLanguageFence, HighlightWanted, useAskHighlight, useBlockHighlight, useHighlight } from "./stream/highlight";
 import { useMath } from "./stream/math";
 import { useReplyMotion } from "./stream/motion";
@@ -964,6 +964,28 @@ type LongPart =
   | { start: number; code: { lang: string; content: string } }
   | { start: number; text: string };
 
+function groupProse(prose: string, offset: number, blocks: LongMarkdownBlock[], maxGroupChars: number): LongPart[] {
+  const parts: LongPart[] = [];
+  let start = 0;
+  let previous = 0;
+  const flush = (next: number) => {
+    if (next > start) parts.push({ start: offset + start, text: prose.slice(start, next) });
+    start = next;
+  };
+  for (const block of blocks) {
+    if (block.end - start > maxGroupChars) flush(previous);
+    if (block.code) {
+      parts.push({ start: offset + block.start, code: block.code });
+      start = block.end;
+    } else if (block.end - block.start > maxGroupChars) {
+      flush(block.end);
+    }
+    previous = block.end;
+  }
+  flush(prose.length);
+  return parts;
+}
+
 function longParts(text: string): { parts: LongPart[]; definitions: string } {
   const parts: LongPart[] = [];
   const definitions: string[] = [];
@@ -977,24 +999,8 @@ function longParts(text: string): { parts: LongPart[]; definitions: string } {
       return;
     }
     const scanned = longMarkdownBlocks(prose, MAX_RICH_TEXT_CHARS);
-    definitions.push(...scanned.definitions);
-    let start = 0;
-    let previous = 0;
-    const flush = (next: number) => {
-      if (next > start) parts.push({ start: offset + start, text: prose.slice(start, next) });
-      start = next;
-    };
-    for (const block of scanned.blocks) {
-      if (block.end - start > MAX_RICH_TEXT_CHARS) flush(previous);
-      if (block.code) {
-        parts.push({ start: offset + block.start, code: block.code });
-        start = block.end;
-      } else if (block.end - block.start > MAX_RICH_TEXT_CHARS) {
-        flush(block.end);
-      }
-      previous = block.end;
-    }
-    flush(prose.length);
+    for (const definition of scanned.definitions) definitions.push(definition);
+    for (const part of groupProse(prose, offset, scanned.blocks, MAX_RICH_TEXT_CHARS)) parts.push(part);
   };
   let start = 0;
   for (const card of cards) {
@@ -1003,7 +1009,20 @@ function longParts(text: string): { parts: LongPart[]; definitions: string } {
     start = card.end;
   }
   addProse(start, text.length);
-  return { parts, definitions: definitions.length ? definitions.join("\n") + "\n\n" : "" };
+  const prefix = definitions.length ? definitions.join("\n") + "\n\n" : "";
+  const maxWithDefinitions = MAX_RICH_TEXT_CHARS - prefix.length;
+  if (maxWithDefinitions <= 0 || !prefix) return { parts, definitions: prefix };
+  return {
+    // Keep space for the shared definitions when several otherwise small blocks fill a group. An indivisible
+    // block that fits alone still gets rich rendering even if there is no room for the shared definitions.
+    parts: parts.flatMap((part) => {
+      if (!("text" in part) || part.text.length <= maxWithDefinitions ||
+          part.text.length > MAX_RICH_TEXT_CHARS || !part.text.includes("[")) return [part];
+      const { blocks } = longMarkdownBlocks(part.text, MAX_RICH_TEXT_CHARS);
+      return groupProse(part.text, part.start, blocks, maxWithDefinitions);
+    }),
+    definitions: prefix,
+  };
 }
 
 function LongMarkdown({ text, ...props }: RenderProps) {
