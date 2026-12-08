@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse via agent_send. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. Explicit repo URL/path wins; skip lookup for non-repo work. Retry via task_retry. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.",
+  "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse via agent_send. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Retry via task_retry. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -215,12 +215,10 @@
               ]
             },
             "runtime": {
-              "type": "string",
-              "description": "runtime"
+              "type": "string"
             },
             "channel": {
-              "type": "string",
-              "description": "channel"
+              "type": "string"
             },
             "capability": {
               "type": "string",
@@ -229,8 +227,7 @@
                 "plan",
                 "workspace",
                 "full"
-              ],
-              "description": "capability"
+              ]
             },
             "launcher": {
               "type": "string",
@@ -321,8 +318,7 @@
                 "money",
                 "outward",
                 "irreversible"
-              ],
-              "description": "needs owner Start"
+              ]
             },
             "why": {
               "type": "string",
@@ -415,8 +411,7 @@
               "description": "to-do audience"
             },
             "direction_id": {
-              "type": "string",
-              "description": "direction id"
+              "type": "string"
             },
             "part_of": {
               "type": "string",
