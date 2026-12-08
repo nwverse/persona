@@ -243,7 +243,7 @@ enum SettingsV2Registry {
         }
         if state.notes?.isEmpty == false || state.memoryDreaming == true || state.kbTopics == false { modified.insert(.assistant) }
         if state.startRequestedTasks == false || state.mainSupervisesOwnTasks == true || state.agentTasks == true ||
-            state.orchestrationPolicy == "model_led" {
+            state.orchestrationPolicy == "model_led" || state.orchestrationPolicy == "autonomous" {
             modified.insert(.automation)
         }
         if let mode = state.defaultPermissionMode, !mode.isEmpty, mode != "default" { modified.insert(.automation) }
