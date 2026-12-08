@@ -179,7 +179,7 @@ func TestMemoryHandoffStandingWhole(t *testing.T) {
 	on := true
 	setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = &on, &on })
 	_, a := s.handOffMemoryContext(ctx, task, "qa-machine")
-	same(a, extID(extQAFinance), extID(extQAFinanceUntagged), extID(extQAPlain), extID(extQAMain), extID("ext-fact-relevant"))
+	same(a, extID(extQAFinance), extID(extQAFinanceUntagged), extID(extQAPlain), extID(extQAMain), memoryExtensionIDPrefix+"ext-fact-relevant")
 	if !slices.Equal(a.Sensitive, []string{extID(extQAFinance), extID(extQAFinanceUntagged)}) || a.project != "qa-project" {
 		t.Errorf("sensitive = %v, project = %q", a.Sensitive, a.project)
 	}
@@ -188,7 +188,7 @@ func TestMemoryHandoffStandingWhole(t *testing.T) {
 	if a := s.handOffMemory(ctx, unconfirmed, "qa-machine"); len(a.Sensitive) != 0 || slices.Contains(entryIDList(a.Entries), extID(extQAFinance)) {
 		t.Errorf("unconfirmed H3 hand-off carried finance: %v", entryIDList(a.Entries))
 	}
-	oldPath := []string{extID(extQAFinance), extID(extQAFinanceUntagged), extID("ext-fact-relevant")}
+	oldPath := []string{extID(extQAFinance), extID(extQAFinanceUntagged), memoryExtensionIDPrefix + "ext-fact-relevant"}
 	for _, c := range []struct{ h2, h3 bool }{{true, false}, {false, true}} {
 		h2, h3 := c.h2, c.h3
 		setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = &h2, &h3 })
