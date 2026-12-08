@@ -18,6 +18,8 @@ const (
 	RouteConversationGroupRename = "POST /api/v1/assistant/conversation-groups/rename"
 )
 
+func init() { Routes = append(Routes, RouteConversationGroup, RouteConversationGroupRename) }
+
 // ConversationGroupMove is RouteConversationGroup's body: the group the chat goes into ("" takes it out of its group)
 // and, for a group that does not exist yet, its color ("" takes the next free one).
 type ConversationGroupMove struct {
