@@ -79,8 +79,8 @@ func TestPlaceIDOpaqueAndNormalized(t *testing.T) {
 	if got := string(out.Places[0].ID); got != "demo / work@a+#1" {
 		t.Fatalf("normalized id = %q, want demo / work@a+#1", got)
 	}
-	if placeCoord(string(out.Places[0].ID)) != got {
-		t.Fatalf("stored id is not already placeCoord-normalized: %q", got)
+	if placeCoord(string(out.Places[0].ID)) != "demo / work@a+#1" {
+		t.Fatalf("stored id is not already placeCoord-normalized: %q", out.Places[0].ID)
 	}
 }
 

@@ -86,6 +86,7 @@ func vectorWhere(t *testing.T, in wire.MemoryWhere) *proto.AssistantEntryWhere {
 func TestSharedPlaceVectorsAuthority(t *testing.T) {
 	v := loadApplicabilityVectors(t)
 	seen := map[string]bool{}
+	first := map[string]string{}
 	for _, a := range v.Authority {
 		if !placeIDOK(a.ID) {
 			t.Errorf("authority id %q (%s) is not a valid place id", a.ID, a.Context)
@@ -97,6 +98,14 @@ func TestSharedPlaceVectorsAuthority(t *testing.T) {
 			t.Errorf("task coordinate %q must be a bare id", a.ID)
 		}
 		seen[a.Kind] = true
+		if _, ok := first[a.Kind]; !ok {
+			first[a.Kind] = a.ID
+		}
+	}
+	for kind, want := range map[string]string{"system": "persona", "space": "qa-space", "project": "proj-alpha"} {
+		if first[kind] != want {
+			t.Errorf("%s authority coordinate = %q, want %q", kind, first[kind], want)
+		}
 	}
 	for _, kind := range []string{"system", "space", "project", "task"} {
 		if !seen[kind] {
