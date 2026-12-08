@@ -814,6 +814,8 @@ type codexListPass struct {
 	// agentKinds maps a session id listed in this pass to its row's agent kind. Transcript lookup uses it to skip a TRAE
 	// probe for a row sessionListIn already knows belongs to another agent. Nil/untagged ids keep the probe.
 	agentKinds map[string]string
+	// agyMetas holds compact-first CLI metadata by conversation, including misses, for this rebuild.
+	agyMetas map[string]agyMetaResult
 	// liveClaudes holds a single liveClaudes() scan for the whole pass so decorateIn and claudeSessions
 	// do not re-glob and re-stat every sessions/<pid>.json for each row in the list (#19312).
 	liveClaudesSet bool

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -31,9 +32,9 @@ func TestSessionListMatchesColdAgyMetadata(t *testing.T) {
 	n.mu.Lock()
 	n.agyMetas = nil
 	n.mu.Unlock()
-	list := func() string {
+	list := func(pass *codexListPass) string {
 		t.Helper()
-		rows := n.sessionList(context.Background(), false)
+		rows := n.sessionListIn(context.Background(), false, pass)
 		if len(rows) != 2 || rows[0].OutputTokensValue() != 30 || rows[1].OutputTokensValue() != 10 {
 			t.Fatalf("expected both transcript-backed rows in newest-first order: %+v", rows)
 		}
@@ -43,9 +44,229 @@ func TestSessionListMatchesColdAgyMetadata(t *testing.T) {
 		}
 		return string(raw)
 	}
-	cold := list()
-	if warm := list(); warm != cold {
+	cold := list(nil)
+	pass := newCodexListPass()
+	if warm := list(pass); warm != cold {
 		t.Fatalf("session rows changed on a warm pass\n got %s\nwant %s", warm, cold)
+	}
+	if len(pass.agyMetas) != 2 || !pass.agyMetas[agyTestID].readable || !pass.agyMetas[agyOtherTestID].readable {
+		t.Fatal("the list pass did not retain both transcript lookups")
+	}
+}
+
+func TestAgyListPassReadsMetadataOncePerConversation(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	n := &Node{home: t.TempDir()}
+	dir := n.agyDataRoot()
+	file := agyTestFile(t, dir, agyTestID, pollAgyFirst)
+	queries := 0
+	read := func(conversation string) (agySessionMeta, bool) {
+		queries++
+		return n.agyTranscriptMeta(conversation)
+	}
+	check := func(pass *codexListPass, conversation string, wantOutput int, wantReadable bool) {
+		t.Helper()
+		meta, readable := pass.agyMetaOf(conversation, read)
+		if meta.outputTokens != wantOutput || readable != wantReadable {
+			t.Fatalf("metadata = (%d, %t), want (%d, %t)", meta.outputTokens, readable, wantOutput, wantReadable)
+		}
+	}
+	first := newCodexListPass()
+	check(first, agyTestID, 10, true)
+	check(first, agyOtherTestID, 0, false)
+	agyTestAppend(t, file, pollAgySecond)
+	agyTestFile(t, dir, agyOtherTestID, pollAgyFirst)
+	for range 3 {
+		check(first, agyTestID, 10, true)
+		check(first, agyOtherTestID, 0, false)
+	}
+	if queries != 2 {
+		t.Fatalf("first round made %d metadata queries, want 2", queries)
+	}
+	second := newCodexListPass()
+	check(second, agyTestID, 30, true)
+	check(second, agyOtherTestID, 10, true)
+	if queries != 4 {
+		t.Fatalf("two rounds made %d metadata queries, want 4", queries)
+	}
+}
+
+func TestAgyListCompactionRefreshesPassMetadata(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	n := &Node{home: t.TempDir()}
+	file := agyTestFile(t, n.agyDataRoot(), agyTestID, pollAgyFirst)
+	pass := newCodexListPass()
+	if meta, ok := n.agyTranscriptMetaForList(agyTestID, pass); !ok || meta.outputTokens != 10 {
+		t.Fatal("could not warm the list pass")
+	}
+	agyTestAppend(t, file, pollAgySecond)
+	id := agyAgent + "-" + agyTestID
+	unlock, ok := n.typing.tryLock(id)
+	if !ok {
+		t.Fatal("could not acquire the typing lock")
+	}
+	defer unlock()
+	if cursor := n.observeAgyCompactionsLockedIn(id, false, pass); cursor == nil {
+		t.Fatal("compaction observation did not read the transcript")
+	}
+	if meta, ok := n.agyTranscriptMetaForList(agyTestID, pass); !ok || meta.outputTokens != 30 {
+		t.Fatalf("metadata after the locked observation = (%d, %t), want (30, true)", meta.outputTokens, ok)
+	}
+}
+
+func settledPollAgyExport(t *testing.T, dir string) (string, time.Time) {
+	t.Helper()
+	file := agyTestFile(t, dir, agyTestID, pollAgyFirst)
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	if err := os.Chtimes(file, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return file, now
+}
+
+func TestAgyMetaCacheRechecksDirectoryReadPermissions(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the directory probe is only used on Linux and macOS")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can read directories without the owner read bit")
+	}
+	n := &Node{}
+	dir := t.TempDir()
+	file, now := settledPollAgyExport(t, dir)
+	brain := filepath.Join(dir, "brain")
+	conversation := filepath.Join(brain, agyTestID)
+	logs := filepath.Dir(file)
+	for _, level := range []struct{ name, path string }{
+		{"data-root", dir},
+		{"brain", brain},
+		{"conversation", conversation},
+		{"system-generated", filepath.Dir(logs)},
+		{"logs", logs},
+	} {
+		t.Run(level.name, func(t *testing.T) {
+			read := func() (agySessionMeta, bool) {
+				return n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath)
+			}
+			if meta, ok := read(); !ok || meta.outputTokens != 10 {
+				t.Fatalf("warm-up returned (%d, %t), want (10, true)", meta.outputTokens, ok)
+			}
+			cached := n.cachedAgyMeta(filepath.Join(dir, agyTestID))
+			if cached == nil || cached.dirs[0] == nil {
+				t.Fatal("warm-up did not capture the directory chain")
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(level.path, 0o700); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := os.Chmod(level.path, 0o300); err != nil {
+				t.Fatal(err)
+			}
+			files := probeAgyMetaFiles(dir, agyTestID, agyTranscriptPath)
+			if !cached.reusable(files.path, files.file, now) {
+				t.Fatal("the export must remain stat-able and match the cached file")
+			}
+			if _, ok := read(); ok {
+				t.Fatal("returned cached metadata after the directory became unreadable")
+			}
+			if err := os.Chmod(level.path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if meta, ok := read(); !ok || meta.outputTokens != 10 {
+				t.Fatalf("permission restore returned (%d, %t), want (10, true)", meta.outputTokens, ok)
+			}
+		})
+	}
+}
+
+func TestAgyMetaCacheRevalidatesDirectoryChangeTime(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the directory probe is only used on Linux and macOS")
+	}
+	n := &Node{}
+	dir := t.TempDir()
+	_, now := settledPollAgyExport(t, dir)
+	brain := filepath.Join(dir, "brain")
+	stamp := now.Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(brain, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, agyTestID)
+	read := func() *agyMetaEntry {
+		t.Helper()
+		meta, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath)
+		if !ok || meta.outputTokens != 10 {
+			t.Fatalf("metadata = (%d, %t), want (10, true)", meta.outputTokens, ok)
+		}
+		entry := n.cachedAgyMeta(key)
+		if entry == nil || entry.dirs[0] == nil {
+			t.Fatal("lookup did not capture the directory chain")
+		}
+		return entry
+	}
+	before := read()
+	sibling := filepath.Join(brain, "sibling")
+	original := before.dirs[1]
+	waitFor(t, "the brain directory change time to advance", func() bool {
+		agyTestWrite(t, sibling, "")
+		if err := os.Remove(sibling); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(brain, original.ModTime(), original.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(brain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(original, info) || info.Mode() != original.Mode() || !info.ModTime().Equal(original.ModTime()) {
+			t.Fatal("brain identity, mode or modification time changed")
+		}
+		return !fileChangeTime(info).Equal(fileChangeTime(original))
+	})
+	files := probeAgyMetaFiles(dir, agyTestID, agyTranscriptPath)
+	if !before.reusable(files.path, files.file, now) {
+		t.Fatal("the export's file stamp changed")
+	}
+	after := read()
+	if after == before || !fileChangeTime(after.dirs[1]).Equal(fileChangeTime(files.dirs[1])) {
+		t.Fatal("the cache entry was not replaced with the new directory stamp")
+	}
+	if read() != after {
+		t.Fatal("an unchanged directory missed the refreshed cache entry")
+	}
+}
+
+func TestAgyMetaProbeReportsMissingConversation(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the directory probe is only used on Linux and macOS")
+	}
+	for _, level := range []string{"brain", filepath.Join("brain", agyTestID)} {
+		t.Run(filepath.Base(level), func(t *testing.T) {
+			n := &Node{}
+			dir := t.TempDir()
+			_, now := settledPollAgyExport(t, dir)
+			key := filepath.Join(dir, agyTestID)
+			if _, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath); !ok || n.cachedAgyMeta(key) == nil {
+				t.Fatal("could not warm the cache")
+			}
+			path := filepath.Join(dir, level)
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+			if files := probeAgyMetaFiles(dir, agyTestID, agyTranscriptPath); !files.conversationMissing {
+				t.Fatal("the probe did not report the missing conversation")
+			}
+			if _, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath); ok || n.cachedAgyMeta(key) != nil {
+				t.Fatal("a missing conversation is still readable or cached")
+			}
+			agyTestWrite(t, path, "")
+			if files := probeAgyMetaFiles(dir, agyTestID, agyTranscriptPath); files.conversationMissing || files.file != nil {
+				t.Fatal("the probe did not defer a non-directory to the rooted lookup")
+			}
+		})
 	}
 }
 
@@ -130,45 +351,88 @@ func TestAgyMetaCacheRejectsEscapingLogsLink(t *testing.T) {
 	}
 }
 
-// BenchmarkSessionPollLookups compares the affected stages of one round over shared Codex homes and warm exports.
-func BenchmarkSessionPollLookups(b *testing.B) {
-	b.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	n, conversations := agyScaleNode(b, 20, 6)
-	n.codices = newCodexRegistry()
+// codexDirBlockedBeforePollCache reproduces the previous ordering for the per-row baseline.
+func codexDirBlockedBeforePollCache(n *Node, home string) bool {
+	n.codices.mu.Lock()
+	patterns := slices.Clone(n.codices.blockedDirs)
+	def, legacy := n.defaultCodexHomesLocked(nil)
+	n.codices.mu.Unlock()
+	if len(patterns) == 0 {
+		return false
+	}
+	return n.codexDirBlockedBy(home, canonicalCodexHome(home, n.home), def, legacy, patterns, nil)
+}
+
+func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
+	n := &Node{home: b.TempDir(), codices: newCodexRegistry()}
 	home := n.codexHome()
 	if err := os.Mkdir(home, 0o700); err != nil {
 		b.Fatal(err)
 	}
-	n.codices.blockedDirs = []string{home}
+	for _, config := range []struct {
+		name     string
+		patterns []string
+	}{
+		{"empty-blocklist", nil},
+		{"configured-blocklist", []string{home}},
+	} {
+		b.Run(config.name, func(b *testing.B) {
+			n.codices.blockedDirs = config.patterns
+			b.Run("before", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					for range 400 {
+						if codexDirBlockedBeforePollCache(n, home) {
+							b.Fatal("default home was blocked")
+						}
+					}
+				}
+			})
+			b.Run("list-pass", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					pass := newCodexListPass()
+					for range 400 {
+						if n.codexDirBlockedIn(home, pass) {
+							b.Fatal("default home was blocked")
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkAgyPollTranscriptMetadata(b *testing.B) {
+	b.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	n, conversations := agyScaleNode(b, 20, 6)
 	dir, now := n.agyDataRoot(), time.Now()
 	for _, id := range conversations {
 		if _, ok := n.agyTranscriptMetaIn(dir, id, now, agyTranscriptPath); !ok {
 			b.Fatal("could not warm the cache")
 		}
 	}
-	for _, name := range []string{"per-row", "cached"} {
+	for _, name := range []string{"rooted", "validated", "list-pass"} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var pass *codexListPass
-				if name == "cached" {
+				if name == "list-pass" {
 					pass = newCodexListPass()
 				}
-				for range 400 {
-					if n.codexDirBlockedIn(home, pass) {
-						b.Fatal("default home was blocked")
-					}
-				}
 				for _, id := range conversations {
-					var ok bool
-					if pass == nil {
-						key := filepath.Join(dir, id)
-						_, ok = n.readAgyTranscriptMeta(dir, id, now, agyTranscriptPath, key, n.cachedAgyMeta(key), agyMetaFiles{})
-					} else {
-						_, ok = n.agyTranscriptMetaIn(dir, id, now, agyTranscriptPath)
-					}
-					if !ok {
-						b.Fatal("unreadable export")
+					for range 3 {
+						var ok bool
+						if name == "rooted" {
+							root := n.agyRootKnownFor(id)
+							key := filepath.Join(root, id)
+							_, ok = n.readAgyTranscriptMeta(root, id, time.Now().UTC(), agyTranscriptPath, key, n.cachedAgyMeta(key), agyMetaFiles{})
+						} else {
+							_, ok = n.agyTranscriptMetaForList(id, pass)
+						}
+						if !ok {
+							b.Fatal("unreadable export")
+						}
 					}
 				}
 			}

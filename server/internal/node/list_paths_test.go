@@ -71,6 +71,26 @@ func TestListHomeAliasCachesEmptyResolution(t *testing.T) {
 	}
 }
 
+func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
+	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
+	pass := newCodexListPass()
+	calls := 0
+	pass.evalPath = func(path string) (string, error) {
+		calls++
+		return filepath.EvalSymlinks(path)
+	}
+	for range 3 {
+		for _, home := range []string{n.codexHome(), filepath.Join(n.home, "other")} {
+			if n.codexDirBlockedIn(home, pass) {
+				t.Fatalf("empty blocklist denied %q", home)
+			}
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("empty blocklist made %d path lookups, want 0", calls)
+	}
+}
+
 func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
 	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
 	before, after, legacy := t.TempDir(), t.TempDir(), t.TempDir()
