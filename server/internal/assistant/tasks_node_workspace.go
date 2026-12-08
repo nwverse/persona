@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
@@ -40,6 +41,7 @@ func (s *Service) previewDispatchedWorkspace(ctx context.Context, t *PlanTask, r
 	}
 	if path := draft.ExistingPath(); path != "" {
 		resolved.Path, resolved.Branch = path, t.Workspace.Branch
+		resolved.Origin = repositorywire.WorkspaceOriginBorrowedLocal
 	} else if plan := draft.Plan(); plan != nil {
 		resolved.Path = plan.RootPath
 		for _, repo := range plan.Repositories {
