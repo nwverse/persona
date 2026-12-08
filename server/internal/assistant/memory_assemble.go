@@ -11,9 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage decide which ledger
-// and memory-extension entries reach a standing channel, recall, dispatched task hand-off or Inbox helper. It reads
-// no track name or kind; memoryEntryUses and memoryExtensionUses classify the two sources.
+// The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage select ledger and
+// extension entries for standing, recall, hand-off and Inbox; memoryEntryUses/memoryExtensionUses classify sources.
 
 // assembleRole is who an assembly is for.
 type assembleRole int
@@ -89,8 +88,7 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 		u := info(e)
 		ext := strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix)
 		if ext && f.MemoryCheck && (e.Where != nil || e.Who != nil || e.When != nil) {
-			// H2: a triple-carrying entry no longer claims "any" executor; the
-			// assembly's actual role stands in for the old hardcoded fallback.
+			// H2: a triple-carrying entry reports the actual role instead of the hardcoded "any".
 			e.Scope.Executor = f.MemoryRole
 		}
 		if !entryCarried(e, u, f) {

@@ -10,9 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// What the memory assembler (memory_assemble.go) is told of the ledger's entries (#13532, docs/assistant/health.md
-// "Memory by scene"). This file is the one place that reads an entry's space and categories, so wiring the memory
-// ledger's next step (per-entry tagging, a space scope dimension) changes only it.
+// Ledger-entry classification for the assembler (#13532, docs/assistant/health.md "Memory by scene"): the one
+// place reading an entry's source space and categories.
 
 // memoryEntrySource lists ledger entries newest first (each page the next older one): the manager database, or a
 // test's.
@@ -33,9 +32,8 @@ func (s *Service) memoryEntrySrc() memoryEntrySource {
 // entryTrackUnknown marks an entry whose track cannot be told: it is in no conversation's own track and not known.
 const entryTrackUnknown = "-"
 
-// memoryEntryUses classifies ledger entries for usage in one batch: their source track (the named conversation's
-// space, else OriginSpace), their own plus track-default categories, and the conversation tags/info-tag state for
-// untagged entries. An unknown category or track makes the entry not known; see info_use.go for the scene rules.
+// memoryEntryUses computes source track, own/track-default categories and untagged conversation tags; unknown
+// category or track makes an entry not known (info_use.go holds the scene rules).
 func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.AssistantEntry) func(proto.AssistantEntry) infoUse {
 	tagging := s.infoTagging(ctx)
 	type floor struct {
@@ -193,9 +191,8 @@ func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
 	return out
 }
 
-// memoryExtensionUses applies the ledger's strict rules. A tagged extension's entry stays in its stated track and
-// inherits track-default categories; an untagged one is in no track, not known and sensitive outside its own scene.
-// An unknown category or track makes either not known.
+// memoryExtensionUses applies the same strict rules: tagged entries keep their track and inherit defaults;
+// untagged ones are unknown-track and sensitive elsewhere; unknown category/track is not known.
 func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(proto.AssistantEntry) infoUse {
 	return func(e proto.AssistantEntry) infoUse {
 		cats, ok := normalCategories(e.Category)

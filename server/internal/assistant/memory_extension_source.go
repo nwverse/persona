@@ -16,9 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Memory-extension source (#13586, docs/extensions/extensions.md "Memory sources"): extmgr reads every on
-// memory_sources contribution, memoryExtensionBatchOf maps its pages, and memoryExtensionCache serves the merged
-// batch to standing context, dispatched Agent first messages, the Inbox helper and recall.
+// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache
+// serves standing, dispatch, Inbox and recall assemblies.
 
 // memorySourceReader is the extensions' manager as the memory source reads it.
 type memorySourceReader interface {
@@ -184,9 +183,7 @@ func (s *Service) ownersPersonal(ctx context.Context, machine, session string) b
 	return err == nil && !guest
 }
 
-// standingMemorySection is the snapshot section of the memory extension's standing entries that main-space
-// conversation session on machine may use (its standing channel): "" when there are none, or it may not see the
-// owner's personal entries.
+// standingMemorySection renders session's standing extension entries, or "" when none/owner-personal is not allowed.
 func (s *Service) standingMemorySection(ctx context.Context, machine, session string) string {
 	return s.standingMemorySectionWith(ctx, machine, session, nil)
 }
