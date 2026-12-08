@@ -131,7 +131,7 @@ export function TaskDecision({ todo, rowKey, hideTitle = false, onOpenChat, dock
   const moreItems: { aside: MenuItem[]; another: MenuItem[] } = {
     aside: [
       ...(offersLater ? [{ key: "later", label: t("assistant-task-actions.later"), detail: t("assistant-task-actions.later_detail"), disabled: busy, onSelect: defer }] : []),
-      ...(offersDismiss ? [{ key: "dismiss", label: t("assistant-task-actions.dismiss_draft"), detail: t("assistant-task-actions.dismiss_decision_detail"), disabled: busy || dismissBlocked, onSelect: () => void dismiss() }] : []),
+      ...(offersDismiss ? [{ key: "dismiss", label: t("assistant-task-actions.dismiss_draft"), detail: kept ? t("assistant-task-actions.dismiss_blocked_detail", { option: kept }) : t("assistant-task-actions.dismiss_decision_detail"), disabled: busy || dismissBlocked, onSelect: () => void dismiss() }] : []),
     ],
     another: cardOffer(ask?.card, "ask_in_main", askInMain.available).offered
       ? [{ key: "ask-main", label: t("assistant-decisionrow.ask_in_main_chat"), detail: t("assistant-decisionrow.ask_in_main_detail"), disabled: busy || askInMain.busy, onSelect: askInMain.run }]

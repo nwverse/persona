@@ -622,7 +622,7 @@ describe("a decision in the Needs you tray", () => {
     await mount();
     expect(row().querySelector("[data-decision-kept]")?.textContent).toContain(t("todos.ask_blocked", { option: decision.options![1].label }));
     expect(optionButtons()).toEqual([]);
-    { const press = aside(1); await act(async () => press.click()); }
+    { const press = aside(1); expect(press.textContent).toContain(t("assistant-task-actions.dismiss_blocked_detail", { option: decision.options![1].label })); await act(async () => press.click()); }
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining(`/todos/decision-task/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`), body: { outcome: "decline" } }]);
   });
