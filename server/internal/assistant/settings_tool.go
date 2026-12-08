@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -1143,7 +1144,7 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
 	current := func(ctx context.Context) bool {
 		v := s.settings(ctx)
-		return settings.BoolOn(*field(&v))
+		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
 	}
 	return ownSetting{
 		Setting: settings.ManagerEntry(key, actions),
@@ -1176,7 +1177,8 @@ func (s *Service) approvalPlainExplainOn(ctx context.Context) bool {
 }
 
 func (s *Service) promptWorkerSlimOn(ctx context.Context) bool {
-	return settings.BoolOn(s.settings(ctx).PromptWorkerSlim)
+	v := s.settings(ctx)
+	return autonomy.BoolSetting(v.OrchestrationPolicy, settings.PromptWorkerSlimKey, v.PromptWorkerSlim)
 }
 
 func (s *Service) setPromptWorkerSlim(ctx context.Context, v json.RawMessage) (*ownChange, error) {
