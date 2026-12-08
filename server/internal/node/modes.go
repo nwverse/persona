@@ -119,8 +119,11 @@ func argsPermissionMode(args []string) string {
 type sessionModes struct {
 	Mode, Effort     string
 	ModeAt, EffortAt time.Time
-	AutoDegraded     bool
-	AutoDegradedSet  bool
+	// ack: the mode an Antigravity runtime confirmed it applies to this assistant conversation, as against Mode, which
+	// is the mode asked for (source_permission.go runtimeAssistantEvidence, #25843).
+	ack             runtimeModeAck
+	AutoDegraded    bool
+	AutoDegradedSet bool
 	// Codex: an effort waiting for the phone's next turn/start on a Codex thread whose app-server has no
 	// thread/settings/update (codex_effort.go); nil none. Apart from Mode / Effort, which are Claude's.
 	Codex *codexPending
@@ -231,6 +234,37 @@ func (n *Node) autoDegradedOf(id string) bool {
 	return false
 }
 
+// runtimeModeAck is the permission mode a runtime confirmed it applies to one of its assistant conversations (a
+// session.modes or session.send it answered without error, a plan approval it reported), and the runtime connection
+// that confirmed it. The zero value confirms nothing: a switch or a turn that may change the mode clears it until the
+// runtime answers, and a failure leaves it clear (#25843).
+type runtimeModeAck struct {
+	mode string
+	host *runtimeConn
+}
+
+// setRuntimeModeAck records what runtime h confirmed for conversation id; mode "" clears it.
+func (n *Node) setRuntimeModeAck(id string, h *runtimeConn, mode string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.modes == nil {
+		n.modes = map[string]sessionModes{}
+	}
+	m := n.modes[id]
+	m.ack = runtimeModeAck{}
+	if mode != "" && h != nil {
+		m.ack = runtimeModeAck{mode: mode, host: h}
+	}
+	n.modes[id] = m
+}
+
+// runtimeModeAckOf is what a runtime last confirmed for conversation id (setRuntimeModeAck).
+func (n *Node) runtimeModeAckOf(id string) runtimeModeAck {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.modes[id].ack
+}
+
 func (n *Node) noteModes(id, mode, effort string) {
 	now := time.Now()
 	n.mu.Lock()
@@ -295,8 +329,8 @@ func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
 
 func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, observedAt time.Time) (mode, effort string) {
 	mode, effort = m.mode, m.effort
-	if mode != "" && !slices.Contains(permissionModes, mode) && n.isAssistantSession(id) {
-		mode = modeFromCodex(mode, m.sandbox) // a Codex rollout records its approval policy and sandbox
+	if mode != "" && !slices.Contains(permissionModes, mode) && (m.sandbox != "" || n.isAssistantSession(id)) {
+		mode = modeFromCodex(mode, m.sandbox) // Codex rollouts record the approval policy and sandbox for both session routes
 	}
 	// An assistant conversation's mode and effort set from the app (persisted, persistModes) win over its transcript:
 	// only the node changes them, and a transcript keeps recording the mode it was started in until the next prompt.
@@ -574,6 +608,9 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				var res struct {
 					PermissionMode string `json:"permission_mode"`
 				}
+				if mode != "" {
+					n.setRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
+				}
 				cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 				err := h.peer.Call(cctx, "session.modes", params, &res)
 				cancel()
@@ -613,6 +650,9 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				}
 				if err == nil && mode != "" {
 					h.clearPendingPlanMode(id)
+					if !isGuest {
+						n.setRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
+					}
 				}
 			}
 		}
