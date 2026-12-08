@@ -5,6 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toasts } from "../ui/atoms";
+import { machineID, sessionID } from "./ids-wire";
 import { closePanel, getPanel } from "./panel";
 import { sayStillRunning, stillRunningThings } from "./still-running";
 import type { TodoStillRunning } from "./todo-view-wire";
@@ -15,7 +16,7 @@ let host: HTMLDivElement;
 let root: Root;
 const rows = () => [...document.body.querySelectorAll<HTMLElement>("[aria-live] > div")];
 const buttons = (row: HTMLElement) => [...row.querySelectorAll<HTMLButtonElement>("button")].filter((b) => !b.getAttribute("aria-label"));
-const sr = (over: Partial<TodoStillRunning> = {}): TodoStillRunning => ({ machine_id: "mac", session_id: "s1", agent: "发布前回归", kinds: ["monitor"], ...over });
+const sr = (over: Partial<TodoStillRunning> = {}): TodoStillRunning => ({ machine_id: machineID("mac"), session_id: sessionID("s1"), agent: "发布前回归", kinds: ["monitor"], ...over });
 
 beforeEach(() => {
   vi.useFakeTimers();
