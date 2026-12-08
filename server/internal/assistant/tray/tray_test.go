@@ -21,13 +21,13 @@ type fixtureCase struct {
 	Name     string                  `json:"name"`
 	Input    assistantwire.TrayInput `json:"input"`
 	Expected struct {
-		NeedsYou []string                            `json:"needs_you"`
-		Running  []string                            `json:"running"`
-		Shelved  []string                            `json:"shelved"`
-		Review   []string                            `json:"web_review"`
-		Parked   []string                            `json:"web_parked"`
-		Verify   []string                            `json:"web_verify"`
-		Finished []string                            `json:"finished"`
+		NeedsYou []string                               `json:"needs_you"`
+		Running  []string                               `json:"running"`
+		Shelved  []string                               `json:"shelved"`
+		Review   []string                               `json:"web_review"`
+		Parked   []string                               `json:"web_parked"`
+		Verify   []string                               `json:"web_verify"`
+		Finished []string                               `json:"finished"`
 		Tray     *assistantwire.ConversationTrayEntries `json:"tray"`
 	} `json:"expected"`
 }
