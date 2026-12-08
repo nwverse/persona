@@ -681,9 +681,9 @@ export interface TodoAskAnswer {
  */
 export interface TodoStillRunning {
   /** The Agent's computer. */
-  machine_id: string;
+  machine_id: MachineID;
   /** The Agent's session. */
-  session_id: string;
+  session_id: SessionID;
   /** The Agent's title, as its rows say it. */
   agent: string;
   /**

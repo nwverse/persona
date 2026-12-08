@@ -800,9 +800,9 @@ type TodoAskAnswer struct {
 // and an Undo. Absent when nothing runs, and from a hub before it (which asked through a permission card instead).
 type TodoStillRunning struct {
 	// The Agent's computer.
-	MachineID string `json:"machine_id"`
+	MachineID wireids.MachineID `json:"machine_id"`
 	// The Agent's session.
-	SessionID string `json:"session_id"`
+	SessionID wireids.SessionID `json:"session_id"`
 	// The Agent's title, as its rows say it.
 	Agent string `json:"agent"`
 	// What it still runs, in this order: a /loop, background work (a command or a running subagent), a monitor, a

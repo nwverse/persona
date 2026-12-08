@@ -1134,11 +1134,11 @@ data class TodoStillRunning(
     /**
      * The Agent's computer.
      */
-    @SerialName("machine_id") val machineId: String = "",
+    @SerialName("machine_id") val machineId: MachineID = MachineID(""),
     /**
      * The Agent's session.
      */
-    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("session_id") val sessionId: SessionID = SessionID(""),
     /**
      * The Agent's title, as its rows say it.
      */
