@@ -2069,6 +2069,8 @@ nonisolated struct APIClient: Sendable {
         var autopullIdleDirections: Bool?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
+        /// Experimental worktree build cache switch (#26264, #26378); off by default, nil from an older hub.
+        var worktreeBuildCache: Bool?
         /// Settings preview Labs switch (#24134); off by default, nil from an older hub.
         var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
@@ -2107,6 +2109,7 @@ nonisolated struct APIClient: Sendable {
             case autoSupervisionMessages = "auto_supervision_messages"
             case autopullIdleDirections = "autopull_idle_directions"
             case agentsHighlights = "agents_highlights"
+            case worktreeBuildCache = "worktree_build_cache"
             case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
@@ -2287,6 +2290,9 @@ nonisolated struct APIClient: Sendable {
         /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
         var agentsHighlights: Bool?
         var expectedAgentsHighlights: Bool?
+        /// Experimental worktree build cache Labs switch with optimistic lock (#26264, #26378).
+        var worktreeBuildCache: Bool?
+        var expectedWorktreeBuildCache: Bool?
         var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
         var interjectBackground: Bool?
@@ -2317,6 +2323,8 @@ nonisolated struct APIClient: Sendable {
             case orchestrationPolicy = "orchestration_policy", confirmAutonomous = "confirm_autonomous"
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
+            case worktreeBuildCache = "worktree_build_cache"
+            case expectedWorktreeBuildCache = "expected_worktree_build_cache"
             case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
