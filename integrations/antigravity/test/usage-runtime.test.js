@@ -520,6 +520,21 @@ test('account switch invalidates cached usage windows within 30s for both live a
   assert.equal(checkC.quota_refreshed, true)
   assert.equal(node.last('usage.windows')?.name, 'c@example.com')
   assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 50)
+
+  // Rapidly switch back to retired Account A within reversionGuardMs after worker C exits idle.
+  const workerC = starts().at(-1)
+  await waitForWorkerExit(workerC)
+  stamp.value = 'file:account:a keychain:off'
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.25, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'a@example.com' } }))
+
+  const checkBackA = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(checkBackA.ok, true)
+  assert.equal(checkBackA.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.name, 'a@example.com')
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 75)
 })
 
 test('in-flight usage window response from a retired account is discarded after sign-in switch', async (t) => {
