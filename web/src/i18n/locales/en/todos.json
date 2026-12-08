@@ -4,6 +4,16 @@
   "deliverables_title": "Deliverables",
   "reopened": "To-do reopened",
   "completed": "To-do completed",
+  "still_running_done": "Done: “{title}”. Agent “{agent}” is still {things}",
+  "still_running_passed": "Passed: “{title}”. Agent “{agent}” is still {things}",
+  "still_running_done_own": "Done: “{title}”. Its Agent is still {things}",
+  "still_running_passed_own": "Passed: “{title}”. Its Agent is still {things}",
+  "still_running_loop": "running a loop",
+  "still_running_background": "running background work",
+  "still_running_monitor": "monitoring",
+  "still_running_wake": "waiting for a scheduled wake",
+  "still_running_wake_at": "waiting for a scheduled wake at {time}",
+  "still_running_view": "View",
   "completed_unread": "Completed, unread",
   "action_failed": "Something went wrong: {error}",
   "deleted": "To-do deleted",
@@ -667,5 +677,7 @@
   "bulk_delete_title_other": "Delete {count} to-dos?",
   "bulk_delete_body_one": "It can't be restored. Linked agents aren't affected.",
   "bulk_delete_body_other": "They can't be restored. Linked agents aren't affected.",
-  "bulk_concern": "Open it to report the concern"
+  "bulk_concern": "Open it to report the concern",
+  "detail_origin_label": "From chat: {title}",
+  "detail_origin_fallback": "Origin chat"
 }

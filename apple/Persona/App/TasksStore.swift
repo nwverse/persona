@@ -14,6 +14,7 @@ final class TasksStore {
     static let shared = TasksStore(viewStore: .shared)
 
     var todos: [String: TodoItem] { todoStore.byID }
+    var views: [String: TodoSummary] { todoStore.views }
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id → its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
@@ -430,7 +431,23 @@ final class TasksStore {
         return todo.activeAgents.compactMap { lookup(SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID)) }
     }
 
+    /// Calm superseded info when a failed start is covered by a related active or finished to-do, or marked superseded
+    /// by the hub's view (#21809).
+    func supersededInfo(for todo: TodoItem, now: Date = .now) -> TodoSupersededInfo? {
+        let view = todoStore.views[todo.id]
+        let target: TodoSupersededTarget? = (todo.failedToStart || view?.isSuperseded == true)
+            ? TodoTriageLogic.supersededFailedStartTargets(todoStore.todos, now: now, views: todoStore.views)[todo.id]
+            : nil
+        return TodoTriageLogic.supersededSummary(
+            view: view,
+            superseded: target != nil,
+            target: target,
+            titleOf: { self.todoStore.byID[$0]?.title }
+        )
+    }
+
     func state(_ todo: TodoItem) -> TaskState {
+        if supersededInfo(for: todo) != nil { return .done }
         let state = TaskState(todo: todo, sessions: sessions(todo))
         // A hub from before #1077 leaves the todo open when the agent did not start; its plan still says why.
         if state == .notStarted, todo.agents.isEmpty, planError(todo) != nil { return .failed }
@@ -464,7 +481,8 @@ final class TasksStore {
     }
 
     private func planError(_ todo: TodoItem) -> String? {
-        guard let error = planTask(todo)?.error, !error.isEmpty else { return nil }
+        guard let task = planTask(todo), !task.isCoveredOrSkipped,
+              let error = task.error, !error.isEmpty else { return nil }
         return error
     }
 
@@ -684,6 +702,7 @@ final class TasksStore {
     /// offers Undo for a few seconds. 409: the round moved on, so the list is read again.
     @discardableResult
     func dismissDecision(_ todo: TodoItem, api injected: APIClient? = nil) async -> Bool {
+        if let ask = todo.ask, ask.keptAnswer != nil { return await handBlockedAnswer(todo, ask: ask, api: injected) }
         guard let round = todo.decisionReview?.reviewAt, let key = Self.decisionKey(todo), !busyDecisions.contains(todo.id),
               let api = (injected ?? AppModel.shared.api)?.manager(todoStore.named(todo.id)) else { return false }
         busyDecisions.insert(todo.id)
@@ -701,6 +720,32 @@ final class TasksStore {
                             action: receipt.isEmpty ? nil : Toast.Action(title: String(localized: "Undo")) { [weak self] in
                                 Task { await self?.undoDecisionDismissal(todo, receipt: receipt, api: api, expectedGeneration: ticket) }
                             }, duration: Theme.Motion.draftUndo))
+            return true
+        } catch {
+            guard generation == ticket else { return false }
+            showToast(Toast(String(localized: "Couldn't dismiss: \(error.localizedDescription)"), style: .error))
+            if let e = error as? APIError, e.status == 409 { reloadTodos(api: injected) }
+            return false
+        }
+    }
+
+    /// Don't handle on a blocked round (#25490): the asks route's decline hands its kept answer to the to-do's supervisor
+    /// to pass on (#25534), and the round leaves the asks. Not a dismissal: nothing to undo.
+    private func handBlockedAnswer(_ todo: TodoItem, ask: TodoAsk, api injected: APIClient?) async -> Bool {
+        guard !busyDecisions.contains(todo.id),
+              let api = (injected ?? AppModel.shared.api)?.manager(todoStore.named(todo.id)) else { return false }
+        let listed = todoStore.askID(todo: todo.id, round: ask.askedAt)
+        busyDecisions.insert(todo.id)
+        let ticket = generation
+        defer { if generation == ticket { busyDecisions.remove(todo.id) } }
+        do {
+            _ = try await api.answerAsk(todo: todo.id, ask: listed.isEmpty ? "todo:decision@\(ask.askedAt)" : listed,
+                                        TodoAskAnswer(outcome: "decline"), opID: UUID())
+            guard generation == ticket else { return false }
+            reloadTodos(api: injected)
+            Haptics.success()
+            showToast(Toast(String(localized: "Recorded. It couldn't reach the Agent, so the supervisor will pass it on [To-dos Answers]"),
+                            style: .success))
             return true
         } catch {
             guard generation == ticket else { return false }
@@ -881,6 +926,12 @@ final class TasksStore {
                 #endif
             }
         }
+    }
+
+    /// Opens the covering to-do referenced by a superseded failed start or covered plan task, reusing the same
+    /// native-first routing as `openPlanOverlap` (#21809).
+    func openCoveringTodo(id: String?, url: URL? = nil) {
+        openPlanOverlap(PlanOverlapNotice(message: "", todoID: id, todoURL: url))
     }
 
     private func openExistingTodo(_ id: String) {

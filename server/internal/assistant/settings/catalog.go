@@ -11,7 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-const PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+const (
+	DiscoveredOptInKey  = "execution.discovered_opt_in"
+	PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+)
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
@@ -25,6 +28,11 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"assistant.agent_communication": {
+			Title: "Agent communication",
+			About: "allow owner-confirmed, exact-session communication grants; disabled by default; no purchase, delete or approval actions",
+			Value: "true or false (default false)",
+		},
 		"assistant.outbound_privacy": {
 			Title: "Outbound privacy screening",
 			About: "how Persona checks content before using an existing external send authorization",
@@ -649,10 +657,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"changes or removes one tier, in every profile unless profiles names some (a switch then keeps it)",
 			Value: ModelTiersValue,
 		},
+		DiscoveredOptInKey: {
+			Title: "Discovered external launchers opt-in",
+			About: "controls which auto-discovered external launchers (custom shell/PATH wrappers, non-core CLIs, runtime sockets, desktop apps) " +
+				"are enabled on each computer for task_plan, a2a_send, and health checks; off by default, every enable/disable requires owner phone confirmation",
+			Value: `{"machine": computer ID or name from get, "launcher": discovered launcher name from get, "source": optional source to disambiguate, "enabled": true | false, "reason": optional note}`,
+		},
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
 			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
 				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
+				"min_free_disk_bytes (no line by default; also per machine) refuses a computer while any writable disk it reports has less free space. " +
 				"direction_cap_by_direction keys are a supervisor conversation id or a direction's displayed name and win over " +
 				"direction_cap_by_project, which wins over direction_cap. The global direction_cap defaults to 0 (unlimited); " +
 				"only a positive value limits one direction. launcher_groups (none by default) caps " +
@@ -715,6 +730,18 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"(including the life space) and ordinary owner-owned non-main conversations, sharing the per-turn deduplication with the " +
 				"standing section. Guest, meeting-room and non-owner-machine conversations never receive it; sensitive categories and " +
 				"visibility rules are unchanged. Applies from the next message; turning it off restores main-only behavior at once.",
+			Value: "true or false (default false)",
+		},
+		"assistant.memory_applicability": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_applicability"),
+			About: "off (the default): memory-extension entries are assembled exactly as before, even when they carry the optional " +
+				"where/who/when blocks, and no delivery journal is written. On: an entry with a block is checked against the current " +
+				"system/space/project/task line, the main/leader/worker/background role and its start/end dates or closed to-do event; " +
+				"a proven mismatch is left out while unknown facts fail open. The existing sensitivity, owner-personal, scene, budget " +
+				"and per-turn deduplication rules are unchanged. The same switch records the extension-local entry ids actually " +
+				"delivered, the conversation, role, space/project, scene and time for 30 days; entry text is never recorded and the " +
+				"memory lines shown to the assistant never print ids. An authorized memory extension can query its own ids and date " +
+				"range through assistant.memory_deliveries.list. Applies from the next message; off is the one-step rollback.",
 			Value: "true or false (default false)",
 		},
 	}
@@ -808,6 +835,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
+	"assistant.memory_applicability":                "title_memory_applicability",
 	"assistant.close_ended_terminals":               "title_close_ended_terminals",
 	"assistant.agent_card_supervision":              "title_agent_card_supervision",
 	"assistant.agent_cards_to_owner":                "title_agent_cards_to_owner",
@@ -821,6 +849,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
+	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",

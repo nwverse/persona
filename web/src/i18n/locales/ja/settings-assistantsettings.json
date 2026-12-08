@@ -24,6 +24,17 @@
   "workspace_prefer_new": "新規ワークスペース",
   "workspace_hint": "読み取り専用タスクは作成不要です。使用中のディレクトリは分離し、計画ごとに変更できます。",
   "workspace_unconfirmed": "設定の保存を確認できませんでした。再試行してください。",
+  "workspace_cleanup_retention": "終了済みタスクワークスペースの自動クリーンアップ",
+  "workspace_cleanup_retention_hint": "タスク終了後、指定期間が過ぎたクリーンかつ配信済みの管理対象ワークスペースを自動回収します。未コミットの変更、未プッシュのコミット、未追跡ファイル、または稼働中のターミナルがあるワークスペースは保持され、「マシン › ストレージ」で確認できます。",
+  "workspace_cleanup_retention_off": "オフ",
+  "workspace_cleanup_retention_immediate": "終了後すぐ",
+  "workspace_cleanup_retention_12h": "12 時間",
+  "workspace_cleanup_retention_24h": "24 時間（既定）",
+  "workspace_cleanup_retention_72h": "3 日",
+  "workspace_cleanup_retention_168h": "7 日",
+  "workspace_cleanup_retention_custom_hours_other": "{count} 時間（カスタム）",
+  "workspace_cleanup_retention_custom_raw": "{value}（カスタム）",
+  "workspace_cleanup_retention_unconfirmed": "ワークスペース自動クリーンアップの保持期間設定を確認できませんでした。再読み込みしてからもう一度お試しください。",
   "retry": "再試行",
   "save_failed": "変更できませんでした：{error}",
   "subtitle": "あなた専用のアシスタント",
@@ -335,8 +346,8 @@
   "model_led_bundle_saved_toast": "「原則ベース」のおすすめ設定を適用しました。",
   "cache_keepalive_warning": "初期設定はオフです。キャッシュ維持は元の認証情報を使い Claude Code の外でリクエストを再送します。サブスクリプションを使う中継サービスではアカウント停止などのリスクがあります。有効にする前に利用規約と対応地域を確認してください。",
   "task_workspace_moved_title": "タスクワークスペース",
-  "task_workspace_moved_label": "ワークスペースの命名規則と方向メモ",
+  "task_workspace_moved_label": "方向メモとタスク通知",
   "task_workspace_moved_hint": "「設定 › タスクワークスペース」で管理されています。",
   "task_workspace_enable_label": "タスクワークスペースで管理",
-  "task_workspace_enable_hint": "ラボでタスクワークスペースを有効にすると、ワークスペースの命名規則、方向、タスク通知をまとめて管理できます。"
+  "task_workspace_enable_hint": "ラボでタスクワークスペースを有効にすると、方向メモ、メッセージからのタスク自動作成、タスク通知をまとめて管理できます。"
 }

@@ -3,6 +3,7 @@
 // server/internal/assistant/task_read_detail.go, task_reads.go, task_writes.go,
 // and server/internal/assistantwire/task_{reads,writes,timeline}.go.
 
+import type { TodoStillRunning } from "../../lib/todo-view-wire";
 import type { BriefCriterion, TaskBrief } from "../../lib/brief";
 import type { Supervision } from "../../lib/supervision";
 import type { ExternalBinding, ExternalPolicy, ExternalRef } from "../external-sources/api";
@@ -109,6 +110,8 @@ export const CAPABILITY_TASKS_INBOX = "tasks_inbox_v1";
 export const CODE_TASK_NOT_FOUND = "task_not_found";
 export const CODE_TASKS_CONTRACTS_UNAVAILABLE = "tasks_contracts_unavailable";
 export const CODE_TASK_REVISION_UNAVAILABLE = "task_revision_unavailable";
+/** The hub would not pass a search on: a manager it would ask does not search (#25604). */
+export const CODE_TASK_SEARCH_UNAVAILABLE = "task_search_unavailable";
 export const CODE_ASSISTANT_OFFLINE = "assistant_offline";
 
 export type TaskLinkRole = "delivery" | "reference" | "context";
@@ -412,6 +415,8 @@ export interface TaskWritten {
 
 export interface TaskWriteReply {
   task: TaskWritten;
+  /** What the task's Agent still runs when the owner's Done closed it (#25811). */
+  still_running?: TodoStillRunning | null;
 }
 
 export interface TaskWriteOK {
@@ -449,6 +454,8 @@ export interface TaskAcceptReply {
   ok?: boolean;
   delivered?: string;
   reason?: string;
+  /** What the task's Agent still runs when the owner's Pass closed it (#25811). */
+  still_running?: TodoStillRunning | null;
 }
 
 export interface TaskAskAnswerInput {

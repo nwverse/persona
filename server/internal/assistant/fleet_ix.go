@@ -16,6 +16,8 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // The interactions (docs/protocol/protocol.md "Interactions"): the cards the user answers on the phone — a hook's permission, question
@@ -35,8 +38,9 @@ import (
 // relayed route (fleet_routes.go).
 
 type pending struct {
-	ix   proto.Interaction
-	done chan proto.Resolution
+	ix          proto.Interaction
+	done        chan proto.Resolution
+	nativeCodex *nativeCodexCard // authenticated node request, available before the session inventory catches up
 	// prepared is the authoritative process-local operation behind an assistant-owned approvalops.
 	// Clarification releases only its original caller; the card and this operation stay pending.
 	prepared *preparedApproval
@@ -62,6 +66,9 @@ type pending struct {
 	// codex: a card a node listed for a Codex TUI; it lasts as long as the node lists it.
 	codex bool
 	// answerDelivery is guarded by fleet.mu and projected onto copies of ix.
+	answerIntent             *db.CodexQuestionIntent
+	nativeTerminalOnly       bool
+	nativeSourceUnknown      bool
 	answerDelivery           proto.AnswerDelivery
 	answerWaitReason         string
 	answerInterrupt          chan struct{}
@@ -743,7 +750,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 	}
 	defer releaseAdmission()
-	ix = cleanTitle(ix)
+	ix = screencard.CleanTitle(ix)
 	// Only an operation registered by this process can advertise clarification.
 	ix.CanClarify = prepared != nil
 	if ix.Kind == proto.IxPermission && (prepared != nil || ix.OwnerProposal) {
@@ -936,12 +943,19 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			ix.Resumable = true
 		}
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1)}
+	nativeCodex, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard)
+	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodex: nativeCodex}
 	if restoredHandoff != nil {
 		p.restoreStandaloneHandoff(*restoredHandoff)
 		ix = p.ix
 	}
 	handed := p.handedToOwner
+	native := screencard.NativePermission(ix)
+	var screenRows map[string]*proto.Session
+	if native {
+		list, _ := s.nodeSessions(ix.MachineID, nil, false)
+		screenRows = screencard.SessionIndex(list)
+	}
 	var replaced *pending
 	var dropped []*pending
 	for {
@@ -976,12 +990,14 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			<-attempt.done
 			continue
 		}
-		// A screen interaction for the same session was a premature guess; the hook knows better.
-		// Tell the app now: the wait below can last until the hook times out.
 		dropped = nil
 		m := s.ixMapLocked()
 		for id, old := range m {
-			if old.ix.Kind == proto.IxScreen && old.ix.MachineID == ix.MachineID && old.ix.SessionID == ix.SessionID {
+			if old.ix.Kind != proto.IxScreen || old.ix.MachineID != ix.MachineID {
+				continue
+			}
+			if !native && old.ix.SessionID == ix.SessionID || native &&
+				screencard.CoversApproval(ix, old.ix, screen.NativeCodexApproval(old.ix.Screen), screenRows) {
 				delete(m, id)
 				dropped = append(dropped, old)
 			}
@@ -995,8 +1011,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		s.finishPrepared(replaced, "cancelled")
 	}
 	for _, old := range dropped { // as a Codex card withdraws a screen card
-		s.recordEndBy(old.ix.ID, "cancelled", db.EndedByCleared, nil)
-		s.finished(old)
+		s.finishScreen(old)
 	}
 	if handed {
 		s.show(ix)
@@ -1519,8 +1534,9 @@ func (s *Service) resolve(id string, r proto.Resolution) error {
 // call can be replaced even when its timestamp changes; legacy zero-time
 // non-detachable requests retain their old ID-only behavior.
 type interactionExpectation struct {
-	createdAt  *time.Time
-	occurrence *proto.Interaction
+	createdAt          *time.Time
+	occurrence         *proto.Interaction
+	supervisorDecision bool
 }
 
 func (e *interactionExpectation) matches(ix proto.Interaction) bool {
@@ -1632,6 +1648,14 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	}
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
+	if p != nil && (p.ix.TerminalOnly || p.nativeTerminalOnly) {
+		s.fleet.mu.Unlock()
+		if p.ix.Kind == proto.IxScreen {
+			return errCodexTerminalReview
+		}
+		return errCodexTerminalOnly
+	}
+
 	if p != nil && p.handedToOwner && r.AnsweredBy == proto.AnsweredByAssistant {
 		s.fleet.mu.Unlock()
 		return errCardHandedToOwner
@@ -1721,38 +1745,16 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 		p = nil // answered a moment ago: the first answer is the one the hook and the history get
 	}
-	if p != nil && p.answerDelivery.IsQueued() {
-		if r.Action == "interrupt_and_deliver" && r.AnsweredBy == "" && authorization == nil && p.ix.CanInterruptAnswer && !p.answerInterruptRequested {
-			p.answerInterruptRequested = true
-			select {
-			case p.answerInterrupt <- struct{}{}:
-			default:
+	if p != nil {
+		if handled, deliver, err := codexq.HandleQueuedResolve(ctx, codexq.NewPendingState(p.ix, p.codex, p.nativeSourceUnknown,
+			p.stopReminderLocked, &p.answerDelivery, &p.answerIntent, &p.answerWaitReason, &p.answerInterrupt,
+			&p.answerInterruptRequested), r, by, authorization != nil, s.persistNativeIntent); handled {
+			s.fleet.mu.Unlock()
+			if deliver {
+				go s.deliverCodexAnswer(context.WithoutCancel(ctx), p, r, by)
 			}
-		}
-		s.fleet.mu.Unlock()
-		return errCodexAnswerQueued
-	}
-	if p != nil && p.answerDelivery.IsUnconfirmed() && !r.Dismiss {
-		s.fleet.mu.Unlock()
-		return errCodexAnswerUnconfirmed
-	}
-	if p != nil && p.codex && p.ix.CanQueueAnswer && authorization == nil && !r.Dismiss && !r.Cancel {
-		if r.Action == "interrupt_and_deliver" {
-			s.fleet.mu.Unlock()
-			return errInvalidCodexQuestionAnswer
-		}
-		if err := validateCodexQuestionAnswer(p.ix, r); err != nil {
-			s.fleet.mu.Unlock()
 			return err
 		}
-		p.answerDelivery = proto.QueueAnswer(time.Now())
-		p.answerWaitReason = "checking"
-		p.answerInterrupt = make(chan struct{}, 1)
-		p.answerInterruptRequested = false
-		p.stopReminderLocked()
-		s.fleet.mu.Unlock()
-		go s.deliverCodexAnswer(context.WithoutCancel(ctx), p, r, by)
-		return errCodexAnswerQueued
 	}
 	if p != nil && p.local != nil && authorization != nil {
 		s.fleet.mu.Unlock()
@@ -1776,6 +1778,9 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		p.claimed = true
 		p.resolution = &r
 		p.endedBy = by
+		if p.nativeCodex != nil && expected != nil && expected.supervisorDecision {
+			p.nativeCodex.supervised.Store(true)
+		}
 		if durableQuestion(p.ix) || authorization != nil {
 			p.persisting = &questionPersistence{done: make(chan struct{})}
 			p.persistenceErr = nil
@@ -2770,9 +2775,17 @@ func (s *Service) NodeDetached(machine string) {
 func (s *Service) cancelMachineInteractions(machineID string) {
 	s.fleet.mu.Lock()
 	var ids []string
+	var unknown []*pending
 	now := time.Now()
 	for id, p := range s.fleet.interactions {
 		// Resumable ones wait for their hook to come back through the next node (await).
+		if p.ix.MachineID == machineID && p.ix.IsNativeCodexQuestion() {
+			if !p.nativeSourceUnknown {
+				unknown = append(unknown, p)
+			}
+			p.nativeSourceUnknown = true
+			continue
+		}
 		if p.ix.MachineID == machineID && !p.ix.Resumable {
 			ids = append(ids, id)
 			if p.ix.Kind == proto.IxScreen { // its dialog may still be there when the node is back (screenBackLocked)
@@ -2785,6 +2798,9 @@ func (s *Service) cancelMachineInteractions(machineID string) {
 		}
 	}
 	s.fleet.mu.Unlock()
+	for _, p := range unknown {
+		s.showCodexAnswer(p)
+	}
 	s.larkModule().AskDetached(ids, resumeGrace)
 	for _, id := range ids {
 		if s.endPreparedByID(id, "cancelled", "The computer that owned this approval disconnected; nothing changed.") {
@@ -2996,6 +3012,22 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 			restoredP       *pending
 		)
 		if rec != nil && rec.Status == "pending" && sameDurableApprovalOccurrence(ix, rec.Interaction) {
+			if ix.IsNativeCodexQuestion() {
+				p := s.codexPending(ix.MachineID, ix)
+				p.nativeTerminalOnly, p.ix.TerminalOnly = ix.TerminalOnly, false
+				p.nativeSourceUnknown = true
+				p.answerIntent = rec.CodexIntent
+				if rec.CodexIntent != nil {
+					p.answerDelivery = proto.QueueAnswer(rec.CodexIntent.At).AfterAttempt(proto.AnswerUnconfirmed)
+				}
+				m[ix.ID] = p
+				s.fleet.mu.Unlock()
+				releaseAdmission()
+				if publish {
+					s.showCodexAnswer(p)
+				}
+				continue
+			}
 			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
 			p.restoreStandaloneHandoff(rec.Interaction)
 			if !s.prepareRestoredDetached(p, rec.Interaction, entry) {

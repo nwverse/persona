@@ -83,7 +83,7 @@ function UnseenResultMark({ small = false }: { small?: boolean }) {
 // its waiting count a badge on it, its state a mark when nothing waits. The shortcut is in its tooltip, not on the row.
 // Its menu (Copy session ID, End…: iOS's long press on the main row) opens on a right click or the menu key.
 // Memoized like SessionRow: a push that leaves the main conversation as it was does not render it again.
-export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, waiting, onMenu: menuOf, row = false, leading }: { active: boolean; go: GoFn; main?: Session; /** The "Open Persona" shortcut as bound now ("": none). */ chord?: string; /** The main conversation's exact direct-user waiting count. */ waiting?: number; /** The conversation rows' menu, opened on `main`: none without it. */ onMenu?: RowMenuFn; /** The first row of Persona chats, pinned (the owner, 2026-12-01), not the head's icon (a phone's drawer keeps that). */ row?: boolean; /** Optional disclosure control rendered inside the row highlight container (wide sidebar Labs main-chat tasks). */ leading?: ReactNode }) {
+export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, waiting, onMenu: menuOf, row = false, leading, unarchivedCount, allChatsOpen = false, onToggleAllChats }: { active: boolean; go: GoFn; main?: Session; /** The "Open Persona" shortcut as bound now ("": none). */ chord?: string; /** The main conversation's exact direct-user waiting count. */ waiting?: number; /** The conversation rows' menu, opened on `main`: none without it. */ onMenu?: RowMenuFn; /** The first row of Persona chats, pinned (the owner, 2026-12-01), not the head's icon (a phone's drawer keeps that). */ row?: boolean; /** Optional disclosure control rendered inside the row highlight container (wide sidebar Labs main-chat tasks). */ leading?: ReactNode; unarchivedCount?: number; allChatsOpen?: boolean; onToggleAllChats?: (anchor: HTMLElement) => void }) {
   const to: Route = { name: "persona" };
   const st = main ? activityOf(main) : undefined;
   const pending = waiting ?? main?.pending_interactions ?? 0;
@@ -96,10 +96,13 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
   // words left unsent in the main conversation's box, once you are not in it (#5568): its hover card says them
   const draft = draftLine(useLeftDraft(main ? `${main.machine_id}/${main.session_id}` : null));
-  const open = (e: React.MouseEvent) => {
+  const open = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    const plainClick = e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+    const anchor = e.currentTarget;
     // set to Full page, picked from another place it opens the page the conversation kept over it (#13164)
     go(to, () => pickMainChat(active))(e);
     if (e.defaultPrevented && main && pending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id);
+    if (plainClick && onToggleAllChats) onToggleAllChats(anchor);
   };
   const label = t("sidebar.main_chat");
   const pendingLabel = pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : label;
@@ -115,13 +118,15 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
         {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
         {...(main && sidebarRowHover(() => ({ title: sessionTitle(main), session: main, draft })))}
         aria-current={active ? "page" : undefined}
+        aria-haspopup={onToggleAllChats ? "dialog" : undefined}
+        aria-expanded={onToggleAllChats ? allChatsOpen : undefined}
         aria-keyshortcuts={chord ? ariaKeyshortcuts(chord) : undefined}
         aria-label={pendingLabel}
         aria-description={description}
         title={pending > 0 ? pendingLabel : chord ? `${label} ${formatChord(chord)}` : label}
         data-main-waiting={pending > 0 ? pending : undefined}
         className={cx(
-          "relative z-10 flex items-center gap-2 rounded-[7px] sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
+          "relative z-10 flex items-center gap-2 rounded-row sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
           leading ? "min-w-0 flex-1 pl-1 pr-2" : cx("w-full px-2", active ? CURRENT_ROW : "hover:bg-hover"),
         )}
       >
@@ -141,11 +146,14 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
           </span>
         )}
         {mark}
+        {unarchivedCount !== undefined && unarchivedCount > 0 && (
+          <span className="shrink-0 text-submeta tabular-nums text-ink-3" title={t("sidebar.unarchived_chat_count", { count: unarchivedCount })}>{unarchivedCount}</span>
+        )}
       </a>
     );
     if (!leading) return anchor;
     return (
-      <div className={cx("group/row relative z-10 flex w-full items-center rounded-[7px] pl-1.5 [@media(pointer:coarse)]:min-h-11", active ? CURRENT_ROW : "hover:bg-hover")}>
+      <div className={cx("group/row relative z-10 flex w-full items-center rounded-row pl-1.5 [@media(pointer:coarse)]:min-h-11", active ? CURRENT_ROW : "hover:bg-hover")}>
         {leading}
         {anchor}
       </div>
@@ -208,7 +216,7 @@ export function SidebarFooterLink({ label, align = "default", className, childre
   const active = link["aria-current"] === "page";
   return (
     <a {...link} className={cx(
-      "relative z-10 flex sidebar-row items-center gap-1 rounded-[7px] text-label font-medium transition-colors focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11",
+      "relative z-10 flex sidebar-row items-center gap-1 rounded-row text-label font-medium transition-colors focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11",
       align === "branch" ? "sidebar-branch-start pr-2" : "px-2",
       active ? cx(CURRENT_ROW, "text-ink") : "text-ink-3 hover:text-ink-2",
       inFill && !active && "hover:bg-hover",
@@ -248,7 +256,7 @@ export const NavRow = memo(function NavRow({ k, reg, hover, active, to, go, icon
       onBlur={() => hover(null)}
       aria-current={active ? "page" : undefined}
       // inside a group's fill the hover fill fades in (150 ms) with the press, instead of snapping
-      className={cx("relative z-10 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11", inFill ? "transition-[background-color,transform]" : "transition-transform", active && CURRENT_ROW, inFill && !active && "hover:bg-hover", onMenu && (active ? "pr-8" : "group-hover/row:pr-8"), onMenu && "[@media(hover:none)]:pr-11")}
+      className={cx("relative z-10 flex w-full items-center gap-2 rounded-row px-2 sidebar-row duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11", inFill ? "transition-[background-color,transform]" : "transition-transform", active && CURRENT_ROW, inFill && !active && "hover:bg-hover", onMenu && (active ? "pr-8" : "group-hover/row:pr-8"), onMenu && "[@media(hover:none)]:pr-11")}
     >
       <span className={active ? "text-ink" : "text-ink-3"} style={pageIconStyle(color, active)}>
         {agent ? <AgentMark agent={agent} size={14} decorative />
@@ -319,7 +327,7 @@ export const ShellRow = memo(function ShellRow({ k, reg, hover, active, to, go, 
       aria-current={active ? "page" : undefined}
       data-shell-row={k}
       className={cx(
-        "relative z-10 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
+        "relative z-10 flex w-full items-center gap-2 rounded-row px-2 sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
         active && CURRENT_ROW,
         onMenu && (active ? "pr-8" : "group-hover/row:pr-8"),
         onMenu && "[@media(hover:none)]:pr-11",
@@ -398,6 +406,10 @@ function SourceTag({ s, className }: { s: Session; className?: string }) {
     );
   }
   return <span data-source={source} role="img" title={label} aria-label={label} className={cls}>{mark}</span>;
+}
+
+export function LocalSessionBadge() {
+  return <span className="shrink-0 rounded bg-hover px-1 text-submeta text-ink-3">{t("sidebar.local_session")}</span>;
 }
 
 /** A row's line under its title (rowLine, or draftLine): the red lead, then the words. */
@@ -491,6 +503,10 @@ type SessionRowProps = { menuLabel?: string; /** The mark at the start of a row 
   leading?: ReactNode;
   /** Quiet fallback subtitle (e.g. Highlights reason label) shown only when no draft or active rowLine is present. */
   subline?: string;
+  /** Optional plain-click callback (e.g. toggling DerivedChatsPopover beside a Persona conversation row). */
+  onRowClick?: (s: Session, anchor: HTMLElement) => void;
+  hasPopover?: boolean;
+  popoverOpen?: boolean;
   /** Session-pinned indicator shown alongside row trailing metadata (used by Highlights). */
   pinned?: boolean;
   /** Disable native anchor/split drag so an outer draggable header owns drag-and-drop reordering. */
@@ -510,7 +526,7 @@ export function isSplitStagePath(pathname: string, base?: string): boolean {
   return parse(stripBase(pathname, base)).name === "split";
 }
 
-export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, subline, pinned = false, noNativeDrag = false }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, subline, onRowClick, hasPopover = false, popoverOpen = false, pinned = false, noNativeDrag = false }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
   // its side sessions' part from their rows when an open chat holds them (#7944): a side seen here shows at once
@@ -696,6 +712,8 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   const destination = to ? {
     href: href(to),
     onClick: (event: React.MouseEvent) => {
+      const plainClick = onRowClick && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+      const anchor = event.currentTarget as HTMLElement;
       rememberSessionRow(row);
       if (!row.assistant) recordSmartSessionFocus(row.machine_id, row.session_id);
       // While on Split Stage (/split), a plain click opens or focuses the session inside the active split pane
@@ -703,6 +721,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       // Cmd/Ctrl/Shift+Click still opens the full single-chat page.
       if (
         !row.assistant &&
+        !onRowClick &&
         typeof window !== "undefined" &&
         isSplitStagePath(window.location.pathname)
       ) {
@@ -715,6 +734,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         return;
       }
       go(to)(event);
+      if (plainClick) onRowClick(row, anchor);
     },
   } : {};
   const splitDragProps = !noNativeDrag && !row.assistant && to ? {
@@ -745,10 +765,12 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       onFocus={unified ? undefined : () => hover(k)}
       onBlur={unified ? undefined : () => hover(null)}
       aria-current={active ? "page" : undefined}
+      aria-haspopup={hasPopover ? "dialog" : undefined}
+      aria-expanded={hasPopover ? popoverOpen : undefined}
       // a touch screen: rows a finger can hit (44), and room at the end for the ⋯ that is always there; the open row
       // keeps its ⋯ too, so it has room for it
       className={cx(
-        "relative z-10 flex w-full gap-2 rounded-[7px] sidebar-row duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
+        "relative z-10 flex w-full gap-2 rounded-row sidebar-row duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
         // inside a group's fill the hover fill fades in (150 ms) with the press, instead of snapping
         inFill ? "transition-[background-color,transform]" : "transition-transform",
         unified ? (leading ? "pl-1" : "pl-0") : "px-2",
@@ -967,7 +989,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         onFocus={() => hover(k)}
         onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) hover(null); }}
         className={cx(
-          "group/row relative z-10 flex w-full items-center rounded-[7px]",
+          "group/row relative z-10 flex w-full items-center rounded-row",
           leading ? "pl-1.5" : "pl-2",
           onMenu ? "pr-1.5" : "pr-2",
           active && CURRENT_ROW,
@@ -983,7 +1005,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   }
   if (!onMenu) return link;
   return (
-    <div className={cx("group/row relative rounded-[7px]", inFill && "transition-colors", inFill && !active && "hover:bg-hover")}>
+    <div className={cx("group/row relative rounded-row", inFill && "transition-colors", inFill && !active && "hover:bg-hover")}>
       {link}
       {menuButton(false)}
     </div>
@@ -1171,7 +1193,7 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
               <AgentRow key={s.id} s={s} reg={reg} hover={hover} active={isOpen(s)} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onRowMenu} />
             ))}
             {g.sessions.length > 5 && !q && g.key !== "pinned" && (
-              <button type="button" onClick={() => setAll((x) => ({ ...x, [g.key]: !x[g.key] }))} className="relative z-10 w-full rounded-[7px] px-2 py-1 text-left text-[12px] text-ink-3 hover:text-ink-2">
+              <button type="button" onClick={() => setAll((x) => ({ ...x, [g.key]: !x[g.key] }))} className="relative z-10 w-full rounded-row px-2 py-1 text-left text-[12px] text-ink-3 hover:text-ink-2">
                 {more ? t("sidebar.show_more", { count: g.sessions.length - rows.length }) : t("sidebar.show_less")}
               </button>
             )}
@@ -1205,7 +1227,7 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
         onFocus={() => hover(k)}
         onBlur={() => hover(null)}
         aria-current={active ? "page" : undefined}
-        className={cx("relative z-10 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(hover:none)]:pr-11 [@media(pointer:coarse)]:min-h-11", active && cx(CURRENT_ROW, "pr-7"))}
+        className={cx("relative z-10 flex w-full items-center gap-2 rounded-row px-2 sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(hover:none)]:pr-11 [@media(pointer:coarse)]:min-h-11", active && cx(CURRENT_ROW, "pr-7"))}
       >
         <AgentAvatar s={s} size={16} />
         <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>

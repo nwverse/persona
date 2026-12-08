@@ -172,7 +172,7 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 		if _, _, held := n.agyOpenIn(id); held || n.agyHasRawPaneAttribution(conversation) {
 			return true
 		}
-		switch agyPresenceLockProbe(filepath.Join(n.agyDataRoot(), "presence", conversation+".lock")) {
+		switch agyPresenceLockProbe(filepath.Join(n.agyRootFor(conversation), "presence", conversation+".lock")) {
 		case agyLockHeld, agyLockUnknown:
 			return true
 		}
@@ -706,6 +706,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
 				return nil, err, true
 			}
+			guestKind = guestRuntimeKind(guestKind)
 		}
 		if isInbox && !n.runtimeSupportsInbox(h) {
 			return nil, refusal(

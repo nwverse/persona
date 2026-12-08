@@ -32,7 +32,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
 	newTools = append(newTools, workspaceProgressTools...)
-	newTools = append(newTools, "expand_event", "inbox_reconcile")
+	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile")
 	// ST2 MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
@@ -115,6 +115,7 @@ func TestMCPWorkspaceGovernanceGoldens(t *testing.T) {
 
 var workspaceProgressTools = []string{
 	"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
+	"workspace_sorting_items", "workspace_sorting_apply", "workspace_sorting_done",
 }
 
 func TestMCPWorkspaceProgressGoldens(t *testing.T) {
@@ -280,6 +281,10 @@ func TestMCPLocalizationPreservesAuthoredToolsAndAliases(t *testing.T) {
 	if Tool("task_plan", "en").InputSchema[0] != '{' {
 		t.Fatal("caller mutated cached schema")
 	}
+}
+
+func TestMCPAgentCommunicationGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_agent_communication.json", "agent_communication")
 }
 
 func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {

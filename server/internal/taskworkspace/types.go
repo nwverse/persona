@@ -16,6 +16,7 @@ import (
 
 const Capability = nodeproto.TaskWorkspace
 const MethodPrefix = "task.workspace."
+const MirrorSyncRequired = "mirror_sync_required"
 
 // The preparation budgets are the node contract's (nodeproto), which the hub links too.
 const (
@@ -99,6 +100,7 @@ func Failure(code, stage, operation, repo, path string) *Problem {
 type Instance struct {
 	RepoID         string                           `json:"repo_id"`
 	Input          repository.PreparationRepository `json:"input"`
+	Origin         repository.WorkspaceOrigin       `json:"origin,omitempty"`
 	RelativePath   string                           `json:"relative_path"`
 	Path           string                           `json:"path"`
 	CommonDir      string                           `json:"common_dir"`
@@ -109,15 +111,40 @@ type Instance struct {
 	CurrentHead    string                           `json:"current_head,omitempty"`
 	// CurrentBranch is the branch the checkout had when it was last inspected:
 	// the task branch, or a feature branch an Agent switched to inside it.
-	CurrentBranch string   `json:"current_branch,omitempty"`
-	Dirty         bool     `json:"dirty"`
-	Removed       bool     `json:"removed"`
-	BranchDeleted bool     `json:"branch_deleted"`
-	Error         *Problem `json:"error,omitempty"`
+	CurrentBranch string                       `json:"current_branch,omitempty"`
+	Dirty         bool                         `json:"dirty"`
+	Removed       bool                         `json:"removed"`
+	BranchDeleted bool                         `json:"branch_deleted"`
+	Error         *Problem                     `json:"error,omitempty"`
+	SeedKind      repository.WorkspaceSeedKind `json:"seed_kind,omitempty"`
+	SeedSource    string                       `json:"seed_source,omitempty"` // Actual Git transport or local common directory.
 }
+
+// WorkspaceOrigin reads explicit provenance or derives it from a pre-origin
+// managed receipt. A local source shares its user's CommonDir with the new
+// worktree. Remote receipts used one private Git store per workspace and repo.
+// Borrowed checkouts have no managed operation. A newer origin value is kept
+// in the record and reported as unknown to callers of this method.
+func (r Instance) WorkspaceOrigin() repository.WorkspaceOrigin {
+	switch r.Origin {
+	case "":
+		if r.Input.Local != nil {
+			return repository.WorkspaceOriginManaged
+		}
+		return repository.WorkspaceOriginLegacyPrivate
+	case repository.WorkspaceOriginManaged, repository.WorkspaceOriginBorrowedLocal,
+		repository.WorkspaceOriginLegacyPrivate, repository.WorkspaceOriginSharedStore:
+		return r.Origin
+	default:
+		return repository.WorkspaceOriginUnknown
+	}
+}
+
 type CleanupResult struct {
 	Removed       bool     `json:"removed"`
 	RetainedPaths []string `json:"retained_paths"`
+	// ReleasedBytes is measured only for paths actually removed. Nil means unavailable.
+	ReleasedBytes *int64 `json:"released_bytes,omitempty"`
 }
 
 // Launch is the Node receipt for the one session using a backend workspace.
@@ -144,6 +171,14 @@ type Record struct {
 	Error               *Problem             `json:"error,omitempty"`
 	Cleanup             *CleanupResult       `json:"cleanup,omitempty"`
 	Uses                []string             `json:"uses"`
+	ReclaimClaim        *ReclaimClaim        `json:"reclaim_claim,omitempty"`   // Manager only
+	ReclaimAttempt      int64                `json:"reclaim_attempt,omitempty"` // Node acknowledgement
+	ReclaimError        *Problem             `json:"reclaim_error,omitempty"`
+	DeliveryMerges      []MergeProof         `json:"delivery_merges,omitempty"` // Manager only
+	MergeProbes         []string             `json:"merge_probes,omitempty"`    // Manager only
+	// MirrorSyncResults are observations for this prepare RPC. They do not
+	// become part of the Node receipt or the Manager's workspace ledger.
+	MirrorSyncResults []repository.MirrorInfo `json:"mirror_sync_results,omitempty"`
 }
 type Request struct {
 	// CheckIdle requests a fresh ownership check on inspect. Older nodes omit IdleChecked.
@@ -162,11 +197,46 @@ type Request struct {
 	// Transient per-call hint only; excluded from InputKey and backward-compatible with older Nodes.
 	MirrorRepos      []string `json:"mirror_repos,omitempty"`
 	MirrorTTLSeconds int      `json:"mirror_ttl_seconds,omitempty"`
+	// InlineMirrorRefresh reserves time to refresh MirrorRepos before fetching
+	// workspace sources. Send it only to Nodes advertising MirrorCacheOnly.
+	InlineMirrorRefresh bool `json:"inline_mirror_refresh,omitempty"`
+	// Cache-only repositories must resolve and seed from their local mirror,
+	// without a fetch or direct fallback to the upstream repository.
+	MirrorCacheOnlyRepos []string        `json:"mirror_cache_only_repos,omitempty"`
+	Reclaim              *ReclaimRequest `json:"reclaim,omitempty"`
+}
+
+// PrepareTimeout preserves the workspace budget for pre-ensured mirror hints.
+// A negotiated inline refresh reserves extra time for each eligible remote.
+func (r Request) PrepareTimeout() time.Duration {
+	remote := 0
+	for _, source := range r.Plan.Source.Repositories.Repositories {
+		if source.Local == nil {
+			remote++
+		}
+	}
+	timeout := PrepareTimeout(remote)
+	if r.InlineMirrorRefresh {
+		timeout += time.Duration(min(remote, len(r.MirrorRepos))) * repository.MirrorEnsureTimeout
+	}
+	return timeout
 }
 
 func (r Record) Request() Request {
 	return Request{WorkspaceID: r.WorkspaceID, OperationID: r.OperationID, PreviousOperationID: r.PreviousOperationID, Plan: r.Plan}
 }
+
+// InferLegacyOrigins fills the optional origin on records from older Nodes and
+// database rows. Origin is observational metadata outside the frozen plan.
+func (r *Record) InferLegacyOrigins() {
+	for i := range r.Repositories {
+		instance := &r.Repositories[i]
+		if instance.Origin == "" {
+			instance.Origin = instance.WorkspaceOrigin()
+		}
+	}
+}
+
 func Hash(v any) string {
 	raw, _ := json.Marshal(v)
 	sum := sha256.Sum256(raw)
@@ -218,6 +288,24 @@ func ValidateReady(r Record) error {
 	if r.State != "ready" {
 		return nil
 	}
+	return validateInstances(r, false)
+}
+
+// ValidateCleanup checks the instances of an inspected cleanup candidate against
+// its plan. A partial cleanup receipt can account for an already removed path.
+// Any instance still present must satisfy the same checks as a ready checkout.
+func ValidateCleanup(r Record) error {
+	if r.Cleanup != nil && r.Cleanup.Removed {
+		for _, repo := range r.Repositories {
+			if !repo.Removed {
+				return Failure("result_mismatch", "cleanup", r.OperationID, repo.RepoID, repo.Path)
+			}
+		}
+	}
+	return validateInstances(r, r.Cleanup != nil)
+}
+
+func validateInstances(r Record, allowRemoved bool) error {
 	sources := r.Plan.Source.Repositories.Repositories
 	if len(r.Repositories) != len(r.Plan.Repositories) || len(r.Repositories) != len(sources) {
 		return Failure("result_mismatch", "manager", r.OperationID, "", r.Plan.RootPath)
@@ -250,10 +338,15 @@ func ValidateReady(r Record) error {
 		seen[instance.RepoID] = true
 		p, hasPlan := planByID[instance.RepoID]
 		src, hasSrc := sourceByID[instance.RepoID]
+		if !hasPlan || !hasSrc || instance.Path != p.AbsolutePath || instance.RelativePath != p.RelativePath ||
+			instance.TaskBranch != p.TaskBranch || Hash(instance.Input) != Hash(src) || instance.Removed && !allowRemoved {
+			return Failure("result_mismatch", "manager", r.OperationID, instance.RepoID, instance.Path)
+		}
+		if instance.Removed {
+			continue
+		}
 		_, err := repository.NormalizeRef(repository.RequestedRef{Kind: "commit", Value: instance.ResolvedCommit})
-		matched := hasPlan && hasSrc && err == nil && instance.State == "ready" && !instance.Removed &&
-			instance.Path == p.AbsolutePath && instance.RelativePath == p.RelativePath &&
-			instance.TaskBranch == p.TaskBranch && instance.CommonDir != "" && Hash(instance.Input) == Hash(src)
+		matched := err == nil && instance.State == "ready" && instance.CommonDir != ""
 		if local := instance.Input.Local; local != nil {
 			matched = matched && instance.CommonDir == local.CommonDir && instance.ResolvedCommit == local.Commit
 		}

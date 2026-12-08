@@ -2,6 +2,7 @@
 // composer's draft key), whether it takes them now, and the conversation's images for the viewer to page through.
 import { createContext, useContext, type ReactNode } from "react";
 import type { ForwardPick } from "../../lib/forward";
+import type { ShareSelectionInput } from "../../lib/share-image";
 import type { MessagePick } from "../../lib/message-pick";
 import type { RewindRestore } from "../../lib/rewind";
 import type { UserMessage } from "../../lib/turns";
@@ -25,6 +26,10 @@ export interface ChatActions {
   images: () => Item[];
   /** "Forward" (#3899): opens Forward to for a message of this chat, including when this chat is read-only. */
   forward?: (pick: ForwardPick, now?: boolean) => void;
+  /** "Share as image" (#26108): opens the unified share-image dialog for a single message (including read-only chats). */
+  shareImage?: (pick: ForwardPick) => void;
+  /** "Share selection as image" (#26108): opens the unified share-image dialog for a normalized DOM selection snapshot. */
+  shareSelection?: (input: ShareSelectionInput) => void;
   /** Picking messages to forward at once (#3838), set with `forward`: while it is on, each message with a Forward is a
    *  checkbox instead of its actions. */
   pick?: MessagePick;
@@ -51,6 +56,8 @@ export interface ChatActions {
   /** A Persona conversation's side chat (lib/side-chat.ts isAside): the conversation it was asked from, whose composer
    *  "Send to main chat" puts a reply in as context. `main`: that conversation is the main chat; `title` its title. */
   parent?: { draftKey: string; main: boolean; title: string };
+  /** Opens the external static snapshot review publisher for a Markdown reply. */
+  publishReview?: (opts: { markdown: string; itemId?: string }) => void;
 }
 
 export type RewindRun = (messageId: string, text: string, restore: RewindRestore) => Promise<void>;

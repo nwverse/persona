@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,8 +30,9 @@ const (
 	orchestrationModelLed   = settings.OrchestrationModelLed
 	orchestrationAutonomous = settings.OrchestrationAutonomous
 
-	supervisorBacklogLimit     = 5
-	scheduledWorkQueueMaxRunes = 800
+	supervisorBacklogLimit = 5
+	// 800 for the queue lines, ~600 for the launcher-group usage lines, ~50 for the merged-PR line, and ~950 for the patrol lines.
+	scheduledWorkQueueMaxRunes = 2450
 
 	backlogHintTaskCooldown = 15 * time.Minute
 	backlogHintDirCooldown  = 2 * time.Minute
@@ -202,7 +205,7 @@ func (s *Service) isPrivacySpaceOutbound(ctx context.Context, ix proto.Interacti
 
 func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, bool, error) {
 	caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)
-	gate := autonomy.EvaluatePreparedCard(caller, ix, s.isPrivacySpaceOutbound(ctx, ix), func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r })
+	gate := autonomy.EvaluatePreparedCard(caller, ix, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r })
 	if !gate.Allowed() {
 		return approvalops.Outcome{}, false, nil
 	}
@@ -211,11 +214,11 @@ func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix proto.Intera
 }
 
 func (s *Service) tryAutonomousHubCard(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool) {
-	return autonomy.ExecuteHubCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), s.isPrivacySpaceOutbound(ctx, ix))
+	return autonomy.ExecuteHubCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), func() bool { return s.isPrivacySpaceOutbound(ctx, ix) })
 }
 
 func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interaction, confirmsOutbound bool) (proto.Resolution, bool) {
-	return autonomy.ExecuteAgentCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), confirmsOutbound || s.isPrivacySpaceOutbound(ctx, ix))
+	return autonomy.ExecuteAgentCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), func() bool { return confirmsOutbound || s.isPrivacySpaceOutbound(ctx, ix) })
 }
 
 func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session, name string, args json.RawMessage) (*autonomyPlanAudit, bool) {
@@ -223,12 +226,12 @@ func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session,
 		return nil, false
 	}
 	caller := s.autonomousCaller(ctx, machine, session)
-	privacyBlocked := s.selfPolicy(ctx, session).ConfirmOutbound || s.sessionSpacePolicyBlocked(ctx, machine, session)
-	gate := autonomy.EvaluatePhoneWrite(caller, name, args, privacyBlocked)
-	if !gate.Allowed() {
-		return nil, false
+	if gate := autonomy.EvaluatePhoneWrite(caller, name, args, func() bool {
+		return s.selfPolicy(ctx, session).ConfirmOutbound || s.sessionSpacePolicyBlocked(ctx, machine, session)
+	}); gate.Allowed() {
+		return &autonomyPlanAudit{caller: caller, gate: gate}, true
 	}
-	return &autonomyPlanAudit{caller: caller, gate: gate}, true
+	return nil, false
 }
 
 func (s *Service) recordAutonomousPhoneWrite(ctx context.Context, audit *autonomyPlanAudit, name string, isErr bool) {
@@ -572,16 +575,7 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 		return nil, 0, 0
 	}
 	slices.SortFunc(ready, func(a, b Todo) int {
-		if pa, pb := todoPriorityRank(a.Priority), todoPriorityRank(b.Priority); pa != pb {
-			return pa - pb
-		}
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			if a.CreatedAt.Before(b.CreatedAt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
+		return cmp.Or(todoPriorityRank(a.Priority)-todoPriorityRank(b.Priority), a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
 	})
 	return ready, s.directionInFlight(ctx, self), s.directionCap(ctx, self, taskProject, s.admissionSettings(ctx))
 }
@@ -671,5 +665,72 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 			resLines = append(resLines, autonomy.FormatResourceLine(d.ID, d.Capacity, running, slots, waiting, snap.Queue != nil, snap.Unknown))
 		}
 	}
-	return autonomy.FormatScheduledWorkQueue(active, queued, resLines, scheduledWorkQueueMaxRunes)
+	now := time.Now()
+	prefix := []string{fmt.Sprintf("PRs merged in the past hour: %d", s.mergedPRsSince(now.Add(-time.Hour), now))}
+	prefix = append(prefix, s.launcherGroupUsageLines(ctx, now)...)
+	prefix = append(prefix, s.patrolWorkQueueLines(ctx, now)...)
+	return autonomy.FormatScheduledWorkQueueWithPrefix(prefix, active, queued, resLines, scheduledWorkQueueMaxRunes)
+}
+
+func (s *Service) launcherGroupUsageLines(ctx context.Context, now time.Time) []string {
+	store, ok := s.store().(interface {
+		UsageDirSpans(context.Context, []time.Time, bool, []string) ([]db.UsageDirSpan, error)
+	})
+	if !ok {
+		return nil
+	}
+	admGroups := s.admissionSettings(ctx).LauncherGroups
+	groups := make([]autonomy.LauncherUsageGroup, len(admGroups))
+	for i, g := range admGroups {
+		groups[i] = autonomy.NewLauncherUsageGroup(g.Name, g.Launchers)
+	}
+	return autonomy.FetchLauncherGroupUsage(ctx, now, groups, func(rctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]autonomy.LauncherUsageRow, error) {
+		spans, err := store.UsageDirSpans(rctx, bounds, detail, dirs)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]autonomy.LauncherUsageRow, len(spans))
+		for i, sp := range spans {
+			out[i] = autonomy.NewLauncherUsageRow(sp.Launcher, sp.Model, sp.Input, sp.CacheWrite, sp.CacheRead, sp.Output)
+		}
+		return out, nil
+	})
+}
+
+func (s *Service) patrolWorkQueueLines(ctx context.Context, now time.Time) []string {
+	cfg := s.settings(ctx)
+	_, names := s.currentLeaders(ctx, cfg)
+	type target struct {
+		ok   bool
+		name string
+	}
+	targets := map[string]target{}
+	var todos []Todo
+	s.todos.mu.RLock()
+	for _, todo := range s.todos.todos {
+		if todo != nil && todo.DoneAt == nil && !todo.Cancelled() && !todo.isConcern() && !isAskTodo(todo.ID) &&
+			strings.TrimSpace(todo.MergedInto) == "" && effectiveTodoItemType(*todo, false) != db.ItemTypePersonal {
+			todos = append(todos, *todo)
+		}
+	}
+	s.todos.mu.RUnlock()
+	candidates := make([]autonomy.PatrolCandidate, 0, len(todos))
+	for _, t := range todos {
+		ownerless := t.StartError == "" && (t.SomedayUntil == nil || !t.SomedayUntil.After(now)) && !todoHeld(t, cfg)
+		halfMoved, dirName := false, ""
+		if dir, sup := t.DirectionID, supervisorOf(t); dir != "" && dir != cfg.Main && slices.Contains(cfg.Leaders, dir) && sup != "" && sup != dir && !todoHasActiveAgent(t) {
+			to, seen := targets[dir]
+			if !seen {
+				d, known, loaded := s.directionSnapshot(ctx, dir)
+				to = target{ok: loaded && !(known && (d.Outside != nil || d.EndedAt != nil)), name: cmp.Or(strings.TrimSpace(names[dir]), strings.TrimSpace(d.Name), short(dir))}
+				targets[dir] = to
+			}
+			halfMoved, dirName = to.ok, to.name
+		}
+		waiting := strings.TrimSpace(t.WaitingKind) != "" || strings.TrimSpace(t.WaitingOn) != ""
+		candidates = append(candidates, autonomy.NewPatrolCandidate(t.ID, t.Title, dirName, ownerless, halfMoved, waiting, t.CreatedAt, cmp.Or(t.UpdatedAt, t.CreatedAt)))
+	}
+	oldest := map[string]time.Time{}
+	status := s.autopullStatusWithOldestReady(ctx, now, oldest)
+	return autonomy.BuildPatrolLines(candidates, status, oldest, s.autopull.StatusSnapshot().FirstSweepAt(), now)
 }
