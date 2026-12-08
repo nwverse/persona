@@ -244,7 +244,7 @@ func TestPRReviewWakeRejectsOlderFacts(t *testing.T) {
 func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 	database := &ledgerDown{DB: taskRecoveryDatabase(t)}
 	s, f, task := newSupervisedServiceOn(t, database)
-	holdDigest(s)
+	s.stopSuperviseTimers()
 	ctx := context.Background()
 	const source = "https://github.com/example/app/pull/12"
 	s.setTaskStage(ctx, task.ID, "review", source)
@@ -265,7 +265,7 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 	}
 	database.down.Store(false)
 	again, _ := restartedOn(t, database)
-	holdDigest(again)
+	again.stopSuperviseTimers()
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}

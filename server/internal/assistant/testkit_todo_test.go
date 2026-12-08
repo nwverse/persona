@@ -2746,17 +2746,20 @@ func setTestTodoLinkRole(t *testing.T, s *Service, todoID, u, role string) {
 // task (a todo from conversation conv1) whose agent box/s1 worked there and said reply last.
 func outcomeEnv(t *testing.T, st Store, reply string) (*Service, *fakeHub, Todo) {
 	t.Helper()
+	return outcomeEnvWithLog(t, st, reply, testLogf(t))
+}
+
+func outcomeEnvWithLog(t *testing.T, st Store, reply string, logf func(string, ...any)) (*Service, *fakeHub, Todo) {
+	t.Helper()
 	f := newFakeHub().withMachine()
 	f.setSessions("box", proto.Session{SessionID: "s1", Title: "修登录", Cwd: "/code/weather/ios"})
 	// The conversation that hands the task out, outside the health space: its outcome goes to a project (todo_scope.go).
 	f.setSessions("server", proto.Session{SessionID: "conv1", Title: "Persona", Assistant: true})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: reply})
-	var s *Service
 	if st == nil {
-		s = newKBService(t, f)
-	} else {
-		s = newKBServiceOn(t, f, st)
+		st = &memStore{}
 	}
+	s := newKBServiceOnWithLog(t, f, st, logf)
 	e := kbEng(t, s)
 	if _, err := e.Apply(kb.KindProject, "天气 App", kb.Update{Dirs: []string{"box:/code/weather"}}); err != nil {
 		t.Fatal(err)

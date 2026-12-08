@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -23,23 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-type blockingStartHub struct {
-	Hub
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (b *blockingStartHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == DeviceSessionStart {
-		select {
-		case b.entered <- struct{}{}:
-		default:
-		}
-		<-b.release
-	}
-	return b.Hub.DeviceCall(ctx, p)
-}
 
 // Acceptance Criterion A1:
 // On authorized Claude Code -> Codex and Claude profile -> different profile continuations,
@@ -686,9 +670,22 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		})
 		entered := make(chan struct{}, 1)
 		release := make(chan struct{})
-		setHub(e.s, &blockingStartHub{Hub: e.f, entered: entered, release: release})
-
 		var wg sync.WaitGroup
+		releaseStart := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(func() { releaseStart(); wg.Wait() })
+		e.f.beforeNodeCall(DeviceSessionStart, func(ctx context.Context, _ DeviceCall) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+
 		var w1, w2 *httptest.ResponseRecorder
 		wg.Add(1)
 		go func() {
@@ -696,10 +693,10 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 			w1 = todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
 				`{"operation_id":"op_race_a","launcher":"codex"}`, "")
 		}()
-		<-entered
+		recvWithin(t, entered, 5*time.Second, "the first handoff never reached session.start")
 		w2 = todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
 			`{"operation_id":"op_race_b","launcher":"profiles-ag"}`, "")
-		close(release)
+		releaseStart()
 		wg.Wait()
 
 		if w1.Code != http.StatusOK {
@@ -909,8 +906,11 @@ func TestTodoContextHandoffPostgresWriteFailureKeepsPredecessor(t *testing.T) {
 			e, todo, brief := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{
 				SessionID: "agent01", Status: proto.StatusWorking, State: proto.StateWorking,
 			})
-			stops := 0
-			setHub(e.s, &stopHookHub{Hub: e.f, onStop: func(string) { stops++ }})
+			var stops atomic.Int32
+			e.f.beforeNodeCall(deviceSessionStop, func(context.Context, DeviceCall) error {
+				stops.Add(1)
+				return nil
+			})
 			conn, err := pgx.Connect(t.Context(), url)
 			if err != nil {
 				t.Fatal(err)
@@ -948,8 +948,8 @@ func TestTodoContextHandoffPostgresWriteFailureKeepsPredecessor(t *testing.T) {
 					t.Fatalf("plan start error = %q", plan.Tasks[0].Error)
 				}
 			}
-			if stops != 0 || len(e.f.starts) != 0 {
-				t.Fatalf("failed snapshot write stopped %d predecessors and launched %d replacements", stops, len(e.f.starts))
+			if stopped, started := stops.Load(), len(startCalls(e.f)); stopped != 0 || started != 0 {
+				t.Fatalf("failed snapshot write stopped %d predecessors and launched %d replacements", stopped, started)
 			}
 			current := todoNow(e.s, todo.ID)
 			if len(current.Agents) != 1 || current.Agents[0].SessionID != "agent01" || !current.Agents[0].active() {
@@ -1346,18 +1346,6 @@ func TestTodoContextHandoffOwnerValidationBeforeStoppingPredecessor(t *testing.T
 	})
 }
 
-type stopHookHub struct {
-	Hub
-	onStop func(machine string)
-}
-
-func (h *stopHookHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == deviceSessionStop && h.onStop != nil {
-		h.onStop(p.Device)
-	}
-	return h.Hub.DeviceCall(ctx, p)
-}
-
 func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	e, todo, brief := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{
@@ -1371,20 +1359,18 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	var seen *db.TodoContextHandoffRow
-	setHub(e.s, &stopHookHub{
-		Hub: e.f,
-		onStop: func(machine string) {
-			var readErr error
-			seen, readErr = database.GetTodoContextHandoffByOperation(t.Context(), todo.ID, "op_before_stop")
-			if readErr != nil {
-				t.Error(readErr)
-			}
-			e.sessions(machine, proto.Session{
-				MachineID: machine, SessionID: "agent01", Cwd: "/code/app",
-				Agent: "claude", Launcher: "claude", PermissionMode: "default",
-				Status: proto.StatusDone, State: proto.StateIdle, TurnError: "post-stop failure",
-			})
-		},
+	e.f.beforeNodeCall(deviceSessionStop, func(ctx context.Context, call DeviceCall) error {
+		var readErr error
+		seen, readErr = database.GetTodoContextHandoffByOperation(ctx, todo.ID, "op_before_stop")
+		if readErr != nil {
+			return readErr
+		}
+		e.sessions(call.Device, proto.Session{
+			MachineID: call.Device, SessionID: "agent01", Cwd: "/code/app",
+			Agent: "claude", Launcher: "claude", PermissionMode: "default",
+			Status: proto.StatusDone, State: proto.StateIdle, TurnError: "post-stop failure",
+		})
+		return nil
 	})
 
 	response := todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
