@@ -116,7 +116,9 @@ function collectCandidates(text: string, options: RedactOptions): Candidate[] {
     scan("secrets", "secretPair", /(?<![\w-])(?:set-)?cookie:[ \t]*([\w-]+=[^\r\n"'<>()\x60]+)/dgi, HIDDEN_VALUE);
     for (const hit of text.matchAll(SECRET_PAIR)) {
       const spans = hit.indices!.groups!;
-      const [valueStart, end] = spans.double ?? spans.single ?? spans.bare;
+      const valueSpan = spans.double ?? spans.single ?? spans.bare;
+      if (valueSpan === undefined) continue;
+      const [valueStart, end] = valueSpan;
       const authorization = hit.groups!.key.toLowerCase() === "authorization";
       const scheme = authorization ? /^(?:bearer|basic|token)[ \t]+(?=\S)/i.exec(text.slice(valueStart, end)) : null;
       add("secrets", scheme ? "bearer" : "secretPair", valueStart + (scheme?.[0].length ?? 0), end, HIDDEN_VALUE);
