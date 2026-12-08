@@ -14,7 +14,7 @@ import { ApiError, errorText } from "../../lib/api";
 import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
-import { recordedRefusal } from "../../lib/answer-taken";
+import { blockedChoice, recordedRefusal } from "../../lib/answer-taken";
 import { clock, when } from "../../lib/format";
 import { navigate } from "../../lib/router";
 import { hubHas, refreshTodos, useStore } from "../../lib/store";
@@ -113,6 +113,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const replyUncertain = replyUncertainRound === ask.asked_at;
   const replyDone = replyDoneRound === ask.asked_at;
   const [blocker, setBlocker] = useState<Blocker>();
+  // The answer a refusal kept on this round (#25289), until the hub's row says it blocked itself (#25490)
+  const [refused, setRefused] = useState<{ round: string; choice: string }>();
+  const kept = blockedChoice(ask) || (refused?.round === ask.asked_at ? refused.choice : "");
   const replyId = useId();
   const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
   const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
@@ -153,6 +156,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           onBusyChange?.(false);
           setAnswering({ state: "idle" });
           setBlocker({ ...(dialogBlocker(e) ?? { dialog: "" }), recorded: true });
+          if ("option" in body) setRefused({ round: ask.asked_at, choice: body.option });
           return;
         }
         admitted.current = false;
@@ -185,8 +189,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   };
   const respond = (r: AskResponse) => answer(`response:${r}`, { response: r }, t("assistant-decisionrow.responded"));
 
-  // ⋯: put it aside, then the other ways to answer (#23314); without the aside group, as before
-  const another: MenuItem[] = [
+  // ⋯: put it aside, then the other ways to answer (#23314); without the aside group, as before. A blocked round takes
+  // only its recorded answer again (#25534): no other way to answer it.
+  const another: MenuItem[] = kept ? [] : [
     ...(moreItems?.another ?? []),
     ...responses.map((r): MenuItem => ({ key: `response:${r}`, label: t(RESPONSE_LABEL[r]), detail: t(RESPONSE_DETAIL[r]), onSelect: () => respond(r) })),
     ...options.slice(fit).map((o, i): MenuItem => ({ key: `option:${fit + i}`, label: armed === fit + i ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label, detail: o.leads_to, onSelect: () => choose(o, fit + i) })),
@@ -222,11 +227,11 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
   return (
-    <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("flex min-w-0 flex-col gap-1.5 px-3 py-2.5", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
+    <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("flex min-w-0 flex-col gap-1.5 px-3 py-2.5 [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:shadow-none", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
       {/* the shell every waiting card has (card audit P1): what it waits on you for and the task, on one line (the task
           is what the question is about, so it is cut when long), then the question */}
       {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} />}
-      <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
+      <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:text-[13.5px] [[data-assistant-tray=needs]_&]:font-medium${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
       {expanded && detail && (
@@ -280,10 +285,10 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           {t("assistant-decisionrow.responded")}
         </p>
       )}
-      {terminal && !ask.terminal_option && answering.state !== "busy" && !replyDone && (
+      {terminal && !ask.terminal_option && !kept && answering.state !== "busy" && !replyDone && (
         <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
       )}
-      {blocker && !replyDone && (
+      {blocker && !kept && !replyDone && (
         <div data-decision-blocked role="alert" className="flex min-w-0 items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
             {blocker.recorded && <span data-decision-recorded className="block">{t("assistant-brief.recorded_refused")}</span>}
@@ -324,12 +329,32 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
         </p>
       ) : (
         <>
-          {!replyDone && options.length > 0 && (
+          {/* the round's answer is recorded but its Agent's computer refused it (#25490): said as that, with the one
+              thing it takes, sending it again, and the way to the terminal that holds it */}
+          {kept && !replyDone && (
+            <div data-decision-kept className="flex min-w-0 flex-col gap-1.5 pt-0.5">
+              <p role="status" className="rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange [overflow-wrap:anywhere]">
+                {t("todos.ask_blocked", { option: kept })}
+                {blocker?.dialog && <span className="block">{t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog })}</span>}
+              </p>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Button tone="primary" icon="send" busy={busy && answering.key === "resend"} disabled={disabled} onClick={() => answer("resend", { option: kept }, t("assistant-decisionrow.chosen", { option: kept }))}>
+                  {t("todos.ask_resend")}
+                </Button>
+                {blocker?.mid && blocker.sid ? (
+                  <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })}>{t("assistant-decisionrow.open_terminal")}</Button>
+                ) : terminal ? (
+                  <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
+                ) : null}
+              </div>
+            </div>
+          )}
+          {!kept && !replyDone && options.length > 0 && (
             <ul className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
                 const isArmed = armed === i;
                 return (
-                  <li key={i} className="flex min-w-0">
+                  <li key={i} className="flex min-w-0 [[data-assistant-tray=needs]_&]:border-t [[data-assistant-tray=needs]_&]:border-line">
                     <button
                       type="button"
                       disabled={disabled}
@@ -337,13 +362,13 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
                       onClick={() => choose(o, i)}
                       className={cx(
                         "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors disabled:opacity-45",
-                        isArmed ? "bg-ink text-surface" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover", i === 0 && "ring-2 ring-inset ring-status-needs"),
+                        isArmed ? "bg-ink text-surface" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:enabled:hover:bg-hover", i === 0 && "ring-2 ring-inset ring-status-needs [[data-assistant-tray=needs]_&]:ring-0"),
                       )}
                     >
                       {/* the effect sits beside the label when the whole sentence fits there, else it moves to the next line whole;
                           never cut: seeing what an option does before pressing it is the point of the row (#23243) */}
-                      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
-                        <span className="shrink-0 text-meta font-semibold whitespace-nowrap">
+                      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5 [[data-assistant-tray=needs]_&]:flex-col [[data-assistant-tray=needs]_&]:items-start">
+                        <span className="shrink-0 text-meta font-semibold whitespace-nowrap [[data-assistant-tray=needs]_&]:max-w-full [[data-assistant-tray=needs]_&]:whitespace-normal [[data-assistant-tray=needs]_&]:text-[12.5px] [[data-assistant-tray=needs]_&]:font-medium [[data-assistant-tray=needs]_&]:[overflow-wrap:anywhere]">
                           <span data-decision-option={i} data-decision-armed={isArmed ? "" : undefined}>
                             {isArmed ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label}
                           </span>
@@ -363,19 +388,19 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
               })}
             </ul>
           )}
-          {replyTarget && !writing && !replyDone && !replyBusy && !replyUncertain && (
+          {replyTarget && !kept && !writing && !replyDone && !replyBusy && !replyUncertain && (
             <button
               type="button"
               data-decision-write
               onClick={() => setWriting(true)}
               disabled={busy || blocked}
-              className="touch-hit flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left text-meta font-medium text-ink-2 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45"
+              className="touch-hit flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left text-meta font-medium text-ink-2 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45 [[data-assistant-tray=needs]_&]:text-[12.5px]"
             >
               <Icon name="pencil" size={14} className="shrink-0" />
               {t("assistant-decisionrow.write_another")}
             </button>
           )}
-          {replyTarget && (writing || replyDone || replyBusy || replyUncertain) && (
+          {replyTarget && !kept && (writing || replyDone || replyBusy || replyUncertain) && (
             <DecisionReply
               autoFocus={writing}
               onClose={() => setWriting(false)}

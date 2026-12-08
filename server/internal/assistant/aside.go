@@ -19,14 +19,13 @@ import (
 
 // Side chats of assistant conversations (docs/assistant/assistant.md "Side chats"): the owner asks a question beside an
 // assistant conversation (the main chat, a direction's lead, an ordinary chat) without interrupting it or adding to it.
-// The side knows the conversation (a copy of it, or a record) and is read-only for every Persona tool
-// (aside_policy.go): it never supervises, sends, dispatches, asks through a card or changes anything. Its one write
-// path is the owner's: the apps bring one of its replies into the conversation's composer for the owner to send.
+// The side knows the conversation (a copy or a record) and inherits its execution permissions. The prompt asks it to
+// read and answer by default; explicitly requested actions use the source's authority (aside_policy.go).
 //
 // POST /api/v1/assistant/conversations/{id}/aside {text, lang?, client_msg_id?, machine_id?} → {session_id, send_error?}
 //
 // The side's origin is noted before anything exists on the node (the copy takes the id chosen here), so no moment
-// has an unmarked copy of the conversation with every tool; a node too old to make a read-only side is refused (409
+// can lose the source identity used for task attribution. A node without side-chat support is refused (409
 // aside_unsupported) rather than given a plain branch.
 
 // DeviceAssistantAside and DeviceAssistantAsideLink are the node's side chat calls (node/assistant_aside.go).
@@ -55,13 +54,17 @@ type asideResult struct {
 
 // asideNodeResult is assistant.aside's answer (node/assistant_aside.go assistantAsideResult).
 type asideNodeResult struct {
-	SessionID string `json:"session_id"`
-	MidTurn   bool   `json:"mid_turn"`
-	Record    string `json:"record"`
-	Agent     string `json:"agent"`
-	Launcher  string `json:"launcher"`
-	Model     string `json:"model"`
-	Parent    string `json:"parent"`
+	SessionID      string `json:"session_id"`
+	MidTurn        bool   `json:"mid_turn"`
+	Record         string `json:"record"`
+	Agent          string `json:"agent"`
+	Launcher       string `json:"launcher"`
+	Model          string `json:"model"`
+	Parent         string `json:"parent"`
+	Cwd            string `json:"cwd"`
+	PermissionMode string `json:"permission_mode"`
+	Effort         string `json:"effort"`
+	ConfigDir      string `json:"config_dir"`
 }
 
 // asideError is a refusal with its code and the HTTP status it goes out as.
@@ -79,6 +82,7 @@ func asideRefused(status int, code, key string) error {
 }
 
 func (s *Service) asideRoutes() {
+	s.asidePromoteRoute()
 	s.handle("POST /api/v1/assistant/conversations/{id}/aside", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only a full device can open a side chat"))
@@ -131,7 +135,7 @@ func (s *Service) openAside(ctx context.Context, machine, id string, in asideReq
 		parentSpace = spaceOf(c)
 	}
 	sideID := newSessionReviewUUID()
-	// Noted first: should the copy exist and its answer be lost, it is a read-only side, never an ordinary chat.
+	// Noted first: should the response be lost, the copy still has a recorded source.
 	s.originSet(ctx, machine, sideID, OriginAside, id, "")
 	var made asideNodeResult
 	err := s.call(ctx, machine, DeviceAssistantAside, map[string]any{"session_id": id, "new_session_id": sideID, "title": asideTitle(text)}, &made)
@@ -142,7 +146,7 @@ func (s *Service) openAside(ctx context.Context, machine, id string, in asideReq
 		}
 		return asideResult{}, err
 	}
-	note := prompts.AssistantAside{Language: string(lang), Parent: parentTitle, Message: text}
+	note := prompts.AssistantAside{SourceID: id, Language: string(lang), Parent: parentTitle, Message: text}
 	if made.SessionID != "" {
 		if made.SessionID != sideID { // a node that picked its own id: noted as well before the first message
 			s.originSet(ctx, machine, made.SessionID, OriginAside, id, "")
@@ -160,7 +164,8 @@ func (s *Service) openAside(ctx context.Context, machine, id string, in asideReq
 	}
 	// No copy (a Codex conversation): a new conversation on what it runs on, told the record.
 	note.Record = made.Record
-	sess, err := s.Start(ctx, StartParams{MachineID: machine, Space: parentSpace, Launcher: made.Launcher, Model: made.Model,
+	sess, err := s.Start(ctx, StartParams{MachineID: machine, Space: parentSpace, Cwd: made.Cwd, Launcher: made.Launcher, Model: made.Model,
+		PermissionMode: made.PermissionMode, Effort: made.Effort, ConfigDir: made.ConfigDir,
 		Text: prompts.RenderAssistantAside(note), Origin: OriginAside, OriginRef: id, ClientMsgID: in.ClientMsgID})
 	if err != nil {
 		return asideResult{}, err
@@ -172,7 +177,7 @@ func (s *Service) openAside(ctx context.Context, machine, id string, in asideReq
 	return asideResult{SessionID: sess.SessionID}, nil
 }
 
-// asideNodeReady: machine's node makes read-only side chats (nodeproto.AssistantAside).
+// asideNodeReady: machine's node makes assistant side chats (nodeproto.AssistantAside).
 func (s *Service) asideNodeReady(machine string) bool {
 	if s.asideAnnounced != nil {
 		return s.asideAnnounced(machine)
@@ -221,6 +226,14 @@ func (s *Service) asideEligible(ctx context.Context, machine, id string) error {
 
 // asideTitle is a side chat's name: its question on one line, cut.
 func asideTitle(text string) string {
+	// Composer quote blocks carry source links before the question; titles name the question itself.
+	lines := strings.Split(text, "\n")
+	for len(lines) > 0 && (strings.TrimSpace(lines[0]) == "" || strings.HasPrefix(strings.TrimSpace(lines[0]), ">")) {
+		lines = lines[1:]
+	}
+	if question := strings.TrimSpace(strings.Join(lines, "\n")); question != "" {
+		text = question
+	}
 	t := strings.Join(strings.Fields(text), " ")
 	if r := []rune(t); len(r) > asideTitleCap {
 		t = string(r[:asideTitleCap]) + "…"
