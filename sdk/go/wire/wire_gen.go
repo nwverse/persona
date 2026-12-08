@@ -6485,7 +6485,12 @@ type ConnectorArchiveMessage struct {
 	Position   string `json:"position,omitempty"`
 	SenderID   string `json:"sender_id,omitempty"`
 	SenderName string `json:"sender_name,omitempty"`
-	Mine       bool   `json:"mine,omitempty"`
+	// Sender class as the source reports it: "user" is a person, "bot" is a bot/app account and "agent" is an AI agent.
+	// Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as a
+	// human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule
+	// ignore_bot_senders).
+	SenderType ConnectorArchiveSenderType `json:"sender_type,omitempty"`
+	Mine       bool                       `json:"mine,omitempty"`
 	// The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
 	// decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all.
 	Mentioned bool `json:"mentioned,omitempty"`
@@ -6500,6 +6505,29 @@ type ConnectorArchiveMessage struct {
 	Media []string `json:"media,omitempty"`
 	// Raw identity clues; the hub keeps only their HMAC.
 	SenderHandles []KBHandle `json:"sender_handles,omitempty"`
+}
+
+// ConnectorArchiveSenderType: an archived message's sender class as the source reports it: "user" is a person, "bot"
+// is a bot/app account and "agent" is an AI agent.
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorArchiveSenderType string
+
+const (
+	ConnectorArchiveSenderTypeUser  ConnectorArchiveSenderType = "user"
+	ConnectorArchiveSenderTypeBot   ConnectorArchiveSenderType = "bot"
+	ConnectorArchiveSenderTypeAgent ConnectorArchiveSenderType = "agent"
+)
+
+// ConnectorArchiveSenderTypes are the values of ConnectorArchiveSenderType, in order.
+var ConnectorArchiveSenderTypes = []ConnectorArchiveSenderType{ConnectorArchiveSenderTypeUser, ConnectorArchiveSenderTypeBot, ConnectorArchiveSenderTypeAgent}
+
+// Valid reports whether v is one of ConnectorArchiveSenderTypes.
+func (v ConnectorArchiveSenderType) Valid() bool {
+	switch v {
+	case ConnectorArchiveSenderTypeUser, ConnectorArchiveSenderTypeBot, ConnectorArchiveSenderTypeAgent:
+		return true
+	}
+	return false
 }
 
 // ConnectorHistoryChats: history.chats: the conversations the connector can import the history of. Read-only.
@@ -6907,6 +6935,23 @@ type ConnectorPostComment struct {
 // ConnectorPostsPut: connector.posts.put's answer: ConnectorPostStatus (or empty) for each post, in order.
 type ConnectorPostsPut struct {
 	Statuses []string `json:"statuses"`
+}
+
+// ConnectorItemsPutParams: connector.items.put (archive): a connector's documents, meetings and calendar events into
+// the knowledge base's unified item store, at most 200 a call, in the same shape connector.items.list returns. The
+// hub binds the items' source to the calling connector's id; a source the program sends is replaced.
+type ConnectorItemsPutParams struct {
+	Contribution string            `json:"contribution"`
+	Items        []ConnectorKBItem `json:"items"`
+}
+
+// ConnectorItemsPut: connector.items.put's durable acknowledgment: counts of the single ingestion core for this
+// batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written
+// (idempotent unchanged, a selection or ownership gate, a stale revision or an expired document).
+type ConnectorItemsPut struct {
+	Written int `json:"written"`
+	Updated int `json:"updated"`
+	Skipped int `json:"skipped"`
 }
 
 // ConnectorPostsCommentsParams: connector.posts.comments: replace one of its archived posts' comments, read when it
@@ -12783,6 +12828,8 @@ var newDef = map[string]func() any{
 	"ConnectorPost":                  func() any { return new(ConnectorPost) },
 	"ConnectorPostComment":           func() any { return new(ConnectorPostComment) },
 	"ConnectorPostsPut":              func() any { return new(ConnectorPostsPut) },
+	"ConnectorItemsPutParams":        func() any { return new(ConnectorItemsPutParams) },
+	"ConnectorItemsPut":              func() any { return new(ConnectorItemsPut) },
 	"ConnectorPostsCommentsParams":   func() any { return new(ConnectorPostsCommentsParams) },
 	"ConnectorPostsPendingParams":    func() any { return new(ConnectorPostsPendingParams) },
 	"ConnectorPostsPending":          func() any { return new(ConnectorPostsPending) },
@@ -13149,6 +13196,7 @@ var Calls = map[string]Call{
 	"connector.secrets.save":          {Name: "connector.secrets.save", From: "program", Params: "ConnectorSecretSaveParams", Result: "Empty"},
 	"connector.secrets.delete":        {Name: "connector.secrets.delete", From: "program", Params: "ConnectorParams", Result: "Empty"},
 	"connector.posts.put":             {Name: "connector.posts.put", From: "program", Params: "ConnectorPostsPutParams", Result: "ConnectorPostsPut"},
+	"connector.items.put":             {Name: "connector.items.put", From: "program", Params: "ConnectorItemsPutParams", Result: "ConnectorItemsPut"},
 	"connector.posts.comments":        {Name: "connector.posts.comments", From: "program", Params: "ConnectorPostsCommentsParams", Result: "Empty"},
 	"connector.posts.pending":         {Name: "connector.posts.pending", From: "program", Params: "ConnectorPostsPendingParams", Result: "ConnectorPostsPending"},
 	"connector.archive.chats":         {Name: "connector.archive.chats", From: "program", Params: "ConnectorArchiveChatsParams", Result: "ConnectorArchivedChats"},
