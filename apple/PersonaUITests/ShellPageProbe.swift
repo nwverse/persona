@@ -4,6 +4,8 @@ import XCTest
 struct ShellShown: Decodable {
     var strip, selected, tab: String
     var position: Double
+    /// More is the place in front (the Tab Bar layout's last slot, #25697).
+    var more = false
     var moving, lingering, drawerOpen, chatRoot, workRoot: Bool
     var status: String
     var opened, folded: Int
