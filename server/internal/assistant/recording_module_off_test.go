@@ -402,6 +402,85 @@ func TestKBRecordingDeleteWithTheModule(t *testing.T) {
 	}
 }
 
+// Deleting a phone recording through the web's Core route writes a tombstone so phone reconciliation sees it in
+// `deleted` and any late PUT re-upload is rejected with 410 recording_deleted; read-only KBs refuse deletion with
+// 403 kb_read_only without touching the stored recording.
+func TestKBRecordingDeleteBlocksPhoneReupload(t *testing.T) {
+	needsRecordingModule(t)
+	now := time.Now().Truncate(time.Second)
+	dir := t.TempDir()
+	seedModuleOffRecordings(t, dir, now)
+	f := newFakeHub()
+	f.mu.Lock()
+	f.hello.KB = &KBSettings{ReadOnly: true}
+	f.mu.Unlock()
+	st := &memStore{}
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: dir}}))
+	t.Cleanup(s.knowledge.End)
+
+	if code, out := moduleOffRequest(t, s, "DELETE", "/api/v1/kb/recordings/"+moduleOffRec); code != http.StatusForbidden || string(out["code"]) != `"kb_read_only"` {
+		t.Fatalf("read-only delete: %d %v, want 403 kb_read_only", code, out)
+	}
+	if _, ok := kbEng(t, s).Store.Recording(moduleOffRec); !ok {
+		t.Fatal("read-only delete removed the recording")
+	}
+
+	f.mu.Lock()
+	f.hello.KB = &KBSettings{}
+	f.mu.Unlock()
+	if code, out := moduleOffRequest(t, s, "DELETE", "/api/v1/kb/recordings/"+moduleOffRec); code != http.StatusOK || string(out["deleted"]) != "true" {
+		t.Fatalf("delete: %d %v, want 200 deleted=true", code, out)
+	}
+
+	code, out := moduleOffRequest(t, s, "GET", "/api/v1/recordings")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/recordings: %d", code)
+	}
+	var deleted []string
+	if err := json.Unmarshal(out["deleted"], &deleted); err != nil {
+		t.Fatalf("unmarshal deleted: %v (%s)", err, out["deleted"])
+	}
+	foundDeleted := false
+	for _, id := range deleted {
+		if id == moduleOffRec {
+			foundDeleted = true
+			break
+		}
+	}
+	if !foundDeleted {
+		t.Errorf("GET /api/v1/recordings deleted = %v, want %s", deleted, moduleOffRec)
+	}
+	if strings.Contains(string(out["recordings"]), moduleOffRec) {
+		t.Errorf("GET /api/v1/recordings still lists deleted recording: %s", out["recordings"])
+	}
+
+	uploadBody, err := json.Marshal(recordingwire.RecordingUpload{
+		Revision:  2,
+		StartedAt: now.Add(-2 * time.Hour),
+		Duration:  40,
+		Language:  "en-US",
+		Device:    "phone",
+		Complete:  true,
+		Kind:      kb.RecordingMeeting,
+		Segments:  []kb.RecordingSegment{{Start: 0, End: 9, Text: "Phone attempting to re-upload"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("PUT", "/api/v1/recordings/"+moduleOffRec, strings.NewReader(string(uploadBody)))
+	req.Header.Set("Content-Type", "application/json")
+	s.ServeHTTP(w, req)
+	var putOut map[string]json.RawMessage
+	_ = json.Unmarshal(w.Body.Bytes(), &putOut)
+	if w.Code != http.StatusGone || string(putOut["code"]) != `"recording_deleted"` {
+		t.Fatalf("phone re-upload after delete: %d %s, want 410 recording_deleted", w.Code, w.Body.String())
+	}
+	if code, _ := moduleOffRequest(t, s, "GET", "/api/v1/kb/recordings/"+moduleOffRec); code != http.StatusNotFound {
+		t.Errorf("deleted recording after rejected re-upload: %d, want 404", code)
+	}
+}
+
 // The stored audio of a recording in flight is the module's input, never a thing the Core reads out (no route serves
 // it, with the module or without): with the module off its chunk files stay on disk byte for byte as they were,
 // and the module resumes from them when it is back.
