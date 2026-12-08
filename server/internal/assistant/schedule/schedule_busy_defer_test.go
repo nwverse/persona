@@ -640,12 +640,11 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	c.sched.Tasks = []Task{task}
 	run := ScheduleRun{ID: "run-own-1", Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK}
 
-	sess, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false)
+	// skipOwnSessionBusy returns the zero Session like the original inline branch did (the destination is carried
+	// by the recorded Run, not the return value); the ErrTaskBusy error is the skip signal.
+	_, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false)
 	if err == nil {
 		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
-	}
-	if sess.SessionID != "own-1" {
-		t.Fatalf("returned session = %+v, want own-1", sess)
 	}
 	var skipped *ScheduleRun
 	for i := range c.sched.Runs {
@@ -655,6 +654,9 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	}
 	if skipped == nil {
 		t.Fatal("own-session busy did not record RunSkipped")
+	}
+	if skipped.SessionID != "own-1" || skipped.MachineID != "mac" {
+		t.Fatalf("skip run destination = %s/%s, want mac/own-1", skipped.MachineID, skipped.SessionID)
 	}
 	if h.pushCount() != 1 {
 		t.Fatalf("TellWaitingSkip did not push the waiting-skip notice: %d pushes", h.pushCount())
