@@ -269,6 +269,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
 	}
+	if in.StaleTodoAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoAfterMinutes) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("stale_todo_after_minutes must be 1–10080"))
+		return
+	}
 	if !validSupervisionDigestMinutes(in.SupervisionTodoIntervalMinutes) || !validSupervisionDigestMinutes(in.SupervisionDedupWindowMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_digest_minutes"))
 		return
@@ -784,6 +788,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.SupervisionDedupWindowMinutes != nil {
 			v.SupervisionDedupWindowMinutes = in.SupervisionDedupWindowMinutes
+		}
+		if in.StaleTodoAfterMinutes != nil {
+			v.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes
 		}
 		if in.QuestionTimeoutMinutes != nil {
 			v.QuestionTimeoutMinutes = in.QuestionTimeoutMinutes

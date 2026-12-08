@@ -438,6 +438,9 @@ type Settings struct {
 	SupervisionTodoIntervalMinutes *int `json:"supervision_todo_interval_minutes,omitempty"`
 	// SupervisionDedupWindowMinutes bounds elapsed-time semantic fingerprint suppression while the digest is on.
 	SupervisionDedupWindowMinutes *int `json:"supervision_dedup_window_minutes,omitempty"`
+	// StaleTodoAfterMinutes is the deterministic no-next-step threshold for a supervisor review request (#25853).
+	// Nil uses 24h; accepted values are 1–10080. This first version has no dedicated client setting screen.
+	StaleTodoAfterMinutes *int `json:"stale_todo_after_minutes,omitempty"`
 	// QuestionTimeoutMinutes: an Agent's question that is none of the owner's six decisions and stays unanswered this
 	// long is answered with "go on with your best judgment and state your assumption" (ask_timeout.go). Nil or 0 is
 	// off (the default): such a question waits as before.
