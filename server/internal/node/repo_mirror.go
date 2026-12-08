@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,9 +15,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -101,7 +100,7 @@ func (n *Node) repoMirrorPaths(repoID string) (root, mirrorDir, metaPath, hooksD
 	metaPath = filepath.Join(root, repoID+".meta.json")
 	hooksDir = filepath.Join(root, ".hooks")
 	for _, p := range []string{mirrorDir, metaPath, hooksDir} {
-		if workspaceNoLinks(p) != nil {
+		if managedworkspace.NoLinks(p) != nil {
 			return "", "", "", "", errors.New("mirror path unavailable")
 		}
 	}
@@ -118,7 +117,7 @@ func (n *Node) lockRepository(ctx context.Context, repoID string) (*os.File, err
 		return nil, err
 	}
 	path := filepath.Join(root, repoID+".lock")
-	if err := workspaceNoLinks(path); err != nil {
+	if err := managedworkspace.NoLinks(path); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -137,44 +136,6 @@ func (n *Node) lockRepository(ctx context.Context, repoID string) (*os.File, err
 		}
 	}
 	return nil, ctx.Err()
-}
-
-// repositorySourceAllowed checks a frozen source without requiring its provider
-// to still be installed. File transports also have to be in the Node's scope.
-func (n *Node) repositorySourceAllowed(identity repository.Identity, cloneURL string) bool {
-	if cloneURL == "" || len(cloneURL) > 4096 || strings.ContainsFunc(cloneURL, unicode.IsControl) {
-		return false
-	}
-	if repository.IsCustomProvider(identity.Provider) {
-		u, err := url.Parse(identity.InstanceURL)
-		if err != nil || u.Hostname() == "" {
-			return false
-		}
-		checked, err := repository.CheckParseAnswer(repository.ProviderInfo{ID: identity.Provider, Hosts: []string{u.Hostname()}},
-			repository.ParseAnswer{InstanceURL: identity.InstanceURL, Path: identity.Path, CanonicalURL: identity.CanonicalURL})
-		if err != nil || checked.Identity != identity {
-			return false
-		}
-	} else {
-		parsed, err := repository.Parse(identity.CanonicalURL, identity.Provider)
-		if err != nil || parsed != identity {
-			return false
-		}
-	}
-	local := cloneURL
-	if strings.HasPrefix(cloneURL, "file://") {
-		u, err := url.Parse(cloneURL)
-		if err != nil || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return false
-		}
-		local = u.Path
-	}
-	if filepath.IsAbs(local) {
-		local = n.resolveHomeAlias(local)
-		return n.offLimits(local) == nil && workspaceNoLinks(local) == nil
-	}
-	_, err := repository.CloneTransport(cloneURL, identity)
-	return err == nil
 }
 
 func (n *Node) repoMirrorEnsureRPC(ctx context.Context, req repository.MirrorEnsureRequest) (repository.MirrorInfo, error) {
@@ -397,7 +358,7 @@ func (g repoMirrorGit) init(ctx context.Context, req repository.MirrorEnsureRequ
 
 func (g repoMirrorGit) refresh(ctx context.Context, req repository.MirrorEnsureRequest, timeout time.Duration, cold bool) (string, string, error) {
 	for _, part := range []string{"config", "objects", "refs"} {
-		if workspaceNoLinks(filepath.Join(g.dir, part)) != nil {
+		if managedworkspace.NoLinks(filepath.Join(g.dir, part)) != nil {
 			return "", "", errors.New("mirror layout invalid")
 		}
 	}
@@ -428,7 +389,7 @@ func (g repoMirrorGit) refresh(ctx context.Context, req repository.MirrorEnsureR
 	if ref == "" {
 		return "", "", nil
 	}
-	commit, err := workspaceReadGit(ctx, g.dir, "rev-parse", "--verify", ref+"^{commit}")
+	commit, err := managedworkspace.ReadGit(ctx, g.dir, "rev-parse", "--verify", ref+"^{commit}")
 	if err != nil {
 		return "", "", errors.New("mirror default ref missing after refresh")
 	}
@@ -443,14 +404,9 @@ func (g repoMirrorGit) remoteDefaultHead(ctx context.Context, req repository.Mir
 	if err != nil {
 		return "", "", err
 	}
-	for _, line := range strings.Split(listing, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == "HEAD" {
-			advertised = fields[0]
-		}
-		if len(fields) == 3 && fields[0] == "ref:" && fields[2] == "HEAD" && strings.HasPrefix(fields[1], "refs/heads/") {
-			defaultRef = fields[1]
-		}
+	defaultRef, advertised = managedworkspace.ParseAdvertisement(listing, "HEAD")
+	if defaultRef == "HEAD" {
+		defaultRef = ""
 	}
 	return defaultRef, advertised, nil
 }
@@ -490,7 +446,7 @@ func (g repoMirrorGit) run(ctx context.Context, args ...string) (string, error) 
 	if g.lock != nil {
 		workspaceInheritLocks(cmd, []*os.File{g.lock})
 	}
-	var out workspaceOutput
+	var out managedworkspace.GitOutput
 	stderr := workspaceStderr{limit: workspaceStderrCaptureLimit}
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
@@ -498,7 +454,7 @@ func (g repoMirrorGit) run(ctx context.Context, args ...string) (string, error) 
 	if err != nil {
 		g.node.logGitFailure("repo mirror", args, "", "", ctx.Err(), err, stderr.String())
 	}
-	if out.overflow {
+	if out.Overflowed() {
 		return "", errors.New("output limit")
 	}
 	return strings.TrimSpace(out.String()), err
@@ -509,27 +465,27 @@ func isValidBareRepo(ctx context.Context, mirrorDir string) bool {
 	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
-	if workspaceNoLinks(mirrorDir) != nil {
+	if managedworkspace.NoLinks(mirrorDir) != nil {
 		return false
 	}
-	out, err := workspaceReadGit(ctx, mirrorDir, "rev-parse", "--is-bare-repository")
+	out, err := managedworkspace.ReadGit(ctx, mirrorDir, "rev-parse", "--is-bare-repository")
 	return err == nil && out == "true"
 }
 
 func inspectRepoMirrorHead(ctx context.Context, mirrorDir string) (defaultRef, headCommit string) {
 	readCtx, cancel := context.WithTimeout(ctx, repoMirrorReadTimeout)
 	defer cancel()
-	if sym, err := workspaceReadGit(readCtx, mirrorDir, "symbolic-ref", "--quiet", "HEAD"); err == nil {
+	if sym, err := managedworkspace.ReadGit(readCtx, mirrorDir, "symbolic-ref", "--quiet", "HEAD"); err == nil {
 		defaultRef = sym
 	}
-	if commit, err := workspaceReadGit(readCtx, mirrorDir, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
+	if commit, err := managedworkspace.ReadGit(readCtx, mirrorDir, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
 		headCommit = commit
 	}
 	return defaultRef, headCommit
 }
 
 func readRepoMirrorMeta(path string) (repoMirrorMeta, bool) {
-	if workspaceNoLinks(path) != nil {
+	if managedworkspace.NoLinks(path) != nil {
 		return repoMirrorMeta{}, false
 	}
 	raw, err := os.ReadFile(path)

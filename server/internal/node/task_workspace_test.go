@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -346,7 +347,7 @@ func TestBackendWorkspacePathOwnershipAndCleanupSemantics(t *testing.T) {
 		if r.Cleanup == nil || !r.Cleanup.Removed || !r.Repositories[0].BranchDeleted {
 			t.Fatal(r)
 		}
-		if _, err := workspaceReadGit(t.Context(), common, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
+		if _, err := managedworkspace.ReadGit(t.Context(), common, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
 			t.Fatal("branch remains")
 		}
 		// The old tombstone remains, while a new operation can prepare the same Todo/root.

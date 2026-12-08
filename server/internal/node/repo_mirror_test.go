@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -164,7 +165,7 @@ func TestRepoMirrorEnsureTTLPruneStatusAndRemove(t *testing.T) {
 	if fetchCalls.Load() != 2 {
 		t.Fatalf("expected 2 fetch calls after TTL expiry, got %d", fetchCalls.Load())
 	}
-	if _, err := workspaceReadGit(t.Context(), wantPath, "rev-parse", "--verify", "refs/heads/temp-branch"); err == nil {
+	if _, err := managedworkspace.ReadGit(t.Context(), wantPath, "rev-parse", "--verify", "refs/heads/temp-branch"); err == nil {
 		t.Fatal("expected git fetch --prune to delete temp-branch in mirror")
 	}
 

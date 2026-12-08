@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
@@ -29,7 +30,7 @@ func (e *workspaceExecutor) reapPrivateGitTemps(repoID string) {
 }
 
 func reapWorkspaceGitTemps(common, id string) error {
-	if err := workspaceNoLinks(common); err != nil {
+	if err := managedworkspace.NoLinks(common); err != nil {
 		return err
 	}
 	repo, err := os.OpenRoot(common)
