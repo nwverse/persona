@@ -37,7 +37,7 @@ struct LarkMentionsTests {
     // MARK: After a pick (#25865)
 
     @Test func theTextAPickLeftHasNoAtBeingTypedWhereverTheCursorIsReported() {
-        let left = LarkMentions.insert(zhou, into: "周六 @小").text // 周六 @小周
+        let left = LarkMentions.insert(zhou, into: "周六 @小").text // 「周六 @小周 」
         #expect(LarkMentions.typing(in: left, cursor: nil, settled: left) == nil)
         // The field reported the cursor back inside the name it replaced (typed through the Chinese keyboard).
         #expect(LarkMentions.typing(in: left, cursor: 5, settled: nil)?.query == "小", "the rule alone reopens the lookup")
