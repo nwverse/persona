@@ -153,6 +153,7 @@
 - An omitted Inbox source is resolved from the persisted user handoff, not model text (#9725). Exactly one eligible unarchived item handed to the calling conversation and computer is a safe default; multiple eligible items require `inbox_item`. Filter the existing link policy before counting candidates, so excluded bot handoffs neither block unrelated work nor create false ambiguity. Persist that exact handoff on the plan and keep Start checks; a later handoff must not retarget a waiting card.
 - A review wake is not a completion verdict (#8373). PR events and judged-done candidates share the same signal. Keep its wording neutral, preserve the actual reason and criterion evidence, and leave acceptance gates and display grouping unchanged.
 - A parked wait can cite a PR while waiting for a separate deployment or verification (#9775). Enroll the exact PR from an explicit event binding. Keep the source receipt and review transition together and identify the notification by that park. Test both a stage PR with terminal facts and a PR named only in the park.
+- Idle and manual context maintenance can report a working session without starting task work (#26344). Keep supervision on the last work turn while `compaction` is running. Check PR ownership for plain Worker replies even on tasks whose stage is set by structured reports. The saved delivery link lets polling and Inbox routing find the PR after the park ends.
 
 - Detect missing final replies on the settled exchange (#10427). A session preview can carry the previous answer
   through a tool-only turn. Check the current transcript and verified input provenance, then test that a follow-up
@@ -1586,6 +1587,12 @@ dropped the alias Model Settings names when no model was picked.
   `modelMatchesCandidates` only when it decides whether the place already chosen can take the model.
 - A longer catalog made the name fit worse: with one Opus listed the prefix was unique and everything worked. Test a
   short name against a list with several models of its family.
+
+## One code object can have several Inbox associations (#26345)
+
+The task link projection groups a review and a conflict notification for the same PR by canonical URL.
+Each notification keeps its own `(task_id, inbox_item_id)` association and rejection state so rejecting one
+leaves the other eligible for automation. The delivery link keeps its own ID and role in the projection.
 
 ## Moving a client's sorting to the manager (2026-12-08, #25810)
 
