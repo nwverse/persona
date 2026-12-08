@@ -302,9 +302,13 @@ func TestDistBudget(t *testing.T) {
 	// Pi model listing and thinking-level switching in `integrations/pi/lib/pi.js` (#25768, landed before #25788)
 	// plus cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding old-binary respawn
 	// in recycleStale (`antigravity/lib/runtime.js`, #25794, +20 B) bring the measured total to 436,988 B.
+	// Eliminating Antigravity `output.txt` sync `statSync` storms via deferred window-only async hydration and an
+	// independent bounded `extOutputSizeCache`, plus breaking multi-session >64 MiB / >256 MiB LRU cache thrashing
+	// with incremental tail-window delta cursors (`rollingTails`, `listedIncStates`, and `turn.exportCursor` in
+	// `antigravity/lib/{map,runtime,desktop}.js`) adds 16,242 B (436,988 B -> 453,230 B, measured with Go 1.27.1).
 	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
-	// `antigravity/lib/runtime.js` (#25962) adds 217 B (436,988 B -> 437,205 B).
-	const budget = 437_205
+	// `antigravity/lib/runtime.js` (#25962) adds 155 B (453,230 B -> 453,385 B).
+	const budget = 453_385
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
