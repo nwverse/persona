@@ -131,6 +131,7 @@ it is back. It is absent with the module, on a recording that is settled, and on
 `kb.extra_dirs` in the manager's `manager.json` lists user-maintained notes directories on the manager's machine (the hub machine by default), for example a git repo of facts, lessons and decisions synced by its own tools.
 After searching the knowledge base, `kb_search` also searches `.md` files in these directories (skipping dot-prefixed directories such as `.git`); matching paths are absolute. The assistant's CLAUDE.md lists these directories
 and tells it to read their AGENTS.md / CLAUDE.md before reading or writing. Persona does not write, sync or index them.
+If an extra notes directory does not answer its initial read within two seconds, `kb_search` skips it and starts its output with a `[skipped]` notice.
 
 ## Remote knowledge folders (`kb.remote_folders`)
 
@@ -1242,7 +1243,7 @@ A person's `summary` and `log` used to be dropped without a word (and `summary` 
 
 ### Person profiles
 
-A person's summary.md (`WritePersonSummary`) is written from what is known: the user's confirmed facts (`pinned`), the note, the projects and chats, the direct chat's summary. Group-chat entries show the name and link, while the group's current one-line update lives in the chat's metadata. What a writer has learned about the person (an extension that keeps track of the people the user deals with, or the user) goes in a **profile** of its own, in four parts kept apart (`kb/profile.go`):
+A person's summary.md (`WritePersonSummary`) is written from what is known: the user's confirmed facts (`pinned`), the note, the projects and chats, the direct chat's summary. Group-chat entries show the name and link, while the group's current one-line update lives in the chat's metadata. Project entries show only the name and link, and the current progress is on the project's own page. What a writer has learned about the person (an extension that keeps track of the people the user deals with, or the user) goes in a **profile** of its own, in four parts kept apart (`kb/profile.go`):
 
 | Part | What | Each item |
 | --- | --- | --- |

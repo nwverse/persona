@@ -458,13 +458,14 @@ type Service struct {
 	repoRootsMu       sync.Mutex              // pr_number_ref.go: one write of the repository roots at a time
 	repoMirrors       repoMirrorSyncState     // repo_mirrors.go: opt-in low-frequency periodic mirror sync
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
-	ownerVerifiesAll   bool
-	visualEvidenceRoot string        // optional contained artifact root for local visual evidence reads (visual_evidence.go)
-	later              laterBook     // later.go: questions that can wait for a briefing
-	reporters          reporterBook  // reporters.go
-	tasks              tasksState    // tasks.go
-	taskSpaces         taskSpaceBook // task_space.go: herdr leader-task placement and ownership
-	questions          questions     // tools.go (ask_user)
+	ownerVerifiesAll    bool
+	visualEvidenceRoot  string        // optional contained artifact root for local visual evidence reads (visual_evidence.go)
+	decisionScratchRoot string        // contained host scratch artifacts used for decision screenshots
+	later               laterBook     // later.go: questions that can wait for a briefing
+	reporters           reporterBook  // reporters.go
+	tasks               tasksState    // tasks.go
+	taskSpaces          taskSpaceBook // task_space.go: herdr leader-task placement and ownership
+	questions           questions     // tools.go (ask_user)
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
 	deadlineSweeping   atomic.Bool
 	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
@@ -1595,7 +1596,8 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	go s.viewsComp().RegisterInlineTurn(context.WithoutCancel(ctx), r)
 	s.afterSettle(context.WithoutCancel(ctx), s.viewsComp().RegisterInlineTurnSettled, r.MachineID, r.SessionID)
 	if !meeting {
-		s.infoTagTurnEnded(ctx, r.SessionID) // its categories are not known until it is tagged (info_use.go)
+		s.infoTagTurnEnded(ctx, r.SessionID)              // its categories are not known until it is tagged (info_use.go)
+		s.infoTagTurnStart(ctx, r.MachineID, r.SessionID) // and its tagging starts now, not after the done delay
 		s.backgroundRoundTurnEnded(ctx, r.SessionID, time.Now())
 		s.availability().AvailTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability/availability.go)
 		s.viewsComp().PageTurnEnded(r.MachineID, r.SessionID, time.Now())          // the taps on pages it took up are answered (views/pages_actions.go)

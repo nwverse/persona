@@ -14,7 +14,7 @@ and nothing else (`server/internal/assistant/ownerwords`, wired in `server/inter
 
 | Writer | When | The rule it reuses | Channel, source |
 | --- | --- | --- | --- |
-| A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected; and nothing from a conversation an extension opened (`source.ExtensionOpened`: origin `extension` or `lark_agent`, or any `opened_by`, read from the origins book, `db.ConversationOrigins`, once a page has a line to keep, #24949), whose user lines are the extension's prompt and relays, not the owner's | `persona`, `owner_app` |
+| A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected; and nothing from a conversation an extension opened (`source.ExtensionOpened`: origin `extension` or `lark_agent`, or any `opened_by`, read from the origins book, `db.ConversationOrigins`, once a page has a line to keep, #24949), whose user lines are the extension's prompt and relays, not the owner's; nor from a guest conversation that answers someone else (`source.AnswersSomeoneElse`: every guest but a meeting's room, read from the guests book, `db.GuestConversations`, #25203), whose user lines are another person's or its opener's script whichever token opened it | `persona`, `owner_app` |
 | A message the owner's app sent an Agent | when the hub reports it (`session.user_spoke`), before it is delivered | `noteOwnerAgentInput` with `source.OwnerInput` (#22076): the app's own message route from one of the owner's paired devices (`OwnerInputApp`), no command, nothing carrying someone else's provenance | `persona`, `owner_app` |
 | A line typed into an Agent's session at a computer | when the computer's node reports it (`agents.owner_lines`, #22405: the node reads each user line its Agents' transcripts gain, with the marks it carries and the session whose tool call carried its words before it), once the manager asked that node for them on its connection (`ownerwords.Words.NodeConfigureCall`: a partial `node.configure` naming `owner_lines_v1`, only to a node that announced `nodeproto.OwnerLines`) | `source.ReportedLine`, owner_messages' rule for an Agent's line: no mark of another sender, a typed turn, none of the manager's own templates, not the send route (an app send is kept by the row above), no session's earlier tool call on that computer, nor on the assistant's own (where its conversations type into Agents with `agent_send`; asked with `sessions.senders`, a batch it cannot search fails and the node sends it again), and every transcript searched; only that is `owner_typed`, kept with the evidence rule `node_report` (`ownerwords.Words.NodeLines`, #25219) | `terminal`, `owner_typed` |
 
@@ -218,7 +218,9 @@ personad assistant owner-utterances backfill --since 2026-11-20T00:00:00Z --unti
 (`persona-manager assistant owner-utterances …` runs the same code.) It reads the built-in manager's database as the
 other `assistant` commands do and fills the queue for the window from what the manager already stores: the chat search
 index's user lines (`assistant_search_items`, through `source.NotOwnerWords`, none from a conversation an extension
-opened: `db.ConversationOrigins`, #24949) and the owner-input record
+opened: `db.ConversationOrigins`, #24949, nor from a guest that answers someone else: `db.GuestConversations`, #25203;
+the guests book forgets such a guest 30 days after it started, so a window older than that cannot tell one) and the
+owner-input record
 (`session_work_events` of kind `owner_input`, `source.OwnerInputEvent`). Every line goes through the same masking and core checks as at arrival,
 and its evidence says `backfill`. Lines the stores never had are not found: a conversation the index has not read, an
 app send from before #22076. The index keeps no client message id or conversation title, so a backfilled
@@ -375,8 +377,9 @@ reads supervision's conclusions (`todo_get`) and does not review acceptance agai
   it reads differently (a digest of the drawn card in the state note). That is at most one card a minute: the reads of
   a drawing (the open tasks, at most 300, their lines from the last 7 days, the rows to confirm, and the to-do views of
   those tasks with the to-dos they read), and a write only on a change. So a decision answered elsewhere leaves the
-  card, and needs_look follows. The last section's "Review and confirm" opens a form: add a task the triage
-  suggested (a row with its title under a Suggested badge and "From N of your messages; a task only once you add it";
+  card, and needs_look follows. The last section starts with the sort button ("Sorting with Persona") and counts every
+  item still to sort; its "Review and confirm" opens a form: add a task the triage suggested (a row with its title
+  under a Suggested badge and "From N of your messages; a task only once you add it";
   left as it is by default), which creates it then with every line about it, or say it is not a task (those lines are
   corrected so) (#25296); keep a task the triage opened before #25296, or say it is not a task (its lines are corrected
   so and the task is closed); put an unsure line on one of the latest open tasks, make it a new task, or call it not a
@@ -396,6 +399,51 @@ reads supervision's conclusions (`todo_get`) and does not review acceptance agai
   `assistant.owner_words_progress`: when the owner was last present, the read cursor per session, the last run, the
   card (what its form offers, the rows settled, its counted rows as last drawn and as last opened, and a digest of its
   last drawing) and the last run's note.
+
+## Sorting with Persona
+
+#25733. Audience: the owner, from the main chat. The card's last section lists what the triage could not settle, and
+settling it row by row on the confirm page is the slowest part of the card. Its first item is a button, "Let Persona
+sort these N" (N is every item to sort, at most 30): the main chat sorts them, settles what it is sure of and asks the
+owner about the rest. Code keeps the batch, checks each step's shape, lets a step create or close a task only on the
+owner's answer, writes it, records it with Undo and draws the card; what an item is about is the main chat's judgment.
+
+- **The count** is every item to sort (the tasks the triage opened that the owner has not seen, the suggestions and
+  the unsure lines of the last 7 days), not the at most 6 of each kind the confirm page offers.
+- **The button** is the card action `sort` on the actions route, served by the component as `apply` and `opened` are.
+  It answers `{"ok":true}` with no answer record, so a client keeps the card open for the next action (`409
+  view_changed` for a card that is no longer the newest or has nothing to sort). It keeps the batch on the state note
+  (`sort`: its items `i1`… and the 40 most recently updated open tasks `t1`…), draws the card with a loading line
+  ("Persona is sorting these N") in place of both buttons, and hands the batch to the main chat as the owner's own
+  request through the hand-off a personal to-do uses (`sendHandoff`, once per sort): a context block with the
+  instructions (`prompts/assistant/owner_words_sort.md`, English, in the owner's language for what Persona writes),
+  then the request in the owner's language (`assistant-owner_words.sort_request`). The queue of the owner's words
+  leaves that request out by its template (`source.NotOwnerWords`), so it never comes back as a line to sort. A
+  hand-off that fails takes the batch back and answers `503 hand_off_failed`; a tap while a sort is under way changes
+  nothing.
+- **The tools** (`task-workspace` module; each answers only the conversation the sort went to, for 7 days):
+  `workspace_sorting_items` (each item with the owner's words, when and where, the triage's reason, and the open
+  tasks), `workspace_sorting_apply {items: [{item, do, task, title, with, question, why}]}` and
+  `workspace_sorting_done`. Each step is checked and written on its own and answers a line. The main chat may on its
+  own call an item not a task, attach it to an open task (`t…`, or `new:<item>` for a task this sort created), keep a
+  task the triage opened, and mark an item as asked (its row then says Persona asked in the chat). It creates or closes
+  a task only on the owner's answer: `question` must be, word for word, a question of an `ask_user` card in that
+  conversation, asked since the sort began and answered by the owner in an app (not by a supervisor, a default or a
+  timeout; `db.Interactions`). The instructions ask for at most four questions a card and the tasks it would create as
+  one multi-select question.
+- **What it writes**: a step on the owner's answer is their correction, as the confirm page's; a step the main chat
+  took on its own is written as a triage verdict (model `persona-sort`, its reason), so the triage never shows it as
+  one of the owner's corrections among its examples. A created task gets an id of the item's line, the sort and how
+  many tasks the item made that were undone, with the item's lines (and `with`'s) on it.
+- **The record and Undo**: each step is a record entry on the card's note (`record`; it goes with the card, at most 7
+  days), listed on the page a row "Persona sorted N" opens, newest first, each with what became of it, whether on the
+  owner's answer, the reason, and Undo in its menu (the card action `undo:<entry>`). Undo puts back what the entry
+  changed: the line's triage verdict, or the owner's correction taken back (`db.RestoreOwnerUtterance`) with the
+  triage's link restored for a task it opened; a kept task is new again (`db.UnseeTaskWordsTask`); a closed task is
+  opened again; a created task is closed with the items put into it, unless its to-do view says someone started on
+  it (`409 task_started`). The item then waits again, on the card and in the sort.
+- **When it ends**: `workspace_sorting_done`, or 30 minutes without a call to its tools; the button is back for what
+  still waits, and an asked item can still be settled when the owner answers.
 
 ## Rolling upgrade
 

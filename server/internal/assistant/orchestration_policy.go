@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,7 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,7 +31,7 @@ const (
 	orchestrationAutonomous = settings.OrchestrationAutonomous
 
 	supervisorBacklogLimit     = 5
-	scheduledWorkQueueMaxRunes = 800
+	scheduledWorkQueueMaxRunes = 1400 // 800 for the queue lines, 600 for the launcher-group usage lines
 
 	backlogHintTaskCooldown = 15 * time.Minute
 	backlogHintDirCooldown  = 2 * time.Minute
@@ -548,13 +551,14 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 		}
 		s.directions.mu.Unlock()
 	}
+	leaders := s.settings(ctx).Leaders
 	s.todos.mu.RLock()
 	var candidates []Todo
 	for _, todo := range s.todos.todos {
 		if todo == nil || todo.ID == excludeTodoID || todo.DoneAt != nil || todo.Cancelled() || todo.isConcern() || todo.StartError != "" ||
 			(todo.SomedayUntil != nil && todo.SomedayUntil.After(now)) || todoHasActiveAgent(*todo) ||
 			(todo.Supervision != nil && (todo.Supervision.parking() != nil || todo.Supervision.State == reviewNeedsUser || todo.Supervision.Waits != nil)) ||
-			!todoMatchesSupervisorDirection(*todo, self, taskDir) {
+			!todoMatchesSupervisorDirection(*todo, self, taskDir, leaders) {
 			continue
 		}
 		candidates = append(candidates, copyTodoLocked(todo))
@@ -570,16 +574,7 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 		return nil, 0, 0
 	}
 	slices.SortFunc(ready, func(a, b Todo) int {
-		if pa, pb := todoPriorityRank(a.Priority), todoPriorityRank(b.Priority); pa != pb {
-			return pa - pb
-		}
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			if a.CreatedAt.Before(b.CreatedAt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
+		return cmp.Or(todoPriorityRank(a.Priority)-todoPriorityRank(b.Priority), a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
 	})
 	return ready, s.directionInFlight(ctx, self), s.directionCap(ctx, self, taskProject, s.admissionSettings(ctx))
 }
@@ -623,11 +618,8 @@ func (s *Service) supervisorBacklogHintOnWait(ctx context.Context, self, todoID,
 	return formatSupervisorBacklogHint(ready, active, capLimit, verdict)
 }
 
-func todoMatchesSupervisorDirection(t Todo, self, closedDir string) bool {
-	if t.Supervision != nil && t.Supervision.Supervisor != "" {
-		return t.Supervision.Supervisor == self
-	}
-	return t.Origin == self || (t.DirectionID != "" && (t.DirectionID == self || (closedDir != "" && t.DirectionID == closedDir)))
+func todoMatchesSupervisorDirection(t Todo, self, closedDir string, leaders []string) bool {
+	return tododir.MatchesSupervisorDirection(supervisorOf(t), t.DirectionID, t.Origin, self, closedDir, leaders)
 }
 
 func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string) string {
@@ -672,5 +664,30 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 			resLines = append(resLines, autonomy.FormatResourceLine(d.ID, d.Capacity, running, slots, waiting, snap.Queue != nil, snap.Unknown))
 		}
 	}
-	return autonomy.FormatScheduledWorkQueue(active, queued, resLines, scheduledWorkQueueMaxRunes)
+	return autonomy.FormatScheduledWorkQueueWithPrefix(s.launcherGroupUsageLines(ctx, time.Now()), active, queued, resLines, scheduledWorkQueueMaxRunes)
+}
+
+func (s *Service) launcherGroupUsageLines(ctx context.Context, now time.Time) []string {
+	store, ok := s.store().(interface {
+		UsageDirSpans(context.Context, []time.Time, bool, []string) ([]db.UsageDirSpan, error)
+	})
+	if !ok {
+		return nil
+	}
+	admGroups := s.admissionSettings(ctx).LauncherGroups
+	groups := make([]autonomy.LauncherUsageGroup, len(admGroups))
+	for i, g := range admGroups {
+		groups[i] = autonomy.NewLauncherUsageGroup(g.Name, g.Launchers)
+	}
+	return autonomy.FetchLauncherGroupUsage(ctx, now, groups, func(rctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]autonomy.LauncherUsageRow, error) {
+		spans, err := store.UsageDirSpans(rctx, bounds, detail, dirs)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]autonomy.LauncherUsageRow, len(spans))
+		for i, sp := range spans {
+			out[i] = autonomy.NewLauncherUsageRow(sp.Launcher, sp.Model, sp.Input, sp.CacheWrite, sp.CacheRead, sp.Output)
+		}
+		return out, nil
+	})
 }
