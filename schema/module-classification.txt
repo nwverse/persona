@@ -181,6 +181,7 @@ go server/internal/assistant/lifecycle core
 go server/internal/assistant/linkroles core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalrow core
+go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memrecall core
@@ -205,6 +206,7 @@ go server/internal/assistant/ownerwords/utterance core
 go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
+go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
@@ -213,6 +215,7 @@ go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
 go server/internal/assistant/requestrole core
 go server/internal/assistant/reviewgate core
+go server/internal/assistant/reviews core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/runtimebusy core
 go server/internal/assistant/safetyrefusal core
@@ -263,6 +266,7 @@ go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todo/visual core
 go server/internal/assistant/todocategory core
+go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
 go server/internal/assistant/topicsnapshot core
