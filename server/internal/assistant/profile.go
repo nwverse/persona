@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -140,11 +141,8 @@ type Settings struct {
 	TaskWorkspacePreference string `json:"task_workspace_preference,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
-	// OrchestrationPolicy controls how strictly Persona prescribes task workflows
-	// in prompts and non-safety review/plan ceremony checks.
-	// Empty / "guided" (default) keeps current step-by-step SOPs and checks.
-	// "model_led" keeps all safety, ownership and anti-runaway guardrails while
-	// delegating workflow tactics to the assistant model and surfacing backlog hints.
+	// OrchestrationPolicy selects the autonomy tier: "guided" (conservative default),
+	// "model_led" (balanced), or "autonomous" (opt-in full autonomy, owner Settings REST only).
 	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
 
 	// These prompt overrides are saved through the owner-approved settings tool.
@@ -159,13 +157,13 @@ type Settings struct {
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
-	// AutopullIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy == "model_led" and this flag is true, Persona periodically
-	// scans active directions with open capacity and quietly wakes idle direction
-	// leaders that have unattended-eligible ready to-dos.
+	// AutopullIdleDirections is opt-in (nil/false by default): active when
+	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode is
+	// "all" or "outcomes", and this flag is true; periodically wakes idle direction
+	// leaders with open capacity and unattended-eligible ready to-dos.
 	AutopullIdleDirections *bool `json:"autopull_idle_directions,omitempty"`
 	// AutopullReplenishIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy == "model_led", auto_supervision_mode == "all",
+	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode == "all",
 	// autopull_idle_directions == true, and this flag is true, Persona quietly wakes
 	// idle repo-bound directions with zero active agents and zero unattended-eligible
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
@@ -262,6 +260,11 @@ type Settings struct {
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
 	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB, H5). Read on every assembly, so a change applies from the next message.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
+	// MemoryEntityNonMain opens entity-mentioned memory sections (memory_entity.go) to the owner's conversations
+	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
+	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
+	// one-step rollback. Read on every assembly, so a change applies from the next message.
+	MemoryEntityNonMain *bool `json:"memory_entity_non_main,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
 	// MeetingAttendanceDefault: the role a meeting recording pre-selects on the phone (off, listener, participant;
@@ -400,9 +403,9 @@ type Settings struct {
 	// LoadAllTools: every Persona tool of an assistant conversation is loaded up front, as before #7317. nil is off
 	// (the default): only the frequently used ones are, the rest wait behind ToolSearch (tool_loading.go).
 	LoadAllTools *bool `json:"load_all_tools,omitempty"`
-	// ToolFolding is the ST1 MCP tool-folding switch (#23568); nil/false is off (default, legacy marks byte-identical).
+	// ToolFolding is the MCP tool-folding switch (#23568); ST4 defaults nil to on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
 	ToolFolding *bool `json:"tool_folding,omitempty"`
-	// ToolFoldingSensitive selects S2 treatment at ST4: "exclude" (default) or "fold"; ST1 stores/validates only.
+	// ToolFoldingSensitive selects the ST4 S2 treatment: "exclude" (default scene baseline) or "fold" (fold-only).
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
 	// runtimes) get the next message suggested by the suggest.next model after a turn (#4644, suggest_next.go). nil is
@@ -489,6 +492,7 @@ type settingsBook struct {
 	at          time.Time
 	gen         uint64 // counts the changes saved: a read begun before one does not replace what it saved
 	mcpLanguage string
+	autonomy    *autonomy.Engine
 }
 
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
@@ -1268,6 +1272,9 @@ type assistantView struct {
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
+	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
+	// owner's direction leaders, space/track and ordinary non-main conversations.
+	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
 	// MeetingAttendanceDefault is in effect (off until changed).
 	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
 	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
@@ -1418,6 +1425,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
+		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
@@ -1491,6 +1499,7 @@ func (s *Service) viewMachineConversations(ctx context.Context, d Device) []prot
 		// Select the headless conversations before copying, decorating or serializing the inventory: coding
 		// sessions can outnumber them by thousands.
 		if m, found := s.fleetMachine(d.ID); found {
+			s.seedFleetSessionViews(ctx)
 			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false)
 		}
 		return nil
@@ -1582,6 +1591,7 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
+	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what
 	// the main conversation still needs.

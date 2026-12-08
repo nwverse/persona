@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1341,13 +1342,14 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 		return
 	}
 	at := decisionNow()
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
 	wrote := false
 	for i, q := range ix.Questions {
 		c := decisionText(answers[q.Question])
 		if c == "" {
 			continue
 		}
-		ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo,
+		ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo,
 			Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent,
 			SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
 		if err != nil {
@@ -1365,18 +1367,20 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 // and keeps that as the task's decision: the supervisor's call, made by self, never the user's. The agent gets it
 // marked as the assistant's answer (AnsweredBy), with reason.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) error {
-	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitizeSupervisorApprovalReason(reason)}
 	if ix.Kind == proto.IxPlan {
 		r.Approve = &allow
 		if allow {
 			r.Mode = "default"
 		} else {
 			r.Feedback = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPlan, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	} else {
 		r.Allow = &allow
 		if !allow {
 			r.Message = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPermission, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	}
 	if err := s.resolveRemembered(ix.ID, r, false); err != nil {
@@ -1393,7 +1397,8 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 		return nil
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
@@ -1425,7 +1430,8 @@ func (s *Service) answeredScreen(ctx context.Context, todo, self string, ix prot
 		return nil
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
@@ -1477,7 +1483,8 @@ func (s *Service) escalatedResolved(ctx context.Context, ix proto.Interaction, r
 		return
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)

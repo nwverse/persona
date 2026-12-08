@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -74,10 +75,6 @@ func (v Settings) autopullReplenishIdleDirectionsActive() bool {
 	return v.autopullIdleDirectionsActive() && autopullReplenishIdleDirectionsOf(v)
 }
 
-func (s *Service) autopullIdleDirectionsEnabled(ctx context.Context) bool {
-	return s.settings(ctx).autopullIdleDirectionsActive()
-}
-
 func (s *Service) setAutopullReplenishIdleDirections(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	var val *bool
 	if err := json.Unmarshal(raw, &val); err != nil || val == nil {
@@ -107,8 +104,7 @@ func (s *Service) setAutopullReplenishIdleDirections(ctx context.Context, raw js
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return fmt.Sprintf("%s is %v (active only when %s is %s, auto_supervision_mode is %s, and %s is true)",
-				autopullReplenishIdleDirectionsKey, next, orchestrationPolicyKey, orchestrationModelLed, supervisionModeAll, autopullIdleDirectionsKey), nil
+			return settings.AutopullReplenishAppliedSummary(autopullReplenishIdleDirectionsKey, next, supervisionModeAll, autopullIdleDirectionsKey), nil
 		},
 	}, nil
 }
@@ -142,7 +138,7 @@ func (s *Service) setAutopullIdleDirections(ctx context.Context, raw json.RawMes
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return fmt.Sprintf("%s is %v (active only when %s is %s)", autopullIdleDirectionsKey, next, orchestrationPolicyKey, orchestrationModelLed), nil
+			return settings.AutopullIdleAppliedSummary(autopullIdleDirectionsKey, next), nil
 		},
 	}, nil
 }
@@ -276,7 +272,8 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 	if !cfg.autopullIdleDirectionsActive() {
 		return 0
 	}
-	if s.supervisionMode(ctx) != supervisionModeAll || s.hello(ctx).Assistant.Standby {
+	supMode := s.supervisionMode(ctx)
+	if !autopull.SupervisionAllowsIdle(supMode) || s.hello(ctx).Assistant.Standby {
 		return 0
 	}
 
@@ -287,7 +284,7 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 	nextCursor := startCursor
 	defer func() { s.autopull.EndTick(nextCursor) }()
 
-	replenishEnabled := autopullReplenishIdleDirectionsOf(cfg)
+	replenishEnabled := autopullReplenishIdleDirectionsOf(cfg) && autopull.SupervisionAllowsReplenish(supMode)
 	replenishStateReady := true
 	if replenishEnabled {
 		replenishStateReady = s.autopull.EnsureReplenishLoaded(ctx, s.store(), s.logf)
@@ -1341,8 +1338,8 @@ func (s *Service) collectSelfCheckAutopullStatus(ctx context.Context, until time
 	standby := s.hello(sctx).Assistant.Standby
 	enabled := autopullIdleDirectionsOf(cfg)
 	replenishEnabled := autopullReplenishIdleDirectionsOf(cfg)
-	activeMode := cfg.autopullIdleDirectionsActive() && supMode == supervisionModeAll && !standby
-	replenishActive := cfg.autopullReplenishIdleDirectionsActive() && supMode == supervisionModeAll && !standby
+	activeMode := cfg.autopullIdleDirectionsActive() && autopull.SupervisionAllowsIdle(supMode) && !standby
+	replenishActive := cfg.autopullReplenishIdleDirectionsActive() && autopull.SupervisionAllowsReplenish(supMode) && !standby
 	replenishStateLoaded := s.autopull.EnsureReplenishLoaded(sctx, s.store(), s.logf)
 
 	snap := s.autopull.StatusSnapshot()

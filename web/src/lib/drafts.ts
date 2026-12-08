@@ -30,6 +30,8 @@ export type CommentImagePicker = (target: string | (() => string | undefined), f
 /** What "Quote" holds above the input: the quoted words, who said them, when; for a task's card, which task. */
 export interface DraftQuote {
   text: string;
+  /** Internal link to the message the selection came from. */
+  source?: { url: string; label: string };
   from?: string;
   ts?: string;
   task?: QuotedTask;
@@ -69,6 +71,8 @@ export type DraftEvent =
   /** `edit`: it starts editing the last message (#4503); any other replace ends an edit. */
   | { type: "replace"; text: string; edit?: boolean }
   | { type: "append"; text: string }
+  /** Reveal and focus a folded composer when an edit restores attachments without text. */
+  | { type: "focus" }
   /** The words of a send that failed after its box moved on (another conversation, or closed): back in front. */
   | { type: "unsent"; text: string }
   /** A link's prefilled text (lib/link-text.ts): it fills an empty box and goes under a draft, never over it. */
@@ -85,7 +89,7 @@ export function withQuote(draft: string, text: string): string {
 
 /** One quote's words as they go into the message (a task's first line, then the words). */
 function quoteBody(q: DraftQuote): string {
-  const words = q.text.trim();
+  const words = [q.source?.url.startsWith("/") ? `[${q.source.label.replace(/[\[\]]/g, "")}](${q.source.url})` : "", q.text.trim()].filter(Boolean).join("\n\n");
   return q.task ? [taskQuoteLine(q.task), words].filter(Boolean).join("\n\n") : words;
 }
 
@@ -537,7 +541,7 @@ export function useLeftDraft(key: string | null): { text: string; quoted: boolea
   return { text, quoted };
 }
 
-/** Sends an event to the composer of `key`. False when none is mounted and it could not be kept (an image). */
+/** Sends an event to the composer of `key`. Images and focus requests need a mounted listener. */
 export function sendDraft(key: string, e: DraftEvent): boolean {
   if (conversationKeyDeleted(key)) return false;
   const ls = listeners.get(key);
@@ -545,7 +549,7 @@ export function sendDraft(key: string, e: DraftEvent): boolean {
     ls.forEach((l) => l(e));
     return true;
   }
-  if (e.type === "image") return false;
+  if (e.type === "image" || e.type === "focus") return false;
   if (e.type === "quote") {
     addQuote(key, { text: e.text, from: e.from, ts: e.ts, task: e.task }, false);
     return true;

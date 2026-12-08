@@ -281,6 +281,24 @@ func TestAssistantShareEndToEndAndByteIdenticalPreview(t *testing.T) {
 		strings.Contains(rawPub, "relayed message") {
 		t.Fatalf("dropped content leaked in public share: %s", rawPub)
 	}
+	if pub["agent_label"] != "Persona" || pub["total_messages"] != float64(len(previewMsgs)) || pub["created_at"] == "" || pub["open_at"] != "start" {
+		t.Fatalf("assistant public read missing display metadata: %v", pub)
+	}
+	// Verify PATCH open_at and bidirectional public pagination work on assistant shares too.
+	latestVal := "latest"
+	code, patched, rawPatch, _ := call(caller, &auth, http.MethodPatch, "/api/v1/assistant-shares/"+shareID, sharePatchRequest{Revision: 1, OpenAt: &latestVal})
+	if code != http.StatusOK || patched["share"].(map[string]any)["open_at"] != "latest" {
+		t.Fatalf("assistant patch open_at: code=%d body=%s", code, rawPatch)
+	}
+	code, latestWin, rawWin, _ := call(anon, nil, http.MethodGet, "/api/public/agent-shares/"+token+"?from=default&limit=1", nil)
+	if code != http.StatusOK || latestWin["open_at"] != "latest" || latestWin["has_newer"] != false || len(latestWin["messages"].([]any)) != 1 {
+		t.Fatalf("assistant windowed latest read: code=%d body=%s", code, rawWin)
+	}
+	code, metaOnly, rawMeta, metaRec := call(anon, nil, http.MethodGet, "/api/public/agent-shares/"+token+"?meta=1", nil)
+	if code != http.StatusOK || metaRec.assistantAuth == nil || strings.Contains(rawMeta, "messages") || strings.Contains(rawMeta, "Hello assistant") {
+		t.Fatalf("assistant meta=1 response unexpected: code=%d body=%s", code, rawMeta)
+	}
+	_ = metaOnly
 
 	// Agent share management route must NOT expose assistant shares.
 	code, _, _, _ = call(caller, &auth, http.MethodGet, "/api/v1/agent-shares/"+shareID, nil)
@@ -288,13 +306,17 @@ func TestAssistantShareEndToEndAndByteIdenticalPreview(t *testing.T) {
 		t.Fatalf("agent-shares/{id} on assistant share: got %d, want 404", code)
 	}
 
-	// Delete conversation -> share atomically revoked, public read returns 404.
+	// Delete conversation -> share atomically revoked, public read and meta=1 return 404.
 	if err := store.PutConversationDeletion(ctx, machine, session, json.RawMessage(`{"deleted":true}`)); err != nil {
 		t.Fatalf("PutConversationDeletion: %v", err)
 	}
 	code, _, _, _ = call(anon, nil, http.MethodGet, "/api/public/agent-shares/"+token, nil)
 	if code != http.StatusNotFound {
 		t.Fatalf("public read after delete: got %d, want 404", code)
+	}
+	code, _, _, _ = call(anon, nil, http.MethodGet, "/api/public/agent-shares/"+token+"?meta=1", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("public meta=1 after delete: got %d, want 404", code)
 	}
 }
 

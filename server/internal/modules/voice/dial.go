@@ -48,6 +48,14 @@ func (p *Provider) credential(ctx context.Context) (string, error) {
 		defer cancel()
 		var stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, "sh", "-c", p.KeyCommand)
+		if runtime.GOOS == "windows" {
+			ps, err := osproc.PersonaPowerShell()
+			if err != nil {
+				return "", err
+			}
+			cmd = exec.CommandContext(ctx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", p.KeyCommand)
+			cmd.Env = osproc.PowerShellEnvironment(ps, os.Environ())
+		}
 		cmd.Stderr = &stderr
 		cmd.SysProcAttr = osproc.SessionGroupAttr()
 		cmd.Cancel = func() error { return osproc.StopGroup(cmd.Process.Pid, true) }

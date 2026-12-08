@@ -626,6 +626,9 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 			return r, nil
 		}
 	}
+	if r, ok := s.tryAutonomousAgentCard(ctx, ix, confirms); ok {
+		return r, nil
+	}
 	if !confirms {
 		if r, ok := s.alwaysAllowed(ctx, ix); ok {
 			if ix.Resumable { // its hook's earlier attempt left the card pending: only that same occurrence is answered too
@@ -2427,6 +2430,9 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 				return proto.Resolution{Allow: &allow, Reason: "exact owner-action grant"}, nil
 			}
 		}
+	}
+	if r, ok := s.tryAutonomousHubCard(ctx, ix); ok {
+		return r, nil
 	}
 	return s.waitInteraction(ctx, s.ownCard(ctx, ix))
 }

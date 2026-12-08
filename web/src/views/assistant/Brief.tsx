@@ -18,6 +18,7 @@ import { timeNs } from "../../lib/times";
 import { briefBody } from "../../lib/brief-rows";
 import { acceptBrief, failedLine, feedItemManager, type BriefBody, type BriefRow, type FeedItem } from "../../lib/feed";
 import { handledLater } from "../../lib/feed-actions";
+import { recordedRefusal } from "../../lib/answer-taken";
 import { safeWebURL, shortDuration } from "../../lib/format";
 import { t } from "../../i18n";
 import { CardBlock, CardHead, CardOption, CardQuestion } from "../../ui/CardHead";
@@ -135,7 +136,9 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         admitted.current = false;
         onBusyChange?.(false);
         setState("idle");
-        toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
+        // kept, refused before anything was typed: not a failed answer; Accept again sends it (#25289)
+        if (recordedRefusal(e)) toast(t("assistant-brief.recorded_refused"));
+        else toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
       },
     );
   };
@@ -222,7 +225,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
     </div>
   );
   return (
-    <div className="@container" data-brief-row="accept">
+    <div className="@container" data-brief-row="accept" data-tray-accept={stacked && !!verification && !settled || undefined}>
     {/* Narrow (the tray, a phone's chat column; `stacked` always): the words take the whole width, the secondary buttons
         one row under them and the primary its own full-width line, so the words are never a four-letter column (#5569). */}
     <div className={cx("flex items-center", stacked ? "flex-wrap gap-x-2 gap-y-3 py-0.5" : "gap-3 py-1.5 @max-md:flex-wrap @max-md:gap-y-2")}>
@@ -249,7 +252,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
           {t("assistant-brief.finish")}
         </Button>
       )}
-      <div data-acceptance-footer={acceptance || undefined} className={acceptance ? "mt-2 flex w-full justify-end gap-2 border-t border-line pt-3" : "contents"}>
+      <div data-acceptance-footer={acceptance || undefined} data-tray-accept-actions={stacked && !!verification && !settled || undefined} className={cx(acceptance ? "mt-2 flex w-full flex-wrap justify-end gap-2 border-t border-line py-2" : "contents", stacked && verification && !settled && "[[data-assistant-tray]_&]:flex [[data-assistant-tray]_&]:w-full [[data-assistant-tray]_&]:flex-wrap [[data-assistant-tray]_&]:justify-end [[data-assistant-tray]_&]:gap-2 [[data-assistant-tray]_&]:py-2")}>
       {actions}
       </div>
     </div>
@@ -314,11 +317,11 @@ export function BriefCard({ item }: { item: FeedItem }) {
 
       <Section title={t("assistant-brief.past_head", { hours: body.hours, done: body.done_total, failed: body.failed_total })} empty={past === 0}>
         {body.failed.map((x) => (
-          <DigestRow key={`${x.kind}-${x.id}-${x.at}`} testId="failed" mark={{ icon: "stop", tone: "text-attention" }} title={x.title}
+          <DigestRow key={`${x.kind}-${x.id}-${x.at}`} testId="failed" mark={{ icon: "warning", tone: "text-red" }} title={x.title}
             detail={failedLine(x)} at={x.at} />
         ))}
         {body.done.map((x) => (
-          <DigestRow key={x.id} testId="done" mark={{ icon: "check", tone: "text-green" }} title={x.title} at={x.at} />
+          <DigestRow key={x.id} testId="done" mark={{ icon: "check", tone: "text-green" }} title={x.title} at={x.at} open={() => openTask(x.id)} />
         ))}
         <More n={body.done_total + body.failed_total - past} />
       </Section>

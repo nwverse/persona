@@ -10,6 +10,7 @@ import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { TaskDetailSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { answerTaken, blockedChoice, recordedRefusal } from "../../lib/answer-taken";
 import { ago, safeWebURL } from "../../lib/format";
 import { openFromPage } from "../../lib/handoff";
 import { lazyPage } from "../../lib/lazy-page";
@@ -913,6 +914,9 @@ export function TaskDetailView({
           toast(t("tasks-core.ask_stale"), "ok");
           reload();
           onMutated?.();
+        } else if (recordedRefusal(err)) { // kept, refused before anything was typed: answering again sends it (#25289)
+          toast(t("assistant-brief.recorded_refused"));
+          reload();
         } else {
           toast(t("tasks-core.action_failed", { error: errorText(err) }), "error");
         }
@@ -993,16 +997,24 @@ export function TaskDetailView({
   const options = visibleAsk ? askOptions(visibleAsk) : [];
   const takeKind = visibleAsk ? askTake(visibleAsk) : undefined;
   const decisionAskId = visibleAsk?.asked_at ? `todo:decision@${visibleAsk.asked_at}` : undefined;
+  // a blocked round (#25490) takes only its recorded answer again; Don't handle hands it to the supervisor (#25534)
+  const kept = blockedChoice(visibleAsk);
+
+  // What an answer the hub took says (#25289): on its way while recorded and not yet with the Agent, recorded for the
+  // supervisor when no Agent could take it, answered once the Agent has it.
+  const answeredToast = (delivered: string | undefined) => {
+    const taken = answerTaken(delivered);
+    if (taken === "pending") toast(t("assistant-brief.recorded_pending_delivery"));
+    else toast(t(taken === "recorded" ? "assistant-brief.recorded_not_delivered" : "tasks-core.ask_answered"), "ok");
+  };
 
   const answerAskOption = (option: string) => {
     if (!task || !ask || !canWrite) return;
     void runAction(`opt:${option}`, async () => {
-      if (decisionAskId && ask.outcome === "decide") {
-        await answerTaskAsk(task.id, decisionAskId, { option }, targetManager);
-      } else {
-        await acceptTask(task.id, { asked_at: ask.asked_at, option }, targetManager);
-      }
-      toast(t("tasks-core.ask_answered"), "ok");
+      const res = decisionAskId && ask.outcome === "decide"
+        ? await answerTaskAsk(task.id, decisionAskId, { option }, targetManager)
+        : await acceptTask(task.id, { asked_at: ask.asked_at, option }, targetManager);
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -1011,12 +1023,10 @@ export function TaskDetailView({
   const answerAskResponse = (response: AskResponse) => {
     if (!task || !ask || !canWrite) return;
     void runAction(`resp:${response}`, async () => {
-      if (decisionAskId && ask.outcome === "decide") {
-        await answerTaskAsk(task.id, decisionAskId, { response }, targetManager);
-      } else {
-        await acceptTask(task.id, { asked_at: ask.asked_at, response }, targetManager);
-      }
-      toast(t("tasks-core.ask_answered"), "ok");
+      const res = decisionAskId && ask.outcome === "decide"
+        ? await answerTaskAsk(task.id, decisionAskId, { response }, targetManager)
+        : await acceptTask(task.id, { asked_at: ask.asked_at, response }, targetManager);
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -1027,9 +1037,9 @@ export function TaskDetailView({
     const text = askReplyText.trim();
     if (!text) return;
     void runAction("ask-text", async () => {
-      await answerTaskAsk(task.id, decisionAskId, { text }, targetManager);
+      const res = await answerTaskAsk(task.id, decisionAskId, { text }, targetManager);
       setAskReplyText("");
-      toast(t("tasks-core.ask_answered"), "ok");
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -1132,6 +1142,16 @@ export function TaskDetailView({
             }
           : cur,
       );
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const handBlockedAnswer = () => {
+    if (!task || !decisionAskId || !canWrite) return;
+    void runAction("dismiss", async () => {
+      const res = await answerTaskAsk(task.id, decisionAskId, { outcome: "decline" }, targetManager);
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -1946,7 +1966,24 @@ export function TaskDetailView({
                   <>
                     <p className="text-sm font-medium text-ink [overflow-wrap:anywhere]">{visibleAsk.verdict}</p>
 
-                    {options.length > 0 ? (
+                    {kept ? (
+                      <div data-ask-kept className="flex flex-col gap-2">
+                        <p role="status" className="text-sm text-orange [overflow-wrap:anywhere]">{t("todos.ask_blocked", { option: kept })}</p>
+                        {canWrite && (
+                          <div className="flex flex-wrap gap-1.5">
+                            <Button tone="primary" size="sm" icon="send" busy={busyAction === `opt:${kept}`} onClick={() => answerAskOption(kept)}>
+                              {t("todos.ask_resend")}
+                            </Button>
+                            <Button tone="quiet" size="sm" busy={busyAction === "ask-later"} onClick={handleAskLater}>
+                              {t("tasks-core.ask_later")}
+                            </Button>
+                            <Button tone="quiet" size="sm" busy={busyAction === "dismiss"} onClick={handBlockedAnswer}>
+                              {t("tasks-core.ask_dismiss")}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    ) : options.length > 0 ? (
                       <div className="flex flex-wrap gap-2">
                         {options.map((opt) => {
                           const isRec = Boolean(visibleAsk.recommend && opt.label === visibleAsk.recommend);
@@ -1979,7 +2016,7 @@ export function TaskDetailView({
                       </div>
                     ) : null}
 
-                    {visibleAsk.outcome === "decide" && canWrite && (
+                    {visibleAsk.outcome === "decide" && canWrite && !kept && (
                       <>
                         <div className="flex flex-wrap gap-1.5">
                           <Button tone="quiet" size="sm" busy={busyAction === "resp:decide_yourself"} onClick={() => answerAskResponse("decide_yourself")}>
