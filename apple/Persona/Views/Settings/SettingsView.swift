@@ -16,8 +16,6 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var confirmUnpair = false
     @State private var showPair = false
-    /// The Settings-root shortcut presents the browser sign-in scanner directly (#26595).
-    @State private var showScanWebLogin = false
     @State private var search = ""
     @State private var searchResults: [SettingsEntry] = []
     @State private var plugins: [HubExtension]?
@@ -83,7 +81,6 @@ struct SettingsView: View {
                 Button("Disconnect", role: .destructive) { Task { await model.disconnectAll() } }
             }
             .sheet(isPresented: $showPair) { PairView() }
-            .sheet(isPresented: $showScanWebLogin) { BrowserLoginSheet() }
             .pluginLinks($pluginLink)
             .extensionPushes(ExtensionSlots.shared.cardPages)
         } empty: {
@@ -100,12 +97,7 @@ struct SettingsView: View {
         List {
             if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // The web sign-in QR scanner one tap from the Settings root (#26595); the Devices entry stays too.
-                if BrowserLoginEntry.isAvailable(model) {
-                    Section {
-                        ScanWebSignInRow { showScanWebLogin = true }
-                            .bareListRow()
-                    }
-                }
+                ScanWebSignInSection()
                 if !NativeTemplateStore.shared.shortSettings { assistantSection }
                 if !NativeTemplateStore.shared.shortSettings { deviceSection }
                 hubSection
@@ -254,14 +246,6 @@ struct SettingsView: View {
     private func openDebugPage() {
         guard !Self.debugOpened else { return }
         let d = UserDefaults.standard
-        // `-openScanWebSignIn YES`: the Settings-root shortcut's scanner sheet open directly (screenshots, #26595).
-        // Delayed like the Devices page's sample sheet: the Settings tab is still opening on launch.
-        if d.bool(forKey: "openScanWebSignIn") {
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(1))
-                showScanWebLogin = true
-            }
-        }
         if let value = d.string(forKey: "openAppearance"), value.hasPrefix("search:") {
             search = String(value.dropFirst("search:".count))
             searchResults = SettingsCatalog.search(search, for: model)

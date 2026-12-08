@@ -16,8 +16,6 @@ struct SettingsV2Home: View {
 
     @State private var modifiedOnly = false
     @State private var searchResults = SettingsV2Registry.SearchResults(categories: [], entries: [])
-    /// The Settings-root shortcut presents the browser sign-in scanner directly (#26595).
-    @State private var showScanWebLogin = false
 
     private var trimmedSearch: String {
         search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -46,13 +44,8 @@ struct SettingsV2Home: View {
 
         List {
             if trimmedSearch.isEmpty {
-                // The web sign-in QR scanner one tap from the Settings root (#26595); the Devices category keeps its entry.
-                if BrowserLoginEntry.isAvailable(model) {
-                    Section {
-                        ScanWebSignInRow { showScanWebLogin = true }
-                            .bareListRow()
-                    }
-                }
+                // The web sign-in QR scanner one tap from the Settings root (#26595); shared with the legacy home.
+                ScanWebSignInSection()
 
                 if modifiedOnly {
                     modifiedFilterSection(isEmpty: sections.isEmpty)
@@ -119,7 +112,6 @@ struct SettingsV2Home: View {
                 .accessibilityIdentifier("settings-v2-modified-filter")
             }
         }
-        .sheet(isPresented: $showScanWebLogin) { BrowserLoginSheet() }
     }
 
     @ViewBuilder private func modifiedFilterSection(isEmpty: Bool) -> some View {

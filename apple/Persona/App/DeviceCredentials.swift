@@ -321,15 +321,15 @@ struct DevicesView: View {
     @State private var loaded = false
     @State private var revoking: APIClient.DeviceToken?
     @State private var connecting = false
-    /// Scan Browser Sign-in Code open (#10293).
+    /// Scan to sign in on the web (BrowserLoginSheet) open (#10293, renamed to the canonical root-entry name #26595).
     @State private var scanningBrowser = false
 
     var body: some View {
         SettingsForm {
             Section {
-                if BrowserLoginEntry.isAvailable(model) {
+                if BrowserLoginEntry.isAvailable(features: model.hubFeatures) {
                     Button { scanningBrowser = true } label: {
-                        Label("Scan Browser Sign-in Code", systemImage: Theme.Icon.scanCode).lineLimit(1)
+                        Label("Scan to sign in on the web", systemImage: Theme.Icon.scanCode).lineLimit(1)
                     }
                     .accessibilityIdentifier("devices.scanBrowser")
                 }

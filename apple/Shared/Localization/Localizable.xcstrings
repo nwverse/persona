@@ -199017,6 +199017,29 @@
       },
       "extractionState": "manual"
     },
+    "To sign in a browser, open Settings › Scan to sign in on the web and scan its code there.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To sign in a browser, open Settings › Scan to sign in on the web and scan its code there."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザにログインするには、「設定 › Webログインをスキャン」を開き、そこでコードを読み取ってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要登录网页浏览器，请打开「设置 › 扫码登录网页」，在那里扫描二维码。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Scan Document": {
       "localizations": {
         "en": {
