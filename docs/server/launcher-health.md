@@ -351,6 +351,16 @@ kind this manager does not know and an older node's sample (no problems) never r
 start's own directory and refuses `session.start` with `machine_unhealthy`. The line has no setting: switching the gate
 off removes it with the others.
 
+The free-disk line is optional: `min_free_disk_bytes`, for every computer and in `machines.<id>`, with no default. The
+health line above only acts when a disk is all but full (512 MiB), which is too late for work that writes tens of
+gigabytes. With the line set, a computer is refused while any writable disk in its latest sample (`disks`: the ones
+holding Persona's data, the latest starts' directories, the home and temporary directories and Linux's root) has less
+free space than the line; the reason names the disk with the least ("Only 12.0 GiB free on the disk at /data, below its
+limit of 50.0 GiB"). It is a resource refusal like memory, swap and load: a flexible task moves to another computer, a
+pinned one waits in the queue and is retried. It is the measured free space, not a reservation, so starts in flight do
+not lower it. Without the line nothing changes; an older node's sample (no `disks`) skips the line rather than reading
+as no space, and a read-only disk is never listed.
+
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or
 launcher group, and memory in binary units. A value the setting does not carry is shown as the line it falls back to,
@@ -432,6 +442,12 @@ belongs to at most one group:
   attempts and 30 minutes count from then. `agent_start` on a group launcher is refused at once with the same reason.
 - **Change it** like the other lines: `persona_settings` reads and sets `assistant.admission` with the phone approval card; the next start
   uses the new groups.
+- **Usage in scheduled rounds**: when the orchestration policy is `model_led` or `autonomous`, the `<persona-work-queue>` block of a
+  scheduled round (`docs/assistant/todos.md`) carries, ahead of its queue lines, the tokens used in the past hour: one line for each of the three groups that used
+  the most, then one for the usage outside every group (a launcher no group names, or a session Persona did not start), each with the three
+  model names that used the most, then how many groups are not shown. A hidden review's usage counts under its launcher like any other. It
+  is one read of the usage table with a two-second limit, and when the read fails the block goes without these lines. It is a patrol
+  reading, not a bill: nodes report usage with a delay, so the last minutes may be missing.
 
 ### Wait for a gateway's quota recovery
 

@@ -137,12 +137,28 @@ func ExtensionOpened(origin, openedBy string) bool {
 	return origin == "extension" || origin == "lark_agent" || openedBy != ""
 }
 
-// NotOwnerWords: words the chat search index keeps that are still not the owner's to read back: a command, or
-// Persona's words for the model that came with an app's id. The weekly review's OwnerWords leaves them out with it.
+// AnswersSomeoneElse says whether a guest conversation of this kind (db.GuestConversations) answers someone else for
+// the owner: one opened with guest tools (kind ""), a proxy reply (bot_handoff) or a teammate's question (bot_group).
+// Its user lines are that person's words or its opener's script, never the owner's, whichever token opened it (#25203:
+// an extension's live check that a full token opened as a guest was sorted as the owner's requests). A meeting's room
+// is no such guest: the owner asks in it.
+func AnswersSomeoneElse(kind string) bool {
+	return kind != "meeting"
+}
+
+// NotOwnerWords: words the chat search index keeps that are still not the owner's to read back: a command, Persona's
+// words for the model that came with an app's id, or the request the progress card's sort button sends the main chat
+// for them (sortRequests). The weekly review's OwnerWords leaves them out with it.
 func NotOwnerWords(text string) bool {
 	text = strings.TrimSpace(text)
-	return text == "" || strings.HasPrefix(text, "/") || prompts.ParseInjected(text) != nil
+	return text == "" || strings.HasPrefix(text, "/") || prompts.ParseInjected(text) != nil || sortRequests.Key(text) != ""
 }
+
+// sortRequests are the words the progress card's sort button hands the main chat (assistant-owner_words.sort_request,
+// in every language; docs/assistant/owner-utterances.md "Sorting with Persona"): a button's, not a matter to sort.
+var sortRequests = i18n.NewCatalogMatcher(func(key string) bool {
+	return strings.HasPrefix(key, "assistant-owner_words.sort_request_") // its plural forms
+})
 
 // ownerElsewhere is why the index leaves a user line out of the owner's words, as a source; false when it says nothing
 // of where the line came from (no words the bubble shows).

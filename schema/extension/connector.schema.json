@@ -46,6 +46,7 @@
     "connector.secrets.save": {"from": "program", "params": "ConnectorSecretSaveParams", "result": "Empty"},
     "connector.secrets.delete": {"from": "program", "params": "ConnectorParams", "result": "Empty"},
     "connector.posts.put": {"from": "program", "params": "ConnectorPostsPutParams", "result": "ConnectorPostsPut"},
+    "connector.items.put": {"from": "program", "params": "ConnectorItemsPutParams", "result": "ConnectorItemsPut"},
     "connector.posts.comments": {"from": "program", "params": "ConnectorPostsCommentsParams", "result": "Empty"},
     "connector.posts.pending": {"from": "program", "params": "ConnectorPostsPendingParams", "result": "ConnectorPostsPending"},
     "connector.archive.chats": {"from": "program", "params": "ConnectorArchiveChatsParams", "result": "ConnectorArchivedChats"},
@@ -1299,7 +1300,7 @@
         "position": {"type": "string"},
         "sender_id": {"type": "string"},
         "sender_name": {"type": "string"},
-        "sender_type": {"type": "string", "enum": ["user", "bot", "agent"], "description": "Sender class as the source reports it: \"user\" is a person, \"bot\" is a bot/app account and \"agent\" is an AI agent. Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule ignore_bot_senders)."},
+        "sender_type": {"$ref": "#/$defs/ConnectorArchiveSenderType", "description": "Sender class as the source reports it: \"user\" is a person, \"bot\" is a bot/app account and \"agent\" is an AI agent. Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule ignore_bot_senders)."},
         "mine": {"type": "boolean"},
         "mentioned": {"type": "boolean", "description": "The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all."},
         "mentioned_all": {"type": "boolean", "description": "It mentions everyone in the chat (an @all / @everyone). Reported apart from mentioned: whether it counts as a mention is the knowledge base's selection (include_all)."},
@@ -1310,6 +1311,12 @@
         "sender_handles": {"type": "array", "items": {"$ref": "kb.schema.json#/$defs/KBHandle"}, "description": "Raw identity clues; the hub keeps only their HMAC."}
       },
       "required": ["id"]
+    },
+    "ConnectorArchiveSenderType": {
+      "description": "An archived message's sender class as the source reports it: \"user\" is a person, \"bot\" is a bot/app account and \"agent\" is an AI agent.",
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["user", "bot", "agent"]
     },
     "ConnectorHistoryChats": {
       "description": "history.chats: the conversations the connector can import the history of. Read-only.",
@@ -1754,6 +1761,25 @@
         "statuses": {"type": "array", "items": {"type": "string"}}
       },
       "required": ["statuses"]
+    },
+    "ConnectorItemsPutParams": {
+      "description": "connector.items.put (archive): a connector's documents, meetings and calendar events into the knowledge base's unified item store, at most 200 a call, in the same shape connector.items.list returns. The hub binds the items' source to the calling connector's id; a source the program sends is replaced.",
+      "type": "object",
+      "properties": {
+        "contribution": {"type": "string"},
+        "items": {"type": "array", "maxItems": 200, "items": {"$ref": "#/$defs/ConnectorKBItem"}}
+      },
+      "required": ["contribution", "items"]
+    },
+    "ConnectorItemsPut": {
+      "description": "connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a selection or ownership gate, a stale revision or an expired document).",
+      "type": "object",
+      "properties": {
+        "written": {"type": "integer", "minimum": 0},
+        "updated": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0}
+      },
+      "required": ["written", "updated", "skipped"]
     },
     "ConnectorPostsCommentsParams": {
       "description": "connector.posts.comments: replace one of its archived posts' comments, read when it had comment_count.",
