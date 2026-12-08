@@ -747,7 +747,8 @@ func TestCodexNativeApprovalOwnsItsScreen(t *testing.T) {
 				node.owned = false
 				node.screen = dialogScreen
 				node.mu.Unlock()
-				s.createScreenInteraction("mac", root)
+				s.syncScreenInteractions("mac", rows)
+				elapse(2 * screenCardCodexWait)
 				if err := s.resolve(onlyCard(t, s), proto.Resolution{Option: "1"}); err != nil {
 					t.Fatalf("independent terminal dialog could not be answered: %v", err)
 				}

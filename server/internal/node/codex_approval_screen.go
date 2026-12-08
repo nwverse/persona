@@ -44,8 +44,8 @@ func (n *Node) codexApprovalCardView(ctx context.Context, pane, text string) scr
 	if len(full) <= len(rows) || !slices.Equal(rows, full[len(full)-len(rows):]) {
 		return view
 	}
-	if larger := screen.ReadCodex(whole); larger.Approval.Native() {
-		return larger
+	if approval := screen.NativeCodexApproval(whole); approval != nil {
+		return screen.CodexScreen{View: screen.CodexApproval, Approval: approval}
 	}
 	return view
 }
