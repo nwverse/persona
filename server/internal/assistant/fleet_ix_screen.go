@@ -172,8 +172,8 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		s.settleScreenAnswer(ix, re != nil && re.Code == "codex_read_only")
 		if err == nil {
 			go s.recheckScreen(machine, sess.SessionID, ix.ID)
-			if h := d.Held; h != nil && h.FromSession != "" && r.Option == h.Deny { // declined: its sender is told (#25941)
-				go s.relayOrQueue(context.Background(), h.FromSession, heldDeclined(s.hello(context.Background()).Locale, sess, h.HeldSend))
+			if d != nil && d.Held != nil && d.Held.FromSession != "" && r.Option == d.Held.Deny { // declined: the sender is told (#25941)
+				go s.relayOrQueue(context.Background(), d.Held.FromSession, heldDeclined(s.hello(context.Background()).Locale, sess, d.Held.HeldSend))
 			}
 		}
 		return err
