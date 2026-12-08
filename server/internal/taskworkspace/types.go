@@ -110,11 +110,13 @@ type Instance struct {
 	CurrentHead    string                           `json:"current_head,omitempty"`
 	// CurrentBranch is the branch the checkout had when it was last inspected:
 	// the task branch, or a feature branch an Agent switched to inside it.
-	CurrentBranch string   `json:"current_branch,omitempty"`
-	Dirty         bool     `json:"dirty"`
-	Removed       bool     `json:"removed"`
-	BranchDeleted bool     `json:"branch_deleted"`
-	Error         *Problem `json:"error,omitempty"`
+	CurrentBranch string                       `json:"current_branch,omitempty"`
+	Dirty         bool                         `json:"dirty"`
+	Removed       bool                         `json:"removed"`
+	BranchDeleted bool                         `json:"branch_deleted"`
+	Error         *Problem                     `json:"error,omitempty"`
+	SeedKind      repository.WorkspaceSeedKind `json:"seed_kind,omitempty"`
+	SeedSource    string                       `json:"seed_source,omitempty"` // Actual Git transport or local common directory.
 }
 
 // WorkspaceOrigin reads explicit provenance or derives it from a pre-origin
@@ -140,6 +142,8 @@ func (r Instance) WorkspaceOrigin() repository.WorkspaceOrigin {
 type CleanupResult struct {
 	Removed       bool     `json:"removed"`
 	RetainedPaths []string `json:"retained_paths"`
+	// ReleasedBytes is measured only for paths actually removed. Nil means unavailable.
+	ReleasedBytes *int64 `json:"released_bytes,omitempty"`
 }
 
 // Launch is the Node receipt for the one session using a backend workspace.
@@ -166,6 +170,11 @@ type Record struct {
 	Error               *Problem             `json:"error,omitempty"`
 	Cleanup             *CleanupResult       `json:"cleanup,omitempty"`
 	Uses                []string             `json:"uses"`
+	ReclaimClaim        *ReclaimClaim        `json:"reclaim_claim,omitempty"`   // Manager only
+	ReclaimAttempt      int64                `json:"reclaim_attempt,omitempty"` // Node acknowledgement
+	ReclaimError        *Problem             `json:"reclaim_error,omitempty"`
+	DeliveryMerges      []MergeProof         `json:"delivery_merges,omitempty"` // Manager only
+	MergeProbes         []string             `json:"merge_probes,omitempty"`    // Manager only
 }
 type Request struct {
 	// CheckIdle requests a fresh ownership check on inspect. Older nodes omit IdleChecked.
@@ -182,8 +191,9 @@ type Request struct {
 	TaskDispatch bool `json:"task_dispatch,omitempty"`
 	// MirrorRepos names repo IDs in Plan that have an opt-in managed bare mirror enabled on this Node.
 	// Transient per-call hint only; excluded from InputKey and backward-compatible with older Nodes.
-	MirrorRepos      []string `json:"mirror_repos,omitempty"`
-	MirrorTTLSeconds int      `json:"mirror_ttl_seconds,omitempty"`
+	MirrorRepos      []string        `json:"mirror_repos,omitempty"`
+	MirrorTTLSeconds int             `json:"mirror_ttl_seconds,omitempty"`
+	Reclaim          *ReclaimRequest `json:"reclaim,omitempty"`
 }
 
 func (r Record) Request() Request {
@@ -259,7 +269,14 @@ func ValidateReady(r Record) error {
 // its plan. A partial cleanup receipt can account for an already removed path.
 // Any instance still present must satisfy the same checks as a ready checkout.
 func ValidateCleanup(r Record) error {
-	return validateInstances(r, r.Cleanup != nil && !r.Cleanup.Removed)
+	if r.Cleanup != nil && r.Cleanup.Removed {
+		for _, repo := range r.Repositories {
+			if !repo.Removed {
+				return Failure("result_mismatch", "cleanup", r.OperationID, repo.RepoID, repo.Path)
+			}
+		}
+	}
+	return validateInstances(r, r.Cleanup != nil)
 }
 
 func validateInstances(r Record, allowRemoved bool) error {

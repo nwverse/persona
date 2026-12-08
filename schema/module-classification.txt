@@ -100,6 +100,7 @@ go server/internal/assistant/answerlang core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/agentwait core
+go server/internal/assistant/agentcomm core
 go server/internal/assistant/aisearch core
 go server/internal/assistant/archiveread core
 go server/internal/assistant/archiverecovery core
@@ -114,6 +115,7 @@ go server/internal/assistant/callerror core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/cardanswer core
+go server/internal/assistant/clientapps core
 go server/internal/assistant/cardburst core
 go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardreceipt core
@@ -121,12 +123,14 @@ go server/internal/assistant/channelimages core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/closedtasks core
 go server/internal/assistant/codereview core
+go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
+go server/internal/assistant/convtags core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
@@ -151,6 +155,7 @@ go server/internal/assistant/fleetinventory core
 go server/internal/assistant/fleetstate core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/foldadapt core
+go server/internal/assistant/githubdiag core
 go server/internal/assistant/handoffstats core
 go server/internal/assistant/histguard core
 go server/internal/assistant/hometerm core
@@ -181,6 +186,7 @@ go server/internal/assistant/lifecycle core
 go server/internal/assistant/linkroles core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalrow core
+go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memrecall core
@@ -203,8 +209,10 @@ go server/internal/assistant/ownerwords/triage/sorting core
 go server/internal/assistant/ownerwords/triage/sorting/sortingadapt core
 go server/internal/assistant/ownerwords/utterance core
 go server/internal/assistant/ownerwords/utterance/utteranceadapt core
+go server/internal/assistant/outboundscan core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
+go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
@@ -213,6 +221,7 @@ go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
 go server/internal/assistant/requestrole core
 go server/internal/assistant/reviewgate core
+go server/internal/assistant/reviews core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/runtimebusy core
 go server/internal/assistant/safetyrefusal core
@@ -263,10 +272,13 @@ go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todo/visual core
 go server/internal/assistant/todocategory core
+go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
 go server/internal/assistant/topicsnapshot core
+go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
+go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/usagelimit core
@@ -400,6 +412,7 @@ go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgateport core
 go server/internal/node/machdiag core
+go server/internal/node/managedworkspace core
 go server/internal/node/nodekit core
 go server/internal/node/screenport core
 go server/internal/node/transcripttail core

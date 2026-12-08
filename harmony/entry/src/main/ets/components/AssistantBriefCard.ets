@@ -1,8 +1,9 @@
 import { i18n } from '@kit.LocalizationKit';
 import { LengthMetrics } from '@kit.ArkUI';
+import { clientLocale } from '../core/ClientLocale';
 import { interactionIsDelegated } from '../models/InteractionDecision';
 import { briefWaitDuration } from '../core/PhoneBrief';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import {
   NeedsYouTimePart,
   NeedsYouTimeStrings,
@@ -229,7 +230,11 @@ export struct AssistantBriefCard {
   }
 
   private briefDeadlineInfo(row: Record<string, Object>): NeedsYouTimePart {
-    const deadline = Wire.text(row, 'deadline') || Wire.text(row, 'deadline_at') || undefined;
+    const ask = Wire.object(row, 'ask');
+    const delivery = Wire.text(ask, 'delivery') || Wire.text(row, 'delivery');
+    const chosen = Wire.text(ask, 'chosen') || Wire.text(row, 'chosen');
+    const blocked = delivery === 'blocked' && !!chosen.trim();
+    const deadline = blocked ? undefined : (Wire.text(row, 'deadline') || Wire.text(row, 'deadline_at') || undefined);
     const askedAt = Wire.text(row, 'asked_at') || Wire.text(row, 'created_at') || undefined;
     if (!isValidWaitIso(deadline) && !isValidWaitIso(askedAt)) {
       const empty: NeedsYouTimePart = { text: '', tone: 'normal' };
@@ -239,7 +244,7 @@ export struct AssistantBriefCard {
       since: askedAt,
       asked: Boolean(Wire.text(row, 'asked_at')),
       deadline,
-      holds: Wire.bool(row, 'holds', false) || Wire.text(row, 'default') === 'never'
+      holds: blocked || Wire.bool(row, 'holds', false) || Wire.text(row, 'default') === 'never'
     }, this.needsTimeNow, this.needsTimeStrings());
   }
 
@@ -261,7 +266,7 @@ export struct AssistantBriefCard {
 
   private pastDetail(section: string, row: Record<string, Object>): string {
     const at = Date.parse(Wire.text(row, 'at'));
-    const time = Number.isFinite(at) ? new Date(at).toLocaleTimeString(this.language(), {
+    const time = Number.isFinite(at) ? new Date(at).toLocaleTimeString(clientLocale(this.language()), {
       hour: '2-digit', minute: '2-digit', hour12: false }) : '';
     if (section === 'done') return time;
     const why = Wire.text(row, 'why').trim();
@@ -416,22 +421,13 @@ export struct AssistantBriefCard {
 
   private cardTimestampLabel(): string {
     const raw = Wire.text(this.item, 'at') || Wire.text(this.item, 'created_at');
-    const ms = Date.parse(raw);
-    if (!Number.isFinite(ms)) return '';
-    return relativeActivityDate(
-      ms,
-      this.needsTimeNow,
-      this.language(),
-      tr('agent_time_just_now'),
-      tr('kb_minutes_ago'),
-      tr('kb_yesterday')
-    );
+    return phoneWhenText(raw, this.needsTimeNow, this.language());
   }
 
   private todayClockTime(raw: string): string {
     const ms = Date.parse(raw);
     if (!Number.isFinite(ms)) return '';
-    return new Date(ms).toLocaleTimeString(this.language(), {
+    return new Date(ms).toLocaleTimeString(clientLocale(this.language()), {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false
