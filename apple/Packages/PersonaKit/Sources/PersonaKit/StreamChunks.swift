@@ -73,9 +73,9 @@ public nonisolated enum StreamChunks {
     /// A line that starts a reference definition (`[x]: url`, used above it) or an HTML block: cut apart, a piece would
     /// lose what it needs.
     static func needsWholeDocument(_ line: Substring) -> Bool {
-        let rest = line.drop { $0 == " " }
-        guard line.count - rest.count <= 3, let c = rest.first, c == "<" || c == "[" else { return false }
-        let s = String(rest)
+        let spaces = line.prefix { $0 == " " }.count
+        guard spaces <= 3, let c = line.dropFirst(spaces).first, c == "<" || c == "[" else { return false }
+        let s = String(line.dropFirst(spaces))
         let pattern = c == "<" ? htmlBlock : referenceDefinition
         return pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
     }
