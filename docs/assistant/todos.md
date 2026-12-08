@@ -171,6 +171,8 @@ Server state is stored in the hub's Postgres database (read/written by the assis
 
   A fresh current-head change request can also end a typed merge wait (#9570). The same PR observer records optional `changes_requested_at` from an active review's provider `submitted_at`, only with a known reviewer and a `commit_id` matching the observed PR head. Later approval or dismissal by that reviewer supersedes the request; a saturated 100-review page supplies no automatic-wake timestamp. The exact recorded `merge_review` source must match, and the provider time must be strictly after this park and no later than `checked_at`; missing or ambiguous same-second times do not prove a new event. The captured park, current task/stage and latest saved facts are rechecked before changing the existing state to `pending_review`. This actionable review need not wait for other PRs to become terminal. Its provider time persists with PR facts, so a failed ledger write can reconcile after reload without another review-state edge. It preserves the original review/history and supervisor, queues the existing review signal, and never accepts/closes the task, fabricates an owner answer or sends an Agent instruction itself. Poll cadence and Inbox switches are unchanged; this does not add ordinary-comment, participant-reply, CI, GitLab or version observers.
 
+  A merged PR's facts carry optional `merged_at`: the forge's merge time, or, from a host that reports none, the time the merge was first observed. It is kept unchanged afterwards. A merged record saved before the field existed has none and is never dated by a later read. A to-do closed less than 24 hours ago, unless it was cancelled, keeps having its repository links followed and gets one more status-only read of each of its own PRs (the current one and the earlier ones) that is not yet known merged or closed, so a to-do accepted right after its PR merged does not go on saying `open`. That read does not wait ten minutes after the last observation, and it changes the saved facts only: no claim, no supervision signal, no delivery, stage or park change; it reads no review feedback, and never a park's external PR or a reference link. A failed read is tried again ten minutes later, within the same 24 hours. A PR that merges after its to-do was closed and read is not seen. The scheduled-round `<persona-work-queue>` block starts with `PRs merged in the past hour: N`, counting the merged facts of all to-dos, open or closed, whose `merged_at` falls in that hour, once per normalized PR URL. Older clients ignore the field.
+
    Review notifications ask the supervisor to check each current acceptance criterion; they are not completion verdicts (#8373). The shared message retains the actual PR event or judge's reason and any recorded criterion evidence. A prerequisite PR merging or closing, or receiving a change request, does not prove the delivery criteria passed. A judged-done result is still a review candidate, not acceptance. Review state, acceptance gates and task display grouping are unchanged.
 
 ### 2. todo_spaces table
@@ -2374,6 +2376,29 @@ specifies which edges to retarget or cancel. Split children store `split_from`. 
 history remain available. To-do creation and reassignment store direction ownership in `direction_id`. Older
 rows with unset ownership retain their previous attribution. Moving a to-do in the hierarchy leaves its saved
 direction and execution dependencies in place. Critical-path ranking follows active to-do prerequisite edges.
+
+- **A scheduled round is told what nothing will pick up.** Under `model_led` and `autonomous`, the
+  `<persona-work-queue>` block of a scheduled round carries four patrol lines ahead of its queue lines
+  (`assistant/autonomy/patrol.go`), each a count and at most three entries, with titles cut to 30 characters and
+  direction names to 24:
+  - **Ownerless to-dos**: open tasks with no supervisor that neither a current direction nor the main conversation
+    would pull by autopull's ownership rule. A cancelled task, a failed start, one put off to Someday and the owner's
+    personal items are left out.
+  - **Starving directions**: a direction with ready to-dos and room under its cap, whose oldest ready to-do is more
+    than an hour old and which was not woken in the past hour, with the latest autopull outcome as the reason. A
+    direction never woken since the hub started counts from the hub's first autopull sweep, so a restart neither
+    makes every direction starving nor hides one for good; with autopull off no direction is listed. When the
+    autopull reading is not available the line says `unknown`.
+  - **Half-moved to-dos**: labelled for a current direction that has a conversation, still supervised by another
+    conversation, with no Agent working on it.
+  - **Waiting over 7 days**: an open task that carries `waiting_kind` or `waiting_on` and has not changed for seven
+    days. Autopull never pulls a waiting to-do, and the mark has no expiry of its own.
+
+  The lines are the same for every session that gets the block, and the block's bound grew by 950 characters to
+  hold them, so the queue lines keep the room they had. The daily list of handed-out tasks nothing works on
+  (`assistant/card_ledger_unattended.go`) is split the same way, into the ownerless ones and those queued in a
+  direction or with a supervisor, and the self-check's stalled summary counts the first part as optional
+  `unassigned`.
 
 ### Direction label and supervisor
 
