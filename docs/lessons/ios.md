@@ -573,6 +573,14 @@ starting address, so the next read was whole too. On a phone that was two ~665 K
 deltas. Resolve the route first (`try await api.requestRoute?()`, applied to a copy with `requestRoute` cleared) and take
 every address-keyed identity from that config. A `FakeHub` client whose `requestRoute` returns another URL reproduces it.
 
+## URLSession can normalize the response URL (#25448)
+
+Integrations rejected a successful roster read when the response used lowercase hostname characters or omitted an
+explicit default port. Compare scheme and host case-insensitively, resolve default ports, and keep the encoded path
+and query exact. A Settings client bound to one route waits for address selection and rejects requests prepared for
+an outdated address or tunnel before sending them. Choose the TLS session through `ServerConfig` and block redirects
+with the request's task delegate, including on pinned sessions.
+
 ## Example-domain labels must be generic too (#3593)
 
 An `example.com` suffix does not make its hostname label anonymous: `scripts/privacy_check.py` still blocks a label that matches a private machine value. Use neutral fixture labels; never exempt it.
@@ -2080,6 +2088,22 @@ When a computer disconnects, hub marks sessions unknown, not offline; `AgentStat
 - **Remaining**: a finger's first pass over parts never drawn still renders their glyphs once (about 85–95 ms/s at
   2000 pt/s in a Debug build); a far jump draws the screen it lands on; jumps to a line still animate SwiftUI's
   scroll position.
+
+## A jump to a row an older page just brought in lands off it (2026-12-08, #25685)
+
+- **What happened**: the edge navigator's pick from beyond the loaded history (`ChatView.jumpToInput`) loads the older
+  pages it needs, prepends them, then went to the line with SwiftUI's animated `scrollTo(id:anchor: .center)`.
+  `NewChatLayoutTests/testLongHistoryNavigatorLoadsTheReleasedInput` failed 2 runs in 10: the preview said input 32
+  as the finger let go, the list glided past the rows in between and came to rest on input 30, or in another run on 34.
+- **Why**: none of the rows the page brought in had been laid out. The animated scroll aims once, by the lazy stack's
+  estimated heights, and the real heights of the rows it passes do not move its end: off by a message or two, above
+  or below, depending on how the estimates fall.
+- **Fix**: a line that only an older page brought in is put there without animation, looked for again 0.3 s later
+  (the rows around it are laid out by then, so the second request lands on it), then lit up; the way `landEntry` lands
+  a chat on its saved place. A line already loaded keeps the animated scroll. There is no long glide to it any more:
+  it was a glide over rows the user never saw.
+- **Rule**: a jump to rows that have never been laid out goes there at once and corrects after layout; an animation
+  is only for a target whose way there is already measured.
 
 ## Context compaction as a divider (2026-11-04, #1064)
 

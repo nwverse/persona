@@ -51,6 +51,7 @@
   "recheck_retrying": "The request is waiting to send and will retry automatically. Pass will be available after a fresh review.",
   "recheck_waiting": "Returned to supervisor",
   "recorded_pending_delivery": "Choice recorded. Delivering it to the Agent…",
+  "recorded_refused": "Choice recorded, but it didn't reach the Agent",
   "sec_accept": "To verify",
   "sec_later": "Can wait",
   "sec_progress": "In progress"

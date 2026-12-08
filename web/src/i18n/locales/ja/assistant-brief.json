@@ -51,6 +51,7 @@
   "recheck_retrying": "依頼の送信待ちです。自動的に再試行し、再確認後に承認できます。",
   "recheck_waiting": "監督者の再確認待ち",
   "recorded_pending_delivery": "選択を記録しました。Agent へ引き渡しています…",
+  "recorded_refused": "選択は記録しましたが、Agent に届きませんでした",
   "sec_accept": "確認待ち",
   "sec_later": "後でよいもの",
   "sec_progress": "進行中"

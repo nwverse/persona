@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,7 +149,7 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
 	out := map[string]todoAsk{}
-	rounds := s.acceptanceRoundsOf(ctx, false, ids)
+	rounds := s.acceptanceRoundsOf(ctx, false, ids, true)
 	if len(rounds) == 0 {
 		s.addExpiredQuestionAsks(ctx, ids, out)
 		return out
@@ -160,6 +161,9 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
 			AskedAt: w.ask.AskedAt,
 		}}
+		if answerBlocked(&w.ask) { // recorded, refused before anything was typed: open until answered again (#25490)
+			a.Delivery, a.Chosen = "blocked", w.ask.Chosen
+		}
 		var agents []TodoAgent
 		if !w.ask.Conclusion {
 			a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
@@ -198,6 +202,15 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			}
 			if w.ask.VisualEvidence.HasAny() {
 				a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
+				if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
+					for i := range a.VisualEvidence.Screenshots {
+						shot := &a.VisualEvidence.Screenshots[i]
+						if shot.FileIndex > 0 {
+							shot.ImageURL = "/api/v1/todos/" + url.PathEscape(w.todo) + "/images/decision-" +
+								w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
+						}
+					}
+				}
 				if plain := formatVisualEvidencePlain(l, w.ask.VisualEvidence); plain != "" {
 					a.Question = strings.TrimPrefix(a.Question+"\n\n"+plain, "\n\n")
 				}

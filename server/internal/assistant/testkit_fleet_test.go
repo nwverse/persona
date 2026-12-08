@@ -895,6 +895,12 @@ func (ft *fleetTest) sessions(machine string, list ...proto.Session) {
 	ft.event(machine, "sessions.changed", map[string]any{"sessions": list})
 }
 
+// listed lists machine's sessions on its node (sessions), then in the fake hub's copy, as the fixtures set both.
+func (ft *fleetTest) listed(machine string, list ...proto.Session) {
+	ft.sessions(machine, list...)
+	ft.f.setSessions(machine, list...)
+}
+
 // waitPending waits for n pending interactions.
 func (ft *fleetTest) waitPending(n int) []proto.Interaction {
 	ft.t.Helper()
@@ -3171,12 +3177,10 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		f.known[id] = true
 		convs = append(convs, proto.Session{SessionID: id, MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle})
 	}
-	e.sessions("server", convs...)
-	f.setSessions("server", convs...)
+	e.listed("server", convs...)
 	idle := supAgentSession()
 	idle.MachineID, idle.Status = "mac", proto.StatusIdle
-	e.sessions("mac", idle)
-	f.setSessions("mac", idle)
+	e.listed("mac", idle)
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID, v.Leaders = "conv1", "server", []string{"lead1"}
 		off := false
@@ -5132,4 +5136,73 @@ func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
 		ix.CreatedAt = time.Now().UTC()
 	}
 	return s.bindInteractionTodo(context.Background(), ix)
+}
+
+// Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.
+// They live in this untagged testkit file so every shard build can resolve them (TestAssistantShardRefs).
+func pendingAgentSendWakes(s *Service) []superviseSignal {
+	s.supervise.mu.Lock()
+	defer s.supervise.mu.Unlock()
+	var wakes []superviseSignal
+	for _, g := range s.supervise.pending {
+		if g.Kind == sigAgentSendReplies {
+			wakes = append(wakes, g)
+		}
+	}
+	return wakes
+}
+
+func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
+	t.Helper()
+	wakes := pendingAgentSendWakes(s)
+	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {
+		t.Fatalf("reply wakes = %+v, want one for %q on to-do %q", wakes, self, todo)
+	}
+	for _, detail := range details {
+		if !strings.Contains(wakes[0].Detail, detail) {
+			t.Errorf("wake detail %q does not contain %q", wakes[0].Detail, detail)
+		}
+	}
+	return wakes[0]
+}
+
+func agentSendWakeSession(id, title string) proto.Session {
+	return proto.Session{SessionID: id, Title: title, Cwd: "/code/app", Status: proto.StatusIdle, Rev: 1}
+}
+
+func itemReads(f *fakeHub) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.itemReads
+}
+
+// taskLedger is every todo as stored (the user's own included: todosOf leaves them out) and every item of these
+// conversations' feeds, for a before and after that a send must leave alone.
+func taskLedger(t *testing.T, s *Service, convs ...string) string {
+	t.Helper()
+	s.todos.mu.RLock()
+	todos := make([]Todo, 0, len(s.todos.todos))
+	for _, td := range s.todos.todos {
+		copy := copyTodoLocked(td)
+		if copy.Supervision != nil {
+			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
+			copy.Supervision.FollowedUpAt = nil
+		}
+		todos = append(todos, copy)
+	}
+	s.todos.mu.RUnlock()
+	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	feeds := map[string][]FeedItem{}
+	for _, c := range convs {
+		items, _, err := s.feed(t.Context(), c, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feeds[c] = items
+	}
+	b, err := json.Marshal(map[string]any{"todos": todos, "feeds": feeds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

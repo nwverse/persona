@@ -132,7 +132,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `api` (version 1) | `api.` | `id`, `prefix` (one path segment), `features?`, `events?`, `receipts?` (`[{method, path, kind}]`: writes that need send receipts) | `runtime.http`, `on_startup`; with `events`, the process must speak the protocol | A block of App-facing API `/api/v1/<prefix>/…`, see "App API" below |
 | `assistant` (version 1) | `assistant.` | `id`, `title?` (≤ 40 characters, for the contribution switch), `skills?` (directories in the package, each with `SKILL.md`), `instructions?` (an `.md` in the package), `gate?` (a `.json` in the package: the gate for one command in a skill) | These files exist in the package; `gate` requires `skills`, and when credentials are needed the process speaks the protocol | The assistant's skills, instructions and command gates, see "Assistant" below |
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
-| `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
+| `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
 | `ui` (version 15) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
@@ -1679,7 +1679,9 @@ Whatever scopes it was granted, an extension's token never sees what follows, wi
 user marked as their own (`PUT /api/v1/assistant/extension-trust/{id}` with `trust: owner`, such as their memory extension) reads
 the tracks' conversations and cards on the read routes below, and the manager's reads by the user's grants
 (docs/assistant/health.md "Using information by scene"). It still never controls a track's session or sees a private card,
-and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` events still leave the tracks out.
+and extension events (`agent.needs_you`, `agent.finished`, `agent.changed`, `todo.changed`, `todo.decision`,
+`leader.report`) follow the hidden-space rule for every extension whatever its token or grant — legacy `hub_api`,
+extensions configured in `manager.json`, and `trust: owner` extensions included (#12216).
 
 - **The health space's conversations** (`docs/assistant/health.md`): not in `GET /api/v1/sessions` (the full list, the paged list, its
   totals and counts) or `/sessions/archived`, and their items, images, info and screen answer 404 as for a chat that does not exist.
@@ -2732,6 +2734,11 @@ A new version may migrate or damage the data it finds; rolling back only the pac
 understands. So before every automatic upgrade the hub keeps a snapshot of the extension's data directory, and a rollback puts it back
 (#15238). Code: `server/internal/extmgr/extension_upgrade_backup.go` (when) and `server/internal/extension/registry_backup.go` (the snapshots).
 
+Use the top-level `cache/` under `data_dir` for content the extension can fetch again or rebuild. Upgrade snapshots skip
+the top-level `cache` entry. On rollback, the hub carries over the current `cache/` directory when the snapshot has no
+entry there and the directory can be moved. Its contents can be newer than the restored data. An older snapshot with its
+own `cache` entry restores that entry. Extensions must handle a missing, empty, or out-of-sync cache.
+
 - **What is kept**: the extension's own data directory (`PERSONA_EXTENSION_DATA`, `<extensions dir>/data/<storage key>`): directories,
   regular files and symbolic links (as links, never followed; sockets and pipes are skipped). Its settings and secrets are not in it and an
   upgrade does not change them. Hub-held business storage (`storage.*`, in Postgres) and the data of programs on computers (`node`) are not
@@ -2750,10 +2757,10 @@ understands. So before every automatic upgrade the hub keeps a snapshot of the e
 - **Health check**: when the new version's manifest has `upgrade.health_check`, the hub calls its `upgrade.health {}` once it is running
   (30 seconds at most; one started by calls is started for it). An error, or `{ok: false, error}`, counts as not coming up. Without it the
   hub's usual checks apply: the program ends in error (exits, fails `initialize`, misses its HTTP `/health`) within the 30 seconds.
-- **Rollback**: the new program is stopped, the data directory is replaced whole by the snapshot (what the new version wrote is gone; a
-  snapshot of an extension that had no data directory removes the one the new version made), then the package goes back to the old
-  version, which starts on its own data. The note is `rolled_back` with the reason, and the version is skipped as for any rollback. A
-  snapshot that cannot be put back is logged and the package still rolls back.
+- **Rollback**: the new program is stopped, the snapshot replaces the data directory with the cache handling above, then the package
+  goes back to the old version, which starts on the restored data. A snapshot taken before the data directory existed causes rollback
+  to remove the directory the new version made. The note is `rolled_back` with the reason, and the version is skipped as for any
+  rollback. A snapshot that cannot be put back is logged and the package still rolls back.
 - **Not covered**: manual upgrades and a rollback the user starts by hand take no snapshot and restore none; the snapshots on disk are
   there to restore by hand (`tar -xzf` into an empty data directory while the extension is off).
 
@@ -3209,7 +3216,10 @@ A package declares the tools its program serves to the assistant in `contributes
      "access": "read", "agents": true},
     {"id": "examplenotes_save", "description": "Save a new note.",
      "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "text": {"type": "string"}}, "required": ["title", "text"]},
-     "access": "write"}
+     "access": "write"},
+    {"id": "examplenotes_vault_read", "description": "Read a credential stored in the team vault.",
+     "input_schema": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]},
+     "access": "read", "sensitivity": "high"}
   ]
 }
 ```
@@ -3220,6 +3230,7 @@ A package declares the tools its program serves to the assistant in `contributes
 | `description` | What the tool does, for the model: 1–2000 characters and not blank. It is translated in `l10n/<language>.json` under the key `mcp_tools.<name>.description`; the usual translation chain applies and an untranslated description keeps the manifest's own text. |
 | `input_schema` | The tool's parameters as a JSON Schema object whose root `type` is `"object"`, at most 16 KB as written. It must have no empty `enum` and no enum containing an empty string (and no `required` name missing from that node's own `properties`), the rules `server/internal/toolschema` enforces because a stricter model API such as Gemini rejects a whole session over one such schema. The hub checks the shape at install and never reads the schema's values. |
 | `access` | `read` (the tool only reads) or `write` (it acts on the user's behalf: sends, changes, deletes). Required. |
+| `sensitivity?` | The exposure class used by Persona's protocol-layer MCP tool folding (#23568): `normal` (the default when omitted), `outward` (a tool that sends or writes outside Persona, such as `mail_send`; it may stay in a fixed core set) or `high` (an S2 tool: privileged execution, credential stores, network/host operations, desktop or device control, or endpoint probing). An illegal value is refused at install. High tools never enter a fixed core set; with the default `assistant.tool_folding_sensitive=exclude` policy they are removed from `tools/list`, `persona_tools_search` and the call chain by default in ordinary, Space and coding-Agent conversations, while in the main/leader conversation they stay folded behind the meta-tools and remain discoverable. The owner can explicitly allowlist a high tool for a role or session in MCP tool visibility; an allowlisted high tool can then be searched and called but still never enters the core set. Setting `assistant.tool_folding_sensitive=fold` makes high tools fold-only everywhere. The hub keeps an exact reviewed built-in S2 table and never classifies names by prefix or substring; this field is the supported way for extension and connector-style tools to declare the class. |
 | `agents?` | `true` says the coding Agents Persona starts get the tool too; without it only the assistant's conversations get it. In v1 only a **read** tool reaches Agents: `agents: true` on a `write` tool is accepted and recorded in the digest, but write tools never go to coding Agents (the assistant still gets every tool and each write use asks the owner). The rule that the Agents flag is honoured only for a package from the official marketplace or one under `personad extension dev` is applied when the tools are served. |
 
 The limits are 16 tools per manifest, a 2000-character description per tool and a 16 KB `input_schema` per tool. Each item is decoded strictly, so an unknown field is refused: in particular there is no `output_schema` in v1 (Persona's MCP server answers with text and images, not structured content), and a manifest that names one does not parse.
@@ -4921,7 +4932,7 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 
 SDK programs receive them in `Namespaces["event"]` (method name is the event name).
 
-An event listed with a scope (`extension.EventScopes`) needs one of its scopes besides the subscription: an extension subscribed without one is told nothing, and the hub's manifest check warns of it (`contributes.events: <topic> needs … under permissions.hub; a new install or an update without one is not told it`) without refusing the package. The grant is what counts, not the declaration; the legacy `hub_api` grant covers every scope in every scope, as on the routes.
+An event listed with a scope (`extension.EventScopes`) needs one of its scopes besides the subscription: an extension subscribed without one is told nothing, and the hub's manifest check warns of it (`contributes.events: <topic> needs … under permissions.hub; a new install or an update without one is not told it`) without refusing the package. The grant is what counts, not the declaration; the legacy `hub_api` grant covers every scope in every scope, as on the routes, while hidden-space and private-card filtering still applies to every extension regardless of token or grant (legacy `hub_api`, `manager.json`-configured extensions, and `trust: owner` included; see "Never shown to extensions", #12216).
 
 ### Events that gained a scope (#19435)
 
@@ -4942,7 +4953,7 @@ Until #19435, `agent.needs_you`, `agent.finished` and `inbox.changed` reached ev
  "contributes":{"events":[{"id":"todos","subscribe":["todo.changed","todo.decision"]}]}}
 ```
 
-- **Who is told**: an extension that is enabled, has that contribution on, has its program running, subscribed to the topic **and** was granted `todos.read` (or the legacy full access). Subscribing without the scope is told nothing; `todos.write` alone, or another scope, is not enough. (The user agrees to a manifest's permissions as a whole at install; the grant is what is checked, not the declaration.) Declaring `todos.read` lets the extension read the to-dos and their decisions (`GET /api/v1/todos`, `GET /api/v1/todos/{id}/decisions`) anyway, which is why these events carry the titles and decision text.
+- **Who is told**: an extension that is enabled, has that contribution on, has its program running, subscribed to the topic **and** was granted `todos.read` (or the legacy full access). Subscribing without the scope is told nothing; `todos.write` alone, or another scope, is not enough. (The user agrees to a manifest's permissions as a whole at install; the grant is what is checked, not the declaration.) Declaring `todos.read` lets the extension read the to-dos and their decisions (`GET /api/v1/todos`, `GET /api/v1/todos/{id}/decisions`) anyway, which is why these events carry the titles and decision text. Every subscriber follows the hidden-space rule regardless of token or grant, including legacy `hub_api` and `manager.json`-configured extensions ("Never shown to extensions", #12216).
 - **`todo.changed {id, title, thread?, responsible?, done?, supervisor?, kind?, what}`**: sent when a to-do is created (`what: "created"`), deleted (`"deleted"`; `title`, `thread` and `responsible` are the last it had), or its title, whether it is done (including a task that failed to start), its supervisor (the conversation that supervises it: the main conversation or a leader; left out when none does; it changes when the task is moved to another leader, #3484), its responsible party (`{kind, name, machine_id?, session_id?}`, #12712; left out when unset), or its bound thread (bound, rebound, retitled, unbound) changed (`"updated"`). Changes to one to-do (or several) within about a second are told once, as each to-do is at the end of that second; a to-do that is back as it was is not told. Notes, agents, spaces, stage, delivery and decisions changing do not send it. `thread` is `{channel, chat_id, thread_id, title}`, as in `PUT /api/v1/todos/{id}/thread`, and left out when the to-do has none; `done` is `true` while the to-do is done (closed, or its task failed to start) and left out otherwise. `kind` is `concern` for one of the owner's concerns (#3561, `docs/assistant/todos.md` "Concerns"): it is done only once the main conversation reported its outcome to the owner, which also comes as a `todo.decision` with `source: "reported"`; left out for a to-do or a task, and it never changes. To know more, read the to-do again. Nothing is told of a to-do the extension is not shown ("Never shown to extensions"), nor when one stops being shown: the list read next leaves it out.
 - **`todo.decision {id, title, thread?, decision}`**: sent once for every decision written on a to-do the extension is shown ("Never shown to extensions"), at once (not merged). `decision` is `{id, question, choice, reason?, source, supersedes_id?}`; `source` is `manual`, `card`, `outcome`, `agent`, `thread` or `reported` (a concern's outcome as told to the owner, which closes it). A decision that comes from the to-do's own chat thread (`thread`) **is** sent: the extension may forward it elsewhere. One that posts decisions into the thread should skip `source: "thread"` itself, or it echoes the user's reply back (the built-in bot posts do the same). Marking an old decision superseded does not send anything.
 - **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work, and `waiting` says the outside Agent waits on the owner's confirmation: the to-do's view (open, local execution idle) files it under Needs you with reason `agent_asks` and the one-line `summary` as its line's `text` (the status when there is none). For `failed` and `cancelled` put why in `summary` (for example a usage limit, an expired sign-in or an offline computer); the view's `finished` line carries it as `reason`. A first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`), and moving into `waiting` wakes it once per stretch to check the confirmation the run waits on. The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
@@ -5657,6 +5668,9 @@ Extension packages contain only platform executables: the hub does not bundle No
 Networking: use a standard HTTP client honoring `HTTP(S)_PROXY`; for hub-machine local services from the sandbox, use `host.persona.internal:<port>`, not `127.0.0.1` / `localhost` (HTTP libraries bypass proxies for loopback; see "Egress").
 The official SDK is in the main repo's `sdk/`, **self-contained with zero dependencies**;
 extension repos copy a versioned snapshot (the main repo is private, and their CI should not need its token just to fetch the SDK). Generated protocol and View types come from `schema/extension/`.
+
+Use `initialize.extension.data_dir` for local data and reserve its top-level `cache/` for rebuildable content under the
+[upgrade snapshot and rollback convention](#backup-before-an-upgrade).
 
 ### Go: `sdk/go`
 

@@ -51,6 +51,7 @@
   "recheck_retrying": "复核请求正在等待发送，会自动重试。主管复核后可再次通过。",
   "recheck_waiting": "已退回主管复核",
   "recorded_pending_delivery": "选择已记录，正在转交 Agent…",
+  "recorded_refused": "选择已记下，但没送到 Agent",
   "sec_accept": "待验收",
   "sec_later": "可稍后处理",
   "sec_progress": "进行中"

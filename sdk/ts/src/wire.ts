@@ -1429,6 +1429,19 @@ export type MCPToolAccess = "read" | "write" | (string & {});
 export const MCPTOOL_ACCESSES = ["read", "write"] as const;
 
 /**
+ * The tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is omitted the class
+ * is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes outside Persona
+ * (mail_send, message_send…); it may stay in a fixed core set. high is an S2 tool: privileged execution, credential
+ * stores, network/host operations, desktop or device control, or endpoint probing. High tools never enter a fixed
+ * core set and are excluded from tools/list, search and call by default in ordinary, Space and coding-Agent
+ * conversations unless the owner explicitly allowlists the name in MCP tool visibility; in the main conversation they
+ * stay folded and discoverable. Declare high for credential-manager, network-operations, remote-control and
+ * endpoint-probing tools; the hub keeps an exact built-in S2 table and never guesses from names.
+ */
+export type MCPToolSensitivity = "normal" | "outward" | "high" | (string & {});
+export const MCPTOOL_SENSITIVITIES = ["normal", "outward", "high"] as const;
+
+/**
  * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
  * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
  * values.
@@ -1446,6 +1459,7 @@ export interface MCPToolItem {
   description: string;
   input_schema: MCPToolInputSchema;
   access: MCPToolAccess;
+  sensitivity?: MCPToolSensitivity;
   /**
    * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
    * one under extension dev. Without it only the assistant's conversations get it.
@@ -2623,6 +2637,14 @@ export interface View {
    * for none. The card's root only: a detail page carries none, and extension views leave it out.
    */
   counts?: ViewCount[];
+  /**
+   * The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+   * #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+   * card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+   * already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it:
+   * the entry then shows no number. The card's root only.
+   */
+  entry_count?: number;
   /**
    * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
    * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)
@@ -6641,6 +6663,13 @@ export interface ConnectorArchiveMessage {
   position?: string;
   sender_id?: string;
   sender_name?: string;
+  /**
+   * Sender class as the source reports it: "user" is a person, "bot" is a bot/app account and "agent" is an AI agent.
+   * Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as
+   * a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule
+   * ignore_bot_senders).
+   */
+  sender_type?: ConnectorArchiveSenderType;
   mine?: boolean;
   /**
    * The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
@@ -6660,6 +6689,28 @@ export interface ConnectorArchiveMessage {
   media?: string[];
   /** Raw identity clues; the hub keeps only their HMAC. */
   sender_handles?: KBHandle[];
+}
+
+/**
+ * An archived message's sender class as the source reports it: "user" is a person, "bot" is a bot/app account and
+ * "agent" is an AI agent.
+ */
+export type ConnectorArchiveSenderType = "user" | "bot" | "agent";
+export const CONNECTOR_ARCHIVE_SENDER_TYPES: readonly ConnectorArchiveSenderType[] = ["user", "bot", "agent"];
+
+/** A ConnectorArchiveSenderType this app does not know, kept as it came. */
+export interface UnknownConnectorArchiveSenderType {
+  unknown: string;
+}
+
+/** A raw ConnectorArchiveSenderType: one this app knows, or UnknownConnectorArchiveSenderType with the raw value. */
+export function parseConnectorArchiveSenderType(raw: string): ConnectorArchiveSenderType | UnknownConnectorArchiveSenderType {
+  const known = CONNECTOR_ARCHIVE_SENDER_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorArchiveSenderType = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -7148,6 +7199,27 @@ export interface ConnectorPostComment {
  */
 export interface ConnectorPostsPut {
   statuses: string[];
+}
+
+/**
+ * connector.items.put (archive): a connector's documents, meetings and calendar events into the knowledge base's
+ * unified item store, at most 200 a call, in the same shape connector.items.list returns. The hub binds the items'
+ * source to the calling connector's id; a source the program sends is replaced.
+ */
+export interface ConnectorItemsPutParams {
+  contribution: string;
+  items: ConnectorKBItem[];
+}
+
+/**
+ * connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly
+ * stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a
+ * selection or ownership gate, a stale revision or an expired document).
+ */
+export interface ConnectorItemsPut {
+  written: number;
+  updated: number;
+  skipped: number;
 }
 
 /**
@@ -8112,6 +8184,8 @@ export interface KBMinutesItem {
   /** Seconds from the recording's start. */
   at: number;
   photo?: number;
+  /** The shared meeting material it cites: that material's n in the recording's artifacts. */
+  artifact?: number;
 }
 
 /**
@@ -8122,6 +8196,8 @@ export interface KBMinutesPoint {
   /** Seconds from the recording's start. */
   at: number;
   photo?: number;
+  /** The shared meeting material it cites: that material's n in the recording's artifacts. */
+  artifact?: number;
   who?: string;
 }
 
@@ -8140,6 +8216,8 @@ export interface KBMinutesAction {
   /** Seconds from the recording's start. */
   at: number;
   photo?: number;
+  /** The shared meeting material it cites: that material's n in the recording's artifacts. */
+  artifact?: number;
   /** The hub's: the to-do made of it. */
   todo_id?: KBTodoID;
 }
@@ -8985,10 +9063,40 @@ export interface AssistantLedgerEntry {
 export type AssistantApplicabilityMode = "limited" | "any" | "unstated" | (string & {});
 export const ASSISTANT_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
 
+/**
+ * One level of the wide-to-narrow place line.
+ */
+export type AssistantEntryPlaceKind = "system" | "space" | "project" | "task";
+export const ASSISTANT_ENTRY_PLACE_KINDS: readonly AssistantEntryPlaceKind[] = ["system", "space", "project", "task"];
+
+/** A AssistantEntryPlaceKind this app does not know, kept as it came. */
+export interface UnknownAssistantEntryPlaceKind {
+  unknown: string;
+}
+
+/** A raw AssistantEntryPlaceKind: one this app knows, or UnknownAssistantEntryPlaceKind with the raw value. */
+export function parseAssistantEntryPlaceKind(raw: string): AssistantEntryPlaceKind | UnknownAssistantEntryPlaceKind {
+  const known = ASSISTANT_ENTRY_PLACE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantEntryPlaceKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The stable slug or id of one place on the applicability line (a system, a space slug, a project or workspace, or a
+ * task). Opaque: never parsed.
+ */
+export type AssistantEntryPlaceID = string & { readonly __brand: "AssistantEntryPlaceID" };
+/** A AssistantEntryPlaceID from its raw string. */
+export function assistantEntryPlaceID(raw: string): AssistantEntryPlaceID {
+  return raw as AssistantEntryPlaceID;
+}
+
 export interface AssistantEntryPlace {
-  /** One level of the wide-to-narrow place line. */
-  kind: string;
-  id: string;
+  kind: AssistantEntryPlaceKind;
+  id: AssistantEntryPlaceID;
   /** Human-readable place name rendered with the entry. */
   name?: string;
 }
@@ -10682,6 +10790,38 @@ export type MemoryApplicabilityMode = "limited" | "any" | "unstated" | (string &
 export const MEMORY_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
 
 /**
+ * One level of the wide-to-narrow applicability line: system (the product or platform the words were said on), space
+ * (a space slug, the same vocabulary as origin_space), project (a project or workspace), task (one task or session).
+ */
+export type MemoryPlaceKind = "system" | "space" | "project" | "task";
+export const MEMORY_PLACE_KINDS: readonly MemoryPlaceKind[] = ["system", "space", "project", "task"];
+
+/** A MemoryPlaceKind this app does not know, kept as it came. */
+export interface UnknownMemoryPlaceKind {
+  unknown: string;
+}
+
+/** A raw MemoryPlaceKind: one this app knows, or UnknownMemoryPlaceKind with the raw value. */
+export function parseMemoryPlaceKind(raw: string): MemoryPlaceKind | UnknownMemoryPlaceKind {
+  const known = MEMORY_PLACE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryPlaceKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The stable slug or id of one place, which the hub compares against the conversation's facts (same shape as an entry
+ * id). Opaque: never parsed.
+ */
+export type MemoryPlaceID = string & { readonly __brand: "MemoryPlaceID" };
+/** A MemoryPlaceID from its raw string. */
+export function memoryPlaceID(raw: string): MemoryPlaceID {
+  return raw as MemoryPlaceID;
+}
+
+/**
  * One place on the wide-to-narrow applicability line. kind is the level: system (the product or platform the words
  * were said on), space (a space slug, the same vocabulary as origin_space), project (a project or workspace), task
  * (one task or session). id is the stable slug or id the hub compares against the conversation's facts (same shape as
@@ -10689,8 +10829,8 @@ export const MEMORY_APPLICABILITY_MODES = ["limited", "any", "unstated"] as cons
  * ancestor place count as the same line when the hub checks the block.
  */
 export interface MemoryPlaceRef {
-  kind: string;
-  id: string;
+  kind: MemoryPlaceKind;
+  id: MemoryPlaceID;
   /**
    * The place's display name, written out so a rendered line never leaves a bare reference such as 'this workspace'.
    */
@@ -12119,6 +12259,7 @@ export const CALLS: Record<string, Call> = {
   "connector.secrets.save": { from: "program", params: "ConnectorSecretSaveParams", result: "Empty" },
   "connector.secrets.delete": { from: "program", params: "ConnectorParams", result: "Empty" },
   "connector.posts.put": { from: "program", params: "ConnectorPostsPutParams", result: "ConnectorPostsPut" },
+  "connector.items.put": { from: "program", params: "ConnectorItemsPutParams", result: "ConnectorItemsPut" },
   "connector.posts.comments": { from: "program", params: "ConnectorPostsCommentsParams", result: "Empty" },
   "connector.posts.pending": { from: "program", params: "ConnectorPostsPendingParams", result: "ConnectorPostsPending" },
   "connector.archive.chats": { from: "program", params: "ConnectorArchiveChatsParams", result: "ConnectorArchivedChats" },

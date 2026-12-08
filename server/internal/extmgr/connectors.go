@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/githubport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -88,7 +89,7 @@ func (h *Manager) connectorChanged(id string, scope connector.Scope) {
 	}
 	if subs := h.subsLive.Load(); subs != nil {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), subscriptionKickWait)
+			ctx, cancel := context.WithTimeout(db.Background(context.Background()), subscriptionKickWait)
 			defer cancel()
 			subs.ConnectorChanged(ctx, id)
 		}()
@@ -196,7 +197,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			if err := applyCtx.Err(); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
-			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) {
+			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
 			if privacyReview && r.Remembered {
@@ -773,7 +774,7 @@ func (h *Manager) startConnectors(ctx context.Context) {
 	h.applyIMessage()       // Messages on the Mac picked there, else manager.json's
 	h.restoreConnectorSwitches(ctx)
 	h.restoreGitHubSource(ctx)
-	h.connectors.Start(ctx, h.connectorChanged, h.logf) // GitHub's old muted repositories move when the manager connects
+	h.connectors.Start(db.Background(ctx), h.connectorChanged, h.logf) // GitHub's old muted repositories move when the manager connects
 }
 
 // registerConnectors registers the connectors hub.json sets up.

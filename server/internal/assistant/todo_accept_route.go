@@ -108,6 +108,9 @@ func (s *Service) todoAcceptRoute() {
 		if errors.Is(err, errDecisionOption) {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
+		} else if errors.As(err, new(answerRecorded)) { // a blocked round takes only its recorded answer (#25534)
+			writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
+			return
 		}
 		if errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision) {
 			if recheckErr := s.requestAcceptanceRecheck(ctx, r.PathValue("id")); recheckErr != nil {
@@ -156,7 +159,7 @@ func (s *Service) todoAcceptRoute() {
 			// (apierr.Call): on this route the apps already installed (iOS, Android, older web pages) read any 409 as
 			// "this round is over" and lock the button, though nothing reached the agent. 423 Locked (the terminal is
 			// held by the dialog) is a failure to every one of them, which shows the hub's sentence and keeps the button.
-			writeNodeRefusal(w, err)
+			writeNodeRefusal(w, http.StatusLocked, err)
 			return
 		}
 		if err != nil { // another delivery failure: nothing typed or taken, the button works again
@@ -179,8 +182,7 @@ func (s *Service) todoAcceptRoute() {
 		reply := acceptRouteReply{OK: true}
 		if result.delivery == "blocked" && result.undelivered != nil {
 			body := apierr.CallStatusBody(w, http.StatusLocked, result.undelivered)
-			body["recorded"] = true
-			body["delivered"] = "pending"
+			body["recorded"], body["delivered"] = true, "none" // nothing typed; the answer kept (#25289)
 			apierr.WriteBody(w, http.StatusLocked, body)
 			return
 		}

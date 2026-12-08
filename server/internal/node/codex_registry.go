@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/identity"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,8 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -41,6 +41,9 @@ type codexRegistry struct {
 	lastRows          map[string]proto.Session // immutable last observations, reused when their home is inaccessible
 	listSeq, savedSeq uint64
 	config            proto.CodexConfig
+	blockedDirs       []string       // from the hub: patterns of CODEX_HOME directories kept out (codexdirs.go)
+	foundHomes        []string       // non-default homes observed in live codex processes, including blocked ones
+	liveHomeProcs     map[string]int // canonical home → running codex process count from latest scan
 	claudeIDs         map[string]bool
 	liveRollouts      map[string]string          // rollout id → what holds it open (codexHolder)
 	liveEndpoints     map[string]string          // rollout id → resolved shared endpoint when held by a --listen app-server
@@ -192,13 +195,14 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 	}
 	for _, home := range homes {
 		p := canonicalCodexHome(home, n.home)
-		if p != "" && !slices.Contains(r.config.Homes, p) {
+		if p != "" && !n.codexDirBlockedLocked(p) && !slices.Contains(r.config.Homes, p) {
 			r.config.Homes = append(r.config.Homes, p)
 		}
 	}
+	r.config.Homes = slices.DeleteFunc(r.config.Homes, func(h string) bool { return n.codexDirBlockedLocked(h) })
 	for _, s := range c.Servers {
 		s.Home = canonicalCodexHome(s.Home, n.home)
-		if s.ID == "" || s.Home == "" || s.Endpoint == "" {
+		if s.ID == "" || s.Home == "" || s.Endpoint == "" || n.codexDirBlockedLocked(s.Home) {
 			continue
 		}
 		i := slices.IndexFunc(r.config.Servers, func(v proto.CodexServer) bool { return v.ID == s.ID })
@@ -211,6 +215,7 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 			r.config.Homes = append(r.config.Homes, s.Home)
 		}
 	}
+	r.config.Servers = slices.DeleteFunc(r.config.Servers, func(s proto.CodexServer) bool { return n.codexDirBlockedLocked(s.Home) })
 	if r.config.Joined == nil {
 		r.config.Joined = map[string]string{}
 	}
@@ -321,6 +326,9 @@ func (n *Node) registerCanonicalCodex(home, thread, path string) string {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if n.codexDirBlockedLocked(home) {
+		return ""
+	}
 	id := codexSourceID(home, thread, r.config.LegacyHome)
 	old := r.threads[id]
 	if path == "" {
@@ -411,12 +419,21 @@ func (n *Node) discoverCodex() {
 	byPane := map[string]string{}
 	byPanePID := map[string]int{}
 	byPanePIDStart := map[string]string{}
+	liveHomeProcs := map[string]int{}
+	var scannedHomes []string
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
 		if home == "" {
+			continue
+		}
+		liveHomeProcs[home]++
+		if !slices.Contains(scannedHomes, home) {
+			scannedHomes = append(scannedHomes, home)
+		}
+		if n.codexDirBlocked(home) {
 			continue
 		}
 		var pane string
@@ -452,6 +469,12 @@ func (n *Node) discoverCodex() {
 	r.byPane = byPane
 	r.byPanePID = byPanePID
 	r.byPanePIDStart = byPanePIDStart
+	r.liveHomeProcs = liveHomeProcs
+	for _, h := range scannedHomes {
+		if !slices.Contains(r.foundHomes, h) {
+			r.foundHomes = append(r.foundHomes, h)
+		}
+	}
 	r.mu.Unlock()
 	claudeIDs := map[string]bool{}
 	for _, path := range n.globProjects("*", "*.jsonl") {
@@ -470,7 +493,7 @@ func (n *Node) discoverCodex() {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home != "" && p.endpoint == "stdio://" {
+		if home != "" && !n.codexDirBlocked(home) && p.endpoint == "stdio://" {
 			stdioHomes[home] = true
 		}
 	}
@@ -484,6 +507,9 @@ func (n *Node) discoverCodex() {
 				holder = codexHolderAppServer
 			}
 			home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
+			if n.codexDirBlocked(home) {
+				continue
+			}
 			sharedEndpoint := codexResolvedEndpoint(home, p.endpoint)
 			canQuit := p.endpoint == "" && runtime.GOOS != "windows" && p.hasTakeoverTerminal()
 			for _, path := range paths {
@@ -524,23 +550,25 @@ func (n *Node) discoverCodex() {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home == "" {
+		if home == "" || n.codexDirBlocked(home) {
 			continue
 		}
 		if p.desktop {
 			desktopHomes[home] = true
 		}
 		r.mu.Lock()
-		if !slices.Contains(r.config.Homes, home) {
-			r.config.Homes = append(r.config.Homes, home)
-			changed = true
-		}
-		if endpoint := codexResolvedEndpoint(home, p.endpoint); endpoint != "" {
-			sum := sha256.Sum256([]byte(home + "\x00" + endpoint))
-			id := "discovered-" + hex.EncodeToString(sum[:12])
-			if !slices.ContainsFunc(r.config.Servers, func(s proto.CodexServer) bool { return s.Home == home && s.Endpoint == endpoint }) {
-				r.config.Servers = append(r.config.Servers, proto.CodexServer{ID: id, Home: home, Endpoint: endpoint})
+		if !n.codexDirBlockedLocked(home) {
+			if !slices.Contains(r.config.Homes, home) {
+				r.config.Homes = append(r.config.Homes, home)
 				changed = true
+			}
+			if endpoint := codexResolvedEndpoint(home, p.endpoint); endpoint != "" {
+				sum := sha256.Sum256([]byte(home + "\x00" + endpoint))
+				id := "discovered-" + hex.EncodeToString(sum[:12])
+				if !slices.ContainsFunc(r.config.Servers, func(s proto.CodexServer) bool { return s.Home == home && s.Endpoint == endpoint }) {
+					r.config.Servers = append(r.config.Servers, proto.CodexServer{ID: id, Home: home, Endpoint: endpoint})
+					changed = true
+				}
 			}
 		}
 		r.mu.Unlock()
@@ -552,7 +580,7 @@ func (n *Node) discoverCodex() {
 	// Existing official control sockets are discoverable without starting a daemon.
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
-		if !n.codexHomeReadable(home, deadline) {
+		if n.codexDirBlocked(home) || !n.codexHomeReadable(home, deadline) {
 			continue
 		}
 		if codexDaemonSocketGone(home) != nil {
@@ -605,15 +633,17 @@ func (n *Node) runCodex(ctx context.Context) {
 			n.pruneCodexHooks(scanAt)
 		}
 		cfg := n.codexInventory()
-		if !slices.Equal(hookHomes, cfg.Homes) {
-			n.ensureCodexHooks(cfg.Homes)
-			hookHomes = cfg.Homes
+		activeHomes := slices.DeleteFunc(slices.Clone(cfg.Homes), func(h string) bool { return n.codexDirBlocked(h) })
+		if !slices.Equal(hookHomes, activeHomes) {
+			n.ensureCodexHooks(activeHomes)
+			hookHomes = activeHomes
 		}
 		deadline := time.Now().Add(n.codexHomeListBudget())
-		for _, home := range cfg.Homes {
+		for _, home := range activeHomes {
 			n.indexCodexHome(home, deadline)
 		}
-		n.attachCodexServers(ctx, cfg.Servers) // but not to the ones a runtime claims (codex_instance_claims.go)
+		activeServers := slices.DeleteFunc(slices.Clone(cfg.Servers), func(s proto.CodexServer) bool { return n.codexDirBlocked(s.Home) })
+		n.attachCodexServers(ctx, activeServers) // but not to the ones a runtime claims (codex_instance_claims.go)
 		select {
 		case <-ctx.Done():
 			n.codices.mu.Lock()
@@ -751,12 +781,16 @@ type codexListPass struct {
 	rolloutSnapshots map[string]*rolloutSnapshot // completed rollouts pinned during a home index scan or cache contention
 	index            *codexHomeIndex
 	liveRows         map[string]proto.Session // healthy live Codex pane rows observed on this pass, for stall fallback
-	real             map[string]string        // directory → realPath
-	stats            map[string]codexStat     // rollout path → os.Stat
-	desktop          map[string]bool          // Codex home → codexDesktopBusAvailable
-	desktopQueue     map[string]string        // Codex home → queue CLI, including a missing route
-	desktopRun       map[string]bool          // Codex home → desktop App process or bus running
-	persona          *ownPersona              // ownPersonaOf, once asked (#22961)
+	real             map[string]string        // path → realPath
+	links            map[string]listPathLinks
+	evalPath         func(string) (string, error)
+	stats            map[string]codexStat // exact path → os.Stat, including errors
+	statPath         func(string) (os.FileInfo, error)
+	desktop          map[string]bool   // Codex home → codexDesktopBusAvailable
+	desktopQueue     map[string]string // Codex home → queue CLI, including a missing route
+	desktopRun       map[string]bool   // Codex home → desktop App process or bus running
+	persona          *ownPersona       // ownPersonaOf, once asked (#22961)
+	guests           *guestDirMemo
 	// runtimes is the runtime session each Codex thread is listed as (thread → session, runtimecodex.go): the list
 	// has that session's row, so the thread's own is left out and its subagents hang off the session.
 	runtimes map[string]codexClaim
@@ -870,22 +904,43 @@ type codexStat struct {
 	err  error
 }
 
+type listPathLinks struct {
+	real string
+	err  error
+}
+
 func newCodexListPass() *codexListPass {
-	return &codexListPass{real: map[string]string{}, stats: map[string]codexStat{}, desktop: map[string]bool{},
+	return &codexListPass{real: map[string]string{}, stats: map[string]codexStat{}, evalPath: filepath.EvalSymlinks, statPath: os.Stat, desktop: map[string]bool{},
 		desktopRun: map[string]bool{}, paginated: map[string]map[string]codexAppThread{}, apps: map[string]*codexAppState{},
 		looks: map[string]*missLook{}, desktopQueue: map[string]string{}, titles: map[string]*threadTitleSnapshot{}}
 }
 
-func (p *codexListPass) realPath(dir string) string {
+func (p *codexListPass) realPath(path string) string {
 	if p == nil {
-		return realPath(dir)
+		return realPath(path)
 	}
-	real, ok := p.real[dir]
+	real, ok := p.real[path]
 	if !ok {
-		real = realPath(dir)
-		p.real[dir] = real
+		real = realPathIn(path, p)
+		p.real[path] = real
 	}
 	return real
+}
+
+// Share the filesystem result without sharing the callers' different fallbacks for missing paths.
+func (p *codexListPass) evalSymlinks(path string) (string, error) {
+	if p == nil {
+		return filepath.EvalSymlinks(path)
+	}
+	links, ok := p.links[path]
+	if !ok {
+		links.real, links.err = p.evalPath(path)
+		if p.links == nil {
+			p.links = make(map[string]listPathLinks)
+		}
+		p.links[path] = links
+	}
+	return links.real, links.err
 }
 
 func (p *codexListPass) stat(path string) (os.FileInfo, error) {
@@ -894,7 +949,7 @@ func (p *codexListPass) stat(path string) (os.FileInfo, error) {
 	}
 	st, ok := p.stats[path]
 	if !ok {
-		st.info, st.err = os.Stat(path)
+		st.info, st.err = p.statPath(path)
 		p.stats[path] = st
 	}
 	return st.info, st.err
@@ -1005,7 +1060,7 @@ func (p *codexListPass) missLook(home string) *missLook {
 		}
 	}
 	if look == nil || time.Since(look.at) > time.Second || relisted {
-		look = newMissLookIn(home, p)
+		look = newMissLookIn(home, p, look != nil)
 		p.looks[home] = look
 	}
 	return look
@@ -1046,10 +1101,21 @@ func (p *codexListPass) ownPersona(n *Node) ownPersona {
 		return n.ownPersonaOf()
 	}
 	if p.persona == nil {
-		o := n.ownPersonaOf()
+		homeReal := n.listHomeAlias.resolve(n.home, time.Now(), realHome)
+		o := ownPersonaWithHome(n.home, homeReal, p, n.dir, identity.DataDir(n.home))
 		p.persona = &o
 	}
 	return *p.persona
+}
+
+func (p *codexListPass) guestDirs() *guestDirMemo {
+	if p == nil {
+		return nil
+	}
+	if p.guests == nil {
+		p.guests = &guestDirMemo{pass: p, seen: map[guestDirKey]bool{}, roots: map[string][][]string{}}
+	}
+	return p.guests
 }
 
 func (n *Node) lastCodexRow(id string) (proto.Session, bool) {
@@ -1081,6 +1147,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	cfg := n.codexInventory()
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
+		if n.codexDirBlocked(home) {
+			continue
+		}
 		if ok, _, failure := n.codexListHomeStatus(home, deadline, pass); !ok {
 			pass.markHomeUnavailable(home, failure)
 		}
@@ -1128,6 +1197,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	}
 	suppressed := map[string]bool{}
 	for id, src := range sources {
+		if n.codexDirBlocked(src.home) {
+			continue
+		}
 		if pass.homeUnavailable(src.home) {
 			emitUnavailable(id, src)
 			continue // decorating it from the filesystem would wait on the same home
