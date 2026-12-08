@@ -143,6 +143,8 @@ func (r Instance) WorkspaceOrigin() repository.WorkspaceOrigin {
 type CleanupResult struct {
 	Removed       bool     `json:"removed"`
 	RetainedPaths []string `json:"retained_paths"`
+	// ReleasedBytes is measured only for paths actually removed. Nil means unavailable.
+	ReleasedBytes *int64 `json:"released_bytes,omitempty"`
 }
 
 // Launch is the Node receipt for the one session using a backend workspace.
@@ -169,6 +171,11 @@ type Record struct {
 	Error               *Problem             `json:"error,omitempty"`
 	Cleanup             *CleanupResult       `json:"cleanup,omitempty"`
 	Uses                []string             `json:"uses"`
+	ReclaimClaim        *ReclaimClaim        `json:"reclaim_claim,omitempty"`   // Manager only
+	ReclaimAttempt      int64                `json:"reclaim_attempt,omitempty"` // Node acknowledgement
+	ReclaimError        *Problem             `json:"reclaim_error,omitempty"`
+	DeliveryMerges      []MergeProof         `json:"delivery_merges,omitempty"` // Manager only
+	MergeProbes         []string             `json:"merge_probes,omitempty"`    // Manager only
 	// MirrorSyncResults are observations for this prepare RPC. They do not
 	// become part of the Node receipt or the Manager's workspace ledger.
 	MirrorSyncResults []repository.MirrorInfo `json:"mirror_sync_results,omitempty"`
@@ -195,7 +202,8 @@ type Request struct {
 	InlineMirrorRefresh bool `json:"inline_mirror_refresh,omitempty"`
 	// Cache-only repositories must resolve and seed from their local mirror,
 	// without a fetch or direct fallback to the upstream repository.
-	MirrorCacheOnlyRepos []string `json:"mirror_cache_only_repos,omitempty"`
+	MirrorCacheOnlyRepos []string        `json:"mirror_cache_only_repos,omitempty"`
+	Reclaim              *ReclaimRequest `json:"reclaim,omitempty"`
 }
 
 // PrepareTimeout preserves the workspace budget for pre-ensured mirror hints.
@@ -287,7 +295,14 @@ func ValidateReady(r Record) error {
 // its plan. A partial cleanup receipt can account for an already removed path.
 // Any instance still present must satisfy the same checks as a ready checkout.
 func ValidateCleanup(r Record) error {
-	return validateInstances(r, r.Cleanup != nil && !r.Cleanup.Removed)
+	if r.Cleanup != nil && r.Cleanup.Removed {
+		for _, repo := range r.Repositories {
+			if !repo.Removed {
+				return Failure("result_mismatch", "cleanup", r.OperationID, repo.RepoID, repo.Path)
+			}
+		}
+	}
+	return validateInstances(r, r.Cleanup != nil)
 }
 
 func validateInstances(r Record, allowRemoved bool) error {
