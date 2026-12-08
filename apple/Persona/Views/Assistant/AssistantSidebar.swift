@@ -909,7 +909,8 @@ struct AssistantSidebar: View {
     @ViewBuilder private var whole: some View {
         let out = drawer?.isOut ?? true
         let all = shownConversations
-        let archived = shownArchived
+        // The Tab Bar layout's drawer has no Archived row (#25970): it does not read every session for a count it never shows.
+        let archived = tabDrawer ? 0 : shownArchived
         VStack(spacing: 0) {
             topBar
                 .padding(.horizontal, Theme.Space.xl)
@@ -1975,10 +1976,15 @@ extension AssistantSidebar {
         if !recent.isEmpty {
             recentHeading(recent)
         }
-        // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970); the other
-        // layouts keep their All Chats row.
-        if tabDrawer { viewAllChatsRow } else { allChatsRow }
-        archivedRow(archived)
+        // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
+        // archived ones are All Chats' Archived filter there, as on the web; the other layouts keep their All Chats row
+        // and their Archived row.
+        if tabDrawer {
+            viewAllChatsRow
+        } else {
+            allChatsRow
+            archivedRow(archived)
+        }
     }
 
     /// View All Chats under the chats, in the Tab Bar layout's drawer (#25970, the owner: as the web's sidebar ends
