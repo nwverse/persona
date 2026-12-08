@@ -36,6 +36,7 @@ import {
   isListPreservingShareError,
   isMissingShareEndpointError,
   isPreCommitShareRefusal,
+  isPreviewRecoverableShareCode,
   isSafeShareLink,
   isWideningShareEdit,
   mapShareHttpCode,
@@ -286,6 +287,7 @@ export struct AgentSharingSheet {
   }
 
   private resetFormForCreate(): void {
+    this.errorCode = '';
     this.preview = undefined;
     this.freshPreviewRequired = false;
     this.previewSheetOpen = false;
@@ -414,6 +416,7 @@ export struct AgentSharingSheet {
   private canSaveEditedNow(): boolean {
     if (this.busy || !this.editingShare) return false;
     if (!this.hasPendingEditChanges()) return false;
+    if (this.freshPreviewRequired && !this.preview) return false;
     if (this.preview && !this.preview.can_create) return false;
     if (this.isEditingWidening()) {
       if (this.editingDetail && !this.editingDetail.can_widen) return false;
@@ -618,6 +621,7 @@ export struct AgentSharingSheet {
     this.showTools = item.show_tools;
     this.openAt = effectiveShareOpenAt(item);
     this.httpRiskAck = false;
+    this.freshPreviewRequired = false;
     this.preview = undefined;
     this.errorCode = '';
     this.phase = 'edit';
@@ -739,13 +743,21 @@ export struct AgentSharingSheet {
       this.shares = this.shares.map((item: ShareMetadata) => item.share_id === updated.share_id ? updated : item);
       this.editingShare = undefined;
       this.editingDetail = undefined;
+      this.freshPreviewRequired = false;
       this.previewSheetOpen = false;
       this.phase = 'list';
       Haptics.success();
       toastCenter.success(tr('share_saved_toast'));
     } catch (err) {
       Haptics.error();
-      this.errorCode = mapShareHttpCode(err as Object, this.isAssistantMode());
+      const errObj = err as Object;
+      this.errorCode = mapShareHttpCode(errObj, this.isAssistantMode());
+      if (isPreCommitShareRefusal(errObj, this.isAssistantMode())) {
+        this.freshPreviewRequired = true;
+        this.preview = undefined;
+        this.httpRiskAck = false;
+        this.previewSheetOpen = false;
+      }
     } finally {
       this.busy = false;
     }
@@ -924,8 +936,15 @@ export struct AgentSharingSheet {
     return 'neutral';
   }
 
-  private togglePickedMessage(messageId: string): void {
+  private invalidateSanitizedPreview(): void {
+    if (this.preview !== undefined) {
+      this.freshPreviewRequired = true;
+    }
     this.preview = undefined;
+  }
+
+  private togglePickedMessage(messageId: string): void {
+    this.invalidateSanitizedPreview();
     if (this.pickedMessageIds.includes(messageId)) {
       this.pickedMessageIds = this.pickedMessageIds.filter((id: string) => id !== messageId);
     } else {
@@ -934,6 +953,7 @@ export struct AgentSharingSheet {
   }
 
   private toggleEditRemoveMessage(messageId: string): void {
+    this.invalidateSanitizedPreview();
     if (this.editingRemovedIds.includes(messageId)) {
       this.editingRemovedIds = this.editingRemovedIds.filter((id: string) => id !== messageId);
     } else {
@@ -1185,7 +1205,7 @@ export struct AgentSharingSheet {
           .onClick(() => {
             if (this.selectionMode === 'from') {
               this.fromMessageId = m.message_id;
-              this.preview = undefined;
+              this.invalidateSanitizedPreview();
             } else {
               this.togglePickedMessage(m.message_id);
             }
@@ -1223,7 +1243,7 @@ export struct AgentSharingSheet {
             .fontColor(this.selectionMode === mode ? Colors.onAction : Colors.ink)
             .onClick(() => {
               this.selectionMode = mode;
-              this.preview = undefined;
+              this.invalidateSanitizedPreview();
             })
             .id('agent_share.mode.' + mode)
         }, (mode: ShareSelectionMode) => mode)
@@ -1401,7 +1421,7 @@ export struct AgentSharingSheet {
                 .width('100%')
                 .backgroundColor(Colors.control)
                 .fontColor(Colors.ink)
-                .onClick(() => { this.createdUrl = ''; this.phase = 'list'; })
+                .onClick(() => { this.createdUrl = ''; this.errorCode = ''; this.phase = 'list'; })
                 .id('agent_share.created_done')
             }
             .width('100%')
@@ -1480,7 +1500,7 @@ export struct AgentSharingSheet {
               .padding(Tokens.spaceM)
               .backgroundColor(Colors.dangerWash)
               .borderRadius(Tokens.radiusControl)
-            } else if (this.guidance().blocking) {
+            } else if (this.guidance().kind !== 'none') {
               this.guidanceCard(this.guidance())
             }
 
@@ -1576,7 +1596,7 @@ export struct AgentSharingSheet {
                     .layoutWeight(1)
                     .backgroundColor(this.lifetimeDays === days ? Colors.action : Colors.control)
                     .fontColor(this.lifetimeDays === days ? Colors.onAction : Colors.ink)
-                    .onClick(() => { this.lifetimeDays = days; this.preview = undefined; })
+                    .onClick(() => { this.lifetimeDays = days; this.invalidateSanitizedPreview(); })
                     .id('agent_share.days.' + String(days))
                 }, (days: ShareLifetimeDays) => String(days))
               }.width('100%')
@@ -1592,7 +1612,7 @@ export struct AgentSharingSheet {
                     .fontColor(Colors.ink)
                     .layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.includeFuture })
-                    .onChange((v: boolean) => { this.includeFuture = v; this.preview = undefined; })
+                    .onChange((v: boolean) => { this.includeFuture = v; this.invalidateSanitizedPreview(); })
                     .id('agent_share.include_future')
                 }.width('100%').constraintSize({ minHeight: Tokens.touch })
               }
@@ -1605,7 +1625,7 @@ export struct AgentSharingSheet {
                     .fontColor(Colors.ink)
                     .layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.showTools })
-                    .onChange((v: boolean) => { this.showTools = v; this.preview = undefined; })
+                    .onChange((v: boolean) => { this.showTools = v; this.invalidateSanitizedPreview(); })
                     .id('agent_share.show_tools')
                 }.width('100%').constraintSize({ minHeight: Tokens.touch })
               }
@@ -1625,11 +1645,14 @@ export struct AgentSharingSheet {
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .backgroundColor(Colors.control)
                 .fontColor(Colors.ink)
-                .onClick(() => { this.phase = 'list'; })
+                .onClick(() => { this.errorCode = ''; this.phase = 'list'; })
                 .id('agent_share.back_to_list')
             }
           } else if (this.phase === 'edit' && this.editingShare) {
             Column({ space: Tokens.spaceM }) {
+              if (this.guidance().kind !== 'none' && (this.errorCode || this.guidance().blocking)) {
+                this.guidanceCard(this.guidance())
+              }
               Column({ space: Tokens.spaceS }) {
                 Row({ space: Tokens.spaceS }) {
                   Text(tr('share_item_messages').replace('{count}', String(this.editingShare.selection.count)))
@@ -1676,7 +1699,7 @@ export struct AgentSharingSheet {
                       .fontColor(Colors.ink)
                       .layoutWeight(1)
                     Toggle({ type: ToggleType.Switch, isOn: this.includeFuture })
-                      .onChange((v: boolean) => { this.includeFuture = v; this.preview = undefined; })
+                      .onChange((v: boolean) => { this.includeFuture = v; this.invalidateSanitizedPreview(); })
                       .id('agent_share.edit.include_future')
                   }.width('100%').constraintSize({ minHeight: Tokens.touch })
                 }
@@ -1689,7 +1712,7 @@ export struct AgentSharingSheet {
                       .fontColor(Colors.ink)
                       .layoutWeight(1)
                     Toggle({ type: ToggleType.Switch, isOn: this.showTools })
-                      .onChange((v: boolean) => { this.showTools = v; this.preview = undefined; })
+                      .onChange((v: boolean) => { this.showTools = v; this.invalidateSanitizedPreview(); })
                       .id('agent_share.edit.show_tools')
                   }.width('100%').constraintSize({ minHeight: Tokens.touch })
                 }
@@ -1719,7 +1742,7 @@ export struct AgentSharingSheet {
                     .fontColor(Colors.ink)
                     .onClick(() => {
                       this.editingReplacingSelection = false;
-                      this.preview = undefined;
+                      this.invalidateSanitizedPreview();
                     })
                     .id('agent_share.edit.cancel_replace')
                 }
@@ -1800,7 +1823,7 @@ export struct AgentSharingSheet {
                   .onClick(() => {
                     this.editingRemovedIds = [];
                     this.editingReplacingSelection = true;
-                    this.preview = undefined;
+                    this.invalidateSanitizedPreview();
                   })
                   .id('agent_share.edit.replace')
               }
@@ -1819,7 +1842,7 @@ export struct AgentSharingSheet {
               }
             }
           } else {
-            if (this.guidance().blocking) {
+            if (this.guidance().kind !== 'none' && (this.guidance().blocking || !!this.errorCode)) {
               this.guidanceCard(this.guidance())
             }
             if (!this.guidance().blocking || this.shares.length > 0 || isListPreservingShareError(this.errorCode)) {
@@ -1906,7 +1929,7 @@ export struct AgentSharingSheet {
       .width('100%')
       .layoutWeight(1)
 
-      if (this.phase === 'form' && this.catalog && (!this.guidance().blocking || this.freshPreviewRequired)) {
+      if (this.phase === 'form' && this.catalog && (!this.guidance().blocking || this.freshPreviewRequired || isPreviewRecoverableShareCode(this.errorCode))) {
         Divider().strokeWidth(Tokens.divider).color(Colors.divider)
         Row({ space: Tokens.spaceS }) {
           Button(tr('share_preview_action'), { type: ButtonType.Capsule })

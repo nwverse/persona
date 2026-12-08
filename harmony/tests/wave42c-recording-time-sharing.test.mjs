@@ -186,6 +186,9 @@ test('Wave42C Area 1: RecordingArtifacts parses typed minutes_fail_reason, earli
   assert.match(kwpSrc, /id\('knowledge\.minutes\.materials_truncated'\)/);
   assert.match(kwpSrc, /recording_minutes_regenerate/);
   assert.match(kwpSrc, /if \(!this\.isRecordingTrimmed\(detail\.value\)\)/);
+  assert.match(kwpSrc, /if \(this\.hasAnyMinutesContent\(detail\.value\)\)/);
+  assert.match(kwpSrc, /minutesMaterialsTrimmedNote\(this\.minutesParsed\(detail\.value\)\.materialsTruncated\)/);
+  assert.match(kwpSrc, /minutesState\(\) !== 'pending'/);
   assert.match(kwpSrc, /localDate\([\s\S]*isMeaningfulTime/);
   const krvSrc = readEts('components/KnowledgeRecordingView.ets');
   assert.match(krvSrc, /formatRecordingTitleOrTime/);
@@ -276,10 +279,19 @@ test('Wave42C Area 2: TimeRule & PhoneDate enforce 2020 meaningful-time floor an
   assert.equal(wpArt.expiresAt, futureExpiry);
   assert.equal(webPublish.parseWebPublishArtifact({ artifact_id: 'a2', expires_at: '2001-01-01T00:00:00Z' }).expiresAt, '');
 
-  // UI integration checks: Inbox rowTime uses TimeRule formatWhen (not HH:MM), chain keeps clock time, BranchHistory formats timestamps
+  // UI integration checks: Inbox rowTime uses TimeRule formatWhen (not HH:MM), Done subheading allows cross-year, ExtensionView & owned callers use 5.8 Time Rule
   const inboxPageSrc = readEts('components/InboxWorkspacePage.ets');
   assert.match(inboxPageSrc, /rowTime\([\s\S]*formatWhen\(/);
   assert.match(inboxPageSrc, /chainStepTime\([\s\S]*formatClockTimeIfMeaningful/);
+  assert.match(inboxPageSrc, /formatWhenDate\([^\n]+undefined,\s*this\.inboxLocale\(\)\)/);
+  const extViewSrc = readEts('components/ExtensionView.ets');
+  assert.match(extViewSrc, /formatCodeCommentTime\(Wire\.text\(comment,\s*'at'\)/);
+  const kwpTimeSrc = readEts('components/KnowledgeWorkspacePage.ets');
+  assert.doesNotMatch(kwpTimeSrc, /relativeActivityDate/);
+  assert.match(kwpTimeSrc, /phoneWhenText\(/);
+  const indexTimeSrc = readEts('pages/Index.ets');
+  assert.doesNotMatch(indexTimeSrc, /relativeActivityDate/);
+  assert.match(indexTimeSrc, /phoneWhenText\(/);
   const branchSrc = readEts('components/BranchHistoryViews.ets');
   assert.match(branchSrc, /formatBranchTimestamp\(entry\.created_at\)/);
   assert.match(branchSrc, /formatBranchTimestamp\(tail\.created_at\)/);
@@ -353,12 +365,34 @@ test('Wave42C Area 3: InboxWorkspace supports custom source_label filtering, /ap
     assert.equal(ws.labelDisplayName('weekly_digest'), 'Weekly Digest');
     assert.equal(ws.sourceName('label:standup_only'), 'Standup Notes');
 
-    ws.sourceFilter = 'label:weekly_digest';
+    ws.setSourceFilter('label:weekly_digest');
     assert.deepEqual(ws.filteredItems.map((r) => r.id), ['i1']);
+    assert.deepEqual(ws.clearableTargetsForTier('action').map((t) => t.id), ['i1']);
 
     await ws.loadOlderDone();
     const doneReq = requestedPaths.find((p) => p.startsWith('/api/v1/inbox/done?'));
     assert.ok(doneReq && doneReq.includes('source_label=weekly_digest'), `Expected source_label query on done fetch, got ${doneReq}`);
+
+    // Switching sourceFilter resets Done cursor state cleanly
+    ws.doneItems = [ResourceRow.from({ id: 'd-old', done_at: '2026-12-08T01:00:00Z' }, 'inbox')];
+    ws.historyEnded = true;
+    ws.setSourceFilter('mail');
+    assert.equal(ws.historyEnded, false);
+    assert.equal(ws.doneItems.length, 0);
+
+    // 24h folded noise review window inside listView projection (#25965 / #26002)
+    ws.setSourceFilter('all');
+    ws.statusFilter = 'noise';
+    const projNow = new Date('2026-12-08T12:00:00Z');
+    ws.items = [
+      ResourceRow.from({ id: 'noise-recent', source: 'mail', title: 'Recent', tier: 'noise', updated_at: new Date(projNow.getTime() - 20 * 3600_000).toISOString() }, 'inbox'),
+      ResourceRow.from({ id: 'noise-stale', source: 'mail', title: 'Stale', tier: 'noise', updated_at: new Date(projNow.getTime() - 30 * 3600_000).toISOString() }, 'inbox'),
+      ResourceRow.from({ id: 'noise-suggest', source: 'mail', title: 'Suggested', tier: 'noise', updated_at: new Date(projNow.getTime() - 30 * 3600_000).toISOString(), suggestion: { kind: 'todo' } }, 'inbox')
+    ];
+    assert.deepEqual(
+      ws.listView('', () => '', false, projNow).sections.flatMap((s) => s.rows.map((r) => r.id)),
+      ['noise-recent', 'noise-suggest']
+    );
   } finally {
     delete globalThis.__w42cRequest;
   }
@@ -379,6 +413,8 @@ test('Wave42C Area 3: InboxWorkspace supports custom source_label filtering, /ap
   const inboxPageSrc = readEts('components/InboxWorkspacePage.ets');
   assert.match(inboxPageSrc, /inboxDisplaySourceLabel/);
   assert.match(inboxPageSrc, /this\.workspace\.labelFilterOptions/);
+  assert.match(inboxPageSrc, /applySourceFilter\(/);
+  assert.match(inboxPageSrc, /clearableTargetsForTier\(tier\)/);
 });
 
 // ============================================================================
@@ -446,10 +482,21 @@ test('Wave42C Area 4: AgentSharing enforces exact refusal status checks, fresh p
     true
   );
 
-  // Sheet wiring keeps list visible on share_link_unrecoverable and clears stale preview/ack on pre-commit refusal
+  assert.equal(agentSharing.isPreCommitShareRefusal({ code: 'preview_required', status: 409 }, false), true);
+  assert.equal(agentSharing.isPreviewRecoverableShareCode('preview_required'), true);
+  const prevReqGuidance = agentSharing.resolveShareGuidance('preview_required', false, false);
+  assert.equal(prevReqGuidance.kind, 'preview_required');
+  assert.equal(prevReqGuidance.blocking, false);
+
+  // Sheet wiring keeps list visible on share_link_unrecoverable, resets errorCode on New link, invalidates on mutations, handles preview_required & edit refusals
   const sheetSrc = readEts('components/AgentSharingSheet.ets');
   assert.match(sheetSrc, /isPreCommitShareRefusal\(/);
+  assert.match(sheetSrc, /isPreviewRecoverableShareCode\(/);
   assert.match(sheetSrc, /this\.freshPreviewRequired = true/);
+  assert.match(sheetSrc, /invalidateSanitizedPreview\(\)/);
+  assert.match(sheetSrc, /resetFormForCreate\(\): void \{\s*this\.errorCode = ''/);
+  assert.match(sheetSrc, /canSaveEditedNow\(\)[\s\S]*this\.freshPreviewRequired && !this\.preview/);
+  assert.match(sheetSrc, /saveEditedShare\([\s\S]*isPreCommitShareRefusal/);
   assert.match(sheetSrc, /canSubmitShareCreate\(/);
   assert.match(sheetSrc, /isListPreservingShareError\(this\.errorCode\)/);
   assert.match(sheetSrc, /this\.shares\.length > 0 \|\| isListPreservingShareError/);
@@ -497,21 +544,37 @@ test('Wave42C Area 5: AssistantStripSwipe, ShellRouteState, PhoneNavigation & In
   assert.equal(stripSwipe.doesStripMoreCoverPages(midDrag), false);
   assert.ok(Math.abs((stripSwipe.stripMoreOffsetVp(midDrag, 400) ?? 0) - 240) < 0.01);
 
-  // PhoneNavigation intent in tabs vs separate modes
+  // PhoneNavigation intent: Agents <-> Assistant <-> More alignment in tabs + Harmony merged/separate More overlay without toggling left drawer
+  assert.equal(phoneNav.phonePanIntent(1, true, false, 200, 200, 390, 840, -18, 0, { navigationMode: 'tabs', moreShown: false }), 'persona');
+  assert.equal(phoneNav.phonePanIntent(1, true, false, 200, 200, 390, 840, 18, 0, { navigationMode: 'tabs', moreShown: false }), '');
+  assert.equal(phoneNav.phonePanIntent(0, true, false, 200, 200, 390, 840, 18, 0, { navigationMode: 'tabs', moreShown: false }), 'agents');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'tabs', moreShown: false }), 'more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, 18, 0, { navigationMode: 'tabs', moreShown: true }), 'leave_more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'tabs', moreShown: true }), '');
-  // Separate layout untouched
+  // Harmony live merged & separate More swipe + legacy 9-arg untouched
+  assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'merged', moreShown: false, moreEnabled: true }), 'more');
+  assert.equal(phoneNav.phonePanIntent(1, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'separate', moreShown: false, moreEnabled: true }), 'more');
+  assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, 18, 0, { navigationMode: 'merged', moreShown: true, moreEnabled: true }), 'leave_more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0), 'agents');
 
-  // #25900: Bottom bar room stays reserved across pushed destinations (atRoot=false) & drawer open, yielded only on keyboard
-  assert.equal(routeState.shouldKeepPhoneBarRoom('tabs', 0), true);
-  assert.equal(routeState.computePhoneBottomBarRoomVp('tabs', 0), 52);
-  assert.equal(routeState.computePhoneBottomBarRoomVp('tabs', 320), 0);
-  assert.equal(routeState.computePhoneBottomBarRoomVp('separate', 0), 0);
-  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, false, false, false), false);
-  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, true, false, true), false);
-  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, true, false, false), true);
+  // Overlay slide math & judgePhonePan child horizontal yield helpers
+  assert.equal(stripSwipe.computeMoreOverlayFraction('more', false, -195, 390), 0.5);
+  assert.equal(stripSwipe.computeMoreOverlayTranslateX(0, 390), 390);
+  assert.equal(stripSwipe.computeMoreOverlayTranslateX(1, 390), 0);
+  assert.equal(stripSwipe.shouldYieldPhonePanToChild(true, 'recording.slider', false, true, true, -24, 150), true);
+  assert.equal(stripSwipe.shouldYieldPhonePanToChild(true, 'recording.slider', false, true, true, 24, 12), false);
+
+  // #25900: Bottom bar room reserved ONLY when bottom bar is actually rendered (0 on merged/separate or unrendered tabs)
+  assert.equal(routeState.shouldKeepPhoneBarRoom('tabs', 0, true), true);
+  assert.equal(routeState.computePhoneBottomBarRoomVp('tabs', 0, true), 52);
+  assert.equal(routeState.computePhoneBottomBarRoomVp('tabs', 0, false), 0);
+  assert.equal(routeState.computePhoneBottomBarRoomVp('tabs', 320, true), 0);
+  assert.equal(routeState.computePhoneBottomBarRoomVp('separate', 0, false), 0);
+  assert.equal(routeState.computePhoneBottomBarRoomVp('merged', 0, true), 0);
+  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, false, false, false, true), false);
+  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, true, false, true, true), false);
+  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, true, false, false, true), true);
+  assert.equal(routeState.isPhoneBottomBarVisible('tabs', 0, true, false, false, false), false);
   assert.equal(routeState.computeToastBottomOffsetVp(0, 28), 102);
   assert.equal(routeState.computeToastBottomOffsetVp(0, 28, 52), 154);
 
@@ -522,6 +585,8 @@ test('Wave42C Area 5: AssistantStripSwipe, ShellRouteState, PhoneNavigation & In
   assert.match(indexSrc, /computePhoneBottomBarRoomVp/);
   assert.match(indexSrc, /\.padding\(\{\s*bottom:\s*this\.phoneBottomBarRoom\(\)\s*\}\)/);
   assert.match(indexSrc, /navigationMode:\s*this\.look\.phoneNavigation/);
+  assert.match(indexSrc, /PhoneMoreOverlay/);
+  assert.match(indexSrc, /shouldYieldPhonePanToChild/);
 });
 
 // ============================================================================
@@ -554,6 +619,7 @@ test('Wave42C Hygiene: 4-locale wave42c_recording_time_sharing.json parity, zero
     'core/RecordingArtifacts.ts',
     'core/TimeRule.ts',
     'core/PhoneDate.ts',
+    'core/InboxActions.ts',
     'core/BotmuxPresentation.ts',
     'core/ExtensionReviewPayload.ts',
     'core/AgentSharing.ts',
@@ -569,7 +635,9 @@ test('Wave42C Hygiene: 4-locale wave42c_recording_time_sharing.json parity, zero
     'components/InboxWorkspacePage.ets',
     'components/BotmuxMessagesView.ets',
     'components/BranchHistoryViews.ets',
+    'components/ExtensionView.ets',
     'components/AgentSharingSheet.ets',
+    'components/PhoneMoreOverlay.ets',
     'pages/Index.ets'
   ];
   for (const rel of ownedFiles) {

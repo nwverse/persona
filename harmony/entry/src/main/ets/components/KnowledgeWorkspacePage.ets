@@ -1,4 +1,4 @@
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import { isMeaningfulTime } from '../core/TimeRule';
 import { MinutesWaitResult, resolveMinutesWait } from '../core/MinutesWait';
 import { isKnownDebateStatus, MinutesDebateItem, MinutesDebatePosition, parseMinutesDebates } from '../core/MinutesDebates';
@@ -122,8 +122,8 @@ struct KnowledgeLibraryRow {
   @Computed get entry(): KnowledgeListEntry { return new KnowledgeListEntry(this.row); }
 
   private dateLabel(): string {
-    return relativeActivityDate(Date.parse(this.entry.updated),Date.now(),this.language==='default' ? i18n.System.getSystemLanguage() : this.language,
-      tr('agent_time_just_now'),tr('kb_minutes_ago'),tr('kb_yesterday'));
+    const locale = this.language === 'default' ? i18n.System.getSystemLanguage() : this.language;
+    return phoneWhenText(this.entry.updated, Date.now(), locale);
   }
   private textWidth(label:string,points:number,bold:boolean):number {
     const ctx=this.getUIContext(), scale=Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(points));
@@ -2402,7 +2402,7 @@ export struct KnowledgeWorkspacePage {
   private hasAnyMinutesContent(detail: Record<string, Object>): boolean {
     const minutes = Wire.object(detail, 'minutes');
     const parsed = this.minutesParsed(detail);
-    return !!(Wire.text(minutes, 'markdown') || this.hasStructuredMinutesCards(parsed) || Wire.rows(minutes, 'actions').length > 0);
+    return !!(Wire.text(minutes, 'markdown') || this.hasStructuredMinutesCards(parsed) || this.minutesDebates(detail).length > 0 || Wire.rows(minutes, 'actions').length > 0);
   }
 
   private isRecordingTrimmed(detail: Record<string, Object>): boolean {
@@ -3761,7 +3761,7 @@ export struct KnowledgeWorkspacePage {
 
   @Builder recordingSection(detail: Binding<Record<string, Object>>) {
     Column({ space: Tokens.spaceM }) {
-      if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
+      if (this.hasAnyMinutesContent(detail.value)) {
         Row({ space: Tokens.spaceS }) {
           PersonaSectionLabel({ text: tr('knowledge_minutes') })
             .layoutWeight(1)
@@ -3802,30 +3802,31 @@ export struct KnowledgeWorkspacePage {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        this.minutesFailureBanner(detail.value, true)
+        this.minutesFailureBanner(detail.value, this.hasAnyMinutesContent(detail.value))
         if (this.minutesParsed(detail.value).overview) {
           this.minutesOverviewCard(this.minutesParsed(detail.value))
           this.minutesDebatesSection(detail.value)
-        } else if (this.hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
-          this.minutesMaterialsTrimmedNote(this.minutesParsed(detail.value).materialsTruncated)
-          this.minutesStructuredItemList(tr('recording_minutes_points'), this.minutesParsed(detail.value).points, this.minutesParsed(detail.value), 'points')
-          this.minutesStructuredItemList(tr('recording_minutes_decisions'), this.minutesParsed(detail.value).decisions, this.minutesParsed(detail.value), 'decisions')
-          this.minutesDebatesSection(detail.value)
         } else {
-          if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
-            Column({ space: Tokens.spaceS }) {
-              MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
-              this.minutesMaterialsTrimmedNote(this.minutesParsed(detail.value).materialsTruncated)
+          this.minutesMaterialsTrimmedNote(this.minutesParsed(detail.value).materialsTruncated)
+          if (this.hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
+            this.minutesStructuredItemList(tr('recording_minutes_points'), this.minutesParsed(detail.value).points, this.minutesParsed(detail.value), 'points')
+            this.minutesStructuredItemList(tr('recording_minutes_decisions'), this.minutesParsed(detail.value).decisions, this.minutesParsed(detail.value), 'decisions')
+            this.minutesDebatesSection(detail.value)
+          } else {
+            if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
+              Column({ space: Tokens.spaceS }) {
+                MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding(Tokens.spaceL)
+              .backgroundColor(Colors.surface)
+              .borderRadius(PhoneStyle.cardRadius)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+              .shadow(PhoneStyle.cardElevation(this.environment.dark))
             }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            .padding(Tokens.spaceL)
-            .backgroundColor(Colors.surface)
-            .borderRadius(PhoneStyle.cardRadius)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
-            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            this.minutesDebatesSection(detail.value)
           }
-          this.minutesDebatesSection(detail.value)
         }
         if (Wire.rows(Wire.object(detail.value, 'minutes'), 'actions').length > 0) {
           Column({ space: Tokens.spaceS }) {
@@ -3929,7 +3930,7 @@ export struct KnowledgeWorkspacePage {
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(Colors.control)
         .accessibilityText(tr(this.hasAnyMinutesContent(detail.value) || this.isMinutesFailed(detail.value) ? 'recording_minutes_regenerate' : 'knowledge_minutes_make'))
-        .enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown')
+        .enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown' && this.workspace.minutesState() !== 'pending')
         .onClick(() => this.workspace.makeMinutes())
         .id('knowledge.minutes.make')
       }

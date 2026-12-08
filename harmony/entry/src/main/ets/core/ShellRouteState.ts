@@ -44,6 +44,7 @@ export interface ShellOverlayFlags {
   readonly closeSpaceSheetOpen: boolean;
   readonly tokenUsageOpen: boolean;
   readonly navigationOrderSheetShown: boolean;
+  readonly phoneMoreShown?: boolean;
   readonly chatTitleMenuVisible: boolean;
   readonly chatBodyMenuVisible: boolean;
   readonly moduleMenuShown: boolean;
@@ -113,6 +114,7 @@ export function hasCompetingShellModalOverlay(f: ShellOverlayFlags): boolean {
     f.closeSpaceSheetOpen ||
     f.tokenUsageOpen ||
     f.navigationOrderSheetShown ||
+    Boolean(f.phoneMoreShown) ||
     f.messageLiftActive;
 }
 
@@ -166,16 +168,30 @@ export function normalizePhoneNavigationLayout(phoneNavigation: string): Assista
   return 'separate';
 }
 
-export function shouldKeepPhoneBarRoom(phoneNavigation: string, keyboardHeightPx: number): boolean {
-  return shouldKeepStripBottomRoom(normalizePhoneNavigationLayout(phoneNavigation), keyboardHeightPx > 0);
+export function shouldKeepPhoneBarRoom(
+  phoneNavigation: string,
+  keyboardHeightPx: number,
+  bottomBarRendered: boolean = false
+): boolean {
+  return shouldKeepStripBottomRoom(
+    normalizePhoneNavigationLayout(phoneNavigation),
+    keyboardHeightPx > 0,
+    bottomBarRendered
+  );
 }
 
 export function computePhoneBottomBarRoomVp(
   phoneNavigation: string,
   keyboardHeightPx: number,
+  bottomBarRendered: boolean = false,
   barHeightVp: number = PHONE_TAB_BAR_HEIGHT_VP
 ): number {
-  return computeStripBottomRoomVp(normalizePhoneNavigationLayout(phoneNavigation), keyboardHeightPx > 0, barHeightVp);
+  return computeStripBottomRoomVp(
+    normalizePhoneNavigationLayout(phoneNavigation),
+    keyboardHeightPx > 0,
+    bottomBarRendered,
+    barHeightVp
+  );
 }
 
 export function isPhoneBottomBarVisible(
@@ -183,14 +199,16 @@ export function isPhoneBottomBarVisible(
   keyboardHeightPx: number,
   phoneAtRoot: boolean,
   moreShown: boolean,
-  spacesShown: boolean
+  spacesShown: boolean,
+  bottomBarRendered: boolean = false
 ): boolean {
   return shouldShowStripBottomBar(
     normalizePhoneNavigationLayout(phoneNavigation),
     keyboardHeightPx > 0,
     phoneAtRoot,
     moreShown,
-    spacesShown
+    spacesShown,
+    bottomBarRendered
   );
 }
 

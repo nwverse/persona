@@ -54,7 +54,7 @@ import { Haptics } from '../platform/Haptics';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { isHubPageHidden } from '../core/HubModules';
 import { InboxKBChatLink, parseInboxKBChat } from '../core/KBChatInbox';
-import type { InboxBulkActionKind, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
+import type { InboxBulkActionKind, InboxBulkReply, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
 import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
 import type { InboxFolderTreeNode } from '../core/InboxFolders';
 import {
@@ -979,7 +979,7 @@ export struct InboxWorkspacePage {
       MenuItemGroup({ header: tr('source') }) {
         ForEach(this.workspace.sourceOptions, (value: string) => {
           MenuItem({ content: this.sourceLabel(value) }).selected(this.workspace.sourceFilter === value).selectIcon(true)
-            .onClick(() => this.workspace.sourceFilter = value)
+            .onClick(() => this.applySourceFilter(value))
         }, (value: string) => value)
       }
       MenuItemGroup({ header: tr('account') }) {
@@ -1329,15 +1329,32 @@ export struct InboxWorkspacePage {
     return this.resolvedClearTier() !== null;
   }
 
+  private applySourceFilter(nextSource: string, nextAccount: string = this.workspace.accountFilter, forceReset: boolean = false): void {
+    this.workspace.setSourceFilter(nextSource, forceReset);
+    this.workspace.accountFilter = nextAccount;
+    if (this.workspace.statusFilter === 'done' && this.workspace.haveDoneDays &&
+      !this.workspace.doneItems.length && !this.workspace.historyEnded) {
+      void this.workspace.loadOlderDone();
+    }
+  }
+
   private async clearTierInView(): Promise<void> {
     const tier = this.resolvedClearTier();
     if (tier === null) return;
-    const res = await this.workspace.bulkAction('done', undefined, undefined, {
-      sources: 'all',
-      source: this.workspace.sourceFilter !== 'all' ? this.workspace.sourceFilter : undefined,
-      account: this.workspace.accountFilter !== 'all' ? this.workspace.accountFilter : undefined,
-      tier
-    }, this.workspace.listAsOf || new Date().toISOString());
+    const selectedLabel = inboxSourceLabelFilter(this.workspace.sourceFilter);
+    let res: InboxBulkReply | null = null;
+    if (selectedLabel) {
+      const targets = this.workspace.clearableTargetsForTier(tier);
+      if (!targets.length) return;
+      res = await this.workspace.bulkAction('done', targets);
+    } else {
+      res = await this.workspace.bulkAction('done', undefined, undefined, {
+        sources: 'all',
+        source: this.workspace.sourceFilter !== 'all' ? this.workspace.sourceFilter : undefined,
+        account: this.workspace.accountFilter !== 'all' ? this.workspace.accountFilter : undefined,
+        tier
+      }, this.workspace.listAsOf || new Date().toISOString());
+    }
     if (res) {
       Haptics.success();
       const undoIds = res.undoIds.length ? res.undoIds.slice() : res.ids.slice();
@@ -1388,7 +1405,7 @@ export struct InboxWorkspacePage {
 
   @Builder sourceFilterControl() {
     Select(this.optionList(this.workspace.sourceOptions.map((value: string) => this.sourceLabel(value)))).attributeModifier(SelectStyles.inline)
-      .selected(this.sourceIndex()).value(this.sourceLabel(this.workspace.sourceFilter)).onSelect((index: number) => this.workspace.sourceFilter = this.workspace.sourceOptions[index])
+      .selected(this.sourceIndex()).value(this.sourceLabel(this.workspace.sourceFilter)).onSelect((index: number) => this.applySourceFilter(this.workspace.sourceOptions[index]))
       .constraintSize({ minHeight: Tokens.touch }).width('100%')
   }
   @Builder accountFilterControl() {
@@ -1539,8 +1556,12 @@ export struct InboxWorkspacePage {
         Haptics.selection();
         const clear=this.chipSelected(value,account);
         Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+          const prevSource = this.workspace.sourceFilter;
           this.workspace.sourceFilter=account || clear ? 'all' : value; this.workspace.accountFilter=account && !clear ? value : 'all';
           if (value==='all') this.workspace.kindFilter='';
+          if (this.workspace.sourceFilter !== prevSource) {
+            this.applySourceFilter(this.workspace.sourceFilter, this.workspace.accountFilter, true);
+          }
         });
       })
       .id('inbox.'+(account ? 'account.' : 'source.')+value)
@@ -1650,10 +1671,10 @@ export struct InboxWorkspacePage {
     const group=section.sourceGroup;
     if (group==='agents') return tr('phone_inbox_waiting_agents');
     if (group.startsWith('time:d:')) {
-      return formatWhenDate(group.slice(7) + 'T12:00:00', false, this.inboxLocale());
+      return formatWhenDate(group.slice(7) + 'T12:00:00', undefined, this.inboxLocale());
     }
     if (group === 'time:today') return tr('machine_today');
-    if (group === 'time:yesterday') return formatWhenDate(Date.now() - 86_400_000, false, this.inboxLocale());
+    if (group === 'time:yesterday') return formatWhenDate(Date.now() - 86_400_000, undefined, this.inboxLocale());
     if (group === 'time:week') return tr('phone_inbox_week_ago');
     if (group === 'time:month') return tr('phone_inbox_month_ago');
     if (group.startsWith('mail:')) return this.workspace.filterAccountName(group.slice(5)) || tr('mail');

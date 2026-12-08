@@ -139,7 +139,7 @@ export interface ShareOmissionDisplayItem {
 }
 
 export interface ShareGuidance {
-  readonly kind: 'none' | 'candidate_claim' | 'hub_outdated' | 'empty_after_filter' | 'ownership_unbound' | 'owner_enrollment_required' | 'unavailable';
+  readonly kind: 'none' | 'candidate_claim' | 'hub_outdated' | 'empty_after_filter' | 'ownership_unbound' | 'owner_enrollment_required' | 'preview_required' | 'unavailable';
   readonly titleKey: string;
   readonly bodyKey: string;
   readonly actionHintKey: string;
@@ -1163,8 +1163,16 @@ export const PRE_COMMIT_SHARE_REFUSAL_STATUSES: Readonly<Record<string, number>>
   node_outdated: 409,
   machine_offline: 503,
   mesh_machine_unsupported: 409,
-  manager_unsupported: 409
+  manager_unsupported: 409,
+  preview_required: 409,
+  preview_changed: 409,
+  insecure_transport_ack_required: 409
 };
+
+export function isPreviewRecoverableShareCode(code: string | null | undefined): boolean {
+  const c = (code || '').trim().toLowerCase();
+  return c === 'preview_required' || c === 'preview_changed' || c === 'insecure_transport_ack_required';
+}
 
 export interface ShareSubmitEligibilityArgs {
   readonly busy: boolean;
@@ -1312,12 +1320,14 @@ export function resolveShareGuidance(
         blocking: true
       };
     case 'preview_required':
+    case 'preview_changed':
+    case 'insecure_transport_ack_required':
       return {
-        kind: 'unavailable',
+        kind: 'preview_required',
         titleKey: 'share_guidance_preview_required_title',
         bodyKey: 'share_refusal_preview_required',
         actionHintKey: '',
-        blocking: true
+        blocking: false
       };
     case 'share_link_unrecoverable':
       return {

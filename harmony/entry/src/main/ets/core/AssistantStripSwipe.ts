@@ -258,33 +258,73 @@ export function doesStripMoreCoverPages(state: AssistantStripState): boolean {
 
 /**
  * Bottom bar room retention (#25900 / #25538):
- * Keeps bottom room across navigation pushes whenever `'tabs'` layout is active and keyboard is down
- * so pushed pages do not relayout twice and composers never hang below the screen foot mid-push.
+ * Reserves bottom room across navigation pushes ONLY when a `'tabs'` bottom bar is actually rendered
+ * and keyboard is down; `'separate'` and `'merged'` phone modes never render a bottom bar, so they keep 0 room.
  */
-export function shouldKeepStripBottomRoom(layout: AssistantStripLayout, keyboardUp: boolean): boolean {
-  return layout === 'tabs' && !keyboardUp;
+export function shouldKeepStripBottomRoom(
+  layout: AssistantStripLayout,
+  keyboardUp: boolean,
+  bottomBarRendered: boolean = false
+): boolean {
+  return layout === 'tabs' && bottomBarRendered && !keyboardUp;
 }
 
 /**
- * Whether the bottom bar itself renders: visible only on place roots or `More`, hidden while drawer is out
- * or pushed pages are on top (while `shouldKeepStripBottomRoom` continues reserving room through pushes).
+ * Whether the bottom bar itself renders: visible only on place roots or `More` when the bar is active,
+ * hidden while drawer is out or pushed pages are on top (while `shouldKeepStripBottomRoom` continues reserving room through pushes).
  */
 export function shouldShowStripBottomBar(
   layout: AssistantStripLayout,
   keyboardUp: boolean,
   atRoot: boolean,
   moreShown: boolean,
-  drawerOpen: boolean
+  drawerOpen: boolean,
+  bottomBarRendered: boolean = false
 ): boolean {
-  return shouldKeepStripBottomRoom(layout, keyboardUp) && (moreShown || atRoot) && !drawerOpen;
+  return shouldKeepStripBottomRoom(layout, keyboardUp, bottomBarRendered) && (moreShown || atRoot) && !drawerOpen;
 }
 
 export function computeStripBottomRoomVp(
   layout: AssistantStripLayout,
   keyboardUp: boolean,
+  bottomBarRendered: boolean = false,
   barHeightVp: number = PHONE_TAB_BAR_HEIGHT_VP
 ): number {
-  return shouldKeepStripBottomRoom(layout, keyboardUp) ? Math.max(0, barHeightVp) : 0;
+  return shouldKeepStripBottomRoom(layout, keyboardUp, bottomBarRendered) ? Math.max(0, barHeightVp) : 0;
+}
+
+/** Progress fraction `[0, 1]` for the right-edge `More` overlay during a sideways swipe (#25823). */
+export function computeMoreOverlayFraction(
+  gestureKind: string,
+  moreShown: boolean,
+  dx: number,
+  phoneWidth: number
+): number {
+  const w = Math.max(1, phoneWidth);
+  if (gestureKind === 'more') return Math.max(0, Math.min(1, -dx / w));
+  if (gestureKind === 'leave_more') return Math.max(0, Math.min(1, 1 - Math.max(0, dx) / w));
+  return moreShown ? 1 : 0;
+}
+
+/** Horizontal translation X (in vp) for a right-edge `More` overlay (`0` at rest open, `+width` offscreen right). */
+export function computeMoreOverlayTranslateX(fraction: number, phoneWidth: number): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0));
+  return (1 - clamped) * Math.max(1, phoneWidth);
+}
+
+/** Whether root shell horizontal pan should defer to a child horizontal scroller, slider, or custom PanGesture. */
+export function shouldYieldPhonePanToChild(
+  isHorizontalPan: boolean,
+  targetId: string,
+  isScrollable: boolean,
+  atScrollBegin: boolean,
+  atScrollEnd: boolean,
+  dx: number,
+  startX: number
+): boolean {
+  if (!isHorizontalPan || targetId === 'phone.shell.pan') return false;
+  if (isScrollable) return (dx < 0 && !atScrollEnd) || (dx > 0 && !atScrollBegin);
+  return startX >= 28;
 }
 
 export function clampPhonePeerDrag(here: number, maxSlot: number, dx: number, phoneWidth: number): number {

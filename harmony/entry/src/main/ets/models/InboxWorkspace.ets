@@ -730,6 +730,62 @@ export class InboxWorkspace {
     this.sendersCache = new OutboundSendersCache(now);
   }
 
+  setSourceFilter(value: string, forceReset: boolean = false): void {
+    const next = (value || '').trim() || 'all';
+    if (!forceReset && this.sourceFilter === next) return;
+    this.sourceFilter = next;
+    this.historyRevision++;
+    this.historyBusy = false;
+    this.historyEnded = false;
+    this.historyBefore = '';
+    this.historyBeforeID = '';
+    this.doneItems = [];
+  }
+
+  private matchesRowFilters(row: ResourceRow, query: string, mentionLabel: string, nowMs: number): boolean {
+    const data = row.data();
+    const source = itemSource(row, data);
+    const account = Wire.text(data, 'account');
+    if (!this.kindMatches(data, mentionLabel)) return false;
+    if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) return false;
+    const selectedLabel = inboxSourceLabelFilter(this.sourceFilter);
+    if (selectedLabel) {
+      if (Wire.text(data, 'source_label') !== selectedLabel) return false;
+    } else if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
+      !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data, 'connector')).length > 0)) {
+      return false;
+    }
+    if (this.accountFilter !== 'all' && account !== this.accountFilter) return false;
+    if (query && ![row.title, row.detail, Wire.text(data, 'sender'), Wire.text(data, 'where'), Wire.text(data, 'preview'), Wire.text(data, 'account_name')].join(' ').toLocaleLowerCase().includes(query)) {
+      return false;
+    }
+    const tier = inboxTier(data);
+    const rawNoiseAt = Wire.text(data, 'updated_at') || Wire.text(data, 'at') || Wire.text(data, 'created_at');
+    if (
+      tier === 'noise' &&
+      !query &&
+      Object.keys(Wire.object(data, 'suggestion')).length === 0 &&
+      isMeaningfulInboxTimestamp(rawNoiseAt, nowMs) &&
+      !isFoldedNoiseInReviewWindow(rawNoiseAt, nowMs)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date()): InboxItemTarget[] {
+    const query = this.search.trim().toLocaleLowerCase();
+    const nowMs = now.getTime();
+    const out: InboxItemTarget[] = [];
+    for (const row of this.items) {
+      if (row.kind !== 'inbox' || done(row)) continue;
+      if (inboxTier(row.data()) !== tier) continue;
+      if (!this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      out.push(this.itemTargetFor(row));
+    }
+    return out;
+  }
+
   setSearch(value:string):void {
     const previous = !!this.search.trim(), next = !!value.trim();
     if (!previous && next) { this.beforeSearch = this.statusFilter; this.statusFilter = 'all'; }
@@ -755,21 +811,13 @@ export class InboxWorkspace {
         if (!query || [session.title,session.detail,requestLabel(session)].join(' ').toLocaleLowerCase().includes(query)) buckets.get('action')!.rows.push(session);
       }
     }
+    const nowMs = now.getTime();
     for (const row of this.items.concat(this.doneItems)) {
       const identity = row.key();
       if (seen.has(identity)) continue;
       seen.add(identity);
-      const data = row.data(), source = itemSource(row,data), account = Wire.text(data,'account');
-      if (!this.kindMatches(data,mentionLabel)) continue;
-      if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) continue;
-      const selectedLabel = inboxSourceLabelFilter(this.sourceFilter);
-      if (selectedLabel) {
-        if (Wire.text(data, 'source_label') !== selectedLabel) continue;
-      } else if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
-        !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data,'connector')).length > 0)) continue;
-      if (this.accountFilter !== 'all' && account !== this.accountFilter) continue;
-      if (query && ![row.title,row.detail,Wire.text(data,'sender'),Wire.text(data,'where'),Wire.text(data,'preview'),Wire.text(data,'account_name')].join(' ').toLocaleLowerCase().includes(query)) continue;
-      buckets.get(inboxTier(data))!.rows.push(row);
+      if (!this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      buckets.get(inboxTier(row.data()))!.rows.push(row);
     }
     const result = new InboxListView();
     const chosen = this.statusFilter;
