@@ -20,4 +20,4 @@ Start with `action=list` and a narrow `query`, optionally using a catalog `categ
 Change only what the user requested and use the actions and values advertised for that key.
 For one confirmation covering several settings (including `tasks.trust`), use `action=batch` with each action in `changes` and no single-item fields.
 
-Never ask for passwords, keys, or tokens in chat. Outward-facing, credential, irreversible, and reset changes require the owner's phone confirmation card; `autonomous` runs non-sensitive ones cardless and audited, never credentials or escalation to it. Wait for the result before reporting a change.
+Never ask for passwords, keys, or tokens in chat. Outward-facing, credential, irreversible, and reset changes require the owner's phone confirmation card; `autonomous` runs non-sensitive ones cardless and audited; credentials and escalation to it always ask. Wait for the result before reporting a change.
