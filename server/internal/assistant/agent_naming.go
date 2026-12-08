@@ -189,13 +189,46 @@ func isSlugAgentTitle(title string) bool {
 	return agentSlugTitleRe.MatchString(strings.TrimSpace(title))
 }
 
+// stripQuotedSpans removes the contents of quote-delimited spans (ASCII double quotes, curly quotes,
+// CJK corner brackets and single curly quotes), replacing each span with a space. Quoted material is
+// usually the text the request asks to translate, summarize or title — not the language of the request
+// itself — so counting it let `Hi "你好"` or `Translate "こんにちは" to English` guess the quoted
+// script instead of the outer request (independent review round 2, finding 3).
+func stripQuotedSpans(s string) string {
+	closeOf := map[rune]rune{'"': '"', '“': '”', '「': '」', '‘': '’'}
+	runes := []rune(s)
+	var b strings.Builder
+	for i := 0; i < len(runes); {
+		if close, quoted := closeOf[runes[i]]; quoted {
+			j := i + 1
+			for j < len(runes) && runes[j] != close {
+				j++
+			}
+			if j < len(runes) {
+				b.WriteRune(' ') // keep adjacent words apart
+				i = j + 1
+				continue
+			}
+			// Unmatched quote: keep the quote character and the rest.
+			b.WriteRune(runes[i])
+			i++
+			continue
+		}
+		b.WriteRune(runes[i])
+		i++
+	}
+	return b.String()
+}
+
 // agentTitleLanguageHint names the language of the first user message for the naming prompt's <title_language>
 // hint. Script detection is deterministic and only returns a hint for high-confidence input (UX review G16):
-// any Hiragana is a strong Japanese signal (kanji-heavy Japanese still has kana); Han means Chinese only when
-// Hiragana is absent and the message is Chinese-dominant rather than an English request quoting Chinese;
-// unicode.Latin is the Latin script (not the broad < 0x2FF0 range that also catches Cyrillic/Arabic/…).
-// Other scripts and mixed/quoted text return "" so the prompt's own request-language rule decides.
+// quoted spans are stripped first so quoted content cannot override the request's own language; any Hiragana is
+// a strong Japanese signal (kanji-heavy Japanese still has kana); Han means Chinese only when Hiragana is absent
+// and the message is Chinese-dominant rather than an English request quoting Chinese; unicode.Latin is the Latin
+// script (not the broad < 0x2FF0 range that also catches Cyrillic/Arabic/…). Other scripts return "" so the
+// prompt's own request-language rule decides.
 func agentTitleLanguageHint(first string) string {
+	first = stripQuotedSpans(first)
 	var hiragana, katakana, han, latin, otherLetters int
 	for _, r := range first {
 		switch {

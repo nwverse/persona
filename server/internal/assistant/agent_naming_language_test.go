@@ -54,8 +54,13 @@ func TestAgentTitleLanguageHint(t *testing.T) {
 		{"Создай протокол встречи и поделись им", ""}, // Russian (Cyrillic)
 		{"أنشئ محضر الاجتماع وشاركه", ""},              // Arabic
 		{"צור פרוטוקול פגישה", ""},                     // Hebrew
-		// An English request that quotes Chinese is mixed/quoted: do not hint Chinese.
-		{`Translate "请把报告翻译成英文" to English`, ""},
+		// An English request that quotes Chinese: the quoted span is stripped before counting, so the
+		// outer English request wins instead of the quoted Chinese (round 2 finding 3).
+		{`Translate "请把报告翻译成英文" to English`, "English"},
+		// Round 2 finding 3: short outer requests with quoted foreign material keep the outer language.
+		{`Hi "你好"`, "English"},
+		{`Translate "こんにちは" to English`, "English"},
+		{`"你好"`, ""}, // quoted material alone, no outer request language: do not guess
 		// The observed G16 Chinese request with embedded Latin product/path terms stays Chinese-dominant.
 		{"[体验测试] Agent 分享测试：请只读地列出 ~/persona-test-hub 目录下的文件", "Chinese"},
 		{"请把这个报告翻译成日文并总结", "Chinese"},
