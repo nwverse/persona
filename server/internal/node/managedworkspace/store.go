@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const TrackingRefspec = "+refs/heads/*:refs/remotes/origin/*"
@@ -93,6 +94,26 @@ func configureOrigin(ctx context.Context, path, upstream string, git func(contex
 		if _, err := git(ctx, path, "config", "--local", "--replace-all", key, want); err != nil {
 			return "source_failed"
 		}
+	}
+	return ""
+}
+
+// PinOperationBase keeps a task's baseline reachable without changing another
+// operation's base. A repeated write of the same OID is already complete.
+func PinOperationBase(ctx context.Context, common, operation, commit string, git func(context.Context, string, ...string) (string, error)) string {
+	ref := "refs/persona/base/" + operation
+	tip, err := RefTip(ctx, common, ref)
+	if err != nil {
+		return "source_failed"
+	}
+	if tip == commit {
+		return ""
+	}
+	if tip != "" {
+		return "operation_conflict"
+	}
+	if _, err := git(ctx, common, "update-ref", "--no-deref", ref, commit, strings.Repeat("0", len(commit))); err != nil {
+		return "source_failed"
 	}
 	return ""
 }

@@ -669,6 +669,20 @@ func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request
 			return errors.New("successful instance requires explicit cleanup")
 		}
 	}
+	for i := range reused {
+		r := &reused[i]
+		if r.WorkspaceOrigin() != repository.WorkspaceOriginSharedStore {
+			continue
+		}
+		if code := e.withStoreLock(ctx, r, func() string {
+			if !e.sameGitDir(r) {
+				return "identity_mismatch"
+			}
+			return managedworkspace.PinOperationBase(ctx, r.CommonDir, req.OperationID, r.ResolvedCommit, e.git)
+		}); code != "" {
+			return errors.New(code)
+		}
+	}
 	if respell {
 		oldRoot := j.Plan.RootPath
 		j.Repositories = reused

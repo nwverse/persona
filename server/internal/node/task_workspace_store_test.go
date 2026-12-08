@@ -136,6 +136,32 @@ func TestBackendWorkspaceSharedStoreRejectsBranchConflictAndRetriesFrozenBase(t 
 	}
 }
 
+func TestBackendWorkspaceAdoptionPinsExistingCheckoutUnderNewOperation(t *testing.T) {
+	home, upstream := workspaceTemp(t), workspaceRemote(t, "trunk")
+	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+	req := sharedStoreRequest(t, home, upstream, "original", "")
+	ready := workspaceCall(t, n, "prepare", req)
+	if ready.State != "ready" || ready.Error != nil {
+		t.Fatal(ready.Error)
+	}
+	r := ready.Repositories[0]
+	if cancelled := workspaceCall(t, n, "cancel", req); cancelled.State != "cancelled" {
+		t.Fatal(cancelled)
+	}
+	workspaceGit(t, upstream, "commit", "--allow-empty", "-m", "Advance upstream")
+	req.PreviousOperationID, req.OperationID = req.OperationID, "op_adopted"
+	adopted := workspaceCall(t, n, "prepare", req)
+	if adopted.State != "ready" || adopted.Error != nil || adopted.Repositories[0].Path != r.Path ||
+		adopted.Repositories[0].ResolvedCommit != r.ResolvedCommit {
+		t.Fatalf("adoption did not preserve the existing checkout: %+v", adopted)
+	}
+	for _, op := range []string{req.PreviousOperationID, req.OperationID} {
+		if got := strings.TrimSpace(workspaceGit(t, r.CommonDir, "rev-parse", "refs/persona/base/"+op)); got != r.ResolvedCommit {
+			t.Fatalf("operation %s pinned %s, want %s", op, got, r.ResolvedCommit)
+		}
+	}
+}
+
 func TestBackendWorkspaceMirrorFailureRecordsUpstreamSeed(t *testing.T) {
 	home, upstream := workspaceTemp(t), workspaceRemote(t, "trunk")
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), repoMirrors: repoMirrorManager{

@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/managedworkspace"
@@ -282,26 +281,13 @@ func (e *workspaceExecutor) seed(ctx context.Context, r *taskworkspace.Instance,
 }
 
 func (e *workspaceExecutor) pinBase(ctx context.Context, r *taskworkspace.Instance) string {
-	base := "refs/persona/base"
-	args := []string{"update-ref", "--no-deref", base, r.ResolvedCommit}
-	if r.WorkspaceOrigin() == repository.WorkspaceOriginSharedStore {
-		base += "/" + e.journal.OperationID
-		tip, err := managedworkspace.RefTip(ctx, r.CommonDir, base)
-		if err != nil {
-			return "source_failed"
-		}
-		if tip != "" && tip != r.ResolvedCommit {
-			return "operation_conflict"
-		}
-		if tip == r.ResolvedCommit {
-			r.State = "source_ready"
-			return ""
-		}
-		args = []string{"update-ref", "--no-deref", base, r.ResolvedCommit, strings.Repeat("0", len(r.ResolvedCommit))}
-	}
 	// Git saves the frozen OID in the receipt before updating the ref. A retry
 	// after an interrupted write can finish the pin without asking upstream again.
-	if _, err := e.git(ctx, r.CommonDir, args...); err != nil {
+	if r.WorkspaceOrigin() == repository.WorkspaceOriginSharedStore {
+		if code := managedworkspace.PinOperationBase(ctx, r.CommonDir, e.journal.OperationID, r.ResolvedCommit, e.git); code != "" {
+			return code
+		}
+	} else if _, err := e.git(ctx, r.CommonDir, "update-ref", "--no-deref", "refs/persona/base", r.ResolvedCommit); err != nil {
 		return "source_failed"
 	}
 	r.State = "source_ready"
