@@ -100,7 +100,7 @@ struct ModelConfigurationView: View {
             }
             if !page.categories.isEmpty || showsAdvancedProviders {
                 Section {
-                    DisclosureGroup(isExpanded: $advancedExpanded) {
+                    DisclosureSection(isExpanded: $advancedExpanded) {
                         if !page.categories.isEmpty {
                             VStack(alignment: .leading, spacing: Theme.Space.l) {
                                 ForEach(page.categories) { category in
@@ -122,9 +122,10 @@ struct ModelConfigurationView: View {
                             .accessibilityIdentifier("settings-model-providers")
                         }
                     } label: {
+                        // On the label: on the whole section it would replace the scope's and the providers row's own.
                         Text("Advanced").font(Theme.Font.body).lineLimit(1)
+                            .accessibilityIdentifier("model-config-advanced")
                     }
-                    .accessibilityIdentifier("model-config-advanced")
                 } footer: {
                     Text("Manage connections and keys. Choose how a model runs inside each use's advanced settings.")
                 }
@@ -515,7 +516,7 @@ struct ModelPurposeEditorView: View {
                 }
                 .disabled(page.saving || page.loading)
                 Section {
-                    DisclosureGroup(isExpanded: $advancedExpanded) {
+                    DisclosureSection(isExpanded: $advancedExpanded) {
                         if purpose.supports("provider") { providerPicker }
                         if !page.runtimes.isEmpty { runtimePicker }
                         if let source = purpose.inheritedFrom, !source.isEmpty {

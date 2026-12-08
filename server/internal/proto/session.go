@@ -349,8 +349,8 @@ type Session struct {
 	// OpenedBy is the extension whose token opened an assistant conversation, by id (docs/protocol/protocol.md "Origin of
 	// assistant chats"): noted when it opens, never backfilled; "" for any other. Set like Origin.
 	OpenedBy string `json:"opened_by,omitempty"`
-	// Compaction is the last compaction the user asked for in an assistant conversation (POST …/compact), kept by the
-	// node until the next one: running, then done or failed (docs/assistant/assistant.md "Manual compaction").
+	// Compaction describes standalone context maintenance, such as /compact or an idle compaction.
+	// The node may retain the completed run after it settles (docs/assistant/assistant.md "Manual compaction").
 	Compaction *Compaction `json:"compaction,omitempty"`
 	// Channels are the channels messages came into this conversation from, newest first ("wechat", "feishu"):
 	// the conversation list draws the latest's icon (docs/extensions/channels.md"Source labels"). Set by the manager's fleet
@@ -610,6 +610,9 @@ const (
 	CodeMachinePending  = "machine_pending"  // the machine has not been confirmed as the user's yet
 	CodeClaudeMissing   = "claude_missing"   // Claude Code is not installed (or not on the launcher's PATH) there
 	CodeLauncherMissing = "launcher_missing" // the launcher (a ~/.zshrc function or alias) is not there
+	// CodeModelNotOffered: the requested model is not in the fixed model list of the resolved launcher/channel.
+	// Permanent until the caller picks an offered model or changes launcher.
+	CodeModelNotOffered = "model_not_offered"
 	// CodeLauncherIncompatible: the resolved or requested launcher cannot run this execution mode or origin (for
 	// example an unattested runtime on origin:inbox, or TRAE CLI outside an attested Inbox conversation). Permanent;
 	// retrying cannot help.

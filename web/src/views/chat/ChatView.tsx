@@ -11,12 +11,12 @@ import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { conversationPage } from "../../lib/conversation-page";
-import { navigate, subscribeRoute, syncRouteAfterReplace, type Route, type SessionView } from "../../lib/router";
-import { canShowTerminal, composerSlot, otherView, terminalJump, terminalWaits, useSessionView, viewOnlyRow } from "../../lib/session-view";
+import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../lib/router";
+import { canShowTerminal, composerSlot, otherView, terminalWaits, useSessionView, viewOnlyRow } from "../../lib/session-view";
 import { invalidateOverviewPanel } from "../../lib/use-shortcuts";
 import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
 import { openLink } from "../../lib/links";
-import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelBack, type Panel } from "../../lib/panel";
+import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../lib/panel";
 import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, WORKFLOWS_COMMAND } from "../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { sidebarRail, sidebarShown, useLayout } from "../../lib/layout";
@@ -84,6 +84,7 @@ import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
 import { AGENT_COMMANDS, Composer, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
+import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
 import { CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
@@ -95,7 +96,7 @@ import { COMPOSER_INPUT, lostWith } from "../../lib/dock-focus";
 import { showsFailureNote } from "./failure-note-state";
 import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
-import { AWAIT_MS, awaitingTurn, cardLine, COMMAND_DOCK_MAX, DOCK_MAX, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
+import { AWAIT_MS, awaitingTurn, cardLine, dockMaxHeight, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
 // The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
 // they load with a chat's first card, drawn the moment their chunk is in.
@@ -167,7 +168,7 @@ import { ViewLayer } from "../session/ViewLayer";
 import { conversationTitle } from "../assistant/conversations";
 import { useDirectionName } from "../../lib/direction-names";
 import { canFileSessionToDirection } from "../../lib/direction-sessions-gate";
-import { CHAT_PLACE_BOTTOM_GAP, chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, leaveChat, openTask, type HandoffFrom } from "../../lib/handoff";
+import { CHAT_PLACE_BOTTOM_GAP, chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, openTask, type HandoffFrom } from "../../lib/handoff";
 import { mainChatReturnPosition } from "../../lib/main-chat-return";
 import { externalOpening, openerOf } from "../../lib/conversation-origins";
 import { usePersona } from "../assistant/Persona";
@@ -425,8 +426,8 @@ function panelBelongsToAgent(panel: Panel | null, mid: string, sid: string): boo
  *  bubble before × opens the Agent shown as its own page (`/s/…`, as from the Agents list) and the panel closes. */
 export type PanelChrome = {
   onClose: () => void;
-  /** The page of the Agent the panel shows: the header's "Open Agent page" button. */
-  page?: Route;
+  /** Opens the Agent shown by the panel as its own page. */
+  openPage?: React.ReactNode;
   title?: string;
   sub?: string;
   beside?: React.ReactNode;
@@ -1123,8 +1124,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       sideQuestion: canSideQuestion ? openSelectionSide : undefined,
       // `now`: the message menu's Select messages (#9469), Forward to's chunk starts picking with it, showing nothing
       forward: (p: ForwardPick, now?: boolean) => openForward({ from: { chat: forwardFrom(), picks: [p] }, select: { first: p, start: setPicker }, now }),
-      shareImage: (p: ForwardPick) => void import("../../lib/share-image").then(
+      shareImage: (p: ForwardPick) => void import("./share-image").then(
         (m) => m.openShareMessage(forwardFrom(), p),
+        (e: unknown) => toast(errorText(e), "error"),
+      ),
+      shareSelection: (req) => void import("./share-image").then(
+        (m) => m.openShareSelection(forwardFrom(), req),
         (e: unknown) => toast(errorText(e), "error"),
       ),
       pick: picker,
@@ -3943,6 +3948,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     />
   );
 
+  const [assistantDecisionCardShown, setAssistantDecisionCardShown] = useState(false);
+  const waitingCardOpen = !picker && !composerLockedByHistory && (
+    (!showDecision && stacked.length > 0) ||
+    (showDecision && !noCardRoom && Boolean(decisionTodo)) ||
+    (Boolean(assistant) && assistantDecisionCardShown && (turnSplit.turn.length > 0 || taskDecisions.length > 0))
+  );
+  const dockMax = dockMaxHeight({ compact: compactDock, commandInSlot, waitingCardOpen });
+
   const overviewId = useId();
   const showOverview = !assistant && !embedded && Boolean(session);
   const overviewSubagentsAsk = useOverviewSubagentsAsk(mid, sid);
@@ -4467,7 +4480,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         data-chat-dock
         // The dock stays in normal flow: the upper box shrinks and scrolls before the composer; neither draws over the chat.
         className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-[880px] flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
-        style={{ "--dock-max": compactDock && commandInSlot ? COMMAND_DOCK_MAX : DOCK_MAX } as React.CSSProperties}
+        style={{ "--dock-max": dockMax } as React.CSSProperties}
         onInput={pendingRecap ? dismissRecap : undefined}
         onFocus={onDockFocus}
         onBlur={onDockBlur}
@@ -4492,7 +4505,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
               inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
               decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
-              replying={foregroundWorking || (streaming && !backgroundEnded)} />
+              replying={foregroundWorking || (streaming && !backgroundEnded)} onDecisionCardShownChange={setAssistantDecisionCardShown} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open ("Wrap up", #5932) are an entry in the capsule
                 row above, not a second row of chips of their own (#24989) */}
@@ -4634,6 +4647,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           disabled={composerDisabled}
           top={short ? undefined : queue}
           hideTopWhenCollapsed={!hasQueue}
+          modelSummary={session ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
           {({ autoFocus, top }) => (
             <Composer
@@ -4976,7 +4990,7 @@ export const Header = memo(function Header({
   }, [menu.anchor]);
   const tabs = useMenu();
   const panel = usePanel();
-  const panelBack = useSidePanelBack();
+  const panelHeader = useSidePanelHeader();
   const mutes = useStore((s) => s.mutes);
   const features = useStore((s) => s.features);
   // archived (the Archived page listed it, or it was archived here): the menu offers Restore instead of archive / delete
@@ -5041,20 +5055,10 @@ export const Header = memo(function Header({
     if (panelVisible) closePanel();
     if (overview?.open) overview.toggle();
   };
-  // the side panel shows no terminal in place: its terminal button opens the agent's page in the terminal view, and the
-  // panel closes, its chat being that page now (#7343)
-  const jumpTerminal = !showTerminal && Boolean(onTerminal) && terminalJump(session, { inPanel: Boolean(chrome), assistant });
-  const openTerminalPage = () => {
-    onTerminal?.();
-    chrome?.onClose();
-  };
-  // the panel's Agent as its own page, the page it has in the Agents list; leaveChat keeps the conversation's place for
-  // Back, as the "Full page" way of opening Agents does (lib/agent-open.ts). The panel closes, its chat being that page now.
-  const openAgentPage = () => {
-    if (!chrome?.page) return;
-    leaveChat(chrome.page, true, getPanel() ?? undefined);
-    chrome.onClose();
-  };
+  const openSideTerminal = panelHeader.openTerminal;
+  const openPanelTerminal = chrome && openSideTerminal && session && !showTerminal && !assistant && canShowTerminal(session)
+    ? () => openSideTerminal(session.machine_id, session.session_id)
+    : undefined;
   const showFiles = Boolean(session && !assistant && session.cwd);
   const flipView = () => view && onView?.(otherView(view));
   const openFiles = () => session && togglePanel({ kind: "files", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
@@ -5188,7 +5192,7 @@ export const Header = memo(function Header({
         // a Persona conversation's too, its side chat read-only (lib/side-chat.ts); laid out just before Compact
         ...(canAskOnTheSide(session, features, assistantPick) ? [{ key: "side-chat", label: t("chat-chatview.ask_on_side"), icon: "sideSessions" as const, onSelect: () => { void openSideQuestion(session); } }] : []),
         ...(showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible) ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, checked: view === "term", onSelect: flipView }] : []),
-        ...(jumpTerminal && phone ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, onSelect: openTerminalPage }] : []),
+        ...(openPanelTerminal && phone ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, onSelect: openPanelTerminal }] : []),
         ...(resumeOffer !== "hidden"
           ? [{ key: "resume-terminal", label: t("chat-chatview.resume_in_terminal"), icon: "play" as const, disabled: resumeOffer === "no_engine", detail: resumeOffer === "no_engine" ? t("chat-chatview.resume_no_engine", { computer: machineName }) : undefined, onSelect: resumeHere }]
           : []),
@@ -5245,7 +5249,7 @@ export const Header = memo(function Header({
   );
   const showNewChatButton = Boolean(assistant && !chrome && session?.space !== "health");
   const hasAlwaysVisibleToolbar = Boolean(
-    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow,
+    overview || team || sides || showTerminal || openPanelTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow,
   );
   const hasSmToolbar = Boolean(showFiles || tasks);
   const moreDividerClass = hasAlwaysVisibleToolbar
@@ -5275,7 +5279,7 @@ export const Header = memo(function Header({
       <header className="@container flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
       <div className={headerSlot(Boolean(topCenter), "start")}>
         {onToggleSidebar && <ChatSidebarButton session={session} counted={!topCenter} onClick={onToggleSidebar} />}
-        {chrome && panelBack && <IconButton icon="arrowLeft" label={t("sidepanel.back")} onClick={panelBack} />}
+        {chrome && panelHeader.backButton}
       </div>
       <div data-chat-title-row className={cx("flex min-w-0 flex-1 items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
@@ -5381,9 +5385,9 @@ export const Header = memo(function Header({
           {(view === "term" ? viewDot : termDot) && <span aria-hidden data-terminal-waits={view === "chat" || undefined} className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
       )}
-      {jumpTerminal && (
+      {openPanelTerminal && (
         <span className="relative flex shrink-0" title={termDot ? t("chat-chatview.terminal_waits_you") : undefined}>
-          <IconButton icon="terminal" label={t("lib-terminals.terminal")} onClick={openTerminalPage} />
+          <IconButton icon="terminal" label={t("lib-terminals.terminal")} onClick={openPanelTerminal} />
           {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
       )}
@@ -5412,8 +5416,9 @@ export const Header = memo(function Header({
           {othersNeed && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
-      {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}
-      {chrome && <IconButton icon="x" label={t("sidepanel.close")} onClick={chrome.onClose} />}
+      {chrome?.openPage}
+      {chrome && panelHeader.expandButton}
+      {chrome && panelHeader.closeButton}
       </div>
       {menu.anchor && (menuLayout || !session) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
       {tabs.anchor && (

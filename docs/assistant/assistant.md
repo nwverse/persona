@@ -1507,7 +1507,8 @@ windows or any main-only automatic policy.
   if turn `result` arrives first without a boundary, `failed` with Claude Code's original error (e.g. "Not enough messages to compact" for short chats).
   Claude Code's stream-json can report cancellation as local command output just before an empty result, so the node uses that notice to explain the failure.
   10 minutes without result, process exit, or node restart means `failed` (`reapAssistants` checks each minute). Automatic compaction triggered within a turn doesn't change it.
-- Not a chat turn: no Working state, push, or unarchive. Transcript `/compact` and boundary remain "Compact context" / "Context compacted" notices;
+- The manager excludes standalone compaction from work-turn tracking, including when a runtime reports Working during the operation.
+  Supervised tasks retain their waits through compaction. Transcript `/compact` and boundary remain "Compact context" / "Context compacted" notices;
   clients draw one divider per compaction: "Content above compacted · Manual · Nk tokens before compaction".
 
 ### New main chat (2026-11-04, #1727)
@@ -3284,11 +3285,36 @@ marked excerpts of up to 3,000 bytes. A message that does not fit in the remaini
 while it is within the latest eight turns.
 
 When there is no new eligible text, the manager skips the model and leaves the message checkpoint and daily attempt
-time alone. The manager log records the first such skip in a quiet stretch.
+time alone. Memory settings shows that Persona is waiting for new information.
 
 The model consolidates durable preferences and explicit corrections into `dreaming.md` in the existing assistant memory,
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if
 the note and index still match the version reviewed by the model. The assistant stores the last attempt time and checkpoints processed messages so they survive a restart. If the transcript is replaced, the new history starts a fresh checkpoint.
+
+The same switch also allows Persona to learn how the owner writes from eligible edits made before sending a message. This
+pass has its own daily limit and only updates existing contact or conversation styles after enough examples pass the
+personal-space and visibility checks. Finished-task lessons have their own switch and history.
+
+The **Memory** settings page shows whether automatic organization is off, waiting or running, with the last result and
+recent history alongside it. A completed review records whether it changed a memory, found no change or failed. Changes
+show a short summary, before and after text, and links to source messages or conversations. The manager checks the
+original conversation’s visibility each time it returns the history. When the original conversation has been deleted,
+history explains the deletion and withholds its link and the run’s summary and versions, which can combine content
+from several conversations. The run and its Undo status remain visible, as do links to any other sources that are
+still visible. Private or temporarily unavailable conversations lose their links while they are inaccessible.
+Routine completions appear in this history without a push or chat message.
+
+Undo restores the previous value only if that memory has not been edited since the recorded change. A later edit wins,
+including a change that put the same words back. A confirmed Undo can be retried without restoring the value again.
+The page keeps 30 recent attempts and offers Undo for up to 45 days. Turning organization off still lets the owner
+review history and undo previous changes. The history is available when the assistant's computer is offline. A note
+write waits for an updated Persona Link if that computer cannot keep the operation receipt needed for Undo.
+
+The owner-only `GET /api/v1/assistant/memory/dreams` returns current state, the last completed run and recent history.
+`POST /api/v1/assistant/memory/dreams/{id}/undo` returns the refreshed history. It can return 202 while the action is
+awaiting confirmation, or 409 with the same history if the memory changed after the recorded run or the Undo expired.
+The assistant records write intent before touching the note or style and confirms the history and message checkpoint
+after it has the target's receipt. A restart resumes that intent rather than requesting the same update from the model.
 
 ## Codex (2026-11-01, `codex app-server`)
 
@@ -3582,7 +3608,7 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 queued items after a restart.
 
 The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
-(including `agy` transcript `CHECKPOINT.content`, capped at 12,000 UTF-8 bytes) before falling back to
+(including `agy` transcript `CHECKPOINT.content`, capped at 24 KiB of valid UTF-8) before falling back to
 `summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
 (60 seconds). When that model is paused, not set up, fails, returns nothing or does not answer in time, the switch goes
 on at once with the recent turns, the earlier summary if any, and the handoff marked partial, so the new session is told
@@ -3593,8 +3619,9 @@ completes. Waiting out a paused model used to keep switches
 unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted or rendered, `boundLogicalHandoff` and `renderLogicalHandoff` strip any nested or
 escaped `<persona-context>`, `<persona-view-errors>`, and `<system-reminder>` blocks (preventing recursive snowball
 growth or duplication with live snapshots, Conversation Topics, and `RecoveryOnly` compaction recovery across repeated
-rotations) and enforce UTF-8 safe byte ceilings: at most 12,000 bytes for the summary, 1,200 bytes per recent turn,
-6,000 bytes across recent turns, and 16 KiB for the entire rendered `<persona-context>` handoff block without ever
+rotations) and enforce UTF-8 safe byte ceilings: at most 24 KiB for the summary, 1,200 bytes per recent turn,
+6,000 bytes across recent turns, and a whole rendered `<persona-context>` block ceiling sized to hold those
+components plus open to-dos, execution metadata and the localized template (about 36 KiB), without ever
 truncating the user's message. Any truncation keeps valid UTF-8, appends the trailing ellipsis, and marks the handoff
 partial.
 
