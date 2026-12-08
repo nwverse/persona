@@ -198,15 +198,19 @@ func TestModelsResolvedManagedProviderAndProfilesPinResolved(t *testing.T) {
 		prof.Purposes["assistant"].Effort != "high" {
 		t.Fatalf("expected pinned concrete fields on captured purpose, got %+v", prof.Purposes["assistant"])
 	}
-	if prof.Tiers["core"].Model != "gpt-6.2-sol" || prof.Tiers["core"].Effort != "high" {
-		t.Fatalf("expected concrete core tier model/effort, got %+v", prof.Tiers["core"])
+	const dailyRole = "daily"
+	if name, ok := prof.LookupTier("core"); !ok || name != dailyRole {
+		t.Fatalf("legacy core alias resolved to %q, found=%v", name, ok)
+	}
+	if daily := prof.Tiers[dailyRole]; daily.Model != "gpt-6.2-sol" || daily.Effort != "high" {
+		t.Fatalf("expected concrete daily role model/effort, got %+v", daily)
 	}
 	pr := prof.PurposesResolved["assistant"]
 	if pr.Model != "gpt-6.2-sol" || pr.ModelName != "GPT-6.2 Sol" || pr.Effort != "high" ||
 		!slices.Equal(pr.ModelEfforts, []string{"low", "medium", "high"}) {
 		t.Fatalf("unexpected PurposesResolved: %+v", prof.PurposesResolved)
 	}
-	tr := prof.TiersResolved["core"]
+	tr := prof.TiersResolved[dailyRole]
 	if tr.Model != "gpt-6.2-sol" || tr.ModelName != "GPT-6.2 Sol" || tr.Effort != "high" {
 		t.Fatalf("unexpected TiersResolved: %+v", prof.TiersResolved)
 	}
