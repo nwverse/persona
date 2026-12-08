@@ -154,8 +154,8 @@ input, never a rule.
   included, and a round the ones done since its lines; each by a short id of the batch's,
   `t1`…, which the model copies back reliably where it miscopied a task's own hex id, #24292) with their notes, project,
   when each was made and, if finished, when (#25154: a line about a to-do's matter belongs to it however long it has been open, and a line about a task's matter is attached even when its conversation settled it), latest three lines and Agents' sessions; their projects; the lanes; and the owner's ten latest corrections.
-- **The answer** (prompt version 7, #25964): `{"lines": {<line id>: {"reason", "outcome": "attach" | "new" |
-  "not_task" | "unsure", …}}}`, each line under its own id with exactly the fields its outcome takes: an attach's
+- **The answer** (prompt version 7, #25964): `{"lines": {<line id>: {"decision": "attach" | "new" | "not_task" |
+  "unsure", "reason", …}}}`, each line under its own id with exactly the fields its outcome takes: an attach's
   `task` (an open task, or `new:<line>` to join the new task another line of the batch opens), a new task's `title`,
   `project` and `lane`. The batch's own JSON Schema (`triage/schema.go`) goes with the call as the model's strict
   structured output (`ai.Request.Schema`: the Responses API's `text.format`, Chat Completions' `response_format`), so
@@ -163,7 +163,10 @@ input, never a rule.
   only, an attach naming only an offered task or another line of the batch (never words: under prompt version 6, with
   the shape asked for in the prompt only, 10 to 18 lines of a 400-line replay came back with the reason written into
   `task`; never the line's own id: with one list for every line the model joined a line to itself where it meant to
-  open a task), a project and lane only offered ones or none. The Messages and Gemini protocols and a launcher's CLI
+  open a task), a project and lane only offered ones or none. The outcome's field is named `decision` so that it is
+  first in every answer both as listed and alphabetically: a gateway measured wrote each object's fields in
+  alphabetical order, and as `outcome` it came after a new task's `lane`, so a model that began with it could never
+  answer "new" (none in 240 replayed lines). The Messages and Gemini protocols and a launcher's CLI
   are sent no schema and follow the prompt, which asks for the same shape; an upstream that refuses the parameter is
   asked once more without it (logged; the dry run counts those calls). What a row means is the core
   `ownerwords/triage/sorting` (its adapter `sortingadapt`), which still checks what a schema cannot: a row holds only

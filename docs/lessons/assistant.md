@@ -1548,7 +1548,10 @@ not stopped it. A strict JSON Schema sent with the call (`ai.Request.Schema`: Re
 - A choice that depends on the line needs the line's own list. One list of joins (`new:<line>`) shared by every line
   let the model join a line to its own id where it meant to open a task (4 of 25 lines in the first probe); each line
   now has its own attach with the other lines only.
-- The gateway wrote each object's properties in alphabetical order, not the schema's, so "the reason before the
-  decision" cannot be had by ordering a schema. Never rely on the order.
+- The gateway wrote each object's properties in alphabetical order, not the schema's. With `anyOf` branches that is
+  a trap: the model's first key picks the branch, and the "new" branch's first key was `lane`, not `outcome`, so a
+  model that began with `"outcome"` could never answer "new" (none in 240 replayed lines; it left those lines not sure
+  or joined two of them to each other). Name the field that picks the branch so it sorts first in every branch
+  (`decision`) and test that it does; "the reason before the decision" cannot be had by ordering a schema either.
 - Keep checking what a schema cannot say (a join to a line that opens nothing, a title's length), and measure the
   change with the same-window replay, not with tests alone: a schema only shows its effect on the model's real answers.
