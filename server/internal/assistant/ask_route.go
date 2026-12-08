@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1366,18 +1367,20 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 // and keeps that as the task's decision: the supervisor's call, made by self, never the user's. The agent gets it
 // marked as the assistant's answer (AnsweredBy), with reason.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) error {
-	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitizeSupervisorApprovalReason(reason)}
 	if ix.Kind == proto.IxPlan {
 		r.Approve = &allow
 		if allow {
 			r.Mode = "default"
 		} else {
 			r.Feedback = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPlan, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	} else {
 		r.Allow = &allow
 		if !allow {
 			r.Message = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPermission, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	}
 	if err := s.resolveRemembered(ix.ID, r, false); err != nil {

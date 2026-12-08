@@ -1,6 +1,8 @@
 package node
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -173,12 +175,24 @@ func (n *Node) setBlockedCodexDirs(patterns []string) {
 		r.index.mu.Unlock()
 	}
 	if changed || len(prunedHomes) > 0 || len(closedRemotes) > 0 {
+		// The pruned inventory goes to the hub at once (rememberCodex), so the copy it keeps loses the blocked homes
+		// now, not at the inventory's next change.
+		n.rememberCodex()
 		n.notifySessionsSoon()
 		select {
 		case r.reconnect <- struct{}{}:
 		default:
 		}
 	}
+}
+
+// The codex.dirs.list node RPC: every Codex home directory the node knows, blocked ones marked (#24650). Not bound to a
+// session, so it is answered from the method table (node_methods.go), not a case in Node.handleMethod.
+func init() { nodeRPC("codex.dirs.list", (*Node).codexDirsList) }
+
+// codexDirsList answers the codex.dirs.list node RPC with listCodexDirs. It takes no params.
+func (n *Node) codexDirsList(_ context.Context, _ json.RawMessage) (map[string]any, error) {
+	return map[string]any{"dirs": n.listCodexDirs()}, nil
 }
 
 // listCodexDirs returns every Codex home directory the node knows of (default, active/remembered homes, and

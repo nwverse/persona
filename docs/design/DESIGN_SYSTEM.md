@@ -1669,7 +1669,10 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   panel's own controls on the same row, above the tabs when the row is too narrow. One keyboard stop: Arrow keys, Home
   and End move along the row and show that panel at once, skipping a disabled tab; each tab names its panel and the
   panel its tab; the row has a name. The page keeps which tab is chosen (in its route, in the browser, or for the
-  visit).
+  visit). Tabs the user opens and closes (the side panel's side questions, #25791) pass `onClose`: a 20 px × in
+  `--ink-3` after each tab's words, outside the tab so the row stays one keyboard stop; Delete closes the focused tab
+  and the tab the page chooses next takes the focus. The chosen tab's bar runs under its ×, and its words (a title)
+  are cut at 12 rem, the whole title on hover.
   A tab bar is only for panels of one page. Choosing a value (a view such as List / Board, a filter, a mode) is
   `Segmented`, a radio group; going to another page is a link marked `aria-current`. No page writes its own
   `role="tablist"`: `web/src/ui/Tabs.guard.test.ts` refuses one, and its list of places still to move only shrinks (three
@@ -3663,6 +3666,15 @@ When something happened reads one way on every screen and client (the card audit
 - **A time ahead** (the owner chose this on 2026-12-06): one that asks the owner to act or to wait says how long is
   left ("in 2 hr.") — a decision's deadline, how long a question is kept, when an allowance resets; a span kept for the
   long term says its date instead. Apple: `WhenText.ahead`. Durations keep their own wording.
+- **Three kinds of time keep the clock time** (the owner chose this on 2026-12-08), because the minute itself is what
+  the reader needs there:
+  - The time separators inside a conversation (a Feishu chat, Messages) mark where a stretch of it starts; "3 hr. ago"
+    would change while the chat stays open and would not say when that was. They keep the chat apps' form (14:32,
+    Yesterday 21:30, a weekday or a date with the time). Apple: `LarkChatLayout.dayLabel`, `MessagesTime.separator`.
+  - An approval card's calendar event, alarm or reminder times are what is being approved, so the card says the exact
+    date and time. Apple: `CardTime`.
+  - The steps of an Inbox item's processing chain are a log read for its order; several steps within one hour would
+    all read "2 hr. ago". Apple: `LarkTime.short`.
 
 The rule fixes the form, not the letters: relative words within today, the date before today, the exact time on hover
 or long-press. Each client writes those words in its own localization style, and the case table pins the form only.
@@ -3676,7 +3688,8 @@ mistake to fix.
 uses it first (on the web also the Inbox list and its detail); the other time formats move over in batches, each with
 its own issue. In the iPhone app every past moment that `Fmt.relative` said is now said through `WhenText.text(of:)` (#23844);
 `Fmt.relative` is left for the targets that cannot see `WhenText` (the share extension, modules, Shared) and for a time
-ahead marked `// when-ok:`, and `scripts/test/test_apple_when_text.py` keeps the rest of the app off it.
+ahead marked `// when-ok:`, and `scripts/test/test_apple_when_text.py` keeps the rest of the app off it. The Inbox,
+Feishu document and Messages lists (#25677) and code review comments (#25679) followed.
 
 ## 6. Dark mode, Dynamic Type, accessibility baseline
 
@@ -3959,6 +3972,10 @@ Who it serves: everyday readers of English text; nothing changes for anyone with
   55%, quieter than a link), drawn by one Canvas per block, hidden from VoiceOver.
 - **Tokens** (`apple/Shared/Design/TextLookupTokens.swift`): `Theme.TextLookup.tapLimit`, `senseLimit`, `minimumScale`,
   `underline`, `underlineInset`, `underlineInk`.
+
+## Desktop text-selection side questions (#24882)
+
+Audience: people asking a related question while their main conversation continues. Reuse the transcript's one comment toolbar, the composer QuoteBar, the existing side panel, buttons, surfaces and text tokens. With a fine pointer the selection toolbar adds Quote and Side question above its existing comment field. The source-message link travels with the quote. Side question opens a draft immediately; sending creates the saved conversation. The right panel has named, closable tabs, a + action and a saved-question list that can reopen closed tabs. Closing preserves the conversation and draft. Arrow keys, Home/End select tabs; Delete closes one. Browser-reserved address-bar shortcuts are not intercepted; the desktop shell alone binds Ctrl/Cmd+L and Ctrl/Cmd+E while transcript text is selected. Side answers can be quoted into the main composer for the user to send. Promotion preserves the transcript, requires explicit confirmation and waits for an idle side. No new theme, model, permission default or native-mobile interaction is introduced.
 
 ## UI change self-check
 
