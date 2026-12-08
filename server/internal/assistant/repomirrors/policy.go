@@ -14,19 +14,19 @@ const defaultPolicyKey = "assistant.repo_mirror_defaults"
 func (c *Component) defaultPolicy(ctx context.Context) (repositorywire.RepoMirrorDefaultPolicy, error) {
 	st := c.host.Store()
 	if st == nil {
-		return repositorywire.RepoMirrorDefaultPolicy{}, repoMirrorProblem("store")
+		return repositorywire.RepoMirrorDefaultPolicy{}, repoMirrorProblem{code: "store"}
 	}
 	var policy repositorywire.RepoMirrorDefaultPolicy
 	ok, err := st.Setting(ctx, defaultPolicyKey, &policy)
 	if err != nil {
-		return repositorywire.RepoMirrorDefaultPolicy{}, repoMirrorProblem("store")
+		return repositorywire.RepoMirrorDefaultPolicy{}, repoMirrorProblem{code: "store"}
 	}
 	if !ok {
 		return repositorywire.DefaultRepoMirrorPolicy(), nil
 	}
 	policy, err = policy.Normalized()
 	if err != nil {
-		return repositorywire.RepoMirrorDefaultPolicy{}, repoMirrorProblem("store")
+		return repositorywire.RepoMirrorDefaultPolicy{}, repoMirrorProblem{code: "store"}
 	}
 	return policy, nil
 }
@@ -47,12 +47,12 @@ func (c *Component) putDefaultPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	policy, err := in.Normalized()
 	if err != nil {
-		c.writeError(w, repoMirrorProblem("invalid"))
+		c.writeError(w, repoMirrorProblem{code: "invalid"})
 		return
 	}
 	st := c.host.Store()
 	if st == nil || st.PutSetting(r.Context(), defaultPolicyKey, policy) != nil {
-		c.writeError(w, repoMirrorProblem("store"))
+		c.writeError(w, repoMirrorProblem{code: "store"})
 		return
 	}
 	apierr.WriteJSON(w, map[string]any{"manager": c.host.ManagerIdentity(), "policy": policy})

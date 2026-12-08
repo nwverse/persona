@@ -83,14 +83,14 @@ func (c *Component) jitterDelta(base time.Duration) time.Duration {
 	return time.Duration(rand.Int64N(2*spread+1) - spread)
 }
 
-type repoMirrorProblem string
+type repoMirrorProblem struct{ code string }
 
-func (e repoMirrorProblem) Error() string { return string(e) }
+func (e repoMirrorProblem) Error() string { return e.code }
 
 func (c *Component) repoMirrorStore() (repoMirrorStore, error) {
 	st, ok := c.host.Store().(repoMirrorStore)
 	if !ok {
-		return nil, repoMirrorProblem("store")
+		return nil, repoMirrorProblem{code: "store"}
 	}
 	return st, nil
 }
@@ -100,7 +100,7 @@ func (c *Component) writeError(w http.ResponseWriter, err error) {
 	var prob repoMirrorProblem
 	switch {
 	case errors.As(err, &prob):
-		code = string(prob)
+		code = prob.code
 		status = map[string]int{
 			"invalid":          http.StatusBadRequest,
 			"not_found":        http.StatusNotFound,
@@ -127,11 +127,11 @@ func (c *Component) readConfigBody(w http.ResponseWriter, r *http.Request, out a
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(out); err != nil {
-		c.writeError(w, repoMirrorProblem("invalid"))
+		c.writeError(w, repoMirrorProblem{code: "invalid"})
 		return false
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
-		c.writeError(w, repoMirrorProblem("invalid"))
+		c.writeError(w, repoMirrorProblem{code: "invalid"})
 		return false
 	}
 	return true
@@ -204,7 +204,7 @@ func (c *Component) Register(k seam.Kernel) {
 	handle := func(pattern string, fn http.HandlerFunc) {
 		k.Route(seam.NewRoute(pattern, func(w http.ResponseWriter, r *http.Request) {
 			if !k.Full(r) {
-				c.writeError(w, repoMirrorProblem("readonly"))
+				c.writeError(w, repoMirrorProblem{code: "readonly"})
 				return
 			}
 			fn(w, r)
@@ -221,16 +221,16 @@ func (c *Component) Register(k seam.Kernel) {
 		machineID := strings.TrimSpace(r.URL.Query().Get("machine_id"))
 		repoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
 		if machineID != "" && !repositorywire.ValidateMirrorMachineID(machineID) {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		if repoID != "" && !repositorywire.ValidateMirrorRepoID(repoID) {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		records, err := st.ListRepoMirrors(r.Context(), machineID, repoID)
 		if err != nil {
-			c.writeError(w, repoMirrorProblem("store"))
+			c.writeError(w, repoMirrorProblem{code: "store"})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"manager": c.host.ManagerIdentity(), "mirrors": records})
@@ -240,7 +240,7 @@ func (c *Component) Register(k seam.Kernel) {
 		repoID := r.PathValue("id")
 		machineID := r.PathValue("machine_id")
 		if !repositorywire.ValidateMirrorRepoID(repoID) || !repositorywire.ValidateMirrorMachineID(machineID) {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		st, err := c.repoMirrorStore()
@@ -250,7 +250,7 @@ func (c *Component) Register(k seam.Kernel) {
 		}
 		rec, err := st.RepoMirror(r.Context(), machineID, repoID)
 		if err != nil {
-			c.writeError(w, repoMirrorProblem("store"))
+			c.writeError(w, repoMirrorProblem{code: "store"})
 			return
 		}
 		out := c.defaultMirrorRecord(machineID, repoID)
@@ -276,7 +276,7 @@ func (c *Component) Register(k seam.Kernel) {
 		repoID := r.PathValue("id")
 		machineID := r.PathValue("machine_id")
 		if !repositorywire.ValidateMirrorRepoID(repoID) || !repositorywire.ValidateMirrorMachineID(machineID) {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		var in repositorywire.RepoMirrorConfigInput
@@ -285,7 +285,7 @@ func (c *Component) Register(k seam.Kernel) {
 		}
 		in, err := in.Normalized()
 		if err != nil {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		if _, _, err := c.host.MirrorSource(r.Context(), repoID); err != nil {
@@ -294,7 +294,7 @@ func (c *Component) Register(k seam.Kernel) {
 		}
 		release := c.activity.begin(machineID, repoID, false)
 		if release == nil {
-			c.writeError(w, repoMirrorProblem("busy"))
+			c.writeError(w, repoMirrorProblem{code: "busy"})
 			return
 		}
 		defer release()
@@ -306,7 +306,7 @@ func (c *Component) Register(k seam.Kernel) {
 		now := c.clock()
 		existing, err := st.RepoMirror(r.Context(), machineID, repoID)
 		if err != nil {
-			c.writeError(w, repoMirrorProblem("store"))
+			c.writeError(w, repoMirrorProblem{code: "store"})
 			return
 		}
 		var nextSyncAt time.Time
@@ -329,7 +329,7 @@ func (c *Component) Register(k seam.Kernel) {
 			UpdatedAt:           now,
 		})
 		if err != nil {
-			c.writeError(w, repoMirrorProblem("store"))
+			c.writeError(w, repoMirrorProblem{code: "store"})
 			return
 		}
 		if saved.Enabled && saved.AutoSync {
@@ -342,7 +342,7 @@ func (c *Component) Register(k seam.Kernel) {
 		repoID := r.PathValue("id")
 		machineID := r.PathValue("machine_id")
 		if !repositorywire.ValidateMirrorRepoID(repoID) || !repositorywire.ValidateMirrorMachineID(machineID) {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		var in struct {
@@ -355,16 +355,16 @@ func (c *Component) Register(k seam.Kernel) {
 			d.DisallowUnknownFields()
 			if err := d.Decode(&in); err != nil {
 				if !errors.Is(err, io.EOF) {
-					c.writeError(w, repoMirrorProblem("invalid"))
+					c.writeError(w, repoMirrorProblem{code: "invalid"})
 					return
 				}
 			} else if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
-				c.writeError(w, repoMirrorProblem("invalid"))
+				c.writeError(w, repoMirrorProblem{code: "invalid"})
 				return
 			}
 		}
 		if _, err := repositorywire.NormalizeMirrorTTLSeconds(in.TTLSeconds); err != nil {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		rec, live, err := c.ensure(r.Context(), machineID, repoID, in.TTLSeconds, in.Force)
@@ -379,14 +379,14 @@ func (c *Component) Register(k seam.Kernel) {
 		repoID := r.PathValue("id")
 		machineID := r.PathValue("machine_id")
 		if !repositorywire.ValidateMirrorRepoID(repoID) || !repositorywire.ValidateMirrorMachineID(machineID) {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		query := r.URL.Query()
 		force, disable := query.Get("force"), query.Get("disable")
 		if (force != "" && force != "0" && force != "1") || (disable != "" && disable != "0" && disable != "1") ||
 			force == "1" && disable == "1" {
-			c.writeError(w, repoMirrorProblem("invalid"))
+			c.writeError(w, repoMirrorProblem{code: "invalid"})
 			return
 		}
 		outcome := repositorywire.RepoMirrorCacheDeleted
@@ -415,30 +415,30 @@ func (c *Component) ensure(ctx context.Context, machineID, repoID string, ttlSec
 	}
 	release := c.activity.begin(machineID, repoID, false)
 	if release == nil {
-		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem("busy")
+		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "busy"}
 	}
 	defer release()
 	rec, err := st.RepoMirror(ctx, machineID, repoID)
 	if err != nil {
-		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem("store")
+		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "store"}
 	}
 	if rec != nil && !rec.Enabled {
-		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem("not_found")
+		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "not_found"}
 	}
 	identity, cloneURL, err := c.host.MirrorSource(ctx, repoID)
 	if err != nil {
 		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, err
 	}
 	if d, ok := c.host.Device(ctx, machineID); !ok || !d.Online && !d.Reachable {
-		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem("node_unavailable")
+		return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "node_unavailable"}
 	}
 	if rec == nil {
 		rec, err = c.enroll(ctx, st, machineID, repoID)
 		if err != nil {
-			return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem("store")
+			return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "store"}
 		}
 		if rec == nil || !rec.Enabled {
-			return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem("not_found")
+			return repositorywire.RepoMirrorRecord{}, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "not_found"}
 		}
 	}
 	info, err := c.callAndRecordRepoMirrorEnsure(ctx, st, *rec, identity, cloneURL, ttlSeconds, force, false)
@@ -459,22 +459,22 @@ func (c *Component) remove(ctx context.Context, machineID, repoID string, outcom
 	}
 	release := c.activity.begin(machineID, repoID, true)
 	if release == nil {
-		return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("busy")
+		return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem{code: "busy"}
 	}
 	defer release()
 	var res repositorywire.MirrorRemoveResponse
 	if outcome != repositorywire.RepoMirrorForgotten {
 		if d, ok := c.host.Device(ctx, machineID); !ok || !d.Online && !d.Reachable {
-			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("node_unavailable")
+			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem{code: "node_unavailable"}
 		}
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err = c.host.Call(callCtx, machineID, repositorywire.MethodRepoMirrorRemove, repositorywire.MirrorRemoveRequest{RepoID: repositorywire.RepositoryID(repoID)}, &res)
 		cancel()
 		if isUnknownMirrorMethodError(err) {
-			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("unsupported")
+			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem{code: "unsupported"}
 		}
 		if err != nil || res.RepoID != repositorywire.RepositoryID(repoID) {
-			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("remove_failed")
+			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem{code: "remove_failed"}
 		}
 		// Finish saving the removal after the Node confirms it, even if the
 		// device that requested it has disconnected.
@@ -488,7 +488,7 @@ func (c *Component) remove(ctx context.Context, machineID, repoID string, outcom
 		err = st.DeleteRepoMirror(ctx, machineID, repoID)
 	}
 	if err != nil {
-		return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("store")
+		return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem{code: "store"}
 	}
 	return res, nil
 }
@@ -516,7 +516,7 @@ func (c *Component) callAndRecordRepoMirrorEnsure(ctx context.Context, st repoMi
 	}, &info)
 	cancel()
 	if isUnknownMirrorMethodError(err) {
-		err = repoMirrorProblem("unsupported")
+		err = repoMirrorProblem{code: "unsupported"}
 		if periodic {
 			c.recordSync(ctx, st, rec, info, err, true)
 		}
@@ -524,7 +524,7 @@ func (c *Component) callAndRecordRepoMirrorEnsure(ctx context.Context, st repoMi
 	}
 	c.recordSync(ctx, st, rec, info, err, periodic)
 	if err != nil {
-		return repositorywire.MirrorInfo{}, repoMirrorProblem("sync_failed")
+		return repositorywire.MirrorInfo{}, repoMirrorProblem{code: "sync_failed"}
 	}
 	return info, nil
 }
@@ -628,7 +628,7 @@ func (c *Component) syncDueMirror(ctx context.Context, st repoMirrorStore, rec r
 		return time.Time{}
 	}
 	if d, ok := c.host.Device(ctx, machineID); !ok || !d.Online && !d.Reachable {
-		c.recordSync(ctx, st, rec, repositorywire.MirrorInfo{}, repoMirrorProblem("node_unavailable"), true)
+		c.recordSync(ctx, st, rec, repositorywire.MirrorInfo{}, repoMirrorProblem{code: "node_unavailable"}, true)
 	} else if identity, cloneURL, err := c.host.MirrorSource(ctx, repoID); err != nil {
 		c.recordSync(ctx, st, rec, repositorywire.MirrorInfo{}, err, true)
 	} else {
