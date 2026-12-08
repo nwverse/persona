@@ -58,8 +58,7 @@ type assembleFor struct {
 	MemoryNow        time.Time
 	MemoryLang       string
 	MemoryTodoClosed func(string) bool
-	// handoffRules makes a hand-off assembly split standing rules from fact details (H3).
-	handoffRules bool
+	handoffRules     bool
 }
 
 // assembled is what an assembly carries, in the ledger's order, and the ids of the sensitive ones among them.

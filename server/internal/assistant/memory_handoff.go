@@ -10,10 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A dispatched first message carries fact details and, with H3, worker-applicable standing rules whole; sensitive entries still need OwnerStarted and the confirmed topic.
-
-// handOffMemory is what task t, handed to machine, carries of the ledger and the memory extension's entries: entries
-// for any executor that apply on machine, and personal ones (every one of the extension's) on the owner's own computer.
+// handOffMemory is the ledger and extension memory task t carries to machine; personal entries go only to the owner's computer.
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
 	if s.memoryEntrySrc() == nil && s.memoryExtension == nil {
 		return assembled{}
@@ -30,9 +27,16 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		return assembled{}
 	}
 	rulesOn := memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
-	project := strings.TrimSpace(t.Project)
-	if project == "" && rulesOn && machine != "" && strings.TrimSpace(t.Cwd) != "" && s.knowledge != nil {
-		project = memoryapp.UniqueProjectSlug(s.knowledge.ProjectSlugsForDir(ctx, machine, t.Cwd))
+	project := t.Project
+	if rulesOn && strings.TrimSpace(project) == "" {
+		dir := t.Cwd
+		if dir == "" && t.WorkspaceResolved != nil {
+			dir = t.WorkspaceResolved.Path // the prepared workspace is the directory the task actually runs in
+		}
+		project = ""
+		if machine != "" && strings.TrimSpace(dir) != "" && s.knowledge != nil {
+			project = memoryapp.UniqueProjectSlug(s.knowledge.ProjectSlugsForDir(ctx, machine, dir))
+		}
 	}
 	t.Project = project
 	f := assembleFor{Role: assembleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
@@ -69,7 +73,6 @@ func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info fun
 	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}
 }
 
-// handOffMemoryContext is the context block and entries for the start's brief note and journal.
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
 	if len(a.Entries) == 0 {
