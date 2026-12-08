@@ -406,11 +406,31 @@ describe("Assistant Needs you / In progress trays", () => {
     await act(async () => loadFeed(conversation));
     expect(getFeedState().trays[conversation]).toBeUndefined();
     expect(entry("running").textContent).toBe(label.running);
+    // the number goes, the mark stays: a task at work keeps In progress drawn as working, not quiet grey (B)
+    expect(entry("running").classList).not.toContain("text-ink-3");
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
     act(() => entry("running").click());
     expect(host.querySelectorAll("[data-task-slot]")).toHaveLength(1);
     // the manager's next tray brings the number
     await hubRunning(1);
     expect(entry("running").textContent).toBe(`${label.running}1`);
+  });
+
+  it("draws In progress quiet against a hub without trays while none of its rows is at work", async () => {
+    getFeedState().trays = {};
+    trayRunning = undefined;
+    mainChat = conversation;
+    moreTodos = [{ id: "owner-todo", title: "Book the dentist", created_at: at, updated_at: at, agents: [] }];
+    todo = { ...todo, done_at: at, supervision: { ...todo.supervision!, state: "accepted" } };
+    await act(async () => {
+      await refresh();
+      await refreshTodos();
+      await loadFeed(conversation);
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    expect(entry("running").textContent).toBe(label.running);
+    expect(entry("running").classList).toContain("text-ink-3");
+    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-ink-3");
   });
 
   it("uses the same root count on the In progress capsule and header and opens a grandchild", async () => {

@@ -777,7 +777,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       {entryKeys.map((key) => {
         const open = tray === key;
         // An empty entry is drawn quiet (grey), Needs you and In progress alike, and still opens its "nothing here" line.
-        const quiet = !counts[key];
+        // Against a hub without trays In progress has no number; it is quiet only while none of its rows is at work
+        // (#25810 D5, the owner chose B: the number goes, the mark stays).
+        const quiet = key === "running" && runningCount === undefined ? !entries.running.some((item) => item.kind === "agent" || item.status !== "not_started") : !counts[key];
         // the summary is new while the hub says it still needs the owner's look (needs_look, #24076): a ring and a dot
         const fresh = key === "summary" && summaryIsNew(summary);
         return (
