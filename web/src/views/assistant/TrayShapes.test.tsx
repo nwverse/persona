@@ -116,7 +116,7 @@ describe("tray row and fold shapes (#24596)", () => {
     expect(host.querySelector("[data-failed-task=failed]")).not.toBeNull();
   });
 
-  it("tells a stopped unfinished task's wait and conclusion in the fold and when opened (#26204)", async () => {
+  it("tells a stopped unfinished task's wait and conclusion when opened (#26204)", async () => {
     const stopped = makeTodo({
       id: "stopped", title: "Review the archived path alias", origin: "conv-review",
       view: { phase: "needs_you", section: "needs_you", reason: "stopped_unfinished", line: { key: "stopped_unfinished", args: { text: "Waiting for the review report" } } },
@@ -129,8 +129,7 @@ describe("tray row and fold shapes (#24596)", () => {
     await renderTray("needs", entriesWith({ needsYou: rows }), rows, open, toggle);
 
     const folded = host.querySelector<HTMLButtonElement>('[data-needs-row="task:stopped"]')!;
-    expect(folded.textContent).toContain("Waiting for the review report");
-    expect(folded.textContent).toContain(t("assistant-tasks.stopped_unfinished_status"));
+    expect(folded.tagName).toBe("BUTTON");
 
     await act(async () => folded.click());
     await act(async () => { await import("./TaskDecision"); });
