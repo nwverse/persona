@@ -95,8 +95,17 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	var unownedStale []prompts.BriefWait
 	staleBrief := map[string]bool{}
 	ownerAsks := s.todoAsks(ctx)
+	staleThresholds := staleTodoThresholdsOf(s.settings(ctx))
+	scheduledStale, scheduledErr := s.staleScheduledTodoIDs(ctx, now)
+	if scheduledErr != nil {
+		s.logf("stale todo: briefing scheduled follow-ups unavailable: %v", scheduledErr)
+		scheduledStale = map[string]bool{}
+	}
 	for _, t := range s.staleOpenTodos() {
-		if t.DoneAt != nil || !staleTodoOlderThan(t, now, staleTodoBriefAfter) {
+		if scheduledErr != nil || scheduledStale[t.ID] {
+			continue
+		}
+		if !staleTodoEnabled(s.settings(ctx)) || t.DoneAt != nil || !staleTodoOlderThan(t, now, staleThresholds.Brief) {
 			continue
 		}
 		if queued[t.ID] != nil || len(cards[t.ID]) > 0 {

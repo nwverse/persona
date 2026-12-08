@@ -287,9 +287,27 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
 	}
-	if in.StaleTodoAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoAfterMinutes) {
-		apierr.Write(w, http.StatusBadRequest, errors.New("stale_todo_after_minutes must be 1–10080"))
+	if in.StaleTodoAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoAfterMinutes) ||
+		in.StaleTodoBriefAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoBriefAfterMinutes) ||
+		in.StaleTodoOwnerAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoOwnerAfterMinutes) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("stale todo thresholds must be integers from 1 to 10080 minutes"))
 		return
+	}
+	if in.StaleTodoAfterMinutes != nil || in.StaleTodoBriefAfterMinutes != nil || in.StaleTodoOwnerAfterMinutes != nil {
+		merged := s.settings(ctx)
+		if in.StaleTodoAfterMinutes != nil {
+			merged.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes
+		}
+		if in.StaleTodoBriefAfterMinutes != nil {
+			merged.StaleTodoBriefAfterMinutes = in.StaleTodoBriefAfterMinutes
+		}
+		if in.StaleTodoOwnerAfterMinutes != nil {
+			merged.StaleTodoOwnerAfterMinutes = in.StaleTodoOwnerAfterMinutes
+		}
+		if !validStaleTodoLadder(rawStaleTodoThresholds(merged)) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("stale todo thresholds must be ordered: supervisor <= briefing <= owner escalation"))
+			return
+		}
 	}
 	if !validSupervisionDigestMinutes(in.SupervisionTodoIntervalMinutes) || !validSupervisionDigestMinutes(in.SupervisionDedupWindowMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_digest_minutes"))
@@ -821,8 +839,17 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.SupervisionDedupWindowMinutes != nil {
 			v.SupervisionDedupWindowMinutes = in.SupervisionDedupWindowMinutes
 		}
+		if in.StaleTodoEnabled != nil {
+			v.StaleTodoEnabled = in.StaleTodoEnabled
+		}
 		if in.StaleTodoAfterMinutes != nil {
 			v.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes
+		}
+		if in.StaleTodoBriefAfterMinutes != nil {
+			v.StaleTodoBriefAfterMinutes = in.StaleTodoBriefAfterMinutes
+		}
+		if in.StaleTodoOwnerAfterMinutes != nil {
+			v.StaleTodoOwnerAfterMinutes = in.StaleTodoOwnerAfterMinutes
 		}
 		if in.QuestionTimeoutMinutes != nil {
 			v.QuestionTimeoutMinutes = in.QuestionTimeoutMinutes

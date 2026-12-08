@@ -475,6 +475,7 @@ type superviseBook struct {
 	// dedup/supervision_dedup and therefore survives restarts and manager replacement.
 	staleTodoMu    sync.Mutex
 	lastStaleSweep time.Time
+	staleOwnerMu   sync.Mutex // serializes the durable per-phase owner-notice ledger
 
 	// noMainSince is when digests started leaving signals waiting for a main conversation (zero: the last one left none
 	// waiting), noMainLogged when that was last logged (sendDigest).

@@ -23,6 +23,33 @@ func installBriefStaleTodo(s *Service, task Todo) {
 
 func briefStaleTimePtr(at time.Time) *time.Time { return &at }
 
+func TestBriefStaleTodoUsesConfiguredThresholdAndSwitch(t *testing.T) {
+	needsBriefingModule(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	e := newTodoEventEnv(t, nil)
+	hour, day := 60, 1440
+	setSettings(t, e.s, func(v *Settings) {
+		v.Main = "conv1"
+		v.StaleTodoAfterMinutes = &hour
+		v.StaleTodoBriefAfterMinutes = &day
+		v.StaleTodoOwnerAfterMinutes = &[]int{10080}[0]
+	})
+	at := now.Add(-25 * time.Hour)
+	installBriefStaleTodo(e.s, Todo{ID: "todo_brief_configured", Title: "Configured", CreatedAt: at, UpdatedAt: at})
+
+	dirs, _ := e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
+	if len(dirs) != 1 || len(dirs[0].Waits) != 1 || dirs[0].Waits[0].TodoID != "todo_brief_configured" {
+		t.Fatalf("configured 24h briefing did not include 25h item: %+v", dirs)
+	}
+	off := false
+	setSettings(t, e.s, func(v *Settings) { v.StaleTodoEnabled = &off })
+	dirs, _ = e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
+	if len(dirs) != 1 || len(dirs[0].Waits) != 0 {
+		t.Fatalf("disabled stale briefing still has rows: %+v", dirs)
+	}
+}
+
 func TestBriefDirectionsListsOnlyLongStaleUnplannedTodos(t *testing.T) {
 	needsBriefingModule(t)
 	ctx := context.Background()

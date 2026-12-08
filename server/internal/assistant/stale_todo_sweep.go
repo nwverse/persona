@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -18,11 +20,13 @@ var errStaleAcceptanceUnreadable = errors.New("stale todo: acceptance ledger is 
 // Agent, changes the to-do, closes it or schedules a follow-up. The durable supervision fingerprint deduplicates the
 // same key across scans, restarts and manager replacement; this in-memory clock only bounds inventory work.
 //
-// Independent schedule_followup runs are deliberately not parsed or inferred: their linkage to a to-do is not durable
-// and reliable enough. Consequently a to-do whose only future check is an independently scheduled follow-up may still
-// be reported here. RemindAt, structured runtime waits, Park/review/owner decisions and after prerequisites are
-// linked and do suppress it.
+// Linked schedule tasks are checked by staleScheduledTodoIDs. Independent schedule_followup runs without a durable
+// todo_id are deliberately not parsed or inferred: their linkage is not reliable enough. RemindAt, structured runtime
+// waits, Park/review/owner decisions and after prerequisites are linked and suppress it.
 func (s *Service) sweepStaleTodos(ctx context.Context, now time.Time) {
+	if !staleTodoEnabled(s.settings(ctx)) {
+		return
+	}
 	s.supervise.staleTodoMu.Lock()
 	if !s.supervise.lastStaleSweep.IsZero() && now.After(s.supervise.lastStaleSweep) && now.Sub(s.supervise.lastStaleSweep) < staleTodoSweepEvery {
 		s.supervise.staleTodoMu.Unlock()
@@ -41,13 +45,22 @@ func (s *Service) sweepStaleTodos(ctx context.Context, now time.Time) {
 		return
 	}
 	ownerAsks := s.todoAsks(ctx)
-	threshold := staleTodoAfterOf(s.settings(ctx))
+	scheduled, err := s.staleScheduledTodoIDs(ctx, now)
+	if err != nil {
+		s.logf("stale todo: read scheduled follow-ups: %v", err)
+		return
+	}
+	thresholds := staleTodoThresholdsOf(s.settings(ctx))
 	for _, t := range tasks {
-		key, minutes, ok := staleTodoCandidate(t, now, threshold)
-		if !ok || queued[t.ID] {
+		key, minutes, ok := staleTodoCandidate(t, now, thresholds.Supervisor)
+		if !ok || queued[t.ID] || scheduled[t.ID] {
 			continue
 		}
 		if _, waitingOwner := ownerAsks[t.ID]; waitingOwner {
+			continue
+		}
+		if minutes >= int(thresholds.Owner/time.Minute) {
+			s.escalateStaleTodoOwner(ctx, t, key)
 			continue
 		}
 		if _, readable, _ := s.askCopyReadable(t.ID); !readable {
@@ -81,6 +94,40 @@ func (s *Service) staleOpenTodos() []Todo {
 	return out
 }
 
+// staleScheduledTodoIDs returns to-dos with a durable, enabled schedule task explicitly linked by todo_id. An
+// overdue-but-enabled task still counts: the scheduler owns its deferred run. An exhausted Until, disabled task,
+// completed one-off or missing next run does not. Unbound follow-ups are deliberately not inferred from prose.
+func (s *Service) staleScheduledTodoIDs(ctx context.Context, now time.Time) (map[string]bool, error) {
+	tasks, _, _, err := s.schedule().PeekSchedule(ctx)
+	if err != nil {
+		return nil, err
+	}
+	loc := s.location(ctx)
+	out := make(map[string]bool)
+	for _, t := range tasks {
+		if staleScheduleHasNext(t, now, loc) {
+			out[t.TodoID] = true
+		}
+	}
+	return out, nil
+}
+
+func staleScheduleHasNext(t schedule.Task, now time.Time, loc *time.Location) bool {
+	t.TodoID = strings.TrimSpace(t.TodoID)
+	if t.TodoID == "" || !t.Enabled || t.Done() {
+		return false
+	}
+	next := t.Next(now, loc)
+	next = schedulebackoff.ClampNext(t.Enabled, next, t.FailureBackoffUntil, now)
+	if next.IsZero() {
+		return false
+	}
+	if t.Repeat != schedule.RepeatOnce && !t.Until.IsZero() && (!now.Before(t.Until) || !next.Before(t.Until)) {
+		return false
+	}
+	return true
+}
+
 // staleQueuedTodoIDs returns plan tasks with a live queue record. A queued start already has a concrete next attempt
 // and its own orphan/capacity supervision, even when no Agent link exists yet.
 func (s *Service) staleQueuedTodoIDs(ctx context.Context) (map[string]bool, error) {
@@ -107,6 +154,9 @@ func (s *Service) staleQueuedTodoIDs(ctx context.Context) (map[string]bool, erro
 // step appears. Queue/acceptance read errors are transient: the caller retains the durable signal for a later retry
 // rather than treating an unreadable store as proof that no next step exists.
 func (s *Service) staleTodoSignalCurrent(ctx context.Context, g superviseSignal, now time.Time) (bool, error) {
+	if !staleTodoEnabled(s.settings(ctx)) {
+		return false, nil
+	}
 	t, ok := s.todoNow(g.Todo)
 	if !ok {
 		return false, nil
@@ -125,7 +175,11 @@ func (s *Service) staleTodoSignalCurrent(ctx context.Context, g superviseSignal,
 	if err != nil {
 		return false, err
 	}
-	return !queued[t.ID], nil
+	scheduled, err := s.staleScheduledTodoIDs(ctx, now)
+	if err != nil {
+		return false, err
+	}
+	return !queued[t.ID] && !scheduled[t.ID], nil
 }
 
 func (s *Service) staleTodoDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {

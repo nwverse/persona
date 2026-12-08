@@ -7,8 +7,7 @@ import (
 )
 
 // defaultStaleTodoAfter is the first supervisor-review threshold for an open to-do with no Agent, structured wait,
-// owner decision, future reminder or other known next check. Later 72h/7d escalation levels can build on the same
-// stagnation key; this version sends only the first review request.
+// owner decision, future reminder or other known next check.
 const defaultStaleTodoAfter = 24 * time.Hour
 
 const (
@@ -16,9 +15,64 @@ const (
 	maxStaleTodoAfterMinutes = 7 * 24 * 60
 )
 
-// staleTodoBriefAfter is the owner-facing morning/evening briefing threshold. The first 24h signal is for the
-// supervisor; only longer-lived lack of a next step is listed for the owner, limiting notification fatigue.
-const staleTodoBriefAfter = 72 * time.Hour
+// Later levels are the owner-facing morning/evening briefing and the direct owner escalation. The first 24h signal
+// is for the supervisor; only longer-lived lack of a next step is shown to the owner.
+const (
+	defaultStaleTodoBriefAfter = 72 * time.Hour
+	defaultStaleTodoOwnerAfter = 7 * 24 * time.Hour
+)
+
+type staleTodoThresholds struct {
+	Supervisor time.Duration
+	Brief      time.Duration
+	Owner      time.Duration
+}
+
+// staleTodoEnabled defaults on for existing installations; an explicit false suppresses every stale path, including
+// queued signals, briefing rows and owner escalation.
+func staleTodoEnabled(v Settings) bool { return v.StaleTodoEnabled == nil || *v.StaleTodoEnabled }
+
+// staleTodoThresholdsOf resolves and validates the complete ladder. Invalid persisted combinations fall back to the
+// defaults rather than producing nonsensical ordering; PUT validation prevents new invalid combinations.
+func staleTodoThresholdsOf(v Settings) staleTodoThresholds {
+	cfg := rawStaleTodoThresholds(v)
+	if !validStaleTodoLadder(cfg) {
+		return staleTodoThresholds{Supervisor: defaultStaleTodoAfter, Brief: defaultStaleTodoBriefAfter, Owner: defaultStaleTodoOwnerAfter}
+	}
+	return cfg
+}
+
+func rawStaleTodoThresholds(v Settings) staleTodoThresholds {
+	cfg := staleTodoThresholds{
+		Supervisor: defaultStaleTodoAfter,
+		Brief:      defaultStaleTodoBriefAfter,
+		Owner:      defaultStaleTodoOwnerAfter,
+	}
+	if v.StaleTodoAfterMinutes != nil {
+		cfg.Supervisor = time.Duration(*v.StaleTodoAfterMinutes) * time.Minute
+	}
+	if v.StaleTodoBriefAfterMinutes != nil {
+		cfg.Brief = time.Duration(*v.StaleTodoBriefAfterMinutes) * time.Minute
+	}
+	if v.StaleTodoOwnerAfterMinutes != nil {
+		cfg.Owner = time.Duration(*v.StaleTodoOwnerAfterMinutes) * time.Minute
+	}
+	return cfg
+}
+
+func validStaleTodoAfterMinutes(n int) bool {
+	return n >= minStaleTodoAfterMinutes && n <= maxStaleTodoAfterMinutes
+}
+
+func validStaleTodoLadder(cfg staleTodoThresholds) bool {
+	return validStaleTodoAfterMinutes(int(cfg.Supervisor/time.Minute)) &&
+		validStaleTodoAfterMinutes(int(cfg.Brief/time.Minute)) &&
+		validStaleTodoAfterMinutes(int(cfg.Owner/time.Minute)) &&
+		cfg.Supervisor <= cfg.Brief && cfg.Brief <= cfg.Owner
+}
+
+// staleTodoAfterOf returns the configured supervisor threshold.
+func staleTodoAfterOf(v Settings) time.Duration { return staleTodoThresholdsOf(v).Supervisor }
 
 // staleTodoSweepEvery bounds the global inventory and prerequisite reads. Delivery dedup is independent of this
 // in-process throttle and remains in the durable supervision fingerprint history.
@@ -42,19 +96,8 @@ const (
 	staleSkipResponsible  staleTodoSkip = "responsible"
 	staleSkipRuntimeWait  staleTodoSkip = "runtime_wait"
 	staleSkipPrerequisite staleTodoSkip = "prerequisite"
+	staleSkipSchedule     staleTodoSkip = "scheduled_followup"
 )
-
-// staleTodoAfterOf returns the configured supervisor threshold, falling back to 24h for absent or invalid values.
-func staleTodoAfterOf(v Settings) time.Duration {
-	if v.StaleTodoAfterMinutes != nil && validStaleTodoAfterMinutes(*v.StaleTodoAfterMinutes) {
-		return time.Duration(*v.StaleTodoAfterMinutes) * time.Minute
-	}
-	return defaultStaleTodoAfter
-}
-
-func validStaleTodoAfterMinutes(n int) bool {
-	return n >= minStaleTodoAfterMinutes && n <= maxStaleTodoAfterMinutes
-}
 
 // staleTodoBaseline returns the newest timestamp that can represent a recorded change to the to-do or its supervision.
 // It deliberately excludes review_at, expires_at, last_reviewed_at and review_count: those are the item-lifecycle
