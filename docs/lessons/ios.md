@@ -3654,3 +3654,14 @@ else.** Chrome over a shell whose bars are overlays takes its own room instead �
 at the root (`RootView.DemoStripAbove`) — which shortens the container every page is laid out in. Keep the stack in
 place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
 its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.
+
+## An identifier on a `DisclosureSection` replaces its rows' own (2026-12-08, #26282)
+
+- `DisclosureSection` (`apple/Persona/DesignSystem/Disclosure.swift`) lays its header and its body out as rows of the
+  section, so a modifier on it reaches every row. `.accessibilityIdentifier("model-config-advanced")` on Models' Advanced
+  section was written onto the category list and Providers and Keys as well, and replaced their own
+  `model-config-scope` and `settings-model-providers`: the UI hierarchy listed every row of the open section as
+  `model-config-advanced`, and the tests looking for those rows failed with the section open. The outer identifier wins.
+- Name a fold on its label (`label: { Text("Advanced").accessibilityIdentifier(…) }`), as the purpose editor does; the
+  header's button takes it from there. A UI test that finds a row inside an identified section only by its words (as
+  `ProviderKeyReferencesUITests` does under the provider wizard's Advanced) is a sign of the same override.
