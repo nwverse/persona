@@ -668,13 +668,6 @@ func homeDirKey(dir, home, real string) string {
 	return dir
 }
 
-func (s *Service) taskWorkspaceBusy(ctx context.Context, machine, cwd, except string) error {
-	if owner := s.taskWorkspaceOwner(ctx, machine, cwd, except); owner != nil {
-		return i18n.ErrEnglish("assistant-tasks_workspace.busy", i18n.Args{"id": owner.ID, "title": owner.Title, "machine": machine, "path": cwd})
-	}
-	return nil
-}
-
 // admitTaskWorkspace resolves at the final placement and claims the actual cwd
 // before any session can start.
 func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
@@ -731,7 +724,7 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 			return err
 		}
 		if t.Workspace.Mode == workspaceNew {
-			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.plan != nil {
+			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.Plan() != nil {
 				s.tasks.workspaceMu.Unlock()
 				locked = false
 				return s.admitDispatchedWorkspace(ctx, t)
@@ -739,7 +732,7 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 			var wt proto.WorktreeCreateResult
 			var reused bool
 			var err error
-			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.reuse {
+			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.ExistingPath() != "" {
 				// An explicit branch already has a checkout. Recheck its
 				// usability without letting a missing checkout trigger creation.
 				wt, reused, err = s.findTaskWorktree(ctx, t)
