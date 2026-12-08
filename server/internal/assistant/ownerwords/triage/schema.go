@@ -15,13 +15,18 @@ const schemaName = "owner_words_triage"
 
 // answerSchema is the JSON Schema a batch's answer must match, sent as the model's strict structured output (ai.Schema),
 // so the upstream enforces it while the model writes: {"lines": {<each line's id>: its answer}}, every line of the
-// batch once and no other, in the order the batch shows them. An answer is {"reason", "outcome", …} with exactly the
-// parts its outcome takes (the reason listed first; an upstream may write the parts in another order), and it names
+// batch once and no other, in the order the batch shows them. An answer is {"decision", "reason", …} with exactly the
+// parts its outcome takes, and it names
 // only what the batch offered: an attach's "task" is one of "tasks" or "new:" and another line of the batch (never
 // words, which a model without the schema wrote there with no reason; never the line's own id, which a model offered
 // one list for every line chose for a line it meant to open a task), a new task's "project" one of "projects" or "",
 // its "lane" one of "lanes" or "". The prompt's "Answer" section describes the same shape, for the protocols the
 // schema is not sent to.
+//
+// The outcome is the first part of every answer both as listed and in alphabetical order, which is the order a gateway
+// measured wrote the parts in: the model's first word in an answer picks its outcome. Named "outcome", it came after
+// a new task's "lane", so a model that started with the outcome could no longer answer "new", and in 240 lines of a
+// replay it never did (it left those lines not sure, or joined two of them to each other).
 //
 // What a schema cannot say is still the triage's to check (sorting.Sort): a join to a line that opens no task, a title
 // past its length, a blank reason.
@@ -43,7 +48,7 @@ func answerSchemaBody(in prompts.OwnerWordsTriageInput) json.RawMessage {
 	}
 	text := obj{{"type", "string"}}
 	branch := func(outcome string, parts ...member) obj {
-		props := obj{{"reason", text}, {"outcome", oneOf(outcome)}}
+		props := obj{{answerDecision, oneOf(outcome)}, {"reason", text}}
 		props = append(props, parts...)
 		required := make([]string, len(props))
 		for i, p := range props {
@@ -102,11 +107,13 @@ func answerSchemaBody(in prompts.OwnerWordsTriageInput) json.RawMessage {
 // ref is a schema that is the one under "$defs" named name.
 func ref(name string) obj { return obj{{"$ref", "#/$defs/" + name}} }
 
-// The prompt's words for the outcomes of a new task, not a task and not sure (answerAttach is attach).
+// The prompt's words for the part of an answer that gives its outcome, and for the outcomes of a new task, not a task
+// and not sure (answerAttach is attach).
 const (
-	answerNew     = "new"
-	answerNotTask = "not_task"
-	answerUnsure  = "unsure"
+	answerDecision = "decision"
+	answerNew      = "new"
+	answerNotTask  = "not_task"
+	answerUnsure   = "unsure"
 )
 
 // oneOf is a string schema that takes only values.

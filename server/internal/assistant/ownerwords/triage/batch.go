@@ -429,7 +429,7 @@ func retryable(err error) bool {
 // a model wrote for most joins on a real hub before the answer had a schema (it still may where none is sent).
 type answerRow struct {
 	Reason  string `json:"reason"`
-	Outcome string `json:"outcome"`
+	Outcome string `json:"decision"`
 	Task    string `json:"task"`
 	New     string `json:"new"`
 	Title   string `json:"title"`

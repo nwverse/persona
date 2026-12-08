@@ -45,7 +45,7 @@ func modelServer(t *testing.T) (string, *atomic.Int32) {
 		_ = json.Unmarshal([]byte(req.Messages[0].Content), &in)
 		var rows []string
 		for _, l := range in.Lines {
-			rows = append(rows, `"`+l.ID+`":{"reason":"Chat.","outcome":"not_task"}`)
+			rows = append(rows, `"`+l.ID+`":{"reason":"Chat.","decision":"not_task"}`)
 		}
 		text, _ := json.Marshal(`{"lines":{` + strings.Join(rows, ",") + `}}`)
 		fmt.Fprintf(w, `{"model":"model-a","content":[{"type":"text","text":%s}],"usage":{"input_tokens":10,"output_tokens":2}}`, text)

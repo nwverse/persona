@@ -34,8 +34,8 @@ var schemaBatch = prompts.OwnerWordsTriageInput{
 type node = map[string]any
 
 // The answer's schema says what the prompt's "Answer" section says, so the upstream holds the model to it: every line
-// of the batch once under its own id and no other, in the batch's order; each answer the reason first, then one of
-// four outcomes with exactly its parts; an attach's task only an offered task's id or "new:" and another line of the
+// of the batch once under its own id and no other, in the batch's order; each answer one of four outcomes, given in
+// its "decision", with exactly its parts; an attach's task only an offered task's id or "new:" and another line of the
 // batch (no room for words, the v6 runs' "answer did not hold", nor for the line's own id), a new task's project and
 // lane only offered ones or "".
 func TestTheAnswerSchemaTakesOnlyWhatTheBatchOffers(t *testing.T) {
@@ -71,7 +71,7 @@ func TestTheAnswerSchemaTakesOnlyWhatTheBatchOffers(t *testing.T) {
 		}
 		for _, b := range branches {
 			props := resolve(b.(node))["properties"].(node)
-			outcome := props["outcome"].(node)["enum"].([]any)[0].(string)
+			outcome := props["decision"].(node)["enum"].([]any)[0].(string)
 			parts, ok := want[outcome]
 			if !ok || len(props) != len(parts)+2 || props["reason"].(node)["type"] != "string" {
 				t.Errorf("%s, outcome %q: %v", line, outcome, props)
@@ -94,12 +94,44 @@ func TestTheAnswerSchemaTakesOnlyWhatTheBatchOffers(t *testing.T) {
 			delete(want, outcome)
 		}
 	}
-	// The reason is listed first in each outcome (an upstream that keeps the schema's order writes it first): two lines'
-	// attach and the three outcomes every line shares.
-	if n := strings.Count(string(raw), `"properties":{"reason":`); n != 5 || strings.Contains(string(raw), `"properties":{"outcome":`) {
-		t.Errorf("%d outcomes list their reason first, want 5: %s", n, raw)
-	}
+	decisionFirst(t, raw, 5) // two lines' attach and the three outcomes every line shares
 	strictSubset(t, root, "$")
+}
+
+// decisionFirst fails unless each of the want outcomes in raw lists "decision" first and has no part that sorts before
+// it: a gateway measured wrote each object's parts in alphabetical order, and a model whose first word must be a part
+// of one outcome only (a new task's "lane" before an "outcome") can no longer choose that outcome once it has written
+// another's.
+func decisionFirst(t *testing.T, raw json.RawMessage, want int) {
+	t.Helper()
+	if n := strings.Count(string(raw), `"properties":{"decision":`); n != want {
+		t.Errorf("%d outcomes list their decision first, want %d: %s", n, want, raw)
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			if props, ok := v["properties"].(map[string]any); ok && props["decision"] != nil {
+				for key := range props {
+					if key < "decision" {
+						t.Errorf("part %q sorts before the decision: %v", key, props)
+					}
+				}
+			}
+			for _, sub := range v {
+				walk(sub)
+			}
+		case []any:
+			for _, sub := range v {
+				walk(sub)
+			}
+		}
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatal(err)
+	}
+	walk(root)
 }
 
 // A batch with no task to offer and one line has nothing to attach to: its answer is new, not a task or not sure.
@@ -114,6 +146,7 @@ func TestAnAnswerSchemaWithNothingToAttachTo(t *testing.T) {
 		t.Errorf("m1 may answer %v, want %v", got, want)
 	}
 	strictSubset(t, root, "$")
+	decisionFirst(t, triage.AnswerSchema(prompts.OwnerWordsTriageInput{Lines: []prompts.OwnerWordsTriageLine{{ID: "m1"}}}), 3)
 }
 
 // strictSubset fails on anything in schema that strict structured outputs refuse, which would make the upstream refuse
@@ -210,8 +243,8 @@ func newResponsesModel(t *testing.T, answer func(prompts.OwnerWordsTriageInput) 
 // AnswerSchema makes of the batch it shows, and sorts the lines by the answer written to it.
 func TestARoundSendsTheModelItsAnswerSchema(t *testing.T) {
 	model, client := newResponsesModel(t, func(in prompts.OwnerWordsTriageInput) string {
-		return `{"lines":{"` + in.Lines[0].ID + `":{"reason":"The login fix again.","outcome":"attach","task":"` +
-			taskShown(in, "Fix the login page") + `"},"` + in.Lines[1].ID + `":{"reason":"Thanks only.","outcome":"not_task"}}}`
+		return `{"lines":{"` + in.Lines[0].ID + `":{"decision":"attach","reason":"The login fix again.","task":"` +
+			taskShown(in, "Fix the login page") + `"},"` + in.Lines[1].ID + `":{"decision":"not_task","reason":"Thanks only."}}}`
 	})
 	st := &ownerwordstest.Store{}
 	host := &ownerwordstest.TriageHost{FakeBase: platformtest.NewBase(t), Database: st, Model: client}
