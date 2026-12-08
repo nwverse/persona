@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var validID = lazyre.New(`^[a-z][a-z0-9]*$`)
@@ -513,6 +514,7 @@ type PreparedAction struct {
 	connectorID string
 	action      string
 	summary     string
+	format      string
 	input       json.RawMessage
 
 	r       *Registry
@@ -531,6 +533,9 @@ func (p *PreparedAction) Action() string { return p.action }
 
 // Summary returns the card summary prepared by the connector and gate.
 func (p *PreparedAction) Summary() string { return p.summary }
+
+// Format returns how the card draws Summary: connectorwire.FormatMarkdown, or "" for literal text.
+func (p *PreparedAction) Format() string { return p.format }
 
 // Input returns the exact JSON arguments approved by the card.
 func (p *PreparedAction) Input() json.RawMessage { return p.input }
@@ -725,6 +730,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 			connectorID: c.ID(),
 			action:      name,
 			summary:     plan.summary,
+			format:      plan.format,
 			input:       args,
 			r:           r,
 			through:     plan.through,
@@ -887,6 +893,9 @@ type Info struct {
 	// AuthMode reports whether this connector uses account sign-in ("account") or runs accountless ("none"). Omitted by older hubs.
 	AuthMode   string                     `json:"auth_mode,omitempty"`
 	SyncHealth []connectorwire.SyncHealth `json:"sync_health,omitempty"`
+	// ExtensionID is the installed extension that hosts this connector, so a client lists it under that extension
+	// instead of as a second row of its own. Omitted for built-in connectors and by older hubs.
+	ExtensionID wireids.ExtensionID `json:"extension_id,omitempty"`
 }
 
 // MachineOnline tells every connector that depends on a computer that machine id just connected.

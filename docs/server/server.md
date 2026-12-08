@@ -715,11 +715,22 @@ Hub launches node via SSH (`personad node --stdio`), which launches assistant Cl
 
 - Run `scripts/deploy/node-launchd.sh install` on Mac: installs user LaunchAgent `com.persona.node`, persistent `personad node --attach` after login, listening ~/.persona/node-attach.sock.
 - Hub still SSH-launches `personad node --stdio`; detecting persistent listener, it forwards SSH I/O only (Relay in `internal/node/attach.go`). Persistent node handles connection; its assistant Claude / key helper inherit login session and keychain access. Hub unchanged, cannot distinguish.
-- Without persistent node (not installed, exited, stale socket), stdio handles itself as before.
+- Without persistent node (not installed, exited, stale socket), stdio handles itself as before, and keeps looking: once a persistent node listens (a Mac's starts only at the desktop sign-in, so after a restart nobody signed in to, the hub's ssh node serves itself until then) and nothing would be cut, it ends its connection as a planned restart and the hub's next one is relayed (#24268, `internal/node/attach_watch.go`). While the socket file is there it announces `resident_pending_v1`, and secret fills say the persistent node was not reached yet rather than to install one.
 - One connection at a time: new hub reconnect replaces old connection's node; waiting hooks ask new one, as with replaced SSH node. Only one persistent node.
-- `deploy.sh` replaces binary then `node-launchd.sh restart`; SSH can control login-session launchd. Hub reconnect needed for new node (restart hub / app Reconnect).
+- `deploy.sh` replaces binary then `node-launchd.sh restart`; SSH can control login-session launchd. An ssh node the hub reconnects before the new persistent node listens serves itself, then moves to it (bullet above); a node from before #24268 needs a hub reconnect (restart hub / app Reconnect).
 - Agent runtime `~/.persona/runtime.sock` belongs to persistent process, not individual hub connection (`node/runtimehost.go`). Opens at persistent startup; runtimes such as DSH plugin need not wait for hub. Hub connection replacement does not disconnect runtimes; new connection immediately lists sessions (`docs/protocol/protocol.md`, “Runtime ↔ node”).
 - `scripts/deploy/node-launchd.sh uninstall` returns to SSH-launched node. Log ~/.persona/node-attach.log.
+
+### Keep the Mac awake while the resident node runs
+
+On the Mac to keep awake, run `PERSONA_NODE_PREVENT_IDLE_SLEEP=1 ./scripts/deploy/node-launchd.sh install` after installing
+a node build that supports the setting. The resident node prevents idle system sleep even with the hub disconnected.
+The screen can still turn off and lock according to macOS settings. Closing a MacBook lid can still put it to sleep.
+
+The option is off by default. To turn it off, run `PERSONA_NODE_PREVENT_IDLE_SLEEP=0 ./scripts/deploy/node-launchd.sh install`.
+The installer remembers the setting on later runs. It reloads the node service, so wait for active conversations to finish.
+To verify that the node is holding the assertion, run `pmset -g assertions` and look for a `caffeinate`
+`PreventUserIdleSystemSleep` assertion held on behalf of the resident node's PID.
 
 ### Scheduling and privacy on the Mac (#5944)
 
@@ -969,4 +980,5 @@ Foreground app keeps WebSocket to hub, receiving change broadcasts. A 19-minute 
 - Admin failed login: admin: wrong password from <masked source>. Password set / change, scope changes, computer add / remove, device revocation, pairing-code generation each `admin: …` log, no passwords / codes. Admin 401 / 404 uses request IDs too.
 - Request IDs: `X-Request-Id` on every response, reusing app `X-Client-Request-Id` if present. The hub logs ≥400 failures and >2-second slow requests as `[<id>] method path[?query shape] -> status (duration)`. The optional shape is capped at 200 bytes and shows sorted short parameter names. Only allowlisted pagination and read options keep values of one to nine ASCII digits or `true`/`false`. Empty values stay empty and all other values are masked. Queries on share and install-script paths are omitted, and request bodies stay out of the log. A 5xx line also names the error the hub wrote itself (`apierr.WriteBody`, which notes it on the request's writer: `apierr.NoteError`): `code=<code>`, then `detail="…"` (the technical words a localized failure keeps apart from its generic `error`) or else `error="…"`, one line, quoted, clipped at 300 characters (#13468); no other response body is logged, nor is an answer the hub passes on as it is from a manager, an extension or a linked hub, whatever its status and shape (#14490). App 5xx adds “(Request <id>)”; find corresponding `journalctl --user -u personad` line.
 - Compression (#2149, `gzip.go`): `Accept-Encoding: gzip` gets gzip for >1 KB JSON / JS / CSS / HTML / SVG / plain text (Lark chat 2.9 MB → 70 KB). App, web, Go clients decompress automatically. WebSocket upgrade, persistent connections, Range, HEAD, event-stream, images / binaries, already encoded / cookie-setting responses unchanged. Admin `/admin` and `/api/v1/admin/` uncompressed to avoid cookie / CSRF size leakage (BREACH). Layer outside `logRequests`; handlers still receive logging statusWriter. Debug `curl --compressed` or `-H 'Accept-Encoding: gzip'` and inspect Content-Encoding. The web client built into personad keeps its hashed assets gzipped already and sends them as stored, and its first-screen files' brotli copies to a client that names `br` (`web.go`, `docs/web/web.md` "Precompressed assets"); `<hub data dir>/web` is still compressed as it is sent. The compressible types and the 1 KB minimum live in `server/internal/webasset`, shared with the build's precompress step.
+  The hub uses gzip level 6 for responses it compresses, including cached inbox JSON.
 - Unreachable herdr socket / restart: node logs `herdr: … failed` at most once per 30 seconds, with failure count, then reachable again; SSH stderr enters hub log.

@@ -472,6 +472,7 @@ export class Decision {
   @Trace status: string = 'open';
   @Trace revision: string = '';
   @Trace raw: string = '{}';
+  @Trace contextView: Record<string, Object> | undefined = undefined;
   @Trace resolution: Record<string, Object> | undefined = undefined;
 }
 export class DecisionField {
@@ -487,6 +488,7 @@ export class HubProfile {
   name: string = '';
   baseUrl: string = '';
   addresses: string[] = [];
+  manualAddressOrder: boolean = false;
   viaAddresses: string[] = [];
   hubId: string = '';
   pin: string = '';

@@ -58,7 +58,7 @@ func (h *Hub) errorBuild() errreport.Build {
 // teeErrors makes the hub's log also report its error lines, and count them (process_status.go).
 func (h *Hub) teeErrors() {
 	h.logger.SetOutput(&errreport.Tee{W: h.logger.Writer(), Build: h.errorBuild(), On: h.errorReportsOn, Sink: h.reportError,
-		Seen: func() { h.errs.count.add(time.Now()) }})
+		Seen: func(message string) { h.errs.count.add(time.Now(), h.errorBucketOf(message)) }})
 }
 
 // reportError queues one of the hub's reports. Never blocks and never logs: the log's writer calls it.
@@ -109,6 +109,13 @@ func recoverPanics(h *Hub, next http.Handler) http.Handler {
 			if v == http.ErrAbortHandler {
 				panic(v)
 			}
+			if isArtifactPublicPath(r.URL.Path) {
+				h.logf("artifacts handler failed on %s", routeOf(r))
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				http.Error(w, "Internal Server Error\n", http.StatusInternalServerError)
+				return
+			}
 			if strings.HasPrefix(r.URL.Path, "/share/") || strings.HasPrefix(r.URL.Path, publicSharePrefix) || strings.Contains(r.URL.Path, "/agent-shares") {
 				// A panic value or captured stack can contain a bearer or prepared
 				// content. Sharing never sends either to logs or error telemetry.
@@ -119,6 +126,9 @@ func recoverPanics(h *Hub, next http.Handler) http.Handler {
 			}
 			stack := debug.Stack()
 			where := r.Method + " " + routeOf(r)
+			if pattern := h.errorRoute(r.Method, r.URL.EscapedPath()); pattern != "" {
+				where = pattern
+			}
 			// one Write with the marker: the log's tee does not report it again
 			h.logf("%s handler %s: %v\n%s", errreport.Reported, where, v, stack)
 			if h.errorReportsOn() {
@@ -130,10 +140,25 @@ func recoverPanics(h *Hub, next http.Handler) http.Handler {
 	})
 }
 
+func isArtifactPublicPath(p string) bool {
+	if strings.HasPrefix(p, publicArtifactSitePrefix) || strings.HasPrefix(p, publicArtifactPreviewPrefix) {
+		return true
+	}
+	for _, prefix := range []string{"/s/", "/p/"} {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			tok, _, _ := strings.Cut(rest, "/")
+			if isWellFormedArtifactToken(tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // routeOf says which route r is without its ids: the mux's pattern when it has one, else the path's first three
 // segments (/api/v1/sessions).
 func routeOf(r *http.Request) string {
-	if strings.HasPrefix(r.URL.Path, "/share/") || strings.HasPrefix(r.URL.Path, publicSharePrefix) {
+	if strings.HasPrefix(r.URL.Path, "/share/") || strings.HasPrefix(r.URL.Path, publicSharePrefix) || isArtifactPublicPath(r.URL.Path) {
 		return loggedPath(r.URL.Path)
 	}
 	if r.Pattern != "" {

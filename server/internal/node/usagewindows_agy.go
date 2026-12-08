@@ -143,7 +143,7 @@ func (n *Node) collectAgyWrapperUsage(ctx context.Context, previous map[string]a
 				return nil
 			}
 			updates[target.name] = agyUsageProbe{next: started.Add(agyUsageMinInterval)}
-			account.SourceKey = agyUsagePrefix + codexUsageKey(target.name)[:16]
+			account.SourceKey = proto.AgyLauncherUsageSource(target.name)
 			found[account.SourceKey] = account
 			return nil
 		})
@@ -657,7 +657,15 @@ func agyWrapperCommand(ctx context.Context, launcher agyUsageLauncher, dir strin
 		if launcher.path != "" {
 			command = scriptPath(launcher.path)
 		}
-		cmd = loginShell(ctx, command+" "+shellArgs)
+		if runtime.GOOS == "windows" {
+			name := launcher.name
+			if launcher.path != "" {
+				name = launcher.path
+			}
+			cmd = loginShell(ctx, "& "+powerShellQuote(name)+localShellArgs(args))
+		} else {
+			cmd = loginShell(ctx, command+" "+shellArgs)
+		}
 	}
 	cmd.Dir = dir
 	const configDir = "ANTIGRAVITY_CLI_CONFIG_DIR"

@@ -44,18 +44,10 @@ nonisolated enum PersonalTodoFilter: String, CaseIterable, Hashable, Identifiabl
     }
 }
 
-/// View mode for Personal To-dos (list vs server-projected calendar).
-nonisolated enum PersonalTodoViewMode: String, CaseIterable, Hashable, Sendable {
-    case list
-    case calendar
-}
-
 nonisolated enum TasksKernelFormat {
     private static let isoDateTimeStyle = Date.ISO8601FormatStyle()
     private static let shortDateStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
     private static let shortDateTimeStyle = Date.FormatStyle(date: .abbreviated, time: .shortened)
-    private static let shortTimeStyle = Date.FormatStyle(date: .omitted, time: .shortened)
-    private static let weekdayHeaderStyle = Date.FormatStyle().weekday(.abbreviated).month(.abbreviated).day()
 
     static func civilDateString(from date: Date, calendar: Calendar = .current) -> String {
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
@@ -98,22 +90,6 @@ nonisolated enum TasksKernelFormat {
         date.formatted(shortDateStyle)
     }
 
-    static func shortTime(_ date: Date) -> String {
-        date.formatted(shortTimeStyle)
-    }
-
-    static func calendarDayHeading(_ civilDay: String) -> String {
-        guard let date = parseCivilDate(civilDay) else { return civilDay }
-        return date.formatted(weekdayHeaderStyle)
-    }
-
-    /// Computes a 7-day civil date window `[from, to)` starting from the anchor day (exclusive upper bound).
-    static func weekRange(startingAt anchor: Date, calendar: Calendar = .current) -> (from: String, to: String) {
-        let start = calendar.startOfDay(for: anchor)
-        let end = calendar.date(byAdding: .day, value: 7, to: start) ?? start
-        return (civilDateString(from: start, calendar: calendar), civilDateString(from: end, calendar: calendar))
-    }
-
     static func phaseTitle(_ phase: CoreTaskPhase) -> String {
         switch phase {
         case .idle: String(localized: "Idle [Tasks Kernel]")
@@ -124,6 +100,21 @@ nonisolated enum TasksKernelFormat {
         case .done: String(localized: "Done [Tasks Kernel]")
         case .cancelled: String(localized: "Cancelled [Tasks Kernel]")
         case .unknown: String(localized: "Unknown [Tasks Kernel]")
+        }
+    }
+
+    /// The status chip's words (#24266): why an idle task is idle when the hub says, so work an Agent already did does
+    /// not read "Idle"; else the phase. A task nobody has started, an older hub (no `idle`) and a reason this build does
+    /// not know keep the phase's word. Each reason uses the words iOS already has for it.
+    static func statusTitle(_ summary: TaskSummary) -> String {
+        guard summary.phase == .idle, let idle = summary.idle else { return phaseTitle(summary.phase) }
+        switch idle.reason {
+        case .queued: return String(localized: "Queued [Tasks Kernel]")
+        case .startFailed: return String(localized: "Didn't Start")
+        case .finished: return StateName.followUp.text
+        case .stopped: return String(localized: "Nobody is working on this")
+        case .computerOffline: return String(localized: "Computer Offline [Tasks Kernel]")
+        case .notStarted, .unknown: return phaseTitle(summary.phase)
         }
     }
 
@@ -263,6 +254,17 @@ nonisolated enum TasksKernelFormat {
                 !isPersonalDone(item) && !isPersonalSomeday(item, now: now)
             }
         }
+    }
+
+    /// Personal To-dos' search (#24893, the web's `matchesPersonalSearch`): `words` (`TodoSearch.words`, "" for no
+    /// search) in the title, the notes, the section or a checklist step, compared as the To-dos page's search compares
+    /// (`localizedStandardContains`: case and width ignored).
+    static func personalItem(_ item: PersonalTodoItem, matches words: String) -> Bool {
+        guard !words.isEmpty else { return true }
+        return item.title.localizedStandardContains(words)
+            || item.notes?.localizedStandardContains(words) == true
+            || item.section?.localizedStandardContains(words) == true
+            || item.checklist?.contains { $0.title.localizedStandardContains(words) } == true
     }
 
     static func personalCounts(_ items: [PersonalTodoItem], now: Date = .now) -> (active: Int, someday: Int, done: Int) {

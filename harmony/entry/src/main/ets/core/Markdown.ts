@@ -22,8 +22,25 @@ function extractSlotMarker(value: string): { clean: string; slotId: string } {
   const cleanBefore = before.endsWith(' ') ? before.slice(0, -1) : before;
   return { clean: cleanBefore + after, slotId: id };
 }
-export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image' | 'math';
+export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'strikethrough' | 'code' | 'link' | 'file' | 'image' | 'math';
 export type MarkdownBlockKind = 'paragraph' | 'heading' | 'code' | 'rule' | 'quote' | 'list' | 'list-item' | 'table' | 'raw';
+
+export interface MarkdownCoreHooks {
+  projectMarkdown?: (input: string) => string;
+}
+
+let markdownCoreHooks: MarkdownCoreHooks = {};
+
+/** Binds optional native Rust Markdown parser hook (`libpersona_core_ohos.so`). */
+export function bindMarkdownCoreHooks(hooks: MarkdownCoreHooks): void {
+  const next: MarkdownCoreHooks = {};
+  if (hooks.projectMarkdown) next.projectMarkdown = hooks.projectMarkdown;
+  markdownCoreHooks = next;
+}
+
+export function hasMarkdownCoreHooks(): boolean {
+  return markdownCoreHooks.projectMarkdown !== undefined;
+}
 
 // System body, the rounded MarkdownUI 17-point ScaledMetric, and the CJK fallback's measured advance.
 // CoreText switches from PingFang UI Text to its optically narrower Display face at 20 points.
@@ -70,7 +87,7 @@ export function markdownProseRuns(text: string): MarkdownProseRun[] {
 
 export function hasHanProse(nodes: MarkdownInline[]): boolean {
   return nodes.some((node: MarkdownInline) => node.kind === 'text' && /[\u3400-\u9fff]/.test(node.text) ||
-    (node.kind === 'bold' || node.kind === 'italic') && hasHanProse(node.children));
+    (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough') && hasHanProse(node.children));
 }
 
 export class MarkdownInline {
@@ -336,7 +353,7 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
       if (node.kind === 'code') code(node, node.text);
       else if (node.kind === 'text') prose(node.text);
       else if (node.kind === 'math') prose(node.text);
-      else if (node.kind === 'image') prose(markdownInlineText(node.children));
+      else if (node.kind === 'image') prose(safeHttpUrl(node.url) ? node.source : markdownInlineText(node.children));
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
         if (hasMediaOwner && chatImagePath(node.url, workspaceRoot)) { pad(); pad(); append(label); }
@@ -408,7 +425,7 @@ export function structuredBubble(text: string): boolean {
   return text.includes('\n') || /^ {0,3}(?:>|#{1,6}\s|[-+*]\s|\d+[.)]\s|~~~|```)/.test(text);
 }
 
-function safeHttpUrl(value: string): boolean {
+export function safeHttpUrl(value: string): boolean {
   if (!/^https?:\/\//i.test(value)) return false;
   if (/[\u0000-\u0020\u007f<>"'\\]/.test(value)) return false;
   const authority = value.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
@@ -576,7 +593,7 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
   const leaves: MarkdownInline[] = [];
   const walk = (parts: MarkdownInline[]): void => {
     for (const node of parts) {
-      if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'link') walk(node.children);
+      if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough' || node.kind === 'link') walk(node.children);
       else leaves.push(node);
     }
   };
@@ -592,8 +609,116 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
   return nodes;
 }
 
+function hydrateInlineKind(raw: Object | undefined): MarkdownInlineKind {
+  const kind = typeof raw === 'string' ? raw : '';
+  if (kind === 'bold' || kind === 'italic' || kind === 'strikethrough' || kind === 'code' ||
+    kind === 'link' || kind === 'file' || kind === 'image' || kind === 'math') {
+    return kind;
+  }
+  return 'text';
+}
+
+function hydrateBlockKind(raw: Object | undefined): MarkdownBlockKind {
+  const kind = typeof raw === 'string' ? raw : '';
+  if (kind === 'heading' || kind === 'code' || kind === 'rule' || kind === 'quote' ||
+    kind === 'list' || kind === 'list-item' || kind === 'table' || kind === 'raw') {
+    return kind;
+  }
+  return 'paragraph';
+}
+
+function hydrateInlines(raw: Object | undefined): MarkdownInline[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw as Object[];
+  const out: MarkdownInline[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, Object>;
+    const node = new MarkdownInline(
+      hydrateInlineKind(obj['kind']),
+      typeof obj['text'] === 'string' ? obj['text'] as string : '',
+      typeof obj['url'] === 'string' ? obj['url'] as string : '',
+      hydrateInlines(obj['children']),
+      typeof obj['source'] === 'string' ? obj['source'] as string : ''
+    );
+    node.gapBefore = obj['gapBefore'] === true;
+    node.gapAfter = obj['gapAfter'] === true;
+    out.push(node);
+  }
+  return out;
+}
+
+function hydrateTableRow(entry: Object | undefined): MarkdownTableRow {
+  const row = new MarkdownTableRow();
+  if (!entry || typeof entry !== 'object') return row;
+  const obj = entry as Record<string, Object>;
+  row.header = obj['header'] === true;
+  if (Array.isArray(obj['cells'])) {
+    const rawCells = obj['cells'] as Object[];
+    for (let i = 0; i < rawCells.length; i++) {
+      row.cells.push(hydrateInlines(rawCells[i]));
+    }
+  }
+  if (Array.isArray(obj['cellSlotIds'])) {
+    const rawSlots = obj['cellSlotIds'] as Object[];
+    for (let i = 0; i < rawSlots.length; i++) {
+      row.cellSlotIds.push(typeof rawSlots[i] === 'string' ? rawSlots[i] as string : '');
+    }
+  }
+  return row;
+}
+
+function hydrateBlocks(raw: Object | undefined): MarkdownBlock[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw as Object[];
+  const out: MarkdownBlock[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, Object>;
+    const block = new MarkdownBlock(
+      hydrateBlockKind(obj['kind']),
+      typeof obj['source'] === 'string' ? obj['source'] as string : ''
+    );
+    if (typeof obj['slotId'] === 'string') block.slotId = obj['slotId'] as string;
+    if (typeof obj['text'] === 'string') block.text = obj['text'] as string;
+    if (typeof obj['language'] === 'string') block.language = obj['language'] as string;
+    if (typeof obj['marker'] === 'string') block.marker = obj['marker'] as string;
+    block.ordered = obj['ordered'] === true;
+    if (typeof obj['level'] === 'number') block.level = obj['level'] as number;
+    if (Array.isArray(obj['alignments'])) {
+      const rawAlign = obj['alignments'] as Object[];
+      for (let j = 0; j < rawAlign.length; j++) {
+        block.alignments.push(typeof rawAlign[j] === 'string' ? rawAlign[j] as string : 'start');
+      }
+    }
+    block.children = hydrateBlocks(obj['children']);
+    block.items = hydrateBlocks(obj['items']);
+    if (Array.isArray(obj['rows'])) {
+      const rawRows = obj['rows'] as Object[];
+      for (let j = 0; j < rawRows.length; j++) {
+        block.rows.push(hydrateTableRow(rawRows[j]));
+      }
+    }
+    block.inlines = hydrateInlines(obj['inlines']);
+    out.push(block);
+  }
+  return out;
+}
+
 /** A block's inline nodes, with the room inline code keeps beside CJK letters marked. */
 export function parseInlines(value: string): MarkdownInline[] {
+  if (!value) return [];
+  const hook = markdownCoreHooks.projectMarkdown;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ text: value, inline_only: true }))) as Record<string, Object>;
+      if (parsed && typeof parsed === 'object') {
+        return hydrateInlines(parsed['inlines']);
+      }
+    } catch (_) {}
+  }
   return markCodeGaps(parseInlineMarkdown(value));
 }
 
@@ -629,6 +754,7 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
         const mathTex = imagePrefix ? decodePersonaMathUri(candidate.url) : undefined;
         if (mathTex !== undefined) nodes.push(new MarkdownInline('math', mathTex, candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('link', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && (markdownFilePath(candidate.url) || localImageDestination(candidate.url))) nodes.push(new MarkdownInline('file', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else appendPlain(nodes, source);
@@ -863,6 +989,16 @@ function leadingSpaces(value: string): number {
 }
 
 export function parseMarkdown(source: string, extractSlots: boolean = false): MarkdownBlock[] {
+  if (!source) return [];
+  const hook = markdownCoreHooks.projectMarkdown;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ text: source, extract_slots: extractSlots }))) as Record<string, Object>;
+      if (parsed && typeof parsed === 'object') {
+        return hydrateBlocks(parsed['blocks']);
+      }
+    } catch (_) {}
+  }
   return new MarkdownParser(source.replace(/\r\n?/g, '\n'), extractSlots).parse();
 }
 
@@ -870,6 +1006,7 @@ export function markdownInlineText(nodes: MarkdownInline[]): string {
   let result = '';
   for (const node of nodes) {
     if (node.kind === 'text' || node.kind === 'code' || node.kind === 'math') result += node.text;
+    else if (node.kind === 'image' && safeHttpUrl(node.url)) result += node.source;
     else result += markdownInlineText(node.children);
   }
   return result;
@@ -1077,4 +1214,72 @@ export function shortenedFileLinkLabel(
   if (!shortened) return rawLabel;
   const suffix = splitFilePathSuffix(trimmed).suffix || splitFilePathSuffix(node.url).suffix;
   return shortened + suffix;
+}
+
+/** Host (plus non-default port) for http/https links, else raw destination (#24195). */
+export function outwardPlace(href: string | undefined): string {
+  if (!href) return '';
+  const raw = href.trim();
+  if (!raw) return '';
+  const match = /^(https?):\/\/([^/?#]+)/i.exec(raw);
+  if (!match) return raw;
+  const authority = match[2];
+  const atIdx = authority.lastIndexOf('@');
+  return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+}
+
+/** Returns ` (host)` suffix for outward Markdown links unless visible label already names it. */
+export function outwardLinkHostSuffix(label: string, href: string | undefined): string {
+  if (!href) return '';
+  const place = outwardPlace(href);
+  if (!place) return '';
+  const cleanLabel = (label || '').trim();
+  if (cleanLabel === href.trim() || cleanLabel === place) return '';
+  return ` (${place})`;
+}
+
+/** Label for an outward Markdown image that must never be fetched automatically (#24195). */
+export function outwardImageLabel(baseText: string, alt: string, href: string | undefined): string {
+  const host = outwardPlace(href);
+  const head = baseText.replace('{host}', host);
+  const cleanAlt = (alt || '').trim();
+  return cleanAlt ? `${head} · ${cleanAlt}` : head;
+}
+
+const ASSISTANT_FILE_TAG_RE = /<persona-file\b([^>]*?)\/?>(?:\s*<\/persona-file>)?/gi;
+const ASSISTANT_FILE_PATH_ATTR_RE = /\bpath\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ASSISTANT_REPLY_PATH_RE = new RegExp(
+  '(?:^|[\\s`\'\"(（「:：])((?:~/|/(?!/))[^\\s`\'"()（）<>「」，。；！？]*\\.(?:mp4|m4v|mov|webm|mkv|mp3|m4a|aac|wav|flac|ogg|opus|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|csv|ipynb|html|zip|key|pages|numbers))(?=$|[\\s`\'\")）」，。；！？.,:;!?])',
+  'gim'
+);
+
+/**
+ * Extracts `<persona-file path="...">` tags and media/document paths named in assistant replies (#25585),
+ * preserving order and deduplicating up to 8 paths so replies with `>= 2` files fold via Disclosure.
+ */
+export function extractAssistantReplyFiles(text: string): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  const add = (candidate: string): void => {
+    const clean = candidate.trim();
+    if (!clean || clean.startsWith('//') || clean.split('/').includes('..')) return;
+    if (!out.includes(clean) && out.length < 8) out.push(clean);
+  };
+  if (text.includes('<persona-file')) {
+    ASSISTANT_FILE_TAG_RE.lastIndex = 0;
+    let m: RegExpExecArray | null = ASSISTANT_FILE_TAG_RE.exec(text);
+    while (m !== null) {
+      const pa = ASSISTANT_FILE_PATH_ATTR_RE.exec(m[1] || '');
+      if (pa) add(pa[1] !== undefined ? pa[1] : (pa[2] || ''));
+      m = ASSISTANT_FILE_TAG_RE.exec(text);
+    }
+  }
+  ASSISTANT_REPLY_PATH_RE.lastIndex = 0;
+  let pm: RegExpExecArray | null = ASSISTANT_REPLY_PATH_RE.exec(text);
+  while (pm !== null) {
+    add(pm[1] || '');
+    if (out.length >= 8) break;
+    pm = ASSISTANT_REPLY_PATH_RE.exec(text);
+  }
+  return out;
 }

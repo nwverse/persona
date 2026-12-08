@@ -359,6 +359,11 @@ export interface Permissions {
    */
   routine_facts?: boolean;
   /**
+   * The manager asks this extension over its local HTTP socket to stream decoded meeting audio into the meeting
+   * recording capture port, and supplies per-meeting endpoints when requested. Needed by contributes.meeting_audio.
+   */
+  meeting_audio?: boolean;
+  /**
    * It receives the error and crash reports of the hub and the user's devices, scrubbed (no message text, tokens,
    * user names, machine names or IP addresses). Needed by contributes.error_reports.
    */
@@ -400,6 +405,7 @@ export interface Contributes {
   connectors?: ConnectorItem[];
   voice?: NamedItem[];
   transcription?: NamedItem[];
+  meeting_audio?: MeetingAudioItem[];
   speech?: NamedItem[];
   computer?: NamedItem[];
   browser?: NamedItem[];
@@ -1009,6 +1015,25 @@ export interface RoutineFactsItem {
 }
 
 /**
+ * Identifies one meeting audio contribution within its extension.
+ */
+export type MeetingAudioContributionID = string & { readonly __brand: "MeetingAudioContributionID" };
+/** A MeetingAudioContributionID from its raw string. */
+export function meetingAudioContributionID(raw: string): MeetingAudioContributionID {
+  return raw as MeetingAudioContributionID;
+}
+
+/**
+ * A meeting audio stream decoder served over the extension's HTTP socket (/meeting-audio/<id>/ws), dialed only by the
+ * manager. Requires an HTTP runtime and permissions.meeting_audio.
+ */
+export interface MeetingAudioItem {
+  id: MeetingAudioContributionID;
+  name?: string;
+  kinds: string[];
+}
+
+/**
  * Identifies one scheduled job within its extension.
  */
 export type ScheduleContributionID = string & { readonly __brand: "ScheduleContributionID" };
@@ -1404,6 +1429,19 @@ export type MCPToolAccess = "read" | "write" | (string & {});
 export const MCPTOOL_ACCESSES = ["read", "write"] as const;
 
 /**
+ * The tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is omitted the class
+ * is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes outside Persona
+ * (mail_send, message_send…); it may stay in a fixed core set. high is an S2 tool: privileged execution, credential
+ * stores, network/host operations, desktop or device control, or endpoint probing. High tools never enter a fixed
+ * core set and are excluded from tools/list, search and call by default in ordinary, Space and coding-Agent
+ * conversations unless the owner explicitly allowlists the name in MCP tool visibility; in the main conversation they
+ * stay folded and discoverable. Declare high for credential-manager, network-operations, remote-control and
+ * endpoint-probing tools; the hub keeps an exact built-in S2 table and never guesses from names.
+ */
+export type MCPToolSensitivity = "normal" | "outward" | "high" | (string & {});
+export const MCPTOOL_SENSITIVITIES = ["normal", "outward", "high"] as const;
+
+/**
  * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
  * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
  * values.
@@ -1421,6 +1459,7 @@ export interface MCPToolItem {
   description: string;
   input_schema: MCPToolInputSchema;
   access: MCPToolAccess;
+  sensitivity?: MCPToolSensitivity;
   /**
    * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
    * one under extension dev. Without it only the assistant's conversations get it.
@@ -1841,6 +1880,16 @@ export interface InitializeResult {
 }
 
 /**
+ * The authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device or unidentified
+ * callers.
+ */
+export type ViewerDeviceID = string & { readonly __brand: "ViewerDeviceID" };
+/** A ViewerDeviceID from its raw string. */
+export function viewerDeviceID(raw: string): ViewerDeviceID {
+  return raw as ViewerDeviceID;
+}
+
+/**
  * ui.render's and ui.action's parameters: what to draw, where, for whom.
  */
 export interface UIParams {
@@ -1859,6 +1908,7 @@ export interface UIParams {
   tz?: string;
   locale?: string;
   platform?: Platform;
+  viewer_device_id?: ViewerDeviceID;
   machine?: UIMachine;
   launcher?: UILauncher;
   item?: UIInboxItem;
@@ -2588,6 +2638,14 @@ export interface View {
    */
   counts?: ViewCount[];
   /**
+   * The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+   * #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+   * card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+   * already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it:
+   * the entry then shows no number. The card's root only.
+   */
+  entry_count?: number;
+  /**
    * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
    * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)
    * or nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The
@@ -2597,6 +2655,8 @@ export interface View {
 }
 
 export interface Section {
+  /** Whether to show this section. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots. */
   key?: string;
   title?: string;
@@ -2662,6 +2722,8 @@ export const COMPONENT_SINCE: Record<string, number> = { text: 1, metric: 1, pro
  */
 export interface TextComponent {
   type: "text";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: BindableString;
   style?: TextStyle;
@@ -2672,6 +2734,8 @@ export interface TextComponent {
  */
 export interface MetricComponent {
   type: "metric";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   label: BindableString;
   value: BindableString;
@@ -2687,6 +2751,8 @@ export interface MetricComponent {
  */
 export interface ProgressComponent {
   type: "progress";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   label: BindableString;
   ratio: BindableNumber;
@@ -2705,6 +2771,8 @@ export interface ProgressComponent {
  */
 export interface RowComponent {
   type: "row";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: BindableString;
   subtitle?: BindableString;
@@ -2731,6 +2799,8 @@ export interface RowComponent {
  */
 export interface ButtonComponent {
   type: "button";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   action: Action;
@@ -2742,6 +2812,8 @@ export interface ButtonComponent {
  */
 export interface LinkComponent {
   type: "link";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   url: string;
@@ -2752,6 +2824,8 @@ export interface LinkComponent {
  */
 export interface FieldComponent {
   type: "field";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   label: string;
@@ -2772,6 +2846,8 @@ export interface FieldComponent {
  */
 export interface DividerComponent {
   type: "divider";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
 }
 
@@ -2782,6 +2858,8 @@ export interface DividerComponent {
  */
 export interface ChartComponent {
   type: "chart";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ChartKind;
   series: ChartSeries[];
@@ -2800,6 +2878,8 @@ export interface ChartComponent {
  */
 export interface StatGridComponent {
   type: "stat_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   stats: Stat[];
 }
@@ -2809,6 +2889,8 @@ export interface StatGridComponent {
  */
 export interface SegmentedComponent {
   type: "segmented";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   choices: Choice[];
@@ -2823,6 +2905,8 @@ export interface SegmentedComponent {
  */
 export interface MarkdownComponent {
   type: "markdown";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: string;
 }
@@ -2833,10 +2917,23 @@ export interface MarkdownComponent {
  */
 export interface TableComponent {
   type: "table";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   columns: TableColumn[];
   rows: (string[])[];
   caption?: string;
+  /** Whether the person can sort rows by a column locally. */
+  sortable?: boolean;
+  /** Optional styles tied to the original row and column indexes. */
+  cell_styles?: TableCellStyle[];
+}
+
+export interface TableCellStyle {
+  row: number;
+  col: number;
+  tone?: Tone;
+  badge?: Badge;
 }
 
 /**
@@ -2844,6 +2941,8 @@ export interface TableComponent {
  */
 export interface EmptyComponent {
   type: "empty";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   detail?: string;
@@ -2858,6 +2957,8 @@ export interface EmptyComponent {
  */
 export interface LoadingComponent {
   type: "loading";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
 }
@@ -2868,6 +2969,8 @@ export interface LoadingComponent {
  */
 export interface HtmlComponent {
   type: "html";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   html: string;
   height?: number;
@@ -2880,6 +2983,8 @@ export interface HtmlComponent {
  */
 export interface HeaderComponent {
   type: "header";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   subtitle?: string;
@@ -2893,6 +2998,8 @@ export interface HeaderComponent {
  */
 export interface BreadcrumbComponent {
   type: "breadcrumb";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   crumbs: Crumb[];
 }
@@ -2904,6 +3011,8 @@ export interface BreadcrumbComponent {
  */
 export interface FileTreeComponent {
   type: "file_tree";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   entries: TreeEntry[];
   selected?: string;
@@ -2917,6 +3026,8 @@ export interface FileTreeComponent {
  */
 export interface CodeComponent {
   type: "code";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path?: string;
   language?: string;
@@ -2947,6 +3058,8 @@ export interface CodeComponent {
  */
 export interface DiffComponent {
   type: "diff";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path: string;
   old_path?: string;
@@ -2991,6 +3104,8 @@ export interface DiffComponent {
  */
 export interface CommentThreadComponent {
   type: "comment_thread";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   comments: Comment[];
@@ -3004,6 +3119,8 @@ export interface CommentThreadComponent {
  */
 export interface ComposerComponent {
   type: "composer";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   placeholder?: string;
@@ -3018,6 +3135,8 @@ export interface ComposerComponent {
  */
 export interface ImageComponent {
   type: "image";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   src: ImageSource;
   /** Read out, and shown when the picture does not load. */
@@ -3035,6 +3154,8 @@ export interface ImageComponent {
  */
 export interface GridComponent {
   type: "grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   tiles: Tile[];
   max_columns?: number;
@@ -3046,6 +3167,8 @@ export interface GridComponent {
  */
 export interface CarouselComponent {
   type: "carousel";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   tiles: Tile[];
@@ -3063,10 +3186,14 @@ export interface CarouselComponent {
  */
 export interface GraphComponent {
   type: "graph";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps the person's pan, zoom and folding across redraws of the page. */
   key?: string;
   nodes: GraphNode[];
   edges?: GraphEdge[];
+  /** An ordered walkthrough that highlights nodes and edges already in the graph. */
+  steps?: GraphStep[];
   layout?: GraphLayout;
   direction?: GraphDirection;
   /** A node's id: drawn as selected, and the canvas opens centred on it. */
@@ -3124,6 +3251,20 @@ export interface GraphNodeLink {
 export interface GraphEdge {
   from: string;
   to: string;
+  label?: string;
+  tone?: Tone;
+}
+
+export interface GraphStepEdge {
+  from: string;
+  to: string;
+}
+
+export interface GraphStep {
+  title: string;
+  detail?: string;
+  nodes?: string[];
+  edges?: GraphStepEdge[];
 }
 
 /**
@@ -3151,6 +3292,8 @@ export const GRAPH_DIRECTIONS = ["right", "down"] as const;
  */
 export interface SceneComponent {
   type: "scene";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps the person's camera across redraws of the page. */
   key?: string;
   /** What the model shows, in a sentence: read out first, and shown when it cannot be drawn. */
@@ -3301,6 +3444,8 @@ export const SCENE_WARMTHS = ["warm", "cool"] as const;
  */
 export interface MapComponent {
   type: "map";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps camera state across redraws of the page. */
   key?: string;
   title?: string;
@@ -4161,6 +4306,8 @@ export interface CellItem {
  */
 export interface CellStripComponent {
   type: "cell_strip";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   caption?: BindableString;
@@ -4173,6 +4320,8 @@ export interface CellStripComponent {
  */
 export interface MatrixGridComponent {
   type: "matrix_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   columns: number;
@@ -4239,6 +4388,8 @@ export interface DiagramNode {
  */
 export interface DiagramComponent {
   type: "diagram";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   alt: string;
   view_box: number[];
@@ -4287,6 +4438,8 @@ export interface FormulaTerm {
  */
 export interface FormulaComponent {
   type: "formula";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   terms: FormulaTerm[];
@@ -4318,6 +4471,8 @@ export interface ControlBarOption {
  */
 export interface ControlBarComponent {
   type: "control_bar";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ControlBarKind;
   label?: string;
@@ -5539,11 +5694,16 @@ export interface ConnectorToolImage {
 }
 
 /**
- * A write as the card names it: visible says who will see it.
+ * A write as the card names it: visible says who will see it, and format how the card draws its text.
  */
 export interface ConnectorAction {
   name?: string;
   visible?: string;
+  /**
+   * "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads).
+   * Empty or any other value: the text as written.
+   */
+  format?: string;
 }
 
 /**
@@ -6038,6 +6198,11 @@ export interface ConnectorInboxThing {
   url?: string;
   /** The observed lifecycle of a GitHub pull request: open, closed or merged. */
   thread_state?: string;
+  /**
+   * The pull request's current head when the source already read its details; absent means unknown and must not be
+   * inferred from prose.
+   */
+  head_oid?: ConnectorCommitOID;
   /** A link the system opens instead (sms:…). */
   open_url?: string;
   /** Where a reply goes and who sees it. */
@@ -6078,6 +6243,15 @@ export interface ConnectorInboxThing {
   owner_promise?: ConnectorOwnerPromise;
   owner_response?: ConnectorOwnerResponse;
   channel?: ConnectorThingChannel;
+}
+
+/**
+ * An observed Git commit object ID (SHA), not an entity identifier; empty means unknown.
+ */
+export type ConnectorCommitOID = string & { readonly __brand: "ConnectorCommitOID" };
+/** A ConnectorCommitOID from its raw string. */
+export function connectorCommitOID(raw: string): ConnectorCommitOID {
+  return raw as ConnectorCommitOID;
 }
 
 /**
@@ -6489,6 +6663,13 @@ export interface ConnectorArchiveMessage {
   position?: string;
   sender_id?: string;
   sender_name?: string;
+  /**
+   * Sender class as the source reports it: "user" is a person, "bot" is a bot/app account and "agent" is an AI agent.
+   * Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as
+   * a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule
+   * ignore_bot_senders).
+   */
+  sender_type?: string;
   mine?: boolean;
   /**
    * The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
@@ -7960,6 +8141,8 @@ export interface KBMinutesItem {
   /** Seconds from the recording's start. */
   at: number;
   photo?: number;
+  /** The shared meeting material it cites: that material's n in the recording's artifacts. */
+  artifact?: number;
 }
 
 /**
@@ -7970,6 +8153,8 @@ export interface KBMinutesPoint {
   /** Seconds from the recording's start. */
   at: number;
   photo?: number;
+  /** The shared meeting material it cites: that material's n in the recording's artifacts. */
+  artifact?: number;
   who?: string;
 }
 
@@ -7988,6 +8173,8 @@ export interface KBMinutesAction {
   /** Seconds from the recording's start. */
   at: number;
   photo?: number;
+  /** The shared meeting material it cites: that material's n in the recording's artifacts. */
+  artifact?: number;
   /** The hub's: the to-do made of it. */
   todo_id?: KBTodoID;
 }
@@ -8295,18 +8482,61 @@ export interface LeaderReportEvent {
  * dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending
  * it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past
  * timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try;
- * data ModelInvalidOutput); model_candidates_failed (with two or more candidates, every one failed; data
- * ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).
+ * data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+ * ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
+ * or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
+ * answers with its own code and data).
  */
-export type ModelErrorCode = "invalid_params" | "assistant_offline" | "model_unavailable" | "model_paused" | "model_failed" | "model_refused" | "timeout" | "invalid_output" | "model_candidates_failed" | (string & {});
-export const MODEL_ERROR_CODES = ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed"] as const;
+export type ModelErrorCode = "invalid_params" | "assistant_offline" | "model_unavailable" | "model_paused" | "model_failed" | "model_refused" | "timeout" | "invalid_output" | "model_candidates_failed" | "image_input_unsupported" | (string & {});
+export const MODEL_ERROR_CODES = ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed", "image_input_unsupported"] as const;
 
 /**
- * One turn of the conversation: the user's, or the model's earlier answer.
+ * The kind of a structured content block in a ModelMessage: plain text or inline base64 image.
+ */
+export type ModelContentPartType = "text" | "image";
+export const MODEL_CONTENT_PART_TYPES: readonly ModelContentPartType[] = ["text", "image"];
+
+/** A ModelContentPartType this app does not know, kept as it came. */
+export interface UnknownModelContentPartType {
+  unknown: string;
+}
+
+/** A raw ModelContentPartType: one this app knows, or UnknownModelContentPartType with the raw value. */
+export function parseModelContentPartType(raw: string): ModelContentPartType | UnknownModelContentPartType {
+  const known = MODEL_CONTENT_PART_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownModelContentPartType = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * MIME type of an inline image part in ModelMessage (image/jpeg, image/png, image/webp, or image/gif). Free text, not
+ * a closed set.
+ */
+export type ModelImageMimeType = string;
+
+/**
+ * One structured content block of a ModelMessage: type "text" carries text; type "image" carries mime_type and
+ * base64-encoded image_base64 (user turns only; decoded bytes bounded by the hub).
+ */
+export interface ModelContentPart {
+  type: ModelContentPartType;
+  text?: string;
+  mime_type?: ModelImageMimeType;
+  image_base64?: string;
+}
+
+/**
+ * One turn of the conversation: the user's, or the model's earlier answer. Provide content (plain text), parts
+ * (structured text/image blocks), or both (content is prepended as a leading text block). Image parts are allowed
+ * only on user turns.
  */
 export interface ModelMessage {
   role: ModelRole;
-  content: string;
+  content?: string;
+  parts?: ModelContentPart[];
 }
 
 export type ModelRole = "user" | "assistant" | (string & {});
@@ -8431,6 +8661,14 @@ export interface ModelRefusal {
   /** The upstream's reason: refusal (a refusal stop or part) or content_filter. */
   stop_reason?: string;
   usage: ModelUsage;
+}
+
+/**
+ * The data of image_input_unsupported: which model does not accept image input and why.
+ */
+export interface ModelImageInputUnsupported {
+  model: string;
+  reason?: string;
 }
 
 export interface ModelChannelDescribeParams {
@@ -8747,6 +8985,12 @@ export interface AssistantLedgerEntry {
   supersedes: string;
   trust: string;
   status: string;
+  /**
+   * The publisher. Reserved values are "user" (the owner, including an owner write on the extension's app screen),
+   * "agent", "import" and the legacy managed-rulebook curator id. A managed factbook self-write is stamped by the hub
+   * with the calling extension's authenticated id (the manifest id, a lowercase slug of at most 32 characters); the
+   * request cannot assert or override it.
+   */
   by: string;
   tag: string[];
   decision?: AssistantEntryDecision;
@@ -8754,11 +8998,99 @@ export interface AssistantLedgerEntry {
   origin_space: string;
   category: string[];
   rule?: AssistantEntryRule;
+  /**
+   * The structured part of a managed factbook entry (type "fact"). Its book is mirrored as the tag factbook:<book>.
+   */
+  fact?: AssistantFactEntry;
+  /**
+   * Optional applicability location (where the entry's rule or fact holds), decoded by the memory source component;
+   * absent on legacy entries.
+   */
+  where?: AssistantEntryWhere;
+  /** Optional applicability actor (main conversation, direction supervisor, dispatched worker, background). */
+  who?: AssistantEntryWho;
+  /** Optional validity window (start/end dates or a closing event). */
+  when?: AssistantEntryWhen;
+}
+
+/**
+ * Three-way applicability value: limited names the places/actors/window; any states the dimension is unrestricted;
+ * unstated means the entry never says how far it reaches.
+ */
+export type AssistantApplicabilityMode = "limited" | "any" | "unstated" | (string & {});
+export const ASSISTANT_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
+
+/**
+ * One level of the wide-to-narrow place line.
+ */
+export type AssistantEntryPlaceKind = "system" | "space" | "project" | "task";
+export const ASSISTANT_ENTRY_PLACE_KINDS: readonly AssistantEntryPlaceKind[] = ["system", "space", "project", "task"];
+
+/** A AssistantEntryPlaceKind this app does not know, kept as it came. */
+export interface UnknownAssistantEntryPlaceKind {
+  unknown: string;
+}
+
+/** A raw AssistantEntryPlaceKind: one this app knows, or UnknownAssistantEntryPlaceKind with the raw value. */
+export function parseAssistantEntryPlaceKind(raw: string): AssistantEntryPlaceKind | UnknownAssistantEntryPlaceKind {
+  const known = ASSISTANT_ENTRY_PLACE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantEntryPlaceKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The stable slug or id of one place on the applicability line (a system, a space slug, a project or workspace, or a
+ * task). Opaque: never parsed.
+ */
+export type AssistantEntryPlaceID = string & { readonly __brand: "AssistantEntryPlaceID" };
+/** A AssistantEntryPlaceID from its raw string. */
+export function assistantEntryPlaceID(raw: string): AssistantEntryPlaceID {
+  return raw as AssistantEntryPlaceID;
+}
+
+export interface AssistantEntryPlace {
+  kind: AssistantEntryPlaceKind;
+  id: AssistantEntryPlaceID;
+  /** Human-readable place name rendered with the entry. */
+  name?: string;
+}
+
+export interface AssistantEntryWhere {
+  mode: AssistantApplicabilityMode;
+  /** Places where the entry was said or used. */
+  places?: AssistantEntryPlace[];
+  /** Places the owner corrected as not applicable. */
+  excluded?: AssistantEntryPlace[];
+}
+
+export interface AssistantEntryWho {
+  mode: AssistantApplicabilityMode;
+  executors?: string[];
+}
+
+export interface AssistantEntryWhenEnd {
+  date?: string;
+  event?: string;
+  ref?: string;
+  label?: string;
+}
+
+export interface AssistantEntryWhen {
+  mode: AssistantApplicabilityMode;
+  start?: string;
+  end?: AssistantEntryWhenEnd;
 }
 
 export interface AssistantEntriesParams {
   after?: string;
   limit?: number;
+  /**
+   * Optional publisher filter: one of the reserved values "user", "agent", "enkeep", "import", or the authenticated
+   * extension id that wrote managed factbook entries (a lowercase slug).
+   */
   by?: string;
   trust?: string;
   status?: string;
@@ -8793,6 +9125,67 @@ export interface AssistantEntryRule {
   until_condition?: string;
   supersede_note?: string;
   provenance_note?: string;
+}
+
+/**
+ * The optional validity-time block of a managed fact entry (vt). f/t are open or closed interval endpoints as YYYY,
+ * YYYY-MM or YYYY-MM-DD; p is the precision (day, month, year or unknown); b is the time basis (stated, event,
+ * calendar or observed). The hub stores and mirrors the block without interpreting it.
+ */
+export interface AssistantFactValidTime {
+  f?: string;
+  t?: string;
+  p?: string;
+  b?: string;
+}
+
+/**
+ * The extension-defined category of a managed fact entry (AssistantFactEntry.kind). Free text, not a closed set: the
+ * hub holds no fact ontology and unknown categories pass through. Free text, not a closed set.
+ */
+export type AssistantFactKind = string;
+
+/**
+ * The structured part of a managed factbook entry (type fact). It mirrors one slot event of a managed factbook the
+ * owner set up in assistant.factbooks; the book is mirrored as the tag factbook:<book>. All fields are bounded
+ * strings (or the nested vt block); the hub validates shape and the book's write policy only and holds no fact
+ * ontology or settlement rules. Unknown fields are rejected at the strict write boundary.
+ */
+export interface AssistantFactEntry {
+  /** The managed factbook slug; required and slug-shaped, same rule as a rulebook slug. */
+  book: string;
+  /** The stable slot key within the book, for example a namespaced subject/predicate key. */
+  slot?: string;
+  kind?: AssistantFactKind;
+  /** The slot value or event value as the extension publishes it. */
+  value?: string;
+  /** Optional qualification or qualifier that scopes the value. */
+  qual?: string;
+  vt?: AssistantFactValidTime;
+  /** Optional channel marker describing how the fact was observed. */
+  ch?: string;
+  /** Event fingerprint / deduplication key of an append-only fact event. */
+  fp?: string;
+  /** Optional version marker of the fact sub-structure. */
+  schema?: string;
+}
+
+/**
+ * One managed factbook the owner set up (the assistant setting assistant.factbooks), returned by
+ * assistant.rulebooks.list alongside rulebooks.
+ */
+export interface AssistantFactbookConfig {
+  slug: string;
+  title?: string;
+  description?: string;
+  scope?: AssistantRulebookScope;
+  /**
+   * Owner opt-in: extensions holding the live assistant.entries.write grant may append and withdraw this book's fact
+   * entries. Default false.
+   */
+  extension_self_write?: boolean;
+  /** Optional extension id allowlist; empty means every extension with the live grant may write. */
+  allowed_extensions?: string[];
 }
 
 /**
@@ -8897,12 +9290,18 @@ export interface AssistantRulebooksListParams {
 
 export interface AssistantRulebooksListResult {
   rulebooks: AssistantRulebookConfig[];
+  /** The managed factbooks the owner set up in assistant.factbooks; absent or empty when none. */
+  factbooks?: AssistantFactbookConfig[];
 }
 
 /**
- * assistant.entries.write (assistant.entries.write): one type rule entry of a registered rulebook. replace_ids are
- * active entries of the same rulebook it merges (each gets a superseded record); expected_head_id must still be the
- * newest entry of its chain; idempotency_key makes a repeat answer the first write with deduplicated true.
+ * assistant.entries.write (assistant.entries.write): one managed entry of a registered managed book. A type rule
+ * entry with a rule part targets a registered rulebook and follows the rulebook writer policy; a type fact entry with
+ * a fact part targets a registered factbook whose extension_self_write is on (and whose allowed_extensions lists the
+ * caller when set) and is stored with by=<authenticated extension id>, trust agent. replace_ids are active entries of
+ * the same book it merges (each gets a superseded record); expected_head_id must still be the newest entry of its
+ * chain; idempotency_key makes a repeat answer the first write with deduplicated true. Unknown fields anywhere in the
+ * entry, including fact and fact.vt, fail the strict decode.
  */
 export interface AssistantEntriesWriteParams {
   entry: AssistantLedgerEntry;
@@ -8922,8 +9321,9 @@ export interface AssistantEntriesWriteResult {
 }
 
 /**
- * assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark wrong one active rule of a
- * registered rulebook, with a reason.
+ * assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark wrong one active managed entry of
+ * a registered rulebook or factbook, with a reason. Rule withdrawals keep the reason in rule.supersede_note; fact
+ * withdrawals keep it on the withdrawal record's text. The same book, grant and self-write checks as the write apply.
  */
 export interface AssistantEntriesWithdrawParams {
   id: AssistantLedgerEntryID;
@@ -8947,6 +9347,8 @@ export interface AssistantEntriesChangedEvent {
   status: string;
   /** The managed rulebook of the changed entry; absent for any other entry. */
   rulebook?: string;
+  /** The managed factbook of the changed fact entry; absent for any other entry. */
+  factbook?: string;
 }
 
 /**
@@ -9222,6 +9624,124 @@ export interface BrowserRunResult {
   output: string;
   /** Script error message, if any. */
   error?: string;
+}
+
+/**
+ * Paired device identifier advertised over a named device relay channel.
+ */
+export type DeviceRelayDeviceID = string & { readonly __brand: "DeviceRelayDeviceID" };
+/** A DeviceRelayDeviceID from its raw string. */
+export function deviceRelayDeviceID(raw: string): DeviceRelayDeviceID {
+  return raw as DeviceRelayDeviceID;
+}
+
+/**
+ * Hub-authenticated device credential identifier (dev_<12hex>).
+ */
+export type DeviceRelayCredentialID = string & { readonly __brand: "DeviceRelayCredentialID" };
+/** A DeviceRelayCredentialID from its raw string. */
+export function deviceRelayCredentialID(raw: string): DeviceRelayCredentialID {
+  return raw as DeviceRelayCredentialID;
+}
+
+/**
+ * Identifier of one targeted device relay call.
+ */
+export type DeviceRelayCallID = string & { readonly __brand: "DeviceRelayCallID" };
+/** A DeviceRelayCallID from its raw string. */
+export function deviceRelayCallID(raw: string): DeviceRelayCallID {
+  return raw as DeviceRelayCallID;
+}
+
+/**
+ * Opaque channel-specific JSON object advertised by the device (<= 16 KiB). Opaque JSON: Device relay channel
+ * metadata is defined by each extension/device channel protocol and forwarded verbatim by the hub.
+ */
+export type DeviceRelayMeta = unknown;
+
+/**
+ * Opaque JSON object relayed verbatim to the target device (<= 512 KiB). Opaque JSON: Device relay call payloads are
+ * defined by each extension/device channel protocol and forwarded verbatim by the hub.
+ */
+export type DeviceRelayPayload = unknown;
+
+/**
+ * Opaque JSON payload returned by the device when ok is true (<= 4 MiB). Opaque JSON: Device relay call results are
+ * defined by each extension/device channel protocol and returned verbatim by the hub.
+ */
+export type DeviceRelayResult = unknown;
+
+/**
+ * device.relay.devices (device.relay:<channel>): list online paired full-access devices advertising the named
+ * channel.
+ */
+export interface DeviceRelayDevicesParams {
+  channel: string;
+}
+
+/**
+ * One online paired full-access device advertising a named relay channel.
+ */
+export interface DeviceRelayDevice {
+  device_id: DeviceRelayDeviceID;
+  credential_id?: DeviceRelayCredentialID;
+  name: string;
+  platform: string;
+  app_version?: string;
+  online: boolean;
+  primary: boolean;
+  channel: string;
+  protocol_version: number;
+  meta?: DeviceRelayMeta;
+  connected_since?: string;
+  last_seen?: string;
+}
+
+export interface DeviceRelayDevicesResult {
+  devices: DeviceRelayDevice[];
+}
+
+/**
+ * device.relay.call (device.relay:<channel>): relay one opaque JSON payload to a specific paired device without
+ * cross-device fallback.
+ */
+export interface DeviceRelayCallParams {
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  call_id?: DeviceRelayCallID;
+  timeout_ms?: number;
+  payload?: DeviceRelayPayload;
+}
+
+/**
+ * Structured device-side error returned inside DeviceRelayCallResult when ok is false.
+ */
+export interface DeviceRelayError {
+  code: string;
+  message: string;
+}
+
+export interface DeviceRelayCallResult {
+  call_id: DeviceRelayCallID;
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  ok: boolean;
+  result?: DeviceRelayResult;
+  error?: DeviceRelayError;
+}
+
+/**
+ * device.relay.cancel (device.relay:<channel>): cancel an in-flight relay call owned by this extension.
+ */
+export interface DeviceRelayCancelParams {
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  call_id: DeviceRelayCallID;
+  reason?: string;
+}
+
+export interface DeviceRelayCancelResult {
+  cancelled: boolean;
 }
 
 export interface StorageEmptyParams {
@@ -10147,9 +10667,9 @@ export interface MemoryEntriesResult {
   /**
    * The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
    * keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192,
-   * or at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
-   * default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
-   * important kept.
+   * or at the owner's choice of 8192, 16384 or 32768 bytes when larger (assistant.memory_extension_standing_bytes:
+   * 4096 by default, 8192, 16384 or 32768); left out or 0: that choice, 4096 by default. Entries past it are left
+   * out, the most important kept.
    */
   standing_bytes?: number;
 }
@@ -10196,6 +10716,140 @@ export interface MemoryEntry {
    * are matched with, besides its text.
    */
   subjects?: string[];
+  /**
+   * Optional applicability location (where the entry's rule or fact holds): the wide-to-narrow line of system, space,
+   * project/workspace and task places, with the three-way mode limited / any / unstated. Left out: the extension
+   * states no location condition and the hub's current behavior is unchanged. A malformed block or an unknown enum
+   * drops this entry alone, never the page.
+   */
+  where?: MemoryWhere;
+  /**
+   * Optional applicability actor (who is doing the work the entry is for): main conversation, direction supervisor,
+   * dispatched worker assistant or background processing, with the same three-way mode. Left out: no actor condition
+   * and current behavior unchanged. A malformed block or an unknown enum drops this entry alone.
+   */
+  who?: MemoryWho;
+  /**
+   * Optional validity window (start and end, a date or an event that closes the window), with the same three-way
+   * mode. Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown
+   * enum drops this entry alone.
+   */
+  when?: MemoryWhen;
+}
+
+/**
+ * The three-way value of one applicability dimension. limited: the entry names the places, actors or window it is for
+ * and the collections carry the evidence; any: the entry or the owner states the dimension is unrestricted
+ * (everywhere, or long-lived with no end); unstated: the entry never says how far it reaches, so the hub neither
+ * narrows it to its origin nor widens it to global — it is carried with its own conditions and provenance.
+ */
+export type MemoryApplicabilityMode = "limited" | "any" | "unstated" | (string & {});
+export const MEMORY_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
+
+/**
+ * One level of the wide-to-narrow applicability line: system (the product or platform the words were said on), space
+ * (a space slug, the same vocabulary as origin_space), project (a project or workspace), task (one task or session).
+ */
+export type MemoryPlaceKind = "system" | "space" | "project" | "task";
+export const MEMORY_PLACE_KINDS: readonly MemoryPlaceKind[] = ["system", "space", "project", "task"];
+
+/** A MemoryPlaceKind this app does not know, kept as it came. */
+export interface UnknownMemoryPlaceKind {
+  unknown: string;
+}
+
+/** A raw MemoryPlaceKind: one this app knows, or UnknownMemoryPlaceKind with the raw value. */
+export function parseMemoryPlaceKind(raw: string): MemoryPlaceKind | UnknownMemoryPlaceKind {
+  const known = MEMORY_PLACE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryPlaceKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The stable slug or id of one place, which the hub compares against the conversation's facts (same shape as an entry
+ * id). Opaque: never parsed.
+ */
+export type MemoryPlaceID = string & { readonly __brand: "MemoryPlaceID" };
+/** A MemoryPlaceID from its raw string. */
+export function memoryPlaceID(raw: string): MemoryPlaceID {
+  return raw as MemoryPlaceID;
+}
+
+/**
+ * One place on the wide-to-narrow applicability line. kind is the level: system (the product or platform the words
+ * were said on), space (a space slug, the same vocabulary as origin_space), project (a project or workspace), task
+ * (one task or session). id is the stable slug or id the hub compares against the conversation's facts (same shape as
+ * an entry id); name is the human-readable name rendered with the entry so the line stands on its own. A place and an
+ * ancestor place count as the same line when the hub checks the block.
+ */
+export interface MemoryPlaceRef {
+  kind: MemoryPlaceKind;
+  id: MemoryPlaceID;
+  /**
+   * The place's display name, written out so a rendered line never leaves a bare reference such as 'this workspace'.
+   */
+  name?: string;
+}
+
+/**
+ * The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said
+ * in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not
+ * applicable to it. The hub's assembly check (a later package) matches the receiving conversation's place on the same
+ * wide-to-narrow line; this protocol version only decodes and validates the block and never filters on it.
+ */
+export interface MemoryWhere {
+  mode: MemoryApplicabilityMode;
+  /**
+   * Places where the entry was said or used, most specific evidence first; duplicates are the decoder's to normalize.
+   */
+  places?: MemoryPlaceRef[];
+  /** Places the owner said the entry does not apply to; corrections are evidence on the entry itself. */
+  excluded?: MemoryPlaceRef[];
+}
+
+/**
+ * The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry
+ * explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor
+ * conversation), worker (an agent dispatched on a task), background (background processing). The hub's assembly check
+ * (a later package) maps the receiving conversation and the dispatch path to these roles; this version only decodes
+ * and validates.
+ */
+export interface MemoryWho {
+  mode: MemoryApplicabilityMode;
+  /** The roles the entry is for; only meaningful with mode limited. */
+  executors?: string[];
+}
+
+/**
+ * The end of a validity window. Give date at day (YYYY-MM-DD), month (YYYY-MM) or year (YYYY) precision, or event
+ * with todo_closed when the window ends when a to-do closes (ref is the optional stable to-do id, label its short
+ * title); the extension settles the calendar date once the event arrives. date and event are alternatives; an end
+ * block with neither is malformed.
+ */
+export interface MemoryWhenEnd {
+  date?: string;
+  event?: string;
+  /** The stable id of the event's subject (the to-do id for todo_closed). */
+  ref?: string;
+  /** A short human-readable label of the ending event, rendered with the entry. */
+  label?: string;
+}
+
+/**
+ * The when dimension of applicability: the entry's own validity window, independent of its category. mode is the
+ * three-way value: limited carries start and/or end bounds; any is a long-standing rule with no stated end (a
+ * statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
+ * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. The hub's assembly check (a
+ * later package) drops an entry whose window has ended; this version only decodes and validates.
+ */
+export interface MemoryWhen {
+  mode: MemoryApplicabilityMode;
+  /** The window's start at day, month or year precision; left out when the entry has no stated start. */
+  start?: string;
+  end?: MemoryWhenEnd;
 }
 
 /**
@@ -11608,6 +12262,9 @@ export const CALLS: Record<string, Call> = {
   "machines.status": { from: "program", params: "MachinesStatusParams", result: "MachinesStatusResult" },
   "browser.machines": { from: "program", params: "BrowserMachinesParams", result: "BrowserMachinesResult" },
   "browser.run": { from: "program", params: "BrowserRunParams", result: "BrowserRunResult" },
+  "device.relay.devices": { from: "program", params: "DeviceRelayDevicesParams", result: "DeviceRelayDevicesResult" },
+  "device.relay.call": { from: "program", params: "DeviceRelayCallParams", result: "DeviceRelayCallResult" },
+  "device.relay.cancel": { from: "program", params: "DeviceRelayCancelParams", result: "DeviceRelayCancelResult" },
   "storage.request": { from: "program", params: "StorageEmptyParams", result: "StorageRequestResult" },
   "storage.get": { from: "program", params: "StorageKeyParams", result: "StorageEntry" },
   "storage.list": { from: "program", params: "StorageListParams", result: "StorageListResult" },

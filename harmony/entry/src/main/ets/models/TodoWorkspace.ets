@@ -30,6 +30,86 @@ import {
   todoMatchesScope
 } from '../core/TodoScopeFilter';
 import type { TodoScopeChoice, TodoScopeClassifiable } from '../core/TodoScopeFilter';
+import type { AutoReviewSummary, SecondOpinionDecisionOption } from '../core/CrossModelReview';
+import type {
+  ExternalEntityDisplayInfo,
+  ExternalEntityLike
+} from '../core/InboxSuggestionErrors';
+import type { CoreTasksSplitTab } from '../core/TasksKernel';
+
+function localEntityIconKey(kind: string, provider: string): 'mail' | 'merge' | 'pull_request' | 'issue' | 'chat' | 'doc' | 'repo' | 'link' {
+  const p = provider.trim().toLowerCase();
+  if (p === 'mail' || p === 'email') return 'mail';
+  const k = kind.trim().toLowerCase();
+  if (k === 'merge_request' || k === 'mr' || (p === 'gitlab' && (k === 'pull_request' || k === 'pr'))) return 'merge';
+  if (k === 'pull_request' || k === 'pr') return 'pull_request';
+  if (k === 'issue') return 'issue';
+  if (k === 'mail' || k === 'email' || k === 'mailbox' || k === 'mail_thread') return 'mail';
+  if (k === 'chat' || k === 'group' || k === 'topic' || k === 'thread' || k === 'lark_chat' || k === 'lark_thread') return 'chat';
+  if (k === 'doc' || k === 'document' || k === 'lark_doc') return 'doc';
+  if (k === 'repository' || k === 'repo') return 'repo';
+  return 'link';
+}
+
+function parseLocalExternalEntities(rawList: Object | undefined): ExternalEntityLike[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: ExternalEntityLike[] = [];
+  for (const raw of rawList as Object[]) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, Object>;
+    const refObj = Wire.object(obj, 'ref');
+    const extRef = Object.keys(refObj).length > 0 ? refObj : Wire.object(obj, 'external_ref');
+    const ref = Object.keys(extRef).length > 0 ? extRef : obj;
+    const container = Wire.object(ref, 'container');
+    const item = Wire.object(ref, 'item');
+    const meta = Wire.object(obj, 'meta');
+    const kind = Wire.text(obj, 'kind') || Wire.text(item, 'kind') || Wire.text(container, 'kind');
+    const provider = Wire.text(ref, 'provider') || Wire.text(obj, 'provider');
+    if (!kind && !provider) continue;
+    out.push({
+      kind: kind || 'entity',
+      provider,
+      name: Wire.text(obj, 'name') || Wire.text(obj, 'title') || undefined,
+      label: Wire.text(obj, 'label') || undefined,
+      detail: Wire.text(obj, 'detail') || Wire.text(meta, 'detail') || undefined,
+      channel: Wire.text(ref, 'channel') || undefined,
+      containerKind: Wire.text(container, 'kind') || undefined,
+      containerId: Wire.text(container, 'id') || undefined,
+      itemKind: Wire.text(item, 'kind') || undefined,
+      itemId: Wire.text(item, 'id') || undefined,
+      defaultBind: obj['default_bind'] === true,
+      deliveryRoute: Wire.text(obj, 'delivery_route') || undefined
+    });
+  }
+  return out;
+}
+
+function formatLocalExternalEntityDisplay(entity: ExternalEntityLike): ExternalEntityDisplayInfo {
+  const rawName = (entity.name || '').trim();
+  const rawLabel = (entity.label || '').trim();
+  const rawDetail = (entity.detail || '').trim();
+  const p = entity.provider.trim().toLowerCase();
+  const lblLower = rawLabel.toLowerCase();
+  const genericLabel = !lblLower || lblLower === p ||
+    ((p === 'lark' || p === 'feishu') && (lblLower === 'lark' || lblLower === 'feishu')) ||
+    ((p === 'mail' || p === 'email') && (lblLower === 'mail' || lblLower === 'email'));
+  const readableLabel = !genericLabel ? rawLabel : '';
+  const channelDetail = [entity.channel, entity.containerId].filter((part?: string) => !!(part && part.trim())).join(' · ');
+  const name = rawName || readableLabel || rawLabel || rawDetail || (entity.itemId || '').trim() || (entity.containerId || '').trim() || entity.kind.trim() || entity.provider;
+  const label = rawLabel && rawLabel !== name ? rawLabel : undefined;
+  const k = entity.kind.trim().toLowerCase();
+  const isMailThread = (p === 'mail' || p === 'email') && (k === 'thread' || k === 'mail_thread');
+  const candidateDetail = rawDetail || (isMailThread ? channelDetail : '');
+  const detail = candidateDetail && candidateDetail !== name ? candidateDetail : undefined;
+  return {
+    name,
+    label,
+    detail,
+    iconKey: localEntityIconKey(entity.kind, entity.provider),
+    isMailThread,
+    groupingHintKey: isMailThread ? 'inbox_mail_thread_grouping_hint' : undefined
+  };
+}
 
 export interface TodoDirectionNode {
   readonly id: string;
@@ -169,6 +249,43 @@ interface ParsedTodoWait {
   unknownKind: string;
 }
 
+function optionalAutoReviewInt(obj: Record<string, Object>, key: string): number | undefined {
+  const value = obj[key];
+  return typeof value === 'number' && Number.isFinite(value as number) ? Math.trunc(value as number) : undefined;
+}
+
+function parseTodoAutoReview(raw: Record<string, Object>): AutoReviewSummary | undefined {
+  if (!Object.keys(raw).length) return undefined;
+  const id = Wire.text(raw, 'id').trim();
+  const state = Wire.text(raw, 'state').trim();
+  const outcome = Wire.text(raw, 'outcome').trim() || undefined;
+  const findingsRaw = Wire.text(raw, 'findings');
+  const findings = findingsRaw.length > 0 ? findingsRaw : undefined;
+  const errorRaw = Wire.text(raw, 'error');
+  const error = errorRaw.length > 0 ? errorRaw : undefined;
+  if (!id && !state && !outcome && !findings && !error) return undefined;
+  const dedupRaw = raw['dedup_joined'];
+  return {
+    id,
+    state,
+    count: optionalAutoReviewInt(raw, 'count'),
+    blocking: optionalAutoReviewInt(raw, 'blocking'),
+    findings,
+    started_at: Wire.text(raw, 'started_at').trim() || undefined,
+    deadline_at: Wire.text(raw, 'deadline_at').trim() || undefined,
+    ended_at: Wire.text(raw, 'ended_at').trim() || undefined,
+    launcher: Wire.text(raw, 'launcher').trim() || undefined,
+    model: Wire.text(raw, 'model').trim() || undefined,
+    effort: Wire.text(raw, 'effort').trim() || undefined,
+    outcome,
+    rework_round: optionalAutoReviewInt(raw, 'rework_round'),
+    turns: optionalAutoReviewInt(raw, 'turns'),
+    tool_calls: optionalAutoReviewInt(raw, 'tool_calls'),
+    dedup_joined: typeof dedupRaw === 'boolean' ? (dedupRaw as boolean) : undefined,
+    error
+  };
+}
+
 function parseTodoWait(raw: Record<string, Object>): ParsedTodoWait | undefined {
   const kindRaw = Wire.text(raw, 'kind').trim();
   if (!kindRaw) return undefined;
@@ -256,6 +373,8 @@ export class TodoWorkspaceItem {
   hasBrief: boolean = false;
   hasSupervision: boolean = false;
   hasExternalRun: boolean = false;
+  autoReviewRunning: boolean = false;
+  autoReview: AutoReviewSummary | undefined = undefined;
   agents: TodoWorkspaceAgent[] = [];
   spaces: TodoWorkspaceSpace[] = [];
   ask: Record<string, Object> = {};
@@ -266,6 +385,7 @@ export class TodoWorkspaceItem {
   source: Record<string, Object> = {};
   brief: Record<string, Object> = {};
   lineage: Record<string, Object>[] = [];
+  externalEntities: ExternalEntityLike[] = [];
   raw: string = '{}';
 
   constructor(data: Record<string, Object> = {}, manager: string = '') {
@@ -318,16 +438,53 @@ export class TodoWorkspaceItem {
     this.spaces = Wire.rows(data, 'spaces').map((item: Record<string, Object>) => new TodoWorkspaceSpace(item));
     this.ask = Wire.object(data, 'ask');
     this.supervision = Wire.object(data, 'supervision');
+    this.autoReviewRunning = Wire.bool(this.supervision, 'auto_review_running');
+    this.autoReview = parseTodoAutoReview(Wire.object(this.supervision, 'auto_review'));
     this.delivery = Wire.object(data, 'delivery');
     this.check = Wire.object(data, 'check');
     this.thread = Wire.object(data, 'thread');
     this.source = Wire.object(data, 'source');
     this.brief = Wire.object(data, 'brief');
     this.lineage = Wire.rows(data, 'lineage');
+    this.externalEntities = parseLocalExternalEntities(
+      Array.isArray(data['external_entities'])
+        ? (data['external_entities'] as Object[])
+        : Array.isArray(data['external_bindings'])
+          ? (data['external_bindings'] as Object[])
+          : (data['bindings'] as Object[] | undefined)
+    );
     this.raw = JSON.stringify(data);
   }
 
   isDone(): boolean { return !!this.doneAt; }
+  askVerdict(): string { return Wire.text(this.ask, 'verdict').trim(); }
+  askSummary(): string { return Wire.text(this.ask, 'summary').trim(); }
+  askRecommend(): string { return Wire.text(this.ask, 'recommend').trim(); }
+  askQuestion(): string { return Wire.text(this.ask, 'question').trim(); }
+  askHeadline(): string { return Wire.text(this.ask, 'headline').trim(); }
+  askDetail(): string { return Wire.text(this.ask, 'detail').trim(); }
+  askWhyOwner(): string { return Wire.text(this.ask, 'why_owner').trim(); }
+  askCostOfWaiting(): string { return Wire.text(this.ask, 'cost_of_waiting').trim(); }
+  askAskedAt(): string { return Wire.text(this.ask, 'asked_at').trim(); }
+  askOptions(): SecondOpinionDecisionOption[] {
+    return Wire.rows(this.ask, 'options').map((row: Record<string, Object>): SecondOpinionDecisionOption => ({
+      label: Wire.text(row, 'label'),
+      leads_to: Wire.text(row, 'leads_to')
+    }));
+  }
+  hasAutoReview(): boolean { return this.autoReview !== undefined; }
+  isAutoReviewRunning(): boolean {
+    return this.autoReviewRunning || (!!this.autoReview && this.autoReview.state === 'running');
+  }
+  hasOpenOwnerDecision(): boolean {
+    if (this.isDone()) return false;
+    const supState = Wire.text(this.supervision, 'state').trim();
+    const askOutcome = Wire.text(this.ask, 'outcome').trim();
+    const openAsk = !!this.askVerdict() && !!this.askAskedAt();
+    return supState === 'needs_user' ||
+      supState === 'user_check' ||
+      (openAsk && (!askOutcome || askOutcome === 'decide' || askOutcome === 'cannot'));
+  }
   hasActiveStepView(): boolean {
     if (this.isDone()) return false;
     if (this.childSummaryWorking > 0) return true;
@@ -354,6 +511,24 @@ export class TodoWorkspaceItem {
     };
   }
   isWorkTodo(): boolean { return isWorkTodoRecord(this.toScopeClassifiable()); }
+  isAgentTaskItem(): boolean {
+    return this.itemType === 'task' || this.activeAgents().length > 0 || this.hasSupervision || this.hasBrief || this.hasExternalRun || this.isWorkTodo();
+  }
+  splitSurface(): CoreTasksSplitTab {
+    const it = this.itemType.trim().toLowerCase();
+    if (this.isAgentTaskItem() || it === 'task' || this.activeAgents().length > 0 || this.isWorkTodo()) {
+      return 'core_tasks';
+    }
+    return it === 'personal' ? 'personal_todos' : 'core_tasks';
+  }
+  externalEntityDisplays(): ExternalEntityDisplayInfo[] {
+    return this.externalEntities.map((item: ExternalEntityLike) => formatLocalExternalEntityDisplay(item));
+  }
+  progressEntryCount(): number | undefined {
+    const view = Wire.object(this.data(), 'view');
+    const count = view['entry_count'];
+    return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? Math.trunc(count) : undefined;
+  }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
 }
 

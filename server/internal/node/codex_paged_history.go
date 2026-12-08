@@ -96,8 +96,10 @@ func codexPaginatedThreadsMode(home string, fresh bool) map[string]codexAppThrea
 		row.Paginated = true
 		rows[id] = row
 	}
+	archived := readCodexArchivedIDs(context.Background(), db)
+	realHome := realPath(home)
 	codexPagedDBs.Lock()
-	c.byID, c.stamp, c.sqliteMissingUntil = rows, stamp, time.Time{}
+	c.realHome, c.byID, c.archived, c.stamp, c.sqliteMissingUntil = realHome, rows, archived, stamp, time.Time{}
 	codexPagedDBs.Unlock()
 	return rows
 }
@@ -115,8 +117,8 @@ func invalidateCodexPaginated(home string) {
 	c, ok := rolloutCaches.byHome[home]
 	rolloutCaches.Unlock()
 	if ok {
-		c.mu.Lock()
+		c.lock("invalidateCodexPaginated")
 		c.at, c.olderAt = time.Time{}, time.Time{}
-		c.mu.Unlock()
+		c.unlock()
 	}
 }

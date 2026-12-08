@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
+	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -45,7 +46,7 @@ type larkLayer struct {
 func (s *Service) larkModule() larkhost.Layer {
 	s.lark.once.Do(func() {
 		s.lark.layer = larkhost.None{}
-		if l, ok := larkhost.New(s.moduleSwitch, larkHost{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })}); ok { // nothing when built out or switched off
+		if l, ok := larkhost.New(s.moduleSwitch, larkHost{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }), LarkPort: secondopinionadapt.NewLarkPort(func() secondopinionadapt.LarkModules { return s.modules })}); ok { // nothing when built out or switched off
 			s.lark.layer = l
 		}
 	})
@@ -150,18 +151,16 @@ func (s *Service) answerCards(l i18n.Lang, name func(*url.URL) string, answer st
 type larkHost struct {
 	s *Service
 	overviewdigest.CardPort
+	secondopinionadapt.LarkPort
 }
 
 func (h larkHost) AnswerDefinitelyRejected(err error) bool { return outboundDefinitelyRejected(err) }
-
 func (h larkHost) Post(ctx context.Context, to larkhost.Target, replyTo string, card *botcard.Card, fallback, key string) (string, error) {
 	return h.s.botPostTo(ctx, to, replyTo, card, fallback, key)
 }
-
 func (h larkHost) Note(ctx context.Context, to larkhost.Target, replyTo, text string) {
 	h.s.botNoteTo(ctx, to, replyTo, text)
 }
-
 func (h larkHost) UpdateCard(ctx context.Context, messageID string, card *botcard.Card) error {
 	return h.s.botUpdateCard(ctx, messageID, card)
 }
@@ -177,6 +176,9 @@ func (h larkHost) ThreadOf(todoID string) (string, string, bool) {
 }
 
 func (h larkHost) DeliverTopicLine(ctx context.Context, todoID, chatID, threadID, anchor, key, text string, send func() error) error {
+	if h.s.threadPostBlocked(ctx, todoID, "", "", "", text) {
+		return nil
+	}
 	reply := outboundReply{ID: key, TodoID: todoID, Topic: "lark-bot/" + chatID + "/" + threadID,
 		URL: outboundTopicURL(chatID, threadID, anchor), Text: text}
 	return h.s.deliverOutbound(ctx, reply, send)
@@ -308,24 +310,11 @@ func (h larkHost) Location(ctx context.Context) *time.Location { return h.s.loca
 func (h larkHost) ClipFallback(text string) string             { return clip(text, reportFallbackMax) }
 
 func (h larkHost) WorkbenchAgents(ctx context.Context, now time.Time) (assistantwire.WorkbenchCounts, []assistantwire.WorkbenchAgent) {
-	c, busy := h.s.workbenchCount(ctx, now)
-	out := make([]assistantwire.WorkbenchAgent, len(busy))
-	for i, b := range busy {
-		out[i] = assistantwire.WorkbenchAgent{Machine: b.d.ID, MachineName: b.d.Name, Session: b.sess}
-	}
-	return assistantwire.WorkbenchCounts{Working: c.working, Unread: c.unread, Idle: c.idle, Pending: c.pending,
-		Online: c.online, Machines: c.machines}, out
+	return h.s.workbenchCount(ctx, now)
 }
-
-func (h larkHost) WorkbenchInbox() []assistantwire.WorkbenchItem {
-	open := h.s.workbenchInbox()
-	out := make([]assistantwire.WorkbenchItem, len(open))
-	for i, it := range open {
-		out[i] = workbenchItemOf(it)
-	}
-	return out
+func (h larkHost) WorkbenchInbox(ctx context.Context, l i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem {
+	return h.s.workbenchInbox(ctx, l, projectLimit)
 }
-
 func (h larkHost) WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool) {
 	it, ok := h.s.workbenchItem(id)
 	if !ok {
@@ -333,11 +322,9 @@ func (h larkHost) WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool) {
 	}
 	return workbenchItemOf(it), true
 }
-
 func (s *Service) workbenchInboxAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
 	return s.larkModule().WorkbenchInboxAction(ctx, a)
 }
-
 func (s *Service) draftCard(ctx context.Context, it InboxItem, text string, err error, list string) *botcard.Card {
 	return s.larkModule().WorkbenchDraftCard(ctx, workbenchItemOf(it), text, err, list)
 }

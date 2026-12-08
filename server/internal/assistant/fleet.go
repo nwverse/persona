@@ -1,10 +1,8 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,8 +10,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -56,8 +57,7 @@ type fleetBook struct {
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
 	engagementLoaded bool                               // engagement holds the table's rows (loadEngagement succeeded once)
-	stateSince       map[[2]string]stateMark            // (machine, session) -> its state and when it entered it
-	stateListed      map[string]bool                    // scratch ids for pruning stateSince, cleared and reused under mu
+	stateMarks       fleetstate.Book                    // the published state and when each session entered it
 	upstream         map[[2]string]upstreamStreak       // (machine, session) -> consecutive no-work upstream 5xx turns (fleet_upstream.go)
 	notified         map[string]time.Time               // assistant conversation -> when it last pushed with notify_user
 	// reportSent: assistant conversation -> when a scheduled run or a task notice was sent into it (noteReportTurn):
@@ -67,11 +67,9 @@ type fleetBook struct {
 	cardTell sync.Mutex
 	// A card can be withdrawn while it is being told. Reconnect takes both locks to order its
 	// complete inventory with new cards and withdrawals on the same connection.
-	cardEnd sync.Mutex
-	// codexAnnounced: Codex card id -> when it was announced (fleet_ix_codex.go)
-	codexAnnounced map[string]time.Time
-	// codexEnded: Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
-	codexEnded map[string]time.Time
+	cardEnd        sync.Mutex
+	codexAnnounced map[string]time.Time // Codex card id -> when it was announced (fleet_ix_codex.go)
+	codexEnded     map[string]time.Time // Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
 	// An exact occurrence can still be in an in-flight node inventory after its receipt.
 	codexAnswered map[string]time.Time
 	// screenAnswered: screen card id -> when it was answered (fleet_ix_screen.go screenJustAnsweredLocked)
@@ -95,6 +93,7 @@ type fleetBook struct {
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
+	followUps                atomic.Int32   // publish's fleet follow-ups still running: tests wait for none, nothing else reads it
 	completionTimers         map[*time.Timer]struct{}
 	completionStopped        bool // test teardown only: no new delayed completion after the drain starts
 	// hooked: Persona's hooks run in the session (a hook event came since the manager started).
@@ -111,12 +110,11 @@ type fleetBook struct {
 	heldRows map[string]map[string]proto.Session
 	prevConn map[string]time.Time
 
-	// sent: what is kept of each machine's last session list told the hub (fleet.sessions): its length and digest, not
-	// its bytes. sentMu is held while a list is decorated, encoded into enc and told (publishList), so the lists reach
-	// the hub in the order they were made; enc is the one buffer every list is encoded into, reused.
+	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
+	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
+	// the lists reach the hub in order.
 	sentMu sync.Mutex
-	sent   map[string]sentList
-	enc    bytes.Buffer
+	sent   sessionspatch.History
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -137,8 +135,8 @@ type fleetBook struct {
 	// cards sent without the rest of the list. foldMeta / crossParents / crossChildren track only machines
 	// participating in cross-machine subagent hierarchies so unrelated machines stay on the local fast path.
 	foldMu        sync.Mutex
-	folds         map[string]sessionFold
-	foldMeta      map[string][]foldEntry
+	folds         map[string]fleetinventory.Fold
+	foldMeta      map[string][]fleetinventory.Entry
 	crossParents  map[string]map[string]bool // childMachine -> referenced parentMachines
 	crossChildren map[string]map[string]bool // parentMachine -> referencing childMachines
 
@@ -153,7 +151,7 @@ type fleetBook struct {
 	hideAgentIntro   atomic.Uint64
 	hideAgentIntroAt atomic.Int64
 
-	// rep is the last snapshot's parts the session lists show (fleetTakeSnapshot).
+	// rep is the last snapshot's parts the session lists show (fleetKeepSnapshot).
 	rep fleetReport
 
 	mutesMu sync.Mutex
@@ -196,20 +194,21 @@ type fleetBook struct {
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
 type fleetReport struct {
-	mu        sync.RWMutex
-	got       bool
-	seq       uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
-	sessions  map[string]SessionView // by session id
-	work      map[[2]string]proto.WorkState
-	workOn    bool
-	links     map[[2]string]TodoLink
-	completed map[[2]string]TodoLink
-	quiet     map[[2]string]bool
-	marks     map[[2]string][]string  // conversation → the channels its messages came from, newest first
-	turns     map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
-	inbox     map[string]bool         // the inbox agents' conversations
-	tasks     []TaskView              // the scheduled tasks (nil: not read yet)
-	profile   *Profile                // its settings as the hub's features need them (nil: not read yet)
+	mu           sync.RWMutex
+	got          bool
+	seedComplete bool
+	seq          uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
+	sessions     map[string]SessionView // by session id
+	work         map[[2]string]proto.WorkState
+	workOn       bool
+	links        map[[2]string]TodoLink
+	completed    map[[2]string]TodoLink
+	quiet        map[[2]string]bool
+	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
+	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
+	inbox        map[string]bool         // the inbox agents' conversations
+	tasks        []TaskView              // the scheduled tasks (nil: not read yet)
+	profile      *Profile                // its settings as the hub's features need them (nil: not read yet)
 }
 
 // fleetStore is what of the store the fleet keeps (db.DB); a store without it keeps nothing.
@@ -426,41 +425,18 @@ func (s *Service) fleetStart(ctx context.Context) {
 
 // ---- the states (docs/protocol/agent-states.md) ----
 
-// agentState maps a host status plus Persona's own knowledge onto the unified states:
-//
-//	herdr blocked, or a pending question / plan / permission  → needs_you (red)
-//	herdr working                                              → working
-//	herdr done (finished, unseen in herdr) and not seen in the app since it finished → unread (green)
-//	herdr idle (seen in herdr), or done but seen in the app    → idle (gray)
 func agentState(sess proto.Session, seenAt time.Time) string {
-	if sess.PendingInteractions > 0 || sess.Status == proto.StatusBlocked {
-		return proto.StateNeedsYou
-	}
-	switch sess.Status {
-	case proto.StatusWorking:
-		return proto.StateWorking
-	case proto.StatusDone:
-		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
-			return proto.StateIdle
-		}
-		return proto.StateUnread
-	case proto.StatusIdle:
-		return proto.StateIdle
-	case proto.StatusOffline:
-		return proto.StateOffline
-	}
-	return proto.StateUnknown
+	return fleetstate.AgentState(sess, seenAt)
 }
 
 func seenFinishedTurn(updated, seen time.Time) bool {
-	return !seen.IsZero() && !seen.Before(updated.Add(-2*time.Second))
+	return fleetstate.SeenFinishedTurn(updated, seen)
 }
 
 // A pending card can outlive its turn. Inspect the node's reply before the primary
 // needs-you state masks its turn error. A blocked tool may still carry earlier text.
 func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+	if sess.Archived || sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
 		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
 		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
 		return false
@@ -468,56 +444,8 @@ func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quie
 	if mark, ok := quiet[sess.SessionID]; ok && mark.holds(*sess) {
 		return false
 	}
-	return assistantwire.NormalFinish(*sess) && backgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
+	return assistantwire.NormalFinish(*sess) && fleetstate.BackgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
 		!(sess.Assistant && s.schedule().QuietRunHolds(*sess))
-}
-
-// backgroundState is an agent's state once its background work counts (#2228): a Claude whose turn ended while its
-// background commands, subagents, Monitors or workflows still run is working, not "Unread" or "Seen" — they wake it with their results, and it
-// goes on. Needs-you stays first; a stopped one (offline) has nothing running. Not the assistant's conversations:
-// their Monitors and background tasks stay on, and a conversation always "Working" would skip every scheduled run.
-// What waits for a turn to end (the finished push, scheduled runs, the hub's own update) reads the host's status.
-// Background commands the node found stalled, with nothing else running, do not make it working (#16418): they keep
-// their rows and background_stalled_since for a look, and the finished turn settles.
-func backgroundState(state string, sess proto.Session) string {
-	if sess.Assistant || !backgroundRunning(sess) {
-		return state
-	}
-	switch state {
-	case proto.StateUnread, proto.StateIdle, proto.StateUnknown:
-		if backgroundStalledShellOnly(sess) {
-			return state
-		}
-		return proto.StateWorking
-	}
-	return state
-}
-
-// stalledAfterTurn: an agent's finished turn that backgroundState left as it was for its stalled background commands
-// alone (backgroundStalledShellOnly): its row keeps background_stalled_since though it is not background_working.
-func stalledAfterTurn(sess proto.Session) bool {
-	switch sess.State {
-	case proto.StateUnread, proto.StateIdle, proto.StateUnknown:
-		return !sess.Assistant && sess.Status != proto.StatusWorking && backgroundStalledShellOnly(sess)
-	}
-	return false
-}
-
-// backgroundStalledShellOnly (#16418): all the background work left is background commands, and the node found them
-// stalled (Session.BackgroundStalledSince: no CPU and no output past its grace, or their shells gone). No subagent,
-// workflow or Monitor runs: a Monitor wakes the agent by itself, and those are work whatever its shells do.
-func backgroundStalledShellOnly(sess proto.Session) bool {
-	if sess.BackgroundStalledSince == 0 || len(sess.Background) == 0 || backgroundIsWork(sess) {
-		return false
-	}
-	return !slices.ContainsFunc(sess.Background, func(t proto.BackgroundTask) bool { return t.Kind != proto.BackgroundTaskKindShell })
-}
-
-// stateWithBackground is backgroundState, and whether the background work is all that makes it working
-// (Session.BackgroundWorking: "Working (background)").
-func stateWithBackground(host string, sess proto.Session) (string, bool) {
-	state := backgroundState(host, sess)
-	return state, state == proto.StateWorking && host != proto.StateWorking
 }
 
 // turnError is the model API error that cut s's latest turn off, while it has stopped (unread or idle): not finished
@@ -569,6 +497,12 @@ func turnErrorCode(text string) string {
 	case assistantwire.ImageLimitErrorText(t):
 		// Accumulated pictures pushed the request past the model API's size or multi-image limit (#13045).
 		return proto.TurnErrorImagesTooLarge
+	case assistantwire.ContextTooLongErrorText(t):
+		// The conversation's input exceeded the context/gateway length ceiling, including the numeric
+		// "prompt length <N> exceeds max length <M>" forms (#24951). After the image class (an image overflow can
+		// also phrase a size limit) and before account-exhausted/launcher classes, preserving the shared chain's
+		// precedence ToolSearchRefused -> Image -> ContextTooLong -> AccountExhausted -> ClassifyLauncherError.
+		return proto.TurnErrorContextTooLong
 	case modelretry.AccountExhausted(t):
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
@@ -638,79 +572,33 @@ func signedOut(c proto.Session) bool {
 // agent's record says so).
 func userTurnError(code string) bool {
 	switch code {
-	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge:
+	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge, proto.TurnErrorContextTooLong:
 		return true
 	}
 	return false
 }
 
-type stateMark struct {
-	state string
-	at    time.Time
-}
-
-// fillStateMarks fills in StateSince: the time an agent's state last changed, kept until it changes again. A complete
-// list also drops the marks and hook flags of the machine's sessions no longer listed.
-func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, complete bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.stateSince == nil {
-		s.fleet.stateSince = map[[2]string]stateMark{}
-	}
-	for i := range list {
-		k := [2]string{machine, list[i].SessionID}
-		mk, ok := s.fleet.stateSince[k]
-		if !ok || mk.state != list[i].State {
-			mk = stateMark{state: list[i].State, at: now}
-			s.fleet.stateSince[k] = mk
-		}
-		list[i].StateSince = mk.at
-	}
-	if !complete {
-		return
-	}
-	// The list is the node's whole list, kept across a disconnect (devices.Machine.setSessions): a session no longer
-	// in it has ended. Forget its mark and its hook flag. A hook flag for a session never listed yet (its hook came
-	// before the node's next list) has no mark and stays.
-	listed := s.fleet.stateListed
-	if listed == nil {
-		listed = make(map[string]bool, len(list))
-		s.fleet.stateListed = listed
-	} else {
-		clear(listed)
-	}
-	for _, sess := range list {
-		listed[sess.SessionID] = true
-	}
-	for k := range s.fleet.stateSince {
-		if k[0] == machine && !listed[k[1]] {
-			delete(s.fleet.stateSince, k)
-			delete(s.fleet.hooked, k)
-		}
+// fillStateMarks keeps the mark update and hook cleanup under the fleet lock.
+func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, publishing bool) {
+	f := &s.fleet
+	f.mu.Lock()
+	counts := f.stateMarks.Fill(machine, list, now, publishing, func(key [2]string) { delete(f.hooked, key) })
+	logBatch := s.logf != nil && f.stateMarks.AllowLog(machine, now, counts)
+	f.mu.Unlock()
+	if logBatch {
+		counts.Log(machine, len(list), s.logf)
 	}
 }
 
-// backgroundWaiting (Session.BackgroundWaiting, #6045): working only because of background work, and that work only
-// waits: the node found its background commands waiting, and no subagent or workflow runs (those are work).
-func backgroundWaiting(sess proto.Session) bool {
-	return sess.BackgroundWorking && sess.BackgroundWaiting && !backgroundIsWork(sess)
+func stateWithBackground(host string, sess proto.Session) (string, bool) {
+	return fleetstate.StateWithBackground(host, sess)
 }
 
-// backgroundIsWork: a subagent or workflow runs, which is work whatever its background commands do.
-func backgroundIsWork(sess proto.Session) bool {
-	for _, a := range sess.Subagents {
-		if a.Running {
-			return true
-		}
-	}
-	for _, w := range sess.Workflows {
-		if w.Running {
-			return true
-		}
-	}
-	return slices.ContainsFunc(sess.Background, func(t proto.BackgroundTask) bool {
-		return t.Kind == proto.BackgroundTaskKindAgent || t.Kind == proto.BackgroundTaskKindWorkflow
-	})
+func stalledAfterTurn(sess proto.Session) bool  { return fleetstate.StalledAfterTurn(sess) }
+func backgroundWaiting(sess proto.Session) bool { return fleetstate.BackgroundWaiting(sess) }
+func backgroundStalledShellOnly(sess proto.Session) bool {
+	return fleetstate.BackgroundStalledShellOnly(sess)
 }
+func backgroundIsWork(sess proto.Session) bool { return fleetstate.BackgroundIsWork(sess) }
 
 func backgroundRunning(sess proto.Session) bool { return todoruntime.BackgroundRunning(sess) }

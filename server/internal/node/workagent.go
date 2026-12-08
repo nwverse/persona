@@ -142,13 +142,13 @@ func workAgentCommandWithSettings(launcher, program, model, effort, mode, settin
 		cmd = program
 	}
 	if model != "" {
-		cmd += " --model " + shellQuote(model)
+		cmd += " --model " + localShellQuote(model)
 	}
 	if program == agyAgent && effort != "" && !proto.IsOrchestratorModelID(model) {
-		cmd += " --effort " + shellQuote(effort)
+		cmd += " --effort " + localShellQuote(effort)
 	}
 	if program == agyAgent && settingsJSON != "" {
-		cmd += " --settings " + shellQuote(settingsJSON)
+		cmd += " --settings " + localShellQuote(settingsJSON)
 	}
 	if program == agyAgent {
 		cmd += agyModeFlags(mode)
@@ -331,7 +331,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	shells := n.startPaneShells(ctx, launch, created)
 	command := launcher
 	if kind == agyAgent {
-		command = n.agyPaneLauncherQ(launcher, shellQuote)
+		command = n.agyPaneLauncherQ(launcher, localShellQuote)
 	}
 	rawCmd := workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON)
 	if kind == agyAgent && uuidRe.MatchString(resumeConv) {
@@ -341,7 +341,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		rawCmd = workAgentResume(agyAgent, rawCmd, resumeConv)
 	}
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
-	cmd = n.agentStartCommand(cmd, shellQuote, shells...)
+	cmd = n.agentStartCommand(cmd, localShellQuote, shells...)
 	if cdFirst(ctx) {
 		cmd = cdThen(cwd, cmd, shells...)
 	}
@@ -361,14 +361,24 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		return n.finishPiStart(ctx, launch, created, cwd, launcher, model, prompt, done)
 	}
 	exited := &paneStartExit{file: typed.path}
-	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName, exited)
+	var welcome agyWelcomeWatch
+	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName, exited, &welcome)
 	if err != nil {
 		done()
+		if rpcCode(err) == proto.CodeAgyStartTimeout {
+			// The bound expired after the fresh tab's command was typed and no agent registered. This is a definitive
+			// post-dispatch failure with no in-tab remedy (not a shell question or a stalled screen someone answers):
+			// apply the default failed-start tab policy (startTabFailed) and close the fresh tab, releasing the backend
+			// workspace launch receipt on confirmed close. Leaving it open would let a retry open a second agy tab
+			// beside the abandoned one (#24107 review). The coded refusal with its reason and pane tail is returned
+			// unchanged; a pane the user adopted is left untouched by the close policy.
+			return nil, n.startTabFailed(ctx, launch, created, ws, "", err)
+		}
 		return nil, n.abandonStart(ctx, created, kind, err)
 	}
 	if kind == agyAgent {
 		// In a folder agy has not trusted (a new worktree), its trust dialog holds the input box (agytrust.go, #11424).
-		if err := n.agyTrustFolder(ctx, pane, exited); err != nil {
+		if err := n.agyTrustFolder(ctx, pane, exited, &welcome); err != nil {
 			done()
 			return nil, n.abandonStart(ctx, created, kind, err)
 		}
@@ -464,22 +474,54 @@ func (n *Node) sendToPi(ctx context.Context, id, text string) error {
 	return err
 }
 
+// workAgentRegisterWait bounds how long a start waits for herdr to report the work agent in its pane. A slow Windows
+// cold start still registers within it; when the agy runtime package is missing or the companion never comes up, the
+// wait must end as a failed start instead of polling forever: the hub deadline does not cancel the node handler for
+// session.start, so an unbounded loop pinned the RPC, held the reload active slot and blocked node drain, and left the
+// task dispatching with no failed start for task_retry (#24107). A variable so tests shorten the bound.
+var workAgentRegisterWait = 90 * time.Second
+
 // waitWorkAgent waits until herdr reports an agent of herdrName in pane, and answers its session id (its own when it
 // names one, else the pane's terminal row).
-func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit) (string, host.Agent, error) {
+func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit, welcome *agyWelcomeWatch) (string, host.Agent, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	var welcome agyWelcomeWatch
+	registerDeadline := time.NewTimer(workAgentRegisterWait)
+	defer registerDeadline.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			screen, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
 			return "", host.Agent{}, fmt.Errorf("wait for %s: %w\n%s", herdrName, ctx.Err(), lastLines(screen, 12))
+		case <-registerDeadline.C:
+			screen, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
+			detail := lastLines(screen, 12)
+			if herdrName == agyAgent {
+				// Post-dispatch registration timeout (#24107): the tab was opened and the start command typed, so this is
+				// not the pre-dispatch agy_companion_offline refusal ("Nothing ran", node/starthost.go). The dedicated
+				// agy_start_timeout code lets the hub word the failure accurately and render the bridge's deterministic
+				// reason as last_error; the recent pane lines stay in the node message as the detail.
+				reason := n.agyBridgeLastError()
+				msg := i18n.T(i18n.Default, "rpc-errors."+proto.CodeAgyStartTimeout)
+				if reason != "" {
+					msg += "\n" + reason
+				}
+				if detail != "" {
+					msg += "\n" + detail
+				}
+				data := map[string]any{}
+				if reason != "" {
+					data["last_error"] = reason
+				}
+				return "", host.Agent{}, refusal(proto.CodeAgyStartTimeout, msg, data)
+			}
+			return "", host.Agent{}, fmt.Errorf("wait for %s: timed out after %s waiting for the agent to register\n%s",
+				herdrName, workAgentRegisterWait, detail)
 		case <-ticker.C:
 		}
 		if herdrName == agyAgent {
 			shown, _ := n.readPane(ctx, pane, "visible", 40)
-			if err := n.agyStartupFailure(ctx, pane, shown, exited, &welcome); err != nil {
+			if err := n.checkAgyStartup(ctx, pane, shown, exited, welcome); err != nil {
 				return "", host.Agent{}, err
 			}
 		}

@@ -1,6 +1,6 @@
 // Package settings hosts the ST1 tool-folding setting change builders. The root assistant package owns the
 // approval change type and the Service persistence; this file keeps the pure validation, localized card text,
-// apply messages and tool-watch refresh for the two assistant.tool_folding* settings out of the assistant root
+// and apply messages for the two assistant.tool_folding* settings out of the assistant root
 // package (whose line count is ratcheted shrink-only, #23568 ST1).
 package settings
 
@@ -15,17 +15,17 @@ import (
 )
 
 // ToolFoldingHost is the root Service surface the ST1 folding settings need. The root Service provides the getters,
-// the persistence saves and the tool-watch notification.
+// and the persistence saves.
 type ToolFoldingHost interface {
 	ToolFoldingOn(ctx context.Context) bool
 	ToolFoldingSensitiveMode(ctx context.Context) string
 	SaveToolFolding(ctx context.Context, on bool) error
 	SaveToolFoldingSensitive(ctx context.Context, mode string) error
-	NotifyMCPChanges()
 }
 
-// SetToolFolding builds the change for assistant.tool_folding (boolean, default off). On a no-op it returns a
-// non-empty summary and nil card/apply.
+// SetToolFolding builds the change for assistant.tool_folding (boolean). Since ST4 the product default is on
+// (an unset value reads as on via toolfold.ToolFoldingEnabled); explicit false is the byte-identical rollback.
+// On a no-op it returns a non-empty summary and nil card/apply.
 func SetToolFolding(ctx context.Context, raw json.RawMessage, h ToolFoldingHost) (summary string, cardText func(l i18n.Lang) string, apply func(ctx context.Context) (string, error), err error) {
 	var on bool
 	if err = json.Unmarshal(raw, &on); err != nil {
@@ -44,7 +44,6 @@ func SetToolFolding(ctx context.Context, raw json.RawMessage, h ToolFoldingHost)
 		if err := h.SaveToolFolding(ctx, on); err != nil {
 			return "", err
 		}
-		h.NotifyMCPChanges()
 		return fmt.Sprintf("assistant.tool_folding is %v: running conversations are sent their new tool list now.", on), nil
 	}
 	return "", cardText, apply, nil
@@ -73,7 +72,6 @@ func SetToolFoldingSensitive(ctx context.Context, raw json.RawMessage, h ToolFol
 		if err := h.SaveToolFoldingSensitive(ctx, mode); err != nil {
 			return "", err
 		}
-		h.NotifyMCPChanges()
 		return fmt.Sprintf("assistant.tool_folding_sensitive is %s now.", mode), nil
 	}
 	return "", cardText, apply, nil

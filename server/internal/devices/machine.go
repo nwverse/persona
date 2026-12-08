@@ -53,6 +53,9 @@ type MachineConfig struct {
 	// RemoteBin is the personad path on the remote machine (default ~/.persona/bin/personad).
 	RemoteBin        string   `json:"remote_bin,omitempty"`
 	ClaudeConfigDirs []string `json:"claude_config_dirs,omitempty"`
+	// CodexHomes are the Codex home directories hub.json names for the machine (hub/config.go); the Codex directory
+	// list shows them (codexdirs.go).
+	CodexHomes       []string `json:"codex_homes,omitempty"`
 	Botmux           *bool    `json:"botmux,omitempty"`
 	HerdrAutostart   *bool    `json:"herdr_autostart,omitempty"`
 	HerdrAutoinstall bool     `json:"herdr_autoinstall,omitempty"`
@@ -139,9 +142,16 @@ type Machine struct {
 	deploySource         string
 	deployVersion        string
 	deployRun            *deployRun
+	deployIdleHeld       bool // an automatic update found the node busy and waits: the fleet update goes on to the others
 	deployWatch          *nodeDeployWatch
 	switching            switchingQueue // bounded session.send queue during switching handover window (deploy_rpc.go)
 	updateHandoff        bool           // grace expired while waiting for idle: no new headless turns until the update settles
+	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
+	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
+	deployIdleSkip chan struct{}
+	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
+	// own lock: deciding reads and writes the Store.
+	deployNotice deployNoticeState
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -355,7 +365,8 @@ func (m *Machine) snapshot() proto.Machine {
 		HerdrVersion: m.info.HerdrVersion, ClaudeVersion: m.info.ClaudeVersion, LastSeen: m.lastSeen,
 		NodeVersion: m.info.Version, NodeMismatch: m.online && nodeMismatch(version, m.info),
 		NodeProtocol: m.info.Protocol, NodeIncompatible: incompatible,
-		Deploying: m.deploying, DeployError: deployErr,
+		SessionClear: proto.SessionClearSupportOf(m.online && m.peer != nil && incompatible == "" && nodeHas(m.info, nodeproto.SessionClear)),
+		Deploying:    m.deploying, DeployError: deployErr,
 		DeploySource: source, CanDeploy: &canDeploy, DeployReason: deployReason, DeployNoPackage: onlyPackage, DeployPhase: m.deployPhase,
 		UpdateManagedBy: updateManagedBy,
 		Transport:       m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
@@ -633,12 +644,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_engine_hosts")}
 	}
-	if c := compatOf(info); c.Incompatible != "" && !usableWhileIncompatible(method) {
-		key := "hub-machine.node_protocol_old"
-		if c.Incompatible == incompatibleNodeNew {
-			key = "hub-machine.node_protocol_new"
-		}
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), key)}
+	incompatible := compatOf(info).Incompatible
+	if method != nodeproto.MethodSessionClear && incompatible != "" && !usableWhileIncompatible(method) {
+		return nodeProtocolError(ctx, incompatible)
 	}
 	if method == "sessions.history" && p != nil && ready != nil {
 		// A warm snapshot is already visible while the node is still receiving its policy.
@@ -819,9 +827,6 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		// An older node answers "unknown method", or would take it as another session call (the batch switch, #6008).
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_launcher_switch_now")}
 	}
-	if method == nodeproto.MethodSessionClear && !nodeHas(info, nodeproto.SessionClear) {
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated")}
-	}
 	if method == proto.MethodModelHTTP && !nodeHas(info, nodeproto.ModelHTTP) {
 		// An older node would answer "unknown method": an API connection that sends through it says to update it.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_model_http")}
@@ -875,6 +880,18 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	default:
+	}
+	if method == devicewire.ProjectionMethod && !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "sharing.node_outdated")}
+	}
+	if method == nodeproto.MethodSessionClear {
+		if incompatible == incompatibleNodeNew {
+			return nodeProtocolError(ctx, incompatible)
+		}
+		if incompatible == incompatibleNodeOld || !nodeHas(info, nodeproto.SessionClear) {
+			data, _ := json.Marshal(map[string]string{"reason": nodeproto.SessionClear, "machine_name": m.name()})
+			return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated"), Data: data}
+		}
 	}
 	if method == "node.configure" {
 		params = m.withClaudeDirs(ctx, params)
@@ -981,6 +998,19 @@ var firstWait = 20 * time.Second
 
 // firstTried: the first try to connect ended, one way or the other.
 func (m *Machine) firstTried() { m.firstOnce.Do(func() { close(m.first) }) }
+
+// firstDone reports whether the machine has finished its first connection try (or has no initial wait channel).
+func (m *Machine) firstDone() bool {
+	if m.first == nil {
+		return true
+	}
+	select {
+	case <-m.first:
+		return true
+	default:
+		return false
+	}
+}
 
 // waitFirst waits, for a call made before the machine's first try to connect ended, until it did (true: there is a
 // connection now), at most firstWait.
@@ -1427,7 +1457,9 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // managerOnly: a node's request that carries what only its manager may read, never the hub: the lines the owner and
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
-func managerOnly(method string) bool { return method == assistantwire.MethodOwnerLines }
+func managerOnly(method string) bool {
+	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait
+}
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.
 func (m *Machine) machinePending() bool {

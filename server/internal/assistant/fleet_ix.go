@@ -552,7 +552,8 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand = nil
 	}
-	ix.DecisionClass = ""
+	ix.DecisionClass, ix.ContextView = "", nil
+	ix = ix.WithoutQuestionBodies()
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
@@ -624,6 +625,9 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 		} else if ok {
 			return r, nil
 		}
+	}
+	if r, ok := s.tryAutonomousAgentCard(ctx, ix, confirms); ok {
+		return r, nil
 	}
 	if !confirms {
 		if r, ok := s.alwaysAllowed(ctx, ix); ok {
@@ -2403,8 +2407,9 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
-	// SenderOptions and DefaultSender are populated exclusively by manager-internal toolMessageSend.
-	ix.SenderOptions, ix.DefaultSender = nil, ""
+	// Only the manager's own tools can attach sender options or question evidence.
+	ix.SenderOptions, ix.DefaultSender, ix.ContextView = nil, "", nil
+	ix = ix.WithoutQuestionBodies()
 	if ix.ID == "" {
 		ix.ID = "ix_" + randomHex(6)
 	}
@@ -2425,6 +2430,9 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 				return proto.Resolution{Allow: &allow, Reason: "exact owner-action grant"}, nil
 			}
 		}
+	}
+	if r, ok := s.tryAutonomousHubCard(ctx, ix); ok {
+		return r, nil
 	}
 	return s.waitInteraction(ctx, s.ownCard(ctx, ix))
 }

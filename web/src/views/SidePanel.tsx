@@ -3,6 +3,7 @@
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, panelOpener, popPanel, SidePanelBackContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
+import { ComposerSurfaceContext } from "../lib/composer-collapse";
 import { activeComposer } from "../lib/links";
 import { returnFocus } from "../ui/overlay";
 import { CHAT_MIN, PANEL_MIN, useLayout } from "../lib/layout";
@@ -32,7 +33,7 @@ const AgentPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ def
 // a lead's Team (#5180): only on a lead's page, outside the first screen
 const TeamPanel = lazy(() => import("./chat/TeamPanel").then((m) => ({ default: m.TeamPanel })));
 // a session's Side sessions (#7944): the Team panel's layout, in the same chunk
-const SidesPanel = lazy(() => import("./chat/TeamPanel").then((m) => ({ default: m.SidesPanel })));
+const SidesPanel = lazy(() => import("./chat/SideQuestionPanel").then((m) => ({ default: m.SidesPanel })));
 // an Agent's Background tasks (#5421): opened by hand, outside the first screen
 const BackgroundPanel = lazy(() => import("./chat/BackgroundPanel").then((m) => ({ default: m.BackgroundPanel })));
 // a subagent's full conversation (#14323): shares SessionOverview's lazy chunk so overview -> detail needs no extra load
@@ -42,6 +43,8 @@ const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m
 // an Inbox chat item's conversation, beside the item (views/inbox/chat-panel.ts)
 const InboxChatPanel = lazy(() => import("./inbox/InboxChatPanel").then((m) => ({ default: m.InboxChatPanel })));
 const CardDetailsPanel = lazy(() => import("./chat/CardDetailsPanel").then((m) => ({ default: m.CardDetailsPanel })));
+// a pinned or referenced message opened beside the chat for side-by-side reading (#25420)
+const PinnedMessagePanel = lazy(() => import("./chat/PinnedMessagePanel"));
 
 const WIDTH_KEY = "persona.panelWidth";
 const DEFAULT_WIDTH = 600;
@@ -364,6 +367,7 @@ export function SidePanelView({
       />
       <div className="flex min-h-0 flex-1 flex-col">
         {/* a chunk gone after a hub redeploy reloads once, else shows a retry; never a blank panel */}
+        <ComposerSurfaceContext.Provider value="side-panel">
         <SidePanelBackContext.Provider value={back}>
           <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
             <Suspense fallback={fallback ?? <div data-panel-loading className="flex flex-1 items-center justify-center"><Loading /></div>}>
@@ -371,6 +375,7 @@ export function SidePanelView({
             </Suspense>
           </PageBoundary>
         </SidePanelBackContext.Provider>
+        </ComposerSurfaceContext.Provider>
       </div>
     </aside>
   );
@@ -742,6 +747,7 @@ function panelLabel(p: Panel) {
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
   if (p.kind === "card-details") return t("ui-disclosure.details");
+  if (p.kind === "message") return t("chat-messagepins.panel_title");
   if (p.kind === "screen") return t("sidepanel.screen");
   return p.kind === "files" ? t("sidepanel.files") : p.kind === "git" ? "Git" : p.kind === "review" ? t("sidepanel.review") : p.kind === "changes" ? t("sidepanel.changes") : p.kind === "file" ? t("sidepanel.files") : p.kind === "preview" ? t("sidepanel.preview") : p.kind === "team" ? t("sidepanel.team") : p.kind === "sides" ? t("sidepanel.sides") : p.kind === "background" ? t("sidepanel.background") : p.kind === "task" ? t("sidepanel.task") : p.kind === "agent" ? t("sidepanel.agent") : t("sidepanel.link");
 }
@@ -749,7 +755,7 @@ function panelLabel(p: Panel) {
 function body(p: Panel, onClose: () => void) {
   switch (p.kind) {
     case "files":
-      return <FilesPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} path={p.path} file={p.file} highlight={p.highlight} onClose={onClose} />;
+      return <FilesPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} path={p.path} file={p.file} highlight={p.highlight} kept={p.kept} onClose={onClose} />;
     case "git":
       return <GitPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} at={p.at} onClose={onClose} />;
     case "review":
@@ -781,6 +787,9 @@ function body(p: Panel, onClose: () => void) {
       return <InboxChatPanel key={p.key} chatKey={p.key} onClose={onClose} />;
     case "card-details":
       return <CardDetailsPanel key={p.key} detailsKey={p.key} onClose={onClose} />;
+    case "message":
+      // keyed by the conversation, not the message: switching pinned anchors keeps the panel mounted without remounting
+      return <PinnedMessagePanel key={`${p.mid}/${p.sid}`} panel={p} onClose={onClose} />;
     case "preview":
       return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} onClose={onClose} />;
     case "usage":

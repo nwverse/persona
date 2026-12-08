@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { formatList, t } from "../../i18n";
 import { useApprovalReview } from "./ApprovalReview";
+import { offersHandBack } from "../../lib/card-actions";
 import { approvalAction, approvalCommand } from "../../lib/approval-action";
 import { alwaysScope, offersAlways } from "../../lib/always-scope";
 import { gatedCommandRiskLabel } from "../../lib/inbox";
@@ -146,7 +147,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
   // Opening confirmation is deliberate. Keep the guard for the incoming request, so its first confirmation tap lands.
   const tapGuard = useChatCardTapGuard(ix);
   const gated = ix.gated_command;
-  const title = action.verbs[0] === "unknown" && !ix.tool_input && !gated
+  const title = action.verbs[0] === "unknown" && !gated && (!ix.tool_input || impactLine === "local_change")
     ? t("chat-interactions.permission_title", { tool: cardToolName(ix) })
     : t("approval-action.sentence", { actions: formatList(action.verbs.map(verb => t(`approval-action.action_${verb}`))) });
   const subtitleParts = [impactLine === "local_read" || impactLine === "local_change"
@@ -165,7 +166,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       previewWhenTitleHidden={gated?.script}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={ix.no_hand_back ? undefined : () => void go({ dismiss: true }, "dismiss")}
+      onDismiss={!offersHandBack(ix) ? undefined : () => void go({ dismiss: true }, "dismiss")}
       busy={anyBusy}
       footer={
         <>

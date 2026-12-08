@@ -6,20 +6,23 @@
 // decide", "This isn't what I asked for", "Tell me the background first" — and options past the fourth are in its ⋯ menu.
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
+import { cardOffer } from "../../lib/card-actions";
 import { openTask } from "../../lib/handoff";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useId, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
+import { blockedChoice, recordedRefusal } from "../../lib/answer-taken";
 import { clock, when } from "../../lib/format";
 import { navigate } from "../../lib/router";
 import { hubHas, refreshTodos, useStore } from "../../lib/store";
 import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib/todos";
 import { parseTodoDecisionOutsideKind } from "../../lib/todo-board-wire";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { CardHead } from "../../ui/CardHead";
+import { Button, cx, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { useClamped } from "../../ui/use-clamped";
@@ -27,12 +30,14 @@ import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { BriefingMark } from "./BriefingMark";
 
+const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
+
 /** Where answering the round stands: not yet, being sent, or answered (with what the row then says). */
 type Answering = { state: "idle" } | { state: "busy"; key: string } | { state: "done"; text: string };
 
 /** A dialog that has the Agent's terminal and kept the answer from it (423 dialog_open, #7343): its first line ("" when the
  *  hub could not read it) and the Agent whose terminal it is, when the hub said. */
-type Blocker = { dialog: string; mid?: string; sid?: string };
+type Blocker = { dialog: string; mid?: string; sid?: string; recorded?: boolean };
 
 /** The blocker a failed answer is, or undefined for any other failure. */
 export function dialogBlocker(e: unknown): Blocker | undefined {
@@ -108,16 +113,25 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const replyUncertain = replyUncertainRound === ask.asked_at;
   const replyDone = replyDoneRound === ask.asked_at;
   const [blocker, setBlocker] = useState<Blocker>();
+  // The answer a refusal kept on this round (#25289), until the hub's row says it blocked itself (#25490)
+  const [refused, setRefused] = useState<{ round: string; choice: string }>();
+  const kept = blockedChoice(ask) || (refused?.round === ask.asked_at ? refused.choice : "");
   const replyId = useId();
   const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
-  const replyTarget = decisionReplyTarget(todo, ask, todoAsks);
+  const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
+  const secondOpinionTarget = `${todo.id}:${ask.asked_at}`;
+  const [secondOpinionOpenKey, setSecondOpinionOpenKey] = useState<string | null>(null);
+  const secondOpinionOpen = secondOpinionOpenKey === secondOpinionTarget;
+  // an answer of one's own where the hub offers it (`card.actions`, #24222); a hub before #24104 offers it wherever it can go
+  const replyTarget = cardOffer(ask.card, "write_other", true).offered ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
   // Admit one answer synchronously, before React disables the other buttons.
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
   const menu = useMenu();
   const fit = Math.min(options.length, OPTION_ROWS);
   const busy = answering.state === "busy";
-  const disabled = busy || blocked || replyBusy || replyUncertain;
+  const done = answering.state === "done";
+  const disabled = busy || done || blocked || replyBusy || replyUncertain;
   const open = () => openTask(todo.id);
 
 
@@ -129,11 +143,22 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
     setBlocker(undefined);
     acceptBrief(todo.id, ask.asked_at, body).then(
       (res) => {
-        setAnswering({ state: "done", text: res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : done });
+        setAnswering({ state: "done", text: res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : res === "pending" ? t("assistant-brief.recorded_pending_delivery") : done });
         onAnswered?.();
         if (res === "handled") void refreshTodos(); // acceptBrief reads them again only when the hub took it
       },
       (e) => {
+        // The hub kept the answer but the Agent's computer refused it, nothing typed (#25289): not a failure, and not
+        // on its way either. Said on the card with the way to the terminal; the options stay, and choosing again sends
+        // the same recorded answer.
+        if (recordedRefusal(e)) {
+          admitted.current = false;
+          onBusyChange?.(false);
+          setAnswering({ state: "idle" });
+          setBlocker({ ...(dialogBlocker(e) ?? { dialog: "" }), recorded: true });
+          if ("option" in body) setRefused({ round: ask.asked_at, choice: body.option });
+          return;
+        }
         admitted.current = false;
         onBusyChange?.(false);
         setAnswering({ state: "idle" });
@@ -164,8 +189,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   };
   const respond = (r: AskResponse) => answer(`response:${r}`, { response: r }, t("assistant-decisionrow.responded"));
 
-  // ⋯: put it aside, then the other ways to answer (#23314); without the aside group, as before
-  const another: MenuItem[] = [
+  // ⋯: put it aside, then the other ways to answer (#23314); without the aside group, as before. A blocked round takes
+  // only its recorded answer again (#25534): no other way to answer it.
+  const another: MenuItem[] = kept ? [] : [
     ...(moreItems?.another ?? []),
     ...responses.map((r): MenuItem => ({ key: `response:${r}`, label: t(RESPONSE_LABEL[r]), detail: t(RESPONSE_DETAIL[r]), onSelect: () => respond(r) })),
     ...options.slice(fit).map((o, i): MenuItem => ({ key: `option:${fit + i}`, label: armed === fit + i ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label, detail: o.leads_to, onSelect: () => choose(o, fit + i) })),
@@ -202,18 +228,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
 
   return (
     <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("flex min-w-0 flex-col gap-1.5 px-3 py-2.5", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
-      {!hideTitle && (
-        <div className="flex min-w-0 items-center gap-1.5 text-label text-ink-2">
-          <span className="flex shrink-0 items-center gap-1 font-semibold text-status-needs-ink">
-            <Icon name="hand" size={13} className="shrink-0" />
-            {t("assistant-tasks.review_needs_user")}
-          </span>
-          <span aria-hidden className="shrink-0 text-ink-3">·</span>
-          <button type="button" onClick={open} className="block min-w-0 flex-1 truncate text-left hover:underline" title={t("assistant-brief.open_row", { title: todo.title })}>
-            {todo.title}
-          </button>
-        </div>
-      )}
+      {/* the shell every waiting card has (card audit P1): what it waits on you for and the task, on one line (the task
+          is what the question is about, so it is cut when long), then the question */}
+      {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} />}
       <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
@@ -268,18 +285,40 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           {t("assistant-decisionrow.responded")}
         </p>
       )}
-      {terminal && !ask.terminal_option && answering.state === "idle" && !replyDone && (
+      {terminal && !ask.terminal_option && !kept && answering.state !== "busy" && !replyDone && (
         <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
       )}
-      {blocker && answering.state === "idle" && !replyDone && (
+      {blocker && !kept && !replyDone && (
         <div data-decision-blocked role="alert" className="flex min-w-0 items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-            {blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed")}
+            {blocker.recorded && <span data-decision-recorded className="block">{t("assistant-brief.recorded_refused")}</span>}
+            {(blocker.dialog || !blocker.recorded) && (blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed"))}
           </span>
           {blocker.mid && blocker.sid && (
             <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })} className="shrink-0">
               {t("assistant-decisionrow.open_terminal")}
             </Button>
+          )}
+        </div>
+      )}
+      {secondOpinionOn && answering.state !== "done" && !replyDone && (
+        <div data-decision-second-opinion className="flex min-w-0 flex-col gap-1.5">
+          {!secondOpinionOpen ? (
+            <div className="flex items-center">
+              <Button tone="quiet" disabled={disabled} onClick={() => setSecondOpinionOpenKey(secondOpinionTarget)} className="whitespace-nowrap">
+                {t("assistant-second-opinion.trigger")}
+              </Button>
+            </div>
+          ) : (
+            <Suspense fallback={<Loading />}>
+              <SecondOpinionPanel
+                key={secondOpinionTarget}
+                kind="decision"
+                decision={{ todo, ask }}
+                manager={todo.manager}
+                onClose={() => setSecondOpinionOpenKey(null)}
+              />
+            </Suspense>
           )}
         </div>
       )}
@@ -290,7 +329,27 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
         </p>
       ) : (
         <>
-          {!replyDone && options.length > 0 && (
+          {/* the round's answer is recorded but its Agent's computer refused it (#25490): said as that, with the one
+              thing it takes, sending it again, and the way to the terminal that holds it */}
+          {kept && !replyDone && (
+            <div data-decision-kept className="flex min-w-0 flex-col gap-1.5 pt-0.5">
+              <p role="status" className="rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange [overflow-wrap:anywhere]">
+                {t("todos.ask_blocked", { option: kept })}
+                {blocker?.dialog && <span className="block">{t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog })}</span>}
+              </p>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Button tone="primary" icon="send" busy={busy && answering.key === "resend"} disabled={disabled} onClick={() => answer("resend", { option: kept }, t("assistant-decisionrow.chosen", { option: kept }))}>
+                  {t("todos.ask_resend")}
+                </Button>
+                {blocker?.mid && blocker.sid ? (
+                  <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })}>{t("assistant-decisionrow.open_terminal")}</Button>
+                ) : terminal ? (
+                  <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
+                ) : null}
+              </div>
+            </div>
+          )}
+          {!kept && !replyDone && options.length > 0 && (
             <ul className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
                 const isArmed = armed === i;
@@ -329,7 +388,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
               })}
             </ul>
           )}
-          {replyTarget && !writing && !replyDone && !replyBusy && !replyUncertain && (
+          {replyTarget && !kept && !writing && !replyDone && !replyBusy && !replyUncertain && (
             <button
               type="button"
               data-decision-write
@@ -341,7 +400,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
               {t("assistant-decisionrow.write_another")}
             </button>
           )}
-          {replyTarget && (writing || replyDone || replyBusy || replyUncertain) && (
+          {replyTarget && !kept && (writing || replyDone || replyBusy || replyUncertain) && (
             <DecisionReply
               autoFocus={writing}
               onClose={() => setWriting(false)}

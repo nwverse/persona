@@ -28,6 +28,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -826,6 +827,31 @@ func decodeGateJSONValue(dec *json.Decoder, depth int) (any, bool) {
 	}
 }
 
+// hasNonIdentityContentEncoding reports whether Content-Encoding headers specify any coding other than
+// RFC 9110 "identity" (uncompressed). Non-empty comma-only headers fail closed as opaque.
+func hasNonIdentityContentEncoding(vals []string) bool {
+	for _, v := range vals {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		sawToken := false
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			sawToken = true
+			if !strings.EqualFold(tok, "identity") {
+				return true
+			}
+		}
+		if !sawToken {
+			return true
+		}
+	}
+	return false
+}
+
 func inspectableJSONObject(data []byte) bool {
 	v, ok := decodeGateJSON(data)
 	if !ok {
@@ -938,6 +964,10 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if command == "lark-cli" {
+		n.serveLarkCLIApproval(w, r, gk, rest)
+		return
+	}
 	cfg := n.assistantLarkForGate(r.Context(), command)
 	if n.assistantLarkInvalid() {
 		gateRefuse(w, http.StatusServiceUnavailable, i18n.T(i18n.From(r.Context()), "node-larkgate.refresh_unavailable"))
@@ -980,15 +1010,15 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var body []byte
 	isJSON := false
-	hasEncoding := slices.ContainsFunc(r.Header.Values("Content-Encoding"), func(v string) bool { return strings.TrimSpace(v) != "" })
+	hasEncoding := hasNonIdentityContentEncoding(r.Header.Values("Content-Encoding"))
 	cts := r.Header.Values("Content-Type")
 	jsonCT := false
 	// Reject RFC 2231 '*' continuation parameters (charset*, charset*0) which mime.ParseMediaType silently lets
-	// overwrite params["charset"], as well as any extra parameters beyond optional charset=utf-8.
+	// overwrite params["charset"], as well as any extra parameters beyond optional charset=utf-8/utf8.
 	if !hasEncoding && len(cts) == 1 && !strings.Contains(cts[0], "*") {
 		if mt, params, perr := mime.ParseMediaType(cts[0]); perr == nil && (mt == "application/json" || strings.HasSuffix(mt, "+json")) {
 			cs, hasCS := params["charset"]
-			if (!hasCS || strings.EqualFold(cs, "utf-8")) && (len(params) == 0 || (len(params) == 1 && hasCS)) {
+			if (!hasCS || strings.EqualFold(cs, "utf-8") || strings.EqualFold(cs, "utf8")) && (len(params) == 0 || (len(params) == 1 && hasCS)) {
 				jsonCT = true
 			}
 		}
@@ -1017,7 +1047,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), gateRest(r, len(body))))
 		}
 	} else {
-		if r.ContentLength != 0 {
+		if r.ContentLength > 0 {
 			c.opaqueBody = true
 		} else if r.Body != nil && r.Body != http.NoBody {
 			var peek [1]byte
@@ -1028,6 +1058,10 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} else if perr != nil && perr != io.EOF {
 				gateRefuse(w, http.StatusBadRequest, "读不完请求："+perr.Error())
 				return
+			} else {
+				r.Body = http.NoBody
+				r.ContentLength = 0
+				r.TransferEncoding = nil
 			}
 		}
 		if r.ContentLength > 0 {
@@ -1374,11 +1408,15 @@ func gateRefuse(w http.ResponseWriter, status int, msg string) {
 // runnerGateSocket serves the existing credential-owning policy proxy over a
 // private local socket. Runner retries dialing it, never a dispatched API call.
 func (n *Node) runnerGateSocket(id string) (string, func(), error) {
-	root := filepath.Join(n.dir, "run", "runners")
-	if err := os.MkdirAll(root, 0700); err != nil {
+	// The path goes through noderunner's AF_UNIX length resolution, so an over-long data directory maps to the
+	// same deterministic short root the runner and cleanup use.
+	socket, err := noderunner.GatePath(n.dir, id)
+	if err != nil {
 		return "", nil, err
 	}
-	socket := filepath.Join(root, id+".gate")
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		return "", nil, err
+	}
 	ln, err := osproc.Listen("unix", socket)
 	if err != nil {
 		return "", nil, err

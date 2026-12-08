@@ -64,7 +64,7 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | `agent_asks_held_by_supervisor` | working · working · `persona_working`, the card `delegating` | rows 2, 5 | waiting · agent_asks |
 | `interrupted_turn` | needs_you · needs_you · `interrupted` | row 2 | waiting · agent_asks |
 | `owner_decides_decision` | needs_you · needs_you · `owner_decides` | row 3 | waiting · owner_decides |
-| `can_wait_decision` | needs_you · can_wait · `can_wait` | row 4 | waiting · owner_decides |
+| `can_wait_decision` | needs_you · needs_you · `can_wait` | row 4 | waiting · owner_decides |
 | `awaits_reply` | needs_you · can_wait · `awaits_reply` | row 4 | just_done · finished_unseen |
 | `agent_running_with_steps` | working · working · `agent_running` | row 5 | working · agent_running |
 | `parked_external` | waiting · waiting · `parked` | row 8 | other · rest |
@@ -155,7 +155,7 @@ no steps.
   shelvable as the SOP's "Shelving" says (an Agent was linked or a conversation handed it out, no due date ahead, not
   an open concern) or its start failed. Never while a computer one of its runs is on did not answer the hub (see
   "Judgement calls"; the cases give every session, so none shows it).
-- `can_wait`: true in the Can wait section.
+- `can_wait`: true for deferred urgency, including visible owner decisions in Needs you; also true for the Can wait section.
 - `asks`: only on rows in Needs you or Can wait that an ask holds there, the most urgent first: a failed start's retry;
   then every run that waits on the owner, the oldest first; then the to-do's own decision, when one also waits.
   - `id`: whose ask it is, `@`, and when it was asked, so a later ask of the same kind never takes an earlier one's id:
@@ -355,7 +355,10 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   Inactive mark, which it gets 48 hours after its return if nothing moves.
 - **A cancellation is read off the ledger**, as the web reads it: the list sends a cancelled to-do's `done_by` as
   `review`, and its supervision's `state` says `cancelled` (`canceled_seen`). An owner's close of a task once cancelled
-  and reopened is the owner's (`done_by` empty).
+  and reopened is the owner's (`done_by` empty). A failed start its supervisor cancelled before #5322 keeps its
+  `start_error` with `done_by` empty in the store; the list sends it as #5322 leaves one (`done_by` `review`, a
+  `cancelled_at`, no `start_error`), and the projection reads the stored shape as cancelled too when the ledger's last
+  review is that cancellation, at or after the failure (`CancelledFailedStart`, #24264).
 - **A start that fails on a to-do already closed** keeps the close as its `done_at` (FailTodo leaves a set one), so it
   reads as a failed start, open, its 48 hours counted from the close; today's hub reads it the same way.
 - **A due day ends at midnight in `loc`**, and a task due ahead gets no Inactive mark (`due_day_in_loc`, where the day

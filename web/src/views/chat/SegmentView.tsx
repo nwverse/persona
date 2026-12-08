@@ -9,7 +9,7 @@ import { withChildSessions } from "../../lib/child-cards";
 import { agentStatus, isNestedSubagentStep, nestedSubagentStatus, nestingKey, subagentFor, withNestedSubagents } from "../../lib/tasks";
 import { turnImages } from "../../lib/turn-images";
 import { estimateTurnToolViews } from "../../lib/turn-tool-view-estimate";
-import { exchangeSteps, parseUserText, segmentIdentity, isLoopTick, isOwnMessage, toolChip, type Context, type Segment, type UserMessage } from "../../lib/turns";
+import { exchangeSteps, parseUserText, segmentIdentity, isLoopTick, isOwnMessage, toolChip, type Context, type Segment, type SideRequest, type UserMessage } from "../../lib/turns";
 import { withoutCutMark } from "../../lib/tool-detail";
 import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
@@ -26,10 +26,13 @@ import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins"
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/assistant-blocks";
+import { CardReplyPlaces } from "../../lib/card-reply-place";
+import { CardReplyNote } from "./CardReplyNote";
 import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
 import { ModelChangeDivider } from "./ModelChangeDivider";
 import { EngineSwitchDivider } from "./EngineSwitchDivider";
 import { SourceMessage } from "./SourceMessage";
+import { SideRequestFrame } from "./SideRequestLabel";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import { ForwardBlock, ForwardCards } from "./ForwardCard";
@@ -173,8 +176,8 @@ function SendGutterMark({ state, processing }: { state?: SendGutterState; proces
  *  act on) and without "Sending…" (the page says it is preparing). */
 /** `onDelete`: a message only on this device (a failed send): its menu ends in Delete, and it has no Rewind (it is not in
  *  the transcript to go back to). */
-export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterState, starting, onDelete }: {
-  msg: UserMessage; mid: string; sid: string; pending?: boolean; sendState?: "sending" | "sent" | "failed";
+export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, gutterState, starting, onDelete }: {
+  msg: UserMessage; mid: string; sid: string; lineId?: string; pending?: boolean; sendState?: "sending" | "sent" | "failed";
   dimmed?: boolean; gutterState?: SendGutterState; starting?: boolean; onDelete?: () => void;
 }) {
   const own = isOwnMessage(msg);
@@ -205,6 +208,7 @@ export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterSt
       ? msg.contexts.map((c) => ({ ...c, text: withoutCutMark(c.text) }))
       : msg.contexts;
   const displayTrailer = loadedParsed ? loadedParsed.inlineTrailer : msg.inlineTrailer;
+  const side = loadedParsed ? loadedParsed.side : msg.side;
   const loadFullText = cutInput && mid && sid ? async () => {
     const raw = await full.getText();
     return rawTexts.length <= 1
@@ -219,11 +223,30 @@ export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterSt
   const whole = fromCard?.text ?? displayText;
   const split = useMemo(() => splitQuotes(whole), [whole]);
   const text = split ? split.rest : whole;
+  const cardPlace = useContext(CardReplyPlaces).get(msg.id);
+  // plan B: a card's answer that the hub has is one quiet line (CardReplyNote); one still sending, failed, being edited,
+  // quoting or forwarding keeps its bubble with its state and actions
+  if (fromCard && !pending && !starting && !sendState && !onDelete && !editNode && !split && forwards.length === 0 && !displayTrailer) {
+    const attachments = msg.images.length > 0 || Boolean(msg.photos?.length) || Boolean(msg.files?.length) || contexts.length > 0;
+    const attached = Boolean(cardPlace?.attached) && !attachments;
+    return (
+      <div className={attached ? "flex w-full min-w-0 flex-col items-start gap-1.5" : "ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5"}
+        data-user-bubble data-from-card={fromCard.view} data-items={[msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
+        {msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {contexts.length > 0 && <ContextGroup contexts={contexts} />}
+        {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
+        <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
+        {full.more}
+        {msg.queued && feedback !== "" && <span className="text-[11px] text-ink-3 whitespace-nowrap">{t("chat-segmentview.queued")}</span>}
+      </div>
+    );
+  }
   const render = (inline?: InlineBubbleContent) => {
     const remaining = inline?.remaining ?? contexts;
-    const bubble = <BubbleText text={text} quotes={split?.quotes} forwards={forwards} blocks={displayContexts} fromCard={fromCard?.view}
+    const bubble = <BubbleText text={text} quotes={split?.quotes} forwards={forwards} blocks={displayContexts} fromCard={fromCard?.view} side={side}
       ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} dimmed={Boolean(dimmed && !starting)}
-      gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} />;
+      gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} images={msg.images} />;
     const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !pending && !starting && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
     const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />;
     return (
@@ -241,6 +264,7 @@ export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterSt
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
             : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
+            pinSource={!onDelete && !sendState && !pending && !starting && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined}
             images={msg.images} photos={msg.photos} disabled={Boolean(starting || pending)} className="max-w-full">
             {bubble}
           </MessageActions>
@@ -270,10 +294,10 @@ export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterSt
 /** The bubble's words, folded to ten lines past fourteen; the fold scrolls (the wheel, a trackpad, a finger), fading
  *  each edge that has more past it (fold-scroll.tsx). `dimmed` (offline waiting or failed/in-doubt): 0.6 opacity,
  *  the same fold. A leading `> ` block ("Quote") is a folded quote card at its top instead of `>` lines (Quote.tsx). */
-function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, own, dimmed, gutterState, gutterProcessing, inline }: {
-  text: string; quotes?: string[]; forwards: Context[]; blocks: Context[]; fromCard?: string;
+function BubbleText({ text, quotes, forwards, blocks, fromCard, side, ts, mid, sid, own, dimmed, gutterState, gutterProcessing, inline, images }: {
+  text: string; quotes?: string[]; forwards: Context[]; blocks: Context[]; fromCard?: string; side?: SideRequest;
   ts?: string; mid: string; sid: string; own: boolean; dimmed?: boolean; gutterState?: SendGutterState;
-  gutterProcessing?: boolean; inline?: InlineBubbleContent;
+  gutterProcessing?: boolean; inline?: InlineBubbleContent; images: Item[];
 }) {
   const fill = own ? "bg-user-bubble" : "bg-neutral-bubble";
   const ref = useRef<HTMLDivElement>(null);
@@ -305,6 +329,23 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
       {inline?.words ?? <PathTextOnDemand text={text} mid={mid} cwd={getSession(mid, sid)?.cwd} />}
     </div>
   );
+  // a side request (#24254) wraps it in its label over it and, on a phone, the card that label opens under it
+  const box = (
+    <div className="relative max-w-full">
+      <SendGutterMark state={gutterState} processing={gutterProcessing} />
+      {quotes || forwards.length ? (
+        <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
+          {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
+          {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} images={images} />}
+          {words}
+        </div>
+      ) : (
+        <div className={`max-w-full rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
+          {words}
+        </div>
+      )}
+    </div>
+  );
   return (
     <div className="flex max-w-full flex-col items-end gap-1" data-from-card={fromCard}>
       {fromCard && (
@@ -313,20 +354,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
           {t("ui-assistantcard.from_card")}
         </span>
       )}
-      <div className="relative max-w-full">
-        <SendGutterMark state={gutterState} processing={gutterProcessing} />
-        {quotes || forwards.length ? (
-          <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
-            {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
-            {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} />}
-            {words}
-          </div>
-        ) : (
-          <div className={`max-w-full rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
-            {words}
-          </div>
-        )}
-      </div>
+      {side ? <SideRequestFrame note={side.note}>{box}</SideRequestFrame> : box}
       {long && <DisclosureButton kind="full" open={open} onToggle={() => setOpen((o) => !o)} />}
       {inline?.details}
     </div>
@@ -367,11 +395,12 @@ const ANSWER = "[&_.prose-j]:text-[length:var(--chat-body)]! [&_.prose-j]:leadin
  *  it); only a finished turn's last reply has the bar under it (`bar`, #5314).
  *  Memo'd: the chat context changes with every streamed item, so each SegmentView re-renders; a finished answer's
  *  props stay the same and it is skipped (#3024). */
-export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, stripCloseout, bar, cut, usage, usageMs, ttftMs }: {
+export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, fade, stripCloseout, bar, cut, usage, usageMs, ttftMs }: {
   item?: Item;
   streaming?: string;
   mid?: string;
   sid?: string;
+  lineId?: string;
   fade?: boolean;
   /** The card above the transcript shows its closeout (#3612): drawn without the raw block. */
   stripCloseout?: typeof stripCloseoutText;
@@ -393,6 +422,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, st
   return (
     <MessageActions text={text} ts={item?.ts} itemId={item?.id} bar={bar} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined}
       starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, seq: item.seq, fingerprint: item.source_fingerprint } : undefined}
+      pinSource={!live && mid && sid && item?.id ? { mid, sid, id: item.id, lineId, role: "assistant", ts: item.ts } : undefined}
       textLang={item?.text_lang}
       translationSource={item?.full_size ? {
         key: JSON.stringify([mid, sid, item.id, item.text, item.full_size, item.source_fingerprint, Boolean(stripCloseout)]),
@@ -418,13 +448,13 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, st
 /** Freshness reaches only the single visible persisted text, not every paragraph hidden in its execution summary: it
  *  reads its own id (fresh-words.ts), so a new reply renders these words, not every exchange. `done`: its turn is over,
  *  so the words have the bar under them (cindy: never while the turn runs). */
-const LatestAnswer = memo(function LatestAnswer({ item, streaming, mid, sid, noCloseout, done, cut, usage, usageMs, ttftMs }: { item?: Item; streaming?: string; mid: string; sid: string; noCloseout?: boolean; done?: boolean; cut?: boolean; usage?: string; usageMs?: number; ttftMs?: number }) {
+const LatestAnswer = memo(function LatestAnswer({ item, streaming, mid, sid, lineId, noCloseout, done, cut, usage, usageMs, ttftMs }: { item?: Item; streaming?: string; mid: string; sid: string; lineId?: string; noCloseout?: boolean; done?: boolean; cut?: boolean; usage?: string; usageMs?: number; ttftMs?: number }) {
   const persisted = streaming === undefined ? item?.id : undefined;
   const fresh = useFreshWords(mid, sid, persisted);
   const bar = Boolean(done && persisted);
   const stripCloseout = useCloseoutReader(Boolean(noCloseout));
   if (stripCloseout && item?.text?.trim() && !item.full_size && !stripCloseout(item.text)) return null;
-  return <div data-latest-text><Answer item={item} streaming={streaming} mid={mid} sid={sid} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} /></div>;
+  return <div data-latest-text><Answer item={item} streaming={streaming} mid={mid} sid={sid} lineId={lineId} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} /></div>;
 });
 
 /** Move a running reply between its two positions without restarting streaming or discarding loaded full text. */
@@ -448,6 +478,7 @@ export type RenderTraceInput = (user: UserMessage, mid: string, sid: string) => 
 
 export const SegmentView = memo(function SegmentView({
   seg,
+  lineId,
   live,
   mid,
   sid,
@@ -463,6 +494,7 @@ export const SegmentView = memo(function SegmentView({
   liveLabel,
 }: {
   seg: Segment;
+  lineId?: string;
   live: boolean;
   mid: string;
   sid: string;
@@ -517,6 +549,7 @@ export const SegmentView = memo(function SegmentView({
     return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
   }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, liveLabel]);
   const identity = segmentIdentity(seg);
+  const resolvedLineId = lineId ?? identity;
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
   const wasLive = useRef(live);
   if (live) wasLive.current = true;
@@ -637,7 +670,7 @@ export const SegmentView = memo(function SegmentView({
   }, [mounted, own, seg.user]);
   const latestAnswer = (latestItem || streaming !== undefined) && (
     <Suspense key="latest-text" fallback={null}>
-      <LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid}
+      <LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid} lineId={resolvedLineId}
         noCloseout={noCloseout || undefined} done={(!live && !busy) || undefined} cut={(!live && seg.cut) || undefined}
         usage={usage} usageMs={usageMs} ttftMs={!live && !trace ? seg.ttftMs : undefined} />
     </Suspense>
@@ -659,14 +692,14 @@ export const SegmentView = memo(function SegmentView({
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
           : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} />
           : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
-          : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} />} /></Suspense>
-          : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} />} /></Suspense>
+          : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
-          : <UserBubble msg={seg.user} mid={mid} sid={sid} />))}
+          : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />))}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
-      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={lineStyle === "assistant" ? seg.modelChange.refusal : undefined} />}
+      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
       <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
       {liveRow}

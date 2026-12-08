@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -215,11 +216,23 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 	}
 	defer done()
 	agent := n.agentOf(launcher)
-	if agent != "claude" && id != "" && (n.guestOf(id) != nil || n.guestKindOf(id) == guestMeeting) {
-		// A guest (a meeting's room too) runs on Claude Code only, whatever starts its process: on a launcher that runs
-		// another agent by now it would get that agent's tools and the owner's setup. assistant.send refuses it before
-		// this; a compaction (assistant_compact.go) resumes a process that is not running through here alone.
-		return nil, errGuestAgent
+	if isGuest, isRoom, _, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest {
+		if checkGuestTools(guestTools) != nil {
+			if isRoom {
+				return nil, errRoomRecord
+			}
+			return nil, errGuestAgent
+		}
+		if err := n.checkGuestCwd(isRoom, cwd); err != nil {
+			return nil, err
+		}
+		if agent != "claude" {
+			// A guest (a meeting's room too) runs on Claude Code only, whatever starts its process: on a launcher
+			// that runs another agent by now it would get that agent's tools and the owner's setup. assistant.send
+			// refuses it before this; a compaction (assistant_compact.go) resumes a process that is not running
+			// through here alone.
+			return nil, errGuestAgent
+		}
 	}
 	if rt, ok := runnerRuntimes[agent].(codexRunner); ok {
 		// Codex and the TRAE CLI run their app-server through their runtime adapter, hosted in a runner with runner
@@ -241,8 +254,8 @@ func (n *Node) claudeAssistantMCPAndTools(id, cwd string, legacyMCP bool) []stri
 // own): a supervision round (roundToolSet) mounts only Persona's server, which asks the manager for the round's tools,
 // with no extension or other MCP server (--strict-mcp-config) and only the built-ins roundBuiltinTools.
 func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, toolSet string) []string {
-	if guest := n.guestOf(id); guest != nil { // assistant_guest.go: nothing else of the below
-		return n.guestMCPAndTools(id, guest, legacyMCP)
+	if isGuest, _, _, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest { // assistant_guest.go: nothing else of the below
+		return n.guestMCPAndTools(id, guestTools, legacyMCP)
 	}
 	// Per-process MCP config: the assistant-only tools (ask_user, agents_*, lark_*…) and the conversation they act for.
 	env := assistantMCPEnv(id, n.dir)
@@ -256,13 +269,7 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	var allow, deny []string
 	builtins := assistantBuiltinTools
 	inbox := toolSet == "" && n.assistantOrigin(id) == originInbox
-	// A side chat (assistant_aside.go) mounts only Persona's server, which the manager narrows to the side's read
-	// tools, and gets only the read-only built-ins and the shell.
-	aside := toolSet == "" && n.assistantOrigin(id) == originAside
-	if aside {
-		env["PERSONA_TOOL_SET"] = asideToolSet
-		builtins = assistantAsideBuiltinTools
-	} else if toolSet == "" {
+	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
 		}
@@ -274,6 +281,7 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	} else {
 		builtins = roundBuiltinTools
 	}
+	builtins = claudeShellBuiltins(runtime.GOOS, builtins)
 	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(servers, legacyMCP)})
 	if inbox {
 		// Local Read is investigation. Network, shell and mutation tools keep their normal permission flow. Credential
@@ -283,7 +291,7 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	}
 	allow = append(allow, healthReportRules(cwd)...) // healthdeny.go
 	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
-	if toolSet != "" || aside {
+	if toolSet != "" {
 		toolFlags = append(toolFlags, "--strict-mcp-config")
 	}
 	// One --disallowedTools with a word per rule (it takes several, up to the next flag): a path may hold a comma.
@@ -300,17 +308,48 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	return toolFlags
 }
 
+func claudeShellBuiltins(goos, tools string) string {
+	if goos != "windows" {
+		return tools
+	}
+	names := strings.Split(tools, ",")
+	for i, name := range names {
+		if name == "Bash" {
+			names[i] = "PowerShell,Bash"
+		}
+	}
+	return strings.Join(names, ",")
+}
+
 // assistantCLICommand is the command that runs the conversation's claude on the CLI: an interactive shell so ~/.zshrc
 // defines the launcher function, "$@" passing our flags through; itself: Claude Code's executable past a `claude` alias
 // or function instead (claudeItself). In the agent sandbox when it is on (agentsandbox.go). A managed launcher's shell
 // is not wrapped: it runs `personad launch`, which fetches the launcher's settings outside the sandbox and wraps only
 // the agent it execs (launchExec).
 func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, args, env []string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		env = osproc.PowerShellEnvironment(shell, env)
+		env = append(withoutEnv(env, []string{claudePowerShellToolEnv}), claudePowerShellToolEnv+"=1")
+	}
 	command := n.launcherCommandIn(launcher, envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
 	if itself {
-		command = commandInProfile("command claude", envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
+		command = commandInProfile(localClaudeCommand(), envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
 	}
-	argv := append([]string{shell, shellFlag(shell), `echo ` + assistantShellReady + `; ` + command + ` "$@"`, "persona"}, args...)
+	// Shell startup files can replace PATH after cmd.Env was applied. Restore the
+	// managed CLI directory before Claude starts; SessionStart also persists it
+	// for Bash tool calls after Claude restores its separate shell snapshot.
+	prefix := ""
+	if bin := envValue(env, "PERSONA_ASSISTANT_BIN"); bin != "" &&
+		envValue(env, "PERSONA_ASSISTANT") == "1" && envValue(env, "PERSONA_LARK_CLI_GATE") != "" {
+		prefix = "export PATH=" + scriptPath(bin) + `:"$PATH"; `
+		if runtime.GOOS == "windows" {
+			prefix = "$env:PATH = " + powerShellQuote(bin+string(os.PathListSeparator)) + " + $env:PATH; "
+		}
+	}
+	argv := append([]string{shell, shellFlag(shell), prefix + `echo ` + assistantShellReady + `; ` + command + ` "$@"`, "persona"}, args...)
+	if runtime.GOOS == "windows" {
+		argv = shellCLICommand(context.Background(), shell, prefix+"[Console]::Out.WriteLine("+powerShellQuote(assistantShellReady)+"); "+command, args).Args
+	}
 	if _, managed := n.managedLauncher(launcher); !managed {
 		base := env
 		argv, env, _ = wrapAgent("assistant", n.home, n.dir, cwd, settingsArgs(args),
@@ -326,8 +365,15 @@ func (n *Node) spawnClaude(id, cwd, launcher string, resume, spare bool, options
 }
 
 func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, round spawnRound, options ...modelExecution) (*assistantProc, error) {
-	if round.anchor != "" && (!resume || spare || n.guestOf(id) != nil) {
-		return nil, errors.New("a supervision round resumes a Claude conversation")
+	if runtime.GOOS == "windows" {
+		home, _ := os.UserHomeDir()
+		cwd = claudeHomeStartDirectory(runtime.GOOS, "claude", cwd, home, n.assistantDirOf(".persona/assistant"))
+	}
+	if round.anchor != "" {
+		isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd)
+		if !resume || spare || isGuest {
+			return nil, errors.New("a supervision round resumes a Claude conversation")
+		}
 	}
 	execution := executionOption(options)
 	startCtx := context.Background()
@@ -347,17 +393,29 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	if err := n.checkExternalAssistant(startCtx, id, launcher, execution, spare); err != nil {
 		return nil, err
 	}
+	isGuest, isRoom, _, guestTools, _ := n.guestSessionInfo(id, cwd)
+	if isGuest {
+		if checkGuestTools(guestTools) != nil {
+			if isRoom {
+				return nil, errRoomRecord // a meeting's room never runs with the assistant's tools
+			}
+			return nil, errGuestAgent
+		}
+		if err := n.checkGuestCwd(isRoom, cwd); err != nil {
+			return nil, err
+		}
+	}
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
-	guest := n.guestOf(id) != nil // a guest, a meeting's room too (assistant_guest.go)
+	guest := isGuest // a guest, a meeting's room too (assistant_guest.go)
 	execution.ConfigDir, err = n.assistantProfileSelection(context.Background(), id, launcher, execution.ConfigDir, resume)
 	if err != nil {
 		return nil, err
 	}
 	configDir := n.assistantConfigDir(launcher, execution.ConfigDir)
 	configPath := n.assistantConfigPath(execution.ConfigDir)
-	if n.guestOf(id) != nil {
+	if guest {
 		// Guests never load owner source settings; only create their private profile.
 		if err := os.MkdirAll(configPath, 0o700); err != nil {
 			return nil, err
@@ -394,21 +452,13 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	var runner *runnerProcess
 	var cacheProxy assistantCacheProxy
 	var cacheNoProxyUpper, cacheNoProxyLower string
-	if runnerHostingEnabled() {
-		runner, cacheProxy, cacheNoProxyUpper, cacheNoProxyLower, err = n.prepareClaudeRunner(startCtx, id, launcher, cwd, settings, configPath, compaction, execution, spare || guest || round.anchor != "")
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			runner.abort()
-		}()
-	} else {
-		local, upper, lower := n.startCacheWarmWith(id, launcher, cwd, settings, configPath, compaction, execution, spare || guest || round.anchor != "")
-		if local != nil {
-			cacheProxy = local
-		}
-		cacheNoProxyUpper, cacheNoProxyLower = upper, lower
+	runner, cacheProxy, cacheNoProxyUpper, cacheNoProxyLower, err = n.prepareClaudeRunner(startCtx, id, launcher, cwd, settings, configPath, compaction, execution, spare || guest || round.anchor != "")
+	if err != nil {
+		return nil, err
 	}
+	defer func() {
+		runner.abort()
+	}()
 	if cacheProxy != nil {
 		compaction.cacheProxyBase = cacheProxy.BaseURL()
 		compaction.cacheProxyNoProxyUpper = cacheNoProxyUpper
@@ -431,7 +481,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 		if settings, settingsErr = n.guestSettingsFile(id, cwd, configPath, settings, hooks == ""); settingsErr != nil {
 			return nil, settingsErr
 		}
-		settings, settingsErr = n.sourceClaudeSettings(startCtx, launcher, cwd, settings, configPath, sourceSession(assistantModelSource(execution), id))
+		settings, settingsErr = n.sourceClaudeSettingsFor(startCtx, launcher, cwd, settings, configPath, sourceSession(assistantModelSource(execution), id), true)
 		if settingsErr != nil {
 			return nil, settingsErr
 		}
@@ -467,7 +517,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	}
 	// bypassPermissions only takes as a flag at start; the other modes are set with a control request (syncAssistantModes).
 	var startMode, wantMode string
-	if !spare {
+	if !spare && !guest {
 		if wantMode, _ = n.modesOf(id); wantMode == proto.ModeBypass {
 			startMode = wantMode
 			args = append(args, "--permission-mode", wantMode)
@@ -508,10 +558,10 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 			"no_proxy="+compaction.cacheProxyNoProxyLower,
 		)
 	}
-	gateEnv, releaseGates := n.assistantLarkEnv(cwd, id) // its addresses at the gate proxy go with the process
-	if guest {
-		releaseGates()
-		gateEnv, releaseGates = nil, func() {} // no commands to gate: it has no Bash
+	var gateEnv []string
+	releaseGates := func() {}
+	if !guest {
+		gateEnv, releaseGates = n.assistantLarkEnv(cwd, id) // its addresses at the gate proxy go with the process
 	}
 	categories := categoriesFromEnv(gateEnv)
 	cleanupMCP := func() {}
@@ -585,38 +635,11 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 			if proto.IsExternalLauncher(launcher) {
 				return nil, externalAdapterError(startCtx, err)
 			}
-			return nil, err
+			// As a direct start said it, with why the runner could not start the child (noderunner Launch).
+			return nil, fmt.Errorf("start %s: %w", launcher, err)
 		}
 		stdin, stdout, stderr = runner, runner.stdout, runner.stderr
 		cmd.Process, _ = os.FindProcess(runner.childPID)
-	} else {
-		stdin, err = cmd.StdinPipe()
-		if err != nil {
-			return nil, err
-		}
-		stdout, err = cmd.StdoutPipe()
-		if err != nil {
-			return nil, err
-		}
-		var closeStderrWriter func()
-		stderr, closeStderrWriter, err = assistantStderrPipe(cmd)
-		if err != nil {
-			return nil, err
-		}
-		var startErr error
-		if proto.IsExternalLauncher(launcher) {
-			startErr = startExternalCommand(startCtx, cmd, stdin)
-		} else {
-			startErr = cmd.Start()
-		}
-		closeStderrWriter()
-		if startErr != nil {
-			_ = stderr.Close()
-			if proto.IsExternalLauncher(launcher) {
-				return nil, externalAdapterError(startCtx, startErr)
-			}
-			return nil, fmt.Errorf("start %s: %w", launcher, startErr)
-		}
 	}
 	started = true
 	if tuiLine != nil {

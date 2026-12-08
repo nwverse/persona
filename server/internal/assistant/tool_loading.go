@@ -12,8 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// ST1 MCP tool folding adapter (#23568): policy in server/internal/toolfold, proto-aware marks in
-// server/internal/assistant/foldadapt and setting builders in server/internal/assistant/settings. Switch off (default) reproduces the legacy marks.
+// ST1/ST4 MCP tool folding adapter (#23568): policy in toolfold, proto/S2 edges in foldadapt, settings builders in settings; explicit tool_folding=false reproduces the legacy marks, ST4 defaults the switch on.
 
 func (s *Service) withToolLoading(ctx context.Context, self string, tools []proto.Tool, deferring bool) []proto.Tool {
 	out, _ := s.loadToolPlan(ctx, self, tools, deferring, false, toolfold.SceneMain)
@@ -32,7 +31,7 @@ func (s *Service) loadToolPlan(ctx context.Context, self string, tools []proto.T
 	opts := []toolfold.Option{
 		toolfold.WithDeferring(deferring), toolfold.WithLeader(deferring && s.isLeader(ctx, self)),
 		toolfold.WithPageRoutine(deferring && s.isPageRoutineSession(ctx, self)), toolfold.WithGuide(guide),
-		toolfold.WithCleanRound(cleanRound), toolfold.WithTaskKernel(taskKernel), toolfold.WithSettingsV2(cfg.SettingsV2.enabled()),
+		toolfold.WithCleanRound(cleanRound), toolfold.WithTaskKernel(taskKernel), toolfold.WithSettingsV2(cfg.settingsV2On()),
 	}
 	if folding {
 		opts = append(opts, toolfold.WithFolding(true), toolfold.WithLoadAll(loadAll), toolfold.WithSizes(foldadapt.Sizes(tools)))
@@ -47,11 +46,12 @@ func (s *Service) toolFoldingScene(ctx context.Context, machine, session string,
 			role = string(r)
 		}
 	}
-	return toolfold.ResolveScene(guest, assistant, s.asideListing(ctx, machine, session), toolSetOf(ctx), role, s.agentCallerSpace(ctx, machine, session), foldadapt.Names(tools))
+	return toolfold.ResolveScene(guest, assistant, s.isAsideModelCall(ctx, machine, session, ""), toolSetOf(ctx), role, s.agentCallerSpace(ctx, machine, session), foldadapt.Names(tools))
 }
+
+// ToolFoldingOn applies the ST4 default-on resolution: an unset switch folds; an explicit false is the rollback.
 func (s *Service) ToolFoldingOn(ctx context.Context) bool {
-	v := s.settings(ctx).ToolFolding
-	return v != nil && *v
+	return toolfold.ToolFoldingEnabled(s.settings(ctx).ToolFolding)
 }
 func (s *Service) ToolFoldingSensitiveMode(ctx context.Context) string {
 	return toolfold.SensitiveModeOrDefault(s.settings(ctx).ToolFoldingSensitive)
@@ -72,8 +72,6 @@ func (s *Service) SaveToolFolding(ctx context.Context, on bool) error {
 func (s *Service) SaveToolFoldingSensitive(ctx context.Context, mode string) error {
 	return s.saveToolSetting(ctx, func(v *Settings) error { v.ToolFoldingSensitive = mode; return nil })
 }
-func (s *Service) NotifyMCPChanges() { s.mcpChanges.Notify() }
-
 func adaptSettingsChange(summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error) (*ownChange, error) {
 	if err != nil {
 		return nil, err
@@ -94,21 +92,9 @@ func (s *Service) loadAllTools(ctx context.Context) bool {
 	return v != nil && *v
 }
 func (s *Service) setLoadAllTools(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	change, err := s.setBoolSetting(ctx, v, s.loadAllTools, "assistant.load_all_tools is unchanged", func(l i18n.Lang, before, after string) string {
+	return s.setBoolSetting(ctx, v, s.loadAllTools, "assistant.load_all_tools is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_load_all_tools", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.LoadAllTools },
 		"assistant.load_all_tools is %v: running conversations are sent their new tool list now, and new ones start with it "+
 			"(a conversation on a computer whose Persona is older than tool refresh keeps its tools until its process restarts).")
-	if err != nil || change.apply == nil {
-		return change, err
-	}
-	apply := change.apply
-	change.apply = func(ctx context.Context) (string, error) {
-		out, err := apply(ctx)
-		if err == nil {
-			s.mcpChanges.Notify()
-		}
-		return out, err
-	}
-	return change, nil
 }

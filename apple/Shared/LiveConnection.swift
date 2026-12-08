@@ -27,6 +27,7 @@ nonisolated enum ServerEvent: Sendable {
     /// What changed in a machine's list since the last (a hub that has `sessions_delta`, asked for on connect): the
     /// sessions new or different, whole, and the ids gone (docs/protocol/protocol.md「Session deltas」).
     case sessionsDelta(machineID: String, upsert: [Session], remove: [String])
+    case conversationDeleted(SessionKey)
     /// A lightweight hint, never an authoritative row checkpoint. `changes`: which rows changed since which revision,
     /// when the hub can say (`SessionListChanges`). `spaceOrder`: the Agents list's space order changed while no row
     /// did (a pin, #19150): a list that reads the order reads again even at the revision it holds.
@@ -140,6 +141,9 @@ nonisolated enum ServerEvent: Sendable {
     /// How a send stands at the hub (`message_send_state`, `todo_send_state`): only passed on while this socket's hello
     /// vouches for its kind (`LiveConnection.receiptTrust`).
     case sendReceipt(SendReceipt)
+    /// Manual mark as read was turned on or off (#7356, `ReadSettings`), on this or another device. `manager`: the
+    /// manager that sent it, when one did (the hub's own has none, #7703): only the hub's and the default's count.
+    case readSettings(manual: Bool, manager: String?)
     case error(SessionKey?, String)
 
     private struct EventType: Decodable { var type: String }
@@ -248,13 +252,15 @@ nonisolated enum ServerEvent: Sendable {
         var version: JSONValue?
         /// `push_grading` switch state; raw so another event's `enabled` cannot break envelope decoding.
         var enabled: JSONValue?
+        /// read_settings'; raw, so another message's `manual` of another shape cannot break the envelope.
+        var manual: JSONValue?
 
         enum CodingKeys: String, CodingKey {
             case clearFloorSeq = "clear_floor_seq"
             case type, machines, sessions, live, upsert, remove, revision, items, backlog, fallback, text, status, interaction, id, name, args, event, message, error, revs, fleet, history
             case features, epoch, seq, full, cols, rows, data, unsupported, state, desktops, mesh, channel, build, update, item, action, key, conversation, plan
             case plugin, badge, invalidate, cwd, dirs, git, operation, auth, source, conversations, account, reason, answers, resolution, manager
-            case effective, changed, since, version, enabled
+            case effective, changed, since, version, enabled, manual
             case spaceOrder = "space_order"
             case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
             case extensionID = "extension"
@@ -283,6 +289,12 @@ nonisolated enum ServerEvent: Sendable {
         }
     }
 
+    /// Isolated decode for `wsHello.read_only` so no other event's field can collide with `Envelope`.
+    private struct HelloReadOnly: Decodable {
+        var readOnly: Bool?
+        enum CodingKeys: String, CodingKey { case readOnly = "read_only" }
+    }
+
     static func decode(_ data: Data) -> ServerEvent? {
         // A source subscription was saved, ran or was deleted (#2041): its pages are drawn again, as an invalidate of theirs.
         // Read before the envelope, whose fields may belong to other event shapes; the hub's compact JSON is
@@ -298,10 +310,12 @@ nonisolated enum ServerEvent: Sendable {
                                              channel: e.channel, build: e.build, protocolVersion: e.protocolVersion,
                                              minAppBuild: e.minAppBuild, publicURL: e.publicURL.flatMap { URL(string: $0) },
                                              sendReceipts: SendReceiptTrust.decode(hello: data),
-                                             imageLimits: ImageLimitsTable.decode(hello: data)))
+                                             imageLimits: ImageLimitsTable.decode(hello: data),
+                                             readOnly: (try? JSON.decoder.decode(HelloReadOnly.self, from: data))?.readOnly == true))
         case CountsViewMessage.messageType: return (try? JSON.decoder.decode(CountsViewMessage.self, from: data)).map { .counts($0) }
         case SendReceipt.messageType, SendReceipt.todoType: return SendReceipt.decode(type: e.type, data).map { .sendReceipt($0) }
         case "hub_update": return e.update.map { .hubUpdate($0) }
+        case "read_settings": return e.manual?.bool.map { .readSettings(manual: $0, manager: e.manager?.string) }
         case "extension_operation", "plugin_operation": return e.operation.map { .extensionOperation($0, manager: e.manager?.string) }
         case "extension_auth": return e.extensionID.map { .extensionAuth(extension: $0, e.auth?.value, manager: e.manager?.string) }
         case "machines": return e.machines.map { .machines($0) }
@@ -314,6 +328,8 @@ nonisolated enum ServerEvent: Sendable {
         case "sessions_delta":
             guard let m = e.machineID else { return nil }
             return .sessionsDelta(machineID: m, upsert: (e.upsert ?? []).map { var s = $0; s.machineID = m; return s }, remove: e.remove ?? [])
+        case "conversation_deleted":
+            return key.map { .conversationDeleted($0) }
         case "items":
             guard let key else { return nil }
             return .items(key, e.items ?? [], backlog: e.backlog ?? false, hasMore: e.hasMore,
@@ -455,6 +471,7 @@ nonisolated extension ServerEvent {
             return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches, fallback: fallback)
         case .screen(let key, let text, let status): return .screen(k(key), text: text, status: status)
         case .delta(let key, let text): return .delta(k(key), text: text)
+        case .conversationDeleted(let key): return .conversationDeleted(k(key))
         case .live(let key, let live): return .live(k(key), live)
         case .interaction(let ix): var ix = ix; ix.group = group; return .interaction(ix)
         case .hookEvent(let key, let event, let message, let lastText):
@@ -467,7 +484,7 @@ nonisolated extension ServerEvent {
         case .sessionsList, .hello, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
              .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings,
-             .conversationTopics, .textLookupChanged, .navigation: return self
+             .conversationTopics, .textLookupChanged, .navigation, .readSettings: return self
         }
     }
 }

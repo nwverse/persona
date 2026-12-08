@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const mediaState = vi.hoisted(() => ({ phone: false }));
 vi.hoisted(() => {
@@ -208,6 +208,48 @@ afterEach(async () => {
   await initI18n("zh-Hans");
 });
 
+describe.each([false, true])("Settings v2 reply search (narrow screen: %s)", (phone) => {
+  it.each([
+    ["follow-up-behavior", "automation", "settings-assistantsettings.follow_up_behavior"],
+    ["relay-replies", "automation", "settings-assistantsettings.relay_replies"],
+    ["owner-reply-approval", "safety", "settings-assistantsettings.owner_approval_title"],
+    ["triage-reply-reminder", "automation", "settings-triagesettings.reply_reminder"],
+  ])("shows the category and scrolls to %s on %s", async (anchor, category, labelKey) => {
+    await initI18n("zh-Hans");
+    installApiMock();
+    mediaState.phone = phone;
+    history.replaceState(null, "", "/settings");
+    const scrolled: { element: HTMLElement; block?: ScrollLogicalPosition }[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (options) {
+      scrolled.push({ element: this, block: typeof options === "object" ? options.block : undefined });
+    };
+    onTestFinished(() => { HTMLElement.prototype.scrollIntoView = originalScroll; });
+    await act(async () => {
+      root.render(<SettingsV2Shell onToggleSidebar={() => {}} />);
+    });
+
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "回复");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")]
+      .find((button) => button.textContent?.includes(t(labelKey)));
+    expect(result?.textContent).toBe(`${t(`settings-v2.cat_${category}`)}›${t(labelKey)}`);
+    await act(async () => result!.click());
+    await flush();
+
+    expect(location.search + location.hash).toBe(`?tab=${category}#${anchor}`);
+    expect(host.querySelector("h1")?.textContent).toBe(t(`settings-v2.cat_${category}`));
+    const target = host.querySelector<HTMLElement>(`[data-settings-row="${anchor}"], [data-settings-group="${anchor}"]`);
+    expect(target).not.toBeNull();
+    expect(scrolled).toContainEqual({ element: target, block: target?.hasAttribute("data-settings-row") ? "center" : "start" });
+    expect((target?.querySelector<HTMLElement>(":scope > .rounded-card") ?? target)?.style.boxShadow).toContain("var(--accent)");
+  });
+});
+
 describe("Settings v2 lazy chunk boundaries", () => {
   it("keeps InboxTwinSettings, OutboundMessages, and StandingAuthorizations behind dynamic imports and PageBoundary + Suspense", () => {
     const automationSrc = readFileSync("src/views/settings-v2/AutomationPage.tsx", "utf8");
@@ -308,6 +350,58 @@ describe("Settings v2 AutomationPage", () => {
     await act(async () => saveBtn.click());
     await flush();
     expect(puts).toContainEqual({ main_compact_window: 250000 });
+  });
+
+  it("switches orchestration policy across three tiers with explicit autonomous confirmation and one-click downgrade", async () => {
+    const puts: Record<string, unknown>[] = [];
+    let currentPolicy = "guided";
+    installApiMock((_url, body) => {
+      puts.push(body);
+      if (typeof body.orchestration_policy === "string") currentPolicy = body.orchestration_policy;
+      return { ...fullAssistantProfile, ...body, orchestration_policy: currentPolicy };
+    });
+
+    history.replaceState(null, "", "/settings?tab=automation");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    const seg = host.querySelector('[data-testid="orchestration-policy-segmented"]');
+    expect(seg).not.toBeNull();
+    expect(host.querySelector('[data-testid="orchestration-policy-guided"]')?.getAttribute("aria-checked")).toBe("true");
+
+    // Clicking Autonomous opens confirmation dialog without writing yet.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-autonomous"]')!.click();
+    });
+    await flush();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).not.toBeNull();
+    expect(puts).toEqual([]);
+
+    // Confirming submits confirm_autonomous: true.
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="autonomous-confirm-submit"]')!.click();
+    });
+    await flush();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
+    expect(puts).toEqual([{ orchestration_policy: "autonomous", confirm_autonomous: true }]);
+    expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')?.getAttribute("aria-checked")).toBe("true");
+
+    // Downgrading Autonomous -> Balanced works in one click with no confirmation dialog or bundle popup.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-model_led"]')!.click();
+    });
+    await flush();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
+    expect(document.body.querySelector("[data-model-led-bundle-dialog]")).toBeNull();
+    expect(puts.at(-1)).toEqual({ orchestration_policy: "model_led" });
+    expect(host.querySelector('[data-testid="orchestration-policy-model_led"]')?.getAttribute("aria-checked")).toBe("true");
   });
 });
 

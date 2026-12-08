@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.*
 import okio.utf8Size
@@ -81,7 +83,7 @@ class OkHttpHubConnection(
     // Android callers should inject SystemClock.elapsedRealtime, which includes deep sleep.
     private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     private val webSocketFactory: WebSocket.Factory = http.client,
-    /** How often a running socket looks for an answer from a candidate listed above it; shorter only in tests. */
+    /** How often a running socket checks for a better verified route; shorter only in tests. */
     private val recheckMillis: Long = RECHECK_MILLIS,
     /**
      * A hub of the group refused its credential (401): it is no longer tried by this connection. [ownToken] is false
@@ -102,8 +104,11 @@ class OkHttpHubConnection(
 ) : HubConnection, ConnectionDiagnosticsSource, AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
+    private val dialLock = Mutex()
     private val sharingGeneration = AtomicLong()
     private val selector = HubRouteSelector(clockMillis) { endpoint -> probe(endpoint) }
+    private val freshSelector = HubRouteSelector(clockMillis) { endpoint -> probe(endpoint, fresh = true) }
+    private val routePreferences = HubRoutePreferences(clockMillis)
     @Volatile private var members: List<HubMember> = config.members
     @Volatile private var centerHubId: String? = config.centerHubId
         ?: if (config.center) config.hubId else config.members.firstOrNull { it.center }?.hubId
@@ -290,6 +295,11 @@ class OkHttpHubConnection(
         }
     }
 
+    private fun publishRoute(selected: HubRoute) {
+        _route.value = selected
+        updateDiagnostics { it.copy(currentPath = "${selected.endpoint.kind} · ${selected.endpoint.url}") }
+    }
+
     private fun clearRoute() {
         if (_currentHello.value != null) _currentHello.value = null
         _route.value = null
@@ -298,11 +308,13 @@ class OkHttpHubConnection(
     }
 
     /**
-     * Races the enabled candidates in the order settings lists them; diagnostics start over for this attempt. With
-     * tunnels, the way is picked step by step as [HubWay.next] says.
+     * Races the enabled candidates; diagnostics start over for this attempt. With tunnels, the way is picked
+     * step by step as [HubWay.next] says.
      */
-    private suspend fun selectRoute(): HubRoute {
-        val candidates = usableEndpoints()
+    private suspend fun selectRoute(
+        directRoutes: DirectRoutes, attemptNetwork: HubNetwork, preferred: String?,
+    ): HubRoute {
+        val candidates = directRoutes.candidates
         syncPins()
         tunnelRoutes.clear()
         updateDiagnostics { it.copy(candidates = candidates.map { endpoint ->
@@ -310,7 +322,7 @@ class OkHttpHubConnection(
         }) }
         val tunnels = usableTunnels()
         val ways = ways
-        if (tunnels.isEmpty() || ways == null) return selectDirect(candidates)
+        if (tunnels.isEmpty() || ways == null) return selectDirect(directRoutes, attemptNetwork, preferred)
         val options = tunnels.map { HubWay.Option(it.always, ways.recent(it)) }
         var seen = HubWay.Seen()
         val through = HashMap<Int, HubRoute>()
@@ -333,7 +345,7 @@ class OkHttpHubConnection(
                             }
                             tried
                         }
-                        val answer = try { Result.success(selectDirect(candidates)) }
+                        val answer = try { Result.success(selectDirect(directRoutes, attemptNetwork, preferred)) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (error: Exception) { Result.failure(error) }
                         if (answer.isSuccess) warming?.cancel()
@@ -359,9 +371,59 @@ class OkHttpHubConnection(
         }
     }
 
-    private suspend fun selectDirect(candidates: List<Endpoint>): HubRoute {
-        val centerEndpoints = routes().filter { it.second.center }.map { endpointKey(it.first.url) }.toSet()
-        return probeRoutes(candidates, centerEndpoints = centerEndpoints)
+    private suspend fun selectDirect(
+        routes: DirectRoutes, attemptNetwork: HubNetwork, preferred: String?,
+    ): HubRoute {
+        if (!routes.automaticRace) {
+            return probeRoutes(routes.candidates, customOrder = routes.customOrder)
+        }
+        val transport = attemptNetwork.transport
+        val (usual, deferred) = synchronized(lock) {
+            routePreferences.order(transport, routes.candidates)
+                .sortedBy { preferred != null && endpointKey(it.url) != preferred }
+                .partition { !routePreferences.isDeferred(transport, endpointKey(it.url)) }
+        }
+        val samples = mutableMapOf<String, Long>()
+        val failures = mutableMapOf<Endpoint, HubFailure>()
+        suspend fun race(candidates: List<Endpoint>): HubRoute? = try {
+            freshSelector.select(candidates, onProbeMeasured = { endpoint, elapsed, result ->
+                recordProbe(endpoint, elapsed, result)
+                val error = result.exceptionOrNull()
+                if (error == null) samples[endpointKey(endpoint.url)] = elapsed
+                else failures[endpoint] = HubFailure.from(error)
+            })
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: HubFailure) { null }
+
+        val selected = race(usual) ?: race(deferred) ?: throw (
+            HubRouteSelector.worst(routes.candidates.mapNotNull { endpoint -> failures[endpoint]?.let { endpoint to it } })
+                ?: HubFailure(HubError.Unreachable)
+            )
+        val attempt = currentCoroutineContext()
+        synchronized(lock) {
+            attempt.ensureActive()
+            if (network === attemptNetwork && directRoutes() == routes) routePreferences.observe(transport, samples)
+        }
+        return selected
+    }
+
+    private data class DirectRoutes(
+        val candidates: List<Endpoint>,
+        val customOrder: Boolean,
+        val identities: List<Pair<String?, String?>>,
+    ) {
+        val automaticRace: Boolean get() = !customOrder && candidates.size > 1
+    }
+
+    private fun directRoutes(): DirectRoutes {
+        val overrides = _overrides.value
+        val routes = routes(overrides)
+        val customMembers = members.filter { it.overrides.order != null }.mapTo(HashSet()) { it.hubId }
+        val customOrder = routes.any { (_, owner) ->
+            if (owner.home) overrides.order != null else owner.hubId in customMembers
+        }
+        return DirectRoutes(routes.map { it.first }, customOrder, routes.map { (_, owner) -> owner.hubId to owner.fingerprint })
     }
 
     /** The tunnel up and the hub answering its health check through it; null when either fails. */
@@ -392,40 +454,66 @@ class OkHttpHubConnection(
     /** The tunnel the route goes through; null for a route straight to a hub. */
     private fun tunnelOf(route: HubRoute?): HubTunnel? = route?.let { tunnelRoutes[endpointKey(it.endpoint.url)]?.first }
 
-    /** Probes [candidates] in order ([HubRouteSelector]), recording each measured probe in the diagnostics. */
     private suspend fun probeRoutes(
         candidates: List<Endpoint>,
         probeTimeoutMillis: Long? = null,
-        centerEndpoints: Set<String> = emptySet(),
-    ): HubRoute =
-        selector.select(candidates, probeTimeoutMillis, centerEndpoints = centerEndpoints, onProbeMeasured = { endpoint, elapsed, result ->
-            updateDiagnostics { snapshot -> snapshot.copy(candidates = snapshot.candidates.map { candidate ->
-                if (candidate.url != endpoint.url) candidate else candidate.copy(
-                    result = endpointResultLabel(result.exceptionOrNull()?.let { HubFailure.from(it).kind }),
-                    checkedAt = Instant.now().toString(), probeDurationMillis = elapsed,
-                    sampleCount = 1, measurementNote = CoreText.of(Key.SingleProbe),
-                )
-            }) }
-        })
+        customOrder: Boolean = false,
+    ): HubRoute = selector.select(
+        candidates, probeTimeoutMillis,
+        staggerMillis = if (customOrder) HubRouteSelector.MANUAL_STEP_MILLIS else HubRouteSelector.STEP_MILLIS,
+        compareOverlappingRtt = !customOrder,
+        onProbeMeasured = ::recordProbe,
+    )
+
+    private fun recordProbe(endpoint: Endpoint, elapsed: Long, result: Result<HubRoute>) {
+        updateDiagnostics { snapshot -> snapshot.copy(candidates = snapshot.candidates.map { candidate ->
+            if (candidate.url != endpoint.url) candidate else candidate.copy(
+                result = endpointResultLabel(result.exceptionOrNull()?.let { HubFailure.from(it).kind }),
+                checkedAt = Instant.now().toString(), probeDurationMillis = elapsed,
+                sampleCount = 1, measurementNote = CoreText.of(Key.SingleProbe),
+            )
+        }) }
+    }
+
+    private data class RoutePromotion(
+        val route: HubRoute,
+        val network: HubNetwork,
+        val routes: DirectRoutes,
+        val socketNumber: Long,
+        val preferred: String?,
+    )
 
     override fun reconnect() {
+        restartConnection()
+    }
+
+    private fun restartConnection(promotion: RoutePromotion? = null): Boolean {
         val toCancel: WebSocket?
         synchronized(lock) {
-            if (closed || revoked) return
-            val previous = runner
-            previous?.cancel()
+            if (closed || revoked) return false
+            if (promotion != null) {
+                if (_route.value !== promotion.route || network !== promotion.network ||
+                    !foreground || _currentHello.value?.generation != promotion.socketNumber ||
+                    directRoutes() != promotion.routes) return false
+            }
+            runner?.cancel()
             toCancel = socket
             socket = null
             clearRoute()
-            runner = scope.launch { previous?.join(); connectLoop() }
+            runner = scope.launch {
+                dialLock.withLock { connectLoop(promotion?.takeIf { it.preferred != null }) }
+            }
         }
         toCancel?.cancel()
+        return true
     }
 
     fun updateNetwork(value: HubNetwork) {
-        if (network == value) return
-        network = value
-        _networkAvailable.value = value.available
+        synchronized(lock) {
+            if (network == value) return
+            network = value
+            _networkAvailable.value = value.available
+        }
         // A tunnel's connection was made on the network before: it is made again on this one.
         closeTunnels(forget = false)
         http.evictConnections()
@@ -521,12 +609,15 @@ class OkHttpHubConnection(
      * recheck in [runSocket], so dragging an address never drops a working connection (user decision, 2026-11-02).
      */
     fun updateOverrides(value: EndpointOverrides) {
-        val previous = _overrides.getAndUpdate { value }
-        if (previous == value) return
-        val active = _route.value?.endpoint?.url?.let(::endpointKey)
-        // Through a tunnel the addresses are asked again every so often anyway.
-        if (active != null && tunnelRoutes.containsKey(active)) return
-        if (active == null || active !in usableEndpoints(value).map { endpointKey(it.url) }) reconnect()
+        val restart = synchronized(lock) {
+            val previous = _overrides.getAndUpdate { value }
+            if (previous == value) return
+            val active = _route.value?.endpoint?.url?.let(::endpointKey)
+            // Through a tunnel the addresses are asked again every so often anyway.
+            if (active != null && tunnelRoutes.containsKey(active)) return
+            active == null || active !in usableEndpoints(value).map { endpointKey(it.url) }
+        }
+        if (restart) reconnect()
     }
 
     fun setForeground(value: Boolean) {
@@ -579,8 +670,17 @@ class OkHttpHubConnection(
     }
 
     /** The call owns its body through validation and consumption, including cancellation after its headers. */
-    internal suspend fun <T> consumeStream(path: String, headers: Map<String, String>, consume: (Response) -> T): T {
-        val (call, owner) = prepareRequest(path, "GET", null, headers, null, null, null)
+    internal suspend fun <T> consumeStream(path: String, headers: Map<String, String>, consume: (Response) -> T): T =
+        consumeStream(path, headers, "GET", null, consume)
+
+    internal suspend fun <T> consumeStream(
+        path: String,
+        headers: Map<String, String>,
+        method: String,
+        body: RequestBody?,
+        consume: (Response) -> T,
+    ): T {
+        val (call, owner) = prepareRequest(path, method, body, headers, null, null, null)
         return try {
             call.awaitConsumedResponse { response ->
                 // A 403 whose body cannot be read may still be a coded denial. On a streaming call an incomplete
@@ -660,40 +760,73 @@ class OkHttpHubConnection(
         _route.value ?: throw HubFailure(HubError.NoNetwork)
     }
 
-    private suspend fun connectLoop() {
+    private suspend fun connectLoop(promotion: RoutePromotion? = null) {
         var backoff = 1L
+        var pendingPromotion = promotion
         while (currentCoroutineContext().isActive && !closed && !revoked) {
-            if (!network.available) {
+            val attemptNetwork = network
+            if (!attemptNetwork.available) {
                 publishState(ConnectionState.WaitingForNetwork)
                 return
             }
             publishState(ConnectionState.Connecting)
             updateDiagnostics { it.copy(nextRetryAt = null) }
+            var openingDirectRoute: HubRoute? = null
+            val routes = directRoutes()
+            val promoting = pendingPromotion?.takeIf { it.network === attemptNetwork && it.routes == routes }
+            pendingPromotion = null
             try {
-                val candidates = usableEndpoints()
-                if (candidates.isEmpty() && usableTunnels().isEmpty() && permissionMissing()) {
+                if (routes.candidates.isEmpty() && usableTunnels().isEmpty() && permissionMissing()) {
                     throw HubFailure(HubError.LocalNetworkPermission, retryable = false)
                 }
                 attemptOwner = null
-                val selected = selectRoute()
-                currentCoroutineContext().ensureActive()
-                val owner = ownerFor(selected.endpoint)
-                routeOwner = selected to owner
-                attemptOwner = owner
-                _tunnel.value = tunnelOf(selected)
-                _route.value = selected
-                updateDiagnostics { it.copy(currentPath = "${selected.endpoint.kind} · ${selected.endpoint.url}") }
-                runSocket(selected) { backoff = 1L; updateDiagnostics { it.copy(lastAttemptFailure = null) } }
+                val selected = selectRoute(routes, attemptNetwork, promoting?.preferred)
+                val context = currentCoroutineContext()
+                val selectedKey = endpointKey(selected.endpoint.url)
+                val published = synchronized(lock) {
+                    context.ensureActive()
+                    if (network !== attemptNetwork) return
+                    val tunnel = tunnelOf(selected)
+                    if (tunnel == null && routes != directRoutes()) return@synchronized false
+                    val owner = ownerFor(selected.endpoint)
+                    routeOwner = selected to owner
+                    attemptOwner = owner
+                    _tunnel.value = tunnel
+                    // A candidate discovered by racing must verify hello before API requests can use it.
+                    if (routes.automaticRace && tunnel == null) openingDirectRoute = selected
+                    else publishRoute(selected)
+                    true
+                }
+                if (!published) continue
+                runSocket(selected, attemptNetwork) {
+                    synchronized(lock) {
+                        if (_route.value === selected && network === attemptNetwork &&
+                            _tunnel.value == null && !directRoutes().customOrder) {
+                            routePreferences.confirm(attemptNetwork.transport, selectedKey)
+                        }
+                    }
+                    openingDirectRoute = null
+                    backoff = 1L
+                    updateDiagnostics { it.copy(lastAttemptFailure = null) }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                currentCoroutineContext().ensureActive()
+                val context = currentCoroutineContext()
                 var failure = HubFailure.from(error)
                 if (failure.kind == HubError.Timeout && permissionMissing()) {
                     failure = HubFailure(HubError.LocalNetworkPermission, retryable = false, cause = failure)
                 }
-                clearRoute()
+                val failedRoute = openingDirectRoute
+                val recovered = synchronized(lock) {
+                    context.ensureActive()
+                    if (network !== attemptNetwork) return
+                    clearRoute()
+                    failedRoute != null && routes == directRoutes() &&
+                        deferFailedDirectRoute(routes, attemptNetwork.transport, failedRoute, failure, promoting?.route)
+                }
                 if (failure.kind == HubError.Timeout) http.evictConnections()
+                if (recovered) continue
                 // A hub of the group refusing its credential is dropped; the next round tries the others at once.
                 if (recordFailure(failure)) { backoff = 1L; continue }
                 if (!failure.retryable || revoked) return
@@ -709,6 +842,26 @@ class OkHttpHubConnection(
         }
     }
 
+    private fun deferFailedDirectRoute(
+        routes: DirectRoutes, transport: HubNetworkTransport, failed: HubRoute, failure: HubFailure, previous: HubRoute?,
+    ): Boolean {
+        val key = endpointKey(failed.endpoint.url)
+        if (routePreferences.isDeferred(transport, key)) return false
+        // A proxy can refuse a WebSocket upgrade even while another ingress accepts the same credential.
+        // For a hub with no other ingress, keep the existing per-hub revocation behavior.
+        val candidates = if (failure.kind == HubError.PairingExpired) {
+            routes.candidates.zip(routes.identities).filter { (_, identity) -> identity.first == attemptOwner?.hubId }
+                .map { it.first }
+        } else routes.candidates
+        if (candidates.none {
+                val candidate = endpointKey(it.url)
+                candidate != key && !routePreferences.isDeferred(transport, candidate)
+            }) return false
+        routePreferences.defer(transport, key)
+        previous?.let { routePreferences.prefer(transport, endpointKey(it.endpoint.url)) }
+        return true
+    }
+
     /** Waits [millis] before the next attempt, saying when it is (the connection details' "Retrying in N s"). */
     private suspend fun waitToRetry(millis: Long): Boolean {
         updateDiagnostics { it.copy(nextRetryAt = Instant.now().plusMillis(millis).toString()) }
@@ -722,87 +875,65 @@ class OkHttpHubConnection(
         return wait.isCompleted
     }
 
-    private suspend fun runSocket(selected: HubRoute, ready: () -> Unit): Unit = coroutineScope {
-        val messages = Channel<Signal>(Channel.UNLIMITED, onUndeliveredElement = { (it as? Signal.Text)?.finish() })
-        val admission = Any()
-        val draining = AtomicBoolean()
-        val previousDrain = lastDrain?.takeUnless { it.isCompleted }
-        var queuedDelivery = false
-        val inputFull = AtomicBoolean()
-        val canReplayOverflow = AtomicBoolean()
-        val oversizedQueued = AtomicBoolean()
-        val readerLifetime = Job()
-        var replayThrough: Long? = null
-        var notifyReplay = false
-        val activity = Channel<Unit>(Channel.CONFLATED)
-        val lastReceived = AtomicLong(clockMillis())
-        fun received() {
-            lastReceived.set(clockMillis())
-            activity.trySend(Unit)
-            updateDiagnostics { it.copy(lastReceivedAt = Instant.now().toString()) }
-        }
+    private suspend fun runSocket(selected: HubRoute, attemptNetwork: HubNetwork, ready: () -> Unit): Unit = coroutineScope {
+        // One attempt's mutable state. It groups the locals the runSocket lambda owned so the signal dispatch and
+        // the large Text/Hello handling live in separate methods instead of growing this coroutine's lambda past
+        // ART's 10,000 code-unit compile limit (#24344). Every field is the same local the original lambda owned.
+        val state = SocketRunState(
+            scope = this,
+            messages = Channel(Channel.UNLIMITED, onUndeliveredElement = { (it as? Signal.Text)?.finish() }),
+            admission = Any(),
+            draining = AtomicBoolean(),
+            previousDrain = lastDrain?.takeUnless { it.isCompleted },
+            inputFull = AtomicBoolean(),
+            canReplayOverflow = AtomicBoolean(),
+            oversizedQueued = AtomicBoolean(),
+            readerLifetime = Job(),
+            activity = Channel(Channel.CONFLATED),
+            lastReceived = AtomicLong(clockMillis()),
+            dropRecorded = AtomicBoolean(),
+            owner = ownerOf(selected),
+            resumeFrom = resumePoint,
+            socketNumber = socketCount.incrementAndGet(),
+            attemptNetwork = attemptNetwork,
+            pendingPing = AtomicReference(null),
+        )
+        resumed = false
         _heartbeat.value = Heartbeat(20, 15)
         _currentHello.value = null
-        val dropRecorded = AtomicBoolean()
-        fun recordDrop() {
-            if (dropRecorded.compareAndSet(false, true)) persona.core.contracts.DevProbe.socket("dropped")
-        }
-        val owner = ownerOf(selected)
-        resumed = false
-        val resumeFrom = resumePoint
-        val socketNumber = socketCount.incrementAndGet()
-        var ended = false // Under lock: a queued hello must not revive proof after an OkHttp failure callback.
-        fun retire(webSocket: WebSocket) {
-            synchronized(admission) {
-                if (!readerLifetime.isActive || !draining.compareAndSet(false, true)) return
-                inputFull.set(true)
-                lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
-                messages.trySend(Signal.Failed(HubFailure(HubError.Timeout)))
-                synchronized(lock) {
-                    ended = true
-                    if (socket === webSocket && !closed && !revoked) {
-                        _currentHello.value = null
-                        _failure.value = HubFailure(HubError.Timeout)
-                        setState(ConnectionState.Connecting)
-                    }
-                }
-                webSocket.cancel()
-                readerLifetime.cancel()
-            }
-        }
         val ws = webSocketFactory.newWebSocket(
-            authorized(socketUrl(selected.endpoint.baseUrl(), resumeFrom), owner).build(),
+            authorized(socketUrl(selected.endpoint.baseUrl(), state.resumeFrom), state.owner).build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     persona.core.contracts.DevProbe.socket("connected")
-                    received()
+                    receivedSocket(state)
                     val fingerprint = response.handshake?.peerCertificates?.firstOrNull()?.publicKey?.encoded?.let {
                         Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(it))
                     // A successful TLS upgrade has already passed SpkiTrustManager.
                     } ?: http.seenPin(selected.endpoint.baseUrl()).takeIf { members.isNotEmpty() }
-                        ?: owner.fingerprint?.takeIf { selected.endpoint.baseUrl().isHttps }
+                        ?: state.owner.fingerprint?.takeIf { selected.endpoint.baseUrl().isHttps }
                     updateDiagnostics { it.copy(fingerprint = fingerprint) }
-                    messages.trySend(Signal.Open)
+                    state.messages.trySend(Signal.Open)
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    val boundary = synchronized(admission) {
-                        if (inputFull.get() || !readerLifetime.isActive) return
-                        received()
+                    val boundary = synchronized(state.admission) {
+                        if (state.inputFull.get() || !state.readerLifetime.isActive) return
+                        receivedSocket(state)
                         if (text.length > MAX_FRAME_BYTES || text.utf8Size() > MAX_FRAME_BYTES) {
-                            if (oversizedQueued.compareAndSet(false, true)) messages.trySend(Signal.Oversized)
+                            if (state.oversizedQueued.compareAndSet(false, true)) state.messages.trySend(Signal.Oversized)
                             return
                         }
                         val cost = (text.length * 2L).coerceAtLeast(16 * 1024L)
                         val budget = inputBudget.takeIf { it.reserve(cost) }
-                        if (budget == null && canReplayOverflow.get() && cost <= MAX_BACKLOG_COST / 2) {
-                            inputFull.set(true)
-                            lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
-                            messages.trySend(Signal.Failed(HubFailure(HubError.Transport)))
+                        if (budget == null && state.canReplayOverflow.get() && cost <= MAX_BACKLOG_COST / 2) {
+                            state.inputFull.set(true)
+                            lastOverloadedSocket.accumulateAndGet(state.socketNumber, ::maxOf)
+                            state.messages.trySend(Signal.Failed(HubFailure(HubError.Transport)))
                             return
                         }
                         val consumed = if (budget == null) CompletableDeferred<Unit>() else null
                         val frame = Signal.Text(text, cost, budget, consumed)
-                        if (messages.trySend(frame).isFailure) frame.finish()
+                        if (state.messages.trySend(frame).isFailure) frame.finish()
                         consumed
                     }
                     persona.core.contracts.DevProbe.frame {
@@ -813,416 +944,553 @@ class OkHttpHubConnection(
                     }
                     if (boundary != null) {
                         try {
-                            val consumed = runBlocking(readerLifetime) {
+                            val consumed = runBlocking(state.readerLifetime) {
                                 withTimeoutOrNull(BACKPRESSURE_TIMEOUT_MS) { boundary.await() }
                             }
-                            if (consumed == null) retire(webSocket)
+                            if (consumed == null) retireSocket(state, webSocket)
                         } catch (_: CancellationException) { return }
                     }
                 }
                 override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
                     persona.core.contracts.DevProbe.frame("binary", bytes.size.toLong())
-                    received()
+                    receivedSocket(state)
                 }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    recordDrop()
+                    recordSocketDrop(state)
                     synchronized(lock) {
-                        ended = true
+                        state.ended = true
                         if (socket === webSocket) _currentHello.value = null
                     }
                     // 1001 "going away": the hub is stopping (a deploy) and the next one takes over within seconds.
                     if (code == 1001) markRestart()
                     webSocket.close(code, null)
-                    messages.trySend(Signal.Failed(HubFailure(HubError.Transport, "WebSocket closed ($code): $reason")))
+                    state.messages.trySend(Signal.Failed(HubFailure(HubError.Transport, "WebSocket closed ($code): $reason")))
                 }
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { recordDrop() }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { recordSocketDrop(state) }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    recordDrop()
+                    recordSocketDrop(state)
                     synchronized(lock) {
-                        ended = true
+                        state.ended = true
                         if (socket === webSocket) _currentHello.value = null
                     }
                     val error = response?.use { HubFailure.from(it) } ?: HubFailure.from(t)
-                    messages.trySend(Signal.Failed(error))
+                    state.messages.trySend(Signal.Failed(error))
                 }
             },
         )
-        socketDrop = ::recordDrop
-        socket = ws
-        mailbox = messages
-        _weakNetwork.value = false
-        var features = emptySet<String>()
-        val languageWatch = launch { persona.core.contracts.ClientLanguage.changes.drop(1).collect { messages.trySend(Signal.Language) } }
-        var receivedHello = false
-        var synchronizedData = false
-        var pingJob: Job? = null
-        val pendingPing = AtomicReference<Pair<String, CompletableDeferred<Unit>>?>(null)
-        var syncing: Job? = null
-        /** A stream this socket started over in: resumable once the data is in sync. */
-        var freshStream: String? = null
-
-        fun heartbeatTimedOut() {
-            if (inputBudget.hasPending) retire(ws)
-            else messages.trySend(Signal.Failed(HubFailure(HubError.Timeout)))
-        }
-
-        fun probe(reconnectOnTimeout: Boolean = false, immediate: Boolean = true) {
-            if (pingJob?.isActive == true || "app_ping" !in features) return
-            pingJob = launch {
-                // OkHttp does not expose control ping callbacks. An application pong makes
-                // background liveness observable without relying on hidden socket state.
-                if (!immediate) delay(_heartbeat.value.interval * 1000L)
-                do {
-                    val id = pingIds.incrementAndGet().toString()
-                    val pong = CompletableDeferred<Unit>()
-                    pendingPing.set(id to pong)
-                    if (!ws.send(buildJsonObject { put("type", "ping"); put("id", id) }.toString())) {
-                        messages.send(Signal.Failed(HubFailure(HubError.Transport)))
-                        return@launch
-                    }
-                    val start = clockMillis()
-                    val timeout = if (foreground) 5000L else _heartbeat.value.pongTimeout * 1000L
-                    val timely = withTimeoutOrNull(timeout) { pong.await(); true } == true && clockMillis() - start <= timeout
-                    pendingPing.set(null)
-                    messages.send(Signal.ProbeResult(timely))
-                    if (!timely && reconnectOnTimeout) {
-                        heartbeatTimedOut()
-                        return@launch
-                    }
-                    val interval = _heartbeat.value.interval * 1000L
-                    delay((interval - (clockMillis() - start)).coerceAtLeast(0))
-                } while (isActive)
+        val installed = synchronized(lock) {
+            if (!isActive || network !== attemptNetwork || closed || revoked) false else {
+                state.ws = ws
+                socketDrop = { recordSocketDrop(state) }
+                socket = ws
+                mailbox = state.messages
+                true
             }
         }
-
-        fun remainingLifetime(front: Boolean = foreground): Long {
-            // Legacy hubs only send control frames, which OkHttp consumes internally.
-            // Keep their background behavior until application probes are supported.
-            if (!front && "app_ping" !in features) return Long.MAX_VALUE
-            val limit = if (front) 45_000L else
-                (_heartbeat.value.interval.toLong() + _heartbeat.value.pongTimeout) * 1000L
-            return limit - (clockMillis() - lastReceived.get())
+        if (!installed) {
+            recordSocketDrop(state)
+            state.readerLifetime.cancel()
+            ws.cancel()
+            state.messages.cancel()
+            state.activity.close()
+            return@coroutineScope
         }
-
-        fun checkAlive() {
-            if (remainingLifetime() <= 0) throw HubFailure(HubError.Timeout)
-        }
-
-        /**
-         * On return to the front or a wake, silence within the background limit is normal (#4695): only that limit
-         * fails here. Past the foreground one the clock starts over and returns true, so an unanswered ping decides.
-         */
-        fun checkAliveAfterBackground(): Boolean {
-            if ("app_ping" !in features) { checkAlive(); return false }
-            if (remainingLifetime(front = false) <= 0) throw HubFailure(HubError.Timeout)
-            if (remainingLifetime() > 0) return false
-            lastReceived.set(clockMillis())
-            return true
-        }
-
+        _weakNetwork.value = false
+        val languageWatch = launch { persona.core.contracts.ClientLanguage.changes.drop(1).collect { state.messages.trySend(Signal.Language) } }
         val inactivity = launch {
             while (isActive) {
-                val remaining = remainingLifetime()
+                val remaining = remainingLifetimeSocket(state)
                 if (remaining <= 0) {
-                    heartbeatTimedOut()
+                    heartbeatTimedOutSocket(state, ws)
                     break
                 }
-                withTimeoutOrNull(remaining) { activity.receive() }
+                withTimeoutOrNull(remaining) { state.activity.receive() }
             }
         }
         val helloDeadline = launch {
             delay(15_000)
-            if (!receivedHello) messages.send(Signal.Failed(HubFailure(HubError.Timeout)))
+            if (!state.receivedHello) state.messages.send(Signal.Failed(HubFailure(HubError.Timeout)))
         }
-        val tunnel = tunnelOf(selected)
-        val recheck = launch {
-            // Always through the tunnel: nothing to move back to.
-            if (tunnel?.always == true) return@launch
-            while (isActive) {
-                delay(if (tunnel != null) tunnelRecheckMillis else recheckMillis)
-                if (!foreground) continue
-                if (tunnel != null) {
-                    // Through a tunnel only because no address answered: back straight to the hub once one does.
-                    val direct = usableEndpoints().takeIf { it.isNotEmpty() } ?: continue
-                    try { probeRoutes(direct, DIRECT_PROBE_MILLIS) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { continue }
-                    reconnect()
-                    break
-                }
-                val currentRoutes = routes()
-                val candidates = currentRoutes.map { it.first }
-                val selectedKey = endpointKey(selected.endpoint.url)
-                val position = candidates.indexOfFirst { endpointKey(it.url) == selectedKey }
-                if (position < 0) {
-                    messages.send(Signal.Failed(HubFailure(HubError.Transport)))
-                    break
-                }
-                val centerCandidates = currentRoutes.filter { it.second.center }.map { it.first }
-                if (centerCandidates.isNotEmpty()) {
-                    val centerEndpoints = centerCandidates.map { endpointKey(it.url) }.toSet()
-                    // selectDirect() races center endpoints concurrently without list-order preference among them:
-                    // once directly connected to a healthy center endpoint, probing an earlier center candidate
-                    // would tear down a healthy WebSocket only for the concurrent race to pick the same one again.
-                    if (selectedKey in centerEndpoints) continue
-                    try { probeRoutes(centerCandidates, HubRouteSelector.STEP_MILLIS, centerEndpoints = centerEndpoints) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { continue }
-                    reconnect()
-                    break
-                }
-                // Only a candidate listed above the one in use can take over; the list's order is the order tried. Each
-                // gets the step it has alone in the race: one that answers later would lose the race to the one in use
-                // again, and the connection would start over at every recheck for nothing.
-                if (position == 0) continue
-                try { probeRoutes(candidates.take(position), HubRouteSelector.STEP_MILLIS) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { continue }
-                // Starts over as a choice in settings does (no failure recorded, no backoff): the race picks the first that answers.
-                reconnect()
-                break
-            }
-        }
-        fun enqueue(event: ServerEvent, cost: Long, budget: BacklogBudget) {
-            outgoing.trySend(Delivery(socketNumber, event, cost, budget)).getOrThrow()
-            queuedDelivery = true
-        }
-        suspend fun refreshVisibleSnapshots() {
-            if (draining.get()) return
-            val cost = 16 * 1024L
-            if (!deliveryBudget.reserveWithinDeadline(cost)) {
-                retire(ws)
-                return
-            }
-            enqueue(ErrorEvent(code = SocketSnapshot.RefreshVisible), cost, deliveryBudget)
-        }
-        suspend fun recoverUnavailableFrame() {
-            _failure.value = HubFailure(HubError.Protocol, code = SocketSnapshot.FrameUnavailable)
-            eventStream = null
-            freshStream = null
-            refreshVisibleSnapshots()
-        }
-        fun onlineIfLive() = synchronized(lock) {
-            if (socket === ws && !draining.get()) {
-                _failure.value = null
-                publishState(ConnectionState.Online)
-            }
-        }
+        state.helloDeadline = helloDeadline
+        val recheck = launch { recheckRoutes(state, selected, attemptNetwork) }
         try {
-            for (signal in messages) when (signal) {
-                Signal.Open -> {
-                    publishState(ConnectionState.Updating)
-                }
-                Signal.Foreground -> {
-                    // Before the inactivity job wakes and measures the background silence against 45 s.
-                    val quiet = foreground && checkAliveAfterBackground()
-                    activity.trySend(Unit)
-                    if ("client_hello" in features) ws.send(clientHello(features).toString())
-                    pingJob?.cancelAndJoin()
-                    pingJob = null
-                    pendingPing.set(null)
-                    if (foreground) probe(reconnectOnTimeout = quiet)
-                    else probe(immediate = false)
-                }
-                Signal.Language -> if ("client_hello" in features) ws.send(clientHello(features).toString())
-                Signal.Wake -> {
-                    checkAliveAfterBackground()
-                    pingJob?.cancelAndJoin()
-                    pingJob = null
-                    pendingPing.set(null)
-                    if ("app_ping" in features) probe(reconnectOnTimeout = true)
-                    else if (receivedHello) throw HubFailure(HubError.Transport)
-                }
-                Signal.Synced -> {
-                    if (draining.get()) continue
-                    synchronizedData = true
-                    ready()
-                    restartSince = null
-                    freshStream?.let { eventStream = it; freshStream = null }
-                    if (!_weakNetwork.value) onlineIfLive()
-                    val previous = lastOverloadedSocket.get()
-                    if (previous in 1L until socketNumber) {
-                        refreshVisibleSnapshots()
-                        lastOverloadedSocket.compareAndSet(previous, 0)
-                    }
-                }
-                is Signal.ProbeResult -> {
-                    if (draining.get()) continue
-                    _weakNetwork.value = !signal.timely
-                    if (signal.timely && synchronizedData) {
-                        onlineIfLive()
-                    } else if (!signal.timely) {
-                        _failure.value = HubFailure(HubError.Timeout)
-                        // A slow answer on a live socket, not a drop: shown as soon as it always was.
-                        publishState(ConnectionState.Connecting, policy.otherStateDelayMillis)
-                    }
-                }
-                is Signal.Failed -> throw signal.error
-                Signal.Oversized -> {
-                    if (!receivedHello) throw HubFailure(HubError.Protocol, code = SocketSnapshot.HelloTooLarge, retryable = false)
-                    recoverUnavailableFrame()
-                    oversizedQueued.set(false)
-                }
-                is Signal.Text -> try {
-                    val previousSeq = lastEventSeq.get()
-                    suspend fun deliver(event: ServerEvent) {
-                        val budget = if (deliveryBudget.reserve(signal.cost)) deliveryBudget else {
-                            if (!draining.get() && canReplayOverflow.get() && event !is Hello && signal.cost <= MAX_BACKLOG_COST / 2) {
-                                lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
-                                lastEventSeq.set(previousSeq)
-                                throw HubFailure(HubError.Transport)
-                            }
-                            if (!draining.get() && deliveryBudget.reserveWithinDeadline(signal.cost)) deliveryBudget
-                            else {
-                                retire(ws)
-                                signal.transferBudget() ?: boundaryBudget.also { it.awaitReserve(signal.cost) }
-                            }
-                        }
-                        enqueue(event, signal.cost, budget)
-                        if (replayThrough?.let { lastEventSeq.get() >= it } == true) {
-                            replayThrough = null
-                            canReplayOverflow.set(notifyReplay)
-                        }
-                    }
-                    val raw = runCatching { JsonCodec.parseToJsonElement(signal.value) as? JsonObject }.getOrNull()
-                    val type = (raw?.get("type") as? JsonPrimitive)?.contentOrNull
-                    // Every broadcast carries its number (the hello's is where the stream stood, handled with it).
-                    if (type != "hello") (raw?.get("event_seq") as? JsonPrimitive)?.longOrNull?.let { seq ->
-                        lastEventSeq.accumulateAndGet(seq, ::maxOf)
-                    }
-                    if (type == "hub_restarting") {
-                        markRestart()
-                        continue
-                    }
-                    if (raw != null && phoneMessageHandler?.invoke(raw) == true) continue
-                    // Decoded from the tree parsed above: frames (a backlog of items is large) are read from text once.
-                    val event = raw?.let(ServerEvent::decode) ?: continue
-                    when (event) {
-                        is Hello -> {
-                            if (owner.hubId != null && event.hubId != owner.hubId) {
-                                throw HubFailure(HubError.HubMismatch, retryable = false)
-                            }
-                            lastHello = event
-                            event.mesh?.hubs?.firstOrNull { it.center == true }?.hubId?.let { learnedCenter ->
-                                centerHubId = learnedCenter
-                            }
-                            features = event.features.toSet()
-                            _serverFeatures.value = features
-                            if (CountsViewFeature !in features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
-                            _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
-                            if (!features.containsAll(config.requiredFeatures)) {
-                                throw HubFailure(HubError.Incompatible, retryable = false)
-                            }
-                            receivedHello = true
-                            synchronized(lock) { if (socket === ws && !ended) _currentHello.value = SocketHello(socketNumber, event) }
-                            helloDeadline.cancel()
-                            resumed = event.resumed == true && resumeFrom != null && event.eventStream == resumeFrom.first
-                            val waitToStartOver = !resumed && previousDrain?.isCompleted == false
-                            replayThrough = event.eventSeq?.takeIf { resumed && it > lastEventSeq.get() }
-                            if (!resumed) {
-                                // Starting over: what the gap missed is refetched, so the stream counts from here. It is
-                                // not resumable until that is done; a drop before then starts over again.
-                                if (!waitToStartOver) startedOver.set(socketNumber)
-                                eventStream = null
-                                lastEventSeq.set(event.eventSeq ?: 0)
-                                freshStream = event.eventStream
-                                surfaceHeldDrop()
-                            }
-                            // Resumed: the missed broadcasts follow and raise lastEventSeq themselves; jumping to
-                            // hello.event_seq now would skip them if this socket dropped during the replay.
-                            if (event.endpoints.isNotEmpty()) {
-                                if (owner.home) {
-                                    setAdvertisedEndpoints(event.endpoints)
-                                } else _memberEndpoints.update { it + (owner.hubId!! to event.endpoints) }
-                            }
-                            if ("client_hello" in features) {
-                                notifyReplay = ws.send(clientHello(features).toString()) &&
-                                    "ws_notify_replay_v1" in features && (raw["notify_replay"] as? JsonPrimitive)?.booleanOrNull == true
-                                canReplayOverflow.set(notifyReplay && replayThrough == null)
-                            }
-                            if (foreground) probe()
-                            else probe(immediate = false)
-                            if (syncing == null && !draining.get()) syncing = launch {
-                                try {
-                                    previousDrain?.await()
-                                    if (waitToStartOver) startedOver.accumulateAndGet(socketNumber, ::maxOf)
-                                    withTimeoutOrNull(8000) { onReady(this@OkHttpHubConnection) }
-                                    messages.send(Signal.Synced)
-                                } catch (cancelled: CancellationException) { throw cancelled }
-                                catch (error: Exception) { messages.send(Signal.Failed(HubFailure.from(error))) }
-                            }
-                        }
-                        is ClientHelloAck -> if ("client_hello" in features && "heartbeat" in features &&
-                            event.heartbeat.interval > 0 && event.heartbeat.pongTimeout > 0) {
-                            _heartbeat.value = event.heartbeat
-                            activity.trySend(Unit)
-                            updateDiagnostics { it.copy(
-                                heartbeatSeconds = event.heartbeat.interval, pongTimeoutSeconds = event.heartbeat.pongTimeout,
-                                foregroundHeartbeatSeconds = if (foreground) event.heartbeat.interval else it.foregroundHeartbeatSeconds,
-                                backgroundHeartbeatSeconds = if (!foreground) event.heartbeat.interval else it.backgroundHeartbeatSeconds,
-                            ) }
-                            pingJob?.cancelAndJoin()
-                            pingJob = null
-                            pendingPing.set(null)
-                            probe(immediate = foreground)
-                        }
-                        is EndpointsEvent -> {
-                            if (!owner.home) {
-                                // Another hub's list: it never replaces this hub's own candidates or settings.
-                                val hubId = owner.hubId!!
-                                if (_memberEndpoints.value[hubId] != event.endpoints) {
-                                    _memberEndpoints.update { it + (hubId to event.endpoints) }
-                                    throw HubFailure(HubError.Transport)
-                                }
-                                continue
-                            }
-                            deliver(event)
-                            if (setAdvertisedEndpoints(event.endpoints)) throw HubFailure(HubError.Transport)
-                            continue
-                        }
-                        is MessageSendStateEvent -> if (!receivedHello ||
-                            _currentHello.value?.takeIf { it.generation == socketNumber }?.hello?.messageSendState != 1) continue
-                        is CountsEvent -> if (event.view != null && event.manager.isNotBlank()) {
-                            val incoming = event.view!!
-                            synchronized(countsViewsLock) {
-                                val previous = latestCountsByManager[event.manager]
-                                if (previous == null || previous.epoch != incoming.epoch || incoming.rev > previous.rev) {
-                                    latestCountsByManager[event.manager] = incoming
-                                }
-                            }
-                        }
-                        is Pong -> pendingPing.get()?.takeIf { it.first == event.id }?.second?.complete(Unit)
-                        is ErrorEvent -> when (event.code) {
-                            SocketSnapshot.HelloTooLarge -> throw HubFailure(HubError.Protocol, code = event.code, retryable = false)
-                            SocketSnapshot.FrameUnavailable -> recoverUnavailableFrame()
-                        }
-                        else -> Unit
-                    }
-                    deliver(if (event is MessageSendStateEvent) event.copy(socketGeneration = socketNumber) else event)
-                } finally { signal.finish() }
-            }
+            dispatchSocketSignals(state, ready)
         } finally {
             languageWatch.cancel()
             inactivity.cancel()
             helloDeadline.cancel()
             recheck.cancel()
-            syncing?.cancel()
-            pingJob?.cancel()
+            state.syncing?.cancel()
+            state.pingJob?.cancel()
             // OkHttp's failure callback is asynchronous and the outer close also shuts down its dispatcher. Record
             // this terminal socket locally before cancellation; the listener's later callback shares the same guard.
-            recordDrop()
-            readerLifetime.cancel()
+            recordSocketDrop(state)
+            state.readerLifetime.cancel()
             ws.cancel()
-            messages.cancel()
-            if (draining.get() && queuedDelivery) {
+            state.messages.cancel()
+            if (state.draining.get() && state.queuedDelivery) {
                 val drained = CompletableDeferred<Unit>()
                 lastDrain = drained
                 outgoing.trySend(Drained(drained))
             }
-            activity.close()
+            state.activity.close()
             synchronized(lock) { if (socket === ws) { socket = null; _currentHello.value = null } }
-            if (mailbox === messages) mailbox = null
+            if (mailbox === state.messages) mailbox = null
         }
+    }
+
+    private suspend fun recheckRoutes(state: SocketRunState, selected: HubRoute, attemptNetwork: HubNetwork) {
+        val selectedKey = endpointKey(selected.endpoint.url)
+        val tunnel = tunnelOf(selected)
+        if (tunnel?.always == true) return
+        val transport = attemptNetwork.transport
+        val rttRecheck = routePreferences.Recheck(transport, selectedKey)
+        while (currentCoroutineContext().isActive) {
+            delay(if (tunnel != null) tunnelRecheckMillis else recheckMillis)
+            if (network !== attemptNetwork) return
+            if (!foreground || _currentHello.value?.generation != state.socketNumber) {
+                rttRecheck.reset()
+                continue
+            }
+            val routes = directRoutes()
+            val candidates = routes.candidates
+            val position = candidates.indexOfFirst { endpointKey(it.url) == selectedKey }
+            val preferred = when {
+                tunnel != null -> {
+                    // A fallback tunnel gives way once a direct address answers.
+                    if (candidates.isEmpty()) continue
+                    firstVerified(candidates, DIRECT_PROBE_MILLIS, routes.customOrder) ?: continue
+                    null
+                }
+                position < 0 -> {
+                    state.messages.send(Signal.Failed(HubFailure(HubError.Transport)))
+                    return
+                }
+                routes.customOrder -> {
+                    rttRecheck.reset()
+                    if (position == 0) continue
+                    firstVerified(candidates.take(position), HubRouteSelector.MANUAL_STEP_MILLIS, customOrder = true)
+                        ?: continue
+                    null
+                }
+                candidates.size == 1 -> {
+                    rttRecheck.reset()
+                    continue
+                }
+                else -> {
+                    val samples = measureRoutes(listOf(candidates[position]) + candidates.filterIndexed { index, _ -> index != position })
+                    val candidate = synchronized(lock) {
+                        if (_route.value !== selected || network !== attemptNetwork || !foreground ||
+                            _currentHello.value?.generation != state.socketNumber || directRoutes() != routes) {
+                            rttRecheck.reset()
+                            null
+                        } else rttRecheck.challenger(samples)
+                    }
+                    candidate ?: continue
+                }
+            }
+            if (restartConnection(RoutePromotion(selected, attemptNetwork, routes, state.socketNumber, preferred))) return
+        }
+    }
+
+    private suspend fun firstVerified(candidates: List<Endpoint>, timeout: Long, customOrder: Boolean): HubRoute? =
+        try { probeRoutes(candidates, timeout, customOrder) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+
+    private suspend fun measureRoutes(candidates: List<Endpoint>): Map<String, Long> = buildMap {
+        freshSelector.measure(candidates, DIRECT_PROBE_MILLIS).forEach { sample ->
+            recordProbe(sample.endpoint, sample.elapsedMillis, sample.result)
+            if (sample.result.isSuccess) put(endpointKey(sample.endpoint.url), sample.elapsedMillis)
+        }
+    }
+
+    /** The signal collection loop: every [Signal] branch except the large Text decoding lives here. */
+    private suspend fun dispatchSocketSignals(state: SocketRunState, ready: () -> Unit) {
+        for (signal in state.messages) when (signal) {
+            Signal.Open -> {
+                publishState(ConnectionState.Updating)
+            }
+            Signal.Foreground -> {
+                // Before the inactivity job wakes and measures the background silence against 45 s.
+                val quiet = foreground && checkAliveAfterBackgroundSocket(state)
+                state.activity.trySend(Unit)
+                if ("client_hello" in state.features) state.ws!!.send(clientHello(state.features).toString())
+                state.pingJob?.cancelAndJoin()
+                state.pingJob = null
+                state.pendingPing.set(null)
+                if (foreground) probeSocket(state, state.ws!!, reconnectOnTimeout = quiet)
+                else probeSocket(state, state.ws!!, immediate = false)
+            }
+            Signal.Language -> if ("client_hello" in state.features) state.ws!!.send(clientHello(state.features).toString())
+            Signal.Wake -> {
+                checkAliveAfterBackgroundSocket(state)
+                state.pingJob?.cancelAndJoin()
+                state.pingJob = null
+                state.pendingPing.set(null)
+                if ("app_ping" in state.features) probeSocket(state, state.ws!!, reconnectOnTimeout = true)
+                else if (state.receivedHello) throw HubFailure(HubError.Transport)
+            }
+            Signal.Synced -> {
+                if (state.draining.get()) continue
+                state.synchronizedData = true
+                ready()
+                restartSince = null
+                state.freshStream?.let { eventStream = it; state.freshStream = null }
+                if (!_weakNetwork.value) onlineIfLiveSocket(state, state.ws!!)
+                val previous = lastOverloadedSocket.get()
+                if (previous in 1L until state.socketNumber) {
+                    refreshVisibleSnapshotsSocket(state)
+                    lastOverloadedSocket.compareAndSet(previous, 0)
+                }
+            }
+            is Signal.ProbeResult -> {
+                if (state.draining.get()) continue
+                _weakNetwork.value = !signal.timely
+                if (signal.timely && state.synchronizedData) {
+                    onlineIfLiveSocket(state, state.ws!!)
+                } else if (!signal.timely) {
+                    _failure.value = HubFailure(HubError.Timeout)
+                    // A slow answer on a live socket, not a drop: shown as soon as it always was.
+                    publishState(ConnectionState.Connecting, policy.otherStateDelayMillis)
+                }
+            }
+            is Signal.Failed -> throw signal.error
+            Signal.Oversized -> {
+                if (!state.receivedHello) throw HubFailure(HubError.Protocol, code = SocketSnapshot.HelloTooLarge, retryable = false)
+                recoverUnavailableFrameSocket(state)
+                state.oversizedQueued.set(false)
+            }
+            is Signal.Text -> try {
+                handleSocketText(state, signal)
+            } finally {
+                signal.finish()
+            }
+        }
+    }
+
+    /** Decodes one text frame and applies its event; the per-frame budget is released by the caller's finally. */
+    private suspend fun handleSocketText(state: SocketRunState, signal: Signal.Text) {
+        val previousSeq = lastEventSeq.get()
+        val raw = runCatching { JsonCodec.parseToJsonElement(signal.value) as? JsonObject }.getOrNull()
+        val type = (raw?.get("type") as? JsonPrimitive)?.contentOrNull
+        // Every broadcast carries its number (the hello's is where the stream stood, handled with it).
+        if (type != "hello") (raw?.get("event_seq") as? JsonPrimitive)?.longOrNull?.let { seq ->
+            lastEventSeq.accumulateAndGet(seq, ::maxOf)
+        }
+        if (type == "hub_restarting") {
+            markRestart()
+            return
+        }
+        if (raw != null && phoneMessageHandler?.invoke(raw) == true) return
+        // Decoded from the tree parsed above: frames (a backlog of items is large) are read from text once.
+        val event = raw?.let(ServerEvent::decode) ?: return
+        when (event) {
+            is Hello -> applySocketHello(state, raw, event)
+            is ClientHelloAck -> if ("client_hello" in state.features && "heartbeat" in state.features &&
+                event.heartbeat.interval > 0 && event.heartbeat.pongTimeout > 0) {
+                _heartbeat.value = event.heartbeat
+                state.activity.trySend(Unit)
+                updateDiagnostics { it.copy(
+                    heartbeatSeconds = event.heartbeat.interval, pongTimeoutSeconds = event.heartbeat.pongTimeout,
+                    foregroundHeartbeatSeconds = if (foreground) event.heartbeat.interval else it.foregroundHeartbeatSeconds,
+                    backgroundHeartbeatSeconds = if (!foreground) event.heartbeat.interval else it.backgroundHeartbeatSeconds,
+                ) }
+                state.pingJob?.cancelAndJoin()
+                state.pingJob = null
+                state.pendingPing.set(null)
+                probeSocket(state, state.ws!!, immediate = foreground)
+            }
+            is EndpointsEvent -> {
+                if (!state.owner.home) {
+                    // Another hub's list: it never replaces this hub's own candidates or settings.
+                    val hubId = state.owner.hubId!!
+                    if (_memberEndpoints.value[hubId] != event.endpoints) {
+                        _memberEndpoints.update { it + (hubId to event.endpoints) }
+                        throw HubFailure(HubError.Transport)
+                    }
+                    return
+                }
+                deliverSocketEvent(state, signal, previousSeq, event)
+                if (setAdvertisedEndpoints(event.endpoints)) throw HubFailure(HubError.Transport)
+                return
+            }
+            is MessageSendStateEvent -> if (!state.receivedHello ||
+                _currentHello.value?.takeIf { it.generation == state.socketNumber }?.hello?.messageSendState != 1) return
+            is CountsEvent -> if (event.view != null && event.manager.isNotBlank()) {
+                val incoming = event.view!!
+                synchronized(countsViewsLock) {
+                    val previous = latestCountsByManager[event.manager]
+                    if (previous == null || previous.epoch != incoming.epoch || incoming.rev > previous.rev) {
+                        latestCountsByManager[event.manager] = incoming
+                    }
+                }
+            }
+            is Pong -> state.pendingPing.get()?.takeIf { it.first == event.id }?.second?.complete(Unit)
+            is ErrorEvent -> when (event.code) {
+                SocketSnapshot.HelloTooLarge -> throw HubFailure(HubError.Protocol, code = event.code, retryable = false)
+                SocketSnapshot.FrameUnavailable -> recoverUnavailableFrameSocket(state)
+            }
+            else -> Unit
+        }
+        deliverSocketEvent(state, signal, previousSeq,
+            if (event is MessageSendStateEvent) event.copy(socketGeneration = state.socketNumber) else event)
+    }
+
+    /** Applies a hello: identity/feature checks, resume/replay state, advertised endpoints and the sync job. */
+    private suspend fun applySocketHello(state: SocketRunState, raw: JsonObject, event: Hello) {
+        val ws = state.ws ?: return
+        if (state.owner.hubId != null && event.hubId != state.owner.hubId) {
+            throw HubFailure(HubError.HubMismatch, retryable = false)
+        }
+        lastHello = event
+        event.mesh?.hubs?.firstOrNull { it.center == true }?.hubId?.let { learnedCenter ->
+            centerHubId = learnedCenter
+        }
+        state.features = event.features.toSet()
+        _serverFeatures.value = state.features
+        if (CountsViewFeature !in state.features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
+        _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
+        if (!state.features.containsAll(config.requiredFeatures)) {
+            throw HubFailure(HubError.Incompatible, retryable = false)
+        }
+        state.receivedHello = true
+        synchronized(lock) {
+            if (socket === ws && state.scope.isActive && network === state.attemptNetwork &&
+                !closed && !revoked && !state.ended) {
+                if (_route.value == null) routeOwner?.first?.let(::publishRoute)
+                _currentHello.value = SocketHello(state.socketNumber, event)
+            }
+        }
+        state.helloDeadline?.cancel()
+        resumed = event.resumed == true && state.resumeFrom != null && event.eventStream == state.resumeFrom.first
+        val waitToStartOver = !resumed && state.previousDrain?.isCompleted == false
+        state.replayThrough = event.eventSeq?.takeIf { resumed && it > lastEventSeq.get() }
+        if (!resumed) {
+            // Starting over: what the gap missed is refetched, so the stream counts from here. It is
+            // not resumable until that is done; a drop before then starts over again.
+            if (!waitToStartOver) startedOver.set(state.socketNumber)
+            eventStream = null
+            lastEventSeq.set(event.eventSeq ?: 0)
+            state.freshStream = event.eventStream
+            surfaceHeldDrop()
+        }
+        // Resumed: the missed broadcasts follow and raise lastEventSeq themselves; jumping to
+        // hello.event_seq now would skip them if this socket dropped during the replay.
+        if (event.endpoints.isNotEmpty()) {
+            if (state.owner.home) {
+                setAdvertisedEndpoints(event.endpoints)
+            } else _memberEndpoints.update { it + (state.owner.hubId!! to event.endpoints) }
+        }
+        if ("client_hello" in state.features) {
+            state.notifyReplay = ws.send(clientHello(state.features).toString()) &&
+                "ws_notify_replay_v1" in state.features && (raw["notify_replay"] as? JsonPrimitive)?.booleanOrNull == true
+            state.canReplayOverflow.set(state.notifyReplay && state.replayThrough == null)
+        }
+        if (foreground) probeSocket(state, ws)
+        else probeSocket(state, ws, immediate = false)
+        if (state.syncing == null && !state.draining.get()) state.syncing = state.scope.launch {
+            try {
+                state.previousDrain?.await()
+                if (waitToStartOver) startedOver.accumulateAndGet(state.socketNumber, ::maxOf)
+                withTimeoutOrNull(8000) { onReady(this@OkHttpHubConnection) }
+                state.messages.send(Signal.Synced)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { state.messages.send(Signal.Failed(HubFailure.from(error))) }
+        }
+    }
+
+    /** Queues one decoded event for the outgoing subscriber channel, choosing/awaiting its backlog budget. */
+    private suspend fun deliverSocketEvent(
+        state: SocketRunState,
+        signal: Signal.Text,
+        previousSeq: Long,
+        event: ServerEvent,
+    ) {
+        val budget = if (deliveryBudget.reserve(signal.cost)) deliveryBudget else {
+            if (!state.draining.get() && state.canReplayOverflow.get() && event !is Hello && signal.cost <= MAX_BACKLOG_COST / 2) {
+                lastOverloadedSocket.accumulateAndGet(state.socketNumber, ::maxOf)
+                lastEventSeq.set(previousSeq)
+                throw HubFailure(HubError.Transport)
+            }
+            if (!state.draining.get() && deliveryBudget.reserveWithinDeadline(signal.cost)) deliveryBudget
+            else {
+                retireSocket(state, state.ws!!)
+                signal.transferBudget() ?: boundaryBudget.also { it.awaitReserve(signal.cost) }
+            }
+        }
+        enqueueSocket(state, event, signal.cost, budget)
+        if (state.replayThrough?.let { lastEventSeq.get() >= it } == true) {
+            state.replayThrough = null
+            state.canReplayOverflow.set(state.notifyReplay)
+        }
+    }
+
+    private fun receivedSocket(state: SocketRunState) {
+        state.lastReceived.set(clockMillis())
+        state.activity.trySend(Unit)
+        updateDiagnostics { it.copy(lastReceivedAt = Instant.now().toString()) }
+    }
+
+    private fun recordSocketDrop(state: SocketRunState) {
+        if (state.dropRecorded.compareAndSet(false, true)) persona.core.contracts.DevProbe.socket("dropped")
+    }
+
+    /**
+     * Backpressure or an overloaded mailbox retires this socket: mark it draining, fail the loop with a timeout and
+     * cancel the reader lifetime so the in-flight frame admission stops waiting.
+     */
+    private fun retireSocket(state: SocketRunState, webSocket: WebSocket) {
+        synchronized(state.admission) {
+            if (!state.readerLifetime.isActive || !state.draining.compareAndSet(false, true)) return
+            state.inputFull.set(true)
+            lastOverloadedSocket.accumulateAndGet(state.socketNumber, ::maxOf)
+            state.messages.trySend(Signal.Failed(HubFailure(HubError.Timeout)))
+            synchronized(lock) {
+                state.ended = true
+                if (socket === webSocket && !closed && !revoked) {
+                    _currentHello.value = null
+                    _failure.value = HubFailure(HubError.Timeout)
+                    setState(ConnectionState.Connecting)
+                }
+            }
+            webSocket.cancel()
+            state.readerLifetime.cancel()
+        }
+    }
+
+    private fun heartbeatTimedOutSocket(state: SocketRunState, ws: WebSocket) {
+        if (inputBudget.hasPending) retireSocket(state, ws)
+        else state.messages.trySend(Signal.Failed(HubFailure(HubError.Timeout)))
+    }
+
+    /** Application-level ping/pong probe loop; OkHttp has no control-ping callback, so app pings prove liveness. */
+    private fun probeSocket(
+        state: SocketRunState,
+        ws: WebSocket,
+        reconnectOnTimeout: Boolean = false,
+        immediate: Boolean = true,
+    ) {
+        if (state.pingJob?.isActive == true || "app_ping" !in state.features) return
+        state.pingJob = state.scope.launch {
+            // OkHttp does not expose control ping callbacks. An application pong makes
+            // background liveness observable without relying on hidden socket state.
+            if (!immediate) delay(_heartbeat.value.interval * 1000L)
+            do {
+                val id = pingIds.incrementAndGet().toString()
+                val pong = CompletableDeferred<Unit>()
+                state.pendingPing.set(id to pong)
+                if (!ws.send(buildJsonObject { put("type", "ping"); put("id", id) }.toString())) {
+                    state.messages.send(Signal.Failed(HubFailure(HubError.Transport)))
+                    return@launch
+                }
+                val start = clockMillis()
+                val timeout = if (foreground) 5000L else _heartbeat.value.pongTimeout * 1000L
+                val timely = withTimeoutOrNull(timeout) { pong.await(); true } == true && clockMillis() - start <= timeout
+                state.pendingPing.set(null)
+                state.messages.send(Signal.ProbeResult(timely))
+                if (!timely && reconnectOnTimeout) {
+                    heartbeatTimedOutSocket(state, ws)
+                    return@launch
+                }
+                val interval = _heartbeat.value.interval * 1000L
+                delay((interval - (clockMillis() - start)).coerceAtLeast(0))
+            } while (isActive)
+        }
+    }
+
+    private fun remainingLifetimeSocket(state: SocketRunState, front: Boolean = foreground): Long {
+        // Legacy hubs only send control frames, which OkHttp consumes internally.
+        // Keep their background behavior until application probes are supported.
+        if (!front && "app_ping" !in state.features) return Long.MAX_VALUE
+        val limit = if (front) 45_000L else
+            (_heartbeat.value.interval.toLong() + _heartbeat.value.pongTimeout) * 1000L
+        return limit - (clockMillis() - state.lastReceived.get())
+    }
+
+    private fun checkAliveSocket(state: SocketRunState) {
+        if (remainingLifetimeSocket(state) <= 0) throw HubFailure(HubError.Timeout)
+    }
+
+    /**
+     * On return to the front or a wake, silence within the background limit is normal (#4695): only that limit
+     * fails here. Past the foreground one the clock starts over and returns true, so an unanswered ping decides.
+     */
+    private fun checkAliveAfterBackgroundSocket(state: SocketRunState): Boolean {
+        if ("app_ping" !in state.features) { checkAliveSocket(state); return false }
+        if (remainingLifetimeSocket(state, front = false) <= 0) throw HubFailure(HubError.Timeout)
+        if (remainingLifetimeSocket(state) > 0) return false
+        state.lastReceived.set(clockMillis())
+        return true
+    }
+
+    private fun enqueueSocket(state: SocketRunState, event: ServerEvent, cost: Long, budget: BacklogBudget) {
+        outgoing.trySend(Delivery(state.socketNumber, event, cost, budget)).getOrThrow()
+        state.queuedDelivery = true
+    }
+
+    private suspend fun refreshVisibleSnapshotsSocket(state: SocketRunState) {
+        if (state.draining.get()) return
+        val cost = 16 * 1024L
+        if (!deliveryBudget.reserveWithinDeadline(cost)) {
+            retireSocket(state, state.ws ?: return)
+            return
+        }
+        enqueueSocket(state, ErrorEvent(code = SocketSnapshot.RefreshVisible), cost, deliveryBudget)
+    }
+
+    private suspend fun recoverUnavailableFrameSocket(state: SocketRunState) {
+        _failure.value = HubFailure(HubError.Protocol, code = SocketSnapshot.FrameUnavailable)
+        eventStream = null
+        state.freshStream = null
+        refreshVisibleSnapshotsSocket(state)
+    }
+
+    private fun onlineIfLiveSocket(state: SocketRunState, ws: WebSocket) = synchronized(lock) {
+        if (socket === ws && !state.draining.get()) {
+            _failure.value = null
+            publishState(ConnectionState.Online)
+        }
+    }
+
+    /**
+     * The per-attempt mutable state of one [runSocket]. These were locals of the big coroutine lambda; holding them
+     * here lets the signal loop and the Text/Hello handling be separate member methods, each under ART's method
+     * size limit (#24344), without changing any concurrency or ordering.
+     */
+    private class SocketRunState(
+        val scope: CoroutineScope,
+        val messages: Channel<Signal>,
+        val admission: Any,
+        val draining: AtomicBoolean,
+        val previousDrain: CompletableDeferred<Unit>?,
+        val inputFull: AtomicBoolean,
+        val canReplayOverflow: AtomicBoolean,
+        val oversizedQueued: AtomicBoolean,
+        val readerLifetime: CompletableJob,
+        val activity: Channel<Unit>,
+        val lastReceived: AtomicLong,
+        val dropRecorded: AtomicBoolean,
+        val owner: Owner,
+        val resumeFrom: Pair<String, Long>?,
+        val socketNumber: Long,
+        val attemptNetwork: HubNetwork,
+        val pendingPing: AtomicReference<Pair<String, CompletableDeferred<Unit>>?>,
+    ) {
+        var queuedDelivery = false
+        /** Under [OkHttpHubConnection.lock]: a queued hello must not revive proof after an OkHttp failure callback. */
+        var ended = false
+        var ws: WebSocket? = null
+        var features: Set<String> = emptySet()
+        var receivedHello = false
+        var synchronizedData = false
+        /** A stream this socket started over in: resumable once the data is in sync. */
+        var freshStream: String? = null
+        var replayThrough: Long? = null
+        var notifyReplay = false
+        var pingJob: Job? = null
+        var syncing: Job? = null
+        var helloDeadline: Job? = null
     }
 
     private fun clientHello(features: Set<String>) = buildJsonObject {
@@ -1273,7 +1541,7 @@ class OkHttpHubConnection(
     private fun permissionMissing() = network.homeWifi && !network.localNetworkPermissionGranted
 
     /**
-     * The enabled candidates in the order settings lists them (the order tried), minus what local-network permission
+     * The enabled candidates in the order settings lists them, minus what local-network permission
      * rules out; then each other hub's of the group the same way, by its own route choices.
      */
     private fun usableEndpoints(overrides: EndpointOverrides = _overrides.value) = routes(overrides).map { it.first }
@@ -1348,16 +1616,16 @@ class OkHttpHubConnection(
     }
 
     /** Pinned health probes; without other hubs exactly the single-hub probe. */
-    private suspend fun probe(endpoint: Endpoint): Health {
+    private suspend fun probe(endpoint: Endpoint, fresh: Boolean = false): Health {
         // A replacement tunnel can listen on the same loopback address: never probe it through the old listener's connection.
-        val fresh = endpoint.kind == "ssh" || endpoint.kind == "proxy"
-        if (members.isEmpty()) return http.health(endpoint, fresh = fresh)
+        val isolatedPool = fresh || endpoint.kind == "ssh" || endpoint.kind == "proxy"
+        if (members.isEmpty()) return http.health(endpoint, fresh = isolatedPool)
         val owner = ownerFor(endpoint)
         // HTTPS without a pin is only checked against the system CAs when the group's own pairing had no fingerprint.
         if (endpoint.baseUrl().isHttps && owner.fingerprint == null && !http.systemTrusted) {
             throw HubFailure(HubError.CertificateMismatch, retryable = false)
         }
-        return http.health(endpoint, fresh = fresh, expectedHubId = owner.hubId, expectedPin = owner.fingerprint)
+        return http.health(endpoint, fresh = isolatedPool, expectedHubId = owner.hubId, expectedPin = owner.fingerprint)
     }
 
     /** The hub behind a route: id, pin, the credential to send and whether it is that hub's own. */
@@ -1535,7 +1803,7 @@ class OkHttpHubConnection(
     }
 
     companion object {
-        /** How often the connection looks for an answer from a candidate listed above the one in use; configured, not measured. */
+        /** How often a direct connection checks for a better verified route. */
         const val RECHECK_MILLIS = 300_000L
         /** How long the hub has to answer its health check through a tunnel that just came up. */
         const val TUNNEL_PROBE_MILLIS = 10_000L

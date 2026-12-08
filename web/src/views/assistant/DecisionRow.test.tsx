@@ -64,6 +64,7 @@ let listStatus: number;
 let assistantStatus: number;
 let assistantMain: string;
 let refusal: Record<string, unknown> | undefined; // a POST's error body other than the offline one
+let listedTodo: Todo | undefined; // the row GET /todos returns when it differs from the mounted one
 
 async function mount() {
   todo = { id: "decision-task", title: "Demo release", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at,
@@ -87,7 +88,7 @@ async function mount() {
     if (path.includes("/todos") && listStatus !== 200) return new Response("{}", { status: listStatus });
     if (path.endsWith("/assistant") && assistantStatus !== 200) return new Response("{}", { status: assistantStatus });
     const body = path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] }
-      : path.includes("/todos") ? { todos: [todo] }
+      : path.includes("/todos") ? { todos: [listedTodo ?? todo] }
       : path.endsWith("/assistant") ? { machine_id: "new-chat-node", main_machine_id: "main-node", main: assistantMain, conversations: [] }
       : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: needsInput ? "needs_you" : "idle", status: "idle", updated_at: at, ...(turnError ? { turn_error: "Synthetic transient error", turn_error_kind: "transient" } : {}) }] } : {};
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
@@ -127,6 +128,7 @@ beforeEach(() => {
   assistantStatus = 200;
   assistantMain = "main-chat";
   refusal = undefined;
+  listedTodo = undefined;
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -457,6 +459,54 @@ describe("a decision in the Needs you tray", () => {
     expect(optionButtons()).toEqual([]);
   });
 
+  it("reconciles the current row carried by ask_stale instead of showing a retryable failure", async () => {
+    const toast = vi.spyOn(atoms, "toast");
+    await mount();
+    status = 409;
+    const current: Todo = { ...todo, ask: undefined, supervision: { ...todo.supervision!, state: "rework" } };
+    listedTodo = current;
+    refusal = {
+      code: "ask_stale", delivered: "none", error: "Already answered",
+      todo: current,
+    };
+    act(() => optionButtons()[0].click());
+    await act(async () => { await Promise.resolve(); await new Promise((r) => setTimeout(r, 0)); });
+    await vi.waitFor(() => {
+      expect(getState().todos.find((value) => value.id === todo.id)?.ask).toBeUndefined();
+      expect(getState().todos.find((value) => value.id === todo.id)?.supervision?.state).toBe("rework");
+    });
+    expect(posts).toHaveLength(1);
+    expect(toast).not.toHaveBeenCalled();
+    toast.mockRestore();
+  });
+
+  it("retires an expired card on a list refresh before the owner presses it", async () => {
+    await mount();
+    expect(row()).not.toBeNull();
+    listedTodo = { ...todo, ask: undefined, decision_review: undefined,
+      supervision: { ...todo.supervision!, state: "rework" } };
+    await act(async () => { await refreshTodos(); });
+    expect(posts).toEqual([]); // no answer request was needed
+    expect(getState().todos.find((value) => value.id === todo.id)?.ask).toBeUndefined();
+  });
+
+  it("reconciles the to-do list when the tab becomes visible again", async () => {
+    await mount();
+    const todoReads = () => vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+      String(url).includes("/todos") && (init?.method ?? "GET") === "GET").length;
+    const before = todoReads();
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(todoReads()).toBe(before);
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await vi.waitFor(() => expect(todoReads()).toBeGreaterThan(before));
+  });
+
   it("posts a fixed response from the menu", async () => {
     await mount();
     const response = menuRow(t("assistant-decisionrow.not_what_i_asked"));
@@ -521,6 +571,60 @@ describe("a decision in the Needs you tray", () => {
     expect(blocked.textContent).toBe(t("assistant-decisionrow.dialog_open_unnamed"));
     expect(blocked.querySelector("button")).toBeNull();
     expect(row().querySelector("[data-decision-done]")).toBeNull();
+  });
+
+  it("shows a recorded choice while Agent delivery is still pending, without a failure toast", async () => {
+    status = 202;
+    refusal = { ok: true, delivered: "pending" };
+    const toast = vi.spyOn(atoms, "toast");
+    await mount();
+    act(() => optionButtons()[0].click());
+    await flush();
+    expect(posts).toHaveLength(1);
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_pending_delivery"));
+    expect(optionButtons()).toEqual([]);
+    expect(toast).not.toHaveBeenCalled();
+    // The settled row cannot issue a second accept for the same round.
+    act(() => row().querySelector<HTMLButtonElement>("[data-decision-actions] button")?.click());
+    expect(posts).toHaveLength(1);
+    toast.mockRestore();
+  });
+
+  it("says a recorded answer the terminal refused is recorded and not reached, and offers only to send it again", async () => {
+    setAgentOpenMode("page");
+    status = 423;
+    refusal = { code: "dialog_open", delivered: "none", recorded: true, retryable: false, error: "a dialog is open", dialog: "Approaching rate limits", machine_id: "demo", session_id: "worker" };
+    const toast = vi.spyOn(atoms, "toast");
+    await mount();
+    const chosen = decision.options![1].label;
+    act(() => optionButtons()[1].click());
+    await flush();
+    expect(posts).toHaveLength(1);
+    // not settled as delivered or on its way (#25289): the card says what it kept and that it did not reach the Agent
+    expect(row().querySelector("[data-decision-done]")).toBeNull();
+    const kept = row().querySelector("[data-decision-kept]")!;
+    expect(kept.textContent).toContain(t("todos.ask_blocked", { option: chosen }));
+    expect(kept.textContent).toContain("Approaching rate limits");
+    expect(toast).not.toHaveBeenCalled();
+    // only the recorded answer, sent again (#25534): no options and no answer of one's own
+    expect(optionButtons()).toEqual([]);
+    expect(row().querySelector("[data-decision-write]")).toBeNull();
+    const resend = [...kept.querySelectorAll("button")].find((b) => b.textContent === t("todos.ask_resend"))!;
+    act(() => resend.click());
+    await flush();
+    expect(posts).toHaveLength(2);
+    expect(posts[1].body).toEqual({ asked_at: at, option: chosen });
+    toast.mockRestore();
+  });
+
+  it("draws a blocked round as its recorded answer, and hands it to the supervisor on Don't handle", async () => {
+    ask = { ...decision, delivery: "blocked", chosen: decision.options![1].label, card: { card_class: "answer", actions: [{ key: "later" }, { key: "dismiss" }] } };
+    await mount();
+    expect(row().querySelector("[data-decision-kept]")?.textContent).toContain(t("todos.ask_blocked", { option: decision.options![1].label }));
+    expect(optionButtons()).toEqual([]);
+    { const press = aside(1); expect(press.textContent).toContain(t("assistant-task-actions.dismiss_blocked_detail", { option: decision.options![1].label })); await act(async () => press.click()); }
+    await flush();
+    expect(posts).toEqual([{ path: expect.stringContaining(`/todos/decision-task/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`), body: { outcome: "decline" } }]);
   });
 
   it("answers in own words directly inline, keeping an unrelated conversation draft route intact", async () => {
@@ -596,6 +700,22 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[role=alert]")?.textContent).toBe(t("assistant-decisionrow.failed", { error: t("lib-api.computer_offline") }));
     expect(opened()).toBe("/");
     expect(getPanel()).toBeNull();
+  });
+
+  it("says an own-words answer the hub recorded but has not delivered is on its way (#25289)", async () => {
+    await mount();
+    const own = { id: `todo:decision@${at}`, kind: "decision", home: "todo", round: at } as const;
+    await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
+    history.replaceState(null, "", "/todos");
+    refusal = { outcome: "answered", ask: own.id, delivered: "pending", delivery_ref: "todo_a@ref" };
+    openWrite();
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Try again tomorrow.");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_pending_delivery"));
   });
 
   it("uses the projected decision's ask for an in-place reply when there is no originating conversation", async () => {
@@ -1021,4 +1141,16 @@ it("shows every evidence link on a decision row (#22595)", async () => {
   expect([...host.querySelectorAll<HTMLAnchorElement>("a[data-decision-link]")].map(a => a.href)).toEqual([
     "https://example.com/preview", "https://example.com/report",
   ]);
+});
+
+it("shows the lazy Second Opinion entry point only when module.second-opinion is enabled", async () => {
+  ask = decision;
+  await mount();
+  expect(host.querySelector("[data-decision-second-opinion]")).toBeNull();
+
+  act(() => {
+    Object.assign(getState(), { features: ["module.second-opinion"] });
+    root.render(<DecisionRow todo={todo} ask={decision} />);
+  });
+  expect(host.querySelector("[data-decision-second-opinion]")).not.toBeNull();
 });

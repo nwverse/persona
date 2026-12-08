@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +50,15 @@ const (
 	valueTask    = "task:"
 	fieldTask    = "task:"
 	fieldLine    = "line:"
+	fieldSuggest = "suggest:"
+	valueAdd     = "add"
+)
+
+// How the triage stores a suggestion (triage/batch.go): the line that suggests a new task, with its title, and a line
+// that joins it, with the suggesting line's id.
+const (
+	storedSuggest = "suggest:"
+	storedJoins   = "joins:"
 )
 
 // tr is key of the namespace assistant-owner_words in l.
@@ -239,10 +249,40 @@ type decisionRow struct {
 	machine, conversation string
 }
 
-// confirmations are the tasks the triage opened that the owner has not seen, and the lines it left unsure.
+// confirmations are the tasks the triage opened that the owner has not seen, the lines it left unsure, and the new
+// tasks it suggested (each with the lines that join it) that the owner has not settled.
 type confirmations struct {
-	tasks []db.ProgressTask
+	tasks       []db.ProgressTask
+	lines       []db.OwnerUtteranceRow
+	suggestions []suggestion
+}
+
+// suggestion is a new task the triage suggested: the line that suggests it, its title, and every line about it.
+type suggestion struct {
+	line  db.OwnerUtteranceRow
+	title string
 	lines []db.OwnerUtteranceRow
+}
+
+// suggestionsOf groups rows (suggest:… and joins:…) by the suggestion they belong to, oldest first, at most most; a
+// line that joins a suggestion not among rows is left out.
+func suggestionsOf(rows []db.OwnerUtteranceRow, most int) []suggestion {
+	var out []suggestion
+	at := map[string]int{}
+	for _, r := range rows {
+		if title, ok := strings.CutPrefix(r.Triage, storedSuggest); ok {
+			at[strconv.FormatInt(r.ID, 10)] = len(out)
+			out = append(out, suggestion{line: r, title: title, lines: []db.OwnerUtteranceRow{r}})
+		}
+	}
+	for _, r := range rows {
+		if id, ok := strings.CutPrefix(r.Triage, storedJoins); ok {
+			if i, ok := at[id]; ok {
+				out[i].lines = append(out[i].lines, r)
+			}
+		}
+	}
+	return out[max(0, len(out)-most):]
 }
 
 // confirmations reads what waits for the owner to confirm.
@@ -260,6 +300,13 @@ func (p *Progress) confirmations(ctx context.Context, st Store) (confirmations, 
 	c.lines, err = withTimeout(ctx, func(ctx context.Context) ([]db.OwnerUtteranceRow, error) {
 		return st.UnsureOwnerUtterances(ctx, time.Now().Add(-unsureSince), confirmMost)
 	})
+	if err != nil {
+		return c, err
+	}
+	rows, err := withTimeout(ctx, func(ctx context.Context) ([]db.OwnerUtteranceRow, error) {
+		return st.SuggestedOwnerUtterances(ctx, time.Now().Add(-unsureSince), 500)
+	})
+	c.suggestions = suggestionsOf(rows, confirmMost)
 	return c, err
 }
 
@@ -341,7 +388,7 @@ func (p *Progress) view(ctx context.Context, r *run, n *cardNote) (wire.View, ma
 	if r != nil {
 		n.Title = head
 	}
-	v := wire.View{Title: head, Sections: b.sections, Counts: b.counts, NeedsLook: fresh(b.rows, n.Looked)}
+	v := wire.View{Title: head, Sections: b.sections, Counts: b.counts, EntryCount: min(b.entry, 999), NeedsLook: fresh(b.rows, n.Looked)}
 	if len(b.pages) > 0 {
 		v.Pages = b.pages
 	}
@@ -360,6 +407,7 @@ type builder struct {
 	fallback []string
 	offered  map[string]offer
 	counts   []wire.ViewCount
+	entry    int      // what waits for the owner's own hand: the card's entry_count (#25535)
 	rows     []string // the counted rows, by key (mark)
 }
 
@@ -417,9 +465,11 @@ func (b *builder) again(rows []wire.Component) []wire.Component {
 }
 
 // look is how a section of the card is drawn and counted (#23000): its title, its icon in its named color (the same color
-// as its count), its page of more rows, and its count's short label ("" for a section the card does not count).
+// as its count), its page of more rows, its count's short label ("" for a section the card does not count), and whether
+// its count is part of the card's entry_count, what only this card lists for the owner's own hand (#25535).
 type look struct {
 	title, icon, color, page, count string
+	entry                           bool
 }
 
 // The card's sections, in the order drawn: blue is the owner's call (Needs you is blue on every client), orange what got
@@ -427,10 +477,10 @@ type look struct {
 // it asks nothing of the owner, and the main chat's chips count it by another rule (#23240).
 var (
 	lookDecide     = look{title: "progress_section_decide", icon: "bell", color: "blue", page: "more_decide", count: "progress_count_decide"}
-	lookUnanswered = look{title: "progress_section_unanswered", icon: "chat", color: "orange", page: "more_unanswered", count: "progress_count_unanswered"}
+	lookUnanswered = look{title: "progress_section_unanswered", icon: "chat", color: "orange", page: "more_unanswered", count: "progress_count_unanswered", entry: true}
 	lookDone       = look{title: "progress_section_done", icon: "check", color: "green", page: "more_done", count: "progress_count_done"}
 	lookWorking    = look{title: "progress_section_working", icon: "clock", color: "gray", page: "more_working"}
-	lookConfirm    = look{title: "progress_section_confirm", icon: "tag", color: "purple", count: "progress_count_confirm"}
+	lookConfirm    = look{title: "progress_section_confirm", icon: "tag", color: "purple", count: "progress_count_confirm", entry: true}
 )
 
 // section is a section of the card in its look, its icon and title before items.
@@ -443,6 +493,9 @@ func (b *builder) section(key string, lk look, items []wire.Component) wire.Sect
 func (b *builder) count(lk look, n int) {
 	if lk.count != "" && n > 0 {
 		b.counts = append(b.counts, wire.ViewCount{Label: tr(b.l, lk.count), Count: n, Color: lk.color})
+		if lk.entry {
+			b.entry += n
+		}
 	}
 }
 
@@ -588,6 +641,20 @@ func (b *builder) confirm(f cardFacts) {
 		fields = append(fields, wire.Component{Type: "field", Kind: "choice", Name: name, Label: textfmt.Cut(oneLine(t.Title), rowText),
 			Value: valueKeep, Choices: []wire.Choice{{Value: valueKeep, Title: tr(b.l, "progress_keep")}, {Value: valueNotTask, Title: tr(b.l, "progress_not_task")}}})
 		b.offered[name] = offer{Title: title, Open: open, Values: []string{valueKeep, valueNotTask}}
+	}
+	for _, x := range f.confirm.suggestions { // a task only once the owner adds it (#25296)
+		name := fieldSuggest + strconv.FormatInt(x.line.ID, 10)
+		if _, ok := b.settled[name]; ok {
+			continue
+		}
+		link := sessionLink(x.line.MachineID, x.line.SessionID)
+		r := b.row(x.title, tr(b.l, "progress_suggested_line", i18n.Args{"count": len(x.lines)}), link)
+		r.Badge = &wire.Badge{Text: tr(b.l, "progress_suggested_badge"), Color: lookConfirm.color}
+		rows = append(rows, r)
+		fields = append(fields, wire.Component{Type: "field", Kind: "choice", Name: name, Label: textfmt.Cut(oneLine(x.title), rowText),
+			Value: valueSkip, Choices: []wire.Choice{{Value: valueSkip, Title: tr(b.l, "progress_leave")},
+				{Value: valueAdd, Title: tr(b.l, "progress_add_task")}, {Value: valueNotTask, Title: tr(b.l, "progress_not_task")}}})
+		b.offered[name] = offer{Title: x.title, Open: link, Values: []string{valueSkip, valueAdd, valueNotTask}}
 	}
 	open := f.openTasks()
 	for _, line := range f.confirm.lines {

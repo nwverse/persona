@@ -175,6 +175,10 @@ func providerOffers(l StoredLauncher, model string) bool {
 			return true
 		}
 	}
+	if l.GatewayCatalog != nil {
+		return slices.ContainsFunc(l.GatewayCatalog.Models, func(m proto.ProviderModel) bool { return m.ID == model }) ||
+			slices.ContainsFunc(l.Models, func(m proto.ProviderModel) bool { return m.ID == model && m.Manual })
+	}
 	return slices.ContainsFunc(l.Models, func(m proto.ProviderModel) bool { return m.ID == model })
 }
 
@@ -210,7 +214,7 @@ func (s *Component) offeredCandidate(ctx context.Context, own assistantwire.Mode
 		}
 	}
 	for _, l := range providers {
-		if isOwn(l) && len(l.Models) == 0 {
+		if isOwn(l) && len(l.Models) == 0 && l.GatewayCatalog == nil {
 			if c, ok := try(l); ok {
 				return c
 			}
@@ -242,9 +246,12 @@ func (c *Component) pickedCandidate(ctx context.Context, b assistantwire.ModelBi
 	return modelCandidate{model: cmp.Or(b.Model, name), id: b.Provider, problem: Mc(lang.Or(i18n.En), "candidate_provider_gone", i18n.Args{"provider": name})}
 }
 
-func (c *Component) hasRunnableCandidateAfter(purpose string, rest []modelCandidate) bool {
+func (c *Component) hasRunnableCandidateAfter(purpose string, rest []modelCandidate, hasImages bool) bool {
 	for _, next := range rest {
 		if next.problem != "" || !next.config.Configured() || ai.Held(next.config) != nil {
+			continue
+		}
+		if hasImages && (next.config.RunLauncher != "" || next.config.ModelNoImageInput) {
 			continue
 		}
 		nextKey := PurposeHealthKey{Purpose: purpose, Provider: next.id, Model: cmp.Or(next.config.Model, next.model)}
@@ -284,6 +291,11 @@ func (s *Component) runCandidates(ctx context.Context, purpose, who string, c Ch
 			outcome = "not tried"
 			err = &rpc.Error{Code: assistantwire.CodeModelTimeout, Message: "model.complete: no time left for it"}
 		default:
+			if imgErr := s.checkModelImageSupport(callCtx, cand.id, cand.config, c.hasImages); imgErr != nil {
+				outcome = "image input unsupported"
+				err = imgErr
+				break
+			}
 			candModel := cmp.Or(cand.config.Model, cand.model)
 			candKey := PurposeHealthKey{Purpose: purpose, Provider: cand.id, Model: candModel}
 			decision, probeToken := s.purposeHealth.Acquire(candKey)
@@ -296,7 +308,7 @@ func (s *Component) runCandidates(ctx context.Context, purpose, who string, c Ch
 					decision, probeToken = purposeRouteFallback, 0
 				}
 			}
-			if decision == purposeRouteFallback && s.hasRunnableCandidateAfter(purpose, chain[i+1:]) {
+			if decision == purposeRouteFallback && s.hasRunnableCandidateAfter(purpose, chain[i+1:], c.hasImages) {
 				if skippedPrimary.Provider == "" {
 					skippedPrimary = candKey
 				}

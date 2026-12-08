@@ -56,7 +56,7 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	e.s.todos.todos[agedReviewID].Supervision.UpdatedAt = agedSince
 	e.s.todos.mu.Unlock()
 
-	// 2. Task in pending_review for 4h (< 12h custom SLA): stays working, NOT needs_you or review.
+	// 2. Task in pending_review for 4h (< 12h custom SLA): review, as the board files it (#23982), NOT needs_you yet.
 	freshReviewID := e.leaderTask("Fresh pending review", "conv_lead_a")
 	e.worked(freshReviewID)
 	freshSince := now.Add(-4 * time.Hour)
@@ -77,9 +77,7 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	e.s.todos.todos[blockedID].UpdatedAt = idleSince
 	e.s.todos.todos[blockedID].Supervision.UpdatedAt = idleSince
 	e.s.todos.mu.Unlock()
-	if _, err := e.s.AddTodoBlocker(ctx, blockedID, todoBlockerKindPRMerged, "https://github.com/example/upstream/pull/42", ""); err != nil {
-		t.Fatalf("AddTodoBlocker: %v", err)
-	}
+	mustAddTodoBlocker(t, ctx, e.s, blockedID, todoBlockerKindPRMerged, "https://github.com/example/upstream/pull/42", "")
 
 	// 4. Someday task: excluded from open counts in both direction tree and board projection.
 	somedayID := e.leaderTask("Deferred someday task", "conv_lead_a")
@@ -106,8 +104,8 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	if stateByID[agedReviewID] != treeNeedsYou {
 		t.Fatalf("aged pending_review (>12h SLA): want %q, got %q (all=%v)", treeNeedsYou, stateByID[agedReviewID], stateByID)
 	}
-	if stateByID[freshReviewID] != treeWorking {
-		t.Fatalf("fresh pending_review (<12h SLA): want %q, got %q (all=%v)", treeWorking, stateByID[freshReviewID], stateByID)
+	if stateByID[freshReviewID] != treeReview {
+		t.Fatalf("fresh pending_review (<12h SLA): want %q, got %q (all=%v)", treeReview, stateByID[freshReviewID], stateByID)
 	}
 	if stateByID[blockedID] != treeWorking {
 		t.Fatalf("active-blocked idle task must not be marked stuck: want %q, got %q (all=%v)", treeWorking, stateByID[blockedID], stateByID)
@@ -206,9 +204,7 @@ func TestTodosV2ProjectionUnifyLeaderReports(t *testing.T) {
 	e.s.todos.todos[blockedID].UpdatedAt = idleAt
 	e.s.todos.todos[blockedID].Supervision.UpdatedAt = idleAt
 	e.s.todos.mu.Unlock()
-	if _, err := e.s.AddTodoBlocker(ctx, blockedID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/77", ""); err != nil {
-		t.Fatalf("AddTodoBlocker: %v", err)
-	}
+	mustAddTodoBlocker(t, ctx, e.s, blockedID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/77", "")
 
 	got := e.reports(now, true)
 	stuckTodos := map[string]assistantwire.LeaderReportEvent{}
@@ -368,12 +364,12 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 		t.Fatalf("todos_v2=true fresh pending_review (<12h SLA): want %q, got %q", ruleAgentRunning, rule)
 	}
 
-	// Can-wait decision: within 24h SLA -> not owner_decides; past 24h SLA -> owner_decides.
+	// Can-wait decisions are visible before and after their urgency SLA.
 	canWaitFresh := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-6 * time.Hour), ForBriefing: true}}
 	canWaitAged := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-30 * time.Hour), ForBriefing: true}}
 	plainTodo := Todo{ID: "todo_cw", Title: "Can wait task", CreatedAt: now.Add(-40 * time.Hour), UpdatedAt: now.Add(-6 * time.Hour)}
-	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgV2); rule == ruleOwnerDecides {
-		t.Fatalf("todos_v2=true can_wait within 24h SLA must not escalate to %q", ruleOwnerDecides)
+	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
+		t.Fatalf("todos_v2=true can_wait within 24h SLA must be visible as %q", ruleOwnerDecides)
 	}
 	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitAged, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
 		t.Fatalf("todos_v2=true can_wait past 24h SLA: want %q, got %q", ruleOwnerDecides, rule)

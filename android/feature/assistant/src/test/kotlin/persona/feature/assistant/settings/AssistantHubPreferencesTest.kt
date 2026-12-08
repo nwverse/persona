@@ -6,7 +6,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasNoClickAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -14,6 +17,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -111,15 +116,32 @@ class AssistantHubPreferencesTest {
         assertEquals(AutoSupervisionMode.Off, values.getValue("assistant").autoSupervisionMode)
         assertEquals(false, values.getValue("assistant").autoSupervisionMessages)
 
-        // Orchestration policy: Guided (default) -> Model-led
+        // Orchestration policy: three-tier segmented control (Conservative -> Balanced -> Autonomous with JDialog -> one-tap downgrade)
         rule.onNodeWithTag("assistant-orchestration-policy").performScrollTo()
-        rule.onNodeWithText("Guided (default)").assertExists()
-        rule.onNodeWithTag("assistant-orchestration-policy").performClick()
-        rule.waitForIdle()
-        rule.onNodeWithText("Model-led").performClick()
+        rule.onNodeWithText("Conservative").assertExists()
+        rule.onNodeWithText("Balanced").performClick()
         rule.waitForIdle()
         assertEquals(OrchestrationPolicy.ModelLed, values.getValue("assistant").orchestrationPolicy)
-        rule.onNodeWithText("Model-led").assertExists()
+
+        // Escalating to Autonomous opens JDialog; cancelling leaves Balanced unchanged.
+        rule.onNodeWithText("Autonomous").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Enable Full Autonomy?").assertIsDisplayed()
+        rule.onNodeWithText("Cancel").performClick()
+        rule.waitForIdle()
+        assertEquals(OrchestrationPolicy.ModelLed, values.getValue("assistant").orchestrationPolicy)
+
+        // Confirming Autonomous dialog sends confirm_autonomous=true and updates policy.
+        rule.onNodeWithText("Autonomous").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Enable Autonomous").performClick()
+        rule.waitForIdle()
+        assertEquals(OrchestrationPolicy.Autonomous, values.getValue("assistant").orchestrationPolicy)
+
+        // One-tap downgrade back to Conservative requires no dialog.
+        rule.onNodeWithText("Conservative").performClick()
+        rule.waitForIdle()
+        assertEquals(OrchestrationPolicy.Guided, values.getValue("assistant").orchestrationPolicy)
 
         // Follow-up behavior: Queue (default) -> Send immediately
         rule.onNodeWithTag("assistant-follow-up-behavior").performScrollTo()
@@ -180,6 +202,38 @@ class AssistantHubPreferencesTest {
         rule.onNodeWithTag("assistant-follow-up-behavior").assertDoesNotExist()
     }
 
+    @Test fun digestSwitchAndMinutesWriteThroughAndOlderHubHidesThem() {
+        val values = mutableMapOf(
+            "assistant" to AssistantConfig(
+                manager = "assistant", machineId = "server", autoSupervisionMode = AutoSupervisionMode.All,
+                supervisionDigestEnabled = false, supervisionBatchMinutes = 10,
+                supervisionTodoIntervalMinutes = 10, supervisionDedupWindowMinutes = 30,
+            ),
+        )
+        rule.setContent {
+            CompositionLocalProvider(LocalManagerRoster provides roster) {
+                PersonaTheme(reduceMotion = true) {
+                    AssistantSettingsScreen(AssistantSettingsManagerTest.Hub(values), emptyList(), onBack = {})
+                }
+            }
+        }
+        AssistantManagerChoice.choose("hub", null, "assistant")
+        rule.waitForIdle()
+        rule.onNodeWithTag("assistant-supervision-digest").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("assistant-digest-batch").assertDoesNotExist()
+        rule.onNodeWithTag("assistant-supervision-digest").performClick()
+        rule.waitForIdle()
+        assertEquals(true, values.getValue("assistant").supervisionDigestEnabled)
+        rule.onNodeWithTag("assistant-digest-batch").performScrollTo().performClick()
+        rule.waitForIdle()
+        val minutesInput = rule.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("assistant-digest-minutes-input")))
+        minutesInput.performTextClearance()
+        minutesInput.performTextInput("15")
+        rule.onNodeWithTag("assistant-digest-minutes-save").performClick()
+        rule.waitForIdle()
+        assertEquals(15, values.getValue("assistant").supervisionBatchMinutes)
+    }
+
     @Test fun unknownFutureValuesStayVisibleWithoutCoercionAndAllowSwitchingToKnownOptions() {
         val values = mutableMapOf(
             "assistant" to AssistantConfig(
@@ -220,10 +274,7 @@ class AssistantHubPreferencesTest {
 
         rule.onNodeWithTag("assistant-orchestration-policy").performScrollTo()
         rule.onNodeWithText("custom_future").assertExists()
-        rule.onNodeWithTag("assistant-orchestration-policy").performClick()
-        rule.waitForIdle()
-        rule.onNode(hasText("custom_future") and hasNoClickAction()).assertExists()
-        rule.onNodeWithText("Model-led").assertIsEnabled().performClick()
+        rule.onNodeWithText("Balanced").assertIsEnabled().performClick()
         rule.waitForIdle()
         assertEquals(OrchestrationPolicy.ModelLed, values.getValue("assistant").orchestrationPolicy)
     }

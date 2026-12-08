@@ -36,7 +36,7 @@ extension Theme {
         static let someday = "moon.stars.fill"
         /// An agent that only waits on background commands (Waiting in the Background, #6045): the mark in place of its dot.
         static let backgroundWaiting = "clock.fill"
-        /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
+        /// Agents grouped or ordered by their state (the Agents list's By Status grouping and its Priority order).
         static let byState = "circle.grid.2x1"
         /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
         static let fixedOrder = listView
@@ -226,6 +226,8 @@ extension Theme {
         static let resume = run
         static let add = "plus"
         static let send = "arrow.up"
+        /// Jump back from a card reply receipt to the card it answered (`CardReplyNote`).
+        static let goToCard = send
         /// Move up, the up-arrow key: the same arrow as `send`.
         static let up = send
         /// The round send button beside a composer.

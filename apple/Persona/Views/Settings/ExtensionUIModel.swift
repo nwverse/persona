@@ -32,12 +32,12 @@ nonisolated extension ExtensionUIContext {
     /// (`ExtensionTiles.swift`), 10's native graph canvas (`ExtensionGraph.swift`, #9727), 11's 3D scene
     /// (`ExtensionScene.swift`, #12544), 12's interactive map (`ExtensionMap.swift`), 13's code navigate,
     /// and 14's native reactive engine (`cell_strip`, `matrix_grid`, `diagram`, `formula`, `control_bar`, `$expr`).
-    static let pageVersion = 14
+    static let pageVersion = ExtensionSurfaceStreamReducer.uiVersion
 
     /// The UI version the app's cards and sections draw: the same components, with code components read-only and a
     /// graph, 3D scene or map as a still preview which opens full screen. Widgets, the watch and the system extensions
     /// keep `version` (Shared, 3): they draw none of it.
-    static let cardVersion = 14
+    static let cardVersion = ExtensionSurfaceStreamReducer.uiVersion
     #else
     /// Other older surfaces keep the version they can actually draw.
     static let pageVersion = 8
@@ -334,6 +334,7 @@ extension APIClient {
     /// How deep in its navigation stack the page is (the first is 1): no push past `maxDepth`.
     let depth: Int
     private(set) var view: ExtensionView?
+    private(set) var v14Runtime: ExtensionV14Runtime?
     private(set) var loading = false
     private(set) var error: String?
     /// The hub's status when the last draw failed (403, 404, 502…); nil when it did not fail or never got an answer.
@@ -529,6 +530,12 @@ extension APIClient {
 
     /// Keep the public controller protocol entry point unchanged; only native navigation can supersede an HTTP action.
     private func perform(_ action: ExtensionAction, with chosen: [String: String], navigation: Bool) async -> Outcome {
+        if let set = action.set {
+            guard action.confirm?.isEmpty != false, action.submit != true,
+                  action.reply == nil, action.open == nil, action.push == nil, action.pop != true,
+                  v14Runtime?.applySet(set) == true else { return Outcome(cancelled: true) }
+            return Outcome()
+        }
         if let target = action.open, !target.isEmpty, stream == nil || stream?.supported == false {
             return openActionOutcome(target)
         }
@@ -806,7 +813,7 @@ extension APIClient {
         for i in v.sections.indices {
             v.sections[i].items = v.sections[i].items.map { c in c.key.flatMap { byKey[$0] } ?? c }
         }
-        ExtensionMotion.redraw(from: view, to: v) { view = v }
+        redraw(v)
     }
 
     // MARK: Pictures (UI version 6)
@@ -919,9 +926,22 @@ extension APIClient {
         show(v, keeping: values)
     }
 
+    private func redraw(_ next: ExtensionView) {
+        ExtensionMotion.redraw(from: view, to: next) {
+            if next.model == nil {
+                v14Runtime = nil
+            } else if let v14Runtime {
+                v14Runtime.reconcile(with: next, resetModel: view?.model != next.model)
+            } else {
+                v14Runtime = ExtensionV14Runtime(view: next)
+            }
+            view = next
+        }
+    }
+
     private func show(_ v: ExtensionView?, keeping typed: [String: String] = [:], searched: Bool = false) {
         guard let v = v.map(keepingLoaded) else { return }
-        ExtensionMotion.redraw(from: view, to: v) { view = v }
+        redraw(v)
         fileLines = fileLines.filter { key, lines in v.sections.flatMap(\.items).contains { item in
             guard item.key == key else { return false }
             switch item { case .code(let code): return code.path == lines.path; case .diff(let diff): return diff.path == lines.path; default: return false }
@@ -965,10 +985,11 @@ extension APIClient {
 
     static func isUnsupported(_ e: APIError) -> Bool { e.status == 404 && e.code == "unsupported" }
 
-    /// What a control's `open_url` may open: an https page; the settings of the extension it is from (`owner`,
+    /// What a control's `open_url` may open: an https page; this device's connector settings; the extension's own settings (`owner`,
     /// `ExtensionSettingsLink`), never another's; on an inbox item's page (`item`), also that item's own source
     /// (`InboxSourceLink`), never another item's.
     static func opens(_ url: URL, item: String?, owner: String? = nil, raw: String? = nil) -> Bool {
+        if PhoneConnectorSettingsLink.matches(raw ?? url.absoluteString) { return true }
         if url.scheme?.lowercased() == "https" { return url.host()?.isEmpty == false && url.user == nil && url.password == nil }
         // The hub has already matched both fields to this extension's enabled quick prompt.
         if owner?.isEmpty == false, url.host()?.lowercased() == "compose",

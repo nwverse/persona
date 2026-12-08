@@ -1,5 +1,17 @@
 # Lessons: web UI and interactions
 
+## Keep a scroll position while scrolling, not on the way out (#25359)
+
+A view that saves where it was scrolled in an effect's cleanup reads a detached element: React runs passive cleanups
+after the DOM is gone, so `scrollTop` is 0 and the saved place is the top. Record the position as the user scrolls
+(rAF-throttled, `useKeepScroll` in `views/session/files/FileView.tsx`) and only write the last one on the way out. Rendered
+Markdown with `content-visibility: auto` changes its block heights as they come into view, so keep its place as a block
+and an offset into it, never as a pixel `scrollTop`.
+
+State moved from React into the panel descriptor (`lib/panel.ts`) so it comes back with the panel: an outside open
+(the chat opening the same edit again) replaces the descriptor without it. Keep it in React too and mirror it into the
+descriptor (the Changes panel's scope), or the outside open silently resets what the user chose.
+
 ## Clamp Markdown to whole lines, never to a height in `lh` (#23466)
 
 A relayed message folded its Markdown body with `max-height: 3lh`. A paragraph's margin pushed the third line across
@@ -288,6 +300,13 @@ with Vite's `normalizePath` before comparing allowlisted module IDs or removing 
 Keep the isolation rules strict: verify the actual public viewer build on Windows, its relative graph paths, and
 the rejection of an injected module outside the allowed graph.
 
+The Vite 8 chunk plan repeated it (#25293): `vite.config.ts` `src()` gave `web/src/chunk-groups.ts` backslash roots,
+so on Windows App's group matched nothing and the idle pages' groups took App's code. Only the Windows desktop build
+saw it: the palette, the extension chart and Files find on the first screen (en 534 KB against 446 KB elsewhere), which
+startup-preload reported as unlisted first-screen keys. Listing those namespaces (#25235) hid the symptom. A plan root
+the graph does not hold now stops the build. When a Windows-only build reports first-screen keys that macOS and Linux
+builds do not, compare the module ids before adding keys: simulate by making `src()` return backslashes.
+
 ## Translate the full item, not the page's preview (#8650)
 
 A hub-paged answer's `text` is only a prefix until `useFullText` loads its full item. Passing that prefix to a
@@ -349,6 +368,18 @@ list said "loaded" while the complete list was still on its way or had failed (`
 the first pages (`sessionSummaries`) is not a computer's count either while the list has more pages. Check with
 `MOCK_SESSIONS_LIST=1` and without it, with the default roster (several assistants) and `MOCK_MANAGERS=1`, and with
 `GET /api/v1/sessions` answering 500 in the browser.
+
+## A name the web gives a session row does not reach the paged list's groups (#24421)
+
+The web names a computer's home space My terminals from `space_role: "home"` on a session row (`lib/space-name.ts`),
+and every list built from rows followed it. The paged Agents list's By space is not built from rows: its groups are the
+hub's catalog, which the hub names from the first row's `space_name` and which carries no role, so on every current hub
+that group read the node's label (`Persona ~/`) while the tests, all on the complete list, passed. Wherever the web
+derives a name or a rule from a row's fields, check the paged path's groups too (`catalogGroups`, `countGroups`,
+`heldGroupForSession`) and test it with a hello that has `sessions_list`, `sessions_agents_only` and
+`sessions_catalog` (in the browser: the mock with `MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1` and
+its pins cleared, or the sidebar stays on the complete list). Where the catalog lacks the fact, learn it from the rows
+and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which group can still show the hub's name.
 
 ## A date field's change fires per typed segment; a list hidden under a narrow detail drops the focus (web audit, 2026-11-14)
 
@@ -796,6 +827,7 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 
 - A flex child with `overflow-hidden` has a `min-height:auto` of 0, so flex squeezes it below its content when the box above the input is full. The card's footer (the answer buttons) then sits below the fold, and a receipt can be squeezed to a fraction of its content. Give every card in that box `shrink-0`, not only the one that was reported (`Card`, `AnsweredCard`, `DelegatedCard`).
 - An `overflow-hidden` ancestor is the scroll container a sticky footer sticks to; clip with `overflow-clip` instead (`scripts/ci/web_token_ratchet.py` refuses both in one class list). The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
+- The same holds for a box's own child: a code block that hid its overflow for its rounded corners (`.prose-j .code-block` in `styles.css`) was the scroll container of its sticky title bar, so the bar never left the block's top while a long block scrolled (#25133). `overflow: clip` keeps the corners; a sticky child with an opaque fill (`background: inherit` from the block) keeps the code from showing through it.
 - jsdom has no layout; check it in a browser with `scripts/test/web_card_actions_e2e.py`, which asserts the button row's box is inside the viewport and the dock's visible area.
 - The assistant's Pending tray is itself the scroller, so cards inside it must not open a second scroll box (`PendingCards narrow`): the sticky answer row then sticks to the inner box and sits below the tray's fold. The action bar holding the tray also has to `shrink` with the dock (`min-h-0`), or on a short window it stands taller than the dock and the card's answer row ends up under the composer (#3083). Check with `web/e2e/ask-card-dock.mjs`.
 
@@ -833,6 +865,25 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 ## A cancelled frame must clear its pending marker (#2060)
 
 - An animation-frame ref used as a coalescing guard must be reset to zero whenever cleanup cancels it, including the final unmount cleanup. React StrictMode replays initial effects: a cancelled nonzero marker can then prevent every later scroll, resize and transcript change from scheduling another measurement. Test the empty-to-loaded transition under StrictMode, and exercise the actual browser; non-StrictMode component tests can miss a navigator that never appears.
+
+## A "still mounted" ref is set on mount, not only cleared (#24423)
+
+- `const alive = useRef(true)` with `useEffect(() => () => { alive.current = false }, [])` breaks under StrictMode in
+  development: React mounts, runs the cleanup, and mounts again, so the ref stays false and every `if (!alive.current)
+  return` after an `await` drops the work. Put in terminal's button spun forever in the dev server (and so in every
+  Playwright run against vite) while its component tests, rendered without StrictMode, passed. Set the ref in the same
+  effect (`alive.current = true; return () => { alive.current = false }`), and render the component under `<StrictMode>`
+  in at least one test that awaits something before it acts.
+
+## A hand-over to another page keeps its own deadline (#24423)
+
+- Put in terminal leaves a command in memory for the Terminal page and navigates there. Its first fallback ("copy it
+  after 15 s") ran in the receiving page and started only once that page showed the command's terminal; a page that
+  never got there (the shell closed on another device, so the page showed another; the computer offline; the user
+  leaving) dropped the command after a minute without a word. The sender now starts the deadline when it hands over
+  (`lib/pending-paste.ts`), so it fires wherever the user is, and the receiver gives up at once when what it shows for
+  the address is final and is not that terminal (`missedBecause`). Test the hand-over with the receiver never mounted and
+  with the address's target gone.
 
 ## Hover ownership is not an idle-fade timer (#2168)
 
@@ -1491,7 +1542,7 @@ A narrow shell can unmount its sidebar list and mount the same list in the Agent
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
 - Keep the cached main reference outside the authoritative assistant store. The hub can change or remove it; apply `/assistant` independently of slow sidebar reads, discard superseded references, and remount the chat when its machine changes even if its session id stays the same.
 - Persist a separate latest-page snapshot. Saving the entire displayed transcript after pagination or fold expansion silently turns a first-screen cache into a history archive. Keep retries from resetting the visible cached items; reconcile matching ids, transcript rewrites, and pushes that arrived while HTTP was pending explicitly. Deleting a superseded cache alone does not fence a pending writer: check the current main conversation and manager immediately before every write, and invalidate rewritten transcript requests before React cleanup.
-- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. Let the mock socket hello through so the app still initiates its startup requests.
+- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. The `/assistant` and `/todos` startup reads begin while the socket connects (#24675). Let the mock socket deliver `hello` to trigger the remaining startup reads (`/sessions`, `/interactions`, and `/machines`) and allow the `loaded` gate to open.
 
 ## Third-party license list in the web build (#5840)
 
@@ -1946,7 +1997,7 @@ the new visit's reads for the same resource.
 
 ## Measure a fading-in block by layout, not by its box on screen (#23000)
 
-The open pinned card (`views/chat/PinnedCard.tsx`) ends its height at the bottom of one of its blocks, so no row is cut in
+The open pinned card (`views/chat/PinnedCard.tsx`, removed in #25535 when the summary moved into the capsule row) ended its height at the bottom of one of its blocks, so no row is cut in
 half. Measured with `getBoundingClientRect`, the blocks read about 5 px off while the sections' 280 ms fade-up transform
 ran, and the card stopped through the wrong row. Sum `offsetTop` up the `offsetParent` chain to the scroller (make it
 `relative`) instead: layout alone, which neither a transform nor the scroller's own scrolling moves. Colored words on
@@ -1969,3 +2020,17 @@ A transcript page can drop both the version group and its anchor while a histori
 selected group and the visible prefix at the time of the click. Commit the new snapshot when it arrives, and suppress
 live reply previews from the moment history opens. Version counts come from hub metadata even when the active
 message is outside the loaded page.
+
+## A Playwright click on a touch page turns it into a mouse page (#24422)
+
+`locator.click()` in a context with `hasTouch` still sends mouse pointer events (`pointerType: "mouse"`). The page takes
+the first one as a mouse plugged in (`lib/viewport.ts` `useFinePointer`, its one-time mouse promotion) and switches to
+its fine-pointer layout halfway through the test: on the Terminal page the bar under the terminal moved into the header,
+the key bar stopped being the way to saved commands, and a tap on the open tab no longer opened its menu, so the phone
+run tested the desktop. A touch run uses `locator.tap()` for every press, and a long press goes through CDP
+(`Input.dispatchTouchEvent` `touchStart`, wait for the menu, `touchEnd`), since Playwright has no touch hold
+(`web/e2e/shell-tabs.mjs`). A failed hub request whose code is `internal` is shown with the hub's generic words, not the
+node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rename"), not the node's text. A touch
+target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
+box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
+`reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.

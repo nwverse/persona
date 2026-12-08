@@ -13,9 +13,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
@@ -50,6 +52,8 @@ import persona.core.contracts.MachinesEvent
 import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.contracts.SessionReviewRequest
+import persona.core.contracts.SessionReviewStateResponse
 import persona.core.contracts.SessionsEvent
 import persona.core.contracts.TerminalEvent
 import persona.core.contracts.Todo
@@ -62,13 +66,18 @@ import persona.core.contracts.api.ComposerOperationException
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubExtension
+import persona.core.contracts.api.PairingStage
+import persona.core.contracts.api.SshHostKey
+import persona.core.contracts.api.TunnelException
 import persona.core.contracts.api.ItemsErrorKind
 import persona.core.contracts.api.ItemsQuery
 import persona.core.contracts.api.hubCodedFailure
+import persona.core.contracts.api.InboxFolded
 import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.MessageTransportResult
 import persona.core.contracts.api.ResolveOutcome
+import persona.core.contracts.api.ReviewApi
 import persona.core.contracts.api.TerminalSize
 import persona.core.contracts.api.UsageDay
 import persona.core.demo.DemoHub
@@ -79,6 +88,7 @@ import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerContext
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.OutboundSenderRules
+import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.hub.HttpAgentCreationService
 import persona.core.hub.HttpAgentOperations
 import persona.core.hub.HttpAssistantManagement
@@ -87,6 +97,7 @@ import persona.core.hub.HttpExtensionManagement
 import persona.core.hub.HttpInboxAssistantTransport
 import persona.core.hub.HttpMachineMetricsApi
 import persona.core.hub.HttpMessageTransport
+import persona.core.hub.HttpReviewApi
 import persona.core.hub.HttpTasksApi
 import persona.core.hub.HubChatTransport
 import persona.core.hub.HubConnectionConfig
@@ -121,6 +132,9 @@ import persona.spacepro.photo.SendGate
 import persona.spacepro.platform.LaunchActivity
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.remote.ScreenPhase
+import persona.spacepro.tunnel.SpaceProSshTunnel
+import persona.spacepro.tunnel.SpaceProTunnelStore
+import persona.spacepro.tunnel.SshTunnelForm
 import persona.spacepro.ui.SpatialDictationHold
 import persona.spacepro.voice.HubDictationConfig
 import persona.spacepro.voice.ImeVoiceTriggerOutcome
@@ -166,6 +180,9 @@ class SpatialAppController(
     @Volatile private var activeTerminalTransport: HubTerminalTransport? = null
     private var activeInboxTransport: HttpInboxAssistantTransport? = null
     private var activeTasksApi: HttpTasksApi? = null
+    @Volatile private var activeReviewApi: ReviewApi? = null
+    /** Injectable override for deterministic unit tests of SpacePro independent session reviews. */
+    internal var reviewApiOverride: ReviewApi? = null
     private var activeExtensionManagement: HttpExtensionManagement? = null
     @Volatile private var activeHubScope: HubScope? = null
     private var activeHubId: String? = null
@@ -183,9 +200,19 @@ class SpatialAppController(
     private var noticeCollectorJob: Job? = null
     private var connectionStateJob: Job? = null
     private var routeStateJob: Job? = null
+    private var featureStateJob: Job? = null
+    private var tunnelStatusJob: Job? = null
+    private val reviewLoadSeq = mutableMapOf<SessionKey, Long>()
+    private val reviewLoadJobs = mutableMapOf<SessionKey, Job>()
+    private val reviewStartingKeys = mutableSetOf<SessionKey>()
+    private val resolvingInteractionCounts = mutableMapOf<String, Int>()
     private val terminalGridsLock = Any()
     private val hubStorageLock = Any()
     private val pairing = PairingJobs(hubStorageLock)
+    /** The headset's SSH tunnel: its route and device key, and the tunnels pairing and the live connection go through. */
+    private val sshTunnel = SpaceProSshTunnel().also { tunnel -> tunnel.onRouteChanged = { applySshRoute() } }
+    /** Settings › Connection › SSH tunnel, with the tunnel's status. */
+    val sshTunnelView: Flow<SshTunnelForm> get() = sshTunnel.view
     // Monotonic hub-lifecycle generation guarded by hubStorageLock (lock order: hubStorageLock -> terminalGridsLock).
     private var lifecycleGen: Long = 0L
     // Monotonic approval-receipt sequence guarded by hubStorageLock so out-of-order resolves never clobber newer receipts.
@@ -392,6 +419,7 @@ class SpatialAppController(
         }
         val captures = File(app.cacheDir, PhotoCaptureActivity.CAPTURE_DIRECTORY)
         scope.launch(Dispatchers.IO) { sweepPhotoCaptures(captures) }
+        sshTunnel.attach(SpaceProTunnelStore(app))
         val restored = restoreSavedHubIfPresent(app)
         if (!restored) {
             probeLocalMacHub()
@@ -1505,84 +1533,138 @@ class SpatialAppController(
         attempt: Job,
         isAutoPair: Boolean,
     ) {
-        val addresses = listOf(parsed.url) + parsed.alternates
         val isLoopbackInitiated = PairingInputParser.isLoopbackPairing(parsed)
-        var client: HubPairingClient? = null
-        try {
-            client = HubPairingClient(
-                expectedHubId = parsed.hubId,
-                fingerprint = parsed.fingerprint,
-                addresses = addresses,
-                version = BuildConfig.VERSION_NAME,
-                systemOrigins = parsed.systemOrigins,
+        val paired = pairThroughWay(parsed, attempt)
+        val activation = pairing.whileCurrent(attempt) {
+            val allowedUrls = pairedHubUrls(paired, SecureHubStore.load(context), isLoopbackInitiated)
+            if (allowedUrls.isEmpty()) {
+                _state.update {
+                    it.copy(
+                        autoPairingInProgress = false,
+                        pairingStatus = PairingStatus.Failed("invalid_hub_endpoint"),
+                    )
+                }
+                return@whileCurrent null
+            }
+            val primaryAddress = allowedUrls.first()
+            val filteredCandidates = allowedUrls.drop(1)
+            val persisted = persistPairedHub(
+                context = context,
+                hubId = paired.hubId,
+                address = primaryAddress,
+                token = paired.token,
+                fingerprint = paired.fingerprint,
+                deviceId = paired.deviceId,
+                candidates = filteredCandidates,
+                systemOrigins = paired.systemOrigins,
             )
-            val paired = client.pair(
-                token = parsed.token,
-                deviceName = "PICO Space Pro",
-                deviceId = parsed.deviceId,
-            ) { progress ->
-                pairing.whileCurrent(attempt) {
-                    _state.update { it.copy(pairingStatus = PairingStatus.Connecting(progress.stage.name)) }
+            if (!persisted) {
+                _state.update {
+                    it.copy(
+                        autoPairingInProgress = false,
+                        pairingStatus = PairingStatus.Failed("secure_storage_unavailable"),
+                    )
                 }
+                return@whileCurrent null
             }
-            val activation = pairing.whileCurrent(attempt) {
-                val allowedUrls = pairedHubUrls(paired, SecureHubStore.load(context), isLoopbackInitiated)
-                if (allowedUrls.isEmpty()) {
-                    _state.update {
-                        it.copy(
-                            autoPairingInProgress = false,
-                            pairingStatus = PairingStatus.Failed("invalid_hub_endpoint"),
-                        )
-                    }
-                    return@whileCurrent null
-                }
-                val primaryAddress = allowedUrls.first()
-                val filteredCandidates = allowedUrls.drop(1)
-                val persisted = persistPairedHub(
-                    context = context,
-                    hubId = paired.hubId,
-                    address = primaryAddress,
-                    token = paired.token,
-                    fingerprint = paired.fingerprint,
-                    deviceId = paired.deviceId,
-                    candidates = filteredCandidates,
-                    systemOrigins = paired.systemOrigins,
-                )
-                if (!persisted) {
-                    _state.update {
-                        it.copy(
-                            autoPairingInProgress = false,
-                            pairingStatus = PairingStatus.Failed("secure_storage_unavailable"),
-                        )
-                    }
-                    return@whileCurrent null
-                }
-                connectLiveHubLocked(
-                    hubId = paired.hubId,
-                    address = primaryAddress,
-                    token = paired.token,
-                    fingerprint = paired.fingerprint,
-                    deviceId = paired.deviceId,
-                    candidates = filteredCandidates,
-                    systemOrigins = paired.systemOrigins,
-                    landOnAssistant = isAutoPair,
-                )
-            } ?: return
-            cancelVoiceListening()
-            activation.previousResources.first?.close()
-            activation.previousResources.second?.close()
-            if (isCurrentLiveConnection(activation.generation, activation.connection)) {
-                activation.connection.reconnect()
-            }
-        } finally {
-            client?.close()
+            connectLiveHubLocked(
+                hubId = paired.hubId,
+                address = primaryAddress,
+                token = paired.token,
+                fingerprint = paired.fingerprint,
+                deviceId = paired.deviceId,
+                candidates = filteredCandidates,
+                systemOrigins = paired.systemOrigins,
+                landOnAssistant = isAutoPair,
+            )
+        } ?: return
+        cancelVoiceListening()
+        activation.previousResources.first?.close()
+        activation.previousResources.second?.close()
+        if (isCurrentLiveConnection(activation.generation, activation.connection)) {
+            activation.connection.reconnect()
         }
+    }
+
+    /** Pairs at the link's addresses, or through the SSH tunnel when they do not answer ([SpaceProSshTunnel.pair]). */
+    private suspend fun pairThroughWay(parsed: ParsedPairingInput, attempt: Job): PairedHub = sshTunnel.pair(
+        addresses = listOf(parsed.url) + parsed.alternates,
+        loopbackLink = PairingInputParser.isLoopbackPairing(parsed),
+        onTunnel = {
+            pairing.whileCurrent(attempt) {
+                _state.update { it.copy(pairingStatus = PairingStatus.Connecting(SSH_TUNNEL_STAGE)) }
+            }
+        },
+    ) { addresses, onStage -> redeemPairing(parsed, addresses, attempt, onStage) }
+
+    private suspend fun redeemPairing(
+        parsed: ParsedPairingInput,
+        addresses: List<String>,
+        attempt: Job,
+        onStage: (PairingStage) -> Unit,
+    ): PairedHub = HubPairingClient(
+        expectedHubId = parsed.hubId,
+        fingerprint = parsed.fingerprint,
+        addresses = addresses,
+        version = BuildConfig.VERSION_NAME,
+        systemOrigins = parsed.systemOrigins,
+    ).use { client ->
+        client.pair(
+            token = parsed.token,
+            deviceName = SpaceProSshTunnel.DEVICE_NAME,
+            deviceId = parsed.deviceId,
+        ) { progress ->
+            onStage(progress.stage)
+            pairing.whileCurrent(attempt) {
+                _state.update { it.copy(pairingStatus = PairingStatus.Connecting(progress.stage.name)) }
+            }
+        }
+    }
+
+    fun loadSshKey() {
+        scope.launch { sshTunnel.loadKey() }
+    }
+
+    fun editSshTunnel(
+        host: String? = null,
+        port: String? = null,
+        user: String? = null,
+        targetHost: String? = null,
+        targetPort: String? = null,
+    ) = sshTunnel.edit(host, port, user, targetHost, targetPort)
+
+    fun setSshAlways(on: Boolean) {
+        scope.launch { val _ = sshTunnel.setAlways(on) }
+    }
+
+    /** [trust]: the server key the user confirmed after the first test showed it. */
+    fun testAndSaveSshTunnel(trust: SshHostKey? = null) {
+        scope.launch { val _ = sshTunnel.testAndSave(trust) }
+    }
+
+    fun dismissSshQuestion() = sshTunnel.dismissQuestion()
+
+    fun deleteSshTunnel() {
+        scope.launch { val _ = sshTunnel.delete() }
+    }
+
+    /** A saved, switched or removed route reaches the live connection, which picks its way again when that may change. */
+    private fun applySshRoute() {
+        val (connection, tunnels) = synchronized(hubStorageLock) {
+            val connection = activeLiveConnection ?: return
+            val hubId = activeHubId ?: return
+            val address = activeHubUrl ?: return
+            connection to sshTunnel.tunnelsFor(hubId, address)
+        }
+        connection.updateTunnels(tunnels)
     }
 
     fun disconnectHub(context: Context) {
         val app = context.applicationContext
         appContext = app
+        var previousHubId: String? = null
         val previousResources = synchronized(hubStorageLock) {
+            previousHubId = activeHubId
             val resources = teardownActiveHubLocked(cancelPairing = true)
             clearPersistedHub(app)
             _state.update {
@@ -1599,6 +1681,8 @@ class SpatialAppController(
         cancelVoiceListening()
         previousResources.first?.close()
         previousResources.second?.close()
+        // Unpaired: its tunnel is not started early next time, and its last failure goes.
+        previousHubId?.let { sshTunnel.ways.close(it) }
         probeLocalMacHub()
     }
 
@@ -1994,8 +2078,148 @@ class SpatialAppController(
             itemsAutoRetryJobs.values.forEach { it.cancel() }
             itemsAutoRetryJobs.clear()
             itemsAutoRetryAttempts.clear()
+            resolvingInteractionCounts.clear()
         }
-        _state.update { it.copy(workspaceMode = workspaceMode, sessions = sessions) }
+        _state.update { it.copy(workspaceMode = workspaceMode, sessions = sessions, resolvingInteractionIds = emptySet()) }
+    }
+
+    fun toggleSessionReviewPicker(sessionKey: SessionKey) {
+        val currentlyOpen = _state.value.sessionReviews[sessionKey]?.pickerOpen == true
+        if (currentlyOpen) {
+            closeSessionReviewPicker(sessionKey)
+        } else {
+            openSessionReviewPicker(sessionKey)
+        }
+    }
+
+    fun openSessionReviewPicker(sessionKey: SessionKey) {
+        _state.update { current ->
+            val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
+            current.copy(sessionReviews = current.sessionReviews + (sessionKey to existing.copy(pickerOpen = true)))
+        }
+        refreshSessionReview(sessionKey)
+    }
+
+    fun closeSessionReviewPicker(sessionKey: SessionKey) {
+        _state.update { current ->
+            val existing = current.sessionReviews[sessionKey] ?: return@update current
+            current.copy(sessionReviews = current.sessionReviews + (sessionKey to existing.copy(pickerOpen = false)))
+        }
+    }
+
+    /** Refreshes `GET /api/v1/sessions/{mid}/{sid}/review` strictly scoped to [sessionKey], clearing any prior error. */
+    fun refreshSessionReview(sessionKey: SessionKey) {
+        val api: ReviewApi
+        val activeScope: CoroutineScope
+        val expectedGen: Long
+        val seq: Long
+        synchronized(hubStorageLock) {
+            api = reviewApiOverride ?: activeReviewApi ?: return
+            activeScope = hubCoroutineScope ?: scope
+            expectedGen = lifecycleGen
+            reviewLoadJobs[sessionKey]?.cancel()
+            seq = (reviewLoadSeq[sessionKey] ?: 0L) + 1L
+            reviewLoadSeq[sessionKey] = seq
+        }
+        _state.update { current ->
+            val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
+            current.copy(
+                sessionReviews = current.sessionReviews + (
+                    sessionKey to existing.copy(loading = true, error = null)
+                    ),
+            )
+        }
+        val launched = activeScope.launch {
+            val outcome = runCatching { api.getSessionReviewState(sessionKey.machineId, sessionKey.sessionId) }
+            val err = outcome.exceptionOrNull()
+            if (err is CancellationException) throw err
+            synchronized(hubStorageLock) {
+                if (lifecycleGen != expectedGen || reviewLoadSeq[sessionKey] != seq) return@launch
+                reviewLoadJobs.remove(sessionKey)
+                _state.update { current ->
+                    val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
+                    val next = if (outcome.isSuccess) {
+                        existing.copy(status = outcome.getOrThrow(), loading = false, error = null)
+                    } else {
+                        existing.copy(
+                            loading = false,
+                            error = formatUserFacingError(err!!, current.selectedLanguageTag),
+                        )
+                    }
+                    current.copy(sessionReviews = current.sessionReviews + (sessionKey to next))
+                }
+            }
+        }
+        synchronized(hubStorageLock) {
+            if (lifecycleGen == expectedGen && reviewLoadSeq[sessionKey] == seq) {
+                reviewLoadJobs[sessionKey] = launched
+            } else {
+                launched.cancel()
+            }
+        }
+    }
+
+    /** Starts an independent review strictly scoped to [sessionKey], never polluting another session's `running` state. */
+    fun startSessionReview(sessionKey: SessionKey, request: SessionReviewRequest = SessionReviewRequest()) {
+        val api: ReviewApi
+        val activeScope: CoroutineScope
+        val expectedGen: Long
+        synchronized(hubStorageLock) {
+            api = reviewApiOverride ?: activeReviewApi ?: return
+            if (!reviewStartingKeys.add(sessionKey)) return
+            activeScope = hubCoroutineScope ?: scope
+            expectedGen = lifecycleGen
+            reviewLoadJobs.remove(sessionKey)?.cancel()
+            reviewLoadSeq[sessionKey] = (reviewLoadSeq[sessionKey] ?: 0L) + 1L
+        }
+        _state.update { current ->
+            val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
+            current.copy(
+                sessionReviews = current.sessionReviews + (
+                    sessionKey to existing.copy(loading = false, starting = true, error = null, pickerOpen = false)
+                    ),
+            )
+        }
+        activeScope.launch {
+            val outcome = runCatching { api.startSessionReview(sessionKey.machineId, sessionKey.sessionId, request) }
+            val err = outcome.exceptionOrNull()
+            if (err is CancellationException) {
+                synchronized(hubStorageLock) { reviewStartingKeys.remove(sessionKey) }
+                throw err
+            }
+            synchronized(hubStorageLock) {
+                reviewStartingKeys.remove(sessionKey)
+                if (lifecycleGen != expectedGen) return@launch
+                if (outcome.isSuccess) {
+                    reviewLoadJobs.remove(sessionKey)?.cancel()
+                    reviewLoadSeq[sessionKey] = (reviewLoadSeq[sessionKey] ?: 0L) + 1L
+                }
+                _state.update { current ->
+                    val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
+                    if (outcome.isSuccess) {
+                        val started = outcome.getOrThrow()
+                        val updatedStatus = (existing.status ?: SessionReviewStateResponse(hasChanges = true)).copy(
+                            running = started.running || true,
+                            startedAt = started.startedAt ?: existing.status?.startedAt,
+                            hasChanges = existing.status?.hasChanges ?: true,
+                        )
+                        current.copy(
+                            sessionReviews = current.sessionReviews + (
+                                sessionKey to existing.copy(status = updatedStatus, loading = false, starting = false, error = null)
+                                ),
+                        )
+                    } else {
+                        val message = formatUserFacingError(err!!, current.selectedLanguageTag)
+                        current.copy(
+                            sessionReviews = current.sessionReviews + (
+                                sessionKey to existing.copy(starting = false, error = message)
+                                ),
+                            bannerNotice = message,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun resolveInteraction(
@@ -2009,52 +2233,69 @@ class SpatialAppController(
         )
         val built = AnswerBuilder.build(interaction, action, draft, context)
         val resolution = built.resolution ?: return
+        val resolveKey = SessionReviewPresentation.occurrenceKey(interaction)
         val hubGen: Long
         val receiptSeq: Long
         val transport: ChatTransport
         val hubScope: HubScope
         val activeScope: CoroutineScope
         synchronized(hubStorageLock) {
+            if (interaction.isSessionReview && resolveKey in resolvingInteractionCounts) return
             transport = activeChatTransport ?: return
             hubScope = activeHubScope ?: return
             activeScope = hubCoroutineScope ?: scope
             hubGen = lifecycleGen
             receiptSeq = ++nextResolveReceiptSeq
+            resolvingInteractionCounts[resolveKey] = (resolvingInteractionCounts[resolveKey] ?: 0) + 1
+            val snapshot = resolvingInteractionCounts.keys.toSet()
+            _state.update { it.copy(resolvingInteractionIds = snapshot) }
         }
         activeScope.launch {
-            runCatching {
-                transport.resolveOccurrence(interaction, resolution)
-            }.onSuccess { outcome ->
-                if (outcome.queued) return@onSuccess
-                val receipt = buildApprovalReceipt(interaction, resolution, outcome)
-                if (receipt != null) {
-                    synchronized(hubStorageLock) {
-                        if (lifecycleGen == hubGen && activeHubScope === hubScope && receiptSeq >= appliedResolveReceiptSeq) {
-                            appliedResolveReceiptSeq = receiptSeq
-                            _state.update { it.copy(bannerNotice = null, approvalReceipt = receipt) }
+            try {
+                val outcome = transport.resolveOccurrence(interaction, resolution)
+                if (!outcome.queued) {
+                    val receipt = buildApprovalReceipt(interaction, resolution, outcome)
+                    if (receipt != null) {
+                        synchronized(hubStorageLock) {
+                            if (lifecycleGen == hubGen && activeHubScope === hubScope && receiptSeq >= appliedResolveReceiptSeq) {
+                                appliedResolveReceiptSeq = receiptSeq
+                                _state.update { it.copy(bannerNotice = null, approvalReceipt = receipt) }
+                            }
+                        }
+                    }
+                    updatePendingInteraction(
+                        interactionId = interaction.id,
+                        fallbackSessionKey = interaction.sessionKey,
+                        expectedHubGen = hubGen,
+                        expectedHubScope = hubScope,
+                        chatTransport = transport,
+                        childScope = activeScope,
+                        reloadResolvedSession = true,
+                    )
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                synchronized(hubStorageLock) {
+                    if (lifecycleGen == hubGen && activeHubScope === hubScope) {
+                        val clearReceipt = receiptSeq >= appliedResolveReceiptSeq
+                        if (clearReceipt) appliedResolveReceiptSeq = receiptSeq
+                        _state.update {
+                            it.copy(
+                                bannerNotice = formatUserFacingError(err, it.selectedLanguageTag),
+                                approvalReceipt = if (clearReceipt) null else it.approvalReceipt,
+                            )
                         }
                     }
                 }
-                updatePendingInteraction(
-                    interactionId = interaction.id,
-                    fallbackSessionKey = interaction.sessionKey,
-                    expectedHubGen = hubGen,
-                    expectedHubScope = hubScope,
-                    chatTransport = transport,
-                    childScope = activeScope,
-                    reloadResolvedSession = true,
-                )
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
+            } finally {
                 synchronized(hubStorageLock) {
-                    if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@onFailure
-                    val clearReceipt = receiptSeq >= appliedResolveReceiptSeq
-                    if (clearReceipt) appliedResolveReceiptSeq = receiptSeq
-                    _state.update {
-                        it.copy(
-                            bannerNotice = formatUserFacingError(err, it.selectedLanguageTag),
-                            approvalReceipt = if (clearReceipt) null else it.approvalReceipt,
-                        )
+                    if (lifecycleGen == hubGen && activeHubScope === hubScope) {
+                        val remaining = (resolvingInteractionCounts[resolveKey] ?: 0) - 1
+                        if (remaining > 0) resolvingInteractionCounts[resolveKey] = remaining
+                        else resolvingInteractionCounts.remove(resolveKey)
+                        val snapshot = resolvingInteractionCounts.keys.toSet()
+                        _state.update { it.copy(resolvingInteractionIds = snapshot) }
                     }
                 }
             }
@@ -2616,6 +2857,7 @@ class SpatialAppController(
     ) {
         var keyToLoadNext: SessionKey? = null
         var keyToReloadResolved: SessionKey? = null
+        var reviewKeyToRefresh: SessionKey? = null
         val delta = synchronized(hubStorageLock) {
             if (expectedHubGen != null && lifecycleGen != expectedHubGen) return
             if (expectedHubScope != null && activeHubScope !== expectedHubScope) return
@@ -2624,7 +2866,16 @@ class SpatialAppController(
             var nextSubwindowKey: SessionKey? = null
             var reviewerAdvanced = false
             _state.update { current ->
-                removedSessionKey = current.pendingInteractions.firstOrNull { it.id == interactionId }?.sessionKey
+                val removed = current.pendingInteractions.firstOrNull { it.id == interactionId }
+                removedSessionKey = removed?.sessionKey
+                val reviewAffectedKey = when {
+                    replacement?.isSessionReview == true -> replacement.sessionKey
+                    removed?.isSessionReview == true -> removed.sessionKey
+                    else -> null
+                }
+                if (reviewAffectedKey != null && current.sessionReviews[reviewAffectedKey]?.status?.running == true) {
+                    reviewKeyToRefresh = reviewAffectedKey
+                }
                 previousSubwindowKey = subwindowSessionKey(current)
                 val remaining = current.pendingInteractions.filterNot { it.id == interactionId }
                 val pending = if (replacement == null) remaining else remaining + replacement
@@ -2672,6 +2923,7 @@ class SpatialAppController(
                 loadSessionItems(resolvedKey)
             }
         }
+        reviewKeyToRefresh?.let(::refreshSessionReview)
     }
 
     private fun ensureTerminalPreview(sessionKey: SessionKey) {
@@ -2892,6 +3144,7 @@ class SpatialAppController(
             version = BuildConfig.VERSION_NAME,
             systemOrigins = systemOrigins,
             deviceId = deviceId,
+            tunnels = sshTunnel.tunnelsFor(hubId, activeAddress),
         )
         lateinit var chatTransport: HubChatTransport
         lateinit var messageTransport: HttpMessageTransport
@@ -2913,6 +3166,7 @@ class SpatialAppController(
                 )
             },
             connectOnCreation = false,
+            ways = sshTunnel.ways,
         )
         chatTransport = HubChatTransport(connection)
         messageTransport = HttpMessageTransport(hubScope, connection, childScope)
@@ -2941,6 +3195,7 @@ class SpatialAppController(
         activeTerminalTransport = terminalTransport
         activeInboxTransport = inboxTransport
         activeTasksApi = tasksApi
+        activeReviewApi = HttpReviewApi(connection) { isCurrentLiveConnection(hubGen, connection) }
         activeExtensionManagement = extensionMgmt
         activeHubScope = hubScope
         activeHubId = hubId
@@ -2976,12 +3231,18 @@ class SpatialAppController(
         connectionStateJob?.cancel()
         connectionStateJob = childScope.launch {
             connection.state.collect { connState ->
+                var reviewsToRefresh = emptyList<SessionKey>()
                 synchronized(hubStorageLock) {
                     if (lifecycleGen != hubGen || activeLiveConnection !== connection) return@collect
                     val refreshedWeb = resolveHubWebAccessLocked()
                     _state.update { current ->
                         val mode = current.workspaceMode as? WorkspaceMode.Live ?: return@update current
                         val liveUrl = connection.route.value?.endpoint?.url ?: mode.hubAddress
+                        if (connState == ConnectionState.Online) {
+                            reviewsToRefresh = current.sessionReviews.entries
+                                .filter { (_, st) -> st.status?.running == true || st.error != null || st.pickerOpen }
+                                .map { it.key }
+                        }
                         current.copy(
                             workspaceMode = mode.copy(hubAddress = liveUrl, connectionState = connState),
                             hubWebAccess = refreshedWeb,
@@ -2989,8 +3250,29 @@ class SpatialAppController(
                         )
                     }
                 }
+                reviewsToRefresh.forEach(::refreshSessionReview)
             }
         }
+        featureStateJob?.cancel()
+        featureStateJob = childScope.launch {
+            connection.serverFeatures.collect { features ->
+                synchronized(hubStorageLock) {
+                    if (lifecycleGen != hubGen || activeLiveConnection !== connection) return@collect
+                    _state.update { it.copy(hubFeatures = features) }
+                }
+            }
+        }
+        tunnelStatusJob?.cancel()
+        tunnelStatusJob = childScope.launch {
+            combine(connection.state, connection.tunnel) { connState, tunnel -> (connState == ConnectionState.Online) to (tunnel != null) }
+                .collect { (online, routed) ->
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen || activeLiveConnection !== connection) return@collect
+                        sshTunnel.show(hubId, online, routed)
+                    }
+                }
+        }
+        sshTunnel.show(hubId)
         routeStateJob?.cancel()
         routeStateJob = childScope.launch {
             connection.route.collect { route ->
@@ -3190,7 +3472,7 @@ class SpatialAppController(
             coroutineScope {
                 val inboxDeferred = async {
                     if (inbox == null) null
-                    else runCatching { parseInboxItems(inbox.inbox()) }.getOrNull()
+                    else runCatching { parseInboxItems(inbox.inbox("0", InboxFolded.Include)) }.getOrNull()
                 }
                 val todosDeferred = async {
                     if (tasks == null) null
@@ -3347,11 +3629,16 @@ class SpatialAppController(
         noticeCollectorJob?.cancel()
         connectionStateJob?.cancel()
         routeStateJob?.cancel()
+        featureStateJob?.cancel()
+        tunnelStatusJob?.cancel()
         hubJob?.cancel()
+        tunnelStatusJob = null
+        sshTunnel.show(null)
         eventCollectorJob = null
         noticeCollectorJob = null
         connectionStateJob = null
         routeStateJob = null
+        featureStateJob = null
         hubJob = null
         hubCoroutineScope = null
         val previousDemo = activeDemoHub
@@ -3367,6 +3654,12 @@ class SpatialAppController(
         activeTerminalTransport = null
         activeInboxTransport = null
         activeTasksApi = null
+        activeReviewApi = null
+        reviewLoadJobs.values.forEach { it.cancel() }
+        reviewLoadJobs.clear()
+        reviewLoadSeq.clear()
+        reviewStartingKeys.clear()
+        resolvingInteractionCounts.clear()
         activeExtensionManagement = null
         activeHubScope = null
         activeHubId = null
@@ -3379,7 +3672,14 @@ class SpatialAppController(
         itemsAutoRetryJobs.clear()
         itemsAutoRetryAttempts.clear()
         appliedResolveReceiptSeq = ++nextResolveReceiptSeq
-        _state.update { it.copy(approvalReceipt = null) }
+        _state.update {
+            it.copy(
+                approvalReceipt = null,
+                hubFeatures = emptySet(),
+                sessionReviews = emptyMap(),
+                resolvingInteractionIds = emptySet(),
+            )
+        }
         synchronized(terminalGridsLock) {
             terminalGrids.clear()
             terminalViewports.clear()
@@ -3508,6 +3808,10 @@ class SpatialAppController(
         /** How old a capture file must be before the start-up sweep may delete it. */
         private const val CAPTURE_SWEEP_GRACE_MILLIS = 10 * 60 * 1000L
         const val DEFAULT_LOCAL_HUB_URL = "http://127.0.0.1:18660"
+        /** Pairing's stage while it goes through the SSH tunnel. */
+        internal const val SSH_TUNNEL_STAGE = "ssh_tunnel"
+        /** Pairing failed in the SSH tunnel; [localizedPairingError] points at the tunnel's section. */
+        internal const val SSH_TUNNEL_FAILED = "ssh_tunnel_failed"
         val shared: SpatialAppController = SpatialAppController()
 
         /**
@@ -3709,10 +4013,15 @@ class SpatialAppController(
                     ?: (obj["from"] as? JsonPrimitive)?.contentOrNull
                 val updatedAt = (obj["updated_at"] as? JsonPrimitive)?.contentOrNull
                     ?: (obj["ts"] as? JsonPrimitive)?.contentOrNull
+                val event = persona.core.contracts.inboxEventFields(obj)
+                val doneAt = (obj["done_at"] as? JsonPrimitive)?.contentOrNull
                 val done = (obj["done"] as? JsonPrimitive)?.booleanOrNull == true ||
-                    !(obj["done_at"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
+                    persona.core.domain.inbox.isInboxItemDone(doneAt, event.now)
                 val unread = (obj["unread"] as? JsonPrimitive)?.booleanOrNull ?: !done
                 val manager = (obj["manager"] as? JsonPrimitive)?.contentOrNull
+                val rawThreadState = ((obj["connector"] as? JsonObject)?.get("thread_state") as? JsonPrimitive)?.contentOrNull
+                val threadState = persona.core.domain.inbox.terminalThreadState(rawThreadState)?.wire
+                val primaryTask = persona.core.domain.inbox.primaryConfirmedTaskProgress(event.linkedTasks)
                 InboxItemSummary(
                     id = id,
                     title = title.trim(),
@@ -3723,6 +4032,12 @@ class SpatialAppController(
                     unread = unread,
                     done = done,
                     manager = manager,
+                    now = event.now,
+                    doneBy = event.doneBy,
+                    threadState = threadState,
+                    linkedStatusLine = primaryTask?.statusLine?.trim()?.takeIf(String::isNotEmpty),
+                    linkedLeaderName = primaryTask?.leaderName?.trim()?.takeIf(String::isNotEmpty),
+                    linkedProgressState = primaryTask?.progressState?.trim()?.takeIf(String::isNotEmpty),
                 )
             }
         }
@@ -3875,6 +4190,8 @@ class SpatialAppController(
         }
 
         internal fun formatPairingFailure(error: Throwable, languageTag: String = ""): String {
+            // The tunnel's own words are under Settings › Connection › SSH tunnel.
+            if (generateSequence(error) { it.cause }.take(16).any { it is TunnelException }) return SSH_TUNNEL_FAILED
             val raw = error.message?.trim().orEmpty()
             val lower = raw.lowercase(Locale.ROOT)
             if (lower in CANONICAL_PAIRING_ERROR_CODES || lower.startsWith("password_login_")) {

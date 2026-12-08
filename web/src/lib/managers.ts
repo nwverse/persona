@@ -13,13 +13,15 @@ export interface Manager {
   id: string;
   name: string;
   online: boolean;
+  main?: string;
+  main_machine_id?: string;
   module_features?: string[];
   default?: boolean;
   /** The assistant the hub runs itself. */
   builtin?: boolean;
   /** The built-in one only: the user asked to keep it out of the switcher while it is not used (#9055). */
   hide?: boolean;
-  /** That is in effect (not the default, no computer): the switcher leaves it out. An older hub says neither. */
+  /** In effect while the built-in is outside the default role, owns no computer and reports nothing in Needs you. */
   hidden?: boolean;
   host?: string;
   /** Host machine's stable UID, when reported by newer managers/hubs (#14963). */
@@ -63,6 +65,13 @@ export interface ManagerList {
   default: string;
   /** Matching bot identities across managers, without exposing account identifiers or secrets. */
   bot_conflicts?: BotConflict[];
+}
+
+/** The main conversation hint from the current manager's online roster row. */
+export function rosterMain(roster: ManagerList | null, page: string): { sessionID: string; machineID: string } | null {
+  const manager = roster?.managers.find((m) => m.id === (page || roster.default));
+  if (!manager?.online || !manager.main || !manager.main_machine_id) return null;
+  return { sessionID: manager.main, machineID: manager.main_machine_id };
 }
 
 export interface BotConflict {
@@ -336,13 +345,18 @@ export function installedManagers(list: ManagerList): Manager[] {
   return list.managers.filter((m) => !m.installing);
 }
 
-/** The installed managers the switcher lists, in its order: a hidden one (the built-in, kept out while it is not used,
- *  #9055) is left out. It still counts as installed: scoping, badges and the Default tag go by `managerOrder`. */
+/** The installed managers the switcher lists, in order. A hidden built-in still counts as installed for the Default
+ *  tag and ownership of data such as Inbox items and to-dos. */
 export function switcherManagers(list: ManagerList): Manager[] {
   return managerOrder(list).filter((m) => !m.hidden);
 }
 
-/** Whether there is more than one manager: only then do the pages switch and group by manager. */
+/** Whether the switcher lists more than one installed assistant. */
+export function switcherShowsSeveral(list: ManagerList | null): list is ManagerList {
+  return !!list && switcherManagers(list).length > 1;
+}
+
+/** Whether there is more than one installed manager, including a hidden built-in. */
 export function multiManager(list: ManagerList | null): list is ManagerList {
   return !!list && installedManagers(list).length > 1;
 }

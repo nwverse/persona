@@ -81,7 +81,9 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "general", group: t("settings-translationsettings.reply_display"), hint: words(t("settings-translationsettings.reply_group"), t("chat-messageactions.translation_bilingual"), t("chat-messageactions.translation_only")), anchor: "translate-reply-display" },
   { tab: "general", group: t("settings-translationsettings.target"), hint: words(t("settings-translationsettings.mail"), t("settings-translationsettings.mail_switch"), t("settings-translationsettings.lark_chats")), anchor: "settings-translation" },
   // General › Agents
-  { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals")), anchor: "agent-preferences" },
+  // "Show Terminal in the sidebar" and "Offer Put in terminal…" are drawn only where the hub opens My terminals: found by
+  // their group, always there
+  { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint"), t("settings.put_in_terminal"), t("settings.put_in_terminal_hint")), anchor: "agent-preferences" },
   { tab: "general", group: t("settings-agentopen.label"), hint: words(t("settings-agentopen.panel"), t("settings-agentopen.page")), anchor: "agent-open" },
   { tab: "general", group: t("context.details"), anchor: "agent-details" },
   // General › hubs, this browser, about
@@ -141,12 +143,22 @@ const SHARED_INDEX: SearchGroup[] = [
     ["main_supervises", "main-supervises"],
     ["auto_supervision_mode", "auto-supervision-mode"],
     ["supervision_triage", "supervision-triage"],
+    ["supervision_digest", "supervision-digest"],
     ["delivery_gate", "delivery-gate"],
-    ["orchestration_policy", "orchestration-policy"],
     ["claude_interactive", "claude-interactive"],
   ] as const).map(([key, anchor]): SearchGroup => ({
     tab: "persona", group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)), anchor,
   })),
+  {
+    tab: "persona",
+    group: path(t("settings-assistantsettings.advanced_automation"), t("settings-assistantsettings.orchestration_policy")),
+    hint: words(
+      t("settings-assistantsettings.orchestration_policy_guided"),
+      t("settings-assistantsettings.orchestration_policy_model_led"),
+      t("settings-assistantsettings.orchestration_policy_autonomous"),
+    ),
+    anchor: "orchestration-policy",
+  },
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },

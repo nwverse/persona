@@ -57,6 +57,8 @@ import { detailLines, rowSummary, TodoWaitDetailModel, TodoWaitInput, TodoWaitLa
 import { TodoStageBar, TodoStagePill } from './TodoStageBar';
 import { TodoDecisionsSection } from './TodoDecisionsSection';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
+import { SecondOpinionPanel } from './SecondOpinionPanel';
+import { decisionContentHash, decisionInputFromRawAsk, supportsSecondOpinion } from '../core/CrossModelReview';
 import { isChineseLunarLocale, lunarDayCellLabel, lunarFullDateLine, lunarYearHeading, type LunarCellLabel } from '../core/TodoCalendarLunar';
 import { CALENDAR_BACK_EDGE_VP, TODO_CALENDAR_MODES, clampCalendarPinchScale, evaluateCalendarPagerSwipe,
   evaluateCalendarPinchStep, todoCalendarShiftAnchor, todoCalendarUpMode } from '../core/TodoCalendarMath';
@@ -78,7 +80,7 @@ import { PersonaSkeleton } from './PersonaSkeleton';
 import { CoreTasksView } from './CoreTasksView';
 import { TODO_SCOPE_OPTIONS, todoScopeLabelKey } from '../core/TodoScopeFilter';
 import type { TodoScopeChoice } from '../core/TodoScopeFilter';
-import { CORE_TASKS_SPLIT_TABS, shouldShowCoreTasksSwitcher } from '../core/TasksKernel';
+import { CORE_TASKS_SPLIT_TABS, resolveCoreTasksTitleKey, resolveSplitTodoSide, resolveTodoRowSplitSide, shouldShowCoreTasksSwitcher } from '../core/TasksKernel';
 import type { CoreTasksSplitTab, TasksKernelManagerEntry } from '../core/TasksKernel';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
@@ -113,6 +115,16 @@ export struct TodoWorkspacePage {
   @Event onOpen: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
+
+  private openDeliverableLink(address: string, explicitManager: string = ''): void {
+    const manager: string = explicitManager || this.workspace.selected.manager || this.model.profile.manager;
+    if (this.onScopedLink) {
+      this.onScopedLink(address, manager);
+      return;
+    }
+    this.onLink(address);
+  }
   @Event onCreateAgent: (todo: ResourceRow) => void = (_todo: ResourceRow) => {};
   @Event onBatchHandoffPrompt: (snippet: string, count: number) => void = () => {};
   @Event onTitle: (title: string) => void = (_title: string) => {};
@@ -192,6 +204,7 @@ export struct TodoWorkspacePage {
 
   aboutToAppear(): void {
     this.pageAvailable = true;
+    this.applySplitRouteForRow();
     this.readListClockStyle();
     try { this.weekStart = i18n.System.getFirstDayOfWeek() % 7; } catch (_) {}
     this.clock=Date.now(); this.clockTimer=setInterval(() => { if (this.visible) this.clock=Date.now(); },60000);
@@ -325,7 +338,35 @@ export struct TodoWorkspacePage {
     }
   }
 
+  private applySplitRouteForRow(): void {
+    if (!this.row || !this.row.id || !this.coreTasksSwitcherEnabled()) return;
+    const loaded = this.workspace.items.find((item: TodoWorkspaceItem) => item.id === this.row?.id);
+    const rawData = this.row.data();
+    const itemType = Wire.text(rawData, 'item_type').trim();
+    const hasAgent = Wire.rows(rawData, 'agents').length > 0;
+    const isAgentFlag = Wire.has(rawData, 'is_agent_task') ? Wire.bool(rawData, 'is_agent_task') : undefined;
+    const hasWorkFlag = Wire.has(rawData, 'supervision') ||
+      Wire.has(rawData, 'brief') ||
+      Wire.has(rawData, 'external_run') ||
+      !!Wire.text(rawData, 'plan_id').trim() ||
+      !!Wire.text(rawData, 'part_of').trim() ||
+      !!Wire.text(rawData, 'session_id').trim() ||
+      !!Wire.text(rawData, 'worker').trim() ||
+      !!Wire.text(rawData, 'agent').trim();
+    this.tasksKernelSplitTab = resolveTodoRowSplitSide(
+      {
+        kind: this.row.kind,
+        itemType,
+        isAgentTask: isAgentFlag,
+        hasActiveAgent: hasAgent,
+        hasWorkFlag
+      },
+      loaded ? loaded.splitSurface() : undefined
+    );
+  }
+
   @Monitor('row', 'list') routeChanged(): void {
+    this.applySplitRouteForRow();
     this.syncRowBindings();
     if (this.pageAvailable && !this.isCoreTasksTabActive()) this.openWorkspace();
   }
@@ -360,7 +401,8 @@ export struct TodoWorkspacePage {
   }
   @Monitor('model.tasksKernel', 'model.features', 'model.managers')
   tasksKernelCapabilityChanged(): void {
-    if (!this.pageAvailable || !this.list) return;
+    if (!this.pageAvailable) return;
+    if (!this.list) this.applySplitRouteForRow();
     if (!this.isCoreTasksTabActive() && !this.workspaceInitialized && !this.workspaceOpening) {
       this.openWorkspace();
     }
@@ -515,7 +557,9 @@ export struct TodoWorkspacePage {
   }
 
   private isCoreTasksTabActive(): boolean {
-    return this.list && this.coreTasksSwitcherEnabled() && this.tasksKernelSplitTab === 'core_tasks';
+    if (!this.coreTasksSwitcherEnabled()) return false;
+    if (this.list) return this.tasksKernelSplitTab === 'core_tasks';
+    return !!this.row && !!this.row.id && this.tasksKernelSplitTab === 'core_tasks';
   }
 
   private selectKernelSplitTab(tab: CoreTasksSplitTab): void {
@@ -2907,7 +2951,7 @@ export struct TodoWorkspacePage {
     Row({ space: Tokens.spaceXs }) {
       ForEach(CORE_TASKS_SPLIT_TABS.slice(), (tab: CoreTasksSplitTab) => {
         Button({ type: ButtonType.Capsule }) {
-          Text(tr(tab === 'core_tasks' ? 'core_tasks_tab_label' : 'core_tasks_personal_tab_label'))
+          Text(tr(tab === 'core_tasks' ? resolveCoreTasksTitleKey(true) : 'core_tasks_personal_tab_label'))
             .fontSize(Tokens.typeSize('secondary', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.navigationTextMaxScale)
@@ -3616,19 +3660,108 @@ export struct TodoWorkspacePage {
       .onAreaChange((_before: Area, _after: Area): void => this.measureFooter()).id('todo.detail.footer')
   }
 
+  private ownerDecisionHash(todo: TodoWorkspaceItem): string {
+    return decisionContentHash(decisionInputFromRawAsk(todo.id, todo.title, todo.ask, todo.askAskedAt()));
+  }
+
+  @Builder ownerDecisionSection(todo: TodoWorkspaceItem) {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('second_opinion_owner_decision_section'))
+        .fontSize(Tokens.typeSize('sectionHeader', this.detailCompact()))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600)
+        .fontColor(Colors.needs)
+        .width('100%')
+
+      if (todo.askHeadline() || todo.askQuestion()) {
+        Text(todo.askHeadline() || todo.askQuestion())
+          .fontSize(Tokens.typeSize('cardTitle', this.detailCompact()))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .width('100%')
+      }
+
+      if (todo.askQuestion() && todo.askHeadline() && todo.askQuestion() !== todo.askHeadline()) {
+        Text(todo.askQuestion())
+          .fontSize(Tokens.typeSize('secondary', this.detailCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+          .width('100%')
+      }
+
+      if (todo.askDetail()) {
+        Text(todo.askDetail())
+          .fontSize(Tokens.typeSize('secondary', this.detailCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (todo.askWhyOwner()) {
+        Text(tr('second_opinion_why_owner_label').replace('{text}', todo.askWhyOwner()))
+          .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (todo.askCostOfWaiting()) {
+        Text(tr('second_opinion_cost_of_waiting_label').replace('{text}', todo.askCostOfWaiting()))
+          .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (supportsSecondOpinion(this.model.features)) {
+        SecondOpinionPanel({
+          model: this.model,
+          kind: 'decision',
+          todoId: todo.id,
+          decisionTitle: todo.title,
+          decisionAsk: todo.ask,
+          askedAt: todo.askAskedAt(),
+          currentHash: this.ownerDecisionHash(todo),
+          manager: todo.manager,
+          readOnly: !this.workspace.detailEditable(),
+          idPrefix: 'todo.detail.second_opinion.' + todo.id
+        })
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(Tokens.spaceL)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+    .id('todo.detail.owner_decision')
+  }
+
   @Builder detailContent() {
     Stack({alignContent:Alignment.Bottom}) {
       Scroll() {
         if (this.workspace.selected.id) Column({ space: Tokens.page }) {
           PhoneTodoDetailForm({workspace:this.workspace, editor:this.detailEditor,locale:this.dateLocale(),now:this.clock,
             status:this.detailState(), statusLine:this.detailStatusLine(),statusMenu:():void=>this.todoMenu(this.workspace.selected),tone:Colors.link,
-            onOpenSubtask:(child:TodoWorkspaceItem)=>{ this.onOpenResource(this.workspace.todoResource(child)); }})
+            onOpenSubtask:(child:TodoWorkspaceItem)=>{ this.onOpenResource(this.workspace.todoResource(child)); },
+            onLink:(address:string)=>{ this.openDeliverableLink(address); }})
           TodoStageBar({
             stage: this.workspace.selected.stage,
             stageKind: this.workspace.selected.stageKind,
             done: this.workspace.selected.isDone()
           })
           this.todoWaitSection(this.workspace.selected)
+          if (this.workspace.selected.hasOpenOwnerDecision()) {
+            this.ownerDecisionSection(this.workspace.selected)
+          }
           if (Object.keys(Wire.object(this.workspace.selected.ask, 'suggestion')).length > 0) {
             RuleSuggestionBar({
               model: this.model,
@@ -3658,7 +3791,8 @@ export struct TodoWorkspacePage {
             model: this.model,
             todo: this.workspace.selected,
             editable: this.workspace.detailEditable() && !this.workspace.saving,
-            onChanged: () => { this.workspace.refresh().catch(() => undefined); }
+            onChanged: () => { this.workspace.refresh().catch(() => undefined); },
+            onLink: (address: string) => { this.openDeliverableLink(address); }
           })
           if (this.workspace.selected.project) {
             Row() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: this.workspace.projectTitle(this.workspace.selected) }) }) }
@@ -3887,6 +4021,10 @@ export struct TodoWorkspacePage {
       onOpenFullDetail: (todo: TodoWorkspaceItem) => {
         this.dayCardOpen = false;
         this.onOpenResource(this.workspace.todoResource(todo));
+      },
+      onLink: (address: string) => {
+        this.dayCardOpen = false;
+        this.openDeliverableLink(address);
       }
     })
   }
@@ -3907,7 +4045,25 @@ export struct TodoWorkspacePage {
             model: this.model,
             visible: this.visible,
             createRevision: this.coreTaskCreateRevision,
-            onLink: (address: string) => { this.onLink(address); }
+            initialTaskId: this.row?.id || '',
+            initialTaskManager: this.row?.manager || '',
+            directDetailOnly: !this.list,
+            onTitle: (title: string) => {
+              if (!this.list && title) {
+                this.onTitle(title);
+              }
+            },
+            onFallbackPersonal: () => {
+              if (!this.list && this.row && this.row.kind !== 'task' && Wire.text(this.row.data(), 'item_type').trim().toLowerCase() !== 'task') {
+                this.tasksKernelSplitTab = 'personal_todos';
+                if (this.pageAvailable && !this.workspaceInitialized && !this.workspaceOpening) {
+                  this.openWorkspace();
+                }
+              }
+            },
+            onLink: (address: string) => { this.onLink(address); },
+            onScopedLink: (address: string, manager: string) => { this.openDeliverableLink(address, manager); },
+            onHandOffNewAgent: (taskRow: ResourceRow) => { this.onCreateAgent(taskRow); }
           }).layoutWeight(1)
         } else if (this.list && this.workspace.viewMode === 'board') {
           Column({ space: 0 }) {

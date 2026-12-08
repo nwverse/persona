@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -174,6 +175,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		modelAliases:         map[execModelScope]execModelAliases{},
 		noAliasContextMarker: map[string]bool{},
 		machineChannels:      map[string]map[string]proto.ChannelSupply{},
+		readonlyUnsupported:  map[string][]string{},
 		unhydratedChannels:   map[string]proto.ChannelSupply{},
 		skippedOwnService:    map[execModelScope]bool{},
 	}
@@ -304,6 +306,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			mr.Known = len(z.Launchers) > 0 || z.Sync.SyncedAt != nil
 			devSeen = append(devSeen, z.Launchers...)
 			for _, l := range z.Launchers {
+				if l.ReadonlyUnsupported && snapshotRuntime(l) == "codex" {
+					d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
+				}
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime
 				}
@@ -376,9 +381,11 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		d.Aliases = append(d.Aliases, aliases[name])
 	}
 	if computers {
+		now := time.Now()
 		for _, rec := range s.HealthRecords(ctx, "", "") {
 			if rec.State == HealthNotLoggedIn {
-				if rec.ChannelKind == proto.ChannelNative && rec.Channel != "" {
+				// Only a sign-in check's recent "signed out" blocks the channel; words alone wait for one (#24277).
+				if rec.ChannelKind == proto.ChannelNative && rec.Channel != "" && rec.SignedOut(now) {
 					if d.channelNotLoggedIn == nil {
 						d.channelNotLoggedIn = map[string]map[string]bool{}
 					}
@@ -387,6 +394,13 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 					}
 					d.channelNotLoggedIn[rec.Machine][rec.Channel] = true
 				}
+				// X6: a native START whose sign-in / auth-refresh failed is direct dispatch evidence even without an
+				// explicit sign-in check or a coded not-logged-in refusal (the #24277 picker contract via
+				// LauncherHealth.SignedOut / SignedOutAt is left untouched). Record it in ExecDecl.channelNotLoggedIn
+				// for the trust window: the existing channelReadyOnMachine / validatePairOnMachine path then excludes
+				// the channel from ProjectCatalog, auto-switches implicit dispatch to a healthy same-machine combo,
+				// and refuses an explicit dead combo with launch.channel.not_logged_in plus runnableAlternatives.
+				foldNativeStartAuthFailure(&d, rec, now)
 				continue
 			}
 			if !rec.Failing() || rec.Machine == "" {
@@ -455,6 +469,32 @@ func (d ExecDecl) catalog(machine string) proto.ExecutionCatalog {
 		out.Aliases = append(out.Aliases, proto.LauncherAlias{Launcher: a.Name, Spec: a.Spec})
 	}
 	return out
+}
+
+// foldNativeStartAuthFailure records a recent native START sign-in / auth-refresh failure as the neutral
+// not-logged-in channel flag on d (X6). It feeds the same ExecDecl.channelNotLoggedIn fact an explicit sign-in
+// check's recent SignedOut record feeds, so ProjectCatalog excludes the channel, selectBestPair and
+// runnableAlternatives skip it, and validatePairOnMachine rejects a single- or double-dimension explicit dead
+// channel with launch.channel.not_logged_in and the healthy alternatives list; implicit dispatch switches to a
+// healthy same-machine combination. It never writes LauncherHealth.SignedOutAt and never changes SignedOut(), so
+// the #24277 picker contract (an explicit check or a coded refusal only) stays exactly as merged. Check/session
+// sources, records an explicit sign-in check already covers (SignedOut inside the trust window), and stale
+// records are not folded. The recoverable unhealthyPairs path remains reserved for usage_limit / timeout /
+// not_in_terminal / other failures, whose pinned/explicit pairs pass through resolve.go to the downstream
+// launcher-health-recovery / tasks-placement state machines.
+func foldNativeStartAuthFailure(d *ExecDecl, rec LauncherHealth, now time.Time) {
+	if d == nil || rec.State != HealthNotLoggedIn || rec.ChannelKind != proto.ChannelNative ||
+		rec.Source != HealthSourceStart || rec.Channel == "" || rec.SignedOut(now) ||
+		rec.CheckedAt.IsZero() || now.Sub(rec.CheckedAt) >= HealthSignedOutTrust {
+		return
+	}
+	if d.channelNotLoggedIn == nil {
+		d.channelNotLoggedIn = map[string]map[string]bool{}
+	}
+	if d.channelNotLoggedIn[rec.Machine] == nil {
+		d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
+	}
+	d.channelNotLoggedIn[rec.Machine][rec.Channel] = true
 }
 
 // unhealthyPairOf maps one failing LauncherHealth record to the (runtime, channel) pair it affects,

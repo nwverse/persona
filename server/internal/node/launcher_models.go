@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -77,6 +78,9 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 	// A runtime's launcher, as a start in ctx's host runs it (where that host's engine runs only its own launchers, its
 	// provider of the name, #8140): static advertisement or native discovery.
 	h, runtimeName := n.runtimeOfIn(ctx, name), name
+	if h == nil {
+		h = n.modelCatalogRuntime(name)
+	}
 	if h == nil {
 		if m, ok := n.managedLauncher(name); ok && m.AgentType() == agyAgent {
 			h, runtimeName = n.runtimes.launcherRuntime(agyAgent), agyAgent
@@ -258,8 +262,8 @@ func (n *Node) knownLauncher(ctx context.Context, name string) bool {
 		_, offered := n.withCodexAppLauncher(nil)
 		return offered
 	}
-	if n.runtimes.launcherRuntime(name) != nil || shellLauncherNames()[name] {
-		return true // the shell's last list will do: no login shell to wait for when the models are kept anyway
+	if n.modelCatalogRuntime(name) != nil || shellLauncherNames()[name] {
+		return true // a runtime's live catalog or the shell's last list: no shell is needed to learn the models
 	}
 	list, err := n.launchers(ctx)
 	if err != nil {
@@ -288,13 +292,12 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 		return "codex"
 	}
 	if !shellLauncherNames()[name] {
-		if h := n.runtimes.launcherRuntime(name); h != nil { // a runtime's launcher (DSH): not run by a shell
-			for _, l := range n.runtimes.launchers() {
-				if l.Name == name && l.Agent != "" {
-					return l.Agent
-				}
+		if h := n.modelCatalogRuntime(name); h != nil {
+			launcher, _ := h.launcherNamed(name)
+			if launcher.Agent != "" {
+				return launcher.Agent
 			}
-			return "runtime"
+			return h.agent()
 		}
 	}
 	if d := n.launcherProbeCached(ctx, name); d.Agent != "" {
@@ -361,7 +364,25 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 	default:
 		launcher += ` "$@"`
 	}
+	if runtime.GOOS == "windows" {
+		launcher = n.launcherForScript(name)
+		switch agent {
+		case agyAgent:
+			launcher += " models"
+			launcher = powerShellAgyFileSignIn(n.agyDataRoot(), launcher)
+		case traexAgent:
+			launcher = "[Console]::Out.Write([char]30); " + launcher
+			if len(args) == 0 {
+				args = []string{"debug", "models"}
+			}
+		case "codex":
+			launcher += " app-server"
+		}
+	}
 	cmd := exec.CommandContext(ctx, shell, append([]string{shellFlag(shell), launcher, "persona"}, args...)...)
+	if runtime.GOOS == "windows" {
+		cmd = shellCLICommand(ctx, shell, launcher, args)
+	}
 	cmd.Dir = dir
 	return cmd, nil
 }

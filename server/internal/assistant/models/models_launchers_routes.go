@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -22,20 +23,23 @@ import (
 
 func (c *Component) LauncherRoutes() {
 	c.host.Handle("GET /api/v1/launchers", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), LauncherSyncTimeout+5*time.Second)
+		ctx, cancel := context.WithTimeout(devicelist.WithCachedDevices(r.Context()), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
+		ctx = c.host.WithRequestDeviceMemo(ctx)
 		// A last-seen snapshot answers at once; a first-ever list still fills before it answers.
 		zshrc, cached := c.ZshrcLaunchersLastSeen(ctx)
 		if cached {
-			c.RefreshZshrcLaunchers(r.Context())
+			c.RefreshZshrcLaunchers(ctx)
 		} else {
+			ctx, _ = devicelist.LiveContext(ctx)
 			zshrc = c.ZshrcLaunchers(ctx, true)
 		}
-		views := c.withKeyMachines(ctx, c.launcherViewsOf(ctx, zshrc))
+		extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
+		views := c.withKeyMachines(ctx, c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !extension))
 		if b, ok := c.builtinClaude(ctx, zshrc); ok {
 			views = append(views, b)
 		}
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
+		if extension {
 			// The named launchers.read scope's redacted selector view; "sync" names machines, shells and rc files, so
 			// it stays with full credentials (extwire/launchers_scopes.go).
 			apierr.WriteJSON(w, map[string]any{"launchers": launchersForExtension(views)})
@@ -47,6 +51,10 @@ func (c *Component) LauncherRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		name := r.PathValue("name")
+		if l, ok := c.ManagedNamed(ctx, name); ok {
+			c.writeGatewayLauncherView(w, ctx, l, false)
+			return
+		}
 		if b, ok := c.builtinClaude(ctx, c.ZshrcLaunchers(ctx, false)); ok && name == b.Name {
 			apierr.WriteJSON(w, map[string]any{"launcher": b})
 			return
@@ -294,6 +302,7 @@ func (c *Component) LauncherRoutes() {
 				return
 			}
 			c.forgetLauncherSecrets(name) // what was kept of its keys (launcher_secrets.go)
+			c.invalidateGatewayModelRows(name)
 			apierr.WriteJSON(w, map[string]any{"ok": true, "deleted": true})
 			return
 		}
@@ -345,6 +354,15 @@ func (c *Component) LauncherRoutes() {
 	// "Refresh key": the provider extension is asked again for the launcher's keys that are references (the secret was
 	// rotated in it); until then what is kept answers every use (launcher_secrets.go). Never a value in the answer.
 	c.host.Handle("POST /api/v1/launchers/{name}/refresh-key", c.refreshLauncherKey)
+	c.host.Handle("POST /api/v1/launchers/{name}/refresh-models", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		l, ok := c.ManagedNamed(ctx, r.PathValue("name"))
+		if !ok || !canSyncGatewayModels(l) {
+			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_models"))
+			return
+		}
+		c.writeGatewayLauncherView(w, ctx, l, true)
+	})
 	// What still names a launcher as its own (Model configuration's purposes, extensions' too, scheduled tasks, model
 	// profiles and their tiers), in words, for the hide confirmation (#4661): hiding an rc-file launcher only takes it
 	// out of the pickers, and these keep running on it.
@@ -517,6 +535,10 @@ func (c *Component) MachineLauncherRoutes() {
 	c.host.Handle("GET /api/v1/machines/{mid}/launchers", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
+		refresh := queryRefresh(r)
+		if !refresh {
+			ctx = devicelist.WithCachedDevices(ctx)
+		}
 		ctx = c.host.WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
 		d, ok := c.host.Device(ctx, mid)
@@ -528,7 +550,6 @@ func (c *Component) MachineLauncherRoutes() {
 		// engine that runs only its own launchers (Paseo), its providers alone (#8140). The main chat's menu lists the
 		// computer's own launchers: the assistant runs them on its command line, whatever the engine.
 		purpose := r.URL.Query().Get("purpose")
-		refresh := queryRefresh(r)
 		host := ""
 		if purpose == "" || purpose == "agent.new" {
 			host = AgentStartHost(d, r.URL.Query().Get("host"))
@@ -586,6 +607,11 @@ func (c *Component) MachineLauncherRoutes() {
 			healthKeep = "" // Assistant keeps failed defaults visible in unavailable, never as pickable launchers.
 		}
 		shown, left := c.WithHealth(ctx, mid, list, healthKeep)
+		if (purpose == "" || purpose == "agent.new") && host == "" {
+			// a default a sign-in check found signed out here is left out above: what a start that keeps the default
+			// runs instead (#24277), the person seeing it before they start
+			def = c.SignedInDefaultHere(ctx, d, def, shown)
+		}
 		// A Persona-managed provider shows its display name over its ID (launcher_auto_name), and a runtime's provider the
 		// name the runtime gives it (Paseo's label, the node's display_name, #8261); tiers and default still name the
 		// ID, which clients look up here.
@@ -610,6 +636,10 @@ func (c *Component) MachineLauncherRoutes() {
 			left[i].DisplayName = shownName(l.ConfiguredLauncher)
 		}
 		out := map[string]any{"launchers": shown, "default": def}
+		if purpose == "assistant" {
+			// Match the separate assistant.main request, which resolves the default without a picker list.
+			out["main_default"] = c.assistantPickerDefaultFor(ctx, nil, PurposeMain)
+		}
 		if unavailable != nil {
 			out["unavailable"] = unavailable
 		}
@@ -643,6 +673,11 @@ func (c *Component) MachineLauncherRoutes() {
 	c.host.Handle("GET /api/v1/machines/{mid}/launchers/{name}/models", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(WithLauncherPurpose(r.Context(), r.URL.Query().Get("purpose")), 70*time.Second)
 		defer cancel()
+		refresh := r.URL.Query().Get("refresh") == "1"
+		if !refresh {
+			ctx = devicelist.WithCachedDevices(ctx)
+		}
+		ctx = c.host.WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
 		if _, ok := c.host.Device(ctx, mid); !ok {
 			apierr.Write(w, http.StatusNotFound, ErrUnknownMachine)
@@ -651,7 +686,7 @@ func (c *Component) MachineLauncherRoutes() {
 		if host := r.URL.Query().Get("host"); launcherPurpose(ctx) == "" && (host == "agy" || proto.IsEngineHost(host)) {
 			ctx = context.WithValue(ctx, LauncherModelHostKey{}, host)
 		}
-		res, err := c.AskLauncherModels(ctx, mid, r.PathValue("name"), r.URL.Query().Get("refresh") == "1")
+		res, err := c.AskLauncherModels(ctx, mid, r.PathValue("name"), refresh)
 		if err != nil {
 			writeLauncherModelsErr(w, err)
 			return
@@ -698,6 +733,8 @@ func (c *Component) pickMachine(ctx context.Context, has []string, want string) 
 func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
+	// pickMachine chooses the node to query from a live inventory. WithRequestDeviceMemo also enables WithSettingsMemo.
+	ctx = c.host.WithRequestDeviceMemo(ctx)
 	name, ok := strings.CutPrefix(r.PathValue("id"), "launcher.")
 	if !ok || name == "" {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_models"))

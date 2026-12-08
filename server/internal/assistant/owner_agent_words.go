@@ -57,7 +57,7 @@ func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, projec
 }
 
 func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Time) []proto.Session {
-	list, main := h.s.conversations(ctx, true, "")
+	list, main := h.s.searchConversations(ctx) // the older ones too: the live list keeps a week (#25046)
 	out := list[:0]
 	for _, c := range list {
 		if (c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(c) != SpaceHealth {
@@ -83,6 +83,13 @@ func (h ownerWordsHost) OwnersOwn(ctx context.Context) bool {
 	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)
 	_, guest, err := h.s.guestOf(ctx, c.machine, c.conversation)
 	return c.conversation != "" && !isOutwardReader(ctx) && err == nil && !guest
+}
+
+// OwnerSentTurn (hometerm): every message of the calling turn (a later picture alone too) is one the owner's app sent
+// from a full device, as the hub vouched: handoffUserTurn's rule; a first message via hasFirst, words only, no picture.
+func (h ownerWordsHost) OwnerSentTurn(ctx context.Context) bool {
+	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)
+	return h.s.schedule().VerifiedOwnerTurn(ctx, c.machine, c.conversation)
 }
 
 // The progress conversation's host (ownerwords/progress): the main chat, a run's conversation and its card there.

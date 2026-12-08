@@ -86,12 +86,11 @@ type agyProcKey struct {
 // agyWarmKey is everything a warm worker was started with. A worker is reused only for an equal key; a request whose
 // process key matches but whose sign-in, settings, or data root changed replaces that worker.
 type agyWarmKey struct {
-	proc          agyProcKey
-	provider      string // "gemini" or "" (agy's own sign-in); also hashed into proc.channel
-	settingsHash  [32]byte
-	tokenFile     string // the account in antigravity-oauth-token (modelrun_agy_account.go)
-	keychainStamp string // the account in the macOS login keychain (modelrun_agy_account.go)
-	realDataRoot  string
+	proc         agyProcKey
+	provider     string // "gemini" or "" (agy's own sign-in); also hashed into proc.channel
+	settingsHash [32]byte
+	signInStamp  string // canonical sign-in identity across token file and macOS keychain (modelrun_agy_account.go)
+	realDataRoot string
 }
 
 // agyWarmLaunch is how a worker for a key is started: its isolated settings.json and, for a managed launcher, the
@@ -487,10 +486,9 @@ func (n *Node) agyWarmKeyFor(ctx context.Context, p proto.ModelRunParams, builti
 		realDataRoot: realDataRoot,
 	}
 	if provider == "" {
-		// agy's own sign-in: another account, in the token file or the keychain, replaces the worker; agy's hourly
-		// refresh of the same account's token does not (#20670).
-		key.tokenFile = agyTokenFileStamp(filepath.Join(realDataRoot, "antigravity-oauth-token"))
-		key.keychainStamp = agyKeychainStampFn()
+		// agy's own sign-in: another account replaces the worker; agy's hourly refresh of the same account's token or
+		// moving the same account between token file and keychain does not (#20670).
+		key.signInStamp = agyEffectiveSignInStamp(filepath.Join(realDataRoot, "antigravity-oauth-token"), launch.managedEnv)
 	}
 	return key, launch, req, true, nil
 }
@@ -1496,6 +1494,12 @@ func (n *Node) buildAgyWarmCmd(p proto.ModelRunParams, builtinAgyBacked bool, la
 		n.launcherForScript(p.Launcher) +
 		" acp --agent " + shellQuote(agyModelRunAgentName) +
 		" --include-default-customizations=false --disable-telemetry"
+	if runtime.GOOS == "windows" {
+		script = n.launcherForScript(p.Launcher) + " acp --agent " + powerShellQuote(agyModelRunAgentName) + " --include-default-customizations=false --disable-telemetry"
+		script = localEnvironment("HOME", isoHome, localEnvironment("USERPROFILE", isoHome, localEnvironment("AGY_CLI_DISABLE_AUTO_UPDATE", "true", localUnset("ANTIGRAVITY_CLI_CONFIG_DIR", script))))
+		script = powerShellAgyFileSignIn(filepath.Join(isoHome, ".gemini", "antigravity-cli"), script)
+		script = localDirectoryCommand(wsDir, script)
+	}
 	cmd := loginShell(context.Background(), script)
 	return cmd, nil
 }

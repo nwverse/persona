@@ -15,7 +15,8 @@ import { plainMarkdown } from "../../lib/plain-markdown";
 import { conversationPage } from "../../lib/conversation-page";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
-import { onHubEvent, refreshAssistant, useStore } from "../../lib/store";
+import { markRead, onHubEvent, refreshAssistant, useStore } from "../../lib/store";
+import { manualRead } from "../../lib/manual-read";
 import { isResumed } from "../../lib/reconnect";
 import type { AssistantInfo, Session } from "../../lib/types";
 import { ConversationDeleteConfirmation, leaderItem } from "../ConversationMenuItems";
@@ -534,8 +535,9 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
   const owner = credentialOwner(), epoch = conversationDeletionScope(), manager = shownManager();
   // the background supervisor is built in (#5082): its own name and mark, and nothing to rename, archive or make 常驻
   const builtIn = useStore((x) => isBackgroundSupervisor(x.assistant, s.session_id));
-  const switched = isSwitchedMachine(s);
-  const execMachine = useStore((x) => (switched ? machineWithHub(executionMachineId(s), x.machines) : ""));
+  const execMachine = useStore((x) =>
+    isSwitchedMachine(s, x.assistant?.machine_id) ? machineWithHub(executionMachineId(s), x.machines) : "",
+  );
   const title = main ? t("sidebar.main_chat") : builtIn ? backgroundSupervisorTitle(s) : conversationTitle(s);
   const split = builtIn ? null : splitTitle(title);
   const st = activityOf(s);
@@ -563,6 +565,8 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
     : undefined;
   const [deleting, setDeleting] = useState(false);
   const items: MenuItem[] = [
+    // Manual mark as read (#7356): an Unread conversation is read from its row, as from its chat's header
+    ...(manualRead() && st === "unread" ? [{ key: "mark-read", label: t("mark-read.action"), icon: "check" as const, onSelect: () => markRead(s.machine_id, s.session_id) }] : []),
     ...(own && !s.archived ? [leaderItem(s, leader)] : []),
     ...(own ? [{ key: "rename", label: t("assistant-history.rename_ellipsis"), icon: "pencil" as const, onSelect: () => onRename(s) }] : []),
     // tags are user labels the main chat carries too; only the built-in supervisor keeps its copy-id-only menu
@@ -606,7 +610,25 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
               )}
             </span>
             {builtIn && <span data-testid="built-in" className={pill("bg-field", "text-ink-2")}>{t("assistant-history.built_in")}</span>}
-            {switched && execMachine && (
+            {/* the two marks the sidebar row carries and this page did not (#25035): pinned (the sidebar says it by the
+                group a chat sits in, which a flat page has no room for) and the to-do a chat works on */}
+            {leader && (
+              <span data-testid="row-pinned" title={t("sidebar.pinned")} className="shrink-0 text-accent">
+                <Icon name="pin" size={11} stroke={2.3} />
+                <span className="sr-only">{t("sidebar.pinned")}</span>
+              </span>
+            )}
+            {s.todo && (
+              <span
+                data-testid="row-todo"
+                title={t("sidebar.todo_tag", { title: s.todo.title })}
+                aria-label={t("sidebar.todo_tag", { title: s.todo.title })}
+                className="flex shrink-0 items-center justify-center rounded-chip bg-hover px-1 py-0.5 text-ink-3"
+              >
+                <Icon name="todo" size={10} stroke={2} />
+              </span>
+            )}
+            {execMachine && (
               <span
                 data-execution-machine={s.execution_machine_id}
                 title={t("chat-chatview.running_on_computer", { computer: execMachine })}

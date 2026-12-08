@@ -16,10 +16,14 @@ let mainScreen = false;
 const REST_CATALOG_MAX_WAIT_MS = 10_000;
 let releaseRest: (() => void) | undefined;
 
-export function deferMainRestCatalog(): Promise<void> | undefined {
+export function isMainConversationAddress(): boolean {
   const { pathname, hash } = window.location;
   const path = stripBase(pathname);
-  if (!/^\/(?:persona\/?)?$/.test(path) || /^#\/?authorize-browser(?:\?|$)/.test(hash)) return undefined;
+  return /^\/(?:persona\/?)?$/.test(path) && !/^#\/?authorize-browser(?:\?|$)/.test(hash);
+}
+
+export function deferMainRestCatalog(): Promise<void> | undefined {
+  if (!isMainConversationAddress()) return undefined;
   return new Promise<void>((resolve) => {
     const events = new AbortController();
     const options = { capture: true, signal: events.signal };
@@ -52,6 +56,19 @@ export function isMainFirstScreenPending(): boolean {
 export function afterFirstMessages(): Promise<void> {
   if (release) absoluteTimer ??= setTimeout(releaseSidebar, MAX_WAIT_MS);
   return firstMessages;
+}
+
+/** Run now unless the main conversation's first messages are pending. */
+export function whenFirstMessages(run: () => void): () => void {
+  if (!isMainFirstScreenPending()) {
+    run();
+    return () => {};
+  }
+  let cancelled = false;
+  void afterFirstMessages().then(() => {
+    if (!cancelled) run();
+  });
+  return () => { cancelled = true; };
 }
 
 export function startFirstScreenItemsCap(): void {

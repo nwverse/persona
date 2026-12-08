@@ -89,6 +89,9 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 // todo's decisions. A recurring check's answer goes to the supervisor. Other replies go to the task's Agent.
 // When the reply also carried pictures or files, only the words go on and the note says so (#5107).
 func (s *Service) acceptReply(ctx context.Context, messageID, text string, media bool, ids ...string) bool {
+	// This is an explicit owner reply to a card, including OK/pass words and option text. Mark every branch once;
+	// automatic deadline/default paths never call acceptReply (#24559).
+	ctx = withOwnerDecisionAnswer(ctx)
 	id, earlier := s.acceptFor(ids...)
 	if id == "" {
 		return false
@@ -250,7 +253,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	}
 	sendCtx := ctx
 	if decideAsk(&ask) {
-		sendCtx = withTaskDecisionSend(ctx, ask.AskedAt)
+		sendCtx = withTaskDecisionSend(withOwnerDecisionAnswer(ctx), ask.AskedAt)
 	}
 	if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, text, nil); err != nil {
 		s.logf("task %s: acceptance to agent: %v", id, err)
@@ -317,6 +320,7 @@ type acceptResult struct {
 	taken             bool
 	undelivered       error
 	supervisorHandled bool
+	delivery          string // "pending" when the answer is durable but Agent delivery is not confirmed
 }
 
 func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
@@ -324,14 +328,18 @@ func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
 // decisionNotDelivered finishes a recorded decision whose Agent could not take it. The supervisor gets one handoff per
 // ask round; the hub does not resend it. The caller owns the decision row and the ask's answered marker.
 func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt time.Time, choice string, cause error) (acceptResult, error) {
-	l := s.botLang(ctx)
 	if err := s.userDecided(ctx, id, askedAt); err != nil {
 		return acceptResult{}, err
 	}
-	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
-		Detail: i18n.T(l, "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200),
-			"error": decisionNotDeliveredReason(cause, l)})})
+	s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx)))
 	return acceptResult{taken: true, undelivered: cause}, nil
+}
+
+// handUndeliveredDecision tells task id's supervisor to pass on the owner's decision choice on round askedAt, which
+// did not reach the Agent (reason: why).
+func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) {
+	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
+		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})})
 }
 
 // acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest
@@ -365,6 +373,13 @@ func ownerPassPending(a *acceptAsk, t Todo) bool {
 
 // acceptTryAsDismissalLocked holds only this task's action lock across its send, not the book mutex.
 func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card string, askedAt time.Time, byDefault bool) (acceptResult, error) {
+	if !byDefault && !askedAt.IsZero() {
+		if asked := askedAt.Format(timeKeyLayout); asked != "" {
+			if result, found, err := s.replayDecisionAnswer(ctx, id, asked, ""); found {
+				return result, err
+			}
+		}
+	}
 	t, todoOK := s.todoNow(id)
 	if todoOK && byDefault { // Hidden is not answered: no default is taken for a dismissed round
 		if dismissed, err := s.decisionDismissed(ctx, t); err != nil || dismissed {
@@ -609,8 +624,8 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 // verified, its todo's chat thread and where the request came from hear it, and its cards say so.
 func (s *Service) taskVerified(ctx context.Context, id string, a acceptAsk) {
 	s.setTaskStageKind(ctx, id, "verify", "", "", true)
-	s.chat().ThreadPost(id, larkhost.ThreadEvent{Kind: larkhost.ThreadTodoAccepted}) // and the todo's chat thread
-	s.sourceReportSoon(id, sourceReportWait)                                         // and where the request came from (todo_source.go)
+	s.postThreadEvent(ctx, id, "", "", larkhost.ThreadEvent{Kind: larkhost.ThreadTodoAccepted}) // and the todo's chat thread
+	s.sourceReportSoon(id, sourceReportWait)                                                    // and where the request came from (todo_source.go)
 	s.updateAskCards(ctx, id, a)
 }
 

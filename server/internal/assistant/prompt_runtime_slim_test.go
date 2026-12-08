@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -79,7 +80,7 @@ func TestPromptRuntimeSlim(t *testing.T) {
 				}
 			}
 			for _, text := range []string{claude, variant.nonClaude} {
-				for _, alias := range []string{"mcp__jarvis", "jarvis_settings"} {
+				for _, alias := range []string{"mcp__" + compat.MCPServer, compat.SettingsTool} {
 					if !strings.Contains(before, alias) || strings.Contains(text+policy, alias) {
 						t.Errorf("legacy alias %q should appear only with the switch off", alias)
 					}
@@ -103,7 +104,7 @@ func TestPromptRuntimeSlimSupervisionBoundary(t *testing.T) {
 	legacy := s.claudeMD(ctx, "server", false)
 	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = new(true) })
 	slim := s.claudeMD(ctx, "server", false)
-	const duplicated = "信号、卡片、启动补救、验收和取消跟随督办者"
+	const duplicated = "信号、卡片、启动补救、验收、取消跟随督办者"
 	if !strings.Contains(legacy, duplicated) || strings.Contains(slim, duplicated) {
 		t.Fatal("detailed supervision routing should occur only in the legacy baseline")
 	}
@@ -113,28 +114,42 @@ func TestPromptRuntimeSlimSupervisionBoundary(t *testing.T) {
 }
 
 func TestPromptRuntimeSlimSettings(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		saved func(Settings) *bool
+	}{
+		{"prompt_runtime_slim", func(v Settings) *bool { return v.PromptRuntimeSlim }},
+		{"conversation_topics_context", func(v Settings) *bool { return v.ConversationTopicsContext }},
+		{"conversation_topics_auto", func(v Settings) *bool { return v.ConversationTopicsAuto }},
+		{"approval_plain_explain", func(v Settings) *bool { return v.ApprovalPlainExplain }},
+	} {
+		t.Run(tc.field, func(t *testing.T) { testOffByDefaultSetting(t, tc.field, tc.saved) })
+	}
+}
+
+func testOffByDefaultSetting(t *testing.T, field string, saved func(Settings) *bool) {
 	s := newTestService(t, newFakeHub().withMachine())
 	ctx := t.Context()
+	key := "assistant." + field
 	request := func(method, body string) bool {
 		t.Helper()
 		r := httptest.NewRequest(method, "/api/v1/assistant?manager=assistant", strings.NewReader(body)).WithContext(ctx)
 		r.Header.Set(RoleHeader, "full")
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
-		var profile struct {
-			PromptRuntimeSlim *bool `json:"prompt_runtime_slim"`
-		}
-		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &profile) != nil || profile.PromptRuntimeSlim == nil {
+		var profile map[string]json.RawMessage
+		var on *bool
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &profile) != nil || json.Unmarshal(profile[field], &on) != nil || on == nil {
 			t.Fatalf("%s profile = %d %s", method, w.Code, w.Body.String())
 		}
-		return *profile.PromptRuntimeSlim
+		return *on
 	}
 	tool := func(args string) proto.ToolResult {
 		return s.Tool(ctx, ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "c1", Arguments: json.RawMessage(args)})
 	}
 	get := func(want bool) {
 		t.Helper()
-		out := tool(`{"action":"get","key":"assistant.prompt_runtime_slim"}`)
+		out := tool(`{"action":"get","key":"` + key + `"}`)
 		if out.IsError || len(out.Content) != 1 || out.Content[0].Text != strconv.FormatBool(want) {
 			t.Fatalf("persona_settings get = %+v, want %t", out, want)
 		}
@@ -143,20 +158,23 @@ func TestPromptRuntimeSlimSettings(t *testing.T) {
 		t.Fatal("the switch is on by default")
 	}
 	get(false)
-	if !request(http.MethodPatch, `{"prompt_runtime_slim":true}`) {
-		t.Fatal("PATCH did not enable the switch")
+	if !request(http.MethodPut, `{"`+field+`":true}`) {
+		t.Fatal("PUT did not enable the switch")
+	}
+	if request(http.MethodPatch, `{"`+field+`":false}`) || !request(http.MethodPatch, `{"`+field+`":true}`) {
+		t.Fatal("PATCH did not update the switch")
 	}
 	get(true)
-	if !tool(`{"action":"set","key":"assistant.prompt_runtime_slim","value":null}`).IsError {
+	if !tool(`{"action":"set","key":"` + key + `","value":null}`).IsError {
 		t.Fatal("persona_settings accepted null as a boolean")
 	}
 
 	done := make(chan proto.ToolResult, 1)
 	go func() {
-		done <- tool(`{"action":"set","key":"assistant.prompt_runtime_slim","value":false}`)
+		done <- tool(`{"action":"set","key":"` + key + `","value":false}`)
 	}()
 	card, ok := awaitCard(s)
-	if !ok || !strings.Contains(string(card.ToolInput), promptRuntimeSlimKey) {
+	if !ok || !strings.Contains(string(card.ToolInput), key) {
 		t.Fatal("persona_settings did not ask the owner to approve the change")
 	}
 	if !request(http.MethodGet, "") {
@@ -174,8 +192,8 @@ func TestPromptRuntimeSlimSettings(t *testing.T) {
 		t.Fatal("persona_settings did not finish after approval")
 	}
 	get(false)
-	var saved Settings
-	if _, err := s.store().Setting(ctx, settingsKey, &saved); err != nil || saved.PromptRuntimeSlim == nil || *saved.PromptRuntimeSlim {
+	var v Settings
+	if _, err := s.store().Setting(ctx, settingsKey, &v); err != nil || saved(v) == nil || *saved(v) {
 		t.Fatalf("approved false value was not persisted: %v", err)
 	}
 }

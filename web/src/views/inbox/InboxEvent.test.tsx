@@ -323,6 +323,8 @@ describe("a reply suggestion whose conversation received new messages", () => {
       const area = host.querySelector<HTMLTextAreaElement>("[data-suggestion-editor]")!;
       expect(area.value).toBe(edit);
       expect(area.readOnly).toBe(true);
+      expect(area.classList).not.toContain("bg-field");
+      expect(area.classList).not.toContain("resize-y");
     } else {
       expect(host.querySelector("[data-suggestion-text]")?.textContent).toBe(item.suggestion.text);
     }
@@ -719,6 +721,25 @@ describe("收件箱事件：详情", () => {
     act(() => root.render(<EventBody item={{ ...assistant, source: "github" }} onSource={() => {}} />));
     expect(host.querySelectorAll('[data-chain-id="c1"] button')).toHaveLength(2);
   });
+  it("opens assistant report links on the source machine from the Inbox item", async () => {
+    const item: InboxItem = {
+      ...plain(reply), id: "assistant:report", source: "assistant", kind: "assistant_post",
+      summary: "Daily report", body: "[Daily report](/tmp/daily.html)", suggestion: undefined,
+      handling: undefined, agent: undefined, chain: undefined, connector: { thread: "m1/report-session" },
+    };
+    const reportHref = async (post: InboxItem) => {
+      await act(async () => root.render(<EventBody item={post} onSource={() => {}} />));
+      return host.querySelector("[data-event-text] a")?.getAttribute("href");
+    };
+    expect(await reportHref(item)).toBe("/machines/m1/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, handling: { owner: "manager", state: "looking", machine_id: "m2", session_id: "s2" } }))
+      .toBe("/machines/m2/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, agent: { machine_id: "m3", session_id: "s3", state: "idle" } }))
+      .toBe("/machines/m3/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, connector: undefined, chain: [
+      { id: "link", kind: "session", text: "Conversation", link: { type: "session", machine_id: "m4", session_id: "s4" } },
+    ] })).toBe("/machines/m4/html?path=%2Ftmp%2Fdaily.html");
+  });
   it("labels each kind's buttons", () => {
     act(() => root.render(<EventBody item={agentSuggestion} onSource={() => {}} />));
     expect(buttons()).toEqual(expect.arrayContaining(["驳回", "修改", "开始"]));
@@ -808,6 +829,9 @@ describe("收件箱事件：详情", () => {
     await press("修改");
     const area = host.querySelector<HTMLTextAreaElement>("[data-suggestion-editor]")!;
     expect(area.value).toBe(reply.suggestion!.text);
+    expect(area.classList).toContain("resize-y");
+    expect(area.classList).toContain("max-h-[45vh]");
+    expect(area.rows).toBe(2);
     const say = host.querySelector<HTMLInputElement>("[data-suggestion-say]")!;
     const sayButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "补充说明")!;
     expect(sayButton().disabled).toBe(true);
@@ -825,6 +849,23 @@ describe("收件箱事件：详情", () => {
     expect(sent?.json).toMatchObject({ version: 2, action: "instruct", text: "别这么回，先问时间" });
     // it did not go through (offline here): the editor stays with the words
     expect(host.querySelector("[data-suggestion-editor]")).not.toBeNull();
+  });
+
+  it("fits the editor to wrapped text on open", async () => {
+    const longReply = {
+      ...reply,
+      suggestion: { ...reply.suggestion!, text: "我把确认过的时间和交付安排都写在这里，方便会前对照。".repeat(7) },
+    };
+    act(() => root.render(<EventBody item={longReply} onSource={() => {}} />));
+    const height = vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockReturnValue(204);
+    try {
+      await press("修改");
+      const area = host.querySelector<HTMLTextAreaElement>("[data-suggestion-editor]")!;
+      expect(area.value).toBe(longReply.suggestion.text);
+      expect(area.style.getPropertyValue("--reply-draft-height")).toBe("204px");
+    } finally {
+      height.mockRestore();
+    }
   });
   it("a chain entry goes to its source at its position, or opens its messages in place", async () => {
     const onSource = vi.fn();

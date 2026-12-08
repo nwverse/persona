@@ -6,6 +6,7 @@
 // conversation; a link, a task and an Agent stay until closed (they are not tied to the conversation they came from).
 import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
 import type { DiffScope, MarkdownAnchor } from "./comments";
+import type { MessagePinRole } from "./message-pins";
 import { followSubagentLink } from "./subagent-link";
 
 /** Maximum number of previous panels kept in the side-panel back stack. */
@@ -63,14 +64,16 @@ export type TaskPanelAgent = { mid: string; sid: string; awaitingLink?: boolean 
 
 export type Panel =
   /** `path`: the folder to open at; `file`: a file open in it (a panel brought back, lib/panel-memory.ts); `highlight`: a name
-   *  in the folder to mark (the viewer's Show in Files, #5827). */
-  | { kind: "files"; mid: string; sid: string; cwd: string; path?: string; file?: string; highlight?: string }
+   *  in the folder to mark (the viewer's Show in Files, #5827); `kept`: brought back by lib/panel-memory.ts, so a folder or
+   *  file gone since falls back quietly (#25359). */
+  | { kind: "files"; mid: string; sid: string; cwd: string; path?: string; file?: string; highlight?: string; kept?: boolean }
   | { kind: "git"; mid: string; sid: string; cwd: string; at?: GitSpot }
   /** Reviewing the session's changes (#151): `scope` to open at, `at` a comment's file and line to go to, or a changed
    *  file to scroll to (`path` from the repository's root, or a full path inside it; no `line`). */
   | { kind: "review"; mid: string; sid: string; cwd: string; scope?: "uncommitted" | "branch" | "commit" | "turn" | "session"; base?: string; target?: string; live?: boolean; at?: ReviewSpot }
-  /** The transcript's own edits, by exchange or session: `turn` scopes the exchange and `at` selects a file / call. */
-  | { kind: "changes"; mid: string; sid: string; turn?: string; at?: { path: string; call?: string } }
+  /** The transcript's own edits, by exchange or session: `turn` scopes the exchange, `scope` "session" shows the whole
+   *  session's instead (kept with the panel, #25359), and `at` selects a file / call. */
+  | { kind: "changes"; mid: string; sid: string; turn?: string; scope?: "session"; at?: { path: string; call?: string } }
   /** `sid`: the session whose message box takes the comments made in it (else the one last used). `readOnly`: suppress
    *  edit and Show-in-Files write entries (for read-only archive views such as disabled Health data). */
   | { kind: "file"; mid: string; path: string; cwd?: string; line?: number; to?: number; sid?: string; readOnly?: boolean; navigationId?: string; markdown?: MarkdownAnchor }
@@ -114,7 +117,11 @@ export type Panel =
   /** A waiting card's Details (views/chat/card-details.ts, #24195): what its fold holds, drawn beside the chat so the
    *  card and its answers stay in view (DESIGN_SYSTEM 3.10.1: a fold in the bottom decision area opens a panel). The
    *  card hands it over by key and draws it there itself; the panel closes when the card goes. */
-  | { kind: "card-details"; key: string };
+  | { kind: "card-details"; key: string }
+  /** A conversation message opened beside the chat for side-by-side reading (#25420): reads live text from
+   *  `useMessagePins(mid, sid)` when pinned, or falls back to the carried snapshot so opening from the message menu
+   *  works smoothly without pinning first or extra network calls. Session-scoped: closes on conversation switch. */
+  | { kind: "message"; mid: string; sid: string; id: string; lineId?: string; role?: MessagePinRole; text?: string; excerpt?: string; ts?: string; speaker?: string };
 
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
@@ -174,6 +181,7 @@ function panelTargetKey(p: Panel): string {
     case "sides":
     case "background":
     case "subagent":
+    case "message":
       return `${p.kind}:${p.mid}/${p.sid}`;
     case "file":
       return `file:${p.mid}:${p.path}${p.readOnly ? ":ro" : ""}`;
@@ -199,6 +207,9 @@ const sub = (l: () => void) => {
   return () => listeners.delete(l);
 };
 const emit = () => listeners.forEach((l) => l());
+
+/** Calls `l` whenever the open panel or the back stack changes; returns the unsubscribe. */
+export const subscribePanel = sub;
 
 export function openPanel(p: Panel | null, options?: OpenPanelOptions) {
   // a subagent's conversation is not opened (#5030): its parent's chat, at the subagent's card
@@ -280,7 +291,11 @@ export function togglePanel(p: Panel) {
   const c = current;
   const sameKind = c && c.kind === p.kind && (
     c.kind === "usage"
-    || ("mid" in c && "mid" in p && c.mid === p.mid && ("sid" in c && "sid" in p ? c.sid === p.sid : true))
+    || (
+      "mid" in c && "mid" in p && c.mid === p.mid
+      && ("sid" in c && "sid" in p ? c.sid === p.sid : true)
+      && (c.kind === "message" && p.kind === "message" ? c.id === p.id : true)
+    )
   );
   openPanel(sameKind ? null : p, { push: false });
 }

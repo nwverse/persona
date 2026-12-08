@@ -17,6 +17,11 @@ import {
   resolveOutboundSenderState
 } from '../core/OutboundSenders';
 import type {
+  AgentCardActions,
+  CardActionState,
+  QuestionHeadingResolution
+} from '../core/CardActions';
+import type {
   DelegatedQuestion,
   DelegatedQuestionOption,
   InteractionReansweredPayload,
@@ -31,6 +36,7 @@ export const SECRET_HANDOFF_FEATURE: string = 'secret_handoff';
 export const SECRET_RUN_ENV_FEATURE: string = 'secret_run_env';
 export const SECRET_HANDOFF_REFUSED_CODE: string = 'secret_handoff_elsewhere';
 export const SECRET_RUN_ENV_REFUSED_CODE: string = 'secret_run_env_elsewhere';
+export const SESSION_REVIEW_TOOL: string = 'persona_session_review';
 export const DELEGATED_KEPT_MAX: number = 50;
 
 export function secretResolveFeaturesHeader(
@@ -201,6 +207,62 @@ export function interactionIsSecretRun(request: Decision): boolean {
   return request.kind === 'permission' && interactionToolName(request) === SECRET_RUN_TOOL;
 }
 
+export function interactionIsSessionReview(request: Decision): boolean {
+  return request.kind === 'question' && interactionToolName(request) === SESSION_REVIEW_TOOL;
+}
+
+export function interactionSummary(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'summary').trim();
+}
+
+export function interactionReviewKind(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'review_kind').trim();
+}
+
+export function interactionReviewReport(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'review_report');
+}
+
+export function interactionReviewCount(request: Decision): number | undefined {
+  const value = rawInteraction(request)['review_count'];
+  return typeof value === 'number' && Number.isFinite(value as number) ? Math.trunc(value as number) : undefined;
+}
+
+export function interactionBlockingCount(request: Decision): number | undefined {
+  const value = rawInteraction(request)['blocking_count'];
+  return typeof value === 'number' && Number.isFinite(value as number) ? Math.trunc(value as number) : undefined;
+}
+
+export function interactionReviewerSessionId(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reviewer_session_id').trim();
+}
+
+export function interactionReviewerLauncher(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reviewer_launcher').trim();
+}
+
+export function interactionReviewerModel(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reviewer_model').trim();
+}
+
+export function interactionReviewerLabel(request: Decision): string {
+  const launcher = interactionReviewerLauncher(request);
+  const model = interactionReviewerModel(request);
+  if (launcher && model && model !== launcher) return launcher + ' (' + model + ')';
+  return launcher || model;
+}
+
+export function interactionReviewContentHash(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'review_content_hash').trim();
+}
+
+export function interactionSessionReviewUid(request: Decision): string {
+  const data = rawInteraction(request);
+  const machine = request.machine || Wire.text(data, 'machine_id');
+  const session = request.session || Wire.text(data, 'session_id');
+  return [machine, session, request.id, interactionCreatedAt(request), interactionReviewContentHash(request)].join('|');
+}
+
 export function interactionSenderOptions(request: Decision): SenderOption[] {
   if (request.kind !== 'permission') return [];
   return parseSenderOptions(rawInteraction(request)['sender_options']);
@@ -266,6 +328,10 @@ export function interactionRequiresCardInput(request: Decision): boolean {
   const data = rawInteraction(request);
   const tool = Wire.text(data, 'tool_name');
   if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
+  if (request.kind === 'question') {
+    return !!request.contextView || Wire.rows(data, 'questions').some((question: Record<string, Object>) =>
+      !!Wire.text(question, 'body').trim());
+  }
   if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) return true;
   return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
 }
@@ -338,6 +404,22 @@ export function interactionToolName(request: Decision): string {
   return Wire.text(rawInteraction(request), 'tool_name');
 }
 
+/** The Hub-declared `card` actions object on an interaction payload (#24222), when present. */
+export function interactionCard(request: Decision): Record<string, Object> | undefined {
+  const outer = rawRecord(request);
+  const inner = Wire.object(outer, 'interaction');
+  const fromInner = Wire.object(inner, 'card');
+  if (Object.keys(fromInner).length > 0) return fromInner;
+  const fromOuter = Wire.object(outer, 'card');
+  return Object.keys(fromOuter).length > 0 ? fromOuter : undefined;
+}
+
+/** Whether approving this interaction writes externally for others to see (#24269). */
+export function interactionOutwardWrite(request: Decision): boolean {
+  const data = rawInteraction(request);
+  return Wire.bool(data, 'outward_write');
+}
+
 /** Whether the Hub forbids handing this interaction card back to the computer terminal (#16534). */
 export function interactionNoHandBack(request: Decision): boolean {
   const data = rawInteraction(request);
@@ -346,9 +428,79 @@ export function interactionNoHandBack(request: Decision): boolean {
   return false;
 }
 
+function declaredActionMap(card: Record<string, Object>): Map<string, boolean> | undefined {
+  const hasClass = card['card_class'] !== undefined && card['card_class'] !== null;
+  const hasActions = card['actions'] !== undefined && card['actions'] !== null;
+  if (!hasClass && !hasActions) return undefined;
+  if (hasClass) {
+    if (typeof card['card_class'] !== 'string') return undefined;
+    if (!['answer', 'approve', 'confirm_send', 'tell'].includes(String(card['card_class']))) return undefined;
+  }
+  const map = new Map<string, boolean>();
+  if (hasActions) {
+    if (!Array.isArray(card['actions'])) return undefined;
+    const list = card['actions'] as Object[];
+    for (const rawEntry of list) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return undefined;
+      const entry = rawEntry as Record<string, Object>;
+      const key = Wire.text(entry, 'key');
+      if (!['later', 'dismiss', 'ask_in_main', 'skip', 'hand_back', 'write_other'].includes(key)) return undefined;
+      map.set(key, Wire.bool(entry, 'disabled'));
+    }
+  }
+  return map;
+}
+
+/** Resolve all secondary actions for an interaction card against the Hub contract and device limits. */
+export function interactionAgentCardActions(
+  request: Decision,
+  localOnly: boolean = false,
+  canApprove: boolean = true
+): AgentCardActions {
+  const held = interactionSupervisorHeld(request);
+  if (held) {
+    return { skip: undefined, handBack: undefined, writeOther: undefined, isReadOnlyHeld: true };
+  }
+  if (request.kind === 'call_screen') {
+    return { skip: undefined, handBack: undefined, writeOther: undefined, isReadOnlyHeld: false };
+  }
+  const data = rawInteraction(request);
+  const tool = Wire.text(data, 'tool_name').trim();
+  const isAskUser = tool === 'ask_user' || tool.endsWith('__ask_user');
+  const isToolLoop = tool === 'persona_tool_loop' || tool.endsWith('__tool_loop');
+  const isTriage = tool === 'persona_triage' || tool.endsWith('__triage');
+  const isReview = tool === SESSION_REVIEW_TOOL || tool.endsWith('__session_review');
+  const noHandBackExplicit = Wire.bool(data, 'no_hand_back') ||
+    (Wire.has(data, 'can_hand_back') && !Wire.bool(data, 'can_hand_back'));
+  const noHandBack = noHandBackExplicit || isAskUser;
+  const card = interactionCard(request);
+  const declared = card ? declaredActionMap(card) : undefined;
+  const makeFlag = (disabled: boolean): CardActionState => ({ disabled });
+  if (declared) {
+    const skip: CardActionState | undefined = !localOnly && declared.has('skip') ? makeFlag(!!declared.get('skip')) : undefined;
+    const handBack: CardActionState | undefined = !noHandBack && declared.has('hand_back') ? makeFlag(!!declared.get('hand_back')) : undefined;
+    const writeOther: CardActionState | undefined = (!localOnly && !(isTriage && !canApprove) && declared.has('write_other'))
+      ? makeFlag(!!declared.get('write_other'))
+      : undefined;
+    return { skip, handBack, writeOther, isReadOnlyHeld: false };
+  }
+  const isQuestion = request.kind === 'question';
+  const canCancel = isQuestion && Wire.bool(data, 'can_cancel');
+  const legacyHandBack = !noHandBack && tool !== SECRET_RUN_TOOL && tool !== SECRET_HANDOFF_TOOL &&
+    !isTriage && !isReview && tool !== 'message_send';
+  return {
+    skip: isQuestion && canCancel && !localOnly ? makeFlag(false) : undefined,
+    handBack: legacyHandBack ? makeFlag(false) : undefined,
+    writeOther: isQuestion && !localOnly && !isToolLoop && !isReview && !(isTriage && !canApprove)
+      ? makeFlag(false)
+      : undefined,
+    isReadOnlyHeld: false
+  };
+}
+
 /** Whether this interaction card may be handed back ("Handle in Terminal on Computer" / dismiss). */
 export function interactionCanHandBack(request: Decision): boolean {
-  return interactionToolName(request) !== 'ask_user' && !interactionNoHandBack(request);
+  return !!interactionAgentCardActions(request, false, true).handBack;
 }
 
 export function interactionQuestionHeader(request:Decision, key:string):string {
@@ -356,13 +508,101 @@ export function interactionQuestionHeader(request:Decision, key:string):string {
   return question ? Wire.text(question,'header') : '';
 }
 
+export type QuestionTextFormat = 'plain' | 'markdown';
+
+export interface InteractionQuestionBody {
+  body: string;
+  bodyFormat: QuestionTextFormat;
+}
+
+export interface InteractionQuestionPresentation {
+  format: QuestionTextFormat;
+  bodies: Map<string, InteractionQuestionBody>;
+}
+
+/** Decode question presentation from the retained wire payload, keyed by the exact question text. */
+export function interactionQuestionPresentation(request: Decision): InteractionQuestionPresentation {
+  const bodies = new Map<string, InteractionQuestionBody>();
+  if (request.kind !== 'question') return { format: 'plain', bodies };
+  const data = rawInteraction(request);
+  for (const question of Wire.rows(data, 'questions')) {
+    const body = Wire.text(question, 'body');
+    if (body.trim()) {
+      bodies.set(Wire.text(question, 'question'), {
+        body,
+        bodyFormat: Wire.text(question, 'body_format').trim() === 'markdown' ? 'markdown' : 'plain'
+      });
+    }
+  }
+  return { format: Wire.text(data, 'format') === 'markdown' ? 'markdown' : 'plain', bodies };
+}
+
+export interface QuestionBodyDisclosure {
+  height: number | undefined;
+  action: 'agent_expand' | 'agent_collapse' | undefined;
+}
+
+/** The natural height accounts for wrapping, Markdown blocks and the system text size. */
+export function questionBodyDisclosure(naturalHeight: number, limit: number, expanded: boolean): QuestionBodyDisclosure {
+  if (naturalHeight <= 0 || !Number.isFinite(naturalHeight)) return { height: undefined, action: undefined };
+  if (naturalHeight <= limit) return { height: naturalHeight, action: undefined };
+  return expanded ? { height: naturalHeight, action: 'agent_collapse' } : { height: limit, action: 'agent_expand' };
+}
+
+export function interactionQuestionHeading(
+  request: Decision,
+  session: Record<string, Object>,
+  taskAgent?: Record<string, Object>
+): QuestionHeadingResolution {
+  const data = rawInteraction(request);
+  const tool = Wire.text(data, 'tool_name').trim();
+  const rawAgent = Wire.text(data, 'agent').trim();
+  const rawAgentLower = rawAgent.toLowerCase();
+  const rawLabel = Wire.text(data, 'agent_label').trim();
+  const sessionLabel = Wire.text(session, 'agent_label').trim();
+  const sessionLauncher = Wire.text(session, 'launcher').trim();
+  const taskLabel = taskAgent ? (Wire.text(taskAgent, 'agent_label') || Wire.text(taskAgent, 'agent')).trim() : '';
+
+  if (request.kind === 'question') {
+    if (tool === 'ask_user' || tool.endsWith('__ask_user') || tool === 'persona_triage' ||
+      tool === 'persona_tool_loop' || tool === SESSION_REVIEW_TOOL) {
+      return { isClaude: false, isPersona: true, agentDisplay: 'Persona' };
+    }
+    if (rawAgentLower === 'claude' || rawAgentLower === 'claude_code') {
+      return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
+    }
+    if (rawAgentLower === 'codex') {
+      return { isClaude: false, isPersona: false, agentDisplay: 'Codex' };
+    }
+    if (tool === 'AskUserQuestion' && !rawAgent && !taskLabel) {
+      return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
+    }
+    if (!tool && !rawAgent && !rawLabel && !sessionLabel && !sessionLauncher && !taskLabel) {
+      return { isClaude: false, isPersona: true, agentDisplay: 'Persona' };
+    }
+  }
+  if (tool === 'ask_user' || tool.endsWith('__ask_user')) {
+    return { isClaude: false, isPersona: true, agentDisplay: 'Persona' };
+  }
+  if (rawAgentLower === 'claude' || rawAgentLower === 'claude_code') {
+    return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
+  }
+  if (rawAgentLower === 'codex') {
+    return { isClaude: false, isPersona: false, agentDisplay: 'Codex' };
+  }
+  if (rawAgentLower === 'paseo' && (!rawLabel || rawLabel.toLowerCase() === 'paseo')) {
+    const resolved = sessionLabel || sessionLauncher || rawLabel || rawAgent;
+    return { isClaude: resolved.toLowerCase() === 'claude', isPersona: false, agentDisplay: resolved };
+  }
+  const fallback = rawLabel || taskLabel || rawAgent;
+  if (fallback.toLowerCase() === 'claude') {
+    return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
+  }
+  return { isClaude: false, isPersona: !fallback, agentDisplay: fallback || 'Persona' };
+}
+
 export function interactionCardAgent(request:Decision, session:Record<string,Object>):string {
-  const data=rawInteraction(request), agent=Wire.text(data,'agent'), label=Wire.text(data,'agent_label');
-  if (Wire.text(data,'tool_name')==='ask_user') return 'Persona';
-  if (!agent || agent==='claude') return 'Claude';
-  if (agent==='codex') return 'Codex';
-  if (agent==='paseo' && (!label || label.toLowerCase()==='paseo')) return Wire.text(session,'agent_label') || Wire.text(session,'launcher') || label || agent;
-  return label || agent;
+  return interactionQuestionHeading(request, session).agentDisplay;
 }
 
 export function interactionPermissionTool(request:Decision):string {
@@ -1037,6 +1277,8 @@ export function decodeInteractionDecision(input: Record<string, Object>): Decisi
   decision.status = Wire.text(input, 'status', Wire.text(interaction, 'status', 'open'));
   decision.raw = JSON.stringify(input);
   if (decision.kind === 'question') {
+    const context = Wire.object(interaction, 'context_view');
+    if (Object.keys(context).length > 0) decision.contextView = context;
     decision.fields = Wire.rows(interaction, 'questions').map((question: Record<string, Object>) =>
       decisionField(Wire.text(question, 'question'), Wire.text(question, 'question'), true,
         Wire.bool(question, 'multi_select') ? 'multi_choice' : 'choice', Wire.rows(question, 'options').map((option: Record<string, Object>) => Wire.text(option, 'label'))));
@@ -1080,7 +1322,17 @@ export function interactionSkipReason(request: Decision): string {
   }
   return '';
 }
-export function interactionScreenCanCancel(request: Decision): boolean { return request.kind === 'question' && Wire.bool(rawInteraction(request), 'can_cancel'); }
+/** Whether the Hub card.actions explicitly includes `actionKey`. */
+export function interactionHasDeclaredAction(request: Decision, actionKey: string): boolean {
+  const card = interactionCard(request);
+  const declared = card ? declaredActionMap(card) : undefined;
+  return !!declared && declared.has(actionKey);
+}
+
+export function interactionScreenCanCancel(request: Decision): boolean {
+  return request.kind === 'question' &&
+    (Wire.bool(rawInteraction(request), 'can_cancel') || interactionHasDeclaredAction(request, 'skip'));
+}
 
 export function interactionSchemaFields(request: Decision): InteractionSchemaField[] { return schemaFields(request); }
 
@@ -1165,7 +1417,7 @@ export function interactionResolution(request: Decision, action: string, values:
   }
   if (request.kind === 'question') {
     if (action === 'cancel') {
-      if (!Wire.bool(data, 'can_cancel')) throw new Error('unsupported');
+      if (!Wire.bool(data, 'can_cancel') && !interactionHasDeclaredAction(request, 'skip')) throw new Error('unsupported');
       return Wire.payload(['cancel'], [true]);
     }
     const questions = Wire.rows(data, 'questions');

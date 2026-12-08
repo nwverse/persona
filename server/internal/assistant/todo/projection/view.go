@@ -235,12 +235,12 @@ func (r *reading) closedWork() (placement, bool) {
 func (r *reading) outcome() (assistantwire.TodoReason, *assistantwire.TodoLine) {
 	f := r.f
 	cancelled := f.CancelledAt != nil || f.DoneBy == doneByCancelled ||
-		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled
+		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled || f.cancelledStart()
 	switch {
-	case f.StartError != "": // only a superseded failed start is closed with its error
-		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
-	case cancelled:
+	case cancelled: // a cancellation wins over everything else, a superseded failed start's too (SOP rule 0)
 		return assistantwire.TodoReasonCanceled, line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+	case f.StartError != "": // the other failed start closed with its error is a superseded one
+		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
 	case f.DoneBy == doneByReported:
 		return assistantwire.TodoReasonReported, line(assistantwire.TodoLineKeyReported)
 	}
@@ -479,6 +479,15 @@ func (r *reading) decisionAsk() *Ask {
 	return a
 }
 
+// blockedAsk is the to-do's own decision whose recorded answer the Agent's computer refused before anything was typed
+// (#25490): it waits on the owner again until answered again, though the persisted state moved on when it was answered.
+func (r *reading) blockedAsk() *Ask {
+	if a := r.decisionAsk(); a != nil && a.Delivery == deliveryBlocked {
+		return a
+	}
+	return nil
+}
+
 // dismissed: the owner chose Don't handle on the decision round, so it no longer waits on them.
 func (r *reading) dismissed() bool {
 	return r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != ""
@@ -494,7 +503,7 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 	round := listed(a.AskedAt)
 	out := assistantwire.OwnerAsk{ID: DecisionAskID(a.AskedAt), Kind: assistantwire.OwnerAskKindDecision,
 		Home: assistantwire.OwnerAskHomeTodo, Round: round, Text: a.Question, Recommend: a.Recommend,
-		Options: a.Options, CanWait: r.canWaitAsk(a)}
+		Options: a.Options, CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
 	if a.Default == defaultTaken && a.Deadline != nil {
 		out.DefaultAt = utc(*a.Deadline)
 	}
@@ -504,8 +513,8 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 // canWaitDecision: a decision that can wait for the briefing.
 func canWaitDecision(a *Ask) bool { return a.Outcome == outcomeDecide && a.ForBriefing }
 
-// canWaitAsk reports whether decision ask a stays in the Can wait fold at r.now.
-// Under todos_v2, non-critical can_wait decisions age into active Needs you after the configured SLA
+// canWaitAsk reports whether decision ask a retains deferred urgency at r.now.
+// Owner decisions are always visible; under todos_v2 they lose deferred urgency after the configured SLA
 // (default 48h; disabled when CanWaitSLADisabled is true).
 func (r *reading) canWaitAsk(a *Ask) bool {
 	if !canWaitDecision(a) {
@@ -575,11 +584,12 @@ func (r *reading) ownerDecides() (placement, bool) {
 
 // ---- row 4: it can wait ----
 
-// canWait: a decision marked for the briefing (Persona may take its recommendation at its deadline), or a run that
-// ended on a plain-text question; listed under Needs you's fold, not counted.
+// canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
+// A run awaiting a plain-text reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
 	if a, src := r.ownAsk(); src != nil && a.CanWait {
-		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait)
+		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait)
+		p.CanWait = true
 		p.Line = line(assistantwire.TodoLineKeyDecision, "text", a.Text, "recommend", a.Recommend)
 		if !a.DefaultAt.IsZero() {
 			p.Line = line(assistantwire.TodoLineKeyDecisionDefault, "text", a.Text, "recommend", a.Recommend, assistantwire.TodoLineArgDefaultAt, stamp(a.DefaultAt))

@@ -74,8 +74,10 @@ func launchAuth(auth string) string {
 
 // probeTarget is a resolved gateway: everything needed for one request.
 type probeTarget struct {
-	base, Key, Headers, model, effort, proxy, noProxy, Api, Kind, Via, sessionID string `json:"-"`
-	models                                                                       []proto.ProviderModel
+	base, storedBase, Key, Headers, model, effort, proxy, noProxy, Api, Kind, Via, sessionID string `json:"-"`
+	models                                                                                   []proto.ProviderModel
+	// storedRefresh is true when discovery targets a stored provider as saved, without draft credential/endpoint overrides.
+	storedRefresh bool
 	// Agent is the agent the request names, else a stored provider's (AgentType); "" for neither.
 	Agent string `json:"-"`
 	// chatAlias resolves a stored Chat provider's legacy tier aliases for a connection test, not model discovery.
@@ -170,8 +172,16 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 		if err != nil {
 			return t, i18n.Err("assistant-models_probe.err_open_headers")
 		}
-		t = probeTarget{base: l.BaseURL, Key: key, Headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, Api: l.API, Kind: l.Kind, Via: via,
-			models: l.Models, Agent: l.AgentType()}
+		storedRefresh := l.ChannelAlias == "" &&
+			strings.TrimSpace(in.APIKey) == "" &&
+			in.Headers == nil &&
+			strings.TrimSpace(in.Preset) == "" &&
+			in.ViaMachine == nil &&
+			(strings.TrimSpace(in.BaseURL) == "" || sameProbeGateway(l.ManagedLauncher, in.BaseURL, in.API, in.Agent)) &&
+			(strings.TrimSpace(in.API) == "" || in.API == l.API) &&
+			(in.Agent == nil || strings.TrimSpace(*in.Agent) == l.Agent)
+		t = probeTarget{base: l.BaseURL, storedBase: l.BaseURL, Key: key, Headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, Api: l.API, Kind: l.Kind, Via: via,
+			models: l.Models, storedRefresh: storedRefresh, Agent: l.AgentType()}
 		if l.Kind == "api" && l.API == "chat" {
 			t.chatAlias = &l
 		}
@@ -608,6 +618,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	} else if MessagesAPI(t.Api) {
 		t.effort = ai.MessagesEffortForModel(t.models, t.model, t.effort)
 	}
+	t.effort = ai.ConnectionReasoningEffort(t.base, t.Api, t.model, t.effort)
 	if out["model"] = t.model; t.model == "" {
 		out["error"] = i18n.T(i18n.From(ctx), "assistant-models_launchers.err_model_required")
 		return out
@@ -645,11 +656,20 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	for {
 		body, _ := json.Marshal(payload)
 		res, err = t.send(ctx, http.MethodPost, t.endpoint(path), body)
-		if err != nil || res.StatusCode != http.StatusBadRequest || (t.Api != "chat" && !MessagesAPI(t.Api)) {
+		if err != nil || res.StatusCode != http.StatusBadRequest || (t.Api != "chat" && t.Api != "responses" && !MessagesAPI(t.Api)) {
 			break
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(res.Body, 4096))
 		res.Body.Close()
+		if t.Api == "responses" {
+			if readErr == nil && ctx.Err() == nil && ai.ResponsesRejectsOff(raw, t.effort) {
+				delete(payload, "reasoning")
+				t.effort = ""
+				continue
+			}
+			res.Body = io.NopCloser(bytes.NewReader(raw))
+			break
+		}
 		// Recognized machine codes win over compatibility wording and keep their original response for failure().
 		if ai.HasRecognizedErrorCode(raw) {
 			res.Body = io.NopCloser(bytes.NewReader(raw))
@@ -814,6 +834,24 @@ func chatProbeCompleted(body io.Reader) bool {
 // ProviderDiscover reads the provider's model-list endpoint and, when the gateway has one, its capability report
 // (applyCapabilities), its models filled in from the catalog.
 func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[string]any {
+	t, err := c.ProbeTarget(ctx, in)
+	if err != nil {
+		return map[string]any{"models": []proto.ProviderModel{}, "error": i18n.Localize(err, i18n.From(ctx))}
+	}
+	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	defer cancel()
+	out := discoverProviderModels(ctx, t, true)
+	if t.storedRefresh && out["error"] == nil {
+		if ids := staleFalseImageInputIDs(t.models, out["models"].([]proto.ProviderModel)); len(ids) > 0 {
+			c.promoteStoredImageInput(ctx, in.Name, t.storedBase, ids)
+		}
+	}
+	return out
+}
+
+// The wizard also asks for protocol capabilities. Catalog sync uses the model endpoint itself as evidence that an
+// ID is listed, regardless of whether the optional capability endpoint advertises it for this protocol.
+func discoverProviderModels(ctx context.Context, t probeTarget, capabilities bool) map[string]any {
 	models := []proto.ProviderModel{}
 	guessed := map[string]bool{} // models whose "no thinking level" is only a guess (guessNoEffort)
 	enriched := func() []proto.ProviderModel {
@@ -827,12 +865,6 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 		return out
 	}
 	fail := func(msg string) map[string]any { return map[string]any{"models": enriched(), "error": msg} }
-	t, err := c.ProbeTarget(ctx, in)
-	if err != nil {
-		return fail(i18n.Localize(err, i18n.From(ctx)))
-	}
-	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
-	defer cancel()
 	// failed is fail with what failure says, and its code when it has one
 	failed := func(res *http.Response, err error) map[string]any {
 		msg, code := t.failure(ctx, res, err)
@@ -851,6 +883,7 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 	seenCursors := map[string]bool{}
 	query := url.Values{}
 	modelsEndpoint := t.modelsEndpoint()
+	remaining := int64(16 << 20) // across pages for a background sync, in addition to the per-page limit
 	for page := 0; page < maxPages; page++ {
 		endpoint := modelsEndpoint
 		if len(query) > 0 {
@@ -864,11 +897,19 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 			}
 			return out
 		}
-		raw, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+		limit := int64(8 << 20)
+		if !capabilities {
+			limit = min(limit, remaining)
+		}
+		raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 		res.Body.Close()
 		if err != nil {
 			return failed(nil, err)
 		}
+		if int64(len(raw)) > limit || res.StatusCode == http.StatusPartialContent || res.Header.Get("Content-Range") != "" {
+			return fail(pt(i18n.From(ctx), "models_pagination"))
+		}
+		remaining -= int64(len(raw))
 		listed, guesses, ok := parseModelsList(raw)
 		maps.Copy(guessed, guesses)
 		if !ok {
@@ -891,10 +932,14 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 			NextPageToken      string          `json:"next_page_token"`
 			NextPageTokenCamel string          `json:"nextPageToken"`
 			Links              json.RawMessage `json:"links"`
+			Error              json.RawMessage `json:"error"`
 		}
 		if len(bytes.TrimSpace(raw)) > 0 && bytes.TrimSpace(raw)[0] == '{' {
 			if err := json.Unmarshal(raw, &meta); err != nil {
 				return fail(pt(i18n.From(ctx), "models_pagination"))
+			}
+			if e := string(meta.Error); e != "" && e != "null" && e != `""` && e != "false" {
+				return fail(pt(i18n.From(ctx), "models_unreadable"))
 			}
 		}
 		query = url.Values{}
@@ -953,7 +998,9 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 		case meta.HasMore:
 			return fail(pt(i18n.From(ctx), "models_pagination"))
 		default:
-			models = t.applyCapabilities(ctx, models, guessed)
+			if capabilities {
+				models = t.applyCapabilities(ctx, models, guessed)
+			}
 			// no auth: a model list may answer without looking at the key, so only the test says what a launch needs
 			return map[string]any{"models": enriched()}
 		}

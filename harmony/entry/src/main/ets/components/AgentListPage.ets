@@ -50,7 +50,8 @@ import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
-import { agentFamilySummary, agentRowPreview, runningSubagents } from '../core/AgentRowPreview';
+import { agentFamilySummary, agentRowPreview, agentSortLabelKey, formatDirectoryHubErrorRow, runningSubagents } from '../core/AgentRowPreview';
+import type { DirectoryHubErrorEntry } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
 import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
 import { unavailableSessionSources } from '../models/SessionRelations';
@@ -562,9 +563,21 @@ export struct AgentListPage {
   }
 
   private syncRowBindings(): void {
-    const visible = this.workspace.visibleRows();
-    this.mixedMachines = new Set(visible.map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
-    this.mixedHubs = new Set(visible.map((row: ResourceRow) => row.group)).size > 1;
+    const groups = this.workspace.groups;
+    const displayedByGroup = groups.map((group: AgentWorkspaceGroup): ResourceRow[] => this.workspace.displayRows(group));
+    let first: ResourceRow | undefined;
+    let mixedMachines = false;
+    let mixedHubs = false;
+    for (const rows of displayedByGroup) {
+      if (mixedHubs) break;
+      for (const row of rows) {
+        if (!first) first = row;
+        if (row.group !== first.group) { mixedHubs = true; mixedMachines = true; break; }
+        if (row.manager !== first.manager || row.machine !== first.machine) mixedMachines = true;
+      }
+    }
+    this.mixedMachines = mixedMachines;
+    this.mixedHubs = mixedHubs;
     const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
     const sameOwnerScope = this.rowBindingOwner === this.model && this.rowBindingScope === scope;
     const previous = sameOwnerScope ? this.groupBindings : [];
@@ -575,8 +588,8 @@ export struct AgentListPage {
       available.set(binding.identity, bindings);
     });
     const occurrences = new Map<string, number>(), next: BoundAgentGroup[] = [];
-    this.workspace.groups.forEach((group: AgentWorkspaceGroup) => {
-      const displayed = this.workspace.displayRows(group);
+    groups.forEach((group: AgentWorkspaceGroup, index: number) => {
+      const displayed = displayedByGroup[index];
       const occurrence = occurrences.get(group.id) || 0;
       occurrences.set(group.id, occurrence + 1);
       const identity = JSON.stringify([group.id, occurrence]);
@@ -2769,7 +2782,7 @@ export struct AgentListPage {
         PhoneGroupingGlyph({controlHeight:this.quickHeight()})
       }
         .width(this.quickHeight()).height(this.quickHeight()).padding(0).backgroundColor(Color.Transparent)
-        .accessibilityText(tr('agent_grouping_current').replace('{group}',tr(agentGroupingLabels[this.workspace.groupingMode])))
+        .accessibilityText(tr('agent_grouping_current').replace('{group}',tr(agentGroupingLabels[this.workspace.groupingMode])) + ' · ' + tr(agentSortLabelKey('priority')))
         .accessibilityCustomActions([{name:tr('search_sessions'),onAction:()=>this.activateSearch()}])
         .bindMenu(this.groupingMenu).id('agents.grouping.quick')
     } else {
@@ -3466,7 +3479,20 @@ export struct AgentListPage {
     Column() {
       if (!this.externalSearchControls) this.filters()
       if (!this.externalSearchControls && this.model.showHubCompatBanner()) this.hubCompatBanner()
-      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.model.directoryUnavailableHubs.length > 0) {
+        ForEach(this.model.directoryUnavailableHubs, (hubErr: ResourceRow) => {
+          Text(formatDirectoryHubErrorRow({ profileId: hubErr.id, hubName: hubErr.title, reasonKey: hubErr.detail }, this.model.profiles.length, tr))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
+            .padding(Tokens.inset)
+            .width('100%')
+            .id('agents.hub_error.' + hubErr.id)
+        }, (hubErr: ResourceRow) => 'dir-err:' + hubErr.id)
+      } else if (!this.rail && this.model.directoryUnavailable > 0) {
+        Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      }
       if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
       if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')

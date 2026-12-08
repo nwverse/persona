@@ -6,7 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../../lib/api";
-import { ElsewhereConfirm, ElsewhereRows, useRecordingsElsewhere, type RecordingNow } from "./Elsewhere";
+import { deviceName, ElsewhereConfirm, ElsewhereRows, useRecordingsElsewhere, type RecordingNow } from "./Elsewhere";
 import { MEETINGS_CHANNEL } from "./meeting-parts";
 
 const hub = vi.hoisted(() => ({ answer: {} as unknown, asked: [] as unknown[] }));
@@ -152,5 +152,23 @@ describe("meetings recorded on another device", () => {
     expect(dialog).toContain("Weekly product sync");
     act(() => (document.querySelector('[data-testid="meeting-elsewhere-start"]') as HTMLElement).click());
     expect(start).toHaveBeenCalledOnce();
+  });
+
+  it("renders lark as Feishu meeting bot and unknown devices like computer in elsewhere rows", async () => {
+    const computer = deviceName("computer");
+    const lark = deviceName("lark");
+    expect(lark).not.toBe(computer);
+    expect(lark).not.toBe(deviceName("phone"));
+    expect(lark).not.toBe(deviceName("watch"));
+    expect(deviceName("unknown-device")).toBe(computer);
+    expect(deviceName("phone")).not.toBe(computer);
+    expect(deviceName("watch")).not.toBe(computer);
+
+    const larkRow: RecordingNow = { id: "rec-lark", name: "Team standup", device: "lark", started_at: new Date(Date.now() - 60_000).toISOString() };
+    hub.answer = { now: [larkRow] };
+    const el = await draw();
+    const rowText = el.querySelector('[data-testid="meeting-elsewhere"]')?.textContent ?? "";
+    expect(rowText).toContain(lark);
+    expect(rowText).toContain("Team standup");
   });
 });

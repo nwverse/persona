@@ -63,20 +63,21 @@ type listedTodo struct {
 	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
 	readinessWaits         []assistantwire.TodoWait
 	startWait              *assistantwire.TodoWait
-	StartWaiting           bool                              `json:"start_waiting,omitempty"`
-	PrerequisiteBlockers   []string                          `json:"prerequisite_blockers,omitzero"`
-	ActiveBlockers         []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
-	Ask                    *todoAsk                          `json:"ask,omitempty"`
-	DecisionReview         *decisionReview                   `json:"decision_review,omitempty"`
-	Orphaned               *TodoOrphan                       `json:"orphaned,omitempty"`
-	View                   *assistantwire.TodoSummary        `json:"view,omitempty"`
-	Wait                   *assistantwire.TodoWait           `json:"wait,omitempty"`
-	RepoGate               *assistantwire.RepoGate           `json:"repo_gate,omitempty"`
-	ItemType               string                            `json:"item_type,omitempty"`
-	ChildSummary           *assistantwire.TodoChildSummary   `json:"child_summary,omitempty"`
-	ParentTitle            string                            `json:"parent_title,omitempty"`
-	EffectiveDirectionID   string                            `json:"effective_direction_id,omitempty"`
-	EffectiveDirectionName string                            `json:"effective_direction_name,omitempty"`
+	StartWaiting           bool                                 `json:"start_waiting,omitempty"`
+	PrerequisiteBlockers   []string                             `json:"prerequisite_blockers,omitzero"`
+	Prerequisites          []assistantwire.PlanTaskPrerequisite `json:"prerequisites,omitempty"`
+	ActiveBlockers         []assistantwire.TodoActiveBlocker    `json:"active_blockers,omitempty"`
+	Ask                    *todoAsk                             `json:"ask,omitempty"`
+	DecisionReview         *decisionReview                      `json:"decision_review,omitempty"`
+	Orphaned               *TodoOrphan                          `json:"orphaned,omitempty"`
+	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
+	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
+	RepoGate               *assistantwire.RepoGate              `json:"repo_gate,omitempty"`
+	ItemType               string                               `json:"item_type,omitempty"`
+	ChildSummary           *assistantwire.TodoChildSummary      `json:"child_summary,omitempty"`
+	ParentTitle            string                               `json:"parent_title,omitempty"`
+	EffectiveDirectionID   string                               `json:"effective_direction_id,omitempty"`
+	EffectiveDirectionName string                               `json:"effective_direction_name,omitempty"`
 }
 
 // askEvidenceLink returns raw when it is a valid http(s) URL and not merely the to-do's own /todos/<id> page.
@@ -147,7 +148,7 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
 	out := map[string]todoAsk{}
-	rounds := s.acceptanceRoundsOf(ctx, false, ids)
+	rounds := s.acceptanceRoundsOf(ctx, false, ids, true)
 	if len(rounds) == 0 {
 		s.addExpiredQuestionAsks(ctx, ids, out)
 		return out
@@ -159,6 +160,9 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
 			AskedAt: w.ask.AskedAt,
 		}}
+		if answerBlocked(&w.ask) { // recorded, refused before anything was typed: open until answered again (#25490)
+			a.Delivery, a.Chosen = "blocked", w.ask.Chosen
+		}
 		var agents []TodoAgent
 		if !w.ask.Conclusion {
 			a.Summary, a.Link = w.verificationDetails(web, a.Verdict)

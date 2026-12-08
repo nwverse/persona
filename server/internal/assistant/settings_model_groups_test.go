@@ -59,14 +59,18 @@ func TestModelGroupSettingsListAndGet(t *testing.T) {
 	key := putModelGroupProviders(t, s, "https://provider.invalid")
 	setModel(t, s, "kb", ModelBinding{Provider: "launcher.old-provider", Model: "old-model", Effort: "low"})
 
-	listed := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", Arguments: modelGroupArgs(t, "list", "", nil)})
-	if listed.IsError {
-		t.Fatal(modelGroupResultText(listed))
-	}
-	listText := modelGroupResultText(listed)
-	for _, settingKey := range modelGroupSettingKeys {
-		if !strings.Contains(listText, settingKey) {
-			t.Errorf("list does not expose %s", settingKey)
+	for _, state := range []uint8{labsOff, labsUnset} { // opted out, list shows every setting; by default (#25006) it is filtered
+		args := map[uint8]string{labsOff: `{"action":"list"}`, labsUnset: `{"action":"list","category":"model_config"}`}[state]
+		setSettings(t, s, func(v *Settings) { v.SettingsV2.state = state })
+		listed := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", Arguments: json.RawMessage(args)})
+		if listed.IsError {
+			t.Fatal(modelGroupResultText(listed))
+		}
+		listText := modelGroupResultText(listed)
+		for _, settingKey := range modelGroupSettingKeys {
+			if !strings.Contains(listText, settingKey) {
+				t.Errorf("%s: list does not expose %s", args, settingKey)
+			}
 		}
 	}
 
@@ -186,7 +190,7 @@ func TestModelGroupConnectionTestDoesNotSave(t *testing.T) {
 	}{{"success", http.StatusOK, true}, {"failure", http.StatusUnauthorized, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(noCatalog(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if r.Header.Get("x-api-key") != "fake-model-group-credential" {
 					t.Error("provider check did not use its configured test credential")

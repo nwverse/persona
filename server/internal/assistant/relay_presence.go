@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,78 +17,47 @@ import (
 // main conversation and leader conversations alike; they are the manager's, and the queue (assistant.relay) keeps
 // its shape.
 //
-// The owner-turn gate (#6394) gives the owner's input priority for the round it starts. The gate ends when a session
-// list shows the conversation stopped after showing it working, and on safety limits when the list says nothing.
+// The owner-turn gate (#6394) gives the owner's input priority for the round it starts; it ends when a session list
+// shows the conversation stopped after working, or on its safety limits when the list says nothing.
 
 var (
 	// ownerPresentFor is how long after the owner's last message in a conversation nothing from the system is
 	// delivered to it.
 	ownerPresentFor = 2 * time.Minute
-	// relayRankMaxWait bounds priority overtaking among eligible messages. New automatic input must not
-	// consume every idle boundary ahead of an older ordinary relay.
+	// relayRankMaxWait bounds priority overtaking so new automatic input cannot consume every idle boundary ahead of an older relay.
 	relayRankMaxWait = 5 * time.Minute
-	// relayDecisionMax is the longest a message that waits on a decision is held for a present owner, counted from
-	// when it queued: the time a card stays on one rung (askHoldFor).
+	// relayDecisionMax is the longest a decision-waiting message is held for a present owner, from when it queued (askHoldFor).
 	relayDecisionMax = 5 * time.Minute
-	// relaySupervisionMax is the longest a non-decision supervision digest (such as completed task reports or reviews)
-	// is held for a continuously active owner, counted from when it queued: once reached, it delivers as one merged
-	// summary in the next gap between owner turns instead of starving indefinitely while the owner keeps chatting.
+	// relaySupervisionMax caps how long a non-decision supervision digest (completed reports, reviews) is held for a
+	// continuously active owner; once reached it delivers as one merged summary in the next owner-turn gap.
 	relaySupervisionMax = 10 * time.Minute
-	// ownerTurnStartWait is the safety limit for an owner-turn gate whose round no session list ever shows working
-	// (a send the node refused, a conversation the list dropped): it releases anyway so the queue cannot stick.
+	// ownerTurnStartWait is the safety cap for an owner-turn gate no session list shows working (refused send, dropped list).
 	ownerTurnStartWait = time.Minute
-	// ownerTurnMax is the hard cap for a gate whose round a list keeps showing working without an end (a reconnect
-	// back to the same turn, a stuck node). The owner speaking again refreshes it.
+	// ownerTurnMax is the hard cap for a gate whose round stays working without an end (reconnect, stuck node); a new owner message refreshes it.
 	ownerTurnMax = 30 * time.Minute
 )
 
-// The ranks of the queue, first to go first; within a rank the one that queued first.
 const (
-	relayRankAnswer   = iota // the owner's late answer to an ask_user question (ask_todo.go)
-	relayRankDecision        // a supervision message or task notice that waits on a decision
-	relayRankReport          // an outcome the conversation is to report to the owner (a task's notice)
-	relayRankHandover        // in a direction's lead: the owner's words handed to it (relayMsg.Handover, #11699)
-	relayRankOther           // everything else: other supervision messages, messages from conversations, records
+	relayRankAnswer   = supervisequeue.RankAnswer
+	relayRankDecision = supervisequeue.RankDecision
+	relayRankReport   = supervisequeue.RankReport
+	relayRankHandover = supervisequeue.RankHandover
+	relayRankOther    = supervisequeue.RankOther
 )
 
-// decisionWaiting: somebody waits on what msg starts (the owner's late answer, an agent that needs an answer or was
-// cut off, a start that failed), so a present owner holds it for relayDecisionMax at most.
 func (msg relayMsg) decisionWaiting() bool {
-	switch msg.Tool {
-	case askAnswerTool:
-		return true
-	case superviseTool:
-		return msg.Urgent
-	case noticeTool:
-		return msg.State == "needs" || msg.State == "interrupted" || msg.State == "failed"
-	}
-	return msg.standalonePermission()
+	return supervisequeue.DecisionWaiting(msg.Tool, msg.State, askAnswerTool, superviseTool, noticeTool, msg.Urgent, msg.standalonePermission())
 }
 
-// rank is msg's rank in the queue of a conversation that is no direction's lead.
 func (msg relayMsg) rank() int { return msg.rankIn(false) }
 
-// rankIn is msg's rank in the queue of a direction's lead (lead) or of another conversation: a hand-over of the owner's
-// words to a lead goes after the outcomes to report and before the rest; anywhere else it ranks as any message from a
-// conversation does.
 func (msg relayMsg) rankIn(lead bool) int {
-	switch {
-	case msg.Tool == askAnswerTool:
-		return relayRankAnswer
-	case msg.decisionWaiting():
-		return relayRankDecision
-	case msg.Tool == noticeTool:
-		return relayRankReport
-	case lead && msg.Handover != "":
-		return relayRankHandover
-	}
-	return relayRankOther
+	return supervisequeue.RelayRankIn(msg.Tool, askAnswerTool, noticeTool, msg.Handover, msg.decisionWaiting(), lead)
 }
 
 // waitsOnDecision: somebody waits on what the conversation decides about the signal, so a present owner holds the
-// supervision message no longer than relayDecisionMax. Narrower than immediate (custodyClass, #22427), which is how
-// soon it goes out: work handed back with its result (it looks finished, its Agent reported it done, a retry started
-// it, a reply batch settled) goes at once, yet nobody waits on an answer; work that stopped without one does wait.
+// supervision message at most relayDecisionMax. Narrower than immediate (custodyClass, #22427): finished work handed
+// back with its result goes at once, while work that stopped without an answer waits.
 func (g superviseSignal) waitsOnDecision() bool {
 	switch g.Kind {
 	case sigReview, sigStarted, sigAgentSendReplies:
@@ -126,10 +96,9 @@ func (msg relayMsg) queuedAs(old relayMsg) relayMsg {
 	return msg
 }
 
-// replacing is msg taking queued message old's place at now. It has waited since old was queued (queuedAs), so a
-// message replaced again and again still comes to the end of its hold and its queue wait is the whole wait. One that
-// only now waits on a decision counts its relayDecisionMax from now: it starts with the decision, not with the
-// ordinary message it merged into.
+// replacing is msg taking queued message old's place at now; it has waited since old queued (queuedAs), so repeated
+// replacement keeps the whole queue wait. A message that only now waits on a decision counts relayDecisionMax from
+// now (the decision starts it, not the ordinary message it merged into).
 func (msg relayMsg) replacing(old relayMsg, now time.Time) relayMsg {
 	msg = msg.queuedAs(old)
 	msg.DecisionAt = time.Time{}
@@ -143,129 +112,75 @@ func (msg relayMsg) replacing(old relayMsg, now time.Time) relayMsg {
 	return msg
 }
 
-// decisionSince is when msg began to wait on a decision: when it queued, unless it took the place of a message
-// that waited on none (DecisionAt). One queued by a manager from before queued_at counts from its own time.
 func (msg relayMsg) decisionSince() time.Time {
-	switch {
-	case !msg.DecisionAt.IsZero():
-		return msg.DecisionAt
-	case !msg.QueuedAt.IsZero():
-		return msg.QueuedAt
-	}
-	return msg.At
+	return supervisequeue.DecisionSince(msg.DecisionAt, msg.QueuedAt, msg.At)
 }
 
 func (msg relayMsg) queuedSince() time.Time {
-	if !msg.QueuedAt.IsZero() {
-		return msg.QueuedAt
-	}
-	return msg.At
+	return supervisequeue.QueuedSince(msg.QueuedAt, msg.At)
 }
 
-// holdLocked is how long msg still has to wait before it may go into conversation to (0: it may go now); b.mu is
-// held. A message that waits on a decision and does not say when it queued is not held, and neither is the owner's
-// own answer on a card asked without waiting (relayMsg.Owner, #4928): the hold keeps the system out of the owner's
-// way, and that answer is the owner speaking.
-//
-// The owner's own message goes before the queue. Failed-start wakes may use the companion's queue when its status
-// becomes uncertain after work started. After the owner-turn gate releases, failed-start wakes and extension events
-// can go in during the presence window.
 func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Duration {
-	if wait := msg.Due.Sub(now); !msg.Due.IsZero() && wait > 0 {
-		return wait // past the relay rate: it waits for the window (#10400)
-	}
-	if msg.Owner {
-		return 0
-	}
-	if turn, ok := b.ownerTurns[to]; ok {
-		limit := turn.at.Add(ownerTurnStartWait)
-		if turn.working {
-			limit = turn.at.Add(ownerTurnMax)
-		}
-		if wait := limit.Sub(now); wait > 0 {
-			// A lagging Antigravity summary can leave the owner gate armed after the turn ended.
-			// The companion wakes if idle and enqueues a non-steering send behind any active turn.
-			if turn.agyStatusUnknown && msg.failedStartWake() {
-				return 0
-			}
-			return wait
-		}
-		// The safety limit is authoritative: an expired gate releases at once and does not fall back onto the
-		// presence window, or the queue could wait longer than the cap.
+	turn, turnActive := b.ownerTurns[to]
+	spoke, hasSpoke := b.st.Spoke[to]
+	wait, expired := supervisequeue.RelayHold(
+		msg.Due, now, msg.Owner, turnActive, turn.working, turn.agyStatusUnknown,
+		msg.failedStartWake(), msg.Tool == extensionEventTool, hasSpoke,
+		turn.at, spoke, ownerTurnStartWait, ownerTurnMax, ownerPresentFor,
+		msg.decisionWaiting(), msg.decisionSince(), relayDecisionMax,
+		msg.Tool == superviseTool, msg.queuedSince(), relaySupervisionMax,
+	)
+	if expired {
 		delete(b.ownerTurns, to)
-		return 0
 	}
-	if msg.Tool == extensionEventTool {
-		return 0
-	}
-	spoke, ok := b.st.Spoke[to]
-	if !ok || msg.failedStartWake() {
-		return 0
-	}
-	until := spoke.Add(ownerPresentFor)
-	if msg.decisionWaiting() {
-		if latest := msg.decisionSince().Add(relayDecisionMax); latest.Before(until) {
-			until = latest
-		}
-	} else if msg.Tool == superviseTool {
-		if since := msg.queuedSince(); !since.IsZero() {
-			if latest := since.Add(relaySupervisionMax); latest.Before(until) {
-				until = latest
-			}
-		}
-	}
-	return max(until.Sub(now), 0)
+	return wait
 }
 
-// recordMsgFailedLocked records when msg in conversation to failed with a retryable error (b.mu held).
 func (b *relayBook) recordMsgFailedLocked(to string, msg relayMsg, at time.Time) {
-	if b.msgFailedAt == nil {
-		b.msgFailedAt = map[string]map[string]time.Time{}
-	}
-	per := b.msgFailedAt[to]
-	if per == nil {
-		per = map[string]time.Time{}
-		b.msgFailedAt[to] = per
-	}
-	per[relayMsgID(to, msg)] = at
+	supervisequeue.SetNested(&b.msgFailedAt, to, relayMsgID(to, msg), at)
 }
 
-// recordMsgBackoffLocked sets a custom retry backoff duration for msg in conversation to (b.mu held).
 func (b *relayBook) recordMsgBackoffLocked(to string, msg relayMsg, d time.Duration) {
-	if b.msgBackoff == nil {
-		b.msgBackoff = map[string]map[string]time.Duration{}
-	}
-	per := b.msgBackoff[to]
-	if per == nil {
-		per = map[string]time.Duration{}
-		b.msgBackoff[to] = per
-	}
-	per[relayMsgID(to, msg)] = d
+	supervisequeue.SetNested(&b.msgBackoff, to, relayMsgID(to, msg), d)
 }
 
-// clearMsgFailedLocked removes msgID's per-message failure backoff from conversation to (b.mu held).
 func (b *relayBook) clearMsgFailedLocked(to, msgID string) {
-	if per := b.msgFailedAt[to]; per != nil {
-		delete(per, msgID)
-		if len(per) == 0 {
-			delete(b.msgFailedAt, to)
-		}
-	}
-	if per := b.msgBackoff[to]; per != nil {
-		delete(per, msgID)
-		if len(per) == 0 {
-			delete(b.msgBackoff, to)
-		}
-	}
+	supervisequeue.DeleteNested(b.msgFailedAt, to, msgID)
+	supervisequeue.DeleteNested(b.msgBackoff, to, msgID)
 }
 
 // msgBackoffLocked returns how long msg in conversation to still waits under relayRetryGap before it may be retried
 // (0: eligible now). For the last-failed message (b.stuck), b.failedAt takes precedence when set so clearing or
 // adjusting failedAt stays authoritative; other previously failed messages honor their own msgFailedAt timestamp so
 // multi-message queues cannot ping-pong past relayRetryGap (#17592). b.mu is held.
+func (b *relayBook) clock() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func (b *relayBook) stopHoldLocked(id string) {
+	if t := b.holds[id]; t != nil {
+		t.Stop()
+		delete(b.holds, id)
+	}
+}
+
+func (b *relayBook) clearRetryLocked(id string) {
+	b.stopHoldLocked(id)
+	delete(b.stuck, id)
+	delete(b.failedAt, id)
+	delete(b.msgFailedAt, id)
+	delete(b.msgBackoff, id)
+}
+
 func (b *relayBook) msgBackoffLocked(to string, msg relayMsg, now time.Time) time.Duration {
 	if relayRetryGap <= 0 {
 		return 0
+	}
+	if setupWait := b.setup.Remaining(to, now); setupWait > 0 {
+		return setupWait
 	}
 	want := relayRetryGap
 	if d := b.msgBackoff[to][relayMsgID(to, msg)]; d > want {
@@ -421,7 +336,8 @@ func (b *relayBook) ownerRoundsSeenLocked(list []proto.Session, now time.Time) {
 	}
 }
 
-// ownersPresent is when the owner last spoke in each conversation they are present in at now.
+// ownersPresent is when the owner last spoke in each conversation they are present in at now: the 2-minute spoke
+// window, plus an owner-turn gate still within its hard cap (the user's round keeps running after the spoke ages out).
 func (s *Service) ownersPresent(now time.Time) map[string]time.Time {
 	b := &s.relays
 	b.mu.Lock()
@@ -435,27 +351,24 @@ func (s *Service) ownersPresent(now time.Time) map[string]time.Time {
 			present[id] = spoke
 		}
 	}
+	for id, turn := range b.ownerTurns {
+		if now.Sub(turn.at) < ownerTurnMax && turn.at.After(present[id]) {
+			present[id] = turn.at
+		}
+	}
 	return present
 }
 
-// runHold is how long the scheduled run of t that was due at due still waits at now, because the owner is talking
-// (present: ownersPresent) in the conversation it goes into: the one it came from, else its own. A run has a time
-// the owner set, so it waits relayDecisionMax past that time at most, as a message that waits on a decision does;
-// "Run now" is the owner's own and is not held (it does not come through runDue).
 func runHold(present map[string]time.Time, t schedule.Task, due, now time.Time) time.Duration {
 	id := t.RunSessionID
 	if t.ContinuesSource() {
 		id = t.SessionID
 	}
-	spoke, ok := present[id]
-	if !ok || id == "" {
+	if id == "" {
 		return 0
 	}
-	until := spoke.Add(ownerPresentFor)
-	if latest := due.Add(relayDecisionMax); latest.Before(until) {
-		until = latest
-	}
-	return max(until.Sub(now), 0)
+	spoke, ok := present[id]
+	return supervisequeue.RunHold(spoke, ok, due, now, ownerPresentFor, relayDecisionMax)
 }
 
 // relayWaits: msg can't go into conversation to right now even though it is not running: others wait in its queue
@@ -561,6 +474,7 @@ func (s *Service) drainConversations(machine string, ids []string) bool {
 // ownerPresentFor has passed and what it held was handed on.
 func (s *Service) drainHeldRelays(ctx context.Context, now time.Time) {
 	s.escalateStaleSupervisorRelays(ctx, now)
+	s.recheckSetupBlockedSupervision(ctx)
 	leads := s.queueLeads(ctx)
 	b := &s.relays
 	b.mu.Lock()

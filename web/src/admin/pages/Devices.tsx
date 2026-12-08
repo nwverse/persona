@@ -9,7 +9,7 @@ import { adminApi, AdminError, createOwnerSubject, enrollDeviceOwner, errorText,
 import { AdminIcon, type AdminIconName } from "../icons";
 import { activeDevices, centerName, countdown, dateTime, deviceKindLabel, deviceSharingState, isOrdinaryOwnerCredential, roleLabel } from "../logic";
 import type { Device, DeviceOwnerBinding, OwnerSubject, PhonePair } from "../types";
-import { devDialog } from "../router";
+import { devDialog, navigate } from "../router";
 import { useShared } from "../store";
 import { Card, ConfirmButton, CopyValue, EmptyState, ErrorBox, Field, Loader, Notice, PageHeader, Qr, Tag, useLoad } from "../parts";
 import { PasswordLoginSettings } from "./PasswordLogin";
@@ -143,7 +143,23 @@ export function Devices() {
         loading ? <Loader /> : <ErrorBox error={error} onRetry={reload} />
       ) : (
         <>
-          <Notice tone="gray" icon="info" title={t("admin-pages-devices.sharing_note_title")}>
+          <Notice
+            tone="gray"
+            icon="info"
+            title={t("admin-pages-devices.sharing_note_title")}
+            action={
+              <Button
+                size="sm"
+                tone="quiet"
+                onClick={() => {
+                  history.pushState(null, "", "/admin/sharing?tab=claim");
+                  navigate("sharing");
+                }}
+              >
+                {t("admin-pages-sharing.tab_claim")}
+              </Button>
+            }
+          >
             {t("admin-pages-devices.sharing_note_body")}
           </Notice>
           {!data.sharingAvailable && (
@@ -232,11 +248,14 @@ function DeviceRow({
           <span className="truncate text-[13.5px] font-medium text-ink">{d.name}</span>
           <Tag tone={d.role === "full" ? "accent" : "gray"}>{roleLabel(d.role)}</Tag>
           {sharing?.kind === "enrolled" && (
-            <Tag tone="green">
-              {sharing.ownerLabel
-                ? t("admin-pages-devices.sharing_enrolled_named", { owner: sharing.ownerLabel })
-                : t("admin-pages-devices.sharing_enrolled")}
-            </Tag>
+            <>
+              <Tag tone="green">
+                {sharing.ownerLabel
+                  ? t("admin-pages-devices.sharing_enrolled_named", { owner: sharing.ownerLabel })
+                  : t("admin-pages-devices.sharing_enrolled")}
+              </Tag>
+              {sharing.autoEnrolled && <Tag tone="gray">{t("admin-pages-devices.sharing_auto_enrolled")}</Tag>}
+            </>
           )}
           {sharing?.kind === "enrollable" && <Tag tone="gray">{t("admin-pages-devices.sharing_not_enrolled")}</Tag>}
           {sharing?.kind === "ineligible" && <Tag tone="gray">{t("admin-pages-devices.sharing_ineligible")}</Tag>}
@@ -255,6 +274,14 @@ function DeviceRow({
             <>
               <span className="hidden sm:inline">·</span>
               <span className="hidden whitespace-nowrap sm:inline">{t("admin-pages-devices.paired_at", { time: dateTime(d.created_at) })}</span>
+            </>
+          )}
+          {sharing?.kind === "enrolled" && sharing.autoEnrolled && sharing.approvedByDeviceName && (
+            <>
+              <span>·</span>
+              <span className="whitespace-nowrap">
+                {t("admin-pages-devices.sharing_auto_enrolled_by", { device: sharing.approvedByDeviceName })}
+              </span>
             </>
           )}
         </div>

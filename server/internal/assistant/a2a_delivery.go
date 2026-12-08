@@ -348,6 +348,10 @@ func (s *Service) a2aObserveAnswer(ctx context.Context, st a2aStore, t *a2aTask)
 func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int, to, from a2aRef) (bool, error) {
 	e := &t.Events[i]
 	id := a2aDeliveryID(t.ID, e.Seq)
+	// Seq gate (C): defer a queued event while an earlier same-task event is queued/sending, keeping receipts ordered.
+	if e.Delivery == a2aQueued && a2aEarlierDeliveryPending(t, i) {
+		return false, nil
+	}
 	if e.Delivery != a2aQueued {
 		if items, err := s.a2aItems(ctx, to); err == nil && a2aTurn(items, id).echo {
 			return true, s.a2aReceipt(ctx, st, t.ID, e.Seq, a2aDelivered)
@@ -433,7 +437,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 			"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
 			"a2a_wake_on_send": true,
 		}
-		s.putConversationCategories(ctx, to.Session, params)
+		s.putConversationCategories(ctx, to.Machine, to.Session, params)
 		if err := s.a2aAssistantWakeModel(ctx, to.Machine, to.Session, params); err != nil {
 			s.a2aWakes.finish(to, senderKey, now, true)
 			if _, setErr := s.a2aSetWaitingReason(ctx, st, t, i, "The receiving assistant conversation's model configuration could not be loaded for wake; waiting for it to become live and idle."); setErr != nil {
@@ -446,7 +450,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 			s.a2aWakes.finish(to, senderKey, now, true)
 			return false, err
 		}
-		if more := s.inTurnBlock(ctx, to.Session); more != "" {
+		if more := s.inTurnBlock(ctx, to.Session, false); more != "" {
 			params["text"] = text + "\n\n" + more // M3: what else is kept for it goes in this one wake
 		}
 		taskID, seq, wakeAt := t.ID, e.Seq, now

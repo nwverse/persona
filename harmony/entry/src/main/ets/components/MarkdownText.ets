@@ -8,6 +8,7 @@ import {
   SelectionContainerInstance,
   Theme
 } from '@kit.ArkUI';
+import { drawing } from '@kit.ArkGraphics2D';
 import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { tr } from '../design/Strings';
@@ -48,7 +49,7 @@ import { MarkdownDiagramView } from './MarkdownDiagramView';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, LoadedMessageImage, MessageImageGalleryEntry } from '../core/MessageImageGallery';
-import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths, collectMessageShortFileLabels, shortenedFileLinkLabel } from '../core/Markdown';
+import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths, collectMessageShortFileLabels, shortenedFileLinkLabel, outwardLinkHostSuffix, outwardImageLabel, safeHttpUrl } from '../core/Markdown';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -166,31 +167,36 @@ struct MarkdownTranslationSlot {
   }
 
   @Builder
-  private slotLeaf(value: string, bold: boolean, italic: boolean, url: string) {
+  private slotLeaf(value: string, bold: boolean, italic: boolean, url: string, strike: boolean = false) {
     if (url) {
       Span(markdownProseText(value))
         .fontColor(Colors.reference)
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: Colors.reference })
         .onClick(() => this.onLink(url))
     } else {
       Span(markdownProseText(value))
         .fontColor(Colors.secondary)
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: Colors.secondary })
     }
   }
 
   @Builder
-  private slotInlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, url: string = '') {
+  private slotInlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, url: string = '', strike: boolean = false) {
     if (node.kind === 'bold') {
-      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, true, italic, url),
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, true, italic, url, strike),
         (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
     } else if (node.kind === 'italic') {
-      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, true, url),
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, true, url, strike),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'strikethrough') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, italic, url, true),
         (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
     } else if (node.kind === 'link') {
-      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, italic, node.url),
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, italic, node.url, strike),
         (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
     } else if (node.kind === 'math') {
       Span(formatMathFallback(node.text))
@@ -198,6 +204,7 @@ struct MarkdownTranslationSlot {
         .fontSize(this.slotCodeSizeVp())
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: url ? Colors.reference : Colors.inlineCode })
         .fontColor(url ? Colors.reference : Colors.inlineCode)
     } else if (node.kind === 'code') {
       if (node.gapBefore) Span('\u2009').fontSize(this.slotFontSizeVp())
@@ -206,13 +213,14 @@ struct MarkdownTranslationSlot {
         .fontSize(this.slotCodeSizeVp())
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: url ? Colors.reference : Colors.inlineCode })
         .fontColor(url ? Colors.reference : Colors.inlineCode)
         .onClick(url ? () => this.onLink(url) : undefined)
       if (node.gapAfter) Span('\u2009').fontSize(this.slotFontSizeVp())
     } else if (node.kind === 'image' || node.kind === 'file') {
-      this.slotLeaf(markdownInlineText(node.children) || tr(node.kind === 'image' ? 'image' : 'file'), bold, italic, url)
+      this.slotLeaf(markdownInlineText(node.children) || tr(node.kind === 'image' ? 'image' : 'file'), bold, italic, url, strike)
     } else {
-      this.slotLeaf(node.text, bold, italic, url)
+      this.slotLeaf(node.text, bold, italic, url, strike)
     }
   }
 
@@ -292,7 +300,7 @@ struct MarkdownTable {
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
             }, (cell: MarkdownInline[], col: number) => String(col) + ':' + markdownTableCellKey(cell) + ':' + (row.cellSlotIds ? (row.cellSlotIds[col] || '') : ''))
           }.width(this.total)
-        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
+        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + markdownTableRowKey(row) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)
     }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal)
       .scrollBar(this.total > this.viewport + 1 ? BarState.Auto : BarState.Off).clip(true)
@@ -400,6 +408,8 @@ export struct MarkdownText {
   @Param extractTranslationSlots: boolean = false;
   @Event onPreview: (request: ConversationPhotoRequest) => void = () => {};
   @Event onOpenFile: (path: string) => void = (_path: string) => {};
+  @Param linksEnabled: boolean = true;
+  @Param outward: boolean = false;
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
   @Local blocks: BoundRow<MarkdownBlock>[] = [];
@@ -703,14 +713,12 @@ export struct MarkdownText {
     };
   }
 
-  private mathTintFilter(): ColorFilter {
+  private mathTintFilter(): DrawingColorFilter {
     const color = ColorMetrics.resourceColor(this.effectiveInk());
-    return new ColorFilter([
-      0, 0, 0, 0, color.red / 255,
-      0, 0, 0, 0, color.green / 255,
-      0, 0, 0, 0, color.blue / 255,
-      0, 0, 0, 1, 0
-    ]);
+    return drawing.ColorFilter.createBlendModeColorFilter(
+      { alpha: 255, red: color.red, green: color.green, blue: color.blue },
+      drawing.BlendMode.SRC_IN
+    );
   }
   private async loadOriginal(): Promise<void> {
     if (!this.clipped || this.original || this.pending) return;
@@ -1386,16 +1394,21 @@ export struct MarkdownText {
   @Computed get linkInk(): ResourceColor {
     return this.transcript ? Colors.reference : this.emphasize;
   }
-  @Builder webLink(node: MarkdownInline, mark: Resource | undefined, size: number, bold: boolean, italic: boolean, code: boolean) {
-    if (mark) {
+  @Builder webLink(node: MarkdownInline, mark: Resource | undefined, size: number, bold: boolean, italic: boolean, code: boolean, strike: boolean = false) {
+    if (mark && this.linksEnabled) {
       ImageSpan(mark).width((size - 2) + 'fp').height((size - 2) + 'fp').verticalAlign(ImageSpanAlignment.CENTER)
         .margin({right:3}).onClick(() => this.onLink(node.url))
     }
-    ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, italic, code, node.url, size),
+    ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, italic, code, this.linksEnabled ? node.url : '', size, strike),
       (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
+    if (this.outward && outwardLinkHostSuffix(markdownInlineText(node.children), node.url)) {
+      Span(outwardLinkHostSuffix(markdownInlineText(node.children), node.url))
+        .fontSize(size)
+        .fontColor(this.secondary)
+    }
   }
   @Builder inlineText(nodes: MarkdownInline[], size: number = Tokens.body, bold: boolean = false, alignment: TextAlign = TextAlign.Start, fillCell: boolean = false) {
-    if (this.hasMediaOwner && this.replyImages.length) {
+    if (!this.outward && this.hasMediaOwner && this.replyImages.length) {
       ForEach(markdownMediaRuns(nodes, this.workspaceRoot), (run: MarkdownMediaRun) => {
         if (run.path) {
           TranscriptImage({ model:this.mediaModel!, active:this.mediaActive, remotePath:run.path, label:run.label,
@@ -1404,7 +1417,7 @@ export struct MarkdownText {
             maximumThumbnailWidth:Math.max(Tokens.touch,this.mediaWidth),maximumThumbnailHeight:260,thumbnailEdge:1024,
             onPreview:this.onPreview, onEdit:this.onEditImage }).margin({top:4,bottom:4}).id('chat.markdown.image')
         } else { this.prose(run.nodes,size,bold,alignment,fillCell) }
-      }, (run: MarkdownMediaRun, i: number) => JSON.stringify([i, run.path, run.nodes]))
+      }, (run: MarkdownMediaRun, i: number) => String(i) + ':' + run.path + ':' + run.nodes.map((n: MarkdownInline) => inlineNodeContentKey(n)).join('|'))
     } else { this.prose(nodes,size,bold,alignment,fillCell) }
   }
 
@@ -1433,56 +1446,67 @@ export struct MarkdownText {
       .copyOption(CopyOptions.LocalDevice).editMenuOptions(this.copyMenu(nodes)).onClick(this.onBodyTap).width(this.fitContent && !fillCell ? undefined : '100%')
   }
 
-  @Builder inlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, code: boolean = false, url: string = '', size: number = Tokens.body) {
+  @Builder inlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, code: boolean = false, url: string = '', size: number = Tokens.body, strike: boolean = false) {
     if (node.kind === 'bold') {
-      ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, true, italic, code, url, size),
+      ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, true, italic, code, url, size, strike),
         (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (node.kind === 'italic') {
-      ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, true, code, url, size),
+      ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, true, code, url, size, strike),
+        (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'strikethrough') {
+      ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, italic, code, url, size, true),
         (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.readingFont(this.chatReply ? 16 : Tokens.meta) : undefined)
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
-        .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
     } else if (node.kind === 'math') {
       if (this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))) {
         ImageSpan(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.pixelMap)
           .width(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.widthVp) + 'vp')
           .height(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.heightVp) + 'vp')
+          .objectFit(ImageFit.Contain)
           .verticalAlign(ImageSpanAlignment.CENTER)
           .colorFilter(this.mathTintFilter())
           .margin({ left: 2, right: 2 })
       } else {
-        this.inlineLeaf(formatMathFallback(node.text), bold, italic, true, '', size, node.gapBefore, node.gapAfter)
+        this.inlineLeaf(formatMathFallback(node.text), bold, italic, true, '', size, node.gapBefore, node.gapAfter, strike)
       }
     } else if (node.kind === 'code') {
-      this.inlineLeaf(node.text, bold, italic, true, url, size, node.gapBefore, node.gapAfter)
+      this.inlineLeaf(node.text, bold, italic, true, url, size, node.gapBefore, node.gapAfter, strike)
     } else if (node.kind === 'image') {
-      this.inlineLeaf(markdownInlineText(node.children) || tr('image'), bold, italic, false, '', size)
-    } else if (node.kind === 'file' && this.hasMediaOwner && chatImagePath(node.url, this.workspaceRoot)) {
+      if (this.outward && node.url) {
+        this.inlineLeaf(outwardImageLabel(tr('outward_markdown_image'), markdownInlineText(node.children), node.url), bold, italic, false, this.linksEnabled ? node.url : '', size, false, false, strike)
+      } else if (safeHttpUrl(node.url)) {
+        this.inlineLeaf(node.source, bold, italic, false, '', size, false, false, strike)
+      } else {
+        this.inlineLeaf(markdownInlineText(node.children) || tr('image'), bold, italic, false, '', size, false, false, strike)
+      }
+    } else if (node.kind === 'file' && this.linksEnabled && this.hasMediaOwner && chatImagePath(node.url, this.workspaceRoot)) {
       SymbolSpan($r('sys.symbol.picture')).fontSize(size - 2).fontColor([this.linkInk])
         .onClick(() => this.openImage(chatImagePath(node.url, this.workspaceRoot)))
       Span(' ' + (markdownInlineText(node.children) || tr('image'))).fontSize(size).fontColor(this.linkInk).fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.linkInk })
         .onClick(() => this.openImage(chatImagePath(node.url, this.workspaceRoot)))
     } else if (node.kind === 'file') {
-      if (chatFilePath(node.url, this.workspaceRoot)) {
+      if (this.linksEnabled && chatFilePath(node.url, this.workspaceRoot)) {
         Span(this.displayFileLabel(node)).fontSize(size).fontColor(this.linkInk).fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
-          .decoration({ type: this.transcript ? TextDecorationType.None : TextDecorationType.Underline, color: this.linkInk })
+          .decoration({ type: strike ? TextDecorationType.LineThrough : (this.transcript ? TextDecorationType.None : TextDecorationType.Underline), color: this.linkInk })
           .onClick(() => this.onOpenFile(chatFilePath(node.url, this.workspaceRoot)))
       } else {
-        this.inlineLeaf(markdownInlineText(node.children), bold, italic, true, '', size, node.gapBefore, node.gapAfter)
+        this.inlineLeaf(markdownInlineText(node.children), bold, italic, true, '', size, node.gapBefore, node.gapAfter, strike)
       }
     } else if (node.kind === 'link') {
-      this.webLink(node, this.transcript ? referenceMark(node.url) : undefined, size, bold, italic, code)
+      this.webLink(node, this.transcript ? referenceMark(node.url) : undefined, size, bold, italic, code, strike)
     } else {
-      this.inlineLeaf(node.text, bold, italic, code, url, size)
+      this.inlineLeaf(node.text, bold, italic, code, url, size, false, false, strike)
     }
   }
 
   @Builder inlineLeaf(value: string, bold: boolean, italic: boolean, code: boolean, url: string, size: number,
-    gapBefore: boolean = false, gapAfter: boolean = false) {
+    gapBefore: boolean = false, gapAfter: boolean = false, strike: boolean = false) {
     if (code && this.transcript) {
       // No box or padding (DESIGN_SYSTEM 3.11): the monospaced face a little smaller than the body, in its own ink,
       // with a thin space outside the code where it meets a CJK letter. A tap on it in a reply copies it.
@@ -1490,22 +1514,24 @@ export struct MarkdownText {
       Span(value).fontFamily('monospace').fontSize(Math.round(size * Tokens.inlineCodeScale))
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(url ? this.linkInk : this.codeInk(bold))
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: url ? this.linkInk : this.codeInk(bold) })
         .onClick(url ? () => this.onLink(url) : this.ownMessage ? undefined : () => this.copyInlineCode(value))
       if (gapAfter) Span('\u2009').fontSize(size)
     } else if (code) {
       Span(value).fontFamily('monospace').fontSize(Tokens.meta)
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(url ? this.linkInk : this.foreground)
-        .decoration({type:url ? TextDecorationType.Underline : TextDecorationType.None,color:this.linkInk})
+        .decoration({type: strike ? TextDecorationType.LineThrough : (url ? TextDecorationType.Underline : TextDecorationType.None), color: url ? this.linkInk : this.foreground})
         .textBackgroundStyle({color:this.codeFill,radius:Tokens.fine})
         .onClick(url ? () => this.onLink(url) : undefined)
     } else if (url) {
       Span(this.transcript ? markdownProseText(value) : value).fontColor(this.linkInk)
         .fontWeight(bold ? FontWeight.Bold : this.transcript ? FontWeight.Medium : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .decoration({ type: this.transcript ? TextDecorationType.None : TextDecorationType.Underline, color: this.linkInk })
+        .decoration({ type: strike ? TextDecorationType.LineThrough : (this.transcript ? TextDecorationType.None : TextDecorationType.Underline), color: this.linkInk })
         .onClick(() => this.onLink(url))
     } else {
       Span(this.transcript ? markdownProseText(value) : value).fontColor(this.quoteInk ? this.quotedInk : bold && this.narration ? this.foreground : this.primaryInk).fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.quoteInk ? this.quotedInk : bold && this.narration ? this.foreground : this.primaryInk })
     }
   }
 
@@ -1577,7 +1603,7 @@ export struct MarkdownText {
     } else if (block.kind === 'quote' && this.ownMessage) {
       UserPassage({ preview:markdownVisibleText(block.children), limit:2, overflow:this.clipped || this.overflows(markdownVisibleText(block.children),16,2),
         ink:this.quotedInk, actionInk:this.primaryInk, proseSize:16, identity:this.messageId + '.quote.' + path, hold:this.hold, onBodyTap:this.onBodyTap, onReveal:() => { void this.loadOriginal(); } }) {
-        MarkdownText({ text:block.children.map(b => b.source).join('\n\n'), documents:this.documents, transcript:true, agentTranscript:this.agentTranscript, quoteInk:true, messageInk:this.primaryInk, messageQuoteInk:this.quotedInk,
+        MarkdownText({ text:block.children.map(b => b.source).join('\n\n'), documents:this.documents, transcript:true, agentTranscript:this.agentTranscript, quoteInk:true, outward:this.outward, linksEnabled:this.linksEnabled, messageInk:this.primaryInk, messageQuoteInk:this.quotedInk,
           workspaceRoot:this.workspaceRoot, onOpenFile:this.onOpenFile, onLink:this.onLink, onBodyTap:this.onBodyTap })
       }
     } else if (block.kind === 'quote') {
@@ -1644,54 +1670,78 @@ export struct MarkdownText {
       })
       .width(this.fitContent ? undefined : '100%')
   }
-  @Builder systemInlineNode(node: MarkdownInline, weight: FontWeight | number, italic: boolean, url: string, quiet: boolean, readingBody: boolean) {
-    if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'link') {
+  @Builder systemInlineNode(node: MarkdownInline, weight: FontWeight | number, italic: boolean, url: string, quiet: boolean, readingBody: boolean, strike: boolean = false) {
+    if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough' || node.kind === 'link') {
       ForEach(node.children, (child: MarkdownInline) => this.systemInlineNode(child,
         node.kind === 'bold' ? (this.chatReply || this.compactHeadings ? 600 : FontWeight.Bold) : weight,
-        italic || node.kind === 'italic', node.kind === 'link' ? node.url : url, quiet, readingBody),
+        italic || node.kind === 'italic', node.kind === 'link' && this.linksEnabled ? node.url : url,
+        quiet, readingBody, strike || node.kind === 'strikethrough'),
         (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
+      if (node.kind === 'link' && this.outward && outwardLinkHostSuffix(markdownInlineText(node.children), node.url)) {
+        Span(outwardLinkHostSuffix(markdownInlineText(node.children), node.url))
+          .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk())
+          .fontWeight(weight)
+      }
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.inlineCodeFontSize() : undefined)
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
-        .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
     } else if (node.kind === 'math') {
       if (this.inlineMathSlot(node.text, this.inlineMathPoints())) {
         ImageSpan(this.inlineMathSlot(node.text, this.inlineMathPoints())!.pixelMap)
           .width(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.widthVp) + 'vp')
           .height(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.heightVp) + 'vp')
+          .objectFit(ImageFit.Contain)
           .verticalAlign(ImageSpanAlignment.CENTER)
           .colorFilter(this.mathTintFilter())
           .margin({ left: 2, right: 2 })
       } else {
         Span(formatMathFallback(node.text)).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
           .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.effectiveInlineCodeInk() })
           .fontColor(this.effectiveInlineCodeInk())
           .textBackgroundStyle({ color: this.effectiveInlineCodeBg(), radius: Tokens.radiusBadge - 1 })
       }
     } else if (node.kind === 'code') {
       Span(node.text).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.effectiveInlineCodeInk() })
         .fontColor(this.effectiveInlineCodeInk())
         .textBackgroundStyle({
           color: this.effectiveInlineCodeBg(),
           radius: Tokens.radiusBadge - 1
         })
     } else if (node.kind === 'image') {
-      Span(markdownInlineText(node.children) || tr('image')).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
-        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+      if (this.outward && node.url) {
+        Span(outwardImageLabel(tr('outward_markdown_image'), markdownInlineText(node.children), node.url))
+          .fontColor(this.linksEnabled ? this.emphasize : (quiet ? this.effectiveSecondary() : this.effectiveInk()))
+          .fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : (this.linksEnabled ? TextDecorationType.Underline : TextDecorationType.None), color: this.linksEnabled ? this.emphasize : this.effectiveInk() })
+          .onClick(() => { if (this.linksEnabled) this.onLink(node.url); })
+      } else if (safeHttpUrl(node.url)) {
+        Span(node.source).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      } else {
+        Span(markdownInlineText(node.children) || tr('image')).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      }
     } else if (node.kind === 'file') {
-      if (chatFilePath(node.url, this.workspaceRoot)) {
+      if (this.linksEnabled && chatFilePath(node.url, this.workspaceRoot)) {
         Span(this.displayFileLabel(node))
           .fontColor(this.emphasize)
           .fontWeight(weight === FontWeight.Bold || weight === 600 ? weight : FontWeight.Medium)
           .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-          .decoration({ type: this.transcript ? TextDecorationType.None : TextDecorationType.Underline, color: this.emphasize })
+          .decoration({ type: strike ? TextDecorationType.LineThrough : (this.transcript ? TextDecorationType.None : TextDecorationType.Underline), color: this.emphasize })
           .onClick(() => this.onOpenFile(chatFilePath(node.url, this.workspaceRoot)))
       } else {
         Span(markdownInlineText(node.children)).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
           .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.effectiveInlineCodeInk() })
           .fontColor(this.effectiveInlineCodeInk())
           .textBackgroundStyle({ color: this.effectiveInlineCodeBg(), radius: Tokens.radiusBadge - 1 })
       }
@@ -1699,10 +1749,12 @@ export struct MarkdownText {
       ForEach(markdownProseRuns(node.text), (run: MarkdownProseRun) => {
         Span(run.text).fontSize(this.proseFont(run.han))
           .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
       }, (run: MarkdownProseRun, index: number) => String(index) + ':' + (run.han ? 'h:' : 'l:') + fastTextHash(run.text))
     } else {
       Span(node.text).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
     }
   }
   @Builder systemBlockView(block: MarkdownBlock, first: boolean = false, blockKey: string = '', quoted: boolean = false) {

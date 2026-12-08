@@ -19,13 +19,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/db"
@@ -61,7 +64,10 @@ import (
 type Task struct {
 	TodoID       string                `json:"todo_id,omitempty"`
 	TodoProgress *ScheduleTodoProgress `json:"todo_progress,omitempty"` // hub-owned, preserved across client edits
-	TodoBefore   *ScheduleTodoSnapshot `json:"-"`
+	// StallPolicy: "" asks the owner on a long no-progress streak; keep_waiting holds that while the to-do waits on
+	// something external (stallKeepsWaiting). Cleared with a new todo_id.
+	StallPolicy string                `json:"stall_policy,omitempty"`
+	TodoBefore  *ScheduleTodoSnapshot `json:"-"`
 	// FreshEachRun starts a separate conversation for each recurring run. The last
 	// conversation is retained for run history and the existing busy check.
 	FreshEachRun bool           `json:"fresh_each_run,omitempty"`
@@ -1015,6 +1021,7 @@ func SameText(a, b string) bool {
 func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID string, args json.RawMessage) (string, error) {
 	var a struct {
 		TodoID          *string         `json:"todo_id"`
+		StallPolicy     *string         `json:"stall_policy"` // nil keeps; "" or "ask" clears (schedule_todo.go)
 		FreshEachRun    *bool           `json:"fresh_each_run"`
 		At              string          `json:"at"`
 		Every           string          `json:"every"`
@@ -1054,6 +1061,10 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 		return "", ErrWakeOnRepeats
 	}
 	if err := c.host.ValidateScheduleTodo(ctx, sessionID, a.TodoID); err != nil {
+		return "", err
+	}
+	link, err := todoLinkArg(a.TodoID, a.StallPolicy)
+	if err != nil {
 		return "", err
 	}
 	var push *string
@@ -1121,7 +1132,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort) || nonEmpty(tier)
 	// A one-off ignores until, even a bad one. An interval task takes it; scheduleOwn applies it when this run is
 	// rescheduling its own task (including a one-off this call turns into an interval).
-	if out, ok, err := c.scheduleOwn(ctx, machine, sessionID, a.Title, a.Prompt, prompt, a.At, at, every, rule, a.UserRequested, push, inbox, a.FreshEachRun, a.Until, a.Launcher, a.Model, a.Effort, tier, a.TodoID, delivery, hasDelivery, wakeOn); ok || err != nil {
+	if out, ok, err := c.scheduleOwn(ctx, machine, sessionID, a.Title, a.Prompt, prompt, a.At, at, every, rule, a.UserRequested, push, inbox, a.FreshEachRun, a.Until, a.Launcher, a.Model, a.Effort, tier, link, delivery, hasDelivery, wakeOn); ok || err != nil {
 		return out, err
 	}
 	space, _ := c.host.SelfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
@@ -1149,7 +1160,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	if a.FreshEachRun != nil && t.Repeat != RepeatOnce {
 		t.FreshEachRun = *a.FreshEachRun
 	}
-	if err := bindScheduleTodo(&t, a.TodoID); err != nil {
+	if err := bindScheduleTodo(&t, link); err != nil {
 		return "", err
 	}
 	if !a.NewConversation && !t.FreshEachRun {
@@ -1270,7 +1281,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 // told so, nothing is scheduled (#4792), unless this conversation deleted it itself (#9090). A one-off given a cron rule (`cron`, zero spec for none) runs on it from now on (subject to owner consent). ok is false when this conversation's latest run isn't one of the task's
 // (rawPrompt is what was asked, before stripScheduleHeader), or the title and prompt are another task's. A one-off
 // given wakeOn waits for a reply again and stays a one-off; one asked without it no longer waits (schedule_wake_on.go).
-func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronrule.Rule, userRequested bool, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, tier, todoID *string, delivery *TaskDelivery, hasDelivery bool, wakeOn *TaskWakeOn) (string, bool, error) {
+func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronrule.Rule, userRequested bool, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, tier *string, link todoLink, delivery *TaskDelivery, hasDelivery bool, wakeOn *TaskWakeOn) (string, bool, error) {
 	if sessionID == "" {
 		return "", false, nil
 	}
@@ -1387,9 +1398,9 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title, 
 		if wakeOn != nil && t.Repeat != RepeatOnce {
 			return Task{}, "", ErrWakeOnRepeats
 		}
-		t.WakeOn = wakeOn.after(base.WakeOn)
+		t.WakeOn = wakeOn.After(base.WakeOn)
 		out += wakeOnReply(t)
-		if err := bindScheduleTodo(&t, todoID); err != nil {
+		if err := bindScheduleTodo(&t, link); err != nil {
 			return Task{}, "", err
 		}
 		isolateScheduledConversation(&t, mayBeMain)
@@ -1945,7 +1956,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			// including an elapsed end time.
 			DisabledTransition(base, &t, applyNow)
 		} else {
-			if err := bindScheduleTodo(&t, a.TodoID); err != nil {
+			if err := bindScheduleTodo(&t, todoLink{id: a.TodoID}); err != nil {
 				return Task{}, err
 			}
 			applyEnd, applyHasUntil, applyClearUntil, untilErr := untilIn(a.Until, applyNow, loc)
@@ -2355,6 +2366,9 @@ func CheckTask(t *Task, now time.Time) error {
 	if t.PageID != "" && (t.Push != PushAsked || t.Inbox != InboxOff || t.Report || t.Facts || t.TodoID != "" || t.SessionID != "") {
 		return errPageRoutineOptions
 	}
+	if err := checkStallPolicy(t.StallPolicy); err != nil {
+		return err
+	}
 	if t.Launcher != "" && !launcherName.MatchString(t.Launcher) {
 		return i18n.Err("assistant-schedule.bad_launcher", i18n.Args{"launcher": strconv.Quote(t.Launcher)})
 	}
@@ -2560,6 +2574,11 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 		}
 		if t.ContinuesSource() && c.host.DirectionClearInProgress(ctx, t.MachineID, t.SessionID) {
 			held[t.ID] = now.Add(scheduleIdle)
+			continue
+		}
+		// A source conversation already running a turn (or starting one) holds the due task without consuming
+		// Enabled or advancing At; SessionsUpdated wakes this loop the moment the session goes idle.
+		if c.runDueBusyHold(ctx, t, now, held) {
 			continue
 		}
 		// End time reached: turn it off and record a skip. Do not run, and do not move At.
@@ -3016,6 +3035,7 @@ func (c *Component) runTaskTracked(t Task, due, now time.Time, manual, retried b
 			// then) it moved the main conversation onto another one (plain claude, not logged in there) for good (#1518).
 			params, err := c.taskSourceParams(ctx, t, c.host.DirectionTaskPrompt(ctx, t, due, now, loc, manual, kb), sourceCwd, c.host.Lang(ctx))
 			if err == nil {
+				params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
 				if err := c.host.ValidateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
 					return c.failTaskRun(ctx, t, run, err, false)
 				}
@@ -3032,6 +3052,12 @@ func (c *Component) runTaskTracked(t Task, due, now time.Time, manual, retried b
 				// Offline/no-device and capability-gate errors are pre-dispatch; gone is a resume-only preflight refusal.
 				// A lost RPC answer or closed link says nothing about whether the turn already started.
 				unsent = TaskSourceDefinitelyUnsent(err, t.SessionID)
+				if err != nil && !manual && dispatch.busyDeferrable && scheduledrun.IsBusyRefusal(err) {
+					// Confirmed undelivered busy/retirement refusal (including a legacy node's bare sentinel):
+					// release the durable dispatch claim and defer with backoff instead of failing the follow-up.
+					dispatch.markBusy(err, m.ID, t.SessionID)
+					return proto.Session{}, errScheduledBusyDeferred
+				}
 			}
 			if err == nil {
 				run.MachineID, run.SessionID = t.MachineID, t.SessionID
@@ -3099,13 +3125,7 @@ func (c *Component) runTaskTracked(t Task, due, now time.Time, manual, retried b
 			run.ConversationReason = "execution_changed"
 			c.host.Logf("task %s: the assistant moved off %s, its conversation %s stays there; starting a new one", t.ID, t.RunMachineID, textfmt.Short(t.RunSessionID))
 		case t.Repeat != RepeatOnce && c.SessionBusy(ctx, m.ID, t.RunSessionID):
-			c.host.Logf("task %s: its conversation %s is still on the last run; skipped", t.ID, textfmt.Short(t.RunSessionID))
-			run.MachineID, run.SessionID = t.RunMachineID, t.RunSessionID
-			err := c.SkipRun(run, ErrTaskBusy)
-			if !manual { // Run now is answered busy_wait in the app
-				c.TellWaitingSkip(ctx, t, m)
-			}
-			return proto.Session{}, err
+			return c.skipOwnSessionBusy(ctx, t, run, m, manual)
 		case fresh || clean:
 			// Keep the prior session for busy detection, then start a new one below.
 		default:
@@ -3114,6 +3134,7 @@ func (c *Component) runTaskTracked(t Task, due, now time.Time, manual, retried b
 			resumed.LegacyCompatible = ex.LegacyCompatible && (t.RunExecution == nil || t.RunExecution.LegacyCompatible) &&
 				c.host.TaskOwnOrigin(ctx, t) && !c.MayBeMain(ctx, t.RunSessionID)
 			params := TaskResumeParams(t, TaskPrompt(t, due, now, loc, manual, kb, true), resumed)
+			params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
 			err := c.host.Models().FinishModel(ctx, "task."+t.ID, params, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort})
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
@@ -3132,6 +3153,12 @@ func (c *Component) runTaskTracked(t Task, due, now time.Time, manual, retried b
 				c.host.Logf("task %s ran %s after its time (its conversation %s)", t.ID, lateness(due, time.Now()), textfmt.Short(t.RunSessionID))
 				startRun(&m)
 				return proto.Session{MachineID: t.RunMachineID, SessionID: t.RunSessionID}, nil
+			}
+			if err != nil && !manual && dispatch.busyDeferrable && scheduledrun.IsBusyRefusal(err) {
+				// TOCTOU between the SessionBusy cache check and the resume: the runner was retiring or the slot
+				// collided. Defer durably like the source branch instead of reporting RunFailed.
+				dispatch.markBusy(err, m.ID, t.RunSessionID)
+				return proto.Session{}, errScheduledBusyDeferred
 			}
 			if !taskConversationUnavailable(err, t.RunSessionID) {
 				return c.failTaskRun(ctx, t, run, err, !preparationFailed && c.host.SendUnknown(err))
@@ -3186,14 +3213,14 @@ func (c *Component) runTaskTracked(t Task, due, now time.Time, manual, retried b
 // with no agent: it says so before starting anything, and the run goes on in it without the profile (#6884).
 func (s *Component) ResumeOwn(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error {
 	if c, ok := s.host.Session(ctx, machine, sid); ok && s.host.SignedOut(c) && (c.Agent == "" || c.Agent == "claude") {
-		params["config_dir"] = s.host.MeetingProfile()
+		params["config_dir"] = meetingProfile
 	}
 	if err := s.host.ValidateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
 		return err
 	}
 	s.host.ClearConversationOriginDevice(sid)
 	err := s.host.Call(ctx, machine, assistantwire.DeviceAssistantSend, params, nil)
-	if _, asked := params["config_dir"]; asked && (nodeOutdated(err) || s.host.ProfileRefused(err)) {
+	if _, asked := params["config_dir"]; asked && (nodeOutdated(err) || callerror.ProfileRefused(err)) {
 		delete(params, "config_dir")
 		err = s.host.Call(ctx, machine, assistantwire.DeviceAssistantSend, params, nil)
 	}
@@ -3211,9 +3238,9 @@ func (c *Component) NotifyScheduleFailed(ctx context.Context, t Task, run Schedu
 	l := c.host.Lang(ctx)
 	name := t.LabelIn(l)
 	title := i18n.T(l, "assistant-schedule.run_failed", i18n.Args{"name": name})
-	src := c.host.CardScheduleFailed()
+	src := cardScheduleFailed
 	if t.Facts || t.Report {
-		src = c.host.CardBriefFallback()
+		src = cardBriefFallback
 	}
 	c.DeliverScheduleFailure(ctx, t, run, m, title, body, src)
 }
@@ -3230,7 +3257,7 @@ func (c *Component) DeliverScheduleFailure(ctx context.Context, t Task, run Sche
 		title = i18n.T(c.host.Lang(ctx), "assistant-schedule.run_failed", i18n.Args{"name": t.LabelIn(c.host.Lang(ctx))})
 	}
 	if src == "" {
-		src = c.host.CardScheduleFailed()
+		src = cardScheduleFailed
 	}
 	l := c.host.Lang(ctx)
 	name := t.LabelIn(l)
@@ -3257,9 +3284,9 @@ func (c *Component) DeliverScheduleFailure(ctx context.Context, t Task, run Sche
 		n.Subtitle, n.DeviceID = m.Name, m.ID
 	}
 	switch src {
-	case c.host.CardScheduleFailed():
+	case cardScheduleFailed:
 		n.Title = title
-	case c.host.CardScheduleRecovered():
+	case cardScheduleRecovered:
 		n.Title = i18n.T(l, "assistant-schedule.run_recovered", i18n.Args{"name": name})
 	default:
 		n.Title = title
@@ -3301,27 +3328,17 @@ func (c *Component) oneOffNotStarted(ctx context.Context, t Task, run ScheduleRu
 	if c.host.RunRetry() > 0 {
 		delay = c.host.RunRetry()
 	}
-	go func() {
-		time.Sleep(delay)
-		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cur, ok := c.RetryStillDue(cctx, t.ID, run)
-		cancel()
-		if !ok || c.host.IsStopping() {
-			return
-		}
-		c.sched.startInflight()
-		defer c.sched.endInflight()
-		if _, err := c.RunTask(cur, time.Now(), time.Now(), false, true); err != nil {
-			c.host.Logf("task %s retry: %v", t.ID, err)
-		}
-	}()
+	// With a store the single retry is a persisted delayed wait so a manager restart does not lose the one-off's
+	// only second chance; without a store (unit tests / store-less runs) keep the in-memory delayed goroutine.
+	c.scheduleOneOffNotStartedRetry(t, run, delay)
 }
 
-// SessionBusy: the conversation is on a turn, or it stopped waiting for the user on something it raised itself (a
-// terminal dialog, its own question, permission or plan), as ownSession reads it.
+// SessionBusy: the conversation is on a foreground turn, or it stopped waiting for the user on something it raised
+// itself (a terminal dialog, its own question, permission or plan), as ownSession reads it. Background-only work
+// (BackgroundWorking) does not block scheduled runs.
 func (s *Component) SessionBusy(ctx context.Context, machine, id string) bool {
 	c, ok := s.ownSession(ctx, machine, id)
-	return ok && (c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou)
+	return ok && (c.Status == proto.StatusWorking || (c.State == proto.StateWorking && !c.BackgroundWorking) || c.State == proto.StateNeedsYou)
 }
 
 // ownSession is session as the conversation's own: a needs_you that only questions the manager opened about it make
@@ -3399,7 +3416,7 @@ func (s *Component) TellWaitingSkip(ctx context.Context, t Task, m assistantwire
 	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
 	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
 	notifID := "ntf_" + randomHex(8)
-	_ = s.host.PushRoutine(ctx, s.host.CardScheduleSkipped(), assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
+	_ = s.host.PushRoutine(ctx, cardScheduleSkipped, assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
 		Title: skipTitle, Body: skipBody}, t.ID, name, "", assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
 }
 
@@ -3529,7 +3546,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		// The model service answered 200 with nothing in it: no reply, no tool call, no error. The run stayed "ok"
 		// and the push said "done" over an empty morning briefing; it fails and is retried like an error (#3752, as tasks: #2349).
 		if items, read := c.host.LastTurnItems(ctx, m.ID, run.SessionID); read && silentRun(items, t, ran) && c.stillEnded(ctx, m.ID, run.SessionID, items) {
-			text = c.host.SilentTurnErrorIn(c.host.Lang(ctx))
+			text = silentTurnErrorIn(c.host.Lang(ctx))
 			// Its failure is pushed below. noteAsked holds back the conversation's finished pushes for the next three
 			// minutes (notifyFinished), so the turn's own "Morning briefing · done" does not go out next to it.
 			c.host.NoteAsked(run.SessionID)
@@ -3722,7 +3739,7 @@ func (s *Component) runRecovery(ctx context.Context, machine, sid string, raw pr
 		decorated.UpdatedAt = anchor
 	}
 	s.host.DecorateLimit(&decorated)
-	if reset, ok := s.host.UsageLimitReset(decorated); ok {
+	if reset, ok := usagelimit.Reset(decorated); ok {
 		return scheduledRecovery{at: reset, turn: turn, resumes: decorated.TurnErrorResumes, usageLimit: true, ok: true}
 	}
 	errText := strings.TrimSpace(text)
@@ -4241,7 +4258,7 @@ func (c *Component) ScheduleRoutes() {
 			return
 		}
 		tasks := c.TasksView(i18n.With(r.Context(), c.host.RequestLang(r)), nil)
-		if !c.host.FullRole(r) {
+		if !requestrole.Full(r) {
 			for i := range tasks {
 				tasks[i].CanSkipNext, tasks[i].SkipNextToken = false, ""
 			}

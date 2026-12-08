@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +34,16 @@ func TestTheCardInEachLanguage(t *testing.T) {
 		t.Run(string(lang), func(t *testing.T) {
 			_, v := everySection(t, lang)
 			counts := map[i18n.Lang][]wire.ViewCount{
-				i18n.En:     {{Label: "Your call", Count: 1, Color: "blue"}, {Label: "No reply", Count: 1, Color: "orange"}, {Label: "Done", Count: 1, Color: "green"}, {Label: "To sort", Count: 2, Color: "purple"}},
-				i18n.ZhHans: {{Label: "等你拍板", Count: 1, Color: "blue"}, {Label: "没人回", Count: 1, Color: "orange"}, {Label: "做完了", Count: 1, Color: "green"}, {Label: "待归类", Count: 2, Color: "purple"}},
-				i18n.Ja:     {{Label: "判断待ち", Count: 1, Color: "blue"}, {Label: "返事なし", Count: 1, Color: "orange"}, {Label: "完了", Count: 1, Color: "green"}, {Label: "振り分け待ち", Count: 2, Color: "purple"}},
+				i18n.En:     {{Label: "Your call", Count: 1, Color: "blue"}, {Label: "No reply", Count: 1, Color: "orange"}, {Label: "Done", Count: 1, Color: "green"}, {Label: "To sort", Count: 3, Color: "purple"}},
+				i18n.ZhHans: {{Label: "等你拍板", Count: 1, Color: "blue"}, {Label: "没人回", Count: 1, Color: "orange"}, {Label: "做完了", Count: 1, Color: "green"}, {Label: "待归类", Count: 3, Color: "purple"}},
+				i18n.Ja:     {{Label: "判断待ち", Count: 1, Color: "blue"}, {Label: "返事なし", Count: 1, Color: "orange"}, {Label: "完了", Count: 1, Color: "green"}, {Label: "振り分け待ち", Count: 3, Color: "purple"}},
 			}[lang]
 			if !slices.Equal(v.Counts, counts) {
 				t.Errorf("counts %+v, want %+v", v.Counts, counts)
+			}
+			// the Summary entry's number (#25535): what only this card lists for the owner's own hand, 1 no reply + 3 to sort
+			if v.EntryCount != 4 {
+				t.Errorf("entry_count %d, want 4", v.EntryCount)
 			}
 			if keys := sectionKeys(v); !slices.Equal(keys, []string{"status", "decide", "unanswered", "done_for_review", "working", "confirm"}) || !v.NeedsLook {
 				t.Fatalf("sections %v, needs_look %v", keys, v.NeedsLook)
@@ -88,6 +93,9 @@ func TestTheCardInEachLanguage(t *testing.T) {
 			var back wire.View
 			if err := json.Unmarshal(raw, &back); err != nil || !slices.Equal(back.Counts, v.Counts) {
 				t.Errorf("the counts did not come back from the wire: %+v %v", back.Counts, err)
+			}
+			if back.EntryCount != v.EntryCount {
+				t.Errorf("entry_count did not come back from the wire: %d, want %d", back.EntryCount, v.EntryCount)
 			}
 			pretty, _ := json.MarshalIndent(v, "", "  ")
 			path := filepath.Join("testdata", "cards", "progress_card."+string(lang)+".golden")
@@ -207,6 +215,13 @@ func everySection(t *testing.T, lang i18n.Lang) (*world, wire.View) {
 	unsure := w.st.Put(db.OwnerUtteranceRow{At: time.Now().UTC(), Channel: db.UtteranceChannelPersona, MachineID: "mac-hub", SessionID: "main-1",
 		ItemID: "u1", Text: "the logout too?", Source: db.UtteranceSourceOwnerApp})
 	w.st.SetTriage(unsure, "unsure")
+	// a new task the triage suggested, with a second line about it: on the confirm page, a task only once added (#25296)
+	suggests := w.st.Put(db.OwnerUtteranceRow{At: time.Now().UTC(), Channel: db.UtteranceChannelPersona, MachineID: "mac-hub", SessionID: "main-1",
+		ItemID: "s1", Text: "book a dentist for next week", Source: db.UtteranceSourceOwnerApp})
+	w.st.SetTriage(suggests, "suggest:Book a dentist appointment")
+	joins := w.st.Put(db.OwnerUtteranceRow{At: time.Now().UTC(), Channel: db.UtteranceChannelPersona, MachineID: "mac-hub", SessionID: "main-1",
+		ItemID: "s2", Text: "a morning slot", Source: db.UtteranceSourceOwnerApp})
+	w.st.SetTriage(joins, "joins:"+strconv.FormatInt(suggests, 10))
 	at := time.Now().UTC()
 	for task, p := range map[string]db.TaskProgressRow{
 		"todo_docs":  {Summary: "Done; waits for you to read docs/api/export.md.", State: db.ProgressDoneForReview, At: at},

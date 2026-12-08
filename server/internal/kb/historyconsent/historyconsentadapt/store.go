@@ -224,7 +224,13 @@ func (r *readRecorder) VisitReadPersonal(f historyconsent.Flag) { r.rec.Personal
 func (r *readRecorder) VisitReadMine(f historyconsent.Flag)     { r.rec.Mine = f.Wire() }
 func (r *readRecorder) VisitReadMentions(f historyconsent.Flag) { r.rec.Mentions = f.Wire() }
 func (r *readRecorder) VisitReadContext(n historyconsent.Count) { r.rec.Context = n.Wire() }
-func (r *readRecorder) VisitReadDays(d historyconsent.Days)     { r.rec.Days = d.Wire() }
+func (r *readRecorder) VisitReadMentionContext(n historyconsent.Count) {
+	r.rec.MentionContext = n.Wire()
+}
+func (r *readRecorder) VisitReadIgnoreBotSenders(f historyconsent.Flag) {
+	r.rec.IgnoreBotSenders = f.Wire()
+}
+func (r *readRecorder) VisitReadDays(d historyconsent.Days) { r.rec.Days = d.Wire() }
 
 func readToRecord(r historyconsent.Read) readRecord {
 	rec := &readRecorder{}
@@ -239,11 +245,13 @@ func readFromRecord(r readRecord) historyconsent.Read {
 	personal := mustValue(historyconsent.ParseFlag(r.Personal))
 	mine := mustValue(historyconsent.ParseFlag(r.Mine))
 	mentions := mustValue(historyconsent.ParseFlag(r.Mentions))
+	ignoreBots := mustValue(historyconsent.ParseFlag(r.IgnoreBotSenders))
 	context := mustValue(historyconsent.ParseCount(r.Context))
+	mentionContext := mustValue(historyconsent.ParseCount(r.MentionContext))
 	days := mustValue(historyconsent.ParseDays(r.Days))
 	readOut := historyconsent.NewReadBuilder().
 		Present(present).Whole(whole).Personal(personal).Mine(mine).Mentions(mentions).
-		Context(context).Days(days).Build()
+		Context(context).MentionContext(mentionContext).IgnoreBotSenders(ignoreBots).Days(days).Build()
 	read := mustValue(readOut)
 	return read
 }

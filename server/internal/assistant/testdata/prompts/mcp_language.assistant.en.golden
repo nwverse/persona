@@ -15,7 +15,7 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions with explicit decision rights. Use decision_scope=internal for execution choices or recommendations: a designated supervisor is woken and answers as the assistant. Owner decisions require why_owner or owner_action. For a personal unlock, use owner_action=personal_unlock and let the owner act in their own app; never request a password or private key. Owners can also type an answer. Default wait=true holds this turn; a user message withdraws a waiting question, and a queued message can release the turn after two minutes. With wait=false, return at once, end the turn without guessing, and receive one later receipt with the answer, cancellation or expiry, including after restart. Questions wait up to two hours, or until deadline. An unanswered internal question authorizes nothing. Owner deadline defaults require reversible=true and recommend on every question; outward, spending, personal and irreversible actions never take a default.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -28,7 +28,7 @@
             "internal",
             "owner"
           ],
-          "description": "Internal execution questions go to a supervisor. Owner questions require why_owner or owner_action. Omitting all decision-right metadata is rejected."
+          "description": "Supply decision rights for each call."
         },
         "why_owner": {
           "type": "string",
@@ -39,7 +39,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Why this decision requires the owner; omit for internal execution questions"
+          "description": "Owner-only reason. Omit for internal questions."
         },
         "owner_action": {
           "type": "string",
@@ -50,19 +50,33 @@
             "experience_check",
             "spending"
           ],
-          "description": "An action only the owner can perform; never include credentials"
+          "description": "Owner-only action. Omit for internal questions. No credentials."
         },
         "wait": {
           "type": "boolean",
-          "description": "default true: hold this turn until the user answers. false: put the card up and return at once; the answer arrives later as a new message in this conversation"
+          "description": "False returns now and sends the receipt here."
         },
         "deadline": {
           "type": "string",
-          "description": "optional: until when the questions wait, a duration (\"30m\", \"4h\") or an RFC 3339 time, 1 minute to 30 days ahead; needs reversible and a recommend on every question"
+          "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
         },
         "reversible": {
           "type": "boolean",
-          "description": "with deadline: whether going ahead with the recommended options can be undone later. false for deleting, sending anything to other people, spending money or changing production: those are never taken by default"
+          "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+        },
+        "context_view": {
+          "type": "object",
+          "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+          "required": [
+            "fallback"
+          ],
+          "properties": {
+            "fallback": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            }
+          }
         },
         "questions": {
           "type": "array",
@@ -76,7 +90,17 @@
             ],
             "properties": {
               "question": {
-                "type": "string"
+                "type": "string",
+                "description": "Headline in 1–2 sentences. Used as the answer key."
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 16384,
+                "description": "Multiline draft or rationale. Up to 16 KiB UTF-8 without NUL."
+              },
+              "body_format": {
+                "type": "string",
+                "description": "Use markdown for formatting. Other values mean plain text."
               },
               "header": {
                 "type": "string",
@@ -87,7 +111,7 @@
               },
               "recommend": {
                 "type": "string",
-                "description": "the label of the option you recommend; required with deadline"
+                "description": "Recommended option label. Required with deadline."
               },
               "options": {
                 "type": "array",
@@ -196,7 +220,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake yourself later with `prompt`; `new_conversation: true` uses its own chat. Wakes reset message hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. For repeats set `every` (5m-7d) once (never chain) or 5-field `cron` in user's zone (\u003e=5m; @hourly/@daily/@weekly/@monthly/@yearly; 0/7=Sun, day OR; check next runs). `until` cannot be a bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode stays user's. `fresh_each_run: true` starts a new chat each run with state note.\n\nFor recurring work on a supervised to-do, pass `todo_id` (don't guess; omit keeps, \"\" clears; one-shots refuse). From run 2, progress is new Agent answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`. Recurring paths (`every`, `cron`, promoting a one-off, or editing a repeating task) run directly only when owner explicitly asked this turn (`user_requested: true`, server-verified); inferred, unattended, or cross-turn calls show a phone confirmation card (75s wait, card stays pending). One-offs need no card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Wake later with `prompt`; `new_conversation: true` uses its own chat. Wakes reset message hops (\u003c=1/10m). `at`: RFC3339 or 30m/2h/1d. Repeats: `every` (5m-7d, once, never chain) or 5-field `cron` in the user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until` is never a bare clock time.\n\nInherits Main launcher/model/effort unless overridden (overrides need their own chat); permission mode stays the user's. `fresh_each_run: true` starts a new chat per run with state note.\n\nRecurring supervised-to-do work takes `todo_id` (don't guess; omit keeps, \"\" clears; one-shots refuse). From run 2 progress = new Agent answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` holds the ask only while `waiting_kind=external` (quota queue, stock, remote build), max 72h. Recurring paths (`every`, `cron`, promoting a one-off, editing a repeating task) run directly only on an explicit owner request this turn (`user_requested: true`, server-verified); other calls (inferred/unattended/cross-turn) show a phone confirmation card (75s, pending); one-offs need no card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -206,16 +230,24 @@
         "todo_id": {
           "type": "string"
         },
+        "stall_policy": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "keep_waiting"
+          ],
+          "description": "ask (default)/keep_waiting; needs todo_id"
+        },
         "fresh_each_run": {
           "type": "boolean"
         },
         "user_requested": {
           "type": "boolean",
-          "description": "true only when owner explicitly asked this turn; server-verified"
+          "description": "server-verified; owner asked this turn"
         },
         "at": {
           "type": "string",
-          "description": "when; with every, first run (default: one interval)"
+          "description": "when; every first run after one interval"
         },
         "every": {
           "type": "string",
@@ -226,19 +258,17 @@
           "description": "5-field cron, e.g. */30 9-18 * * 1-5"
         },
         "prompt": {
-          "type": "string",
-          "description": "self-contained instructions"
+          "type": "string"
         },
         "title": {
-          "type": "string",
-          "description": "short app label"
+          "type": "string"
         },
         "new_conversation": {
           "type": "boolean"
         },
         "wake_on": {
           "type": "object",
-          "description": "one-off only: wake on reply in chat, else at `at`",
+          "description": "one-off: wake on a chat reply, else at `at`",
           "required": [
             "source",
             "chat"
@@ -247,6 +277,7 @@
             "source": {
               "type": "string",
               "enum": [
+                "lark",
                 "larkx",
                 "larkcli"
               ]
@@ -263,7 +294,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "user ids/names; required in groups"
+              "description": "user ids/names (required in groups)"
             }
           }
         },
@@ -273,7 +304,7 @@
             "every",
             "asked"
           ],
-          "description": "asked (default for new recurring tasks): notify_user only (watches); every (default for new one-shots): push every run (pass explicitly for briefings). Omit keeps"
+          "description": "asked = watches only (recurring default); every = push each run (one-shot default; pass for briefings). Omit keeps"
         },
         "inbox": {
           "type": "string",
@@ -282,18 +313,43 @@
             "worthy",
             "every"
           ],
-          "description": "Inbox rows if asked: off (default), worthy (inbox_post), every. Omit keeps"
+          "description": "off (default)/worthy/every"
+        },
+        "delivery": {
+          "type": "object",
+          "description": "Feishu thread anchor for the result (ids from context); omit for DM.",
+          "required": [
+            "channel",
+            "chat_id",
+            "thread_id"
+          ],
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": [
+                "feishu"
+              ]
+            },
+            "chat_id": {
+              "type": "string",
+              "description": "oc_ chat id"
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "omt_ thread or root om_ message"
+            }
+          }
         },
         "until": {
           "type": [
             "string",
             "null"
           ],
-          "description": "end time (RFC3339 or 30m/2h/1d); null clears, omit keeps; one-off ignores"
+          "description": "RFC3339 or 30m/2h/1d; null clears"
         },
         "tier": {
           "type": "string",
-          "description": "own chat profile tier; replaces launcher/model/effort"
+          "description": "profile tier; replaces launcher/model/effort"
         },
         "launcher": {
           "type": "string",
@@ -312,14 +368,14 @@
             "xhigh",
             "max"
           ],
-          "description": "thinking effort; empty clears, omit keeps"
+          "description": "thinking effort"
         }
       }
     }
   },
   {
     "name": "schedule_routine",
-    "description": "Create a routine, or pass `id` from list_followups to edit fields. Use `time` (+ optional `weekdays`) or 5-field `cron` in user's zone (\u003e=5m apart; aliases, 0/7=Sun, Vixie day OR; no seconds/@every/TZ=; check next runs).\n\nInherits Main launcher/model/effort unless set (or `tier`); permission mode is user's. `fresh_each_run: true` starts a new chat per run with state note. `todo_id` links a supervised to-do (omit keeps; \"\" clears; checks progress from run 2, asks on stalls). `page_id` refreshes a dashboard page (1/page, immutable, \u003e=60m, no push/inbox/report/todo_id; held on draft until Keep, data-only on kept). Creating/editing runs directly only when owner explicitly asked this turn (`user_requested: true`, server-verified); inferred, unattended, or cross-turn calls show a phone confirmation card (75s wait, card stays pending). Pure pause (`enabled: false` alone) and `delete_routine` need no card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Create a routine, or pass `id` from list_followups to edit. Use `time` (+ optional `weekdays`) or 5-field `cron` in the user's zone (\u003e=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).\n\nInherits Main launcher/model/effort unless set (or `tier`); permission mode stays the user's. `fresh_each_run: true` starts a new chat per run with a state note. `todo_id` links a supervised to-do (omit keeps; \"\" clears; progress from run 2, stalls ask). `page_id` refreshes a dashboard page (1/page, immutable, \u003e=60m; no push/inbox/report/todo_id; draft-held until Keep, data-only once kept). Create/edit runs directly only on an explicit owner request this turn (`user_requested: true`, server-verified); inferred/unattended/cross-turn calls show a phone card (75s, pending); pure pause (`enabled: false` alone) and `delete_routine` need no card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -329,26 +385,23 @@
         },
         "page_id": {
           "type": "string",
-          "description": "pg_ dashboard page (immutable, \u003c=1/h, no push/inbox/report/todo_id)"
+          "description": "pg_ page (immutable, \u003c=1/h; no push/inbox/report/todo_id)"
         },
         "fresh_each_run": {
           "type": "boolean"
         },
         "user_requested": {
           "type": "boolean",
-          "description": "true only when owner explicitly asked this turn; server-verified"
+          "description": "server-verified; owner asked this turn"
         },
         "id": {
-          "type": "string",
-          "description": "existing id to edit"
+          "type": "string"
         },
         "title": {
-          "type": "string",
-          "description": "short title, e.g. 早报"
+          "type": "string"
         },
         "prompt": {
-          "type": "string",
-          "description": "self-contained instructions"
+          "type": "string"
         },
         "time": {
           "type": "string",
@@ -365,14 +418,14 @@
         },
         "cron": {
           "type": "string",
-          "description": "replaces time/weekdays: 5 fields or @hourly/@daily/@weekly/@monthly/@yearly"
+          "description": "5-field cron or @hourly/@daily/@weekly/@monthly/@yearly"
         },
         "enabled": {
           "type": "boolean"
         },
         "report": {
           "type": "boolean",
-          "description": "daily report north-star lines; omit keeps"
+          "description": "daily north-star lines"
         },
         "push": {
           "type": "string",
@@ -380,7 +433,7 @@
             "every",
             "asked"
           ],
-          "description": "asked (default): notify_user only (watches); every: push each run (pass explicitly for briefings/reports). Omit keeps"
+          "description": "asked = watches only (default); every = push each run (briefings/reports pass explicitly)"
         },
         "inbox": {
           "type": "string",
@@ -389,14 +442,42 @@
             "worthy",
             "every"
           ],
-          "description": "Inbox rows if asked: off (default), worthy, every. Omit keeps"
+          "description": "off (default)/worthy/every"
+        },
+        "delivery": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Feishu thread anchor for run results (ids from context); omit for DM.",
+          "required": [
+            "channel",
+            "chat_id",
+            "thread_id"
+          ],
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": [
+                "feishu"
+              ]
+            },
+            "chat_id": {
+              "type": "string",
+              "description": "oc_ chat id"
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "omt_ thread or root om_ message"
+            }
+          }
         },
         "run_if": {
           "type": [
             "object",
             "null"
           ],
-          "description": "owner-approved pre-run shell check (0 runs, 1 skips; null removes; omit keeps)",
+          "description": "owner-approved pre-run shell check (0 runs/1 skips; null removes)",
           "properties": {
             "command": {
               "type": "string",
@@ -427,7 +508,7 @@
             "string",
             "null"
           ],
-          "description": "end time (RFC3339 or 30m/2h/1d); null clears, omit keeps"
+          "description": "RFC3339 or 30m/2h/1d; null clears"
         },
         "launcher": {
           "type": "string",
@@ -445,8 +526,7 @@
             "high",
             "xhigh",
             "max"
-          ],
-          "description": "thinking effort"
+          ]
         },
         "tier": {
           "type": "string",
@@ -643,7 +723,7 @@
   },
   {
     "name": "agent_read",
-    "description": "Read the recent conversation of one agent (from agents_list): the user's messages, what the agent said, tool calls in short form. `turns` = how many recent exchanges (default 2, max 10). Use it to answer the user's follow-ups about work an agent or task already did (its conclusion, a PR link, why it stopped) instead of asking the agent with agent_send, which makes it take another turn while the user waits (and a stopped agent takes no messages: it is read-only).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Read an agent's recent conversation (from agents_list). Tool calls are counted by default. Use this to retrieve conclusions or links from work already done. `turns` defaults to 2, max 10. The result keeps the newest text.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -660,6 +740,16 @@
         },
         "turns": {
           "type": "integer"
+        },
+        "include_tools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show individual tool calls and errors."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "default": 9000,
+          "description": "Positive values are clamped to 256–40000 UTF-8 bytes."
         }
       }
     },
@@ -1164,6 +1254,7 @@
         }
       }
     },
+    "defer_loading": true,
     "work_guide_tool": true
   },
   {
@@ -1196,7 +1287,7 @@
   },
   {
     "name": "agent_archive",
-    "description": "Archive a coding agent's session (from agents_list) when the user asks to archive or tidy up agents: it leaves the Agents list for Archived in the app, nothing is deleted, and agent_unarchive brings it back (never remove a session any other way). Persona also asks the agent's own tool to archive it where that tool has an archive (Codex); the result says whether it did (native: done / pending / unsupported). Without close the agent itself is not closed: one open on its computer stays open. With close, its agent and its terminal tab are also closed on its computer (its transcript stays; then it is stopped until resumed): only when the user asks to close it too, and the user confirms on the phone first (declined: nothing changes). A busy agent is refused and nothing changes: working, waiting for an answer or background work, and for close also a /loop, queued messages or a server it runs. When the close does not happen the session stays archived and still open on the computer, and the result says why: tell the user exactly that, not that it was closed. With `force: true`, explicitly cancel and close an Agent stuck waiting for a terminal confirmation, then archive it, as `paseo archive --force` does. Use force only when the user asks to stop or archive that blocked Agent. Pending permissions and plans are rejected or cancelled, never allowed. Working Agents, background work, running subagents/workflows, queued messages, loops and serving ports are still refused. A failed close leaves it visible. Force implies close and does not ask for a second permission card. Not for Persona conversations (conversation_archive).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Archive a coding agent's session (from agents_list) when the user asks to archive or tidy agents: it moves it to Archived in the app, deletes nothing, and agent_unarchive restores it (never remove a session otherwise). Persona also calls the agent's own archive tool where present (Codex); the result reports native: done/pending/unsupported. Without close the agent stays open on its computer. With close its agent and terminal tab are closed too (transcript kept; stopped until resumed): an agent the calling conversation dispatched or supervises (its own sub-agent, the Space lead, a custody ancestor, or the main conversation) closes directly with no phone confirmation; only an agent outside the caller's custody chain asks the user to confirm on the phone first (declined: nothing changes). A busy agent is refused: working, waiting for an answer or background work, and for close also a /loop, queued messages or a serving port. If close fails the session stays archived and open; the result says why — tell the user that, not that it closed. `force: true` cancels and closes an Agent stuck on a terminal confirmation before archiving (as `paseo archive --force`); use only when the user asks; pending permissions and plans are rejected or cancelled, never approved; busy agents, background work, subagents, queued messages, loops and serving ports stay refused; a failed close leaves it visible; force implies close and asks no second card. Not for Persona conversations (conversation_archive).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1218,10 +1309,11 @@
         },
         "close": {
           "type": "boolean",
-          "description": "also close its agent on the computer (asks the user on the phone first); default false: archive only"
+          "description": "close its agent on the computer; direct for agents the caller dispatched or supervises; phone confirmation only for an agent outside the caller's custody chain; default false: archive only"
         }
       }
     },
+    "defer_loading": true,
     "work_guide_tool": true
   },
   {
@@ -1435,7 +1527,7 @@
   },
   {
     "name": "inbox_suggest",
-    "description": "Submit recap \u0026 one suggestion (replaces prior; runs verbatim after user confirms). `kind`: `reply` send-ready draft in user's voice (no 【…】; omit unknowns, explain in `note`; Feishu @: `mentions` `{id,name}`+`@name` in `text`; sheet/Base `changes`: ref/field/listed value); `agent` prompt in `text` (opt `machine`,`cwd`); `handoff` to own main/active leader/linked task (`machine`,`session`,`text`; processing chat only; no archived/unknown/other-manager); `todo` verb title in `text`, `due` stated deadline (`2006-01-02`/zoned RFC 3339), confirm files it; `conclusion` (`text`,`outcome` `fyi`|`done`). `handback:true` returns here. Include `recap` (≤600c), `title` (no chats/people; ignored for mail/docs/PRs/issues), `summary` (1 sentence), `note` (1-2 sentences), `related` (ids). Without `kind`, `follow` waits: `target_kind` (`counterparty`|`task`|`external_entity`), `task_id` (open confirmed task; default `72h`), `external_ref`, `who`, `next`, `check_at` (zoned RFC 3339)/`check_in` (`4h`,`2d`; default `24h`, 30m-14d). `reported` `{text,by}`: done external action, not plans (`agent`|`assistant`, ≤120c, open only, deduped). `task_link` (processing chat only, alone/combined): `confirm`/`reject` (`task_id`) or `rebind` (`to_task_id`, opt `task_id`). Handed-off chats pass `item`. Call at turn end.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Submit recap \u0026 one suggestion (replaces prior; runs verbatim on confirm). `kind`: `reply` ready draft in user's voice (no 【…】; omit unknowns, put in `note`; Feishu @: `mentions` `{id,name}`+`@name` in `text`; sheet/Base `changes`: ref/field/listed value); `agent` prompt in `text` (opt `machine`,`cwd`); `handoff` to own main/active leader/linked task (`machine`,`session`,`text`; processing chat only; no archived/unknown/other-manager); `todo` verb title in `text`, `due` stated deadline (`2006-01-02`/RFC3339+tz), confirm files it; `conclusion` (`text`,`outcome` `fyi`|`done`). `handback:true` returns here. Include `recap` (≤600c; progress goes here), `title` (no chats/people; not mail/docs/PRs/issues), `summary` (1 sentence, external arrival only), `note` (1-2 lines), `related` (ids). No `kind`: `follow` waits (`target_kind`: `counterparty`|`task`|`external_entity`; `task_id` open confirmed, default `72h`; `external_ref`, `who`, `next`, `check_at` RFC3339+tz/`check_in` `4h`,`2d`, default `24h`, 30m-14d). `reported` `{text,by}`: done external action, not plans (`agent`|`assistant`, ≤120c, open only, deduped). `task_link` (processing chat only, alone/combined): `confirm`/`reject` (`task_id`) or `rebind` (`to_task_id`, opt `task_id`). Handed-off chats pass `item`. Call at turn end.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2113,7 +2205,7 @@
   },
   {
     "name": "persona_settings",
-    "description": "Read and change Persona's settings: inbox sorting and task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. List keys and inputs; get reads one. set/add/remove show before → after on the phone and wait for approval; secrets are entered there, never requested in chat. Change only what was asked.\n\nModel groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate` and `model_config.translate`: `get` returns their effective binding, revision and compatible `purpose.provider_ids`. `set` and `test` take one listed provider ID as value. Changing provider clears the old model, effort and permission mode. `test` only checks the connection (no approval, not saved); an unverified or offline provider may still be saved.\n\n`assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never auto-approved.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Read or change Persona settings. Use `list` with `category` or `query`, then `get` a key. Change only what the owner asks for and approves. Enter secrets on the phone. For device settings, use `list` with `scope: \"device\"` and pass a listed `target` to `get`, `set`, or `reset`. Read the current value before retrying an `unconfirmed` change. See the `persona-settings` skill for batches, models, and standing authorizations.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2125,13 +2217,34 @@
             "set",
             "test",
             "add",
-            "remove"
+            "remove",
+            "batch",
+            "reset"
           ],
           "description": "default list"
         },
         "key": {
           "type": "string",
-          "description": "from list (inbox.rules, mail.accounts, extension.\u003cid\u003e…)"
+          "description": "key from list"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "device"
+          ],
+          "description": "Preferences kept by a browser or desktop app."
+        },
+        "target": {
+          "type": "string",
+          "description": "The selected target ID from the device settings list."
+        },
+        "category": {
+          "type": "string",
+          "description": "list only: a category name shown in the list. Omit to search all categories."
+        },
+        "query": {
+          "type": "string",
+          "description": "list only: search by setting key, title, or description. Use more specific words to narrow a long list."
         },
         "value": {
           "type": [
@@ -2143,22 +2256,63 @@
             "array",
             "null"
           ],
-          "description": "set: new value; test: provider ID; add: item (see its list entry)"
+          "description": "new value, provider ID, or item"
         },
         "id": {
           "type": "string",
-          "description": "remove: item ID (from get)"
+          "description": "remove item ID"
+        },
+        "changes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "action",
+              "key"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set",
+                  "add",
+                  "remove"
+                ]
+              },
+              "key": {
+                "type": "string"
+              },
+              "value": {
+                "type": [
+                  "string",
+                  "number",
+                  "integer",
+                  "boolean",
+                  "object",
+                  "array",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "atomic batch changes in one card"
         },
         "reason": {
           "type": "string"
         },
         "user_quote": {
           "type": "string",
-          "description": "owner's exact words; never invent"
+          "description": "exact owner words; never invent"
         }
       },
       "additionalProperties": false
-    }
+    },
+    "defer_loading": true
   },
   {
     "name": "secret_run",
@@ -2565,7 +2719,7 @@
   },
   {
     "name": "view_show",
-    "description": "Create a live card in this assistant conversation: a View as persona-view and extension UI use (sections of components, a required plain-text fallback, optional named pages), at most 64 KB, 200 cards a conversation. It keeps its feed position; change it with view_update. Field-level errors come back for correction. No push: keep the conclusion in your reply too. Returns {id, version}. Never collect passwords or secrets. An html component with a key may call persona.reply / persona.open, each confirmed by the user; the card's one reply is shared with its reply actions.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Create a live card in this conversation: a View as persona-view and extension UI use (sections of components, a required plain-text fallback, optional named pages), at most 64 KB, 200 cards a conversation. It keeps its feed position; change it with view_update. Field-level errors come back for correction. No push: keep the conclusion in your reply too. Returns {id, version}. Never collect passwords or secrets. An html component with a key may call persona.reply / persona.open, each confirmed by the user; the card's one reply is shared with its reply actions.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2574,7 +2728,7 @@
       "properties": {
         "view": {
           "type": "object",
-          "description": "A View from schema/extension/view.schema.json with a required plain-text fallback and sections. Only assistant reply/open/push.page/pop actions, not extension ui.action ids."
+          "description": "A View from schema/extension/view.schema.json with a required plain-text fallback and sections. Only assistant reply/open/push.page/pop/set actions, not extension ui.action ids."
         }
       }
     },
@@ -2709,7 +2863,7 @@
   },
   {
     "name": "conversation_read",
-    "description": "Read the recent part of another Persona conversation (an id from conversations_list): the user's messages, what was answered, tool calls in short form, cut like agent_read. `turns` = how many recent exchanges (default 2, max 10).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Read recent messages. `id` from conversations_list (8-char prefix OK). `turns` defaults to 2, max 10.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2717,11 +2871,20 @@
       ],
       "properties": {
         "id": {
-          "type": "string",
-          "description": "full id or its first 8 characters"
+          "type": "string"
         },
         "turns": {
           "type": "integer"
+        },
+        "include_tools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show tool-call lines."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "default": 9000,
+          "description": "UTF-8 bytes, max 40000."
         }
       }
     },
@@ -2917,7 +3080,7 @@
   },
   {
     "name": "conversation_send",
-    "description": "Message another conversation; waits for a running turn or 2 min of user quiet. Replies use this tool. Few hops per user message (main: no cap; a wake-up resets; a first reply adds none). Past the rate it queues: the result says when. Ack or FYI only: wake false. Policy refusal: don't retry. Owner-verbatim words to main: start with them. Handing on a user request: set quote (free once). Name to-dos and tasks by title, not id.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Message another conversation; queues behind a running turn or 2m quiet. Hops few per user message (main uncapped; wake resets; first reply none). Ack/FYI only: wake false. Policy refusal: no retry. Owner-verbatim words to main: start with them. Forward a user request: quote (free once). Name to-dos/tasks by title, not id.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2939,6 +3102,10 @@
         "wake": {
           "type": "boolean",
           "description": "false: read with the next turn"
+        },
+        "wake_by": {
+          "type": "string",
+          "description": "30m/4h/1d or RFC3339 (1m-6d); wake once if unread"
         }
       }
     },
@@ -3432,7 +3599,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: read-only evidence.watch; else short timer. Non-main: accept/cancel.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Waits: evidence.wake_on/.watch; else timer. Non-main: accept/cancel. Internal date delay: owner consent first. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3478,7 +3645,7 @@
         },
         "findings_review": {
           "type": "object",
-          "description": "read or confirm findings",
+          "description": "findings",
           "required": [
             "version"
           ],
@@ -3509,7 +3676,7 @@
                   },
                   "needs_user_todo_id": {
                     "type": "string",
-                    "description": "needs_user child"
+                    "description": "needs_user"
                   },
                   "wait_target": {
                     "type": "string"
@@ -3520,7 +3687,7 @@
                   },
                   "owner_drop_decision_id": {
                     "type": "string",
-                    "description": "drop decision id"
+                    "description": "drop id"
                   }
                 }
               }
@@ -3542,24 +3709,28 @@
           "items": {
             "type": "object",
             "required": [
-              "criterion",
               "met"
             ],
             "properties": {
               "criterion": {
-                "type": "string"
+                "type": "string",
+                "description": "Exact text or unique prefix ending in … or ..."
+              },
+              "index": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based done_when index"
               },
               "met": {
                 "type": "boolean"
               },
               "evidence": {
                 "type": "string",
-                "description": "proof or gap"
+                "description": "proof"
               },
               "artifacts": {
                 "type": "array",
                 "maxItems": 8,
-                "description": "checked artifacts",
                 "items": {
                   "type": "object",
                   "required": [
@@ -3626,7 +3797,7 @@
         },
         "visual_evidence": {
           "type": "object",
-          "description": "collapsed visual proof",
+          "description": "visual proof",
           "properties": {
             "screenshots": {
               "type": "array",
@@ -3658,7 +3829,7 @@
             "external_event",
             "date"
           ],
-          "description": "parked (req)"
+          "description": "parked (req); someone_else: prefer wake_on"
         },
         "until": {
           "type": "string",
@@ -3693,8 +3864,7 @@
             ],
             "properties": {
               "label": {
-                "type": "string",
-                "description": "button label"
+                "type": "string"
               },
               "leads_to": {
                 "type": "string",
@@ -3729,7 +3899,7 @@
                     "type": "string"
                   }
                 },
-                "description": "bot send on pick"
+                "description": "bot send"
               }
             }
           },
@@ -3741,7 +3911,7 @@
         },
         "question_quote": {
           "type": "string",
-          "description": "verbatim Agent question"
+          "description": "Agent question"
         },
         "can_wait": {
           "type": "boolean",
@@ -3765,16 +3935,15 @@
         },
         "user_check": {
           "type": "boolean",
-          "description": "owner Pass required"
+          "description": "owner Pass"
         },
         "deferred_scope": {
           "type": "string",
-          "maxLength": 600,
-          "description": "deferred scope"
+          "maxLength": 600
         },
         "follow_up_todo_id": {
           "type": "string",
-          "description": "follow-up for deferred_scope"
+          "description": "deferred follow-up"
         },
         "reversible": {
           "type": "boolean",
@@ -3797,13 +3966,11 @@
                 "external_event",
                 "date",
                 "watch"
-              ],
-              "description": "wait kind"
+              ]
             },
             "target": {
               "type": "string",
-              "maxLength": 200,
-              "description": "wait target"
+              "maxLength": 200
             },
             "wake": {
               "type": "string",
@@ -3814,19 +3981,19 @@
               "type": "string",
               "enum": [
                 "external",
+                "internal",
                 "owner"
               ],
-              "description": "owner: use needs_user"
+              "description": "internal date: consent; owner: needs_user"
             },
             "url": {
               "type": "string",
-              "maxLength": 2000,
-              "description": "PR/MR or event URL"
+              "maxLength": 2000
             },
             "interaction_id": {
               "type": "string",
               "maxLength": 200,
-              "description": "pending request id"
+              "description": "request id"
             },
             "pr_event": {
               "type": "string",
@@ -3883,7 +4050,7 @@
                   "maxLength": 2048
                 }
               },
-              "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
+              "description": "read-only check"
             },
             "deploy_contains": {
               "type": "object",
@@ -3930,7 +4097,7 @@
                 "url": {
                   "type": "string",
                   "maxLength": 2000,
-                  "description": "sent-message URL"
+                  "description": "URL"
                 },
                 "sender": {
                   "type": "string",
@@ -3952,7 +4119,7 @@
                   ]
                 }
               },
-              "description": "sent request"
+              "description": "sent"
             },
             "ready": {
               "type": "boolean",
@@ -3960,6 +4127,36 @@
                 true
               ],
               "description": "PR ready"
+            },
+            "wake_on": {
+              "type": "object",
+              "required": [
+                "source",
+                "chat"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "lark",
+                    "larkx",
+                    "larkcli"
+                  ]
+                },
+                "chat": {
+                  "type": "string"
+                },
+                "thread": {
+                  "type": "string"
+                },
+                "from": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "someone_else: wake on reply (from req in groups)"
             },
             "reply": {
               "type": "object",
@@ -3995,7 +4192,7 @@
                 },
                 "person_open_id": {
                   "type": "string",
-                  "description": "expected person"
+                  "description": "person"
                 },
                 "chat_id": {
                   "type": "string"
@@ -4011,7 +4208,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
+          "description": "parked: watch polls; wake_on for replies"
         }
       }
     },
@@ -4084,6 +4281,7 @@
         }
       }
     },
+    "defer_loading": true,
     "work_guide_tool": true
   },
   {
@@ -4579,6 +4777,7 @@
         }
       }
     },
+    "defer_loading": true,
     "work_guide_tool": true
   },
   {
@@ -4596,6 +4795,7 @@
         }
       }
     },
+    "defer_loading": true,
     "work_guide_tool": true
   },
   {
@@ -4879,6 +5079,7 @@
         }
       }
     },
+    "defer_loading": true,
     "work_guide_tool": true
   },
   {
@@ -5390,6 +5591,372 @@
     "defer_loading": true
   },
   {
+    "name": "task_list",
+    "description": "List tasks by latest update. The default active filter shows open tasks. Search titles or notes case-insensitively with query. Pass next_cursor as cursor for the next page. Counts cover all visible tasks.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "filter": {
+          "type": "string",
+          "enum": [
+            "active",
+            "needs_you",
+            "closed",
+            "all"
+          ],
+          "default": "active"
+        },
+        "query": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        },
+        "cursor": {
+          "type": "string"
+        }
+      }
+    },
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_get",
+    "description": "Read a task's state, runs and review criteria by ID. Use task_list to find the ID.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_create",
+    "description": "Record one flat task. To propose execution, pass its ID in task_plan's todo_id.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_update",
+    "description": "Edit a task's title, notes or quiet setting. Only supplied fields change.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "quiet": {
+          "type": "boolean"
+        }
+      }
+    },
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_complete",
+    "description": "Mark a task complete at the person's request. Active work and changes across conversations can require confirmation. Use task_review to judge a result against its criteria.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_reopen",
+    "description": "Reopen a task at the person's request. Linked work can require confirmation.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_delete",
+    "description": "Permanently delete the requested tasks with one confirmation. Pass either id or ids (up to 100 distinct IDs).",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_gates",
+    "description": "List or change a task's start gates. For add, supply kind and target (prerequisite task ID, PR URL or manual check reference). For satisfy and remove, supply gate_id. Only a manual wait can be satisfied directly. Use satisfy when the person confirms that check.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "action"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "add",
+            "satisfy",
+            "remove"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "todo_done",
+            "pr_merged",
+            "manual_wait"
+          ]
+        },
+        "target": {
+          "type": "string"
+        },
+        "condition": {
+          "type": "object"
+        },
+        "gate_id": {
+          "type": "string"
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_links",
+    "description": "List or change a task's external links. Add takes link.kind and link.external_ref. Update replaces the mutable attributes and remove takes only link.id. Use reference for related material, context for background and delivery for the task's own deliverable.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "action"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "add",
+            "update",
+            "remove"
+          ]
+        },
+        "link": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "external_ref": {
+              "type": "string"
+            },
+            "role": {
+              "type": "string",
+              "enum": [
+                "delivery",
+                "reference",
+                "context"
+              ]
+            },
+            "delivery_state": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "meta": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_decisions",
+    "description": "Read the task's decision history or record an observed outcome with question and choice. Use task_decided for the person's answer to a pending decision.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "action"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "record"
+          ]
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Include superseded decisions when listing."
+        },
+        "question": {
+          "type": "string"
+        },
+        "choice": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
+    "name": "task_external_run",
+    "description": "Link an external run, update its observed state, or unlink it from a task. Link and update require its source, run ID, status and observation timestamp in run. Unlink keeps the task.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "action"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "link",
+            "update",
+            "unlink"
+          ]
+        },
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "run_id",
+            "status",
+            "updated_at"
+          ],
+          "properties": {
+            "source": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "running",
+                "waiting",
+                "done",
+                "failed",
+                "cancelled"
+              ]
+            },
+            "updated_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "defer_loading": true,
+    "work_guide_tool": true
+  },
+  {
     "name": "file_transfer",
     "description": "Copy a file or a folder between this computer and another of the user's computers through Persona, in one call. Use it whenever a file you need is on another of the user's computers, or a file you made is needed on one: do not use ssh, scp, rsync or a chat upload for that, since the computers often cannot reach each other directly. Not for this computer itself: use your own file tools there. `send` copies `path` on this computer to `machine`; `fetch` copies `path` on `machine` to this computer; `list` shows the computers you can use and whether they are online, and copies nothing. Paths are absolute or start with `~/` (the home of the computer they are on). Without `dest` the copy lands in the receiving computer's receive folder under its own name, numbered when the name is taken. With `dest`, an existing folder takes it under its own name and any other path becomes its new name, with missing folders made on the way. Only the receiving computer's home is writable, and an existing name is refused unless `overwrite` is true (a folder is then merged, its files of the same name replaced). A folder is packed, sent and unpacked; links inside it are not carried. Credentials are never sent: SSH and other private keys, Persona's own credential files, sign-in files, `.env` files and the like are refused by name, and left out of a folder (the answer counts them). At most 2 GB, a folder at most 20,000 files. Both computers must be online. The call returns once the copy is complete and its SHA-256 is checked on the receiving computer, with where it is.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
@@ -5422,6 +5989,55 @@
         "overwrite": {
           "type": "boolean",
           "description": "replace what is already at dest (a folder is merged into); off by default, when a taken name is refused"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "inbox_reconcile",
+    "description": "Reconcile (mark done) or undo an Inbox item with optimistic version locking, auditable evidence, a follow-up watermark check, and reply-obligation safety guards. Use `action: \"done\"` (default) only when the underlying matter is already resolved and no external reply is still owed: supply `item_id`, the item's current `version`, a concise `reason`, an `http(s)` `evidence_url` or `evidence_ref`, and an RFC 3339 `resolved_at` timestamp at or after the item's latest message time. Reconciliation fails closed if the item changed, newer messages arrived after `resolved_at`, a handling turn or suggestion is active, or an external reply is still owed. Use `action: \"undo\"` with `item_id` (and optional `reconcile_id` from the `undo` handle) to reopen a reconciled item.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "item_id"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "done",
+            "undo"
+          ],
+          "description": "Operation to perform: done (default) or undo"
+        },
+        "item_id": {
+          "type": "string",
+          "description": "Inbox item id"
+        },
+        "version": {
+          "type": "string",
+          "description": "Expected optimistic-lock version of the item (required for done)"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Auditable single-line reason why the item is resolved (required for done)"
+        },
+        "evidence_url": {
+          "type": "string",
+          "description": "Auditable http(s) evidence URL proving resolution (evidence_url or evidence_ref is required for done)"
+        },
+        "evidence_ref": {
+          "type": "string",
+          "description": "Auditable single-line external reference proving resolution (evidence_url or evidence_ref is required for done)"
+        },
+        "resolved_at": {
+          "type": "string",
+          "description": "RFC 3339 timestamp when resolution occurred; must be at or after the item's latest message timestamp (required for done)"
+        },
+        "reconcile_id": {
+          "type": "string",
+          "description": "Chain entry id returned in undo when reversing a specific reconciliation"
         }
       }
     },

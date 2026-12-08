@@ -311,6 +311,7 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 		return
 	}
 	at := decisionNow()
+	insertCtx := s.cardThreadCtx(ctx, todoID, ix)
 	wrote, last := false, at
 	for i, a := range proto.QuestionAnswers(ix, r) {
 		q, c := decisionText(a.Question), decisionText(a.Answer)
@@ -319,7 +320,7 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 		}
 		// A microsecond apart, so they list in the card's order (the list orders by time, then by the random id).
 		at := at.Add(time.Duration(i) * time.Microsecond)
-		ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
+		ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
 			Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID,
 			SourceMessage: ix.ID, CreatedAt: at})
 		if err != nil {
@@ -395,7 +396,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 			return "", errors.New("that decision is the user's: ask them instead of replacing it")
 		}
 	}
-	if !s.noteRate.allow(machine, session, now) {
+	if !s.noteRate.Allow(machine, session, now, reportLimit, reportWindow) {
 		return "", fmt.Errorf("too many decisions: at most %d in %d minutes; note only the calls that change the work",
 			reportLimit, int(reportWindow.Minutes()))
 	}

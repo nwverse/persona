@@ -22,7 +22,6 @@ const (
 var (
 	inboxBareCmdRe      = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	inboxHelpSubcmdRe   = lazyre.New(`^[A-Za-z0-9+][A-Za-z0-9_+-]{0,63}$`)
-	inboxJqEnvBuiltinRe = lazyre.New(`(^|[^.\w])env\b|\$ENV\b|(^|[^.\w])(import|include)\s+"`)
 	inboxNumericFlagRe  = lazyre.New(`^[-+][0-9]+$`)
 	inboxCountArgRe     = lazyre.New(`^[+-]?[0-9]+[bBkKmMgGtTpPeEzZyY]*$`)
 	inboxGitShortNumRe  = lazyre.New(`^-[0-9]+$`)
@@ -483,7 +482,8 @@ func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd stri
 			"--no-pad": false, "--print0": false,
 		}, false, false)
 	case "stat":
-		return n.inboxCheckFileReader(args, baseCwd, "Ltxsrl", "cf", map[string]bool{
+		// Reject -f fail-closed: GNU stat -f (--file-system) is boolean while BSD/macOS stat -f takes a format argument.
+		return n.inboxCheckFileReader(args, baseCwd, "Ltxsrl", "c", map[string]bool{
 			"--dereference": false, "--format": true, "--printf": true, "--terse": false, "--file-system": false,
 		}, false, false)
 	case "realpath", "readlink":
@@ -605,13 +605,20 @@ func inboxCheckSimpleFlags(args []string, shortBool string, longFlags map[string
 func (n *Node) inboxCheckPathNameUtil(cmd string, args []string, baseCwd string) bool {
 	var pos []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--zero":
@@ -638,6 +645,9 @@ func (n *Node) inboxCheckPathNameUtil(cmd string, args []string, baseCwd string)
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'z':
@@ -662,6 +672,7 @@ func (n *Node) inboxCheckPathNameUtil(cmd string, args []string, baseCwd string)
 			}
 			continue
 		}
+		seenOperand = true
 		pos = append(pos, arg)
 	}
 	if len(pos) == 0 {
@@ -761,13 +772,20 @@ func (n *Node) inboxCheckDate(args []string, baseCwd string) bool {
 func (n *Node) inboxCheckFileReader(args []string, baseCwd, shortBool, shortVal string, longFlags map[string]bool, recursive, checkCwdWhenEmpty bool) bool {
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			takesVal, ok := longFlags[key]
 			if !ok {
@@ -786,6 +804,9 @@ func (n *Node) inboxCheckFileReader(args []string, baseCwd, shortBool, shortVal 
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				ch := rune(arg[j])
 				if strings.ContainsRune(shortVal, ch) {
@@ -802,6 +823,7 @@ func (n *Node) inboxCheckFileReader(args []string, baseCwd, shortBool, shortVal 
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
@@ -820,16 +842,26 @@ func (n *Node) inboxCheckFileReader(args []string, baseCwd, shortBool, shortVal 
 func (n *Node) inboxCheckHead(args []string, baseCwd string) bool {
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && inboxNumericFlagRe.MatchString(arg) && strings.HasPrefix(arg, "-") {
+			if seenOperand {
+				return false
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--lines", "--bytes":
@@ -853,6 +885,9 @@ func (n *Node) inboxCheckHead(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'q', 'v', 'z':
@@ -877,6 +912,7 @@ func (n *Node) inboxCheckHead(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
@@ -892,16 +928,26 @@ func (n *Node) inboxCheckHead(args []string, baseCwd string) bool {
 func (n *Node) inboxCheckTail(args []string, baseCwd string) bool {
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && inboxNumericFlagRe.MatchString(arg) {
+			if seenOperand {
+				return false
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--lines", "--bytes":
@@ -926,6 +972,9 @@ func (n *Node) inboxCheckTail(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'q', 'v', 'z':
@@ -951,6 +1000,7 @@ func (n *Node) inboxCheckTail(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
@@ -966,16 +1016,26 @@ func (n *Node) inboxCheckTail(args []string, baseCwd string) bool {
 func (n *Node) inboxCheckFmt(args []string, baseCwd string) bool {
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && inboxGitShortNumRe.MatchString(arg) {
+			if seenOperand {
+				return false
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--crown-margin", "--split-only", "--tagged-paragraph", "--uniform-spacing":
@@ -995,10 +1055,14 @@ func (n *Node) inboxCheckFmt(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'c', 's', 't', 'u':
-				case 'w', 'g', 'p':
+				case 'w', 'g':
+					// Reject -p fail-closed: BSD/macOS fmt -p is boolean while GNU fmt -p takes a prefix argument; --prefix remains available.
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
 							return false
@@ -1012,6 +1076,7 @@ func (n *Node) inboxCheckFmt(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
@@ -1034,16 +1099,26 @@ func (n *Node) inboxCheckStrings(args []string, baseCwd string) bool {
 	}
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && inboxGitShortNumRe.MatchString(arg) {
+			if seenOperand {
+				return false
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--all", "--print-file-name", "--include-all-whitespace":
@@ -1063,6 +1138,9 @@ func (n *Node) inboxCheckStrings(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'a', 'o', 'f', 'w':
@@ -1080,6 +1158,7 @@ func (n *Node) inboxCheckStrings(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
@@ -1095,13 +1174,20 @@ func (n *Node) inboxCheckStrings(args []string, baseCwd string) bool {
 func (n *Node) inboxCheckRealpathReadlink(cmd string, args []string, baseCwd string) bool {
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--canonicalize", "--canonicalize-existing", "--canonicalize-missing",
@@ -1129,6 +1215,9 @@ func (n *Node) inboxCheckRealpathReadlink(cmd string, args []string, baseCwd str
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				if !strings.ContainsRune("femnqszLP", rune(arg[j])) {
 					return false
@@ -1136,6 +1225,7 @@ func (n *Node) inboxCheckRealpathReadlink(cmd string, args []string, baseCwd str
 			}
 			continue
 		}
+		seenOperand = true
 		files = append(files, arg)
 	}
 	if len(files) == 0 {
@@ -1165,16 +1255,26 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 	recursive := false
 	var flagFiles, targets []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && inboxDiffCtxShortRe.MatchString(arg) {
+			if seenOperand {
+				return false
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--recursive":
@@ -1223,6 +1323,9 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'r':
@@ -1255,6 +1358,7 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			targets = append(targets, arg)
 		}
@@ -1279,13 +1383,20 @@ func (n *Node) inboxCheckLS(args []string, baseCwd string) bool {
 	recursive := false
 	var paths []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--recursive":
@@ -1312,25 +1423,23 @@ func (n *Node) inboxCheckLS(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'R':
 					recursive = true
 				case 'a', 'A', 'l', 'h', 'r', 't', 'S', '1', 'd', 'F', 'G', 'i', 'n', 'o', 'g', 's', 'U', 'u', 'c', 'X', 'v', 'p', 'k', 'm', 'x', 'C', 'Q', 'b', 'q':
-				case 'T', 'w', 'I':
-					if j+1 == len(arg) {
-						if i+1 >= len(args) {
-							return false
-						}
-						i++
-					}
-					j = len(arg)
 				default:
+					// Reject -T, -w, -I fail-closed: GNU ls takes an argument while BSD/macOS ls treats them as boolean flags;
+					// long flags (--width, --ignore) remain available.
 					return false
 				}
 			}
 			continue
 		}
+		seenOperand = true
 		paths = append(paths, arg)
 	}
 	if len(paths) == 0 {
@@ -1348,13 +1457,20 @@ func (n *Node) inboxCheckTree(args []string, baseCwd string) bool {
 	// Always recursive; forbids -o/--output (writes file) and --fromfile.
 	var paths []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--dirsfirst", "--noreport", "--prune", "--gitignore", "--matchdirs", "--ignore-case", "--du", "--inodes", "--device":
@@ -1374,6 +1490,9 @@ func (n *Node) inboxCheckTree(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'a', 'd', 'f', 'i', 'q', 'N', 'Q', 'p', 'u', 'g', 's', 'h', 'D', 'F', 'v', 'r', 't', 'c', 'U', 'n', 'C', 'A', 'S', 'x', 'J':
@@ -1392,6 +1511,7 @@ func (n *Node) inboxCheckTree(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		paths = append(paths, arg)
 	}
 	if len(paths) == 0 {
@@ -1409,13 +1529,20 @@ func (n *Node) inboxCheckDU(args []string, baseCwd string) bool {
 	// Always recursive; forbids --files0-from.
 	var paths []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--all", "--apparent-size", "--bytes", "--total", "--human-readable", "--si",
@@ -1447,6 +1574,9 @@ func (n *Node) inboxCheckDU(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'a', 'b', 'c', 'h', 'H', 'k', 'm', 'g', 's', 'x', 'P', 'S', '0':
@@ -1479,6 +1609,7 @@ func (n *Node) inboxCheckDU(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		paths = append(paths, arg)
 	}
 	if len(paths) == 0 {
@@ -1499,13 +1630,20 @@ func (n *Node) inboxCheckSort(args []string, baseCwd string) bool {
 	}
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			// Explicitly reject --output, --compress-program, --files0-from, --temporary-directory, --random-source.
 			switch key {
@@ -1529,6 +1667,9 @@ func (n *Node) inboxCheckSort(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'b', 'd', 'f', 'g', 'i', 'M', 'h', 'n', 'R', 'r', 'V', 'c', 'C', 'm', 's', 'u', 'z':
@@ -1547,6 +1688,7 @@ func (n *Node) inboxCheckSort(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
@@ -1565,13 +1707,20 @@ func (n *Node) inboxCheckUniq(args []string, baseCwd string) bool {
 	}
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--count", "--repeated", "--all-repeated", "--group", "--ignore-case", "--unique", "--zero-terminated":
@@ -1591,6 +1740,9 @@ func (n *Node) inboxCheckUniq(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'c', 'd', 'D', 'i', 'u', 'z':
@@ -1608,6 +1760,7 @@ func (n *Node) inboxCheckUniq(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		files = append(files, arg)
 	}
 	if len(files) > 1 {
@@ -1721,13 +1874,20 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 	hasFilter := false
 	var files []string
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, _, inline := strings.Cut(arg, "=")
 			// Explicitly rejects --from-file and --library-path (symmetric with sed rejecting -f/--file)
 			// so external filter/module files cannot bypass the inline env/$ENV redline or TOCTOU.
@@ -1762,6 +1922,9 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'r', 'R', 's', 'c', 'n', 'e', 'a', 'S', 'C', 'M', 'j', '0':
@@ -1772,6 +1935,7 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 			}
 			continue
 		}
+		seenOperand = true
 		if !hasFilter {
 			filter = arg
 			hasFilter = true
@@ -1782,7 +1946,7 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 	if !hasFilter {
 		return false
 	}
-	if inboxJqEnvBuiltinRe.MatchString(filter) {
+	if inboxJqFilterUsesEnvOrImport(filter) {
 		return false
 	}
 	for _, f := range files {
@@ -1793,21 +1957,260 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 	return true
 }
 
+// inboxJqFilterUsesEnvOrImport reports whether a jq filter may invoke the env builtin, read $ENV,
+// or load modules via import/include (including inside \(...) string interpolations or {$ENV} shorthand).
+// It distinguishes string literals ("env"), field access (.env), literal object keys/shorthand ({env: expr},
+// {name, env} which reads .env), and lowercase user variables ($env), while failing closed on unclosed strings,
+// unbalanced delimiters, NUL bytes, backslash-newline comment continuations (jq 1.8+), or bare CR.
+func inboxJqFilterUsesEnvOrImport(filter string) bool {
+	if strings.IndexByte(filter, 0) >= 0 {
+		return true
+	}
+	type jqFrame struct {
+		kind      byte
+		expectKey bool
+	}
+	var stack []jqFrame
+	inString := false
+	isIdentStart := func(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+	isIdentCont := func(b byte) bool { return isIdentStart(b) || (b >= '0' && b <= '9') }
+	clearObjKey := func() {
+		if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+			stack[len(stack)-1].expectKey = false
+		}
+	}
+	// skipComment advances past a '#' comment to (not including) '\n', failing closed on bare CR
+	// or a trailing backslash before newline (jq 1.8.0+ Tcl-style multiline comment continuation).
+	skipComment := func(pos int) (int, bool) {
+		for pos < len(filter) && filter[pos] != '\n' {
+			if filter[pos] == '\r' {
+				if pos+1 >= len(filter) || filter[pos+1] != '\n' {
+					return pos, true
+				}
+				if pos > 0 && filter[pos-1] == '\\' {
+					return pos, true
+				}
+				pos++
+				break
+			}
+			pos++
+		}
+		if pos < len(filter) && filter[pos] == '\n' && pos > 0 && filter[pos-1] == '\\' {
+			return pos, true
+		}
+		return pos, false
+	}
+	nextNonTriviaEndsObjKey := func(pos int) (bool, bool) {
+		for pos < len(filter) {
+			switch filter[pos] {
+			case ' ', '\t', '\n':
+				pos++
+			case '\r':
+				if pos+1 >= len(filter) || filter[pos+1] != '\n' {
+					return false, true
+				}
+				pos++
+			case '#':
+				var bad bool
+				pos, bad = skipComment(pos)
+				if bad {
+					return false, true
+				}
+			case ':':
+				return pos+1 >= len(filter) || filter[pos+1] != ':', false
+			case ',', '}':
+				return true, false
+			default:
+				return false, false
+			}
+		}
+		return false, false
+	}
+
+	for i := 0; i < len(filter); {
+		if inString {
+			c := filter[i]
+			switch c {
+			case '\\':
+				if i+1 >= len(filter) || filter[i+1] == '\n' || filter[i+1] == '\r' {
+					return true
+				}
+				if filter[i+1] == '(' {
+					stack = append(stack, jqFrame{kind: 's'})
+					inString = false
+					i += 2
+					continue
+				}
+				i += 2
+			case '"':
+				inString = false
+				i++
+			case '\n', '\r':
+				return true
+			default:
+				i++
+			}
+			continue
+		}
+
+		c := filter[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n':
+			i++
+		case c == '\r':
+			if i+1 >= len(filter) || filter[i+1] != '\n' {
+				return true
+			}
+			i++
+		case c == '#':
+			var bad bool
+			i, bad = skipComment(i)
+			if bad {
+				return true
+			}
+		case c == '"':
+			clearObjKey()
+			inString = true
+			i++
+		case c == '{':
+			clearObjKey()
+			stack = append(stack, jqFrame{kind: '{', expectKey: true})
+			i++
+		case c == '}':
+			if len(stack) == 0 || stack[len(stack)-1].kind != '{' {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+			i++
+		case c == '[':
+			clearObjKey()
+			stack = append(stack, jqFrame{kind: '['})
+			i++
+		case c == ']':
+			if len(stack) == 0 || stack[len(stack)-1].kind != '[' {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+			i++
+		case c == '(':
+			clearObjKey()
+			stack = append(stack, jqFrame{kind: '('})
+			i++
+		case c == ')':
+			if len(stack) == 0 {
+				return true
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if top.kind == 's' {
+				inString = true
+			} else if top.kind != '(' {
+				return true
+			}
+			i++
+		case c == ',':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+				stack[len(stack)-1].expectKey = true
+			}
+			i++
+		case c == ':':
+			clearObjKey()
+			i++
+		case c == '$':
+			clearObjKey()
+			start := i + 1
+			j := start
+			for j < len(filter) && isIdentCont(filter[j]) {
+				j++
+			}
+			if filter[start:j] == "ENV" {
+				return true
+			}
+			i = j
+		case c >= '0' && c <= '9':
+			clearObjKey()
+			for i < len(filter) && filter[i] >= '0' && filter[i] <= '9' {
+				i++
+			}
+			if i < len(filter) && filter[i] == '.' && i+1 < len(filter) && filter[i+1] >= '0' && filter[i+1] <= '9' {
+				i++
+				for i < len(filter) && filter[i] >= '0' && filter[i] <= '9' {
+					i++
+				}
+			}
+			if i < len(filter) && (filter[i] == 'e' || filter[i] == 'E') {
+				exp := i + 1
+				if exp < len(filter) && (filter[exp] == '+' || filter[exp] == '-') {
+					exp++
+				}
+				if exp < len(filter) && filter[exp] >= '0' && filter[exp] <= '9' {
+					i = exp
+					for i < len(filter) && filter[i] >= '0' && filter[i] <= '9' {
+						i++
+					}
+				}
+			}
+		case isIdentStart(c):
+			atObjKey := len(stack) > 0 && stack[len(stack)-1].kind == '{' && stack[len(stack)-1].expectKey
+			clearObjKey()
+			start := i
+			for i < len(filter) && isIdentCont(filter[i]) {
+				i++
+			}
+			ident := filter[start:i]
+			if ident == "env" || ident == "import" || ident == "include" {
+				prevWasFieldDot := start > 0 && filter[start-1] == '.' && (start < 2 || filter[start-2] != '.')
+				if prevWasFieldDot {
+					continue
+				}
+				if atObjKey {
+					endsKey, bad := nextNonTriviaEndsObjKey(i)
+					if bad || !endsKey {
+						return true
+					}
+					continue
+				}
+				return true
+			}
+		default:
+			clearObjKey()
+			i++
+		}
+	}
+	return inString || len(stack) != 0
+}
+
+type inboxPosArg struct {
+	val      string
+	afterEnd bool
+}
+
 func (n *Node) inboxCheckGrep(args []string, baseCwd string) bool {
 	recursive := false
 	hasPatternFlag := false
-	var flagFiles, paths []string
+	var flagFiles []string
+	var pos []inboxPosArg
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && inboxGitShortNumRe.MatchString(arg) {
+			if seenOperand {
+				return false
+			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--recursive":
@@ -1877,6 +2280,9 @@ func (n *Node) inboxCheckGrep(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'r':
@@ -1940,16 +2346,20 @@ func (n *Node) inboxCheckGrep(args []string, baseCwd string) bool {
 			}
 			continue
 		}
-		if !hasPatternFlag {
-			hasPatternFlag = true
-			continue
-		}
-		if afterEnd || arg != "-" {
-			paths = append(paths, arg)
-		}
+		seenOperand = true
+		pos = append(pos, inboxPosArg{val: arg, afterEnd: afterEnd})
 	}
 	if !hasPatternFlag {
-		return false
+		if len(pos) == 0 {
+			return false
+		}
+		pos = pos[1:]
+	}
+	var paths []string
+	for _, p := range pos {
+		if p.afterEnd || p.val != "-" {
+			paths = append(paths, p.val)
+		}
 	}
 	for _, f := range flagFiles {
 		if !n.inboxReadOnlyPathAllowed(f, baseCwd, false) {
@@ -1974,15 +2384,23 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 	hasPatternFlag := false
 	filesMode := false
 	typeListMode := false
-	var flagFiles, paths []string
+	var flagFiles []string
+	var pos []inboxPosArg
 	afterEnd := false
+	seenOperand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
+			if seenOperand {
+				return false
+			}
 			afterEnd = true
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			// Explicitly rejects --pre, --pre-glob, --hostname-bin, --search-zip, --follow, etc.
 			switch key {
@@ -2047,6 +2465,9 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'n', 'N', 'H', 'I', 'i', 's', 'S', 'F', 'v', 'w', 'x', 'c', 'l', 'o', 'q', 'U', 'P', 'u', 'a', '0', 'b', 'p':
@@ -2090,16 +2511,20 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 			}
 			continue
 		}
-		if !filesMode && !typeListMode && !hasPatternFlag {
-			hasPatternFlag = true
-			continue
-		}
-		if afterEnd || arg != "-" {
-			paths = append(paths, arg)
-		}
+		seenOperand = true
+		pos = append(pos, inboxPosArg{val: arg, afterEnd: afterEnd})
 	}
 	if !filesMode && !typeListMode && !hasPatternFlag {
-		return false
+		if len(pos) == 0 {
+			return false
+		}
+		pos = pos[1:]
+	}
+	var paths []string
+	for _, p := range pos {
+		if p.afterEnd || p.val != "-" {
+			paths = append(paths, p.val)
+		}
 	}
 	for _, f := range flagFiles {
 		if !n.inboxReadOnlyPathAllowed(f, baseCwd, false) {
@@ -2902,8 +3327,9 @@ func inboxCheckGitSymbolicRef(args []string) bool {
 }
 
 func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
-	var postDashDash []string
+	var preDashDash, postDashDash []string
 	afterEnd := false
+	seenOperand := false
 	hasPattern := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -2912,6 +3338,9 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if seenOperand {
+				return false
+			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--no-index", "--open-files-in-pager", "--textconv":
@@ -2939,6 +3368,9 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if seenOperand {
+				return false
+			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'n', 'i', 'w', 'v', 'l', 'L', 'c', 'o', 'E', 'G', 'P', 'F', 'I', 'p', 'W', 'q', 'z', 'h', 'H':
@@ -2977,13 +3409,20 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 			postDashDash = append(postDashDash, arg)
 			continue
 		}
-		if !hasPattern {
-			// The first positional argument before "--" (when -e was not supplied) is the search pattern.
-			hasPattern = true
-			continue
+		seenOperand = true
+		preDashDash = append(preDashDash, arg)
+	}
+	revs := preDashDash
+	if !hasPattern {
+		if len(preDashDash) == 0 {
+			return false
 		}
-		// Any additional positional operand before "--" is a tree/rev/object; route through Layer 3.
-		if !n.inboxGitOperandAllowed(arg, gitCwd, true) {
+		// The first positional argument before "--" (when -e was not supplied) is the search pattern.
+		revs = preDashDash[1:]
+	}
+	// Any remaining positional operand before "--" is a tree/rev/object; route through Layer 3.
+	for _, op := range revs {
+		if !n.inboxGitOperandAllowed(op, gitCwd, true) {
 			return false
 		}
 	}

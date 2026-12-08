@@ -568,11 +568,12 @@
       "required": ["data"]
     },
     "ConnectorAction": {
-      "description": "A write as the card names it: visible says who will see it.",
+      "description": "A write as the card names it: visible says who will see it, and format how the card draws its text.",
       "type": "object",
       "properties": {
         "name": {"type": "string"},
-        "visible": {"type": "string"}
+        "visible": {"type": "string"},
+        "format": {"type": "string", "description": "\"markdown\": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty or any other value: the text as written."}
       }
     },
     "ConnectorDescribeResult": {
@@ -946,6 +947,7 @@
         "last": {"type": "string", "description": "Marks the newest move: a different last adds to the open item."},
         "url": {"type": "string"},
         "thread_state": {"type": "string", "description": "The observed lifecycle of a GitHub pull request: open, closed or merged."},
+        "head_oid": {"$ref": "#/$defs/ConnectorCommitOID", "description": "The pull request's current head when the source already read its details; absent means unknown and must not be inferred from prose."},
         "open_url": {"type": "string", "description": "A link the system opens instead (sms:…)."},
         "reply_to": {"type": "string", "description": "Where a reply goes and who sees it."},
         "can_reply": {"type": "boolean"},
@@ -969,6 +971,11 @@
         "channel": {"$ref": "#/$defs/ConnectorThingChannel"}
       },
       "required": ["thread", "kind"]
+    },
+    "ConnectorCommitOID": {
+      "type": "string",
+      "x-id": "ConnectorCommitOID",
+      "description": "An observed Git commit object ID (SHA), not an entity identifier; empty means unknown."
     },
     "ConnectorChannelID": {
       "type": "string",
@@ -1292,6 +1299,7 @@
         "position": {"type": "string"},
         "sender_id": {"type": "string"},
         "sender_name": {"type": "string"},
+        "sender_type": {"type": "string", "enum": ["user", "bot", "agent"], "description": "Sender class as the source reports it: \"user\" is a person, \"bot\" is a bot/app account and \"agent\" is an AI agent. Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule ignore_bot_senders)."},
         "mine": {"type": "boolean"},
         "mentioned": {"type": "boolean", "description": "The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all."},
         "mentioned_all": {"type": "boolean", "description": "It mentions everyone in the chat (an @all / @everyone). Reported apart from mentioned: whether it counts as a mention is the knowledge base's selection (include_all)."},

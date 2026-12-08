@@ -250,6 +250,9 @@ struct InboxPage: View {
                 }
                 // selecting: the bar at the bottom is the selection's (as in Mail), not the tabs'
                 .toolbar(picked == nil ? .automatic : .hidden, for: .tabBar)
+                // The chain is cut where its stages end (#25593): unoptimized, each modifier's slot holds all before it,
+                // and the page's first render reached 523 KB of stack (512 KB budget, `MainPagesStackTests`).
+                .stackSegment()
                 .sheet(item: $composing) { d in ComposeView(draft: d, accounts: d.accounts ?? accounts) }
                 .sheet(item: $editingDraft) { InboxDraftSheet(item: $0, accounts: accounts) }
                 .sheet(item: $answering) { SessionlessCardSheet(interaction: $0) }
@@ -263,6 +266,7 @@ struct InboxPage: View {
                 }
                 .sheet(item: $ruling) { InboxPolicySheet(target: $0) }
                 .sheet(item: $todoRequest) { InboxDueSheet(request: $0) }
+                .stackSegment()
                 .accessibleConfirmationDialog(InboxBulk.confirmTitle, isPresented: $confirming, titleVisibility: .visible, hasCancel: true) {
                     Button(InboxBulk.confirmButton(count: cleanScope.count)) { clean(confirmed: true) }
                         .accessibilityIdentifier("inbox.cleanConfirm")
@@ -309,6 +313,7 @@ struct InboxPage: View {
                     bar.enter(query)
                     history = model.inboxHistory != nil
                 }
+                .stackSegment()
                 // History asked for (a link to the former Notifications page, #22964): shown, at the record named.
                 .task(id: model.inboxHistory) {
                     guard let request = model.inboxHistory else { return }
@@ -1608,8 +1613,11 @@ struct InboxRow: View {
                     if let label = item.kindLabel {
                         Chip(text: label, look: item.kind == "mention" || item.kind == "doc" && label == String(localized: "@Me") ? .tone(StatusPalette.needsYou) : .neutral)
                     }
+                    if let threadChip = InboxTaskProgressPresentation.threadStateChip(for: item.connector?.parsedThreadState) {
+                        Chip(text: threadChip.text, look: threadChip.look, compact: true)
+                    }
                     Spacer(minLength: 4)
-                    Text(LarkTime.short(item.updatedAt)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
+                    Text(WhenText.text(of: item.updatedAt)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
                 HStack(alignment: .top, spacing: Theme.Space.sm) {
                     if let summary = item.lineSummary, !summary.isEmpty {
@@ -1646,6 +1654,8 @@ struct InboxRow: View {
                 }
                 if let now, !item.isDone {
                     nowLine(now)
+                } else if item.isDone, let now, item.now == "done_superseded" || item.now == "done_aged_out" {
+                    nowLine(now)
                 } else if let mark = InboxEventText.mark(item) {
                     // Inbox phase 1: the suggestion (it replaces the AI agent's draft card, which a hub mirrors it
                     // into), In Progress's state, the 'preparing a suggestion' line; its buttons are in the detail.
@@ -1664,6 +1674,14 @@ struct InboxRow: View {
                         }
                         .padding(.top, Theme.Space.xxs)
                     }
+                }
+                if let linkedRow = InboxProjectionLogic.rowLinkedTaskStatusLine(
+                    linkedTasks: item.linkedTasks ?? [],
+                    isDone: item.isDone,
+                    renderedNow: item.isDone ? nil : now,
+                    renderedFollow: nil
+                ) {
+                    linkedTaskRowLine(linkedRow.task, statusLine: linkedRow.statusLine)
                 }
             }
         }
@@ -1687,6 +1705,30 @@ struct InboxRow: View {
                 .lineLimit(1)
         }
         .padding(.top, Theme.Space.xxs)
+    }
+
+    /// Lightweight single-line primary confirmed linked-task progress summary on open rows.
+    private func linkedTaskRowLine(_ task: InboxLinkedTask, statusLine: String) -> some View {
+        let tone = InboxTaskProgressPresentation.tone(for: task.progressState)
+        return HStack(spacing: Theme.Space.sm) {
+            if let tone {
+                Circle()
+                    .fill(tone.dot)
+                    .scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
+                    .accessibilityHidden(true)
+            } else {
+                ThemedIcon(Theme.Icon.todo)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            Text(statusLine)
+                .font(Theme.Font.caption)
+                .foregroundStyle(tone.map { AnyShapeStyle($0.text) } ?? AnyShapeStyle(.secondary))
+                .lineLimit(1)
+        }
+        .padding(.top, Theme.Space.xxs)
+        .accessibilityIdentifier("inbox.row.linkedTaskStatus")
     }
 
     /// Who wrote what (under the AI's summary once it has one).
@@ -1867,7 +1909,7 @@ struct InboxAgentRow: View {
                     Text(ix.sessionTitle?.isEmpty == false ? ix.sessionTitle! : (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Agent"))
                         .font(Theme.Font.heading).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(LarkTime.short(ix.createdAt)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
+                    Text(WhenText.text(of: ix.createdAt)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
                 if let asks, !asks.isEmpty {
                     Text(asks).font(Theme.Font.secondary).foregroundStyle(.primary.opacity(0.9)).lineLimit(2) // see InboxRow
@@ -1918,7 +1960,16 @@ struct InboxDetailView: View {
     /// Managers number their own items: a manager-only change opens a fresh detail too.
     nonisolated static func identity(for item: InboxItem) -> String { item.key }
 
-    private var current: InboxItem { InboxStore.shared.items.first { $0.key == item.key } ?? item }
+    /// Resolves the freshest projection for a detail page across active `items`, paginated Done `history`, and initial `item`.
+    nonisolated static func resolveCurrent(item: InboxItem, items: [InboxItem], history: [InboxItem]) -> InboxItem {
+        items.first { $0.key == item.key }
+            ?? history.first { $0.key == item.key }
+            ?? item
+    }
+
+    private var current: InboxItem {
+        Self.resolveCurrent(item: item, items: InboxStore.shared.items, history: InboxStore.shared.history)
+    }
 
     var body: some View {
         page
@@ -2014,11 +2065,66 @@ struct InboxDetailView: View {
                 .navigationTitle(current.title)
                 .navigationBarTitleDisplayMode(.inline)
         } else {
-            InboxItemSlotContent(item: current, slot: slot) { content }
+            InboxItemSlotContent(item: current, slot: slot) { nonEventBody }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     InboxActionBar(item: current, draft: { drafting = true }, handOff: { handingOff = true })
                 }
                 .textLookupSurface("inbox") // the summary's and a chat's words look up on a tap (#10977)
+        }
+    }
+
+    /// Shared predicate aligning `nonEventBody` and `content` so collapsed native chat/mail embeds task links cleanly
+    /// while `slot.showsSource == true` or non-native sources keep task links above the source body.
+    nonisolated static func usesCollapsibleSource(
+        hasDoc: Bool,
+        hasConnector: Bool,
+        hasMoment: Bool,
+        hasNativeSource: Bool,
+        showsSlotSource: Bool
+    ) -> Bool {
+        !hasDoc && !hasConnector && !hasMoment && hasNativeSource && !showsSlotSource
+    }
+
+    #if os(iOS)
+    private var usesCollapsibleSource: Bool {
+        Self.usesCollapsibleSource(
+            hasDoc: current.doc != nil,
+            hasConnector: current.connector != nil,
+            hasMoment: current.moment != nil,
+            hasNativeSource: item.larkConversation != nil || item.mailSummary != nil,
+            showsSlotSource: slot.showsSource
+        )
+    }
+    #endif
+
+    /// Places non-event task links in a scrollable body region (never in the non-scrolling top inset) so
+    /// multiple linked task cards never clip the action bar or obscure the source content on small screens.
+    @ViewBuilder private var nonEventBody: some View {
+        #if os(iOS)
+        let embedsLinksInCollapsedSource = usesCollapsibleSource && !showsOriginalSource
+        #else
+        let embedsLinksInCollapsedSource = false
+        #endif
+        if current.hasTaskLinksContent && !embedsLinksInCollapsedSource {
+            VStack(spacing: Theme.Space.flush) {
+                ViewThatFits(in: .vertical) {
+                    InboxTaskLinksView(item: current, compact: true)
+                        .padding(.horizontal, Theme.Space.page)
+                        .padding(.vertical, Theme.Space.s)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView {
+                        InboxTaskLinksView(item: current, compact: true)
+                            .padding(.horizontal, Theme.Space.page)
+                            .padding(.vertical, Theme.Space.s)
+                    }
+                    .frame(maxHeight: Theme.Size.todoAnswerMax)
+                }
+                .frame(maxHeight: Theme.Size.todoAnswerMax)
+                Divider()
+                content
+            }
+        } else {
+            content
         }
     }
 
@@ -2031,10 +2137,10 @@ struct InboxDetailView: View {
             LarkMomentsPostView(postID: m.postID, pushed: true, manager: model.linkManager(current.manager)) // the post and its comments, as a shared Moments card opens
         } else if item.larkConversation != nil || item.mailSummary != nil {
             #if os(iOS)
-            if slot.showsSource {
-                originalSource
-            } else {
+            if usesCollapsibleSource {
                 collapsibleSource
+            } else {
+                originalSource
             }
             #else
             originalSource
@@ -2064,6 +2170,14 @@ struct InboxDetailView: View {
         Group {
             if showsOriginalSource {
                 originalSource
+            } else if current.hasTaskLinksContent {
+                ScrollView {
+                    InboxTaskLinksView(item: current)
+                        .padding(.horizontal, Theme.Space.page)
+                        .padding(.vertical, Theme.Space.m)
+                }
+                .navigationTitle(current.title)
+                .navigationBarTitleDisplayMode(.inline)
             } else {
                 // The chat owns its title only while expanded; the collapsed detail must keep naming the item.
                 Spacer()

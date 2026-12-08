@@ -405,6 +405,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
 		foldVia := false
+		var foldSchema []byte
 		if route := routeFoldCall(ctx, p.Name, p.Arguments); route.matched {
 			if route.rpcErr != nil {
 				return nil, route.rpcErr
@@ -418,6 +419,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			p.Name = compat.MCPToolIdentity(route.inner)
 			p.Arguments = route.args
 			foldVia = route.via
+			foldSchema = route.schema
 		} else if p.Name == workSearchName && isAssistant() && !isGuest() && toolSet() == "" {
 			if result := searchWorkTools(ctx, p.Arguments); result != nil {
 				return result, nil
@@ -467,7 +469,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if mcpWaitFrom(ctx) != nil {
 			call["wait_updates"] = true // an older node ignores this and returns only its final line
 		}
-		line, err := callNode(ctx, call)
+		line, err := nodeclient.DurableReportCall(ctx, call, callNode)
 		if err != nil {
 			return toolResult(proto.TextResult(callFailure(ctx, err), true)), nil
 		}
@@ -478,6 +480,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if copied != nil {
 			res = copied.answer(res)
 		}
+		appendFoldParams(&res, foldSchema)
 		return toolResult(res), nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
@@ -688,15 +691,17 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup,
 			Fold: newFoldState(foldEntries, map[string]bool{})}, nil
 	}
-	if res.Folding {
-		// Reconnects can return the same tools in a different order; the advertised prefix must be canonical and
-		// stable for prompt caching (design §3.2). The two meta-tools follow the sorted core in a fixed order.
+	// The advertised prefix has the same order after a reconnect. Folding adds its meta-tools after the sorted core.
+	sortTools := func() {
 		slices.SortStableFunc(tools, func(a, b map[string]any) int {
 			return strings.Compare(a["name"].(string), b["name"].(string))
 		})
+	}
+	if res.Folding {
+		sortTools()
 		tools = append(tools, foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool))
 		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-			OpIDDedup: res.OpIDDedup, Fold: newFoldState(foldEntries, foldCore)}, nil
+			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, Fold: newFoldState(foldEntries, foldCore)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -704,15 +709,12 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 			// Keep the original list if prepare fell back to full instructions, or an extension owns the search name.
 			work = nil
 		} else {
-			// Reconnects can return the same tools in a different order. Claude caches
-			// the ordered definitions, so advertise a canonical list for the guide.
-			slices.SortStableFunc(tools, func(a, b map[string]any) int {
-				return strings.Compare(a["name"].(string), b["name"].(string))
-			})
 			tools = append(tools, workSearchTool)
 		}
 	}
-	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup}, nil
+	sortTools()
+	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
+		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

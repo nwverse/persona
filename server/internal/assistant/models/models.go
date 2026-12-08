@@ -58,8 +58,11 @@ type ModelProvider struct {
 	HasKey          bool                    `json:"has_key,omitempty"`
 	PermissionModes proto.PermissionModeSet `json:"permission_modes,omitempty"`
 	Models          []proto.ProviderModel   `json:"models,omitempty"`
-	ModelAliases    map[string]string       `json:"model_aliases,omitempty"`
-	Status          string                  `json:"status,omitempty"`
+	ModelSync       *gatewayModelSync       `json:"model_sync,omitempty"`
+	// ModelEfforts are exact API capabilities known to the request encoder. They can be used before discovery.
+	ModelEfforts map[string][]string `json:"model_efforts,omitempty"`
+	ModelAliases map[string]string   `json:"model_aliases,omitempty"`
+	Status       string              `json:"status,omitempty"`
 	// Internal provenance for model.run, assistant, and inbox compatibility checks (never serialized).
 	builtinCompanion         bool
 	companionMachines        []string
@@ -138,7 +141,7 @@ var ModelCategoryIDs = []string{"assistant", "agent.new", "kb", "inbox.triage", 
 // in the order of Agents' uses, then the background supervisor's (#5806), then the In-meeting conversation's and
 // Meeting minutes' (#7980), then Main chat and Code review (review.code), last so the rows the apps drew before each
 // was listed keep their order; category-default assignment and model profiles must not write them.
-var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode)
+var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode, PurposeReviewPlan)
 
 // AgentsOverride: a use of Agents the user may set apart, the AI twin (#4232) or Lark /agent. With nothing saved it
 // follows Agents; every other use follows its category only.
@@ -197,6 +200,8 @@ const (
 	PurposeTimelineImportance = "timeline.importance"
 	// PurposeReviewCode is the opt-in model purpose for independent code reviews.
 	PurposeReviewCode = "review.code"
+	// PurposeReviewPlan is the opt-in direct-API model purpose for second opinions on plans and decisions.
+	PurposeReviewPlan = "review.plan"
 )
 
 // ModelPurposes are the uses; Name, Group and Uses hold catalog names (assistant-models), read in a language by
@@ -264,6 +269,8 @@ var ModelPurposes = []ModelPurpose{
 	{ID: kb.PurposeMeetingRoom, Group: "group_assistant", Kind: "launcher", Parent: "assistant"},
 	// Independent code reviews: opt-in launcher purpose, cross-machine and read-only compatible only.
 	{ID: PurposeReviewCode, Group: "group_agents", Kind: "launcher", Uses: []modelUse{{Name: "use_review_code"}}},
+	// Plan & decision second opinion: opt-in direct-API purpose, empty means disabled (never falls back to legacy.ai).
+	{ID: PurposeReviewPlan, Group: "group_agents", Kind: "api", Uses: []modelUse{{Name: "use_review_plan"}}},
 }
 
 // OwnModelRecord: a use under a category that keeps a record of its own, so it can be set apart from the category:
@@ -360,16 +367,17 @@ type modelsState struct {
 	secret *secretkey.Box // secret.key; a key made for this run only in tests
 	quotas quotaCache     // the launchers' quota, kept a minute (models_quota.go)
 
-	CacheMu         sync.Mutex                        `json:"-"`
-	CacheAt         map[string]time.Time              `json:"-"`
-	Have            map[string]map[string]bool        `json:"-"` // machine \x00 launcher → its models (ids and what aliases resolve to)
-	declared        map[string][]string               // machine \x00 launcher → every id the launcher declared (ids, resolved, aliases)
-	aliases         map[string]map[string]string      // machine \x00 launcher → alias id → its resolved id
-	defaults        map[string]string                 // machine \x00 launcher → its default model's resolved or own id
-	RowsAt          map[string]time.Time              `json:"-"` // machine \x00 launcher (+\x00 purpose) → full row cache timestamp
-	Rows            map[string][]proto.AgentModel     `json:"-"`
-	LocalDefaultsAt map[string]time.Time              `json:"-"` // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
-	LocalDefaults   map[string]*proto.LocalCLIDefault `json:"-"`
+	CacheMu          sync.Mutex                        `json:"-"`
+	CacheAt          map[string]time.Time              `json:"-"`
+	Have             map[string]map[string]bool        `json:"-"` // machine \x00 launcher → its models (ids and what aliases resolve to)
+	declared         map[string][]string               // machine \x00 launcher → every id the launcher declared (ids, resolved, aliases)
+	aliases          map[string]map[string]string      // machine \x00 launcher → alias id → its resolved id
+	defaults         map[string]string                 // machine \x00 launcher → its default model's resolved or own id
+	RowsAt           map[string]time.Time              `json:"-"` // machine \x00 launcher (+\x00 purpose) → full row cache timestamp
+	Rows             map[string][]proto.AgentModel     `json:"-"`
+	modelRowsChanged time.Time                         // discards cache fills started before a gateway catalog change
+	LocalDefaultsAt  map[string]time.Time              `json:"-"` // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
+	LocalDefaults    map[string]*proto.LocalCLIDefault `json:"-"`
 
 	customMu     sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
 	requestedMu  sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
@@ -571,7 +579,7 @@ func (s *Component) connectionProviders(ctx context.Context, launchers []ZshrcLa
 		if apiName == "" {
 			apiName = "messages"
 		}
-		out = append(out, ModelProvider{ID: x.id, Name: x.name, Kind: "api", API: apiName, ChatEffort: apiName == "chat", Model: c.Model, HasKey: c.APIKeyFile != "" || c.APIKey != ""})
+		out = append(out, ModelProvider{ID: x.id, Name: x.name, Kind: "api", API: apiName, ChatEffort: apiName == "chat", Model: c.Model, HasKey: c.APIKeyFile != "" || c.APIKey != "", ModelEfforts: ai.KnownConnectionEfforts(c.BaseURL, apiName)})
 	}
 	for _, v := range s.launcherViewsOf(ctx, launchers) {
 		kind := v.Kind
@@ -601,7 +609,7 @@ func (s *Component) connectionProviders(ctx context.Context, launchers []ZshrcLa
 				}
 			}
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelSync: v.ModelSync, ModelEfforts: ai.KnownConnectionEfforts(v.BaseURL, apiName), ModelAliases: aliases, builtinCompanion: v.builtinCompanion, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: Mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}

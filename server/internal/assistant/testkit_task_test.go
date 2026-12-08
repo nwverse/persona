@@ -96,7 +96,7 @@ func (sc delegateScenario) input() prompts.AgentDelegateInput {
 
 // judge runs delegation on sc as the hub does, with m as the model.
 func (sc delegateScenario) judge(ctx context.Context, m jsonModel) (DelegateResult, error) {
-	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction())
+	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction(), "；")
 }
 
 func delegateDecision(res DelegateResult) string {
@@ -2940,4 +2940,16 @@ func workspaceTaskService(t *testing.T) (*Service, *fakeHub) {
 		},
 	}
 	return s, f
+}
+
+func countDeviceCalls(f *fakeHub, device, method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, call := range f.calls {
+		if (device == "" || call.Device == device) && call.Method == method {
+			n++
+		}
+	}
+	return n
 }

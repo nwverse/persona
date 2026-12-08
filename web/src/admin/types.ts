@@ -153,6 +153,8 @@ export interface DeviceSharingOwner {
   revoked: boolean;
   enrollable: boolean;
   ineligible_reason?: DeviceSharingIneligibleReason;
+  auto_enrolled?: boolean;
+  approved_by_device_name?: string;
 }
 
 export interface OwnerSubject {
@@ -166,6 +168,190 @@ export interface DeviceOwnerBinding {
   owner_subject: string | null;
   binding_revision: number;
   revoked: boolean;
+}
+
+export interface AdminOwnerDevice {
+  credential_id: string;
+  name: string;
+  kind: string;
+  role: string;
+  status: "active" | "revoked" | string;
+  binding_revision: number;
+  last_seen?: string;
+  revoked_at?: string;
+  auto_enrolled?: boolean;
+  approved_by_device_name?: string;
+}
+
+export interface AdminOwnerSession {
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  title: string;
+  updated_at?: string;
+  owner_revision: number;
+  attributed_at?: string;
+  attribution_actor_kind?: "admin" | "candidate_device" | "owner_self_claim" | string;
+  attribution_device_name?: string;
+}
+
+export interface AdminOwnerShare {
+  share_id: string;
+  manager_id?: string;
+  target_kind?: "agent" | "assistant" | string;
+  revision?: number;
+  conversation_role?: string;
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  session_title: string;
+  status: "active" | "revoked" | "expired" | string;
+  publication_status: "frozen" | "live" | "paused" | string;
+  selection_count: number;
+  include_future: boolean;
+  show_tools: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AdminOwnerManager {
+  id: string;
+  name: string;
+  online: boolean;
+  sharing_capable: boolean;
+  owner_subject: string | null;
+  owner_label?: string;
+  binding_revision: number;
+  bound_at?: string;
+  auto_bound?: boolean;
+}
+
+export interface ManagerOwnerBinding {
+  manager_id: string;
+  owner_subject: string | null;
+  binding_revision: number;
+  bound_by?: string;
+  bound_at?: string;
+  updated_at?: string;
+}
+
+export interface AdminShareRevokeResult {
+  share_id: string;
+  revision: number;
+  status: "revoked" | string;
+  target_kind: "agent" | "assistant" | string;
+  owner_subject: string;
+  manager_id: string;
+  audit_id: string;
+  notified_credentials: number;
+}
+
+export interface AdminOwnerSubjectDetail {
+  owner_subject: string;
+  label: string;
+  revision: number;
+  devices: AdminOwnerDevice[];
+  sessions: AdminOwnerSession[];
+  shares: AdminOwnerShare[];
+}
+
+export interface AdminOwnerEnrollmentAudit {
+  audit_id: string;
+  owner_subject: string;
+  owner_label?: string;
+  credential_id?: string;
+  device_name?: string;
+  approving_credential_id?: string;
+  approving_device_name?: string;
+  revision: number;
+  action: "subject_created" | "subject_renamed" | "enrolled" | "auto_enrolled" | "enrollment_confirmed" | "credential_revoked" | string;
+  actor_kind: "auto" | "system" | "admin" | string;
+  reason: string;
+  created_at: string;
+}
+
+export interface AdminSessionAttributionAudit {
+  audit_id: string;
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  session_title?: string;
+  owner_subject: string;
+  owner_label?: string;
+  actor_kind: "owner_self_claim" | "candidate_device" | "admin" | string;
+  credential_id?: string;
+  device_name?: string;
+  binding_revision?: number;
+  reason: string;
+  created_at: string;
+}
+
+export interface AdminOwnerOverviewResponse {
+  subjects: AdminOwnerSubjectDetail[];
+  managers?: AdminOwnerManager[];
+  enrollment_audits?: AdminOwnerEnrollmentAudit[];
+  attribution_audits?: AdminSessionAttributionAudit[];
+  inventory_partial?: boolean;
+}
+
+export interface AdminSessionMachine {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface AdminSessionRow {
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  title: string;
+  agent?: string;
+  agent_label?: string;
+  status?: string;
+  cwd?: string;
+  updated_at?: string;
+  owner_subject: string | null;
+  owner_label?: string;
+  owner_revision: number;
+  attributed_at?: string;
+  attribution_actor_kind?: "admin" | "candidate_device" | "owner_self_claim" | string;
+  attribution_device_name?: string;
+  claim_candidate_subject?: string;
+  claim_candidate_label?: string;
+  claim_recorded_at?: string;
+}
+
+export interface AdminSessionsResponse {
+  machine?: AdminSessionMachine;
+  sessions: AdminSessionRow[];
+  total: number;
+  inventory_partial?: boolean;
+}
+
+export interface OwnershipInspectionMessage {
+  message_id: string;
+  role: "user" | "assistant" | string;
+  text: string;
+}
+
+export interface OwnershipInspection {
+  verification_id: string;
+  verification_version: string;
+  incarnation: string;
+  owner_subject: string | null;
+  owner_revision: number;
+  source_kind: string;
+  complete: boolean;
+  message_count: number;
+  preview: OwnershipInspectionMessage[];
+  expires_at: string;
+}
+
+export interface SessionAttributionResult {
+  owner_subject: string;
+  owner_revision: number;
+  incarnation: string;
+  audit_id: string;
 }
 
 export interface Device {
@@ -474,3 +660,74 @@ export interface UsageSourceInput {
 }
 
 export type UsageTestResult = ({ ok: true } & Pick<UsageSeen, "accounts" | "windows" | "providers" | "listed" | "quota_hidden">) | { ok: false; code: string };
+
+// ── web publishing (docs/server/web-publishing.md): tokenless admin inventory & emergency controls ──
+
+export interface AdminArtifactsLimits {
+  max_site_bytes: number;
+  max_file_bytes: number;
+  max_files_per_site: number;
+  max_active_per_owner: number;
+  max_versions_per_site: number;
+  max_pending_drafts_per_owner: number;
+  max_total_hub_bytes: number;
+}
+
+export interface AdminArtifactItem {
+  artifact_id: string;
+  owner_subject: string;
+  owner_label?: string;
+  title: string;
+  status: "active" | "revoked";
+  expired: boolean;
+  current_version: number;
+  revision: number;
+  network_level: "offline" | "standard" | "open";
+  allow_downloads: boolean;
+  total_bytes: number;
+  file_count: number;
+  auto_update_enabled: boolean;
+  view_count: number;
+  last_viewed_at?: string | null;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  revoked_by_kind?: string;
+  revoked_reason?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminArtifactsListResponse {
+  enabled: boolean;
+  public_origin: string;
+  mode: string;
+  default_network: string;
+  paused: boolean;
+  pause_reason: string;
+  pause_updated_at?: string | null;
+  storage_bytes: number;
+  blob_count: number;
+  limits: AdminArtifactsLimits;
+  artifacts: AdminArtifactItem[];
+}
+
+export interface AdminArtifactsPauseResponse {
+  paused: boolean;
+  pause_reason: string;
+  pause_updated_at: string;
+}
+
+export interface AdminArtifactRevokeResponse {
+  artifact_id: string;
+  status: string;
+  revision?: number;
+  reason: string;
+}
+
+export interface AdminArtifactPermanentDeleteResponse {
+  artifact_id: string;
+  deleted: boolean;
+  reason: string;
+  audit_id: string;
+  notified_credentials: number;
+}

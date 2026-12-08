@@ -65,13 +65,14 @@ func (h *Hub) routes() http.Handler {
 	if h.upd != nil {
 		h.upd.routes(api)
 	}
+	api.HandleFunc("GET /api/v1/hub/errors/summary", h.hubErrorSummary)
 	register := func(groups ...func(*http.ServeMux)) {
 		for _, routes := range groups {
 			routes(api)
 		}
 	}
-	register(h.recoveryRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes)
-	register(h.deviceRoutesRelayed, h.sharingRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
+	register(h.recoveryRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes, h.machineRemoveRoutes)
+	register(h.deviceRoutesRelayed, h.sharingRoutes, h.artifactRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
 	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
 		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
@@ -95,7 +96,7 @@ func (h *Hub) routes() http.Handler {
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
 	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
-	register(h.assistantRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes)
+	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes)
 	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
@@ -104,7 +105,7 @@ func (h *Hub) routes() http.Handler {
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
-	centerAPI := h.centerSharing(h.auth(authedAPI))
+	centerAPI := h.centerArtifacts(h.centerSharing(h.auth(authedAPI)))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
 	h.busRoutes(mux)
@@ -112,7 +113,10 @@ func (h *Hub) routes() http.Handler {
 	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
-	return h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(jsonRouteErrors(mux))))))
+	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.artifactsDispatcher(h.sharingDispatcher(h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux))))))))
+	tunnelBase := idleBodies(root)
+	h.tunnel.handler.Store(&tunnelBase)
+	return root
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
@@ -168,6 +172,12 @@ func (h *Hub) authRateLimited(w http.ResponseWriter, r *http.Request, extension 
 	if extension {
 		retry = max(retry, h.devtok.extFailures.retry(key, now, h.cfg.Security))
 	}
+	if peer := authProxyPeerKey(r); peer != "" {
+		retry = max(retry, h.devtok.proxyFailures.retry(peer, now, h.publicAdminLimits()))
+		if extension {
+			retry = max(retry, h.devtok.proxyExtFailures.retry(peer, now, h.publicAdminLimits()))
+		}
+	}
 	if retry > 0 {
 		retryAfter(w, retry)
 		h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
@@ -175,11 +185,36 @@ func (h *Hub) authRateLimited(w http.ResponseWriter, r *http.Request, extension 
 	return retry > 0
 }
 
+func (h *Hub) authFailed(r *http.Request, extension bool) int {
+	failed, total := &h.devtok.failures, &h.devtok.proxyFailures
+	if extension {
+		failed, total = &h.devtok.extFailures, &h.devtok.proxyExtFailures
+	}
+	now := time.Now()
+	count := failed.fail(authSourceKey(r), now, h.cfg.Security)
+	if peer := authProxyPeerKey(r); peer != "" {
+		total.fail(peer, now, h.publicAdminLimits())
+	}
+	return count
+}
+
+// authFailure is what every failed credential from the internet goes through, once the credential has been checked
+// (#25557): a blocked source or proxy is refused 429 (refused true, the response written); otherwise the failure is
+// counted and failures is the source's count for the caller's refusal. Requests that are not public, and those a mesh
+// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here.
+func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool) (failures int, refused bool) {
+	if _, forwarded := forwardedOf(r); forwarded || h.sourceOf(r) != sourcePublic {
+		return 0, false
+	}
+	if h.authRateLimited(w, r, extension) {
+		return 0, true
+	}
+	return h.authFailed(r, extension), false
+}
+
 func (h *Hub) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		public := h.sourceOf(r) == sourcePublic
-		_, forwarded := forwardedOf(r)
-		limited := public && !forwarded
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if tok == "" {
 			tok = r.URL.Query().Get("token")
@@ -196,13 +231,6 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		}
 		// Extension failures use a separate budget so a manager's extensions cannot lock out user devices.
 		ext := strings.HasPrefix(tok, extTokenPrefix)
-		failed := &h.devtok.failures
-		if ext {
-			failed = &h.devtok.extFailures
-		}
-		if limited && h.authRateLimited(w, r, ext) {
-			return
-		}
 		webBundle := h.isWebBundleOwnerRoute(r)
 		if _, forwarded := forwardedOf(r); webBundle && (forwarded || ext || strings.HasPrefix(tok, viewLinkPrefix)) {
 			refuseWebBundleOwner(w)
@@ -243,9 +271,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		if !ok {
-			failures := 0
-			if limited {
-				failures = failed.fail(authSourceKey(r), time.Now(), h.cfg.Security)
+			failures, refused := h.authFailure(w, r, ext)
+			if refused {
+				return
 			}
 			if ext && sure { // nobody's: a manager's relay holds its extensions' requests till its next bus connection
 				if h.proofNamesAnAwayManager(r.Context(), proof) {
@@ -283,9 +311,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 					h.securityError(w, r, http.StatusTooManyRequests, codeProofBusy, 0)
 					return
 				default:
-					failures := 0
-					if limited {
-						failures = failed.fail(authSourceKey(r), time.Now(), h.cfg.Security)
+					failures, refused := h.authFailure(w, r, ext)
+					if refused {
+						return
 					}
 					h.securityError(w, r, http.StatusForbidden, "extension_token_local_only", failures)
 					return
@@ -409,7 +437,7 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		if !sw.securityFailure && (sw.status >= 400 || (!longLived(r) && time.Since(start) > 2*time.Second)) {
 			path, hideQuery := requestLogPath(r.URL.Path)
 			if !hideQuery {
-				path += loggedQueryShape(r.URL.RawQuery)
+				path = r.URL.EscapedPath() + loggedQueryShape(r.URL.RawQuery)
 			}
 			why := ""
 			if sw.status >= 500 {
@@ -471,16 +499,24 @@ func loggedPath(p string) string {
 
 // requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
 func requestLogPath(p string) (path string, hideQuery bool) {
-	for _, prefix := range []string{"/share/", publicSharePrefix} {
+	for _, prefix := range []string{"/share/", publicSharePrefix, publicArtifactSitePrefix, publicArtifactPreviewPrefix} {
 		if strings.HasPrefix(p, prefix) {
 			return prefix + "<capability>", true
+		}
+	}
+	for _, prefix := range []string{"/s/", "/p/"} {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			tok, _, _ := strings.Cut(rest, "/")
+			if isWellFormedArtifactToken(tok) {
+				return prefix + "<capability>", true
+			}
 		}
 	}
 	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
 		code, tail, _ := strings.Cut(rest, "/")
 		if code != "" {
 			if tail != "" {
-				tail = "/" + tail
+				tail = (&url.URL{Path: "/" + tail}).EscapedPath()
 			}
 			return installScriptPath + "<code>" + tail, true
 		}
@@ -490,6 +526,9 @@ func requestLogPath(p string) (path string, hideQuery bool) {
 }
 
 func longLived(r *http.Request) bool {
+	if r.Method == http.MethodConnect {
+		return true
+	}
 	path := r.URL.Path
 	return path == "/api/v1/ws" || path == link.Path || path == link.StreamPath || path == bus.Path ||
 		strings.HasPrefix(path, "/api/v1/plugins/") || strings.HasPrefix(path, "/api/v1/extensions/") || strings.HasSuffix(path, "/connect") ||
@@ -1578,6 +1617,23 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 	}
 	res.Session.MachineID = m.cfg.ID
+	if res.Session.SessionID != "" && (pr.Role == roleExtension || pr.Role == roleScoped) {
+		extRole := assistantwire.AgentExternalRoleExtension
+		if pr.Role == roleScoped {
+			extRole = assistantwire.AgentExternalRoleScoped
+		}
+		recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_, recErr := callAssistant(recCtx, h.asstOf(owner), assistantwire.AgentExternalOriginMethod, assistantwire.AgentExternalOriginParams{
+			MachineID: wireids.MachineID(m.cfg.ID),
+			SessionID: wireids.SessionID(res.Session.SessionID),
+			Role:      extRole,
+			Extension: wireids.ExtensionID(pr.Extension),
+		})
+		recCancel()
+		if recErr != nil {
+			h.logf("startSession: record external agent origin (%s/%s) for %s/%s: %v", pr.Role, pr.Extension, m.cfg.ID, res.Session.SessionID, recErr)
+		}
+	}
 	if hasSubagent && res.Session.SessionID != "" && res.Session.Status != proto.StatusBlocked {
 		res.Session.IsSubagent = true
 		if res.Session.ParentSessionID == "" && p.ParentSessionID != "" {
@@ -1763,6 +1819,7 @@ type client struct {
 	phone          bool
 	phoneID        string
 	phoneToolNames map[string]bool
+	relayChannels  map[string]*deviceRelayChannel
 	activeAt       time.Time
 	sim            bool // a simulator registered as phone: only used when no real iPhone is connected
 	// runtimeCLI: the phone's DEBUG app offers its runtime CLI (runtime_cli.go); never one of the phone's tools.
@@ -2527,6 +2584,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		IsError       bool            `json:"is_error"`
 		Epoch         string          `json:"epoch"`
 		AfterSeq      int             `json:"after_seq"`
+		Manual        bool            `json:"manual"` // seen: the user pressed Mark as read (#7356)
 		// terminal_subscribe, terminal_input: the grid the app drives the terminal at (docs/integrations/terminal.md)
 		Control  *termCtl `json:"control"`
 		Takeover bool     `json:"takeover"`
@@ -2704,8 +2762,8 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "unregister_desktop":
 		h.unregisterDesktop(c)
 	case "seen":
-		if m := h.localMachine(msg.MachineID); m != nil && msg.SessionID != "" {
-			h.markSeen(m.cfg.ID, msg.SessionID)
+		if m := h.localMachine(msg.MachineID); m != nil && msg.SessionID != "" && h.allowSeen(ctx, msg.Manual) {
+			h.markSeen(m.cfg.ID, msg.SessionID, msg.Manual)
 		}
 	case "interaction_seen":
 		if c.role == roleFull && !c.runtimeCLI && msg.InteractionID != "" {
@@ -2716,6 +2774,12 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			return
 		}
 		h.toolResult(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
+	case "device_relay_register":
+		h.onDeviceRelayRegister(c, data)
+	case "device_relay_unregister":
+		h.onDeviceRelayUnregister(c, data)
+	case "device_relay_result":
+		h.onDeviceRelayResult(c, data)
 	}
 }
 

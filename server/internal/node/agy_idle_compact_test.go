@@ -1044,7 +1044,7 @@ func TestAgyIdleAutoCompactAssistantSettingsFromConfigure(t *testing.T) {
 	}
 }
 
-func TestAgyWarmCompactionSweepsOnlyMainAndDirectionLead(t *testing.T) {
+func TestAgyWarmCompactionSweepsAssistantConversationsNotTasks(t *testing.T) {
 	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	n, host, _ := runtimeCompactFixture(t)
 	clock := setAgyIdleClock(n, base)
@@ -1116,15 +1116,22 @@ func TestAgyWarmCompactionSweepsOnlyMainAndDirectionLead(t *testing.T) {
 		}
 	}
 	configure(policy)
-	for _, row := range rows[2:] {
-		if ready(row, atGrace) {
-			t.Fatalf("unregistered session %s eligible for warm compaction", row.SessionID)
-		}
+	// Any other Assistant conversation compacts between turns too (#24940); a task Agent keeps its idle thresholds.
+	if !ready(rows[2], atGrace) {
+		t.Fatal("an Assistant conversation outside main and leads was not eligible for warm compaction")
 	}
+	if ready(rows[3], atGrace) {
+		t.Fatal("task Agent eligible for warm compaction")
+	}
+	rows[2].ContextTokens, rows[2].Rev = 399_999, 3 // below the window: the sweep below compacts main and lead only
+	pushAgyRow(t, n, host, rows...)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := n.agyIdleCompactBeforeInput(ctx, owner, main, "next message", nil, true, false); err != nil || len(host.got("session.send")) != 0 {
-		t.Fatalf("the short grace must not start a pre-input compaction: %v, %s", err, host.got("session.send"))
+	if err := n.agyIdleCompactBeforeInput(ctx, owner, background, "next message", nil, true, false); err != nil || len(host.got("session.send")) != 0 {
+		t.Fatalf("below-window assistant must not start a pre-input warm compaction: %v, %s", err, host.got("session.send"))
+	}
+	if err := n.agyIdleCompactBeforeInput(ctx, owner, task, "next message", nil, false, false); err != nil || len(host.got("session.send")) != 0 {
+		t.Fatalf("task Agent must not start a pre-input warm compaction: %v, %s", err, host.got("session.send"))
 	}
 	n.sweepAgyIdleCompactions(t.Context(), atGrace)
 	waitFor(t, "main and lead warm compactions", func() bool { return len(host.got("session.send")) == 2 })
@@ -1630,4 +1637,634 @@ func TestAgyIdleAutoCompactAsyncUnreadableSettlementSkipsRetries(t *testing.T) {
 	if _, ready := agyIdleReadyNow(n, n.runtimes.ownerOf(taskID), row, base.Add(24*time.Hour)); ready {
 		t.Fatal("session remained ready after async unreadable compaction failure")
 	}
+}
+
+func TestAgyIdleMaxAgeCalculation(t *testing.T) {
+	cases := []struct {
+		idleMinutes int
+		want        time.Duration
+	}{
+		{10, 24 * time.Hour},
+		{30, 24 * time.Hour},
+		{1380, 24 * time.Hour},
+		{1410, 24*time.Hour + 30*time.Minute},
+		{assistantwire.MaxAgyIdleAutoCompactMinutes, 25 * time.Hour},
+	}
+	for _, tc := range cases {
+		if got := agyIdleMaxAge(tc.idleMinutes); got != tc.want {
+			t.Fatalf("agyIdleMaxAge(%d) = %s, want %s", tc.idleMinutes, got, tc.want)
+		}
+	}
+}
+
+func TestAgyIdleAutoCompactMaxAgeBoundsAndEdgeCases(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	n, host, _ := runtimeCompactFixture(t)
+	setAgyIdleClock(n, now)
+	// Simulate lowering the assistant token threshold from 300k to 150k with 10m idle.
+	n.setAgyIdleCompaction(assistantwire.AgyIdleCompaction{
+		Enabled:                true,
+		IdleMinutes:            10,
+		ContextTokens:          150_000,
+		AssistantIdleMinutes:   10,
+		AssistantContextTokens: 150_000,
+		MainCompactWindow:      400_000,
+	})
+
+	// Not runtimeCompactTestID: the fixture already pushed that session's row stamped with the real time and observed it
+	// before the test clock was set, so its idle start would depend on today's date (red once the real clock passed now).
+	recentID := "agy-b0000000-1111-2222-3333-444444444444"
+	exactMaxID := "agy-10000000-1111-2222-3333-444444444444"
+	justOverID := "agy-20000000-1111-2222-3333-444444444444"
+	weekOldID := "agy-30000000-1111-2222-3333-444444444444"
+	noStampID := "agy-40000000-1111-2222-3333-444444444444"
+	warmOldID := "agy-50000000-1111-2222-3333-444444444444"
+	warmRecentID := "agy-60000000-1111-2222-3333-444444444444"
+
+	assistantCwd := filepath.Join(n.home, ".persona", "assistant")
+	projCwd := filepath.Join(n.home, "proj")
+	n.state.put(recentID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(exactMaxID, sessionState{Launcher: "agy", Cwd: projCwd})
+	n.state.put(justOverID, sessionState{Launcher: "agy", Cwd: projCwd})
+	n.state.put(weekOldID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(noStampID, sessionState{Launcher: "agy", Cwd: projCwd})
+	n.state.put(warmOldID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(warmRecentID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+
+	rows := []proto.Session{
+		{SessionID: recentID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 180_000, UpdatedAt: now.Add(-15 * time.Minute)},
+		{SessionID: exactMaxID, Cwd: projCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 180_000, UpdatedAt: now.Add(-agyIdleCompactMaxAge)},
+		{SessionID: justOverID, Cwd: projCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 180_000, UpdatedAt: now.Add(-agyIdleCompactMaxAge - time.Second)},
+		{SessionID: weekOldID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 220_000, UpdatedAt: now.Add(-170 * time.Hour)},
+		{SessionID: noStampID, Cwd: projCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 220_000},
+		{SessionID: warmOldID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 450_000, UpdatedAt: now.Add(-72 * time.Hour)},
+		{SessionID: warmRecentID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 450_000, UpdatedAt: now.Add(-2 * time.Minute)},
+	}
+	pushAgyRow(t, n, host, rows...)
+	h := n.runtimes.ownerOf(recentID)
+
+	if _, ready := agyIdleReadyNow(n, h, rows[0], now); !ready {
+		t.Fatal("recent idle session (15m) should be eligible")
+	}
+	if _, ready := agyIdleReadyNow(n, h, rows[1], now); !ready {
+		t.Fatal("session at exact 24h max idle age boundary should be eligible")
+	}
+	if _, ready := agyIdleReadyNow(n, h, rows[2], now); ready {
+		t.Fatal("session past 24h max idle age (24h+1s) must be skipped by proactive sweep")
+	}
+	if _, ready := agyIdleReadyNow(n, h, rows[3], now); ready {
+		t.Fatal("multi-day-old dormant session (170h) must be skipped by proactive sweep")
+	}
+	if _, ready := agyIdleReadyNow(n, h, rows[5], now); ready {
+		t.Fatal("72h-old assistant session over warm threshold must be skipped by both warm and idle branches")
+	}
+
+	// Missing row.UpdatedAt must not become proactively eligible even after IdleMinutes elapses.
+	if _, ready := agyIdleReadyNow(n, h, rows[4], now.Add(15*time.Minute)); ready {
+		t.Fatal("session with missing UpdatedAt must be skipped by proactive sweep")
+	}
+
+	// Warm between-turn compaction still works without regression on a recent assistant conversation.
+	if _, ready := agyIdleReadyNow(n, h, rows[6], now); ready {
+		t.Fatal("warm compaction should still wait for agyWarmCompactGrace")
+	}
+	if _, ready := agyIdleReadyNow(n, h, rows[6], now.Add(agyWarmCompactGrace)); !ready {
+		t.Fatal("warm compaction regressed for recent assistant conversation over MainCompactWindow")
+	}
+
+	// Wall-clock rollback on a 72h-old dormant session must NOT turn it into a fresh idle session.
+	n.agyIdleMu.Lock()
+	n.agyIdleSessions[weekOldID] = &agyIdleState{
+		host:          h,
+		safeIdleSince: now.Add(10 * time.Minute),
+		lastRowTime:   rows[3].UpdatedAt,
+		lastTokens:    220_000,
+	}
+	n.agyIdleMu.Unlock()
+	if _, ready := agyIdleReadyNow(n, h, rows[3], now); ready {
+		t.Fatal("dormant session became ready on clock rollback")
+	}
+	if _, ready := agyIdleReadyNow(n, h, rows[3], now.Add(15*time.Minute)); ready {
+		t.Fatal("dormant session became proactively ready 15m after clock rollback")
+	}
+
+	// Future row.UpdatedAt (clock rolled back before UpdatedAt) must wait until clock catches up + IdleMinutes.
+	futureID := "agy-70000000-1111-2222-3333-444444444444"
+	n.state.put(futureID, sessionState{Launcher: "agy", Cwd: projCwd})
+	futureAt := now.Add(5 * time.Minute)
+	futureRow := proto.Session{SessionID: futureID, Cwd: projCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 200_000, UpdatedAt: futureAt}
+	pushAgyRow(t, n, host, append(rows, futureRow)...)
+	n.agyIdleMu.Lock()
+	n.agyIdleSessions[futureID] = &agyIdleState{
+		host:          h,
+		safeIdleSince: now.Add(-20 * time.Minute),
+		lastRowTime:   futureAt,
+		lastTokens:    200_000,
+	}
+	n.agyIdleMu.Unlock()
+	if _, ready := agyIdleReadyNow(n, h, futureRow, now); ready {
+		t.Fatal("session with future UpdatedAt must not proactively compact before now reaches UpdatedAt")
+	}
+	if _, ready := agyIdleReadyNow(n, h, futureRow, futureAt.Add(10*time.Minute)); !ready {
+		t.Fatal("session should compact once clock passes UpdatedAt + IdleMinutes")
+	}
+
+	// Max configurable IdleMinutes (1440m = 24h) retains a 1h grace window (24h..25h) and skips past 25h.
+	n.setAgyIdleCompaction(assistantwire.AgyIdleCompaction{
+		Enabled:       true,
+		IdleMinutes:   assistantwire.MaxAgyIdleAutoCompactMinutes,
+		ContextTokens: 150_000,
+	})
+	maxIdleID := "agy-80000000-1111-2222-3333-444444444444"
+	n.state.put(maxIdleID, sessionState{Launcher: "agy", Cwd: projCwd})
+	maxIdleRow := proto.Session{SessionID: maxIdleID, Cwd: projCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 200_000, UpdatedAt: now}
+	pushAgyRow(t, n, host, maxIdleRow)
+	if _, ready := agyIdleReadyNow(n, h, maxIdleRow, now.Add(24*time.Hour-time.Minute)); ready {
+		t.Fatal("IdleMinutes=1440 ready before 24h elapsed")
+	}
+	if _, ready := agyIdleReadyNow(n, h, maxIdleRow, now.Add(24*time.Hour)); !ready {
+		t.Fatal("IdleMinutes=1440 should be ready at 24h")
+	}
+	if _, ready := agyIdleReadyNow(n, h, maxIdleRow, now.Add(24*time.Hour+30*time.Minute)); !ready {
+		t.Fatal("IdleMinutes=1440 should remain eligible during its 1h grace window")
+	}
+	if _, ready := agyIdleReadyNow(n, h, maxIdleRow, now.Add(25*time.Hour)); !ready {
+		t.Fatal("IdleMinutes=1440 should remain eligible at exact 25h upper boundary")
+	}
+	if _, ready := agyIdleReadyNow(n, h, maxIdleRow, now.Add(25*time.Hour+time.Second)); ready {
+		t.Fatal("IdleMinutes=1440 must be skipped past its 25h upper boundary")
+	}
+
+	// Restart recovery + sweep: only recent session compacts; multi-day dormant sessions are skipped.
+	n2, host2, _ := runtimeCompactFixture(t)
+	restartNow := now.Add(2 * time.Hour)
+	setAgyIdleClock(n2, restartNow)
+	n2.setAgyIdleCompaction(assistantwire.AgyIdleCompaction{
+		Enabled:                true,
+		IdleMinutes:            10,
+		ContextTokens:          150_000,
+		AssistantIdleMinutes:   10,
+		AssistantContextTokens: 150_000,
+	})
+	assistantCwd2 := filepath.Join(n2.home, ".persona", "assistant")
+	projCwd2 := filepath.Join(n2.home, "proj")
+	freshID := "agy-88888888-1111-2222-3333-444444444444"
+	dormantID := "agy-90000000-1111-2222-3333-444444444444"
+	weekOldRestartID := "agy-a0000000-1111-2222-3333-444444444444"
+	n2.state.put(freshID, sessionState{Launcher: "agy", Cwd: assistantCwd2, RuntimeAssistant: true})
+	n2.state.put(dormantID, sessionState{Launcher: "agy", Cwd: assistantCwd2, RuntimeAssistant: true})
+	n2.state.put(weekOldRestartID, sessionState{Launcher: "agy", Cwd: projCwd2})
+	freshRow := proto.Session{SessionID: freshID, Cwd: assistantCwd2, Status: proto.StatusDone, Rev: 1, ContextTokens: 180_000, UpdatedAt: restartNow.Add(-20 * time.Minute)}
+	dormantRow := proto.Session{SessionID: dormantID, Cwd: assistantCwd2, Status: proto.StatusDone, Rev: 1, ContextTokens: 250_000, UpdatedAt: restartNow.Add(-72 * time.Hour)}
+	weekOldRestartRow := proto.Session{SessionID: weekOldRestartID, Cwd: projCwd2, Status: proto.StatusDone, Rev: 1, ContextTokens: 250_000, UpdatedAt: restartNow.Add(-170 * time.Hour)}
+	pushAgyRow(t, n2, host2, freshRow, dormantRow, weekOldRestartRow)
+	n2.sweepAgyIdleCompactions(t.Context(), restartNow)
+	waitFor(t, "restarted node compacts only recent session", func() bool {
+		return len(host2.got("session.send")) == 1
+	})
+	// Settle freshID's compaction and verify no dormant session received /compact.
+	freshRow.Rev = 2
+	freshRow.ContextTokens = 40_000
+	freshRow.UpdatedAt = restartNow
+	pushAgyRow(t, n2, host2, freshRow, dormantRow, weekOldRestartRow)
+	waitFor(t, "fresh compaction settled", func() bool {
+		return !n2.runtimes.compacting(freshID)
+	})
+	if sends := host2.got("session.send"); len(sends) != 1 {
+		t.Fatalf("restarted node sent %d compactions, want 1: %s", len(sends), sends)
+	}
+	var sent struct {
+		SessionID string `json:"session_id"`
+		Text      string `json:"text"`
+	}
+	if err := json.Unmarshal(host2.got("session.send")[0], &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.SessionID != freshID || sent.Text != "/compact" {
+		t.Fatalf("unexpected sweep compaction after restart: %+v, want %s /compact", sent, freshID)
+	}
+
+	// Pre-input compaction (proactive=false) still compacts a 72h-old dormant session when explicitly resumed.
+	var orderMu sync.Mutex
+	var preInputOrder []string
+	host2.mu.Lock()
+	host2.answer = func(method string, params json.RawMessage) (any, error) {
+		if method != "session.send" {
+			return map[string]any{"ok": true}, nil
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
+		}
+		_ = json.Unmarshal(params, &p)
+		orderMu.Lock()
+		preInputOrder = append(preInputOrder, p.SessionID+":"+p.Text)
+		orderMu.Unlock()
+		if p.Text == "/compact" {
+			go func(sid string) {
+				cur, _, _ := n2.runtimes.rowOf(sid)
+				cur.Rev++
+				cur.Status = proto.StatusDone
+				cur.ContextTokens = 40_000
+				cur.UpdatedAt = restartNow
+				_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{freshRow, cur, weekOldRestartRow}})
+			}(p.SessionID)
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	host2.mu.Unlock()
+	if _, err := nodeCall(t, n2, "assistant.send", map[string]any{
+		"session_id": dormantID, "text": "resume dormant chat", "launcher": "agy",
+	}); err != nil {
+		t.Fatalf("assistant.send to dormant session failed: %v", err)
+	}
+	orderMu.Lock()
+	gotOrder := append([]string(nil), preInputOrder...)
+	orderMu.Unlock()
+	wantOrder := []string{dormantID + ":/compact", dormantID + ":resume dormant chat"}
+	if strings.Join(gotOrder, "|") != strings.Join(wantOrder, "|") {
+		t.Fatalf("pre-input order for dormant session = %v, want %v", gotOrder, wantOrder)
+	}
+}
+
+func TestAgyWarmCompactionBeforeInputHighFrequencyAssistantSends(t *testing.T) {
+	base := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	n, host, _ := runtimeCompactFixture(t)
+	clock := setAgyIdleClock(n, base)
+	mainID := runtimeCompactTestID
+	roomID := "agy-11110000-2222-3333-4444-555555555555"
+	taskID := "agy-22220000-2222-3333-4444-555555555555"
+	assistantCwd := filepath.Join(n.home, ".persona", "assistant")
+	roomCwd := filepath.Join(n.home, "project", "room")
+	taskCwd := filepath.Join(n.home, "project", "task")
+	n.state.put(mainID, sessionState{Launcher: "agy", Cwd: assistantCwd, IsMain: true, RuntimeAssistant: true})
+	n.state.put(roomID, sessionState{Launcher: "agy", Cwd: roomCwd, RuntimeAssistant: true})
+	n.state.put(taskID, sessionState{Launcher: "agy", Cwd: taskCwd})
+
+	n.setAgyIdleCompaction(assistantwire.AgyIdleCompaction{
+		Enabled:                true,
+		IdleMinutes:            10,
+		ContextTokens:          200_000,
+		AssistantIdleMinutes:   30,
+		AssistantContextTokens: 300_000,
+		MainCompactWindow:      400_000,
+		MainCompactSessions:    []string{mainID},
+	})
+
+	rows := []proto.Session{
+		{SessionID: mainID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 400_000, UpdatedAt: base},
+		{SessionID: roomID, Cwd: roomCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 410_000, UpdatedAt: base},
+		{SessionID: taskID, Cwd: taskCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 420_000, UpdatedAt: base},
+	}
+	pushAgyRow(t, n, host, rows...)
+
+	type sendEvent struct {
+		sid       string
+		text      string
+		assistant bool
+	}
+	var orderMu sync.Mutex
+	var events []sendEvent
+	postCompactTokens := map[string]int{
+		mainID: 60_000,
+		// Stay above AssistantContextTokens (300k) but below MainCompactWindow (400k) to verify warmAttempt rearming.
+		roomID: 350_000,
+	}
+	host.mu.Lock()
+	host.answer = func(method string, params json.RawMessage) (any, error) {
+		if method != "session.send" {
+			return map[string]any{"ok": true}, nil
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
+			Assistant bool   `json:"assistant"`
+		}
+		_ = json.Unmarshal(params, &p)
+		orderMu.Lock()
+		events = append(events, sendEvent{sid: p.SessionID, text: p.Text, assistant: p.Assistant})
+		targetTokens := postCompactTokens[p.SessionID]
+		orderMu.Unlock()
+		if p.Text == "/compact" {
+			go func(sid string, nextTokens int) {
+				snapshot := make([]proto.Session, 0, 3)
+				for _, id := range []string{mainID, roomID, taskID} {
+					cur, _, ok := n.runtimes.rowOf(id)
+					if !ok {
+						continue
+					}
+					if id == sid {
+						cur.Rev++
+						cur.Status = proto.StatusDone
+						cur.ContextTokens = int32(nextTokens)
+						cur.UpdatedAt = clock.get()
+					}
+					snapshot = append(snapshot, cur)
+				}
+				_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": snapshot})
+			}(p.SessionID, targetTokens)
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	host.mu.Unlock()
+
+	// 1. Only 15s after the last turn (< 60s warm grace, < 30m idle backstop), assistant.send on main triggers warm compaction.
+	clock.set(base.Add(15 * time.Second))
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"session_id": mainID, "text": "quick follow-up", "launcher": "agy",
+	}); err != nil {
+		t.Fatalf("assistant.send main: %v", err)
+	}
+
+	// 2. Only 25s after the last turn, assistant.send on an ordinary Assistant chat (not in MainCompactSessions) also warms.
+	clock.set(base.Add(25 * time.Second))
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"session_id": roomID, "text": "room follow-up", "launcher": "agy",
+	}); err != nil {
+		t.Fatalf("assistant.send room: %v", err)
+	}
+	waitFor(t, "room warm latch rearmed after dropping below warmTokens (350k < 400k)", func() bool {
+		n.agyIdleMu.Lock()
+		defer n.agyIdleMu.Unlock()
+		st := n.agyIdleSessions[roomID]
+		return st != nil && !st.attempted && !st.warmAttempt
+	})
+
+	// 3. Room grows back above warmTokens 20s later and is woken via direct session.send (isAssistant=false): still warm-compacts.
+	tGrow := base.Add(45 * time.Second)
+	clock.set(tGrow)
+	curMain, _, _ := n.runtimes.rowOf(mainID)
+	curRoom, _, _ := n.runtimes.rowOf(roomID)
+	curTask, _, _ := n.runtimes.rowOf(taskID)
+	curRoom.Rev++
+	curRoom.Status = proto.StatusDone
+	curRoom.ContextTokens = 405_000
+	curRoom.UpdatedAt = tGrow
+	pushAgyRow(t, n, host, curMain, curRoom, curTask)
+
+	clock.set(tGrow.Add(20 * time.Second))
+	if _, err := nodeCall(t, n, "session.send", map[string]any{
+		"session_id": roomID, "text": "direct wake", "client_msg_id": "m-room-direct-1",
+	}); err != nil {
+		t.Fatalf("session.send room: %v", err)
+	}
+
+	// 4. Task Agent at 420k tokens after 65s (< 10m task idle threshold) must NOT trigger pre-input warm compaction.
+	if _, err := nodeCall(t, n, "session.send", map[string]any{
+		"session_id": taskID, "text": "task work", "client_msg_id": "m-task-direct-1",
+	}); err != nil {
+		t.Fatalf("session.send task: %v", err)
+	}
+
+	orderMu.Lock()
+	got := append([]sendEvent(nil), events...)
+	orderMu.Unlock()
+	want := []sendEvent{
+		{sid: mainID, text: "/compact", assistant: true},
+		{sid: mainID, text: "quick follow-up", assistant: true},
+		{sid: roomID, text: "/compact", assistant: true},
+		{sid: roomID, text: "room follow-up", assistant: true},
+		{sid: roomID, text: "/compact", assistant: true},
+		{sid: roomID, text: "direct wake", assistant: true},
+		{sid: taskID, text: "task work", assistant: false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("send events = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("send event[%d] = %+v, want %+v (all: %+v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestAgyWarmCompactionBeforeInputGuardsAndBoundaries(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	n, host, _ := runtimeCompactFixture(t)
+	clock := setAgyIdleClock(n, base)
+	assistantID := runtimeCompactTestID
+	guestID := "agy-33330000-4444-5555-6666-777777777777"
+	lowWarmID := "agy-44440000-4444-5555-6666-777777777777"
+	failID := "agy-55550000-4444-5555-6666-777777777777"
+	unreadableID := "agy-66660000-4444-5555-6666-777777777777"
+	cancelID := "agy-77770000-4444-5555-6666-777777777777"
+
+	assistantCwd := filepath.Join(n.home, ".persona", "assistant")
+	guestCwd := filepath.Join(n.home, "guest-room")
+	n.state.put(assistantID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(guestID, sessionState{Launcher: "agy", Cwd: guestCwd, RuntimeAssistant: true, GuestKind: guestMeeting, GuestRoomID: "room-1"})
+	n.state.put(lowWarmID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(failID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(unreadableID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+	n.state.put(cancelID, sessionState{Launcher: "agy", Cwd: assistantCwd, RuntimeAssistant: true})
+
+	defaultPolicy := assistantwire.AgyIdleCompaction{
+		Enabled:                true,
+		IdleMinutes:            10,
+		ContextTokens:          200_000,
+		AssistantIdleMinutes:   30,
+		AssistantContextTokens: 300_000,
+		MainCompactWindow:      400_000,
+	}
+	n.setAgyIdleCompaction(defaultPolicy)
+
+	rows := []proto.Session{
+		{SessionID: assistantID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 399_999, UpdatedAt: base},
+		{SessionID: guestID, Cwd: guestCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 450_000, UpdatedAt: base},
+		{SessionID: lowWarmID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 180_000, UpdatedAt: base},
+		{SessionID: failID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 180_000, UpdatedAt: base},
+		{SessionID: unreadableID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 450_000, UpdatedAt: base},
+		{SessionID: cancelID, Cwd: assistantCwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 450_000, UpdatedAt: base},
+	}
+	pushAgyRow(t, n, host, rows...)
+	owner := n.runtimes.ownerOf(assistantID)
+	clock.set(base.Add(20 * time.Second))
+
+	// 1. Below warmTokens (399,999 < 400,000) must not compact.
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, assistantID, "below threshold", nil, true, false); err != nil {
+		t.Fatalf("below threshold error: %v", err)
+	}
+	if sends := host.got("session.send"); len(sends) != 0 {
+		t.Fatalf("below-threshold assistant compacted: %s", sends)
+	}
+
+	// Raise assistantID to 420k for guard checks.
+	rows[0].ContextTokens, rows[0].Rev = 420_000, 2
+	pushAgyRow(t, n, host, rows...)
+
+	// 2. Disabled switches and MainCompactWindow == 0 must skip pre-input warm compaction.
+	for _, policy := range []assistantwire.AgyIdleCompaction{
+		{Enabled: false, MainCompactWindow: 400_000},
+		{Enabled: true, AssistantOff: true, MainCompactWindow: 400_000},
+		{Enabled: true, MainCompactWindow: 0},
+	} {
+		n.setAgyIdleCompaction(policy)
+		if err := n.agyIdleCompactBeforeInput(t.Context(), owner, assistantID, "hello", nil, true, false); err != nil {
+			t.Fatalf("policy %+v returned error: %v", policy, err)
+		}
+	}
+	n.setAgyIdleCompaction(defaultPolicy)
+
+	// 3. Control commands and empty input must skip pre-input warm compaction.
+	for _, cmd := range []string{"", "   ", "/compact", "/COMPACT now", "/clear", "/new", "/exit", "/quit", "/reset"} {
+		if err := n.agyIdleCompactBeforeInput(t.Context(), owner, assistantID, cmd, nil, true, false); err != nil {
+			t.Fatalf("command %q returned error: %v", cmd, err)
+		}
+	}
+
+	// 4. Guest room session must skip pre-input warm compaction.
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, guestID, "guest msg", nil, true, false); err != nil {
+		t.Fatalf("guest room returned error: %v", err)
+	}
+
+	// 5. Busy / guarded session (pending interaction or StatusWorking) must skip pre-input warm compaction.
+	n.setPendingInteractionSessions([]string{assistantID})
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, assistantID, "while pending ix", nil, true, false); err != nil {
+		t.Fatalf("pending interaction returned error: %v", err)
+	}
+	n.setPendingInteractionSessions(nil)
+
+	rows[0].Status, rows[0].Rev = proto.StatusWorking, 3
+	pushAgyRow(t, n, host, rows...)
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, assistantID, "while working", nil, true, false); err != nil {
+		t.Fatalf("working session returned error: %v", err)
+	}
+	rows[0].Status, rows[0].Rev = proto.StatusDone, 4
+	pushAgyRow(t, n, host, rows...)
+
+	if sends := host.got("session.send"); len(sends) != 0 {
+		t.Fatalf("guards unexpectedly started pre-input warm compaction: %s", sends)
+	}
+
+	// 6. Latch + failure backoff when warmTokens (150k) < AssistantContextTokens (300k):
+	//    markAgyIdleAttempt must record warm=true so updateAgyIdleState uses warmTokens as the rearm floor.
+	n.setAgyIdleCompaction(assistantwire.AgyIdleCompaction{
+		Enabled:                true,
+		IdleMinutes:            10,
+		ContextTokens:          200_000,
+		AssistantIdleMinutes:   30,
+		AssistantContextTokens: 300_000,
+		MainCompactWindow:      150_000,
+	})
+	host.mu.Lock()
+	host.answer = func(method string, params json.RawMessage) (any, error) {
+		if method != "session.send" {
+			return map[string]any{"ok": true}, nil
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if p.Text == "/compact" {
+			switch p.SessionID {
+			case lowWarmID:
+				// Settle without shrinking tokens (still 180k >= 150k warmTokens, < 300k idle threshold).
+				go func() {
+					_ = host.peer.Notify("session.compaction.settled", map[string]any{"session_id": lowWarmID})
+				}()
+			case failID:
+				return nil, &rpc.Error{Code: "compact_failed", Message: "temporary failure"}
+			case unreadableID:
+				return nil, &rpc.Error{Code: "failed", Message: "Failed to read session " + unreadableID}
+			}
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	host.mu.Unlock()
+
+	// lowWarmID compacts once, stays at 180k -> latched; immediate repeat send must NOT re-compact.
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, lowWarmID, "first", nil, true, false); err != nil {
+		t.Fatalf("lowWarmID first pre-input: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 1 {
+		t.Fatalf("lowWarmID first send count = %d, want 1", got)
+	}
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, lowWarmID, "second", nil, true, false); err != nil {
+		t.Fatalf("lowWarmID second pre-input: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 1 {
+		t.Fatalf("latched lowWarmID compacted again: count=%d", got)
+	}
+
+	// failID fails transiently -> fail-open (returns nil) and backs off for 5 minutes even with warmTokens < ContextTokens.
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, failID, "first fail", nil, true, false); err != nil {
+		t.Fatalf("failID first pre-input should fail open, got: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 2 {
+		t.Fatalf("failID first attempt count = %d, want 2", got)
+	}
+	clock.set(clock.get().Add(4 * time.Minute))
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, failID, "within cooldown", nil, true, false); err != nil {
+		t.Fatalf("failID within cooldown: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 2 {
+		t.Fatalf("failID retried during 5m backoff: count=%d", got)
+	}
+	clock.set(clock.get().Add(time.Minute))
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, failID, "after cooldown", nil, true, false); err != nil {
+		t.Fatalf("failID after cooldown: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 3 {
+		t.Fatalf("failID did not retry after 5m backoff: count=%d", got)
+	}
+
+	// 7. Permanent unreadable failure latches uncompactable and skips retries even past 1 hour.
+	n.setAgyIdleCompaction(defaultPolicy)
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, unreadableID, "unreadable 1", nil, true, false); err != nil {
+		t.Fatalf("unreadableID first pre-input should fail open: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 4 {
+		t.Fatalf("unreadableID first attempt count = %d, want 4", got)
+	}
+	clock.set(clock.get().Add(time.Hour))
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, unreadableID, "unreadable 2", nil, true, false); err != nil {
+		t.Fatalf("unreadableID second pre-input: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 4 {
+		t.Fatalf("permanently unreadable session retried compaction: count=%d", got)
+	}
+
+	// 8. Concurrency slot cap: when all node slots are busy, pre-input warm compaction skips cleanly.
+	for range agyIdleCompactMaxConcurrent {
+		if !n.tryAcquireAgyIdleSlot() {
+			t.Fatal("failed to fill concurrency slots")
+		}
+	}
+	if err := n.agyIdleCompactBeforeInput(t.Context(), owner, cancelID, "under slot cap", nil, true, false); err != nil {
+		t.Fatalf("slot-capped pre-input returned error: %v", err)
+	}
+	if got := len(host.got("session.send")); got != 4 {
+		t.Fatalf("pre-input warm compaction bypassed node concurrency cap: count=%d", got)
+	}
+	for range agyIdleCompactMaxConcurrent {
+		n.releaseAgyIdleSlot()
+	}
+
+	// 9. Context cancellation during in-flight pre-input warm compaction returns ctx.Err() and hands off slot cleanly.
+	// Refresh cancelID's UpdatedAt so it is within the warm window (< 30m AssistantIdleMinutes).
+	rows[5].Rev++
+	rows[5].UpdatedAt = clock.get().Add(-20 * time.Second)
+	pushAgyRow(t, n, host, rows...)
+	cancelCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	err := n.agyIdleCompactBeforeInput(cancelCtx, owner, cancelID, "cancel while compacting", nil, true, false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled pre-input warm compaction err = %v, want DeadlineExceeded", err)
+	}
+	if got := len(host.got("session.send")); got != 5 {
+		t.Fatalf("cancelID attempt count = %d, want 5", got)
+	}
+	if err := host.peer.Notify("session.compaction.settled", map[string]any{"session_id": cancelID}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "handed-off pre-input warm compaction released slot and recorded latch", func() bool {
+		n.agyIdleMu.Lock()
+		defer n.agyIdleMu.Unlock()
+		st := n.agyIdleSessions[cancelID]
+		return n.agyIdleInFlight == 0 && st != nil && st.attempted && st.warmAttempt
+	})
 }

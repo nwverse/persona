@@ -19,18 +19,6 @@ import (
 // deadline; past it unanswered, a reversible one takes the default and records so on its to-do, one that cannot be
 // undone is only reminded. Without a deadline nothing changes. All ids are placeholders.
 
-func deadlinePushes(f *fakeHub, id string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, p := range f.pushes {
-		if p.Todo != nil && p.Todo.ID == id {
-			n++
-		}
-	}
-	return n
-}
-
 // A reversible decision past its deadline takes the recommendation as the owner's OK would: it goes to the task's agent
 // (saying it was taken by default), the ask is passed, and the task no longer waits for the user.
 func TestReversibleDecisionTakesTheDefaultAtTheDeadline(t *testing.T) {
@@ -297,12 +285,10 @@ func TestAskTodoDefaultIsADecision(t *testing.T) {
 	todo := e.onlyAskTodo()
 	e.s.sweepDecisionDeadlines(time.Now().Add(7 * time.Hour))
 	waitFor(t, "the to-do closed", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+	waitFor(t, "its default recorded, after the close (askround.FinishDefault)", func() bool { return len(decisionsOf(t, database, todo.ID)) > 0 })
 	list, err := database.ListTodoDecisions(context.Background(), todo.ID, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list) != 1 || list[0].Choice != "Merge" || list[0].Source != db.DecisionAgent || !strings.Contains(list[0].Reason, "到期按默认执行") {
-		t.Fatalf("decisions %+v", list)
+	if err != nil || len(list) != 1 || list[0].Choice != "Merge" || list[0].Source != db.DecisionAgent || !strings.Contains(list[0].Reason, "到期按默认执行") {
+		t.Fatalf("decisions %+v %v", list, err)
 	}
 	if got := e.told("c1x1x1"); len(got) != 1 {
 		t.Fatalf("told %q", got)
@@ -482,6 +468,7 @@ func TestTimedOutDefaultSendIsStillRecorded(t *testing.T) {
 	e.f.mu.Lock()
 	e.f.assistantSendHangs = false
 	e.f.mu.Unlock()
+	waitFor(t, "its default recorded, after the close (askround.FinishDefault)", func() bool { return len(decisionsOf(t, database, todo.ID)) > 0 })
 	if rows, err := database.ListTodoDecisions(context.Background(), todo.ID, true); err != nil || len(rows) != 1 || rows[0].Source != db.DecisionAgent {
 		t.Fatalf("decisions after the timed-out send: %+v, %v", rows, err)
 	}

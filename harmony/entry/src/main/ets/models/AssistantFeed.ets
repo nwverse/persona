@@ -58,8 +58,55 @@ export {
 
 const ASSISTANT_FEED_FULL_FEATURE: string = 'feed_full';
 
+export interface DecisionBlockerState {
+  readonly dialog: string;
+  readonly mid: string;
+  readonly sid: string;
+  readonly recorded: boolean;
+}
+
 function makeMessageClientId(counter: number): string {
   return 'msg-' + Date.now().toString(36) + '-' + String(counter) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function parseSummaryEntryCount(raw: Object | undefined | null): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  const n = Math.floor(raw);
+  return n > 0 ? n : 0;
+}
+
+function parseCreatedAtStamp(raw: Object | undefined | null): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 0 && raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (Number.isFinite(n)) return n > 0 && n < 1e12 ? n * 1000 : n;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function generateClientUuidV4(): string {
+  const hex = '0123456789abcdef';
+  let out = '';
+  for (let i = 0; i < 36; i++) {
+    if (i === 8 || i === 13 || i === 18 || i === 23) {
+      out += '-';
+    } else if (i === 14) {
+      out += '4';
+    } else if (i === 19) {
+      out += hex.charAt((Math.floor(Math.random() * 16) & 0x3) | 0x8);
+    } else {
+      out += hex.charAt(Math.floor(Math.random() * 16));
+    }
+  }
+  return out;
 }
 
 export interface FeedAcceptVerificationItem {
@@ -153,6 +200,9 @@ export class PlanEditTask {
   @Trace prompt: string = '';
   @Trace machine: string = '';
   @Trace cwd: string = '';
+  @Trace launcher: string = '';
+  @Trace model: string = '';
+  @Trace effort: string = '';
   @Trace permission: string = '';
   @Trace readonly: boolean = false;
 
@@ -161,6 +211,9 @@ export class PlanEditTask {
     this.prompt = Wire.text(source, 'prompt');
     this.machine = Wire.text(source, 'machine');
     this.cwd = Wire.text(source, 'cwd');
+    this.launcher = Wire.text(source, 'launcher');
+    this.model = Wire.text(source, 'model');
+    this.effort = Wire.text(source, 'effort');
     this.permission = Wire.text(source, 'permission', 'default');
     this.readonly = Wire.bool(source, 'readonly');
     if (this.readonly) this.permission = 'plan';
@@ -171,6 +224,9 @@ export class PlanEditTask {
     if (key === 'prompt') return this.prompt;
     if (key === 'machine') return this.machine;
     if (key === 'cwd') return this.cwd;
+    if (key === 'launcher') return this.launcher;
+    if (key === 'model') return this.model;
+    if (key === 'effort') return this.effort;
     if (key === 'permission') return this.permission;
     return '';
   }
@@ -223,11 +279,27 @@ export class AssistantFeedModel {
   @Trace messageSendersRevision: number = 0;
   @Trace messageSenderChoices: Record<string, Object> = {};
   @Trace messageMentionsMap: Record<string, Object> = {};
+  @Trace laterPutAsideKeys: string[] = [];
+  @Trace writeBackLaterIds: string[] = [];
+  @Trace decisionOutcomes: Record<string, string> = {};
+  @Trace decisionErrors: Record<string, string> = {};
+  @Trace decisionBlockers: Record<string, DecisionBlockerState> = {};
+  @Trace decisionArmedKey: string = '';
+  @Trace replyOpenKeys: string[] = [];
+  @Trace replyDrafts: Record<string, string> = {};
+  @Trace replyStates: Record<string, string> = {};
+  @Trace replyErrors: Record<string, string> = {};
+  @Trace verifyReturnOpenKeys: string[] = [];
+  @Trace verifyReturnDrafts: Record<string, string> = {};
+  @Trace verifyReturnCriterion: Record<string, string> = {};
+  @Trace verifyReturnStates: Record<string, string> = {};
+  @Trace verifyReturnErrors: Record<string, string> = {};
+  @Trace summaryTrayRequestSeq: number = 0;
+  @Trace summaryTrayRequestConversation: string = '';
   private generation: number = 0;
   private sendersCache: OutboundSendersCache;
   private uncertainMessageClientIds: Map<string, string> = new Map();
   private messageClientIdSeq: number = 0;
-  private pinnedOpenedSeq: number = 0;
 
   constructor(now: () => number = (): number => Date.now()) {
     this.sendersCache = new OutboundSendersCache(now);
@@ -282,12 +354,18 @@ export class AssistantFeedModel {
     this.tailState = createInitialTailReadState(false); this.tailPendingPlanIds = []; this.tailHasPendingPlanIds = false;
     this.conversationId = ''; this.owner = ''; this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.surfaceStore.clear(); this.surfaceRevision++; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
+    this.summaryTrayRequestConversation = '';
     this.editing = false; this.editingPlanId = ''; this.editingPlanVersion = ''; this.editTasks = []; this.rememberPlans = [];
     this.busyKeys = []; this.uncertainKeys = []; this.pendingMessageIds = []; this.messageDrafts = {};
     this.messageSenders = {}; this.messageSendersLoading = []; this.messageSendersFailed = []; this.messageSendersRevision = 0;
     this.messageSenderChoices = {}; this.messageMentionsMap = {};
     this.sendersCache.clear(); this.uncertainMessageClientIds.clear();
     this.acceptingVerifications = false; this.acceptAllError = '';
+    this.laterPutAsideKeys = []; this.writeBackLaterIds = [];
+    this.decisionOutcomes = {}; this.decisionErrors = {}; this.decisionBlockers = {}; this.decisionArmedKey = '';
+    this.replyOpenKeys = []; this.replyDrafts = {}; this.replyStates = {}; this.replyErrors = {};
+    this.verifyReturnOpenKeys = []; this.verifyReturnDrafts = {}; this.verifyReturnCriterion = {};
+    this.verifyReturnStates = {}; this.verifyReturnErrors = {};
   }
 
   /** Captures one conversation's generation, scope, selected identity and repository before starting any reads. */
@@ -379,8 +457,16 @@ export class AssistantFeedModel {
         typeof version !== 'number' || !Number.isSafeInteger(version) || version <= 0) continue;
       const previous = Wire.record(next[key]);
       const prevVersion = Wire.number(previous, 'version');
+      const prevBody = Wire.object(previous, 'view');
+      const nextBody = Wire.object(incoming, 'view');
+      const prevNeedsLook = Wire.bool(previous, 'needs_look') || Wire.bool(prevBody, 'needs_look');
+      const nextNeedsLook = Wire.bool(incoming, 'needs_look') || Wire.bool(nextBody, 'needs_look');
+      const prevEntryCount = parseSummaryEntryCount(prevBody['entry_count'] ?? previous['entry_count']);
+      const nextEntryCount = parseSummaryEntryCount(nextBody['entry_count'] ?? incoming['entry_count']);
       const pinOrLookChanged = Object.keys(previous).length > 0 && prevVersion === version &&
-        (Wire.text(previous, 'pin') !== Wire.text(incoming, 'pin') || Wire.bool(previous, 'needs_look') !== Wire.bool(incoming, 'needs_look'));
+        (Wire.text(previous, 'pin') !== Wire.text(incoming, 'pin') ||
+          prevNeedsLook !== nextNeedsLook ||
+          prevEntryCount !== nextEntryCount);
       if (!Object.keys(previous).length || prevVersion < version || pinOrLookChanged) {
         if (Wire.text(incoming, 'pin') === 'top') {
           for (const otherKey of Object.keys(next)) {
@@ -2050,6 +2136,8 @@ export class AssistantFeedModel {
   pinnedTopView(): Record<string, Object> | undefined {
     let picked: Record<string, Object> | undefined = undefined;
     let pickedVersion = -1;
+    let pickedCreated = -1;
+    let pickedId = '';
     for (const key of Object.keys(this.views)) {
       if (this.viewBlocks.includes(key)) continue;
       const rec = Wire.record(this.views[key]);
@@ -2057,34 +2145,42 @@ export class AssistantFeedModel {
       const conv = Wire.text(rec, 'conversation');
       if (conv && this.conversationId && conv !== this.conversationId) continue;
       const version = Wire.number(rec, 'version');
-      if (!picked || version >= pickedVersion) {
+      const created = parseCreatedAtStamp(rec['created_at'] ?? Wire.object(rec, 'view')['created_at']);
+      const id = Wire.text(rec, 'id', key);
+      if (!picked ||
+        version > pickedVersion ||
+        (version === pickedVersion && (created > pickedCreated || (created === pickedCreated && id >= pickedId)))) {
         picked = rec;
         pickedVersion = version;
+        pickedCreated = created;
+        pickedId = id;
       }
     }
     return picked;
   }
 
-  async markPinnedCardOpened(viewKey: string): Promise<void> {
+  requestSummaryTray(conversationId: string = this.conversationId): void {
+    const conv = (conversationId || this.conversationId || '').trim();
+    if (!conv) return;
+    this.summaryTrayRequestConversation = conv;
+    this.summaryTrayRequestSeq += 1;
+  }
+
+  async markPinnedCardOpened(viewKey: string, clientMsgId: string = ''): Promise<void> {
     const run = this.generation;
     const key = (viewKey || '').trim();
     if (!key || !this.conversationId || !this.current(run) || !this.repository) return;
     const existing = Wire.record(this.views[key]);
-    if (Wire.bool(existing, 'needs_look')) {
-      const updated: Record<string, Object> = {};
-      for (const f of Object.keys(existing)) updated[f] = existing[f];
-      updated['needs_look'] = false as Object;
-      const nextViews: Record<string, Object> = {};
-      for (const k of Object.keys(this.views)) nextViews[k] = k === key ? updated : this.views[k];
-      this.views = nextViews;
-    }
+    const body = Wire.object(existing, 'view');
+    const needsLook = Wire.bool(existing, 'needs_look') || Wire.bool(body, 'needs_look');
+    if (!needsLook) return;
     const repository = this.repository, route = this.routeSnapshot();
     const path = '/api/v1/assistant/conversations/' + segment(this.conversationId) + '/views/' + segment(key) +
       '/actions' + (this.owner ? '?manager=' + segment(this.owner) : '');
-    const clientMsgId = ('pin-open-' + String(Date.now()) + '-' + String(++this.pinnedOpenedSeq) + '-' + key).slice(0, 128);
+    const msgId = (clientMsgId || '').trim() || generateClientUuidV4();
     const admit = (): boolean => this.current(run) && this.repository === repository && this.routeIsCurrent(route);
     try {
-      await repository.call(path, 'POST', Wire.payload(['action', 'client_msg_id'], ['opened', clientMsgId]), '', admit);
+      await repository.call(path, 'POST', Wire.payload(['action', 'client_msg_id'], ['opened', msgId]), '', admit);
     } catch (_) {}
   }
 
@@ -2112,5 +2208,529 @@ export class AssistantFeedModel {
     const row = new ResourceRow(session, Wire.text(agent, 'title', Wire.text(agent, 'agent', session)), 'session');
     row.machine = machine; row.session = session; row.manager = this.owner; row.path = Wire.text(agent, 'cwd');
     row.raw = JSON.stringify(agent); return row;
+  }
+
+  private replaceStringMap(entries: Record<string, string>, key: string, value: string): Record<string, string> {
+    const next: Record<string, string> = {};
+    Object.keys(entries).forEach((other: string) => {
+      if (other !== key) next[other] = entries[other];
+    });
+    if (value) next[key] = value;
+    return next;
+  }
+
+  private replaceBlockerMap(
+    entries: Record<string, DecisionBlockerState>,
+    key: string,
+    value?: DecisionBlockerState
+  ): Record<string, DecisionBlockerState> {
+    const next: Record<string, DecisionBlockerState> = {};
+    Object.keys(entries).forEach((other: string) => {
+      if (other !== key) next[other] = entries[other];
+    });
+    if (value) next[key] = value;
+    return next;
+  }
+
+  private parseErrorDetails(error: Object): Record<string, Object> {
+    const rec = error as Record<string, Object>;
+    const rawMsg = typeof rec['message'] === 'string' ? (rec['message'] as string) : '';
+    const rawBody = typeof rec['rawBody'] === 'string'
+      ? (rec['rawBody'] as string)
+      : (rawMsg.trim().startsWith('{') ? rawMsg : '');
+    const emptyRec: Record<string, Object> = {};
+    const parsed: Record<string, Object> = rawBody ? Wire.parse(rawBody) : emptyRec;
+    const status = typeof rec['status'] === 'number' ? (rec['status'] as number) : Wire.number(parsed, 'status');
+    const code = typeof rec['code'] === 'string' ? (rec['code'] as string) : Wire.text(parsed, 'code');
+    const message = (rawMsg && !rawMsg.trim().startsWith('{')) ? rawMsg : Wire.text(parsed, 'message');
+    const recorded = typeof rec['recorded'] === 'boolean' ? (rec['recorded'] as boolean) : Wire.bool(parsed, 'recorded');
+    const delivered = typeof rec['delivered'] === 'string' ? (rec['delivered'] as string) : Wire.text(parsed, 'delivered');
+    return Wire.payload(
+      ['status', 'code', 'message', 'recorded', 'delivered', 'dialog', 'machine_id', 'session_id'],
+      [
+        status,
+        code,
+        message,
+        recorded,
+        delivered,
+        Wire.text(parsed, 'dialog'),
+        Wire.text(parsed, 'machine_id'),
+        Wire.text(parsed, 'session_id')
+      ]
+    );
+  }
+
+  decisionRoundKey(todoId: string, askedAt: string): string {
+    return (todoId || '').trim() + '@' + (askedAt || '').trim();
+  }
+
+  isDecisionPutAside(todoId: string, askedAt: string): boolean {
+    const key = this.decisionRoundKey(todoId, askedAt);
+    return this.laterPutAsideKeys.includes(key) || this.laterPutAsideKeys.includes((todoId || '').trim());
+  }
+
+  putDecisionAsideLater(todoId: string, askedAt: string): void {
+    const key = this.decisionRoundKey(todoId, askedAt);
+    if (!this.laterPutAsideKeys.includes(key)) {
+      this.laterPutAsideKeys = this.laterPutAsideKeys.concat([key]);
+    }
+  }
+
+  restoreDecisionAsideLater(todoId: string, askedAt: string): void {
+    const key = this.decisionRoundKey(todoId, askedAt);
+    const id = (todoId || '').trim();
+    this.laterPutAsideKeys = this.laterPutAsideKeys.filter((item: string) => item !== key && item !== id);
+  }
+
+  isWriteBackAside(itemId: string): boolean {
+    return !!itemId && this.writeBackLaterIds.includes(itemId);
+  }
+
+  putWriteBackAsideLater(itemId: string): void {
+    if (itemId && !this.writeBackLaterIds.includes(itemId)) {
+      this.writeBackLaterIds = this.writeBackLaterIds.concat([itemId]);
+    }
+  }
+
+  restoreWriteBackAsideLater(itemId: string): void {
+    this.writeBackLaterIds = this.writeBackLaterIds.filter((id: string) => id !== itemId);
+  }
+
+  decisionOutcome(key: string): string {
+    return this.decisionOutcomes[key] || '';
+  }
+
+  decisionError(key: string): string {
+    return this.decisionErrors[key] || '';
+  }
+
+  decisionBlocker(key: string): DecisionBlockerState | undefined {
+    return this.decisionBlockers[key];
+  }
+
+  isDecisionArmed(key: string, optionIdx: number): boolean {
+    return this.decisionArmedKey === key + ':' + String(optionIdx);
+  }
+
+  armDecisionOption(key: string, optionIdx: number): boolean {
+    const armed = key + ':' + String(optionIdx);
+    if (this.decisionArmedKey === armed) {
+      this.decisionArmedKey = '';
+      return true;
+    }
+    this.decisionArmedKey = armed;
+    return false;
+  }
+
+  isDecisionReplyOpen(key: string): boolean {
+    return this.replyOpenKeys.includes(key) ||
+      (this.replyDrafts[key] || '').length > 0 ||
+      !!this.replyStates[key];
+  }
+
+  openDecisionReply(key: string): void {
+    if (!this.replyOpenKeys.includes(key)) {
+      this.replyOpenKeys = this.replyOpenKeys.concat([key]);
+    }
+  }
+
+  closeDecisionReply(key: string): void {
+    if ((this.replyDrafts[key] || '').trim().length > 0 || this.replyStates[key] === 'sending') return;
+    this.replyOpenKeys = this.replyOpenKeys.filter((item: string) => item !== key);
+    this.replyErrors = this.replaceStringMap(this.replyErrors, key, '');
+    if (this.replyStates[key] === 'failed') {
+      this.replyStates = this.replaceStringMap(this.replyStates, key, '');
+    }
+  }
+
+  decisionReplyDraft(key: string): string {
+    return this.replyDrafts[key] || '';
+  }
+
+  setDecisionReplyDraft(key: string, value: string): void {
+    this.replyDrafts = this.replaceStringMap(this.replyDrafts, key, value);
+    if (this.replyErrors[key]) {
+      this.replyErrors = this.replaceStringMap(this.replyErrors, key, '');
+    }
+    if (this.replyStates[key] === 'failed' || this.replyStates[key] === 'unsure') {
+      this.replyStates = this.replaceStringMap(this.replyStates, key, '');
+    }
+  }
+
+  async refreshDecisionReplyStatus(key: string): Promise<void> {
+    const run = this.generation;
+    if (!this.current(run)) return;
+    await this.refreshTodos(run);
+    if (!this.current(run)) return;
+    if (this.replyStates[key] === 'unsure') {
+      this.replyStates = this.replaceStringMap(this.replyStates, key, '');
+    }
+  }
+
+  decisionReplyState(key: string): string {
+    return this.replyStates[key] || '';
+  }
+
+  decisionReplyError(key: string): string {
+    return this.replyErrors[key] || '';
+  }
+
+  async answerTodoDecision(
+    todoId: string,
+    askedAt: string,
+    option: string = '',
+    fixedResponse: string = ''
+  ): Promise<boolean> {
+    const run = this.generation;
+    const id = (todoId || '').trim();
+    const round = (askedAt || '').trim();
+    if (!id || !round || !this.current(run) || !this.repository) return false;
+    const key = this.decisionRoundKey(id, round);
+    const path = this.ownerPath('/api/v1/todos/' + segment(id) + '/accept');
+    if (this.decisionOutcomes[key] === 'busy' || this.blocked(path)) return false;
+    const repository = this.repository;
+    const route = this.routeSnapshot();
+    const admit = (): boolean => this.current(run) && this.repository === repository && this.routeIsCurrent(route);
+
+    this.decisionArmedKey = '';
+    this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, 'busy');
+    this.decisionErrors = this.replaceStringMap(this.decisionErrors, key, '');
+    this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, undefined);
+
+    const body = fixedResponse
+      ? Wire.payload(['asked_at', 'response'], [round, fixedResponse])
+      : Wire.payload(['asked_at', 'option'], [round, option]);
+
+    try {
+      const response = await repository.call(path, 'POST', body, '', admit);
+      if (!this.current(run)) return false;
+      const delivered = Wire.text(response, 'delivered') || Wire.text(response, 'delivery');
+      const outcome = delivered === 'pending'
+        ? 'pending'
+        : fixedResponse
+          ? 'handled'
+          : delivered === 'none' || delivered === 'recorded'
+            ? 'recorded'
+            : 'accepted';
+      this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, outcome);
+      if (outcome !== 'pending') {
+        await this.refreshTodos(run);
+      }
+      return true;
+    } catch (error) {
+      if (!this.current(run)) return false;
+      const errInfo = this.parseErrorDetails(error as Object);
+      const status = Wire.number(errInfo, 'status');
+      const code = Wire.text(errInfo, 'code');
+      const recorded = Wire.bool(errInfo, 'recorded');
+      const delivered = Wire.text(errInfo, 'delivered');
+      if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
+        this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, '');
+        this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
+          dialog: Wire.text(errInfo, 'dialog'),
+          mid: Wire.text(errInfo, 'machine_id'),
+          sid: Wire.text(errInfo, 'session_id'),
+          recorded: true
+        });
+        return false;
+      }
+      if (code === 'ask_stale') {
+        this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, 'already_handled');
+        await this.refreshTodos(run);
+        return false;
+      }
+      this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, '');
+      this.decisionErrors = this.replaceStringMap(
+        this.decisionErrors,
+        key,
+        Wire.text(errInfo, 'message') || code || this.errorKey(error as Error)
+      );
+      return false;
+    }
+  }
+
+  async sendTodoDecisionWords(
+    todoId: string,
+    askedAt: string,
+    askId: string,
+    origin: string,
+    rawText: string
+  ): Promise<boolean> {
+    const run = this.generation;
+    const id = (todoId || '').trim();
+    const round = (askedAt || '').trim();
+    const trimmedText = (rawText || '').trim();
+    if (!id || !trimmedText || !this.current(run) || !this.repository) return false;
+    const key = this.decisionRoundKey(id, round);
+    const effectiveAsk = askId && !askId.startsWith('step:')
+      ? askId
+      : !origin && round
+        ? 'todo:decision@' + round
+        : '';
+    const path = effectiveAsk
+      ? this.ownerPath('/api/v1/todos/' + segment(id) + '/asks/' + segment(effectiveAsk) + '/answer')
+      : origin
+        ? this.ownerPath('/api/v1/assistant/conversations/' + segment(origin) + '/route')
+        : '';
+    if (!path || this.replyStates[key] === 'sending' || this.blocked(path)) return false;
+    const repository = this.repository;
+    const route = this.routeSnapshot();
+    const admit = (): boolean => this.current(run) && this.repository === repository && this.routeIsCurrent(route);
+    const opId = makeMessageClientId(++this.messageClientIdSeq);
+    const headers: Record<string, string> = Wire.payload(['X-Persona-Op-Id'], [opId]) as Record<string, string>;
+
+    this.replyStates = this.replaceStringMap(this.replyStates, key, 'sending');
+    this.replyErrors = this.replaceStringMap(this.replyErrors, key, '');
+
+    const body = effectiveAsk
+      ? Wire.payload(['text'], [trimmedText])
+      : round
+        ? Wire.payload(['todo_id', 'text', 'asked_at'], [id, trimmedText, round])
+        : Wire.payload(['todo_id', 'text'], [id, trimmedText]);
+
+    try {
+      const response = await repository.call(path, 'POST', body, opId, admit, false, undefined, false, undefined, headers);
+      if (!this.current(run)) return false;
+      const delivered = Wire.text(response, 'delivered');
+      const nextState = delivered === 'pending'
+        ? 'pending'
+        : delivered === 'none' || delivered === 'recorded'
+          ? 'recorded'
+          : 'done';
+      this.replyStates = this.replaceStringMap(this.replyStates, key, nextState);
+      this.replyDrafts = this.replaceStringMap(this.replyDrafts, key, '');
+      await this.refreshTodos(run);
+      return true;
+    } catch (error) {
+      if (!this.current(run)) return false;
+      const errInfo = this.parseErrorDetails(error as Object);
+      const status = Wire.number(errInfo, 'status');
+      const code = Wire.text(errInfo, 'code');
+      const recorded = Wire.bool(errInfo, 'recorded');
+      const delivered = Wire.text(errInfo, 'delivered');
+      if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
+        this.replyStates = this.replaceStringMap(this.replyStates, key, 'failed');
+        this.replyErrors = this.replaceStringMap(this.replyErrors, key, 'card_action_recorded_refused');
+        return false;
+      }
+      if (code === 'ask_stale') {
+        this.replyStates = this.replaceStringMap(this.replyStates, key, 'done');
+        this.replyDrafts = this.replaceStringMap(this.replyDrafts, key, '');
+        await this.refreshTodos(run);
+        return false;
+      }
+      if (code === 'send_in_doubt' || status === 502) {
+        this.replyStates = this.replaceStringMap(this.replyStates, key, 'unsure');
+        return false;
+      }
+      this.replyStates = this.replaceStringMap(this.replyStates, key, 'failed');
+      this.replyErrors = this.replaceStringMap(
+        this.replyErrors,
+        key,
+        Wire.text(errInfo, 'message') || code || this.errorKey(error as Error)
+      );
+      return false;
+    }
+  }
+
+  async dismissTodoDecision(
+    todoId: string,
+    askedAt: string,
+    askId: string = '',
+    blockedRound: boolean = false
+  ): Promise<boolean> {
+    const run = this.generation;
+    const id = (todoId || '').trim();
+    const round = (askedAt || '').trim();
+    if (!id || (!askId && !round) || !this.current(run) || !this.repository) return false;
+    const targetAsk = (askId && !askId.startsWith('step:')) ? askId : ('todo:decision@' + round);
+    const key = this.decisionRoundKey(id, round);
+    const path = this.ownerPath('/api/v1/todos/' + segment(id) + '/asks/' + segment(targetAsk) + '/answer');
+    if (this.decisionOutcomes[key] === 'busy' || this.blocked(path)) return false;
+    const repository = this.repository;
+    const route = this.routeSnapshot();
+    const admit = (): boolean => this.current(run) && this.repository === repository && this.routeIsCurrent(route);
+    const opId = makeMessageClientId(++this.messageClientIdSeq);
+    const headers: Record<string, string> = Wire.payload(['X-Persona-Op-Id'], [opId]) as Record<string, string>;
+
+    this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, 'busy');
+    this.decisionErrors = this.replaceStringMap(this.decisionErrors, key, '');
+    try {
+      await repository.call(path, 'POST', Wire.payload(['outcome'], ['decline']), opId, admit, false, undefined, false, undefined, headers);
+      if (!this.current(run)) return false;
+      this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, undefined);
+      this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, blockedRound ? 'recorded' : 'dismissed');
+      await this.refreshTodos(run);
+      return true;
+    } catch (error) {
+      if (!this.current(run)) return false;
+      const errInfo = this.parseErrorDetails(error as Object);
+      const code = Wire.text(errInfo, 'code');
+      this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, '');
+      this.decisionErrors = this.replaceStringMap(this.decisionErrors, key, Wire.text(errInfo, 'message') || code || this.errorKey(error as Error));
+      return false;
+    }
+  }
+
+  async setTodoDoneFromTray(todoId: string, done: boolean): Promise<boolean> {
+    const run = this.generation;
+    const id = (todoId || '').trim();
+    if (!id || !this.current(run) || !this.repository) return false;
+    const path = this.ownerPath('/api/v1/todos/' + segment(id));
+    if (hasId(this.busyKeys, 'todo:' + id) || this.blocked(path)) return false;
+    const repository = this.repository;
+    const route = this.routeSnapshot();
+    const admit = (): boolean => this.current(run) && this.repository === repository && this.routeIsCurrent(route);
+    const opId = makeMessageClientId(++this.messageClientIdSeq);
+    const headers: Record<string, string> = Wire.payload(['X-Persona-Op-Id'], [opId]) as Record<string, string>;
+    this.markBusy('todo:' + id, true);
+    try {
+      await repository.call(path, 'PATCH', Wire.payload(['done'], [done]), opId, admit, false, undefined, false, undefined, headers);
+      if (!this.current(run)) return false;
+      await this.refreshTodos(run);
+      return true;
+    } catch (error) {
+      if (this.current(run)) this.todoError = this.errorKey(error as Error);
+      return false;
+    } finally {
+      if (this.generation === run) this.markBusy('todo:' + id, false);
+    }
+  }
+
+  verifyReturnKey(todoId: string, askedAt: string): string {
+    return (todoId || '').trim() + '@' + (askedAt || '').trim();
+  }
+
+  isVerifyReturnOpen(key: string): boolean {
+    return this.verifyReturnOpenKeys.includes(key);
+  }
+
+  openVerifyReturn(key: string, defaultCriterion: string = ''): void {
+    if (this.verifyReturnStates[key] === 'returned' || this.verifyReturnStates[key] === 'pending' || this.verifyReturnStates[key] === 'already') {
+      return;
+    }
+    if (!this.verifyReturnOpenKeys.includes(key)) {
+      this.verifyReturnOpenKeys = this.verifyReturnOpenKeys.concat([key]);
+    }
+    if (defaultCriterion && !this.verifyReturnCriterion[key]) {
+      this.verifyReturnCriterion = this.replaceStringMap(this.verifyReturnCriterion, key, defaultCriterion);
+    }
+  }
+
+  cancelVerifyReturn(key: string): void {
+    if (this.verifyReturnStates[key] === 'busy') return;
+    this.verifyReturnOpenKeys = this.verifyReturnOpenKeys.filter((item: string) => item !== key);
+    if (this.verifyReturnStates[key] === 'failed' || this.verifyReturnStates[key] === 'stale') {
+      this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, '');
+    }
+    this.verifyReturnErrors = this.replaceStringMap(this.verifyReturnErrors, key, '');
+  }
+
+  verifyReturnDraft(key: string): string {
+    return this.verifyReturnDrafts[key] || '';
+  }
+
+  setVerifyReturnDraft(key: string, text: string): void {
+    this.verifyReturnDrafts = this.replaceStringMap(this.verifyReturnDrafts, key, text);
+    if (this.verifyReturnStates[key] === 'failed') {
+      this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, '');
+    }
+    this.verifyReturnErrors = this.replaceStringMap(this.verifyReturnErrors, key, '');
+  }
+
+  selectedVerifyReturnCriterion(key: string, fallback: string = ''): string {
+    return this.verifyReturnCriterion[key] || fallback;
+  }
+
+  selectVerifyReturnCriterion(key: string, criterion: string): void {
+    this.verifyReturnCriterion = this.replaceStringMap(this.verifyReturnCriterion, key, criterion);
+    if (this.verifyReturnStates[key] === 'stale') {
+      this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, '');
+    }
+  }
+
+  verifyReturnState(key: string): string {
+    return this.verifyReturnStates[key] || '';
+  }
+
+  verifyReturnError(key: string): string {
+    return this.verifyReturnErrors[key] || '';
+  }
+
+  async submitVerifyReturn(
+    todoId: string,
+    askedAt: string,
+    criterion: string,
+    revision: string,
+    conversation: string,
+    rawReason: string,
+    fallbackReason: string = 'Returned for rework — please review and update.'
+  ): Promise<boolean> {
+    const run = this.generation;
+    const id = (todoId || '').trim();
+    const round = (askedAt || '').trim();
+    if (!id || !this.current(run) || !this.repository) return false;
+    const key = this.verifyReturnKey(id, round);
+    if (this.verifyReturnStates[key] === 'busy') return false;
+
+    const cleanDraft = (rawReason || '').trim().slice(0, 1000);
+    const reason = cleanDraft || fallbackReason;
+    const usesCriterion = !!(criterion && revision);
+    const routeConv = (conversation || this.conversationId || '').trim();
+    const path = usesCriterion
+      ? this.ownerPath('/api/v1/todos/' + segment(id) + '/criteria/review')
+      : routeConv
+        ? this.ownerPath('/api/v1/assistant/conversations/' + segment(routeConv) + '/route')
+        : '';
+    if (!path || this.blocked(path)) return false;
+
+    const repository = this.repository;
+    const route = this.routeSnapshot();
+    const admit = (): boolean => this.current(run) && this.repository === repository && this.routeIsCurrent(route);
+    const opId = makeMessageClientId(++this.messageClientIdSeq);
+    const headers: Record<string, string> = Wire.payload(['X-Persona-Op-Id'], [opId]) as Record<string, string>;
+
+    this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, 'busy');
+    this.verifyReturnErrors = this.replaceStringMap(this.verifyReturnErrors, key, '');
+
+    const body = usesCriterion
+      ? Wire.payload(['criterion', 'revision', 'action', 'reason'], [criterion, revision, 'return', reason])
+      : round
+        ? Wire.payload(['todo_id', 'text', 'asked_at', 'verification'], [id, reason, round, true])
+        : Wire.payload(['todo_id', 'text'], [id, reason]);
+
+    try {
+      const response = await repository.call(path, 'POST', body, opId, admit, false, undefined, false, undefined, headers);
+      if (!this.current(run)) return false;
+      const delivered = Wire.text(response, 'delivery') || Wire.text(response, 'delivered');
+      this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, delivered === 'pending' ? 'pending' : 'returned');
+      this.verifyReturnDrafts = this.replaceStringMap(this.verifyReturnDrafts, key, '');
+      this.verifyReturnOpenKeys = this.verifyReturnOpenKeys.filter((item: string) => item !== key);
+      await this.refreshTodos(run);
+      return true;
+    } catch (error) {
+      if (!this.current(run)) return false;
+      const errInfo = this.parseErrorDetails(error as Object);
+      const status = Wire.number(errInfo, 'status');
+      const code = Wire.text(errInfo, 'code');
+      if (status === 409) {
+        if (usesCriterion) {
+          this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, 'stale');
+        } else {
+          this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, 'already');
+          this.verifyReturnDrafts = this.replaceStringMap(this.verifyReturnDrafts, key, '');
+          this.verifyReturnOpenKeys = this.verifyReturnOpenKeys.filter((item: string) => item !== key);
+        }
+        await this.refreshTodos(run);
+        return false;
+      }
+      this.verifyReturnStates = this.replaceStringMap(this.verifyReturnStates, key, 'failed');
+      this.verifyReturnErrors = this.replaceStringMap(
+        this.verifyReturnErrors,
+        key,
+        Wire.text(errInfo, 'message') || code || this.errorKey(error as Error)
+      );
+      return false;
+    }
   }
 }

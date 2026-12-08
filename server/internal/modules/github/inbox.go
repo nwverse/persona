@@ -521,13 +521,16 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	if m == nil { // a CI run: there is nothing to read or answer, only the failure to look at
 		t.Sender, t.Preview, t.URL = "GitHub Actions", n.Subject.Title, n.Repository.HTMLURL+"/actions"
 		t.Context = fmt.Sprintf("仓库 %s 的 CI（GitHub Actions）：%s", n.Repository.FullName, n.Subject.Title)
-		t.Avatar = c.ownerAvatar(n)
+		t.Avatar = c.ownerAvatar(ctx, n)
 		return t, nil
 	}
 	repo, number := m[1], m[2]
 	var it struct {
-		Title          string `json:"title"`
-		State          string `json:"state"`
+		Title string `json:"title"`
+		State string `json:"state"`
+		Head  struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
 		User           user   `json:"user"`
 		Body           string `json:"body"`
 		HTMLURL        string `json:"html_url"`
@@ -618,7 +621,7 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 		}
 	}
 	sort.SliceStable(moves, func(i, j int) bool { return moves[i].at.Before(moves[j].at) })
-	t.Avatar = c.rowAvatar(moves, it.User, n, me)
+	t.Avatar = c.rowAvatar(ctx, moves, it.User, n, me)
 
 	what := "issue"
 	if pr {
@@ -626,6 +629,9 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	ref := repo + "#" + number
 	t.Title, t.URL = it.Title, it.HTMLURL
+	if pr {
+		t.HeadOID = connectorwire.ConnectorCommitOID(it.Head.SHA)
+	}
 	t.ReplyTo, t.CanReply = "评论到 "+ref+"（仓库可见的人都能看到）", !it.Locked
 	t.Sender, t.Preview = it.User.String(), firstLine(it.Body)
 	if !strings.HasPrefix(unmarkedLast(previousLast), messageLastPrefix) {
@@ -670,9 +676,7 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	if it.Merged {
 		state = "merged"
 	}
-	if pr {
-		t.ThreadState = state
-	}
+	t.ThreadState = state
 	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, state, it.User)
 	if rv := logins(it.Reviewers); rv != "" {
 		fmt.Fprintf(&b, " · 等这些人 review：%s", rv)

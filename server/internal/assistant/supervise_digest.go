@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -26,6 +28,20 @@ type inboxReminderReader interface {
 
 // superviseTool marks a queued supervision message (relayMsg.Tool).
 const superviseTool = "supervise"
+
+// hasPendingTurnSignalLocked reports whether pending already carries sigReview or another turn-ending signal for todoID,
+// so a pre-lock activeReviews snapshot never re-holds sigReport(done) after auto-review has finished.
+func hasPendingTurnSignalLocked(pending map[string]superviseSignal, todoID string) bool {
+	if _, ok := pending[todoID+"|"+sigReview]; ok {
+		return true
+	}
+	for _, other := range pending {
+		if other.Todo == todoID && turnSignalKind(other) {
+			return true
+		}
+	}
+	return false
+}
 
 // sendDigest puts the due signals into their supervisors' conversations, one supervision message each: now, or queued
 // behind its turn (a message still queued takes these in too). A signal goes to its task's leader, to the background
@@ -60,9 +76,15 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	b.routingMu.RLock()
 	defer b.routingMu.RUnlock()
 	s.restoreSupervisePending(ctx)
-	batch := s.supervisionBatchInterval(ctx)
+	digestPolicy := s.supervisionDigestPolicy(ctx)
+	batch := digestPolicy.Batch
 	cooldown := s.superviseTimings().routineCooldown()
-	gating := batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
+	gating := digestPolicy.Enabled || batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
+	if digestPolicy.Enabled {
+		s.refreshPendingDigestPriority()
+	}
+	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
+	activeReviews := s.activeAutoReviewDeadlines(time.Now().UTC(), reviewFallback)
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
 	b.mu.Lock()
@@ -88,19 +110,32 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	b.timer, b.timerAt = nil, time.Time{}
 	b.syncBatchInterval(batch)
 	list := make([]superviseSignal, 0, len(b.pending))
-	for _, g := range b.pending {
+	for id, g := range b.pending {
+		if g.Kind == sigReport && g.Report == upReportDone && !hasPendingTurnSignalLocked(b.pending, g.Todo) {
+			if until, active := activeReviews[g.Todo]; active && g.NotBefore.Before(until) {
+				g.NotBefore = until
+				b.pending[id] = g
+			}
+		}
 		list = append(list, g)
 	}
 	now := time.Now()
-	if wait, ok := digestWaitWithBatch(now, b.last, list, s.superviseTimings(), batch); !ok || wait > time.Second {
-		if ok {
+	var waitForSchedule time.Duration
+	var scheduled bool
+	if digestPolicy.Enabled {
+		waitForSchedule, scheduled = digestWaitForPolicy(now, list, s.superviseTimings())
+	} else {
+		waitForSchedule, scheduled = digestWaitWithBatchEnabled(now, b.last, list, s.superviseTimings(), batch, digestPolicy.Enabled)
+	}
+	if !scheduled || waitForSchedule > time.Second {
+		if scheduled {
 			s.scheduleDigestLocked(now)
 		}
 		b.mu.Unlock()
 		return
 	}
 	list = slices.DeleteFunc(list, func(g superviseSignal) bool {
-		return signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now)
+		return signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now, digestPolicy.Enabled)
 	})
 	if len(list) == 0 {
 		s.scheduleDigestLocked(now)
@@ -173,11 +208,21 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 			s.logf("supervise: what waited %s goes to the conversations that dispatched it", now.Sub(away).Round(time.Second))
 		}
 	}
+	activeReviews = s.activeAutoReviewDeadlines(time.Now().UTC(), reviewFallback)
 	b.mu.Lock()
 	list = list[:0]
 	held := map[string]superviseSignal{}
 	for id, g := range b.pending { // as they are now: one may have come or gone meanwhile
-		if waits[id] || signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now) {
+		if g.Kind == sigReport && g.Report == upReportDone && !hasPendingTurnSignalLocked(b.pending, g.Todo) {
+			if until, active := activeReviews[g.Todo]; active {
+				if g.NotBefore.Before(until) {
+					g.NotBefore = until
+				}
+				held[id] = g
+				continue
+			}
+		}
+		if waits[id] || signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now, digestPolicy.Enabled) {
 			held[id] = g
 			continue
 		}
@@ -325,7 +370,11 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		}
 	}
 	if gating {
-		order = s.gateDigestBatches(order, groups, now, batch, cooldown)
+		if digestPolicy.Enabled {
+			order = s.gateDigestBatchesForPolicy(ctx, order, groups, now, digestPolicy, cooldown)
+		} else {
+			order = s.gateDigestBatchesLegacy(order, groups, now, batch, cooldown)
+		}
 		b.mu.Lock()
 		s.scheduleDigestLocked(now)
 		b.mu.Unlock()
@@ -349,10 +398,10 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				routine = append(routine, g)
 				continue
 			}
-			sent = s.deliverDigest(digestCtx, here, to, []superviseSignal{g}, web, now, prev) || sent
+			sent = s.deliverDigest(digestCtx, here, to, []superviseSignal{g}, web, now, prev, digestPolicy) || sent
 		}
 		if len(routine) > 0 {
-			sent = s.deliverDigest(digestCtx, here, to, routine, web, now, prev) || sent
+			sent = s.deliverDigest(digestCtx, here, to, routine, web, now, prev, digestPolicy) || sent
 		}
 		if sent {
 			delivered = true
@@ -463,7 +512,12 @@ func (s *Service) dispatcherOf(id string, there func(string) bool) string {
 // deliverDigest puts the signals list into conversation to (the main conversation, a leader or the background
 // supervisor) as one supervision message; now is when sendDigest marked it as the last message and prev the last
 // message before. True when it went in or was queued.
-func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, list []superviseSignal, web string, now, prev time.Time) bool {
+func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, list []superviseSignal, web string, now, prev time.Time,
+	policies ...supervisionDigestPolicy) bool {
+	digestPolicy := s.supervisionDigestPolicy(ctx)
+	if len(policies) > 0 {
+		digestPolicy = policies[0]
+	}
 	// Retrying or replacing a signal must not only observe the recipient's queue as a blocker. Advance existing
 	// input at an idle boundary even if this digest returns early for revalidation, without waiting on the sweep.
 	if s.queuedFor(to) > 0 {
@@ -614,6 +668,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.topicFollowupsTold(ctx, holds)
 		s.turnsTold(ctx, holds) // and how a turn ended: kept went, the rest of them was said the same within the window
 		s.finishFailedStartBatches(ctx, to, kept, settled, now)
+		s.noteDigestRoutineTodos(to, delivered, now, digestPolicy)
 	}()
 	if !s.supervisePendingDurably(kept) {
 		// A daily parked summary is derived from the durable parking ledger, so reconstruction can present its next day
@@ -877,7 +932,7 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 
 // mergeTwoSignals merges a newer signal g over an older signal cur with the same id().
 func mergeTwoSignals(cur, g superviseSignal) superviseSignal {
-	if g.Kind == sigReport && cur.Key != g.Key {
+	if g.Kind == sigReport {
 		g = joinReports(cur, g)
 	}
 	if g.Kind == sigInbox && cur.Key != g.Key {
@@ -892,6 +947,10 @@ func mergeTwoSignals(cur, g superviseSignal) superviseSignal {
 		g.Recipient = cur.Recipient
 	}
 	g = preserveIdleHandoff(cur, g)
+	g.P0 = g.P0 || cur.P0
+	if g.digestUrgency == "" {
+		g.digestUrgency = cur.digestUrgency
+	}
 	if g.DriftCheck == "" && cur.DriftCheck != "" && g.Key == cur.Key {
 		g.DriftCheck = cur.DriftCheck
 		g.DriftCheckRound = cur.DriftCheckRound
@@ -1137,6 +1196,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return prompts.SuperviseEntry{}, false
 	}
 	st := v.state(t)
+	if park := v.parking(); g.Kind == sigReport && park != nil && supervisequeue.StaleParkedReport(
+		g.Key, g.LatestReportAt, park.At, g.Report == upReportQuestion || g.DeliveryAssociationPR != "",
+		v.Progress != nil && v.Progress.At.After(park.At)) {
+		return prompts.SuperviseEntry{}, false
+	}
 	var replyAsk acceptAsk
 	var draft *TodoPRStatus
 	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
@@ -1235,6 +1299,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if len(v.Reviews) > 0 {
 			if o := v.Reviews[len(v.Reviews)-1].WatchObservation; o != nil {
 				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.failureMessage(), o.Result.Summary)
+			} else if e := v.Reviews[len(v.Reviews)-1].Evidence; g.Detail == "" && e != nil && e.WakeOn != nil && e.WakeOn.Woke != nil {
+				g.Detail = schedule.ParkWakeDetail(e.WakeOn)
 			}
 		}
 		if detail := v.parkDeploymentDetail(); detail != "" {
@@ -1303,6 +1369,13 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // the quiet stretch ended while the alert waited for delivery
 		}
 	case sigIdle, sigUnjudged, sigStalled:
+		if g.supervisorFollowUp() {
+			for _, review := range v.Reviews {
+				if !review.At.Before(g.At) {
+					return prompts.SuperviseEntry{}, false
+				}
+			}
+		}
 		if g.reportedBlock() {
 			if b := t.currentRuntimeBlock(); b == nil || b.key() != g.Key {
 				return prompts.SuperviseEntry{}, false

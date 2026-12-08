@@ -156,8 +156,8 @@ internal fun AssistantStreamingSurface(surface: StreamingSurface, modifier: Modi
 /** A card's plain words, where it cannot be drawn (still coming in, broken, or one this app refuses). */
 @Composable
 internal fun AssistantFallback(text: String?, modifier: Modifier = Modifier) {
-    JGroupItem(GroupPosition.Single, modifier) {
-        Text(text ?: stringResource(R.string.settings_card_placeholder), Modifier.fillMaxWidth().padding(horizontal = rowPadding, vertical = Tokens.Space.m),
+    JGroupItem(GroupPosition.Single, modifier, separate = true) {
+        Text(text ?: stringResource(R.string.settings_card_placeholder), Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.m),
             style = PersonaTheme.type.body, color = PersonaTheme.palette.ink2)
     }
 }
@@ -253,9 +253,9 @@ private fun CompactVisualCardSummary(
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    JGroupItem(GroupPosition.Single, modifier) {
+    JGroupItem(GroupPosition.Single, modifier, separate = true) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = rowPadding, vertical = Tokens.Space.m),
+            Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.m),
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
         ) {
             if (!title.isNullOrBlank()) {
@@ -341,7 +341,7 @@ private fun AssistantViewCardBody(
     }
     val initial = remember(resolvedPage) { ExtensionViewText.fields(resolvedPage) + card.searchValues(resolvedPage) }
     val values = initial + edits.filterKeys { it in initial }
-    val state = ExtensionViewState(view = presented, values = values, acting = sending.takeIf { busy })
+    val state = ExtensionViewState(view = presented, values = values, acting = sending.takeIf { busy }, visibilityModel = localModel)
 
     fun openInAppUri(targetUrl: String) {
         // Assistant card links always open inside the app (ChatLinkHost / shell navigation), never the external browser.

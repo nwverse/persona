@@ -4,11 +4,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+const maxAskTodoBodyBytes = 800
 
 var (
 	contextLeadRe  = lazyre.New(`^<` + compat.ContextPattern() + `\b`)
@@ -52,11 +56,23 @@ func AskTodoNotes(l i18n.Lang, loc *time.Location, ix proto.Interaction) string 
 	var b strings.Builder
 	b.WriteString(i18n.T(l, "assistant-ask_todo.notes_asked", i18n.Args{"conversation": ix.SessionTitle,
 		"when": ix.CreatedAt.In(loc).Format("01-02 15:04")}))
+	if fallback := wire.ContextViewFallback(ix.ContextView); fallback != "" {
+		b.WriteString("\n\n")
+		b.WriteString(fallback)
+	}
 	for _, q := range ix.Questions {
 		b.WriteString("\n\n")
 		if len(ix.Questions) > 1 {
 			b.WriteString(i18n.T(l, "assistant-ask_todo.notes_question", i18n.Args{"question": strings.TrimSpace(q.Question)}))
 			b.WriteString("\n")
+		}
+		body := strings.TrimSpace(q.Body)
+		if q.BodyFormat == "markdown" {
+			body = textfmt.PlainDisplayMarkdown(body)
+		}
+		if body != "" {
+			b.WriteString(textfmt.ClipBytes(body, maxAskTodoBodyBytes))
+			b.WriteString("\n\n")
 		}
 		key := "assistant-ask_todo.notes_options"
 		if q.MultiSelect {

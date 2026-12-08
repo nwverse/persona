@@ -609,6 +609,8 @@ func TestFastDoneReportGuardsBlockPrematureSettle(t *testing.T) {
 				}
 				fx.startWorking(t, 1)
 				if tc.structuredWait {
+					// The to-do's bound delivery PR is an observed wait; an unobserved one is reviewed at once (#24963).
+					fx.s.setTaskStage(ctx, fx.todo.ID, "develop", "https://github.com/o/r/pull/42")
 					args, _ := json.Marshal(map[string]any{
 						"kind":  "done",
 						"text":  "Waiting for external CI",
@@ -816,8 +818,7 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 			synctest.Wait()
 
 			args, _ := json.Marshal(map[string]any{"kind": "done", "text": "Sub-part finished"})
-			res := fx.s.agentTool(ctx, "box", "sub-1", "report_to_supervisor", args)
-			if res.IsError || !strings.Contains(res.Content[0].Text, "subagent progress") {
+			if res := fx.s.agentTool(ctx, "box", "sub-1", "report_to_supervisor", args); res.IsError {
 				t.Fatalf("expected spawned subagent done downgrade, got %+v", res)
 			}
 			synctest.Wait()

@@ -92,22 +92,6 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
 }
 
-/* Under a conversation's pinned card (#23000, views/chat/PinnedCard.tsx) the conversation shows nothing drawn in part
-   at its top: while it scrolls its top edge fades over CONVERSATION_FADE, clear for its first 8 px; once it rests,
-   PinnedCard.tsx hides what crosses the edge down to the gap under it (`--pinned-cover`, `--pinned-fade` 0). */
-:has(> [data-pinned-card]) [data-chat-scroll] {
-  -webkit-mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
-  mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
-}
-
-/* The open pinned card's own scroll rests at its start, a section's or a row's, never with a line cut under its count
-   row, once a hand scrolls it; PinnedCard.tsx leaves blank room under its end so the last stop shows the end
-   (`endRoom`). */
-[data-pinned-scroll] { scroll-snap-type: y mandatory; }
-[data-pinned-scroll] > div,
-[data-pinned-scroll] section,
-[data-pinned-scroll] [data-pinned-break] { scroll-snap-align: start; }
-
 /* An open Assistant tray and the composer share at most half the visible viewport. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
 [data-chat-dock]:has([data-verify-drawer-preview]) { max-height: var(--assistant-dock-verify-preview-max); }
@@ -214,6 +198,9 @@
   --switch-on: #34c759;
   --switch-off: #78788033;
   --shadow-knob: 0 2px 4px #00000026, 0 1px 1px #0000000f;
+  /* A ring inside an entry that is new and waits for the owner's look (the task tray's Summary, #24076): the AI's purple,
+     which turns with the theme, so one value serves light and dark. */
+  --shadow-ring-new: inset 0 0 0 1.5px var(--hue-purple);
 }
 
 [data-terminal-scheme="dark"], .dark {
@@ -362,6 +349,7 @@
   --shadow-overlay: var(--shadow-overlay);
   --shadow-nav-preview: var(--shadow-nav-preview);
   --shadow-inset-field: var(--shadow-inset-field);
+  --shadow-ring-new: var(--shadow-ring-new);
 
   --radius-chip: 6px;
   --radius-control: 8px;
@@ -396,7 +384,8 @@ body {
 @keyframes fade-in{0%{opacity:0}to{opacity:1}}
 @keyframes eq-bounce{0%,to{transform:scaleY(.35)}50%{transform:scaleY(1)}}
 @keyframes stream-in{0%{opacity:0;filter:blur(4px)}to{opacity:1;filter:blur()}}
-@keyframes pop-in{0%{opacity:0;transform:translateY(-2px) scale(.96)}to{opacity:1;transform:none}}
+/* --pop-dy: the 2 px it comes in from, toward what opened it; a menu above its button comes up (ui/atoms.tsx MenuPanel) */
+@keyframes pop-in{0%{opacity:0;transform:translateY(var(--pop-dy,-2px)) scale(.96)}to{opacity:1;transform:none}}
 /* Spinners turn 100 times per cycle (lib/busy-motion.ts SPIN_TURNS): a looping CSS animation sends React's root listener an
    animationiteration event, and the page a style recalc, every cycle; at 100 turns that is once a minute or so, not every
    turn. --busy-cycles tells the reduced-motion rule below how many turns one cycle is. */
@@ -625,9 +614,17 @@ body {
 /* Sidebar rows (#1647): a minimum height and a fixed line, not the text's own height, so a row is as tall in every
    language and script. 32px is the desktop sidebar row (macOS medium 28 + the web's larger 13px text); fingers get 44
    (touch-hit / min-h-11). */
-:root { --sidebar-row: 32px; --sidebar-row-pad: 4px; --sidebar-indent: 12px; }
+:root { --sidebar-row: 32px; --sidebar-row-pad: 4px; --sidebar-indent: 12px; --sidebar-branch-chevron: 9px; --sidebar-branch-gap: --spacing(1.5); }
 @utility sidebar-indent { padding-inline-start: var(--sidebar-indent); }
+/* Align non-branch rows inside an expanded direction body with TreeBranch's icon (pl-2 + 9px chevron + gap-1.5 = 23px). */
+@utility sidebar-branch-start { padding-inline-start: calc(--spacing(2) + var(--sidebar-branch-chevron) + var(--sidebar-branch-gap)); }
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
+:root { --sidebar-inline-menu-size: --spacing(5); }
+@media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
+/* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present. */
+.sidebar-direction:has(> [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
+.sidebar-direction:has(> [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
+@utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -747,14 +744,36 @@ button:disabled { cursor: default; }
 .prose-j ul, .prose-j ol { margin: .5em 0; padding-left: 1.35em; }
 .prose-j ul { list-style: disc; } .prose-j ol { list-style: decimal; }
 .prose-j li { margin: .2em 0; } .prose-j li::marker { color: var(--ink-3); }
-/* Detected paths in user bubbles share the reply link style. Both stay inline so text can wrap. */
+/* File links follow the text flow in prose, tables and user bubbles. */
 .prose-j a, .path-link { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
-.prose-j a:hover, .path-link:hover { text-decoration-color: currentColor; }
+a.path-link { text-decoration-color: transparent; }
+.prose-j a:hover, a.path-link:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
+.bg-user-bubble a.path-link { color: color-mix(in srgb, var(--accent-ink) 75%, var(--ink)); }
+.path-link-start { white-space: nowrap; }
+.path-link-glyph { display: inline-block; width: 1em; height: 1em; margin-inline-end: .18em; vertical-align: -.15em; opacity: .85; }
 .prose-j strong { font-weight: 600; }
-/* A quote as Telegram draws it (#2984, ui/ReplyBlocks.tsx ReplyQuote): the accent bar on a faint accent card, room on the right for its mark. */
+/* A quote as Telegram draws it (#2984, ui/ReplyBlocks.tsx ReplyQuote): the accent bar on a faint accent card, with its
+   right gutter clear of the copy button's focus ring and touch target. */
 .prose-j blockquote { margin: .7em 0; padding: .45em 2em .45em .85em; border-left: 3px solid var(--accent); border-radius: 6px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--ink-2); }
+.prose-j [data-reply-quote] { padding-right: max(2em, --spacing(8)); }
 .prose-j blockquote > div > :first-child { margin-top: 0; }
 .prose-j blockquote > div > :last-child { margin-bottom: 0; }
+[data-quote-copy], .quote-mark { transition: opacity 150ms; }
+[data-quote-copy] { position: absolute; opacity: 0; pointer-events: none; }
+[data-reply-quote]:hover > [data-quote-copy],
+[data-quote-copy]:is(:focus-visible, [data-copied]) { opacity: 1; pointer-events: auto; }
+[data-reply-quote]:hover > .quote-mark,
+[data-quote-copy]:is(:focus-visible, [data-copied]) + .quote-mark { opacity: 0; }
+@media (hover: none) {
+  [data-quote-copy] { opacity: 1; pointer-events: auto; }
+  .quote-mark { opacity: 0; }
+}
+@media (pointer: coarse) {
+  .prose-j [data-reply-quote] { padding-right: max(2em, --spacing(11)); }
+}
+[data-export-sheet] .prose-j [data-reply-quote] { padding-right: 2em; }
+[data-export-sheet] [data-quote-copy] { display: none; }
+[data-export-sheet] [data-reply-quote] > .quote-mark { opacity: 1; }
 .prose-j hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
 /* Inline code's face (#9477): the system's monospaced one, then the body's CJK faces before the generic one, which would
    draw Chinese in a serif (NSimSun on Windows; Linux falls back to Noto CJK on its own). The monospaced faces come first:
@@ -764,8 +783,22 @@ button:disabled { cursor: default; }
 .prose-j pre { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; line-height: 1.6; }
 .prose-j pre code { font-family: var(--font-mono); font-size: inherit; }
 /* A code block with its title bar (#2984, CodeBar): the box is the wrap's, the pre sits in it. */
-.prose-j .code-block { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); overflow: hidden; }
+.prose-j .code-block { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); overflow: clip; }
 .prose-j .code-block > pre { margin: 0; background: none; border-radius: 0; box-shadow: none; }
+/* Its head (the bar, and Put in terminal's notice under it) stays at the top of the area that scrolls while a long block
+   passes under it, and leaves with the block's bottom edge (#25133). The block clips rather than hides its overflow: a box
+   that hides it is a scroll box, the one a sticky child would stick to. The head is filled with the block's own color, so
+   no code shows through it and the bar's tint reads as before. A scroll area with a sticky header of its own sets
+   --sticky-top to that header's height, so the head stops under the header instead of going behind it. */
+.prose-j .code-block > [data-code-head] { position: sticky; top: var(--sticky-top, 0px); z-index: 1; background: inherit; }
+/* An exported image cuts a chat into pages with boxes that hide their overflow (views/chat/ExportImage.tsx), each a scroll
+   box: a block running on from the page before would draw its head again over the code at the top of the next page. */
+[data-export-sheet] .prose-j .code-block > [data-code-head] { position: static; }
+/* The hand-written code views that bypass the shared CodeBlock (#25169): the Mermaid source strip, the extension
+   CodeView title/tool head and the Inbox history Raw row pin their own bar with the same contract. The bar supplies
+   its own opaque background (the CodeBlock head inherits the block's), and --sticky-top offsets a scroll area's own
+   sticky header exactly as for [data-code-head]. */
+.code-sticky-head { position: sticky; top: var(--sticky-top, 0px); z-index: 2; }
 /* Inline code (#2984, #9477): no background, border or padding; 0.94 em, where the monospaced letters sit as large as the
    words beside them. In a link (a path that opens, a written link) it is the link's color. A little room where it meets a
    CJK letter, none beside a space or CJK punctuation (ReplyBlocks.tsx rehypeLinkedCode marks the sides). A click copies it:
@@ -811,6 +844,22 @@ button:disabled { cursor: default; }
 .prose-compact :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; line-height: inherit; letter-spacing: 0; color: inherit; }
 .prose-compact li { margin: 0; }
 .prose-compact hr { margin: .4em 0; }
+
+[data-question-body] { --question-body-limit: 220px; }
+/* The dock shares its height with the composer, card controls and choices. Leave room for them first. */
+[data-chat-dock] [data-question-body] {
+  --question-body-limit: clamp(3lh, calc(var(--dock-max) - 22rem), 220px);
+}
+.question-body-preview { max-height: var(--question-body-limit); }
+.question-body-limit { position: absolute; bottom: 0; visibility: hidden; height: var(--question-body-limit); }
+.question-body-preview[data-folded] { mask-image: linear-gradient(to bottom, black 85%, transparent); }
+.question-body-preview .prose-j > :first-child { margin-top: 0; }
+.question-body-preview .prose-j > :last-child { margin-bottom: 0; }
+.question-body-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: clip; }
+@media (prefers-reduced-motion: no-preference) {
+  .question-body-preview { transition: max-height var(--sidebar-fold-close) var(--sidebar-fold-close-ease); }
+  .question-body-preview:not([data-folded]) { transition-duration: var(--sidebar-fold-open); transition-timing-function: var(--sidebar-fold-open-ease); }
+}
 /* An assistant's card in a reply (ui/AssistantCard.tsx) is drawn like an extension's page: the reply's prose rules stop at it and
    its components keep their own classes (revert-layer: back to the utilities), except inside a markdown item, prose again. */
 .prose-j .card-ui :is(p, h1, h2, h3, h4, h5, ul, ol, li, a, code, pre, table, thead, tbody, tr, th, td, img):not(.card-ui .prose-j *) { all: revert-layer; }
@@ -1077,8 +1126,6 @@ select:not([multiple], [size], .appearance-none) {
 /* ── Opt-in Frosted Glass surface style (Settings › Advanced › Appearance, #16607, #16776, #17012) ───────── */
 :root[data-surface-style="liquid-glass"] {
   --glass-t: 0.75;
-  --glass-blur: calc(6px + var(--glass-t) * 20px);
-  --glass-sat: calc(105% + var(--glass-t) * 35%);
   --glass-main-border: rgba(15, 23, 42, 0.08);
   --glass-main-shadow: 0 2px 12px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.03);
   --glass-sidebar-shadow: 0 1px 1px rgba(255, 255, 255, calc(var(--glass-t) * 0.42));
@@ -1091,30 +1138,30 @@ select:not([multiple], [size], .appearance-none) {
 :root.dark[data-surface-style="liquid-glass"] {
   --canvas: color-mix(in srgb, var(--tone-canvas, #0b0b0c) calc(max(var(--glass-floor, 0), 1 - var(--glass-t) * 0.62) * 100%), transparent);
   --page: color-mix(in srgb, var(--tone-page, #111113) calc(100% - var(--glass-t) * 6%), transparent);
+  --glass-backdrop-base: linear-gradient(135deg, #0b1120 0%, #141c2f 55%, #0e1526 100%);
   --glass-main-border: rgba(255, 255, 255, 0.065);
   --glass-main-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
   --glass-sidebar-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--glass-t) * 0.48));
 }
-:root[data-surface-style="liquid-glass"][data-desktop-glass="1"],
-:root[data-surface-style="liquid-glass"][data-desktop-glass="1"] body {
+:root[data-surface-style="liquid-glass"][data-desktop-glass="1"] {
   background: transparent;
 }
-/* Over native NSVisualEffectView, disable Chromium CSS backdrop-filter across the document (main, split panel <aside>, portals, and arbitrary utilities) to prevent vibrancy alpha-clearing ghosting and double-compositing focus flashes (electron#39529). */
+:root[data-surface-style="liquid-glass"] body {
+  background: var(--glass-backdrop, transparent);
+}
+/* Over native NSVisualEffectView, disable Chromium backdrop utilities (including portals) to prevent vibrancy
+   alpha-clearing ghosting and double-compositing focus flashes (electron#39529). */
 :root[data-surface-style="liquid-glass"][data-desktop-glass="1"] [class*="backdrop-"] {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) body {
-  background:
-    radial-gradient(circle at 16% 18%, rgba(56, 189, 248, 0.24), transparent 45%),
-    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.20), transparent 46%),
-    linear-gradient(135deg, #e5eaf4 0%, #edf1f8 55%, #e2e8f4 100%);
-}
-:root.dark[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) body {
-  background:
-    radial-gradient(circle at 16% 18%, rgba(56, 189, 248, 0.22), transparent 45%),
-    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.20), transparent 46%),
-    linear-gradient(135deg, #0b1120 0%, #141c2f 55%, #0e1526 100%);
+/* Browser and PWA panes tint this softly graded, static backdrop via --canvas and --page. Full-pane filters would
+   resample it while the app animates (#24677). */
+:root[data-surface-style="liquid-glass"]:where(:not([data-desktop-glass="1"])) {
+  --glass-backdrop:
+    radial-gradient(circle at 16% 18%, rgba(56, 189, 248, 0.23), transparent 50%),
+    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.20), transparent 52%),
+    var(--glass-backdrop-base, linear-gradient(135deg, #e5eaf4 0%, #edf1f8 55%, #e2e8f4 100%));
 }
 :root[data-surface-style="liquid-glass"] [data-app-shell] :is([data-sidebar-root], [data-sidebar-rail], [data-sidebar-sticky]) {
   background: transparent;
@@ -1191,14 +1238,17 @@ select:not([multiple], [size], .appearance-none) {
 :root[data-surface-style="liquid-glass"] .sidebar-group-heading[data-edge]::after {
   display: none;
 }
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] {
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-}
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] > main,
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] > aside {
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+@media (prefers-reduced-transparency: no-preference) {
+  /* Keep the shell and pane stacking order for drawers and portals. The fixed image composer must escape it. */
+  :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"], [data-composer-stage="1"]) :is([data-app-shell], [data-app-shell] > :is(main, aside)) {
+    isolation: isolate;
+  }
+  @media (width < 64rem) {
+    /* Show the tint on the single-column chat. The drawer still has the denser page backing. */
+    :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] {
+      background: color-mix(in srgb, var(--page) 65%, var(--canvas));
+    }
+  }
 }
 :root[data-surface-style="liquid-glass"] [data-app-shell] > main,
 :root[data-surface-style="liquid-glass"] [data-app-shell] > aside {
@@ -1222,8 +1272,8 @@ select:not([multiple], [size], .appearance-none) {
   -webkit-clip-path: none !important;
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root[data-surface-style="liquid-glass"]:not(.dark),
-  :root[data-surface-style="liquid-glass"]:not(.dark)[data-desktop-glass="1"] {
+  :root[data-surface-style="liquid-glass"] { --glass-backdrop: var(--page); }
+  :root[data-surface-style="liquid-glass"]:not(.dark) {
     background: var(--tone-canvas, #f1f1f4);
     --canvas: var(--tone-canvas, #f1f1f4);
     --page: var(--tone-page, #f7f7f9);
@@ -1231,29 +1281,13 @@ select:not([multiple], [size], .appearance-none) {
     --glass-main-shadow: none;
     --glass-sidebar-shadow: none;
   }
-  :root.dark[data-surface-style="liquid-glass"],
-  :root.dark[data-surface-style="liquid-glass"][data-desktop-glass="1"] {
+  :root.dark[data-surface-style="liquid-glass"] {
     background: var(--tone-canvas, #0b0b0c);
     --canvas: var(--tone-canvas, #0b0b0c);
     --page: var(--tone-page, #111113);
     --glass-main-border: var(--line);
     --glass-main-shadow: none;
     --glass-sidebar-shadow: none;
-  }
-  :root[data-surface-style="liquid-glass"] body,
-  :root[data-surface-style="liquid-glass"][data-desktop-glass="1"] body,
-  :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) body,
-  :root.dark[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) body {
-    background: var(--page);
-  }
-  :root[data-surface-style="liquid-glass"] [data-app-shell],
-  :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell],
-  :root[data-surface-style="liquid-glass"] [data-app-shell] > main,
-  :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] > main,
-  :root[data-surface-style="liquid-glass"] [data-app-shell] > aside,
-  :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] > aside {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
   }
   :root[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"][data-mac-chrome="windowed"]) > main,
   :root.dark[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"][data-mac-chrome="windowed"]) > main {
@@ -1270,6 +1304,9 @@ select:not([multiple], [size], .appearance-none) {
 
 /* The phone's tab bar (views/PhoneTabBar.tsx) gives its room to the composer while the keyboard is up (lib/viewport.ts). */
 :root[data-kb] [data-phone-tabs] { display: none; }
+/* The Terminal page's bar on a touch screen (views/terminal/ShellPage.tsx: computer, tabs, "+") does the same. On a
+   phone on its side (lib/viewport.ts SHORT) the page draws no bar: the three are in its header. */
+:root[data-kb] [data-shell-bar] { display: none; }
 
 /* The recording indicator respects the system motion preference. */
 

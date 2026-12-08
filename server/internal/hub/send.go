@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -317,6 +318,9 @@ var reservedSendFields = []string{
 	"owner_subject",
 	"owner_approval_handled",
 	"launcher_note",
+	"todo_creation_id",
+	"share_mode",
+	"share_delegation",
 }
 
 // stripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
@@ -439,14 +443,47 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	assistantConv := false
 	var asSent map[string]any // the app's message as it came, kept when it cannot go in (keepUndelivered)
 	note := ""                // the main chat runs on another launcher than configured (#4659): told in a delivered send's answer
+	shareTurnDelivered := false
 	if !terminal && (h.isMainOn(m.cfg.ID, sid) || known && (s.Assistant || m.isAssistant(s))) {
 		assistantConv = true
 		// One of the assistant's conversations: it says what the message runs on (and, the first one to a new main
 		// conversation started empty, what the old one left before it).
 		asked, _ := p["model"].(string)
 		asSent = keepableMessage(p)
+		sendCtx := r.Context()
+		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
+			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
+				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
+				if delStore := h.shareDelegationStore(); delStore != nil {
+					shareTurnTok := rand.Text() + rand.Text()
+					if putErr := delStore.PutShareDelegationTurn(sendCtx, shareTurnTok, db.ShareDelegationTurn{
+						ManagerID:           h.sessionOwner(m.cfg.ID, sid),
+						ConversationMachine: m.cfg.ID,
+						ConversationSession: sid,
+						ClientMsgID:         clientMsgID,
+						Issuer:              caller.Issuer,
+						CredentialID:        string(caller.CredentialID),
+						OwnerSubject:        caller.OwnerSubject,
+						BindingRevision:     caller.BindingRevision,
+						AdmissionID:         string(caller.AdmissionID),
+						MaxClaims:           shareDelegationMaxClaims,
+						ExpiresAt:           time.Now().UTC().Add(shareDelegationTurnTTL),
+					}); putErr == nil {
+						tokToRevoke := shareTurnTok
+						defer func() {
+							if !shareTurnDelivered {
+								revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
+								defer revCancel()
+								_ = delStore.RevokeShareDelegationTurn(revCtx, tokToRevoke)
+							}
+						}()
+						sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
+					}
+				}
+			}
+		}
 		var err error
-		if note, err = h.assistantSend(r.Context(), m, sid, p); err != nil {
+		if note, err = h.assistantSend(sendCtx, m, sid, p); err != nil {
 			// Older owner messages to it are kept undelivered: this one is kept behind them, never sent first.
 			if id, _ := asSent["client_msg_id"].(string); !strict && id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
 				if status, body, ok := h.keepUndelivered(r.Context(), m, sid, asSent, assistantwire.CodeUndeliveredAhead, ""); ok {
@@ -602,9 +639,15 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			if outcome == sendUnknown {
 				keepCode = assistantwire.CodeDeliveryUnknown
 			}
-			if status, body, ok := h.keepUndelivered(context.WithoutCancel(ctx), m, sid, asSent, keepCode, apierr.Reason(f.body)); ok {
+			if status, body, ok := h.keepUndeliveredWithBody(context.WithoutCancel(ctx), m, sid, asSent, keepCode, apierr.Reason(f.body), f.body); ok {
 				f.status, f.body, outcome = status, body, sendLater
 			}
+		} else if f.status == http.StatusConflict && apierr.IsNodeBusyRefusal(keepCode) {
+			// A busy or compacting refusal goes back to the app as an error: say why it was not kept (#25317).
+			h.logf("send to %s/%s: %s refusal not kept (strict=%v assistant=%v message=%v)", m.cfg.ID, sid, keepCode, strict, assistantConv, asSent != nil)
+		}
+		if f.status == http.StatusOK && outcome == sendDelivered {
+			shareTurnDelivered = true
 		}
 		if h.store != nil {
 			commit := context.WithoutCancel(ctx)
@@ -884,11 +927,34 @@ func keepableMessage(p map[string]any) map[string]any {
 	return out
 }
 
+func parseBackgroundTasksBlocker(body []byte) (proto.UndeliveredBlocker, []proto.BlockingBackgroundTask, int) {
+	if len(body) == 0 {
+		return "", nil, 0
+	}
+	var detail struct {
+		Reason               assistantwire.BusyReason       `json:"reason"`
+		BackgroundTasks      []proto.BlockingBackgroundTask `json:"background_tasks"`
+		BackgroundTasksCount int                            `json:"background_tasks_count"`
+	}
+	if json.Unmarshal(body, &detail) != nil || detail.Reason != assistantwire.BusyReasonBackgroundTasks {
+		return "", nil, 0
+	}
+	count := detail.BackgroundTasksCount
+	if count < len(detail.BackgroundTasks) {
+		count = len(detail.BackgroundTasks)
+	}
+	return proto.UndeliveredBlockerBackgroundTasks, detail.BackgroundTasks, count
+}
+
 // keepUndelivered hands the owner's message to conversation sid that could not go in to the conversation's manager,
 // which keeps it and sends it again by itself (assistant.keep_undelivered, #10194), and makes the app's answer: 202
 // {"delivered":"later","undelivered":{…}}. False when the manager did not keep it (away, an older one, refused): the
 // app then gets the failure as before.
 func (h *Hub) keepUndelivered(ctx context.Context, m *Machine, sid string, msg map[string]any, code, why string) (int, []byte, bool) {
+	return h.keepUndeliveredWithBody(ctx, m, sid, msg, code, why, nil)
+}
+
+func (h *Hub) keepUndeliveredWithBody(ctx context.Context, m *Machine, sid string, msg map[string]any, code, why string, errBody []byte) (int, []byte, bool) {
 	kctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	tried := time.Time{}
@@ -900,9 +966,16 @@ func (h *Hub) keepUndelivered(ctx context.Context, m *Machine, sid string, msg m
 	if p.Role == roleFull || p.Role == roleAnswer {
 		credential = p.ID
 	}
+	var blocker proto.UndeliveredBlocker
+	var bgTasks []proto.BlockingBackgroundTask
+	var bgCount int
+	if code == assistantwire.CodeConversationBusy {
+		blocker, bgTasks, bgCount = parseBackgroundTasksBlocker(errBody)
+	}
 	res, err := callAssistant(kctx, h.asstOf(h.sessionOwner(m.cfg.ID, sid)), assistantwire.KeepUndeliveredMethod, assistantwire.KeepUndeliveredParams{
 		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why, TriedAt: tried,
 		CredentialID: credential, OriginDeviceID: wireids.DeviceID(originDeviceID(ctx)),
+		Blocker: blocker, BackgroundTasks: bgTasks, BackgroundTasksCount: bgCount,
 	})
 	if err != nil || res.Undelivered == nil {
 		h.logf("send to %s/%s: not kept for later: %v", m.cfg.ID, sid, err)

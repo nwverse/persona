@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type Hub struct {
@@ -118,6 +120,7 @@ type Hub struct {
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
+	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
 
 	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
 	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
@@ -155,13 +158,17 @@ type Hub struct {
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
-	deltas     map[[2]string]string
-	ttft       hubTTFTTracker
-	phoneTools map[string]db.PhoneToolRegistration
-	clientOS   map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
-	calls      map[string]chan proto.ToolResult
-	wokeAt     map[string]time.Time // device -> last silent push to wake it for a tool call
-	live       *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
+	deltas              map[[2]string]string
+	ttft                hubTTFTTracker
+	phoneTools          map[string]db.PhoneToolRegistration
+	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
+	calls               map[string]chan proto.ToolResult
+	deviceRelayCalls    map[string]*deviceRelayPending
+	deviceRelaySeen     map[wireids.DeviceID]bool
+	deviceRelayByExt    map[string]int
+	deviceRelayByDevice map[wireids.DeviceID]int
+	wokeAt              map[string]time.Time // device -> last silent push to wake it for a tool call
+	live                *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
 	// primaryPhone: the device the owner chose to take phone calls first (phone_primary.go); the zero value is
 	// Automatic. Under mu; primaryPhoneMu keeps one choice written at a time.
 	primaryPhone   phonePrimary
@@ -198,22 +205,25 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret       secretState   // secretkey.go
-	devtok       devTokens     // device token lookups (devicetokens.go)
-	readonlyMu   sync.Mutex    // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks    viewLinkStore // short-lived read-only view link tokens (view_links.go)
-	shareIngress shareIngress  // anonymous admission limits; no sharing business state
-	public       publicState   // TLS identity, listener and advertised addresses (public.go)
-	sends        sendLog       // messages being / just sent, by client_msg_id (send.go)
-	fresh        freshStarts   // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret          secretState           // secretkey.go
+	devtok          devTokens             // device token lookups (devicetokens.go)
+	readonlyMu      sync.Mutex            // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks       viewLinkStore         // short-lived read-only view link tokens (view_links.go)
+	shareIngress    shareIngress          // anonymous admission limits; no sharing business state
+	artifacts       artifactsRuntimeState // published static pages runtime state (artifacts_*.go)
+	shareTurnProofs turnStartProofBook    // short-lived one-time start proofs for delegated sharing claims
+	public          publicState           // TLS identity, listener and advertised addresses (public.go)
+	sends           sendLog               // messages being / just sent, by client_msg_id (send.go)
+	fresh           freshStarts           // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
 
 	apiMux *http.ServeMux // the API's routes: the one a request goes to decides what an extension's token may do
 
-	mesh  meshState // the other hubs of the mesh group (mesh.go)
-	fleet fleet     // guards machines and byID (machines.go)
+	mesh   meshState       // the other hubs of the mesh group (mesh.go)
+	tunnel linkTunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
+	fleet  fleet           // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads historyReads
@@ -244,6 +254,7 @@ type Store interface {
 	BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error)
 	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
 	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
+	SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error)
 	RecoverClientOps(ctx context.Context) error
 	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
@@ -343,6 +354,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
 		return err // before anything starts that could reach past the private network
 	}
+	if err := cfg.checkArtifacts(); err != nil {
+		return err
+	}
 	h.upd = newUpdater(h)
 	h.upd.controlledBoot = controlled
 	h.upd.requestCutoverStop = requestStop
@@ -356,7 +370,14 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 			return err
 		}
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())))
+	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
+	const hubControlConns = 2
+	database, err := db.Open(
+		ctx, cfg.DatabaseURL, db.HubSet,
+		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
+		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithLogf(h.logf),
+	)
 	if err != nil {
 		return err
 	}
@@ -415,6 +436,8 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
+	h.loadArtifactPause(ctx)
+	go h.artifactsMaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
 	h.loadMachineTrust(ctx) // before the manager connects them and the assistant asks (machine_trust.go)
@@ -670,6 +693,44 @@ func (h *Hub) callPhone(ctx context.Context, name string, args json.RawMessage) 
 
 // callPhoneWithWait is callPhone with the ephemeral reporter for an opted-in MCP call; nil keeps the old behavior.
 func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind)) proto.ToolResult {
+	return h.callPhoneWithWaitAutonomous(ctx, name, args, report, false)
+}
+
+// phoneToolAutonomousEligible is the hub's independent secondary check for autonomous phone writes.
+// OS permission sheets (phone_health_request_access), secret clipboard files (phone_clipboard_set with file),
+// and physical home-security controls (locks/doors/garage/security systems) always stay owner-confirmed.
+func phoneToolAutonomousEligible(name string, args json.RawMessage) bool {
+	if name == "phone_health_request_access" {
+		return false
+	}
+	if name == "phone_clipboard_set" {
+		var in struct {
+			File string `json:"file"`
+		}
+		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+			return false
+		}
+		return strings.TrimSpace(in.File) == ""
+	}
+	if !phoneConfirmedTools[name] {
+		return false
+	}
+	if name == "phone_home_control" {
+		var in struct {
+			Control string `json:"control"`
+		}
+		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(in.Control)) {
+		case "lock", "door", "garage_door", "security_system":
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) proto.ToolResult {
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return result
 	}
@@ -756,14 +817,19 @@ func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawM
 		delete(h.calls, id)
 		h.mu.Unlock()
 	}()
-	c.sendJSON(map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args})
+	autoEligible := autonomous && phoneToolAutonomousEligible(name, args)
+	wireCall := map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args}
+	if autoEligible {
+		wireCall["autonomous"] = true
+	}
+	c.sendJSON(wireCall)
 	wait, confirmed := phoneCallWait, phoneConfirmedTools[name]
 	if confirmed {
 		wait = phoneConfirmWait
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if confirmed && report != nil {
+	if confirmed && !autoEligible && report != nil {
 		report(proto.MCPWaitApproval)
 		defer report(proto.MCPWaitComputer)
 	}
