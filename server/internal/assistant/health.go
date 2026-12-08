@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/compat"
 	"path"
 	"slices"
@@ -465,7 +466,7 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	}
 	source := cardSecretForm
 	// Approval belongs to this exact proposal, track and decision authority, including cache hits.
-	key := outboundKey(self, tool, text, summary, space, source, string(input))
+	key := outboundonce.Key(self, tool, text, summary, space, source, string(input))
 	allowed, outcome, err = s.outbound.Confirm(ctx, key, func() (bool, string, error) {
 		l := s.lang(ctx)
 		now := time.Now().UTC()

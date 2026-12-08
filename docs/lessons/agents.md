@@ -1,5 +1,20 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Deferred notification is separate from decision visibility (#21149)
+
+A persisted owner ask can be correct while the list and badge hide it. Test the final server projection and client selector together with the no-push assertions. Keep `for_briefing` as delivery policy, not a frontend visibility filter; keep deferred urgency without putting a real owner decision into an uncounted section. Use the same original ask so answering and dismissal do not leave duplicates.
+
+## A log that ends at a prompt is not a command waiting for input (#25478)
+
+An agy background task's log keeps its last bytes after the task dies: npx's `Ok to proceed? (y)` stayed a
+command-input card long after the command was gone, because the node withdrew a card only on the two end messages it
+knew (`finished`, `was canceled`) in `messages/`. agy also ends tasks as `failed`, `was killed` or `was stopped`, records
+kills and task lists only in the transcript, and answers prompts itself with `manage_task send_input`; and an answer to
+the dead task reported "can't reach Antigravity" because no command left under the pane carried the language server's
+address. Decide such a card from every source of the task's state, the process included, and when a send finds the
+task gone, end the card and say so instead of offering a retry. When the evidence is incomplete (a process whose
+environment cannot be read), keep the card: hiding a real prompt is worse than a stale one the owner can close.
+
 ## agy keeps its own working files under the data directory it was started on (#24923)
 
 An Inbox conversation on Antigravity ended with no suggestion whenever a tool returned a lot: the model was refused
@@ -394,6 +409,13 @@ The Manager's call deadline does not travel with the Node RPC (#17773). Bound
 workspace preparation on the Node as well, so waiting for a network Git slot
 and running the command share a finite budget. Start the command timeout
 after admission to keep queue time out of that smaller budget.
+
+## A feature branch in a task worktree is not drift (#25383)
+
+Agents follow repository rules and switch to their own branch inside the task worktree before opening a PR. Checking
+`HEAD == task branch` made every such checkout `workspace_drift`, so resume refused intact work. Drift is about the
+checkout no longer holding the task: missing, detached, unborn, or back on the base / default branch. Inspection
+records the branch instead; cleanup still deletes only the task branch, so the Agent's branch keeps its commits.
 
 ## Task branch reuse is not forced worktree creation (#8357)
 
@@ -2580,3 +2602,21 @@ prompt, Orca's dispatch preamble, which also names the coordinator's Orca sessio
 a child (`is_subagent`): a child whose coordinator is gone is an orphan the Agents list leaves out, where a side
 session stayed a row with its own Unread. A fork the user branches off a worker copies the preamble too; its records
 name `forkedFrom`, which tells it apart (`server/internal/node/orcaworkers.go`).
+
+## Node tests with runners: short homes, and a teardown that stops only what a runner hosts (#24971)
+
+Once every conversation ran in a runner, the node's test fixtures had to change three ways:
+
+- **A runner's socket paths come from the test's directories.** `<id>.sock.boot` under `<data dir>/run/runners` passes
+  `sun_path` when the data directory is a `t.TempDir()` (the test's name under `TMPDIR`, which is long on macOS and
+  under the server test runner). The runner's short mirror does not help when the fixture's `HOME` is a `t.TempDir()`
+  too, and a mirror under `HOME` moves with it: node fixtures that share one data directory across a simulated restart
+  each have their own `HOME`, so the restarted node looks in another mirror. Fixture homes are `shortTempDir`, and a data
+  directory shared across restarts is short enough for the conventional layout.
+- **A test node's teardown stops runner-hosted conversations only, through their runner.** A runner outlives its node,
+  so a conversation a test leaves running keeps writing after the test, and after the test binary. A test's fake
+  assistant can carry any pid, though (one gives it the test binary's parent, `go`), and stopping it directly signalled
+  that process's group: the package run died with exit status 247 and no final line, the rest of it never ran.
+- **`t.TempDir` registers its removal at its first call.** Cleanups run last-registered first, so in a test whose first
+  `t.TempDir` came after the node fixture, the removal ran before the node's conversations stopped and found a CLI still
+  writing. The fixture calls it once before it registers the stop.

@@ -28,6 +28,9 @@ import { byTime } from "./times";
 import { serverWaitReason, stateName, waitName } from "./state-labels";
 import { usageLimitAgent } from "./usage-limit";
 
+/** Number of closed rows per manager in the web's initial list projection. */
+export const TODO_LIST_CLOSED_LIMIT = "20";
+
 export type TodoAgentSource = "manual" | "space" | "spawned" | "chat";
 
 export interface TodoAgent {
@@ -320,6 +323,10 @@ export function orphanedLine(todo: Pick<Todo, "orphaned" | "done_at">): { lead: 
 export interface TodoAsk extends TodoDecisionAsk {
   /** An expired ask_user's original form. Answer it on the to-do, not its expired interaction. */
   questions?: Question[];
+  /** Sanitized visual evidence supplied with a needs_user decision. */
+  visual_evidence?: {
+    screenshots?: { label?: string; caption?: string; img_key?: string; preview_url?: string; image_url?: string }[];
+  };
 }
 
 /** The fixed answers of a decision the web app knows (`TodoAsk.responses`); views/assistant/DecisionRow lists them. */

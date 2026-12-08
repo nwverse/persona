@@ -24,6 +24,12 @@ import { conversationID, machineID, sessionID } from "../../lib/ids-wire";
 const opened = () => location.pathname + location.search;
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+if (!(globalThis as typeof globalThis & { ResizeObserver?: unknown }).ResizeObserver) {
+  (globalThis as typeof globalThis & { ResizeObserver: typeof ResizeObserver }).ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
 const at = "2026-11-10T08:00:00Z";
 const deadline = "2026-11-11T06:00:00Z";
 const conversation = "decision-demo";
@@ -590,20 +596,41 @@ describe("a decision in the Needs you tray", () => {
     toast.mockRestore();
   });
 
-  it("keeps a recorded answer and the terminal action when a new hub returns 423 after committing it", async () => {
+  it("says a recorded answer the terminal refused is recorded and not reached, and offers only to send it again", async () => {
     setAgentOpenMode("page");
     status = 423;
-    refusal = { code: "dialog_open", delivered: "pending", recorded: true, retryable: false, error: "a dialog is open", dialog: "Approaching rate limits", machine_id: "demo", session_id: "worker" };
+    refusal = { code: "dialog_open", delivered: "none", recorded: true, retryable: false, error: "a dialog is open", dialog: "Approaching rate limits", machine_id: "demo", session_id: "worker" };
     const toast = vi.spyOn(atoms, "toast");
     await mount();
-    act(() => optionButtons()[0].click());
+    const chosen = decision.options![1].label;
+    act(() => optionButtons()[1].click());
     await flush();
     expect(posts).toHaveLength(1);
-    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_pending_delivery"));
-    expect(row().querySelector("[data-decision-blocked]")?.textContent).toContain("Approaching rate limits");
-    expect(optionButtons()).toEqual([]);
+    // not settled as delivered or on its way (#25289): the card says what it kept and that it did not reach the Agent
+    expect(row().querySelector("[data-decision-done]")).toBeNull();
+    const kept = row().querySelector("[data-decision-kept]")!;
+    expect(kept.textContent).toContain(t("todos.ask_blocked", { option: chosen }));
+    expect(kept.textContent).toContain("Approaching rate limits");
     expect(toast).not.toHaveBeenCalled();
+    // only the recorded answer, sent again (#25534): no options and no answer of one's own
+    expect(optionButtons()).toEqual([]);
+    expect(row().querySelector("[data-decision-write]")).toBeNull();
+    const resend = [...kept.querySelectorAll("button")].find((b) => b.textContent === t("todos.ask_resend"))!;
+    act(() => resend.click());
+    await flush();
+    expect(posts).toHaveLength(2);
+    expect(posts[1].body).toEqual({ asked_at: at, option: chosen });
     toast.mockRestore();
+  });
+
+  it("draws a blocked round as its recorded answer, and hands it to the supervisor on Don't handle", async () => {
+    ask = { ...decision, delivery: "blocked", chosen: decision.options![1].label, card: { card_class: "answer", actions: [{ key: "later" }, { key: "dismiss" }] } };
+    await mount();
+    expect(row().querySelector("[data-decision-kept]")?.textContent).toContain(t("todos.ask_blocked", { option: decision.options![1].label }));
+    expect(optionButtons()).toEqual([]);
+    { const press = aside(1); expect(press.textContent).toContain(t("assistant-task-actions.dismiss_blocked_detail", { option: decision.options![1].label })); await act(async () => press.click()); }
+    await flush();
+    expect(posts).toEqual([{ path: expect.stringContaining(`/todos/decision-task/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`), body: { outcome: "decline" } }]);
   });
 
   it("answers in own words directly inline, keeping an unrelated conversation draft route intact", async () => {
@@ -679,6 +706,22 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[role=alert]")?.textContent).toBe(t("assistant-decisionrow.failed", { error: t("lib-api.computer_offline") }));
     expect(opened()).toBe("/");
     expect(getPanel()).toBeNull();
+  });
+
+  it("says an own-words answer the hub recorded but has not delivered is on its way (#25289)", async () => {
+    await mount();
+    const own = { id: `todo:decision@${at}`, kind: "decision", home: "todo", round: at } as const;
+    await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
+    history.replaceState(null, "", "/todos");
+    refusal = { outcome: "answered", ask: own.id, delivered: "pending", delivery_ref: "todo_a@ref" };
+    openWrite();
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Try again tomorrow.");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_pending_delivery"));
   });
 
   it("uses the projected decision's ask for an in-place reply when there is no originating conversation", async () => {
@@ -1091,6 +1134,20 @@ describe("a decision in the Needs you tray", () => {
       if (origClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientHeight);
       else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
     }
+  });
+
+  it("renders labeled visual evidence thumbnails and opens the shared full-size viewer", async () => {
+    ask = { ...decision, visual_evidence: { screenshots: [
+      { label: "Desktop light", caption: "Wide layout", preview_url: "https://example.com/desktop-light.png" },
+      { label: "Mobile dark", preview_url: "https://example.com/mobile-dark.png" },
+    ] } };
+    await mount();
+    const evidence = row().querySelector<HTMLElement>("[data-decision-visual-evidence]")!;
+    expect(evidence.textContent).toContain("Desktop light");
+    expect(evidence.querySelectorAll("img")).toHaveLength(2);
+    const opener = evidence.querySelector<HTMLButtonElement>('button[aria-label*="Desktop light"]')!;
+    act(() => opener.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"] img[src="https://example.com/desktop-light.png"]')).not.toBeNull());
   });
 });
 

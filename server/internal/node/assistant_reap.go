@@ -143,27 +143,6 @@ func (n *Node) stopAssistantProcessAndForgetTasks(id string) {
 	n.rememberTasks(id, nil)
 }
 
-// waitRunnerRetiredForRestart waits for a runner-hosted process replaced in-process to finish reaping so its
-// ownedRunners slot — released by the runner event loop's cleanup — is free before the replacement spawns for the
-// same conversation id. Direct child processes have no per-id launch guard; runner hosting does (prepareRunnerProcess),
-// and p.stop is asynchronous. The stop path's own SIGKILL fallback bounds how long the old runner can linger.
-func waitRunnerRetiredForRestart(p *assistantProc) {
-	if p == nil || p.runner == nil {
-		return
-	}
-	done := p.exitDone
-	if done == nil {
-		done = p.exited
-	}
-	if done == nil {
-		return
-	}
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-	}
-}
-
 // takeAssistant removes id's process from this Node's and returns it (nil for none).
 func (n *Node) takeAssistant(id string) *assistantProc {
 	n.mu.Lock()
@@ -258,6 +237,12 @@ func (p *assistantProc) stop() {
 		return
 	}
 	if p.runner != nil {
+		// As for a direct child below: an interactive shell still reading its rc files ignores SIGTERM, and its
+		// dying rc-file child would let it go on to launch claude after this stop.
+		if p.inShellInit() {
+			_ = p.runner.signal(true)
+			return
+		}
 		_ = p.runner.signal(false)
 		go func() {
 			timer := time.NewTimer(5 * time.Second)

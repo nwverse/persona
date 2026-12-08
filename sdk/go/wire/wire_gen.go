@@ -1397,6 +1397,23 @@ const (
 // MCPToolAccesses are the values of MCPToolAccess, in order.
 var MCPToolAccesses = []string{"read", "write"}
 
+// MCPToolSensitivity: the tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is
+// omitted the class is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes
+// outside Persona (mail_send, message_send…); it may stay in a fixed core set. high is an S2 tool: privileged
+// execution, credential stores, network/host operations, desktop or device control, or endpoint probing. High tools
+// never enter a fixed core set and are excluded from tools/list, search and call by default in ordinary, Space and
+// coding-Agent conversations unless the owner explicitly allowlists the name in MCP tool visibility; in the main
+// conversation they stay folded and discoverable. Declare high for credential-manager, network-operations,
+// remote-control and endpoint-probing tools; the hub keeps an exact built-in S2 table and never guesses from names.
+const (
+	MCPToolSensitivityNormal  = "normal"
+	MCPToolSensitivityOutward = "outward"
+	MCPToolSensitivityHigh    = "high"
+)
+
+// MCPToolSensitivities are the values of MCPToolSensitivity, in order.
+var MCPToolSensitivities = []string{"normal", "outward", "high"}
+
 // MCPToolInputSchema: the tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the
 // stricter model APIs refuse.
 // It stays opaque: A JSON Schema shown to the model; the hub checks its shape at install and never reads its values.
@@ -1419,6 +1436,7 @@ type MCPToolItem struct {
 	Description string             `json:"description"`
 	InputSchema MCPToolInputSchema `json:"input_schema"`
 	Access      string             `json:"access"`
+	Sensitivity string             `json:"sensitivity,omitempty"`
 	// The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
 	// one under extension dev. Without it only the assistant's conversations get it.
 	Agents bool `json:"agents,omitempty"`
@@ -2690,6 +2708,12 @@ type View struct {
 	// (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for
 	// none. The card's root only: a detail page carries none, and extension views leave it out.
 	Counts []ViewCount `json:"counts,omitempty"`
+	// The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+	// #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+	// card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+	// already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it: the
+	// entry then shows no number. The card's root only.
+	EntryCount int `json:"entry_count,omitempty"`
 	// An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
 	// owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`) or
 	// nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The card's
@@ -6067,6 +6091,9 @@ type ConnectorInboxThing struct {
 	URL  string `json:"url,omitempty"`
 	// The observed lifecycle of a GitHub pull request: open, closed or merged.
 	ThreadState string `json:"thread_state,omitempty"`
+	// The pull request's current head when the source already read its details; absent means unknown and must not be
+	// inferred from prose.
+	HeadOid ConnectorCommitOID `json:"head_oid,omitempty"`
 	// A link the system opens instead (sms:…).
 	OpenURL string `json:"open_url,omitempty"`
 	// Where a reply goes and who sees it.
@@ -6102,6 +6129,12 @@ type ConnectorInboxThing struct {
 	OwnerResponse        *ConnectorOwnerResponse `json:"owner_response,omitempty"`
 	Channel              *ConnectorThingChannel  `json:"channel,omitempty"`
 }
+
+// ConnectorCommitOID: an observed Git commit object ID (SHA), not an entity identifier; empty means unknown.
+type ConnectorCommitOID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorCommitOID) String() string { return string(v) }
 
 // ConnectorChannelID: A connector's own id of one of its conversations: stable for it, compared only with ids of the
 // same connector.
@@ -6452,7 +6485,12 @@ type ConnectorArchiveMessage struct {
 	Position   string `json:"position,omitempty"`
 	SenderID   string `json:"sender_id,omitempty"`
 	SenderName string `json:"sender_name,omitempty"`
-	Mine       bool   `json:"mine,omitempty"`
+	// Sender class as the source reports it: "user" is a person, "bot" is a bot/app account and "agent" is an AI agent.
+	// Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as a
+	// human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule
+	// ignore_bot_senders).
+	SenderType ConnectorArchiveSenderType `json:"sender_type,omitempty"`
+	Mine       bool                       `json:"mine,omitempty"`
 	// The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
 	// decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all.
 	Mentioned bool `json:"mentioned,omitempty"`
@@ -6467,6 +6505,29 @@ type ConnectorArchiveMessage struct {
 	Media []string `json:"media,omitempty"`
 	// Raw identity clues; the hub keeps only their HMAC.
 	SenderHandles []KBHandle `json:"sender_handles,omitempty"`
+}
+
+// ConnectorArchiveSenderType: an archived message's sender class as the source reports it: "user" is a person, "bot"
+// is a bot/app account and "agent" is an AI agent.
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorArchiveSenderType string
+
+const (
+	ConnectorArchiveSenderTypeUser  ConnectorArchiveSenderType = "user"
+	ConnectorArchiveSenderTypeBot   ConnectorArchiveSenderType = "bot"
+	ConnectorArchiveSenderTypeAgent ConnectorArchiveSenderType = "agent"
+)
+
+// ConnectorArchiveSenderTypes are the values of ConnectorArchiveSenderType, in order.
+var ConnectorArchiveSenderTypes = []ConnectorArchiveSenderType{ConnectorArchiveSenderTypeUser, ConnectorArchiveSenderTypeBot, ConnectorArchiveSenderTypeAgent}
+
+// Valid reports whether v is one of ConnectorArchiveSenderTypes.
+func (v ConnectorArchiveSenderType) Valid() bool {
+	switch v {
+	case ConnectorArchiveSenderTypeUser, ConnectorArchiveSenderTypeBot, ConnectorArchiveSenderTypeAgent:
+		return true
+	}
+	return false
 }
 
 // ConnectorHistoryChats: history.chats: the conversations the connector can import the history of. Read-only.
@@ -6874,6 +6935,23 @@ type ConnectorPostComment struct {
 // ConnectorPostsPut: connector.posts.put's answer: ConnectorPostStatus (or empty) for each post, in order.
 type ConnectorPostsPut struct {
 	Statuses []string `json:"statuses"`
+}
+
+// ConnectorItemsPutParams: connector.items.put (archive): a connector's documents, meetings and calendar events into
+// the knowledge base's unified item store, at most 200 a call, in the same shape connector.items.list returns. The
+// hub binds the items' source to the calling connector's id; a source the program sends is replaced.
+type ConnectorItemsPutParams struct {
+	Contribution string            `json:"contribution"`
+	Items        []ConnectorKBItem `json:"items"`
+}
+
+// ConnectorItemsPut: connector.items.put's durable acknowledgment: counts of the single ingestion core for this
+// batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written
+// (idempotent unchanged, a selection or ownership gate, a stale revision or an expired document).
+type ConnectorItemsPut struct {
+	Written int `json:"written"`
+	Updated int `json:"updated"`
+	Skipped int `json:"skipped"`
 }
 
 // ConnectorPostsCommentsParams: connector.posts.comments: replace one of its archived posts' comments, read when it
@@ -7748,6 +7826,8 @@ type KBMinutesItem struct {
 	// Seconds from the recording's start.
 	At    float64 `json:"at"`
 	Photo int     `json:"photo,omitempty"`
+	// The shared meeting material it cites: that material's n in the recording's artifacts.
+	Artifact int `json:"artifact,omitempty"`
 }
 
 // KBMinutesPoint: A point discussed; who only when the source names the person.
@@ -7756,7 +7836,9 @@ type KBMinutesPoint struct {
 	// Seconds from the recording's start.
 	At    float64 `json:"at"`
 	Photo int     `json:"photo,omitempty"`
-	Who   string  `json:"who,omitempty"`
+	// The shared meeting material it cites: that material's n in the recording's artifacts.
+	Artifact int    `json:"artifact,omitempty"`
+	Who      string `json:"who,omitempty"`
 }
 
 // KBMinutesAction: an action item. id is the extension's, stable across writes (at most 64 characters): a to-do the
@@ -7772,6 +7854,8 @@ type KBMinutesAction struct {
 	// Seconds from the recording's start.
 	At    float64 `json:"at"`
 	Photo int     `json:"photo,omitempty"`
+	// The shared meeting material it cites: that material's n in the recording's artifacts.
+	Artifact int `json:"artifact,omitempty"`
 	// The hub's: the to-do made of it.
 	TodoID KBTodoID `json:"todo_id,omitempty"`
 }
@@ -8593,6 +8677,87 @@ type AssistantLedgerEntry struct {
 	Rule        *AssistantEntryRule     `json:"rule,omitempty"`
 	// The structured part of a managed factbook entry (type "fact"). Its book is mirrored as the tag factbook:<book>.
 	Fact *AssistantFactEntry `json:"fact,omitempty"`
+	// Optional applicability location (where the entry's rule or fact holds), decoded by the memory source component;
+	// absent on legacy entries.
+	Where *AssistantEntryWhere `json:"where,omitempty"`
+	// Optional applicability actor (main conversation, direction supervisor, dispatched worker, background).
+	Who *AssistantEntryWho `json:"who,omitempty"`
+	// Optional validity window (start/end dates or a closing event).
+	When *AssistantEntryWhen `json:"when,omitempty"`
+}
+
+// AssistantApplicabilityMode: three-way applicability value: limited names the places/actors/window; any states the
+// dimension is unrestricted; unstated means the entry never says how far it reaches.
+const (
+	AssistantApplicabilityModeLimited  = "limited"
+	AssistantApplicabilityModeAny      = "any"
+	AssistantApplicabilityModeUnstated = "unstated"
+)
+
+// AssistantApplicabilityModes are the values of AssistantApplicabilityMode, in order.
+var AssistantApplicabilityModes = []string{"limited", "any", "unstated"}
+
+// AssistantEntryPlaceKind: one level of the wide-to-narrow place line.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantEntryPlaceKind string
+
+const (
+	AssistantEntryPlaceKindSystem  AssistantEntryPlaceKind = "system"
+	AssistantEntryPlaceKindSpace   AssistantEntryPlaceKind = "space"
+	AssistantEntryPlaceKindProject AssistantEntryPlaceKind = "project"
+	AssistantEntryPlaceKindTask    AssistantEntryPlaceKind = "task"
+)
+
+// AssistantEntryPlaceKinds are the values of AssistantEntryPlaceKind, in order.
+var AssistantEntryPlaceKinds = []AssistantEntryPlaceKind{AssistantEntryPlaceKindSystem, AssistantEntryPlaceKindSpace, AssistantEntryPlaceKindProject, AssistantEntryPlaceKindTask}
+
+// Valid reports whether v is one of AssistantEntryPlaceKinds.
+func (v AssistantEntryPlaceKind) Valid() bool {
+	switch v {
+	case AssistantEntryPlaceKindSystem, AssistantEntryPlaceKindSpace, AssistantEntryPlaceKindProject, AssistantEntryPlaceKindTask:
+		return true
+	}
+	return false
+}
+
+// AssistantEntryPlaceID: the stable slug or id of one place on the applicability line (a system, a space slug, a
+// project or workspace, or a task). Opaque: never parsed.
+type AssistantEntryPlaceID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantEntryPlaceID) String() string { return string(v) }
+
+type AssistantEntryPlace struct {
+	Kind AssistantEntryPlaceKind `json:"kind"`
+	ID   AssistantEntryPlaceID   `json:"id"`
+	// Human-readable place name rendered with the entry.
+	Name string `json:"name,omitempty"`
+}
+
+type AssistantEntryWhere struct {
+	Mode string `json:"mode"`
+	// Places where the entry was said or used.
+	Places []AssistantEntryPlace `json:"places,omitempty"`
+	// Places the owner corrected as not applicable.
+	Excluded []AssistantEntryPlace `json:"excluded,omitempty"`
+}
+
+type AssistantEntryWho struct {
+	Mode      string   `json:"mode"`
+	Executors []string `json:"executors,omitempty"`
+}
+
+type AssistantEntryWhenEnd struct {
+	Date  string `json:"date,omitempty"`
+	Event string `json:"event,omitempty"`
+	Ref   string `json:"ref,omitempty"`
+	Label string `json:"label,omitempty"`
+}
+
+type AssistantEntryWhen struct {
+	Mode  string                 `json:"mode"`
+	Start string                 `json:"start,omitempty"`
+	End   *AssistantEntryWhenEnd `json:"end,omitempty"`
 }
 
 type AssistantEntriesParams struct {
@@ -10196,9 +10361,9 @@ type MemoryEntriesResult struct {
 	After string `json:"after,omitempty"`
 	// The bytes of standing entries' text the program wants a standing channel to carry (its own setting, say). The hub
 	// keeps this budget apart from its own memory ledger's and takes the largest any page states; it caps it at 8192, or
-	// at the owner's choice of 8192 or 16384 bytes when larger (assistant.memory_extension_standing_bytes: 4096 by
-	// default, 8192 or 16384); left out or 0: that choice, 4096 by default. Entries past it are left out, the most
-	// important kept.
+	// at the owner's choice of 8192, 16384 or 32768 bytes when larger (assistant.memory_extension_standing_bytes: 4096
+	// by default, 8192, 16384 or 32768); left out or 0: that choice, 4096 by default. Entries past it are left out, the
+	// most important kept.
 	StandingBytes int `json:"standing_bytes,omitempty"`
 }
 
@@ -10231,6 +10396,126 @@ type MemoryEntry struct {
 	// The names whose mention brings the entry in (a person, a project, a place): what a task's or a message's words are
 	// matched with, besides its text.
 	Subjects []string `json:"subjects,omitempty"`
+	// Optional applicability location (where the entry's rule or fact holds): the wide-to-narrow line of system, space,
+	// project/workspace and task places, with the three-way mode limited / any / unstated. Left out: the extension
+	// states no location condition and the hub's current behavior is unchanged. A malformed block or an unknown enum
+	// drops this entry alone, never the page.
+	Where *MemoryWhere `json:"where,omitempty"`
+	// Optional applicability actor (who is doing the work the entry is for): main conversation, direction supervisor,
+	// dispatched worker assistant or background processing, with the same three-way mode. Left out: no actor condition
+	// and current behavior unchanged. A malformed block or an unknown enum drops this entry alone.
+	Who *MemoryWho `json:"who,omitempty"`
+	// Optional validity window (start and end, a date or an event that closes the window), with the same three-way mode.
+	// Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown enum drops
+	// this entry alone.
+	When *MemoryWhen `json:"when,omitempty"`
+}
+
+// MemoryApplicabilityMode: the three-way value of one applicability dimension. limited: the entry names the places,
+// actors or window it is for and the collections carry the evidence; any: the entry or the owner states the dimension
+// is unrestricted (everywhere, or long-lived with no end); unstated: the entry never says how far it reaches, so the
+// hub neither narrows it to its origin nor widens it to global — it is carried with its own conditions and
+// provenance.
+const (
+	MemoryApplicabilityModeLimited  = "limited"
+	MemoryApplicabilityModeAny      = "any"
+	MemoryApplicabilityModeUnstated = "unstated"
+)
+
+// MemoryApplicabilityModes are the values of MemoryApplicabilityMode, in order.
+var MemoryApplicabilityModes = []string{"limited", "any", "unstated"}
+
+// MemoryPlaceKind: one level of the wide-to-narrow applicability line: system (the product or platform the words were
+// said on), space (a space slug, the same vocabulary as origin_space), project (a project or workspace), task (one
+// task or session).
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryPlaceKind string
+
+const (
+	MemoryPlaceKindSystem  MemoryPlaceKind = "system"
+	MemoryPlaceKindSpace   MemoryPlaceKind = "space"
+	MemoryPlaceKindProject MemoryPlaceKind = "project"
+	MemoryPlaceKindTask    MemoryPlaceKind = "task"
+)
+
+// MemoryPlaceKinds are the values of MemoryPlaceKind, in order.
+var MemoryPlaceKinds = []MemoryPlaceKind{MemoryPlaceKindSystem, MemoryPlaceKindSpace, MemoryPlaceKindProject, MemoryPlaceKindTask}
+
+// Valid reports whether v is one of MemoryPlaceKinds.
+func (v MemoryPlaceKind) Valid() bool {
+	switch v {
+	case MemoryPlaceKindSystem, MemoryPlaceKindSpace, MemoryPlaceKindProject, MemoryPlaceKindTask:
+		return true
+	}
+	return false
+}
+
+// MemoryPlaceID: the stable slug or id of one place, which the hub compares against the conversation's facts (same
+// shape as an entry id). Opaque: never parsed.
+type MemoryPlaceID string
+
+// String returns the ID as it is on the wire.
+func (v MemoryPlaceID) String() string { return string(v) }
+
+// MemoryPlaceRef: one place on the wide-to-narrow applicability line. kind is the level: system (the product or
+// platform the words were said on), space (a space slug, the same vocabulary as origin_space), project (a project or
+// workspace), task (one task or session). id is the stable slug or id the hub compares against the conversation's
+// facts (same shape as an entry id); name is the human-readable name rendered with the entry so the line stands on
+// its own. A place and an ancestor place count as the same line when the hub checks the block.
+type MemoryPlaceRef struct {
+	Kind MemoryPlaceKind `json:"kind"`
+	ID   MemoryPlaceID   `json:"id"`
+	// The place's display name, written out so a rendered line never leaves a bare reference such as 'this workspace'.
+	Name string `json:"name,omitempty"`
+}
+
+// MemoryWhere: the where dimension of applicability. mode is the three-way value; places is the set of places the
+// entry was said in or has been used at (evidence that it holds there); excluded is the set of places the owner
+// corrected as not applicable to it. The hub's assembly check (a later package) matches the receiving conversation's
+// place on the same wide-to-narrow line; this protocol version only decodes and validates the block and never filters
+// on it.
+type MemoryWhere struct {
+	Mode string `json:"mode"`
+	// Places where the entry was said or used, most specific evidence first; duplicates are the decoder's to normalize.
+	Places []MemoryPlaceRef `json:"places,omitempty"`
+	// Places the owner said the entry does not apply to; corrections are evidence on the entry itself.
+	Excluded []MemoryPlaceRef `json:"excluded,omitempty"`
+}
+
+// MemoryWho: the who dimension of applicability: which kind of actor the entry is for. executors lists the roles the
+// entry explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or
+// supervisor conversation), worker (an agent dispatched on a task), background (background processing). The hub's
+// assembly check (a later package) maps the receiving conversation and the dispatch path to these roles; this version
+// only decodes and validates.
+type MemoryWho struct {
+	Mode string `json:"mode"`
+	// The roles the entry is for; only meaningful with mode limited.
+	Executors []string `json:"executors,omitempty"`
+}
+
+// MemoryWhenEnd: the end of a validity window. Give date at day (YYYY-MM-DD), month (YYYY-MM) or year (YYYY)
+// precision, or event with todo_closed when the window ends when a to-do closes (ref is the optional stable to-do id,
+// label its short title); the extension settles the calendar date once the event arrives. date and event are
+// alternatives; an end block with neither is malformed.
+type MemoryWhenEnd struct {
+	Date  string `json:"date,omitempty"`
+	Event string `json:"event,omitempty"`
+	// The stable id of the event's subject (the to-do id for todo_closed).
+	Ref string `json:"ref,omitempty"`
+	// A short human-readable label of the ending event, rendered with the entry.
+	Label string `json:"label,omitempty"`
+}
+
+// MemoryWhen: the when dimension of applicability: the entry's own validity window, independent of its category. mode
+// is the three-way value: limited carries start and/or end bounds; any is a long-standing rule with no stated end (a
+// statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
+// time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. The hub's assembly check (a
+// later package) drops an entry whose window has ended; this version only decodes and validates.
+type MemoryWhen struct {
+	Mode string `json:"mode"`
+	// The window's start at day, month or year precision; left out when the entry has no stated start.
+	Start string         `json:"start,omitempty"`
+	End   *MemoryWhenEnd `json:"end,omitempty"`
 }
 
 // OffloadState: whether the provider can work on this computer: ready; needs_install (its tool is not on the
@@ -12543,6 +12828,8 @@ var newDef = map[string]func() any{
 	"ConnectorPost":                  func() any { return new(ConnectorPost) },
 	"ConnectorPostComment":           func() any { return new(ConnectorPostComment) },
 	"ConnectorPostsPut":              func() any { return new(ConnectorPostsPut) },
+	"ConnectorItemsPutParams":        func() any { return new(ConnectorItemsPutParams) },
+	"ConnectorItemsPut":              func() any { return new(ConnectorItemsPut) },
 	"ConnectorPostsCommentsParams":   func() any { return new(ConnectorPostsCommentsParams) },
 	"ConnectorPostsPendingParams":    func() any { return new(ConnectorPostsPendingParams) },
 	"ConnectorPostsPending":          func() any { return new(ConnectorPostsPending) },
@@ -12662,6 +12949,11 @@ var newDef = map[string]func() any{
 	"AssistantEntryScopeFilter":      func() any { return new(AssistantEntryScopeFilter) },
 	"AssistantEntryDecision":         func() any { return new(AssistantEntryDecision) },
 	"AssistantLedgerEntry":           func() any { return new(AssistantLedgerEntry) },
+	"AssistantEntryPlace":            func() any { return new(AssistantEntryPlace) },
+	"AssistantEntryWhere":            func() any { return new(AssistantEntryWhere) },
+	"AssistantEntryWho":              func() any { return new(AssistantEntryWho) },
+	"AssistantEntryWhenEnd":          func() any { return new(AssistantEntryWhenEnd) },
+	"AssistantEntryWhen":             func() any { return new(AssistantEntryWhen) },
 	"AssistantEntriesParams":         func() any { return new(AssistantEntriesParams) },
 	"AssistantEntriesResult":         func() any { return new(AssistantEntriesResult) },
 	"AssistantEntryRule":             func() any { return new(AssistantEntryRule) },
@@ -12770,6 +13062,11 @@ var newDef = map[string]func() any{
 	"MemoryEntriesParams":            func() any { return new(MemoryEntriesParams) },
 	"MemoryEntriesResult":            func() any { return new(MemoryEntriesResult) },
 	"MemoryEntry":                    func() any { return new(MemoryEntry) },
+	"MemoryPlaceRef":                 func() any { return new(MemoryPlaceRef) },
+	"MemoryWhere":                    func() any { return new(MemoryWhere) },
+	"MemoryWho":                      func() any { return new(MemoryWho) },
+	"MemoryWhenEnd":                  func() any { return new(MemoryWhenEnd) },
+	"MemoryWhen":                     func() any { return new(MemoryWhen) },
 	"OffloadTool":                    func() any { return new(OffloadTool) },
 	"OffloadItem":                    func() any { return new(OffloadItem) },
 	"OffloadMore":                    func() any { return new(OffloadMore) },
@@ -12899,6 +13196,7 @@ var Calls = map[string]Call{
 	"connector.secrets.save":          {Name: "connector.secrets.save", From: "program", Params: "ConnectorSecretSaveParams", Result: "Empty"},
 	"connector.secrets.delete":        {Name: "connector.secrets.delete", From: "program", Params: "ConnectorParams", Result: "Empty"},
 	"connector.posts.put":             {Name: "connector.posts.put", From: "program", Params: "ConnectorPostsPutParams", Result: "ConnectorPostsPut"},
+	"connector.items.put":             {Name: "connector.items.put", From: "program", Params: "ConnectorItemsPutParams", Result: "ConnectorItemsPut"},
 	"connector.posts.comments":        {Name: "connector.posts.comments", From: "program", Params: "ConnectorPostsCommentsParams", Result: "Empty"},
 	"connector.posts.pending":         {Name: "connector.posts.pending", From: "program", Params: "ConnectorPostsPendingParams", Result: "ConnectorPostsPending"},
 	"connector.archive.chats":         {Name: "connector.archive.chats", From: "program", Params: "ConnectorArchiveChatsParams", Result: "ConnectorArchivedChats"},

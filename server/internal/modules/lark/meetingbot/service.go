@@ -33,6 +33,8 @@ type meetingClient = interface {
 	BotEvents(ctx context.Context, meetingID, pageToken string, pageSize int) (larkmeetingwire.EventsPage, error)
 	MeetingGet(ctx context.Context, meetingID string) (larkmeetingwire.MeetingInfo, error)
 	RealtimeEndpoint(ctx context.Context, meetingID string) (larkmeetingwire.RealtimeEndpoint, error)
+	ReadSharedDoc(ctx context.Context, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
+	Resource(ctx context.Context, messageID, key, kind string, limit int64) ([]byte, string, error)
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	UpdateCard(ctx context.Context, messageID, card string) error
@@ -57,6 +59,9 @@ type Host interface {
 	RunContext() context.Context
 	Logf(format string, args ...any)
 	UserLang() i18n.Lang
+	UserLocation() *time.Location
+	WebBase() string
+	DecorateOwnerCard(ctx context.Context, cardJSON string) string
 	Audit(ctx context.Context, action string, detail map[string]any)
 	IsMember() bool
 }
@@ -65,16 +70,19 @@ type Host interface {
 type Service struct {
 	host Host
 
-	mu             sync.Mutex
-	runCtx         context.Context
-	byMeetingNo    map[string]*session
-	byMeetingID    map[string]*session
-	cachedBotID    string
-	pollInterval   time.Duration
-	uploadInterval time.Duration
-	eventsPageSize int
-	audioRetry     time.Duration
-	now            func() time.Time
+	mu              sync.Mutex
+	runCtx          context.Context
+	byMeetingNo     map[string]*session
+	byMeetingID     map[string]*session
+	cards           map[string]*cardRecord
+	cachedBotID     string
+	pollInterval    time.Duration
+	uploadInterval  time.Duration
+	cardInterval    time.Duration
+	cardRetryDelays []time.Duration
+	eventsPageSize  int
+	audioRetry      time.Duration
+	now             func() time.Time
 
 	startOnce sync.Once
 	wg        sync.WaitGroup
@@ -82,16 +90,29 @@ type Service struct {
 
 // NewService constructs a meeting session service bound to host. A nil host is safe and behaves as a no-op.
 func NewService(host Host) *Service {
-	return &Service{
+	s := &Service{
 		host:           host,
 		byMeetingNo:    map[string]*session{},
 		byMeetingID:    map[string]*session{},
+		cards:          map[string]*cardRecord{},
 		pollInterval:   defaultPollInterval,
 		uploadInterval: defaultUploadInterval,
+		cardInterval:   defaultCardInterval,
 		eventsPageSize: defaultEventsPageSize,
 		audioRetry:     audioRetryBaseDelay,
 		now:            time.Now,
 	}
+	if host != nil {
+		s.ensureMinutesHandler(host.Capture())
+	}
+	return s
+}
+
+func (s *Service) ensureMinutesHandler(capPort recordingwire.Capture) {
+	if s == nil || capPort == nil {
+		return
+	}
+	capPort.RegisterMinutesHandler(recordingwire.CaptureKindLark, s.OnMinutesReady)
 }
 
 // SetIntervals overrides the event poll and device-text upload intervals (primarily for tests).
@@ -213,6 +234,7 @@ func (s *Service) Start(ctx context.Context) {
 		s.mu.Lock()
 		s.runCtx = ctx
 		s.mu.Unlock()
+		s.ensureMinutesHandler(s.host.Capture())
 		s.recoverActive(ctx)
 	})
 }
@@ -244,6 +266,7 @@ func (s *Service) OnInvite(ctx context.Context, inv larkmeetingwire.Invite) {
 		s.logf("meetingbot: ignoring invite because recording capture port is unavailable")
 		return
 	}
+	s.ensureMinutesHandler(capPort)
 
 	runCtx := s.baseContext(ctx)
 	if runCtx.Err() != nil {
@@ -492,6 +515,33 @@ func (s *Service) launchSession(
 	recID := sess.recordingID
 	sess.mu.Unlock()
 
+	// Seed already-persisted artifacts and live log cursor on restart recovery / re-invite so
+	// replayed events do not duplicate or unnecessarily re-fetch shared documents or live lines.
+	if existing != nil {
+		artCtx, cancelArt := context.WithTimeout(runCtx, meetingCallTimeout)
+		if arts, err := sess.capture.Artifacts(artCtx, recID); err == nil && len(arts) > 0 {
+			sess.mu.Lock()
+			sess.seedArtifactsLocked(arts)
+			sess.mu.Unlock()
+		}
+		if snap, err := sess.capture.LiveSnapshot(artCtx, recID); err == nil {
+			sess.mu.Lock()
+			sess.liveNext = snap.LiveLinesCount
+			if sess.cardMessageID == "" && snap.CardMessageID != "" {
+				sess.cardMessageID = string(snap.CardMessageID)
+			}
+			if sess.cardChatID == "" && snap.CardChatID != "" {
+				sess.cardChatID = string(snap.CardChatID)
+			}
+			sess.mu.Unlock()
+		}
+		cancelArt()
+	}
+
+	// Send the owner's live meeting card on join (or refresh the persisted card on restart recovery).
+	// Best-effort: failures are logged and retried by the background card loop without blocking capture.
+	_, _ = sess.syncLiveCard(runCtx, larkmeetingwire.MeetingCardRecording)
+
 	if effectiveTranscription == recordingwire.TranscriptionHub {
 		if err := sess.openFeed(runCtx, recID, effectiveAttendance); err != nil {
 			if errors.Is(err, recordingwire.ErrRecordingStopped) {
@@ -701,6 +751,12 @@ func (s *Service) finalizeRecoveredEnded(
 			s.logf("meetingbot: finalize recovered recording %s retry failed: %v", ac.ID, err)
 		}
 	}
+	var attendees []string
+	if cal != nil {
+		attendees = cal.Attendees
+	}
+	hasSpeech := len(segs) > 0 || ac.Transcription == recordingwire.TranscriptionHub
+	s.updateRecoveredEndedCard(wrapCtx, capPort, ac, title, attendees, endedAt, duration, hasSpeech)
 	s.leaveBestEffort(wrapCtx, client, string(ac.Capture.MeetingID))
 }
 

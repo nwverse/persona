@@ -573,6 +573,14 @@ starting address, so the next read was whole too. On a phone that was two ~665 K
 deltas. Resolve the route first (`try await api.requestRoute?()`, applied to a copy with `requestRoute` cleared) and take
 every address-keyed identity from that config. A `FakeHub` client whose `requestRoute` returns another URL reproduces it.
 
+## URLSession can normalize the response URL (#25448)
+
+Integrations rejected a successful roster read when the response used lowercase hostname characters or omitted an
+explicit default port. Compare scheme and host case-insensitively, resolve default ports, and keep the encoded path
+and query exact. A Settings client bound to one route waits for address selection and rejects requests prepared for
+an outdated address or tunnel before sending them. Choose the TLS session through `ServerConfig` and block redirects
+with the request's task delegate, including on pinned sessions.
+
 ## Example-domain labels must be generic too (#3593)
 
 An `example.com` suffix does not make its hostname label anonymous: `scripts/privacy_check.py` still blocks a label that matches a private machine value. Use neutral fixture labels; never exempt it.
@@ -1053,6 +1061,8 @@ Use an invalidation revision as the task key and handle the flag after completio
   Polling must preserve session actor ownership: pass only Sendable file URLs to an internal `ExportJob` actor, which creates and exclusively owns the asset / session. The observer accesses `self.session` in the same isolation as async export. Do not force the entire non-Sendable SDK object into `unchecked Sendable`.
 
 ## Chat lists and scrolling
+
+- **A view pinned inside a scrolling row takes the list's top from a named space on the list, not from `.scrollView`** (#25186): `geometry.bounds(of: .scrollView(axis: .vertical))` is the scroll view's visible content area, which leaves out its content margins. The chat keeps the open Agents header's whole height as a content margin (`contentMargins(.bottom, headerRoom…)` on the flipped list), so a code block's title bar pinned from that space sat about 100 pt under a folded header. A `.coordinateSpace(.named(…))` on the list itself (after its flip) gives its frame; the header's height as folded now goes on top of that. A `visualEffect` reading both converts through the list's and the rows' flips by itself, so no special case for the upside-down list was needed, and nothing is written to state while scrolling (`PinnedCodeBar`, `CodeBarPin`).
 
 - New-shell sidebar menus, chat names and body text use the same Dynamic Type level; do not apply `.shellScaled()` to the entire sidebar, since it enlarges another step (17 pt → 19 pt at standard settings),
   making two `Theme.Font.body` labels different. The Persona title keeps `display`, still following system and small / standard / large settings.
@@ -2078,6 +2088,22 @@ When a computer disconnects, hub marks sessions unknown, not offline; `AgentStat
 - **Remaining**: a finger's first pass over parts never drawn still renders their glyphs once (about 85–95 ms/s at
   2000 pt/s in a Debug build); a far jump draws the screen it lands on; jumps to a line still animate SwiftUI's
   scroll position.
+
+## A jump to a row an older page just brought in lands off it (2026-12-08, #25685)
+
+- **What happened**: the edge navigator's pick from beyond the loaded history (`ChatView.jumpToInput`) loads the older
+  pages it needs, prepends them, then went to the line with SwiftUI's animated `scrollTo(id:anchor: .center)`.
+  `NewChatLayoutTests/testLongHistoryNavigatorLoadsTheReleasedInput` failed 2 runs in 10: the preview said input 32
+  as the finger let go, the list glided past the rows in between and came to rest on input 30, or in another run on 34.
+- **Why**: none of the rows the page brought in had been laid out. The animated scroll aims once, by the lazy stack's
+  estimated heights, and the real heights of the rows it passes do not move its end: off by a message or two, above
+  or below, depending on how the estimates fall.
+- **Fix**: a line that only an older page brought in is put there without animation, looked for again 0.3 s later
+  (the rows around it are laid out by then, so the second request lands on it), then lit up; the way `landEntry` lands
+  a chat on its saved place. A line already loaded keeps the animated scroll. There is no long glide to it any more:
+  it was a glide over rows the user never saw.
+- **Rule**: a jump to rows that have never been laid out goes there at once and corrects after layout; an animation
+  is only for a target whose way there is already measured.
 
 ## Context compaction as a divider (2026-11-04, #1064)
 
@@ -3587,3 +3613,16 @@ invisible in such a shot:
   A bottom safe-area inset on the strip is the obvious alternative and does not work here: each page hangs
   its own composer in a safe-area inset inside its own stack, which an inset applied outside that stack does
   not reach — measured, the bar sat at 788…840 over a composer at 813…834.
+
+## An inset reserves room nothing in the shell reads (2026-12-07, #25371)
+
+The Demo Mode strip was added over the whole app with `.safeAreaInset(edge: .top)` — the tool the room is for — and
+still landed on the persona's face and the Assistant | Agents switch. A page draws its top bar as an
+`.overlay(alignment: .top)` on the conversation (`AssistantView.conversationPage`), and an overlay aligns to its
+container's edge, not to the safe area inside it, so the bar never moved.
+
+This is the top-edge twin of the bar's room at the foot above: **an inset moves what reads the safe area and nothing
+else.** Chrome over a shell whose bars are overlays takes its own room instead — `VStack(spacing: 0) { strip; content }`
+at the root (`RootView.DemoStripAbove`) — which shortens the container every page is laid out in. Keep the stack in
+place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
+its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.

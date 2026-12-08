@@ -173,7 +173,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if err != nil || tx.ID != "u1" || !tx.Exited || tx.Outcomes[id] != "handed_over" || !slices.Equal(tx.Runners, []string{id}) {
 		t.Fatalf("transaction %+v (%v)", tx, err)
 	}
-	if _, owned := ownedRunners.Load(id); owned {
+	if runnerSlots.owner(id) != nil {
 		t.Fatal("the exited image still owns the runner")
 	}
 	store := handover.NewStore(runnerHandoverStoreDir(dir))
@@ -682,15 +682,14 @@ func runnerHandoverGatedOff(t *testing.T) {
 	t.Helper()
 	resetRunnerHandover(t)
 
-	dir, err := os.MkdirTemp("", "nho-nohandover-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Short, so the runners keep the conventional layout under it. A data directory too long for its sockets puts them
+	// in a mirror under HOME, and each node fixture below has a HOME of its own: the restarted node and this cleanup
+	// would look for them in another one.
+	dir := shortTempDir(t)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_, _ = noderunner.ReclaimAll(ctx, dir)
-		os.RemoveAll(dir)
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

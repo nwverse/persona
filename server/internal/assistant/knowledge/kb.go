@@ -80,6 +80,7 @@ type kbState struct {
 	// sourceWrites lets deletion finish after already running connector reads and writes.
 	sourceWrites     sync.Mutex
 	postWrites       sync.Mutex // separate: a connector read may synchronously submit posts
+	itemWrites       sync.Mutex // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
 	archiveCleanupMu sync.Mutex
 	archiveCleanup   map[string]archiveReservation
 	mu               sync.Mutex
@@ -176,7 +177,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		if err != nil {
 			return nil, err
 		}
-		e := &kb.Engine{Store: st, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs),
+		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs),
 			Selection: c.kbSelectionNow, TopicsOn: c.host.TopicsNow}
 		k.cur.Store(&Opened{eng: e, set: set})
 		return e, nil
@@ -249,6 +250,9 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		if n := e.DedupeLarkSyncChats(); n > 0 {
 			c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
 		}
+		if n := e.ClearStaleCompressBackoff(); n > 0 {
+			c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
+		}
 	}
 	k.cur.Store(&Opened{eng: e, set: set})
 	return e, nil
@@ -260,7 +264,7 @@ func (c *Component) Close() {
 	k := &c.kb
 	k.open.Lock()
 	defer k.open.Unlock()
-	k.closeLocked()
+	c.closeLocked()
 }
 
 // End lets the knowledge base go for good: the service stops (BusHub.Serve ends). A call after it finds the knowledge
@@ -275,12 +279,18 @@ func (c *Component) End() {
 	k.open.Lock()
 	defer k.open.Unlock()
 	k.ended = true
-	k.closeLocked()
+	c.closeLocked()
 }
 
-// closeLocked closes the open knowledge base; k.open is held.
-func (k *kbState) closeLocked() {
+// closeLocked closes the open knowledge base; c.kb.open is held.
+func (c *Component) closeLocked() {
+	k := &c.kb
 	k.cur.Store(nil)
+	if k.store != nil {
+		if err := k.store.CloseArchive(); err != nil {
+			c.host.Logf("kb: %v", err)
+		}
+	}
 	if k.unlock != nil {
 		k.unlock()
 	}

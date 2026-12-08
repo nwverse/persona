@@ -25,7 +25,7 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "running"}, "working", "working"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_agent_input", AskID: "card", WaitActor: "supervisor"}, "working", "working"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_agent_input", AskID: "card", WaitActor: "owner"}, "needs_you", "needs_you"},
-		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "round", CanWait: &canWait}, "can_wait", "needs_you"},
+		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "round", CanWait: &canWait}, "needs_you", "needs_you"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "round", CanWait: &cannotWait}, "needs_you", "needs_you"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "pull_request", WaitReference: "https://github.com/example/repo/pull/123", Wake: "on_event"}, "waiting", "waiting"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "needs_review"}, "pending_review", "working"},
@@ -452,4 +452,35 @@ func TestCanonicalStartFailedRespectsSupersededSupervisedAndExpiry(t *testing.T)
 			t.Fatalf("superseded someday start_failed (active cover) = %s/%+v (line %+v)", gotSection, gotView, gotView.Line)
 		}
 	})
+}
+
+// A decision whose recorded answer the Agent's computer refused (#25490) waits on the owner again, though answering it
+// moved the persisted state on to running: the row is in Needs you, counted, with the round's ask saying blocked and
+// the answer kept.
+func TestCanonicalBlockedAnswerWaitsOnTheOwner(t *testing.T) {
+	var noCompletion state.LegacyCompletion
+	var noActivity state.LegacyActivity
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	askedAt := now.Add(-time.Hour)
+	running, err := stateadapt.Restore(stateadapt.Record{Lifecycle: "open", ExecutionState: "running"}, noCompletion, noActivity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	display := stateadapt.DisplayOf(running)
+	facts := []Facts{{ID: "todo_blocked", CreatedAt: askedAt, UpdatedAt: askedAt, TodosV2: true, Canonical: &display,
+		Ask: &Ask{AskedAt: askedAt, Outcome: outcomeDecide, Question: "Which ryokan?", Verdict: "Pick a ryokan",
+			Recommend: "Ryokan Hanami", Delivery: deliveryBlocked, Chosen: "Ryokan Hanami"}}}
+	views := make([]assistantwire.TodoSummary, 1)
+	var section string
+	VisitRows(facts, now, func(_ int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, s string, _ assistantwire.TodoBlockerID) {
+		views[0], section = v, s
+	})
+	v := views[0]
+	if section != "needs_you" || v.Section != assistantwire.TodoListSectionNeedsYou || len(v.Asks) != 1 ||
+		v.Asks[0].ID != DecisionAskID(askedAt) || v.Asks[0].Delivery != deliveryBlocked || v.Asks[0].Chosen != "Ryokan Hanami" {
+		t.Fatalf("blocked answer = %s/%+v, want needs_you with the blocked ask", section, v)
+	}
+	if got := Counts(facts, views).NeedsYou; got != 1 {
+		t.Fatalf("needs_you count = %d, want 1", got)
+	}
 }

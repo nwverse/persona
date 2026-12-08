@@ -194,32 +194,6 @@ const (
 	decisionSummaryMaxRunes       = 200
 )
 
-// cleanDecisionText normalizes line endings, trims each line, and collapses consecutive blank lines
-// to a single blank line so multi-paragraph decision text stays readable without flattening line breaks.
-func cleanDecisionText(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	blank := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			if len(out) > 0 && !blank {
-				out = append(out, "")
-				blank = true
-			}
-			continue
-		}
-		out = append(out, trimmed)
-		blank = false
-	}
-	for len(out) > 0 && out[len(out)-1] == "" {
-		out = out[:len(out)-1]
-	}
-	return strings.Join(out, "\n")
-}
-
 // readDecision checks a review's decision: every part there, the recommended option first among two to four. The
 // error names everything missing at once, and what to do when nothing needs the owner.
 func readDecision(why, reason, recommend, cost string, options []DecisionOption) (reviewDecision, error) {
@@ -811,25 +785,44 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 
 // routeDecisionAnswer is an explicitly addressed chat answer, not an inference from arbitrary conversation text.
 // The original round fences stale tabs. A recurring check's answer is recorded for the supervisor and returns no routed item.
-func (s *Service) routeDecisionAnswer(ctx context.Context, conversation, id, asked, text string) (FeedItem, error) {
+func (s *Service) routeDecisionAnswer(ctx context.Context, conversation, id, asked, text string) (FeedItem, assistantwire.TodoAskAnswered, error) {
+	var out assistantwire.TodoAskAnswered // what came of the answer: delivered and its delivery_ref (#25289)
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
 	st := s.todoDB()
 	if st == nil {
-		return FeedItem{}, errAcceptStore
+		return FeedItem{}, out, errAcceptStore
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return FeedItem{}, err
+		return FeedItem{}, out, err
 	}
 	t, ok := s.todoNow(id)
 	if !ok || t.Origin != conversation {
-		return FeedItem{}, i18n.Err("assistant-tasks.route_no_task")
+		return FeedItem{}, out, i18n.Err("assistant-tasks.route_no_task")
 	}
-	item, result, err := s.answerDecisionTextLocked(withOwnerDecisionAnswer(ctx), st, t, asked, text, false)
-	if err == nil && !result.taken {
+	var item FeedItem
+	var result acceptResult
+	b, err := s.blockedDecisionAnswer(ctx, id, asked)
+	switch {
+	case err != nil:
+		return FeedItem{}, out, err
+	case b != nil: // a blocked round takes only its recorded answer, sent again (#25534)
+		result, _, err = s.replayDecisionAnswer(ctx, id, asked, decisionText(text))
+		if a, _ := s.storedDecisionAnswer(ctx, id, asked); err == nil && a != nil && a.Answer.FeedItemID != "" {
+			if it, _ := s.feedItem(ctx, a.Answer.FeedItemID); it != nil {
+				item = *it
+			}
+		}
+	default:
+		item, result, err = s.answerDecisionTextLocked(withOwnerDecisionAnswer(ctx), st, t, asked, text, false)
+	}
+	if err == nil {
+		err = result.answered(&out, ownAsk{todo: id, round: asked})
+	}
+	if errors.Is(err, errAskStale) {
 		err = i18n.Err("assistant-feishu_cards.already_handled")
 	}
-	return item, err
+	return item, out, err
 }
 
 // answerDecisionText is the owner's own words answering task id's decision (asked: its round) from the asks route

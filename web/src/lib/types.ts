@@ -2,6 +2,7 @@ import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
 import type { PromptCache } from "./prompt-cache-wire";
+import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
@@ -35,6 +36,8 @@ export interface Machine {
   herdr_version?: string;
   node_version?: string;
   session_image_preview?: boolean;
+  /** Clear Context support on this computer. Older hubs omit the field. */
+  session_clear?: SessionClearSupport;
   node_mismatch?: boolean;
   deploying?: boolean;
   can_deploy?: boolean;
@@ -1294,7 +1297,7 @@ export interface Interaction {
   /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
   detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
-  fields?: { key: string; label: string; secret?: boolean }[];
+  fields?: { key: string; label: string; placeholder?: string; secret?: boolean; optional?: boolean }[];
   /** The assistant is deciding whether it may answer this question for the user (docs/assistant/assistant.md "Assistant
    *  answers questions first"): nothing was pushed yet, and an answer given here wins. The same card comes again without it. */
   delegating?: boolean;
@@ -1432,7 +1435,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
   todos_v2?: boolean;
-  /** Experimental Task Kernel Labs toggle (#19908); off by default and absent from older hubs. */
+  /** Task Kernel Labs toggle (#19908). On by default and absent from older hubs. */
   tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;

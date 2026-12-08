@@ -18,7 +18,7 @@ var canonicalListSections = map[string]struct {
 	"todo":           {assistantwire.TodoPhaseTodo, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest},
 	"working":        {assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning},
 	"needs_you":      {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides},
-	"can_wait":       {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait},
+	"can_wait":       {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait},
 	"waiting":        {assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked},
 	"pending_review": {assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking},
 	"someday":        {assistantwire.TodoPhaseSomeday, assistantwire.TodoListSectionSomeday, assistantwire.TodoReasonDeferred},
@@ -36,6 +36,11 @@ func (r *reading) canonicalPlace() placement {
 	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	switch {
+	case state.Lifecycle == "open" && r.blockedAsk() != nil: // its answer refused: the owner's again, whatever state says (#25490)
+		section = "needs_you"
+		if r.canWaitAsk(r.blockedAsk()) {
+			section = "can_wait"
+		}
 	case external && externalRunWaits(f):
 		section = "needs_you"
 	case external && externalRunActive(f):
@@ -59,6 +64,11 @@ func (r *reading) canonicalPlace() placement {
 	}
 	p := r.at(display.phase, display.section, display.reason)
 	p.boardSection = section
+	if section == "can_wait" {
+		// Deferring notification does not defer visibility of an owner decision.
+		p.CanWait = true
+		p.boardSection = "needs_you"
+	}
 	if len(f.Steps) > 0 {
 		p.Steps = &assistantwire.TodoStepCount{Total: len(f.Steps)}
 		for i := range f.Steps {
@@ -230,6 +240,11 @@ func (r *reading) completionTime() time.Time {
 func (r *reading) canonicalAttention(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch {
+	case r.blockedAsk() != nil:
+		ask, src := r.ownAsk()
+		ask.CanWait = p.CanWait
+		p.addAsk(ask, src)
+		p.Line, p.Since = line(assistantwire.TodoLineKeyDecision, "text", ask.Text, "recommend", ask.Recommend), utc(src.AskedAt)
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
 		if !r.now.Before(at.Add(failedStartFor)) {

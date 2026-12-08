@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -1358,8 +1360,10 @@ func marshalTextMessageContent(text string) (string, error) {
 	return string(b), nil
 }
 
-// SendText sends a plain text message as the bot identity. The idempotency key
-// is optional and is passed through to lark-cli when supplied.
+// SendText sends a message as the bot identity. Structured Markdown renders as
+// a borderless Feishu Card JSON 2.0 payload when it fits within the card byte
+// budget; ordinary chat messages and oversized payloads send as plain text. The
+// idempotency key is optional and is passed through to lark-cli when supplied.
 func (r *Runner) SendText(ctx context.Context, chatID, text, idempotencyKey string) (json.RawMessage, error) {
 	return r.SendTextAs(ctx, "bot", chatID, text, idempotencyKey)
 }
@@ -1374,19 +1378,22 @@ func (r *Runner) SendTextAs(ctx context.Context, identity, chatID, text, idempot
 	if text == "" {
 		return nil, errors.New("text is required")
 	}
-	content, err := marshalTextMessageContent(text)
+	msgType, content, err := marshalOutboundMessage(identity, text)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"im", "+messages-send", "--chat-id", chatID, "--msg-type", "text", "--content", content}
+	args := []string{"im", "+messages-send", "--chat-id", chatID, "--msg-type", msgType, "--content", content}
 	if idempotencyKey != "" {
 		args = append(args, "--idempotency-key", idempotencyKey)
 	}
 	return r.RunAs(ctx, identity, args...)
 }
 
-// ReplyText replies to a known message as the bot identity. The caller may ask
-// for a topic reply; normal Inbox replies keep the source message's topic.
+// ReplyText replies to a known message as the bot identity. Structured Markdown
+// renders as a borderless Feishu Card JSON 2.0 payload when it fits within the
+// card byte budget; ordinary replies and oversized payloads send as plain text.
+// The caller may ask for a topic reply; normal Inbox replies keep the source
+// message's topic.
 func (r *Runner) ReplyText(ctx context.Context, messageID, text, idempotencyKey string, inThread bool) (json.RawMessage, error) {
 	return r.ReplyTextAs(ctx, "bot", messageID, text, idempotencyKey, inThread)
 }
@@ -1401,11 +1408,11 @@ func (r *Runner) ReplyTextAs(ctx context.Context, identity, messageID, text, ide
 	if text == "" {
 		return nil, errors.New("text is required")
 	}
-	content, err := marshalTextMessageContent(text)
+	msgType, content, err := marshalOutboundMessage(identity, text)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"im", "+messages-reply", "--message-id", messageID, "--msg-type", "text", "--content", content}
+	args := []string{"im", "+messages-reply", "--message-id", messageID, "--msg-type", msgType, "--content", content}
 	if idempotencyKey != "" {
 		args = append(args, "--idempotency-key", idempotencyKey)
 	}
@@ -1954,6 +1961,15 @@ func (r *Runner) binary(ctx context.Context) (string, error) {
 		lookupCtx, cancel := context.WithTimeout(ctx, minDuration(r.cfg.Timeout, 5*time.Second))
 		defer cancel()
 		cmd := exec.CommandContext(lookupCtx, loginShell(), "-lc", "command -v -- "+shellQuote(bin))
+		if runtime.GOOS == "windows" {
+			ps, psErr := osproc.PersonaPowerShell()
+			if psErr != nil {
+				return "", cliError(KindNotInstalled, psErr)
+			}
+			literal := "'" + strings.ReplaceAll(bin, "'", "''") + "'"
+			cmd = exec.CommandContext(lookupCtx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "(Get-Command -Name "+literal+" -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source")
+			cmd.Env = osproc.PowerShellEnvironment(ps, os.Environ())
+		}
 		cmd.SysProcAttr = osproc.SessionGroupAttr()
 		var procID atomic.Pointer[osproc.ProcIdentity]
 		cmd.Cancel = func() error {
@@ -2080,9 +2096,14 @@ func unwrapData(raw []byte) (json.RawMessage, error) {
 	return raw, nil
 }
 
-func classifyFailure(result commandResult) *Error {
+func classifyFailure(result commandResult) (failure *Error) {
 	const stalePageTokenCode = "1020"
 	var stalePageTokenText bool
+	defer func() {
+		if failure != nil {
+			failure.Diagnostic = cliwire.ParseDiagnostic(result.stdout, result.stderr)
+		}
+	}()
 	for _, raw := range [][]byte{result.stdout, result.stderr} {
 		if len(raw) == 0 {
 			continue
@@ -2103,10 +2124,17 @@ func classifyFailure(result commandResult) *Error {
 			stalePageTokenText = stalePageTokenText || stalePageTokenMessage(strings.ToLower(string(raw)))
 			continue
 		}
-		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
+		// A numeric stale-cursor code remains authoritative even when the CLI labels the failure validation;
+		// other validation text is skipped because it can quote the reply body.
 		if parseErrorCode(env.Code) == stalePageTokenCode || parseErrorCode(env.Error.Code) == stalePageTokenCode {
 			return &Error{Kind: KindStalePageToken}
 		}
+		// Validation messages can quote the reply body; do not classify their other words. The numeric stale-cursor
+		// code above remains authoritative, so a mislabeled 1020 still clears the saved search token.
+		if env.Error.Type == "validation" {
+			continue
+		}
+		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
 		if strings.Trim(string(env.Code), `"`) == "230002" || strings.Trim(string(env.Error.Code), `"`) == "230002" ||
 			strings.Contains(words, "bot not in the chat") || strings.Contains(words, "bot is not in the group") ||
 			strings.Contains(words, "bot_not_in_chat") {
@@ -2133,6 +2161,9 @@ func classifyFailure(result commandResult) *Error {
 		case sub == "expired":
 			return cliError(KindExpired, nil)
 		}
+	}
+	if d := cliwire.ParseDiagnostic(result.stdout, result.stderr); d != nil {
+		return &Error{Kind: KindOther, Diagnostic: d}
 	}
 	text := strings.ToLower(string(result.stdout) + "\n" + string(result.stderr))
 	switch {

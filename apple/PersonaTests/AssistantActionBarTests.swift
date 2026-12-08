@@ -69,7 +69,7 @@ struct AssistantActionBarTests {
     /// Needs You and In Progress are always visible on the bar; To Verify appears while `user_check` rows exist (or its
     /// tray is open); Finished appears on the bar only while its tray is open, reachable from any open tray's header.
     @Test func finishedIsNotPersistentOnCollapsedBar() {
-        #expect(ActionTray.allCases == [.needsYou, .running, .verify, .finished])
+        #expect(ActionTray.allCases == [.needsYou, .running, .verify, .finished, .summary])
         let empty = ActionTrayContent(split([]))
         #expect(empty.entries(open: nil) == [.needsYou, .running])
         #expect(empty.entries(open: .running) == [.needsYou, .running])
@@ -283,7 +283,7 @@ struct AssistantActionBarTests {
         #expect(r.needsYou.isEmpty && r.running.isEmpty && r.shelved.isEmpty)
         let content = ActionTrayContent(r)
         #expect(content.finished.map(\.id) == ["task:newer", "task:seen", "task:older", "task:almost"])
-        #expect(content.count(.finished) == 4)
+        #expect(content.count(.finished) == 3, "Finished counts the rows nobody opened yet (#25668), the seen one is listed, not counted")
         #expect(content.count(.running) == 0)
         // opening the new one keeps it, as seen
         var opened = newer

@@ -102,6 +102,8 @@ type assistantProc struct {
 	categories sessionCategoriesState
 	// guest: started as a guest conversation (no Bash, no gateEnv / PERSONA_CATEGORIES).
 	guest bool
+	// guestLaunchDone: the one-shot pre-start launcher.env bootstrap for a local Claude guest has completed.
+	guestLaunchDone atomic.Bool
 	// origin is set before the process can make its first model tool call, including while Codex still has a proc-* id.
 	origin string
 	// stderrDone closes when its stderr ends (watchAssistantStderr has read all of it): what a failed start printed
@@ -360,7 +362,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (bool, stri
 	}
 	if n.state != nil {
 		if st, ok := n.state.get(id); ok {
-			if (st.RuntimeAssistant && st.Pane == "") || n.roomState(st) {
+			if (st.RuntimeAssistant && st.Pane == "") || n.roomStateIn(st, pass) {
 				return true, ""
 			}
 			if cwd := n.resolvedCodexAssistantDir(id, st, pass); cwd != "" {
@@ -1559,13 +1561,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.forgetTaskInventory()
 				p.stop()
 				n.rememberTasks(id, nil)
+				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
+				// retiring runner's slot to be released (including restartForRecovery); no per-call-site wait needed.
 			} else {
-				old := p
 				n.stopAssistantProcessAndForgetTasks(id)
-				// Runner hosting guards one launch per conversation in this process; the old runner releases that
-				// slot only once its event loop has reaped it, so wait before the replacement spawns (window,
-				// permission, tool-set, instruction or category restarts all go through this branch).
-				waitRunnerRetiredForRestart(old)
+				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
+				// retiring runner's slot to be released (window, permission, tool-set, instruction or category
+				// restarts all go through this branch); no per-call-site wait is needed.
 			}
 			p = nil
 			if proto.IsExternalLauncher(launcher) {
@@ -2513,6 +2515,10 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 
 // assistantSessions lists running headless conversations as live sessions.
 func (n *Node) assistantSessions() []proto.Session {
+	return n.assistantSessionsIn(nil)
+}
+
+func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 	n.mu.Lock()
 	procs := make([]*assistantProc, 0, len(n.procs))
 	for _, p := range n.procs {
@@ -2564,8 +2570,8 @@ func (n *Node) assistantSessions() []proto.Session {
 		}
 		var record turnFailure // the transcript's word on a failed turn
 		var m quickMeta
-		if path := n.transcriptPath(p.id); path != "" {
-			if st, err := os.Stat(path); err == nil {
+		if path := n.transcriptPathIn(p.id, pass); path != "" {
+			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
 				n.setSessionContext(&s, m)
@@ -2596,7 +2602,7 @@ func (n *Node) assistantSessions() []proto.Session {
 		if p.agent == "codex" && p.cx != nil {
 			p.cx.speedRow(&s)
 		}
-		n.decorate(&s)
+		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
 	return out
