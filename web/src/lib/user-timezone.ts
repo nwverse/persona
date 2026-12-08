@@ -6,14 +6,17 @@
 // (timezone_picked) and ignores an empty value; this is a device sync, idempotent per page session.
 import { api, getToken, isTemporaryViewSession, onCredentialChange } from "./api";
 
-let syncedZone: string | undefined;
-let inFlight: Promise<void> | undefined;
-let started = false;
-// The sync promise usage reads await. It is replaced on every new credentialed attempt (the on-demand
-// startup sync, a credential/owner change, or a retry), so a usage read after an owner switch waits
-// for the NEW owner's zone write instead of the first owner's settled promise (independent review
-// round 2, finding 1). The promise never rejects: a failed write is swallowed and clears syncedZone.
+// The gate usage reads await: always the newest attempt's settled promise. It is replaced whenever a new
+// credential/zone needs a write — including a credential switch while the previous owner's PUT is still in
+// flight (round 3 finding 1): the new owner gets its own PUT and readers wait for THAT attempt.
 let currentSync: Promise<void> | null = null;
+let attemptSeq = 0;
+let latestAttemptId = 0;
+let latestCred: string | null = null;
+let latestZone: string | null = null;
+let latestSettled: Promise<void> | null = null;
+let latestState: "none" | "in-flight" | "ok" | "failed" = "none";
+let started = false;
 
 /** The browser's IANA zone (e.g. "Asia/Shanghai"), falling back to UTC when Intl is unavailable. */
 export function browserTimeZone(): string {
@@ -24,66 +27,97 @@ export function browserTimeZone(): string {
   }
 }
 
-/** A credential exists for an authenticated-style profile write; temporary/read-only sessions must not write. */
-function hasCredential(): boolean {
+/** The current credential key (token) that owns a profile write; null when signed out or in a
+ *  temporary/read-only session (those must not write). */
+function currentCredential(): string | null {
   try {
-    return Boolean(getToken()) && !isTemporaryViewSession();
+    const token = getToken();
+    if (!token || isTemporaryViewSession()) return null;
+    return token;
   } catch {
-    return Boolean(getToken());
+    try {
+      return getToken() || null;
+    } catch {
+      return null;
+    }
   }
 }
 
-/**
- * Ordering gate for usage history reads: resolves once the current credentialed timezone sync has
- * settled. Starts the sync on demand when the shell's post-render starter has not run yet — a lazy
- * Resources/Token Calendar chunk can issue its first usage read before `app-after-render` loads
- * (`main.tsx` renders App first and dynamically imports the post-render module afterwards).
- */
-export function ensureBrowserTimezoneSynced(): Promise<void> {
-  return currentSync ?? syncBrowserTimezone();
+/** Start one zone PUT for the given credential/zone and publish its never-rejecting settled promise as
+ *  the current gate. Concurrent attempts for different credentials are allowed: each PUT carries the
+ *  token active when the request is built, so ownership is correct. Settlement only updates the shared
+ *  "latest" state when this attempt is still the newest one. */
+function startAttempt(cred: string, zone: string): Promise<void> {
+  const id = ++attemptSeq;
+  latestAttemptId = id;
+  latestCred = cred;
+  latestZone = zone;
+  latestState = "in-flight";
+  const put = api<unknown>("/assistant", { method: "PUT", json: { timezone: zone } });
+  const settled = put.then(
+    () => {
+      if (latestAttemptId === id) latestState = "ok";
+    },
+    () => {
+      if (latestAttemptId === id) latestState = "failed";
+    },
+  ).then(
+    () => undefined,
+    () => undefined,
+  );
+  latestSettled = settled;
+  currentSync = settled;
+  return settled;
 }
 
-/** Readiness gate kept for existing callers/tests; delegates to the on-demand ensure. */
+/**
+ * Ordering gate for usage history reads: resolves once the sync for the CURRENT credential has settled.
+ * Starts the sync on demand when the shell's post-render starter has not run yet — a lazy
+ * Resources/Token Calendar chunk can issue its first usage read before `app-after-render` loads — and
+ * detects a credential change that happened before the credential listener was registered by comparing
+ * the current token with the one the tracked attempt was started for.
+ */
+export function ensureBrowserTimezoneSynced(): Promise<void> {
+  return syncBrowserTimezone();
+}
+
+/** Readiness gate kept for existing callers/tests; delegates to the credential-aware ensure. */
 export function timezoneSyncReady(): Promise<void> {
   return ensureBrowserTimezoneSynced();
 }
 
-/** Report this browser's zone. Failures are swallowed: the page works with the hub zone. With no token
- *  (or a temporary/read-only session) it sends nothing and settles the gate so usage reads take their own
- *  auth path; the credential listener retries after login. Joins an in-flight write before the zone
- *  early-return because `syncedZone` is marked before the PUT starts. */
+/** Report this browser's zone for the current credential. Failures are swallowed: the page works with
+ *  the hub zone. Joins the latest attempt only when it targets the same credential+zone and is still
+ *  in flight or succeeded; a changed credential (owner switch, even mid-PUT), a changed zone, or a
+ *  failed attempt starts a fresh one. With no credential it settles the gate so usage reads take their
+ *  own auth path. */
 export function syncBrowserTimezone(): Promise<void> {
   const zone = browserTimeZone();
-  if (!zone || !hasCredential()) {
+  const cred = currentCredential();
+  if (!zone || !cred) {
     currentSync = Promise.resolve();
     return currentSync;
   }
-  if (inFlight) return inFlight;
-  if (zone === syncedZone && currentSync) return currentSync;
-  syncedZone = zone;
-  const p = api<unknown>("/assistant", { method: "PUT", json: { timezone: zone } })
-    .then(() => undefined)
-    .catch(() => {
-      // Allow a later startup/credential/retry attempt to report again after a transient failure.
-      syncedZone = undefined;
-    })
-    .finally(() => {
-      inFlight = undefined;
-    });
-  inFlight = p;
-  currentSync = p; // the catch above makes p never reject
-  return p;
+  if (
+    latestSettled &&
+    latestCred === cred &&
+    latestZone === zone &&
+    (latestState === "in-flight" || latestState === "ok")
+  ) {
+    return latestSettled;
+  }
+  return startAttempt(cred, zone);
 }
 
 /** Start the one-time device sync from the post-render shell, and re-sync when the credential/owner changes
- *  (e.g. a fresh login after the shell first mounted, or sign-out/sign-in). Safe to call once; an on-demand
- *  sync already started by a usage read is joined rather than duplicated. */
+ *  (e.g. a fresh login after the shell first mounted, sign-out/sign-in, or an owner switch while a PUT is
+ *  in flight). Safe to call once; an on-demand sync already started by a usage read is joined when it
+ *  matches the current credential. */
 export function startBrowserTimezoneSync(): void {
   if (started) return;
   started = true;
   void syncBrowserTimezone();
   onCredentialChange?.(() => {
-    syncedZone = undefined;
     void syncBrowserTimezone();
   });
 }
