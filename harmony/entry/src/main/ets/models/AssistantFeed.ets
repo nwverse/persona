@@ -63,6 +63,8 @@ export interface DecisionBlockerState {
   readonly mid: string;
   readonly sid: string;
   readonly recorded: boolean;
+  readonly choice?: string;
+  readonly round?: string;
 }
 
 function makeMessageClientId(counter: number): string {
@@ -2199,6 +2201,74 @@ export class AssistantFeedModel {
     const row = ResourceRow.from(todo, 'todo'); row.manager = this.owner; return row;
   }
 
+  /**
+   * Opens a covering/superseding task referenced by `covered_by` or `view.line.args.todo_id` (`#25898`).
+   * Looks up loaded todos first and falls back to explicit title metadata only when `id` is verified non-empty.
+   */
+  openCoveringTodo(id: string, fallbackTitle: string = ''): ResourceRow | undefined {
+    const cleanId = (id || '').trim();
+    if (!cleanId || !this.current(this.generation)) return undefined;
+    const direct = this.openTodo(cleanId);
+    if (direct) return direct;
+    const owned = this.todo(cleanId);
+    const found = Object.keys(owned).length
+      ? owned
+      : (this.directoryTodos.find((value: Record<string, Object>) => Wire.text(value, 'id') === cleanId) || {});
+    if (Object.keys(found).length > 0 && Wire.text(found, 'manager', this.owner) === this.owner) {
+      const row = ResourceRow.from(found, 'todo');
+      row.manager = this.owner;
+      return row;
+    }
+    if (!fallbackTitle.trim()) return undefined;
+    const row = new ResourceRow(cleanId, fallbackTitle.trim(), 'todo');
+    row.manager = this.owner;
+    return row;
+  }
+
+  /** Authenticated fetch for sanitized visual-evidence todo images (`#24067`). */
+  async fetchDecisionVisualImageBytes(todoId: string, imageUrl: string): Promise<ArrayBuffer | undefined> {
+    const run = this.generation;
+    const cleanId = (todoId || '').trim();
+    const path = (imageUrl || '').trim();
+    const expectedPrefix = cleanId ? '/api/v1/todos/' + segment(cleanId) + '/images/decision-' : '';
+    if (!expectedPrefix || !path.startsWith(expectedPrefix)) return undefined;
+    const suffix = path.slice(expectedPrefix.length);
+    if (!/^[-0-9T:.Z]+$/.test(suffix)) return undefined;
+    if (!this.current(run) || !this.repository) return undefined;
+    const repository = this.repository;
+    const routeSnapshot = this.routeSnapshot();
+    const route = this.ownerPath(path);
+    try {
+      const response = await repository.transport.requestBytes(route);
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return undefined;
+      }
+      return response.data;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  /** Authenticated eager download for inline decision-prose image refs (`#22425`). */
+  async fetchDecisionMachineImageBytes(machineId: string, filePath: string, cwd: string = '~'): Promise<ArrayBuffer | undefined> {
+    const run = this.generation;
+    const mid = (machineId || '').trim();
+    const cleanPath = (filePath || '').trim();
+    if (!mid || !cleanPath || !this.current(run) || !this.repository) return undefined;
+    const repository = this.repository;
+    const routeSnapshot = this.routeSnapshot();
+    const route = '/api/v1/machines/' + segment(mid) + '/file/download?path=' + segment(cleanPath) + '&cwd=' + segment(cwd || '~');
+    try {
+      const response = await repository.transport.requestBytes(route);
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return undefined;
+      }
+      return response.data;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   openAgent(todoId: string, agent: Record<string, Object>): ResourceRow | undefined {
     if (!this.current(this.generation) || Wire.text(this.todo(todoId), 'origin') !== this.conversationId) return undefined;
     const machine = Wire.text(agent, 'machine_id'), session = Wire.text(agent, 'session_id');
@@ -2430,7 +2500,9 @@ export class AssistantFeedModel {
           dialog: Wire.text(errInfo, 'dialog'),
           mid: Wire.text(errInfo, 'machine_id'),
           sid: Wire.text(errInfo, 'session_id'),
-          recorded: true
+          recorded: true,
+          choice: option,
+          round
         });
         return false;
       }
