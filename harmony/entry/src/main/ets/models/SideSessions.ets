@@ -1,6 +1,16 @@
+import { util } from '@kit.ArkTS';
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
-import { isAside } from '../core/SideChat';
+import {
+  buildSideSourceUrl,
+  isAside,
+  SideQuestionTabBook
+} from '../core/SideChat';
+import type {
+  SideQuestionDraftState,
+  SideQuestionQuote,
+  SideQuestionTab
+} from '../core/SideChat';
 import type {
   SideFoldChildrenMeta,
   SideFoldResult,
@@ -342,3 +352,144 @@ export function collectSidesForTarget(
   };
   return result;
 }
+
+class SideParentIdentity {
+  machine: string = '';
+  session: string = '';
+  constructor(machine: string, session: string) {
+    this.machine = machine;
+    this.session = session;
+  }
+}
+
+@ObservedV2
+export class SideQuestionTabsStore {
+  @Trace revision: number = 0;
+  private readonly book: SideQuestionTabBook = new SideQuestionTabBook();
+
+  private ownerKey(model: ClientModel): string {
+    return (model.profile.hubId || model.profile.id || '') + '|' + (model.profile.manager || '');
+  }
+
+  private parentIdentity(row: ResourceRow): SideParentIdentity {
+    const data = row.data();
+    const foldedUnder = Wire.text(data, 'folded_under') || Wire.text(data, 'origin_ref') || Wire.text(data, 'parent_agent_id');
+    const session = foldedUnder || row.session || Wire.text(data, 'session_id') || row.id;
+    const machine = Wire.text(data, 'folded_under_machine_id') || row.machine || '';
+    return new SideParentIdentity(machine, session);
+  }
+
+  tabsFor(model: ClientModel, parentRow: ResourceRow): readonly SideQuestionTab[] {
+    const _rev = this.revision;
+    void _rev;
+    const identity = this.parentIdentity(parentRow);
+    return this.book.tabsFor(this.ownerKey(model), identity.machine, identity.session);
+  }
+
+  draftsFor(model: ClientModel, parentRow: ResourceRow): readonly SideQuestionTab[] {
+    const _rev = this.revision;
+    void _rev;
+    const identity = this.parentIdentity(parentRow);
+    return this.book.draftsFor(this.ownerKey(model), identity.machine, identity.session);
+  }
+
+  draftState(draftId: string): SideQuestionDraftState | undefined {
+    const _rev = this.revision;
+    void _rev;
+    return this.book.draftState(draftId);
+  }
+
+  rememberLiveTab(model: ClientModel, parentRow: ResourceRow, sideRow: ResourceRow): string {
+    const sid = sideRow.session || sideRow.id;
+    if (!sid) return '';
+    const identity = this.parentIdentity(parentRow);
+    this.book.rememberTab(this.ownerKey(model), identity.machine, identity.session, sid, false, '');
+    this.revision++;
+    return sid;
+  }
+
+  openNewDraftTab(
+    model: ClientModel,
+    parentRow: ResourceRow,
+    quote?: SideQuestionQuote,
+    initialQuestion: string = ''
+  ): string {
+    const identity = this.parentIdentity(parentRow);
+    const sourceSid = parentRow.session || parentRow.id;
+    const draftId = 'draft:' + util.generateRandomUUID();
+    this.book.openNewDraftTab(
+      this.ownerKey(model),
+      identity.machine,
+      identity.session,
+      sourceSid,
+      draftId,
+      quote,
+      initialQuestion
+    );
+    this.revision++;
+    return draftId;
+  }
+
+  updateDraftQuestion(draftId: string, question: string): void {
+    this.book.updateDraftQuestion(draftId, question);
+    this.revision++;
+  }
+
+  removeDraftQuote(draftId: string, index: number): void {
+    this.book.removeDraftQuote(draftId, index);
+    this.revision++;
+  }
+
+  closeTab(model: ClientModel, parentRow: ResourceRow, tabId: string): string | undefined {
+    const identity = this.parentIdentity(parentRow);
+    const next = this.book.closeTab(this.ownerKey(model), identity.machine, identity.session, tabId);
+    this.revision++;
+    return next;
+  }
+
+  replaceDraftWithSession(model: ClientModel, parentRow: ResourceRow, draftId: string, sessionId: string): void {
+    const identity = this.parentIdentity(parentRow);
+    this.book.replaceDraftTab(this.ownerKey(model), identity.machine, identity.session, draftId, sessionId);
+    this.revision++;
+  }
+
+  reopenDraft(model: ClientModel, parentRow: ResourceRow, draftTab: SideQuestionTab): void {
+    const identity = this.parentIdentity(parentRow);
+    this.book.rememberTab(
+      this.ownerKey(model),
+      identity.machine,
+      identity.session,
+      draftTab.id,
+      true,
+      draftTab.sourceSessionId
+    );
+    this.revision++;
+  }
+
+  clearAll(): void {
+    this.book.clearAll();
+    this.revision++;
+  }
+
+  openSelectionTab(
+    model: ClientModel,
+    parentRow: ResourceRow,
+    text: string,
+    from: string,
+    isAssistant: boolean,
+    itemId: string,
+    fallbackTitle: string
+  ): string {
+    const sid = parentRow.session || parentRow.id;
+    const quote: SideQuestionQuote = {
+      text: text.trim(),
+      from,
+      sourceUrl: buildSideSourceUrl(isAssistant, parentRow.machine, sid, itemId),
+      sourceLabel: parentRow.title || fallbackTitle,
+      messageId: itemId
+    };
+    return this.openNewDraftTab(model, parentRow, quote, '');
+  }
+}
+
+export const sideQuestionTabsStore: SideQuestionTabsStore = new SideQuestionTabsStore();

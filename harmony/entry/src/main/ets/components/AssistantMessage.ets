@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import type { ConversationPhotoRequest, LoadedMessageImage } from '../core/MessageImageGallery';
 import { ClientModel } from '../models/ClientModel';
 import { AssistantFeedModel } from '../models/AssistantFeed';
@@ -7,11 +8,19 @@ import { assistantCardResource } from '../models/AssistantCardLinks';
 import { ChatMessage, ResourceRow, Wire } from '../models/Wire';
 import { AssistantMessagePart, assistantMessageParts } from '../core/AssistantCardText';
 import { AssistantViewCard } from './AssistantViewCard';
-import { ConversationMarkdownCache } from '../core/Markdown';
+import {
+  ConversationMarkdownCache,
+  extractReplyEntityLinks,
+  resolveReplyMarkdownLinks
+} from '../core/Markdown';
+import type { MarkdownEntityKind, ReplyEntityLinkItem, TodoTitleEntry } from '../core/Markdown';
 import { ReplyTranslationEntry } from '../models/ReplyTranslationStore';
 import { MarkdownText } from './MarkdownText';
+import { Colors } from '../design/Colors';
+import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { Haptics } from '../platform/Haptics';
 
 @ComponentV2
 export struct AssistantMessage {
@@ -35,31 +44,63 @@ export struct AssistantMessage {
   @Event onReadAloudSelection: (text: string) => void = () => {};
   @Local parts: BoundRow<AssistantMessagePart>[] = [];
   @Local item: Record<string, Object> = {};
+  @Local private entityLinks: ReplyEntityLinkItem[] = [];
   private partsOwner: ClientModel | undefined;
   private partsScope: string = '';
   private sourceText: string = '';
   private partsExtractSlots: boolean = false;
+  private lastTodosStamp: string = '';
+
+  private cachedTodos(): TodoTitleEntry[] {
+    const out: TodoTitleEntry[] = [];
+    const seen = new Set<string>();
+    const addEntry = (id: string, title: string, manager: string): void => {
+      if (!id || !title) return;
+      const key = id + '|' + manager;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ id, title, manager });
+    };
+    const modelTodos = this.model.todos || [];
+    for (let i = 0; i < modelTodos.length; i++) {
+      const row = modelTodos[i];
+      addEntry(row.id, row.title, row.manager || '');
+    }
+    const feedTodos = this.feed.todos || [];
+    for (let i = 0; i < feedTodos.length; i++) {
+      const row = feedTodos[i];
+      addEntry(Wire.text(row, 'id'), Wire.text(row, 'title'), Wire.text(row, 'manager'));
+    }
+    return out;
+  }
 
   private displayText(): string {
     const t = this.translation;
-    if (t && t.visible) {
-      return t.inPlace ? t.translatedMarkdown() : t.bilingualMarkdown();
-    }
-    return this.message.text;
+    const raw = (t && t.visible)
+      ? (t.inPlace ? t.translatedMarkdown() : t.bilingualMarkdown())
+      : this.message.text;
+    const todos = this.cachedTodos();
+    if (todos.length === 0) return raw;
+    return resolveReplyMarkdownLinks(raw, todos, this.model.selected.manager || this.model.profile.manager);
   }
   private extractsSlots(): boolean {
     const t = this.translation;
     return !!(t && t.visible && !t.inPlace);
   }
   aboutToAppear(): void { this.syncSource(); }
-  @Monitor('message', 'model', 'model.profile', 'model.selected', 'translation', 'translationVersion')
+  @Monitor('message', 'model', 'model.profile', 'model.selected', 'model.todos', 'feed.todos', 'translation', 'translationVersion')
   sourceChanged(): void { this.syncSource(); }
   private syncSource(): void {
     const target = this.model.target(), id = this.message.itemId;
     const scope = JSON.stringify([target, id, this.message.ownerTarget]);
+    const todos = this.cachedTodos();
+    const todosStamp = String(todos.length) + ':' + (todos.length > 0 ? todos[0].id + '=' + todos[0].title : '');
     const source = this.displayText();
     const extractSlots = this.extractsSlots();
-    if (this.partsOwner === this.model && this.partsScope === scope && this.sourceText === source && this.partsExtractSlots === extractSlots) return;
+    if (this.partsOwner === this.model && this.partsScope === scope && this.sourceText === source &&
+      this.partsExtractSlots === extractSlots && this.lastTodosStamp === todosStamp) {
+      return;
+    }
     const trusted = this.model.selected.kind === 'conversation' && this.message.role === 'assistant' && this.message.ownerTarget === target && !!id;
     this.item = Wire.payload(['id', 'item_id', 'kind', 'role', 'text', 'conversation', 'manager'],
       [id, id, 'text', 'assistant', this.message.text, this.model.selected.id, this.model.profile.manager]);
@@ -67,7 +108,23 @@ export struct AssistantMessage {
       [new AssistantMessagePart('text:0', source)];
     this.parts = reconcileBoundRows(this.parts, parts, (part: AssistantMessagePart) => part.id,
       this.partsOwner, this.model, this.partsScope, scope);
+    this.entityLinks = extractReplyEntityLinks(source, todos, this.model.selected.manager || this.model.profile.manager);
     this.partsOwner = this.model; this.partsScope = scope; this.sourceText = source; this.partsExtractSlots = extractSlots;
+    this.lastTodosStamp = todosStamp;
+  }
+  private entitySymbol(kind: MarkdownEntityKind): Resource {
+    if (kind === 'task') return Symbols.calendar;
+    if (kind === 'agent') return Symbols.agents;
+    if (kind === 'conversation') return Symbols.persona;
+    return Symbols.document;
+  }
+  private openEntityLink(link: ReplyEntityLinkItem): void {
+    Haptics.tap();
+    if (link.openAddress.startsWith('persona://')) {
+      this.openResource(link.openAddress);
+      return;
+    }
+    this.onLink(link.openAddress);
   }
   private openResource(address: string): void {
     if (!this.active || this.message.ownerTarget !== this.model.target()) return;
@@ -75,6 +132,36 @@ export struct AssistantMessage {
     if (!row) { this.model.error = 'assistant_view_invalid_target'; return; }
     if (!row.title) row.title = tr(row.kind === 'todo' ? 'todos' : row.kind === 'knowledge' ? 'knowledge' : row.kind === 'conversation' ? 'main_chat' : 'agents');
     this.onOpenResource(row);
+  }
+  @Builder entityLinkChip(link: ReplyEntityLinkItem) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.entitySymbol(link.kind))
+          .fontSize(String(Tokens.typeSize('caption', false)) + 'vp')
+          .fontColor([Colors.reference])
+        Text(link.label)
+          .fontFamily(link.isCodeLabel ? 'monospace' : undefined)
+          .fontSize(Tokens.typeSize('caption', false))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(link.isCodeLabel ? Colors.link : Colors.reference)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+      }
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      .borderRadius(Tokens.radiusBadge)
+      .backgroundColor(Colors.aiWash)
+      .border({ width: Tokens.hairline, color: Colors.divider })
+    }
+    .constraintSize({ maxWidth: '100%', minHeight: Tokens.touch })
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .bindTips(link.hoverId || link.label)
+    .accessibilityText(link.label)
+    .onClick(() => this.openEntityLink(link))
+    .id('chat.reply.entity_link.' + this.message.id + '.' + link.id)
   }
   build() {
     Column({ space: Tokens.gap }) {
@@ -86,6 +173,18 @@ export struct AssistantMessage {
           onQuoteSelection: (text: string) => this.onQuoteSelection(text), onCreateTodoSelection: (text: string) => this.onCreateTodoSelection(text),
           onReadAloudSelection: (text: string) => this.onReadAloudSelection(text) })
       }, (part: BoundRow<AssistantMessagePart>) => part.key)
+      if (!this.streaming && this.entityLinks.length > 0) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) }
+        }) {
+          ForEach(this.entityLinks, (link: ReplyEntityLinkItem, index: number) => {
+            this.entityLinkChip(link)
+          }, (link: ReplyEntityLinkItem, index: number) => String(index) + ':' + link.url + ':' + link.label)
+        }
+        .width('100%')
+        .id('chat.reply.entity_links.' + this.message.id)
+      }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

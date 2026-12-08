@@ -18,6 +18,7 @@ import {
   buildStrictSwitchRequest,
   defaultRuleForConversation,
   effectiveAssistantSetup,
+  isLauncherPickableUnderSupervision,
   isOtherEngine,
   isSuccessSwitchPhase,
   isTerminalSwitchPhase,
@@ -381,8 +382,9 @@ export class AssistantModelSwitchController {
   }
 
   launcherEligibleForRule(option: AssistantLauncherOption): boolean {
-    if (this.defaultRule === 'supervise') return launcherSupervisionPolicy(option);
-    return true;
+    const supervised = this.supervisionRequired || this.defaultRule === 'supervise';
+    if (!supervised) return true;
+    return isLauncherPickableUnderSupervision(option, this.effectiveSetup.launcher, true);
   }
 
   otherEngineDisplay(option: AssistantLauncherOption): string {
@@ -564,7 +566,7 @@ export class AssistantModelSwitchController {
     if (!cid || !sourceMachineId || !targetMachineId || !targetLauncher || this.saving) return false;
     if (!replayFrozen) {
       const targetOption = this.launchers.find((l: AssistantLauncherOption) => l.name === targetLauncher);
-      if (this.supervisionRequired && targetOption && !launcherSupervisionPolicy(targetOption)) {
+      if (this.supervisionRequired && targetOption && !isLauncherPickableUnderSupervision(targetOption, this.effectiveSetup.launcher, true)) {
         this.confirmSwitchOpen = false;
         this.error = 'assistant_model_switch_supervision_blocked';
         return false;
