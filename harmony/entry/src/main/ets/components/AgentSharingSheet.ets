@@ -26,13 +26,16 @@ import {
   buildShareCreatePayload,
   buildSharePatchPayload,
   buildSharePreviewPayload,
+  canSubmitShareCreate,
   compactShareExcerpt,
   compactShareSnippet,
   compactSummaryRecentMessages,
   effectiveShareOpenAt,
   effectiveShareTransportWarning,
   formatShareTimeRange,
+  isListPreservingShareError,
   isMissingShareEndpointError,
+  isPreCommitShareRefusal,
   isSafeShareLink,
   isWideningShareEdit,
   mapShareHttpCode,
@@ -105,6 +108,7 @@ export struct AgentSharingSheet {
   @Local private shares: ShareMetadata[] = [];
   @Local private catalog: ShareCatalog | undefined = undefined;
   @Local private preview: SharePreview | undefined = undefined;
+  @Local private freshPreviewRequired: boolean = false;
   @Local private previewSheetOpen: boolean = false;
   @Local private selectionMode: ShareSelectionMode = 'all';
   @Local private fromMessageId: string = '';
@@ -229,6 +233,7 @@ export struct AgentSharingSheet {
     const fresh = (): boolean => this.mounted && seq === this.reqSeq && owner === this.model && owner.owns(gen, scope);
     this.phase = 'loading';
     this.errorCode = '';
+    this.freshPreviewRequired = false;
     this.claimFeedbackKind = '';
     try {
       const catRaw = await owner.repo().call(
@@ -282,6 +287,7 @@ export struct AgentSharingSheet {
 
   private resetFormForCreate(): void {
     this.preview = undefined;
+    this.freshPreviewRequired = false;
     this.previewSheetOpen = false;
     this.selectionMode = 'all';
     this.fromMessageId = '';
@@ -383,11 +389,15 @@ export struct AgentSharingSheet {
   }
 
   private canCreateNow(): boolean {
-    if (this.busy || !this.catalog || !this.catalog.can_share) return false;
-    if (this.preview && !this.preview.can_create) return false;
-    if (!this.hasValidSelection()) return false;
-    if (this.needsHttpRiskAck() && !this.httpRiskAck) return false;
-    return true;
+    return canSubmitShareCreate({
+      busy: this.busy,
+      canShare: !!this.catalog?.can_share,
+      preview: this.preview,
+      freshPreviewRequired: this.freshPreviewRequired,
+      hasValidSelection: this.hasValidSelection(),
+      needsHttpAck: this.needsHttpRiskAck(),
+      httpRiskAck: this.httpRiskAck
+    });
   }
 
   private hasPendingEditChanges(): boolean {
@@ -460,6 +470,7 @@ export struct AgentSharingSheet {
         this.shareHeaders()
       );
       this.preview = parseSharePreview(raw);
+      this.freshPreviewRequired = false;
       setTimeout(() => {
         try { this.previewScroller.scrollEdge(Edge.Bottom); } catch (_) {}
       }, 60);
@@ -572,13 +583,22 @@ export struct AgentSharingSheet {
       }
       this.createdShare = share;
       this.createdUrl = url;
+      this.freshPreviewRequired = false;
       this.previewSheetOpen = false;
       this.shares = [share].concat(this.shares.filter((item: ShareMetadata) => item.share_id !== share.share_id));
       this.phase = 'created';
       Haptics.success();
     } catch (err) {
       Haptics.error();
-      this.errorCode = mapShareHttpCode(err as Object, this.isAssistantMode());
+      const errObj = err as Object;
+      const code = mapShareHttpCode(errObj, this.isAssistantMode());
+      this.errorCode = code;
+      if (isPreCommitShareRefusal(errObj, this.isAssistantMode())) {
+        this.freshPreviewRequired = true;
+        this.preview = undefined;
+        this.httpRiskAck = false;
+        this.previewSheetOpen = false;
+      }
     } finally {
       this.busy = false;
     }
@@ -734,6 +754,7 @@ export struct AgentSharingSheet {
   private async issueCopyableLink(share: ShareMetadata): Promise<void> {
     if (this.issuingLinkShareId || share.status !== 'active') return;
     this.issuingLinkShareId = share.share_id;
+    this.errorCode = '';
     try {
       const raw = await this.model.repo().call(
         shareIssueLinkPath(this.targetKind(), share.share_id),
@@ -1009,7 +1030,7 @@ export struct AgentSharingSheet {
       .alignItems(HorizontalAlign.Start)
     } else if (allowIssue && status === 'active' && !this.linkRecoveryUnsupported) {
       Column({ space: Tokens.spaceXs }) {
-        Text(tr('share_legacy_recovery_notice'))
+        Text(tr('share_copyable_link_prompt'))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1800,7 +1821,8 @@ export struct AgentSharingSheet {
           } else {
             if (this.guidance().blocking) {
               this.guidanceCard(this.guidance())
-            } else {
+            }
+            if (!this.guidance().blocking || this.shares.length > 0 || isListPreservingShareError(this.errorCode)) {
               if (this.catalog?.can_share) {
                 Button(tr('share_new_link_action'), { type: ButtonType.Capsule })
                   .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
@@ -1884,7 +1906,7 @@ export struct AgentSharingSheet {
       .width('100%')
       .layoutWeight(1)
 
-      if (this.phase === 'form' && this.catalog && !this.guidance().blocking) {
+      if (this.phase === 'form' && this.catalog && (!this.guidance().blocking || this.freshPreviewRequired)) {
         Divider().strokeWidth(Tokens.divider).color(Colors.divider)
         Row({ space: Tokens.spaceS }) {
           Button(tr('share_preview_action'), { type: ButtonType.Capsule })

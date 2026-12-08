@@ -1,4 +1,11 @@
 import { parseSettingsV2CategoryPage, settingsV2CategoryMeta } from './SettingsV2Registry.ts';
+import type { AssistantStripLayout } from './AssistantStripSwipe.ts';
+import {
+  computeStripBottomRoomVp,
+  PHONE_TAB_BAR_HEIGHT_VP,
+  shouldKeepStripBottomRoom,
+  shouldShowStripBottomBar
+} from './AssistantStripSwipe.ts';
 
 /**
  * Pure navigation, sheet, title, pane, and overlay state math extracted from Index.ets (#23046).
@@ -154,9 +161,42 @@ export function computeCompactNavigationInsetVp(
   return Math.max(0, compactStatusInset - safeTopVp);
 }
 
-export function computeToastBottomOffsetVp(keyboardVp: number, safeBottomVp: number): number {
+export function normalizePhoneNavigationLayout(phoneNavigation: string): AssistantStripLayout {
+  if (phoneNavigation === 'merged' || phoneNavigation === 'tabs') return phoneNavigation;
+  return 'separate';
+}
+
+export function shouldKeepPhoneBarRoom(phoneNavigation: string, keyboardHeightPx: number): boolean {
+  return shouldKeepStripBottomRoom(normalizePhoneNavigationLayout(phoneNavigation), keyboardHeightPx > 0);
+}
+
+export function computePhoneBottomBarRoomVp(
+  phoneNavigation: string,
+  keyboardHeightPx: number,
+  barHeightVp: number = PHONE_TAB_BAR_HEIGHT_VP
+): number {
+  return computeStripBottomRoomVp(normalizePhoneNavigationLayout(phoneNavigation), keyboardHeightPx > 0, barHeightVp);
+}
+
+export function isPhoneBottomBarVisible(
+  phoneNavigation: string,
+  keyboardHeightPx: number,
+  phoneAtRoot: boolean,
+  moreShown: boolean,
+  spacesShown: boolean
+): boolean {
+  return shouldShowStripBottomBar(
+    normalizePhoneNavigationLayout(phoneNavigation),
+    keyboardHeightPx > 0,
+    phoneAtRoot,
+    moreShown,
+    spacesShown
+  );
+}
+
+export function computeToastBottomOffsetVp(keyboardVp: number, safeBottomVp: number, bottomBarRoomVp: number = 0): number {
   if (keyboardVp > 0) return 16;
-  return Math.max(16, safeBottomVp) + 74;
+  return Math.max(16, safeBottomVp) + 74 + Math.max(0, bottomBarRoomVp);
 }
 
 export function resolvePeerIndex(section: number): number {
