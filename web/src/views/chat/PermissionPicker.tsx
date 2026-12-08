@@ -8,7 +8,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bypassNote, leavePlanTo, modeConfirmation, modeMenuItems, pickerIcon } from "../../lib/header-mode";
 import { onPermissionPicker } from "../../lib/permissions-command";
-import { BYPASS_MODE, BYPASS_WARNING, listedModeNow, listedModeOption, listedModesOf, modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
+import { BYPASS_MODE, bypassWarning, listedModeNow, listedModeOption, listedModesOf, modeTitle, permissionMode } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import { cx, Menu, useMenu } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
@@ -25,8 +25,8 @@ const LISTED_DEFAULT_ICON: IconName = "shield";
 /** The words a mode's chip and row show on hover: what the mode does (Full access's warning when it is on); none while
  *  the mode is not known. */
 function modeTip(mode: string | undefined): string {
-  if (mode === BYPASS_MODE) return BYPASS_WARNING;
-  return PERMISSION_MODES.find((m) => m.id === mode)?.detail ?? "";
+  if (mode === BYPASS_MODE) return bypassWarning();
+  return permissionMode(mode)?.detail ?? "";
 }
 
 /** The picker's rows: the header's, Plan mode left to the + panel, each with its symbol and its description on hover. A

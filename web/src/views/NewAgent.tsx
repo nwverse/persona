@@ -42,7 +42,7 @@ import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
-import { BYPASS_MODE, BYPASS_WARNING, effortTitle, listedModeOption, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
+import { BYPASS_MODE, bypassWarning, effortTitle, listedModeOption, modeTitle, permissionModes } from "../lib/session-actions";
 import {
   clearRecentSetups, forgetSetup, formHolds, loadRecentSetups, machineModel, recentCards, rememberSetup, setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../lib/recent-setups";
@@ -856,7 +856,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // its runtime narrows permission_modes), or the permission modes a launcher lists (Paseo's other providers) and the
   // efforts its model lists, or Codex's reported efforts alone
   const { agyModes, claudeModes, providerModes } = launcherPermissionKinds(agent, listEntry, nativeOmp);
-  const claudeModeOptions = agyModes ? PERMISSION_MODES.filter((m) => agyModes.includes(m.id)) : PERMISSION_MODES;
+  const claudeModeOptions = agyModes ? permissionModes().filter((m) => agyModes.includes(m.id)) : permissionModes();
   const effectiveClaudeMode = agyModes && mode && !agyModes.includes(mode) ? "" : mode;
   // Codex CLI can omit the first message when prompt_optional is advertised. The App needs one to expose its new chat.
   const codex = agent === "codex";
@@ -1955,7 +1955,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 ))}
               </div>
               <p className={cx("mt-1.5 text-[11.5px]", effectiveClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {effectiveClaudeMode === BYPASS_MODE ? BYPASS_WARNING : claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")}
+                {effectiveClaudeMode === BYPASS_MODE ? bypassWarning() : claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")}
               </p>
             </Field>
           )}
@@ -1973,7 +1973,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 ))}
               </div>
               <p className={cx("mt-1.5 text-submeta", providerMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {providerMode === BYPASS_MODE ? BYPASS_WARNING : t("newagent.provider_mode_hint")}
+                {providerMode === BYPASS_MODE ? bypassWarning() : t("newagent.provider_mode_hint")}
               </p>
             </Field>
           )}
