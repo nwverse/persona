@@ -517,6 +517,13 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 			{"macOS LaunchAgents", "~/Library/LaunchAgents/com.example.agent.plist"},
 			{"lowercase launchagents", "~/library/launchagents/com.example.agent.plist"},
 			{"upper LIBRARY LaunchAgents", "~/LIBRARY/LaunchAgents/com.example.agent.plist"},
+			// $HOME and ${HOME}, quoted or not, read as ~/; a directory counts as itself (#26209).
+			{"quoted $HOME dotfile", `"$HOME/.zshrc"`},
+			{"bare $HOME config", `$HOME/.config/git/config`},
+			{"quoted ${HOME} LaunchAgents", `"${HOME}/Library/LaunchAgents/com.example.agent.plist"`},
+			{"home directory", "~/"},
+			{"LaunchAgents directory", "~/Library/LaunchAgents/"},
+			{"$HOME LaunchAgents directory", `"$HOME/Library/LaunchAgents/"`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				before := len(fh.interactions())
@@ -532,6 +539,13 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 					t.Fatalf("%s (%s): decision=%q with no card", tc.name, tc.out, res.decision)
 				}
 			})
+		}
+
+		// Full access still saves elsewhere under $HOME without a card.
+		before := len(fh.interactions())
+		if res, err := n.larkCheckOutcome(context.Background(), testThread, work, dl+` --output "$HOME/Downloads/img.png"`,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || res.decision != "allow" || len(fh.interactions()) != before {
+			t.Fatalf("$HOME/Downloads in Full access: decision=%q cards=%d err=%v, want allow without card", res.decision, len(fh.interactions())-before, err)
 		}
 
 		// Direct unit checks for case-folded home prefix and safe sibling paths.
