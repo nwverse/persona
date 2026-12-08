@@ -611,8 +611,18 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 			continue
 		}
 		panelCount++
-		if exp, ok := el["expanded"].(bool); !ok || exp {
-			t.Errorf("collapsible_panel expanded = %v, want false", el["expanded"])
+		hdr, _ := el["header"].(map[string]any)
+		titleObj, _ := hdr["title"].(map[string]any)
+		hdrTitle, _ := titleObj["content"].(string)
+		panelEls, _ := el["elements"].([]any)
+		hasImg := slices.ContainsFunc(panelEls, func(raw any) bool {
+			m, _ := raw.(map[string]any)
+			return m["tag"] == "img"
+		})
+		// Screenshots get their own open group; text details stay collapsed.
+		isShots := hasImg || strings.Contains(hdrTitle, "Visual captures") || strings.Contains(hdrTitle, "可视化截图") || strings.Contains(hdrTitle, "スクリーンショット")
+		if exp, ok := el["expanded"].(bool); !ok || exp != isShots {
+			t.Errorf("collapsible_panel %q expanded = %v, want %v", hdrTitle, el["expanded"], isShots)
 		}
 		border, _ := el["border"].(map[string]any)
 		if border["color"] != "grey" || border["corner_radius"] != "6px" {
@@ -621,7 +631,6 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 		if pad, _ := el["padding"].(string); pad == "" {
 			t.Errorf("collapsible_panel missing padding:\n%s", cardJSON)
 		}
-		hdr, _ := el["header"].(map[string]any)
 		icon, _ := hdr["icon"].(map[string]any)
 		if icon["tag"] != "standard_icon" || icon["token"] != "down-small-ccm_outlined" {
 			t.Errorf("collapsible_panel header.icon = %v, want standard_icon down-small-ccm_outlined", hdr["icon"])
