@@ -449,6 +449,16 @@ describe("Markdown cache (#2465)", () => {
     expect(parses.n - before).toBe(4);
   });
 
+  it("keeps a normal quote separate from an oversized quote above it", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const text = "> " + "x".repeat(250_000) + "\n\n> **Kept quote**";
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html.includes("<blockquote")).toBe(true);
+    expect(html.includes("<strong>Kept quote</strong>")).toBe(true);
+  });
+
   it("carries the original link definitions across both prose cuts and card fences", async () => {
     const { renderToStaticMarkup } = await import("react-dom/server");
     const { createElement } = await import("react");

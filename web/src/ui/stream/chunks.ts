@@ -154,8 +154,8 @@ export function longMarkdownBlocks(md: string, maxChars: number): { blocks: Long
       const listItem = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[\t ]|$)/.test(line);
       const startsList = container !== "list" && /^(?:[-+*]|1[.)])[\t ]+\S/.test(line);
       const startsQuote = container === null && quoted;
-      const continuing = container === "list" ? (listItem || indented)
-        : container === "quote" ? quoted : container === "code" && indentedCode;
+      // A blank without a quote marker ends a block quote, even before another quoted line.
+      const continuing = container === "list" ? (listItem || indented) : container === "code" && indentedCode;
       if (heading || startsList || startsQuote || (afterBlank && !continuing)) {
         cut(start);
         container = null;
