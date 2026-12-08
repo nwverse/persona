@@ -20,6 +20,9 @@ MODE = os.environ.get("MOCK_PERSONAL_TODOS", "")
 # how long a restart takes before the module is up (MOCK_PERSONAL_TODOS_RESTART seconds, default 3): screenshots of the
 # restart under way
 RESTART_S = float(os.environ.get("MOCK_PERSONAL_TODOS_RESTART") or 3)
+# MOCK_PERSONAL_TODOS_SECTIONS=1: two items in sections of the user's own ("Home", "Paperwork"), for screenshots of how
+# the due buckets sit with them (#25804)
+SECTIONS = os.environ.get("MOCK_PERSONAL_TODOS_SECTIONS", "") == "1"
 PREFIX = r"/api/v1/modules/personal-todos"
 
 
@@ -53,6 +56,8 @@ def _items():
         item = {"id": tid, "title": title, "created_at": _stamp(now - timedelta(days=3, hours=i)),
                 "updated_at": _stamp(now - timedelta(hours=i))}
         item.update(extra)
+        if SECTIONS and tid in ("todo_pt_rent", "todo_pt_passport"):
+            item["section"] = "Home" if tid == "todo_pt_rent" else "Paperwork"
         out.append(item)
     return out
 
@@ -108,7 +113,7 @@ def _calendar_day(item):
 
 
 def register(d):
-    d.help("MOCK_PERSONAL_TODOS=1|off|restart  Personal To-dos module routes and items around today (#24892), with MOCK_CORE_TASKS=1 beside Tasks; off / restart: not loaded yet, switched off or waiting for a restart, which loads it (#24893)")
+    d.help("MOCK_PERSONAL_TODOS=1|off|restart  Personal To-dos module routes and items around today (#24892), with MOCK_CORE_TASKS=1 beside Tasks; off / restart: not loaded yet, switched off or waiting for a restart, which loads it (#24893); MOCK_PERSONAL_TODOS_SECTIONS=1: two items in sections of their own (#25804)")
     if not MODE:
         return
 
