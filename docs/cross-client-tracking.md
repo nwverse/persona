@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
@@ -66,11 +66,11 @@
    - **Web** (`experiment`): Default-off switch in outward-message settings; task details and Agent session information show exact scope and owner-confirmed revocation. Local full-app light/dark desktop/phone verification uses synthetic APIs; deployed transport acceptance remains pending.
    - **iOS** (`gap`): Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
    - **Android** (`gap`): Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
-   - **Harmony** (`gap`): Dedicated switch and scoped grant panel are pending.
+   - **Harmony** (`experiment`): Default-off agent communication switch with approval polling, scoped delegation list, and owner-confirmed one-tap revocation in Settings Safety and agent permission settings.
 5. **Exit bar**: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
 6. **Evidence**:
    - Issues: [#22464](https://github.com/nwverse/persona/issues/22464)
-   - Paths: `server/internal/assistant/agent_communication.go`, `server/internal/assistant/agent_communication_test.go`, `web/src/views/settings/OutboundMessages.tsx`, `web/src/views/settings/StandingAuthorizations.tsx`
+   - Paths: `server/internal/assistant/agent_communication.go`, `server/internal/assistant/agent_communication_test.go`, `web/src/views/settings/OutboundMessages.tsx`, `web/src/views/settings/StandingAuthorizations.tsx`, `harmony/entry/src/main/ets/core/AgentCommunication.ts`, `harmony/entry/src/main/ets/components/AgentCommunicationScopesCard.ets`, `harmony/tests/wave43b-autonomy-comms-held.test.mjs`
 
 ### assistant-view-v15
 
