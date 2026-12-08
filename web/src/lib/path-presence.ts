@@ -18,12 +18,21 @@ export function isDeviceNamespacePath(path: string): boolean {
   return path === "/dev" || path.startsWith("/dev/") || /^\\\\[.?]\\/.test(path);
 }
 
+/** `/dev/shm` is the tmpfs shared-memory mount: ordinary files there (e.g. `/dev/shm/out.log`) are real
+ *  files even though the path is under `/dev`. Device nodes are reported as kind "device" and rejected by
+ *  `isLinkable` before this fallback; the prefix guard stays for device namespaces such as `/dev/vda1`
+ *  misreported as `file` by an older node (review round 2, finding 4). */
+export function isDevShmPath(path: string): boolean {
+  return path === "/dev/shm" || path.startsWith("/dev/shm/");
+}
+
 /** The link gate the message renderers use: a path the machine reports as a file, folder or kept-from-owner folder,
  *  and not a device node misreported as a file by an older node. Directories under `/dev` (e.g. `/dev`, `/dev/shm`)
- *  are real folders and stay linkable; the prefix fallback only applies to file-like entries. */
+ *  and regular files under the `/dev/shm` tmpfs stay linkable; the prefix fallback applies to the rest of `/dev`. */
 export function canLinkPath(path: string, stat: PathStat | undefined): boolean {
   if (!isLinkable(stat)) return false;
   if (stat?.kind === "dir") return true;
+  if (isDevShmPath(path)) return true;
   return !isDeviceNamespacePath(path);
 }
 

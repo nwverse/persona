@@ -147,4 +147,17 @@ describe("device namespace paths (UX review D8)", () => {
     // A device node reported with the new kind is still not a link.
     expect(canLinkPath("/dev/sda", { kind: "device" })).toBe(false);
   });
+
+  it("keeps ordinary files under the /dev/shm tmpfs linkable while still blocking device nodes (round 2 finding 4)", () => {
+    // /dev/shm is the tmpfs shared-memory mount: a regular file there is openable like any other file,
+    // for both old and new nodes that report the correct "file" kind.
+    expect(canLinkPath("/dev/shm/out.log", { kind: "file" })).toBe(true);
+    expect(canLinkPath("/dev/shm/cache/data.bin", { kind: "file" })).toBe(true);
+    expect(canLinkPath("/dev/shm/out.log", { kind: "denied" })).toBe(true);
+    // A device node reported with the new kind stays blocked by the linkable-kind gate even under /dev/shm.
+    expect(canLinkPath("/dev/shm/fake-device", { kind: "device" })).toBe(false);
+    // The legacy prefix guard still covers device namespaces outside the tmpfs subtree.
+    expect(canLinkPath("/dev/vda1", { kind: "file" })).toBe(false);
+    expect(canLinkPath("/dev/null", { kind: "file" })).toBe(false);
+  });
 });
