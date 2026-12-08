@@ -6,7 +6,7 @@ import { isUntouchedStart } from "../../lib/agent-archives";
 import { agentId, sessionAgent } from "../../lib/agent-kind";
 import { api, enc, errorText, sessionPath } from "../../lib/api";
 import { sessionEngineName } from "../../lib/engine-names";
-import { sessionCan, sessionCanRename, sessionHasRenameTab, sessionHasRenameTitle, sessionTitle } from "../../lib/format";
+import { herdrTabName, sessionCan, sessionCanRename, sessionHasRenameTab, sessionHasRenameTitle, sessionTitle } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { renameUnifiedBody } from "../../lib/session-actions";
 import { href, navigate } from "../../lib/router";
@@ -21,6 +21,21 @@ import { cleanupReady, KEEP, runCleanup, useAgentWorktree, WorktreeCleanup, type
 
 // "Rename": one name for the user; the hub and node sync it to the engine tab and, where the CLI supports it, the
 // session name themselves (UX review G15 — the old dialog asked for a "herdr tab name" and a "Session name" separately).
+
+/** The name the single rename field opens on: the same value the chat header/list shows. The tab choice is gated
+ *  on the real engine tab name (`herdrTabName` ignores non-herdr hosts such as Orca/Paseo/Tern) and falls back to
+ *  the trimmed title when a tab id exists but its label is blank (review finding 2). */
+export function renameInitialName(session: Session, preferTab: boolean): string {
+  if (session.assistant) return session.title ?? "";
+  const hasTab = sessionHasRenameTab(session);
+  const hasTitle = sessionHasRenameTitle(session);
+  const tabName = herdrTabName(session);
+  if (hasTab && (!hasTitle || (preferTab && Boolean(tabName)))) {
+    return tabName || session.title?.trim() || "";
+  }
+  return session.title?.trim() || session.slot_name?.trim() || "";
+}
+
 export function RenameDialog({ session, open, onClose }: { session: Session; open: boolean; onClose: () => void }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -29,19 +44,10 @@ export function RenameDialog({ session, open, onClose }: { session: Session; ope
   const hasTitle = sessionHasRenameTitle(session);
   useEffect(() => {
     if (!open) return;
-    // Open on the name the row/header shows; a tab-only session edits its tab, a title-only one its Persona title.
-    setName(
-      session.assistant
-        ? (session.title ?? "")
-        : hasTab && (!hasTitle || preferTab)
-          ? (session.slot_name ?? "")
-          : (session.title?.trim() || (hasTab ? (session.slot_name ?? "") : "")),
-    );
+    setName(renameInitialName(session, preferTab));
     // only when it opens: a push while typing must not overwrite the field
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  // the tab is in the session's own engine: Orca's, Tern's, herdr's (#17053)
-  const engine = sessionEngineName(session);
   const body = renameUnifiedBody(session, name);
   const agent = agentId(sessionAgent(session).agent);
   let renameHint;
@@ -49,11 +55,11 @@ export function RenameDialog({ session, open, onClose }: { session: Session; ope
     renameHint = t("chat-sessiondialogs.rename_hint_assistant");
   } else if (sessionCan(session, "terminal")) {
     if (hasTab && hasTitle) {
-      renameHint = t("chat-sessiondialogs.rename_hint_unified", { engine });
+      renameHint = t("chat-sessiondialogs.rename_hint_unified");
     } else if (hasTab) {
-      renameHint = t("chat-sessiondialogs.rename_hint_tab_only", { engine });
+      renameHint = t("chat-sessiondialogs.rename_hint_tab_only");
     } else if (hasTitle && session.source_kind !== "runtime") {
-      renameHint = t(agent === "codex" ? "chat-sessiondialogs.rename_hint_codex" : "chat-sessiondialogs.rename_hint_agent", { engine });
+      renameHint = t(agent === "codex" ? "chat-sessiondialogs.rename_hint_codex" : "chat-sessiondialogs.rename_hint_agent");
     }
   }
   const save = async () => {

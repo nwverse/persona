@@ -19,9 +19,12 @@ export function isDeviceNamespacePath(path: string): boolean {
 }
 
 /** The link gate the message renderers use: a path the machine reports as a file, folder or kept-from-owner folder,
- *  and not a device node. */
+ *  and not a device node misreported as a file by an older node. Directories under `/dev` (e.g. `/dev`, `/dev/shm`)
+ *  are real folders and stay linkable; the prefix fallback only applies to file-like entries. */
 export function canLinkPath(path: string, stat: PathStat | undefined): boolean {
-  return isLinkable(stat) && !isDeviceNamespacePath(path);
+  if (!isLinkable(stat)) return false;
+  if (stat?.kind === "dir") return true;
+  return !isDeviceNamespacePath(path);
 }
 
 const LIFETIME: Record<PathKind | "none", number> = { file: 30 * 60e3, dir: 30 * 60e3, denied: 30 * 60e3, device: 30 * 60e3, other: 30 * 60e3, missing: 2 * 60e3, none: 60e3 };

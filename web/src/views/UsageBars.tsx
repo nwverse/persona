@@ -220,7 +220,9 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         onClick={() => setOpen((o) => !o)}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={unconnectedTip ?? tr("usage.title")}
+        // Only override the accessible name for the unconnected strip; a connected button keeps the name built
+        // from its visible provider names, percentages and warnings (review finding 4).
+        aria-label={unconnectedTip}
         title={unconnectedTip ?? tr("usage.title")}
         className={cx(
           "touch-hit flex w-full items-center rounded-control text-left shadow-hairline transition-colors hover:bg-hover",

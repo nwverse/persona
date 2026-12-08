@@ -12,10 +12,15 @@ describe("zh-Hans words that were English", () => {
     expect(t("work-session.harness_changed")).not.toMatch(/harness/i);
   });
 
-  it("names the rename dialog's single field in Chinese, the engine kept by its name (G15)", () => {
+  it("names the rename dialog's single field and plain sync hints in Chinese without engine internals (G15)", () => {
     expect(t("chat-sessiondialogs.name")).toBe("名称");
-    expect(t("chat-sessiondialogs.rename_hint_unified", { engine: "herdr" })).toContain("herdr");
-    expect(t("chat-sessiondialogs.rename_hint_unified", { engine: "Orca" })).toContain("Orca");
+    expect(t("chat-sessiondialogs.rename_hint_unified")).toBe("在支持的情况下，让 Agent 的标签名和会话名保持同步。");
+    expect(t("chat-sessiondialogs.rename_hint_tab_only")).toBe("只修改标签名。");
+    expect(t("chat-sessiondialogs.rename_hint_agent")).toBe("同时更新 Claude Code 的会话名称。");
+    expect(t("chat-sessiondialogs.rename_hint_codex")).toBe("同时更新 Codex 的会话名称。");
+    for (const key of ["rename_hint_unified", "rename_hint_tab_only", "rename_hint_agent", "rename_hint_codex"]) {
+      expect(t(`chat-sessiondialogs.${key}`)).not.toMatch(/herdr|\/rename|--resume|CLI/);
+    }
   });
 
   it("heads the palette's node commands in the menus' words", () => {

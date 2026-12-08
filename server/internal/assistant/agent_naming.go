@@ -190,30 +190,61 @@ func isSlugAgentTitle(title string) bool {
 }
 
 // agentTitleLanguageHint names the language of the first user message for the naming prompt's <title_language>
-// hint. Script detection is deterministic and follows what the owner actually wrote (UX review G16: a Chinese
-// request must get a Chinese title); "" lets the prompt's own request-language rule decide for mixed/other text.
+// hint. Script detection is deterministic and only returns a hint for high-confidence input (UX review G16):
+// any Hiragana is a strong Japanese signal (kanji-heavy Japanese still has kana); Han means Chinese only when
+// Hiragana is absent and the message is Chinese-dominant rather than an English request quoting Chinese;
+// unicode.Latin is the Latin script (not the broad < 0x2FF0 range that also catches Cyrillic/Arabic/…).
+// Other scripts and mixed/quoted text return "" so the prompt's own request-language rule decides.
 func agentTitleLanguageHint(first string) string {
-	var kana, han, latin int
+	var hiragana, katakana, han, latin, otherLetters int
 	for _, r := range first {
 		switch {
-		case unicode.In(r, unicode.Hiragana, unicode.Katakana):
-			kana++
+		case unicode.Is(unicode.Hiragana, r):
+			hiragana++
+		case unicode.Is(unicode.Katakana, r):
+			katakana++
 		case unicode.Is(unicode.Han, r):
 			han++
-		case unicode.IsLetter(r) && r < 0x2FF0:
+		case unicode.Is(unicode.Latin, r):
 			latin++
+		case unicode.IsLetter(r):
+			otherLetters++
 		}
 	}
 	switch {
-	case kana > 0 && kana >= han:
+	case hiragana > 0:
 		return "Japanese"
-	case han > 0:
-		return "Chinese"
-	case latin > 0:
+	case katakana > 0 && han == 0:
+		return "Japanese" // katakana-only Japanese
+	case otherLetters > 0:
+		return "" // Cyrillic, Arabic, Hebrew, Greek, Devanagari, …: leave to the prompt rule
+	case han > 0 && latin == 0:
+		return "Chinese" // pure CJK (no embedded Latin terms)
+	case han > 0 && han >= latin:
+		return "Chinese" // Chinese-dominant with embedded Latin product/path terms
+	case latin > 0 && han == 0 && katakana == 0:
 		return "English"
 	default:
+		// Mixed Han + Latin with Latin dominant (e.g. an English request quoting a Chinese sentence),
+		// or no letters: do not guess.
 		return ""
 	}
+}
+
+// agentNamingLanguageSource picks the text used for the language hint: the opening request is the stable signal
+// for the conversation's language; when it is ambiguous (other/mixed script), the most recent user line in the
+// recent dialogue can clarify the current subject.
+func agentNamingLanguageSource(first, recent string) string {
+	if hint := agentTitleLanguageHint(first); hint != "" {
+		return first
+	}
+	for _, line := range strings.Split(recent, "\n") {
+		if strings.HasPrefix(line, "user: ") {
+			// last user line wins; iterate all and keep the last
+			first = strings.TrimPrefix(line, "user: ")
+		}
+	}
+	return first
 }
 
 func knownAgentTitle(c proto.Session) bool {
@@ -610,7 +641,7 @@ func (s *Service) agentNameFromDialogue(ctx context.Context, first, recent strin
 		return "", agentNamingCtxReason(ctx, "no_dialogue")
 	}
 	reason = "model_call_failed"
-	reply, err := s.models().PurposeModel("inbox.triage").Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent, Language: agentTitleLanguageHint(first)})}}, MaxTokens: 256, BoundOutput: true})
+	reply, err := s.models().PurposeModel("inbox.triage").Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent, Language: agentTitleLanguageHint(agentNamingLanguageSource(first, recent))})}}, MaxTokens: 256, BoundOutput: true})
 	if ai.IsNotConfigured(err) {
 		reason = "model_not_configured"
 	}

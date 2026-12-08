@@ -140,4 +140,11 @@ describe("device namespace paths (UX review D8)", () => {
     expect(canLinkPath("/home/me/secret", { kind: "denied" })).toBe(true);
     expect(canLinkPath("/home/me/gone", undefined)).toBe(false);
   });
+
+  it("keeps directories under /dev linkable (e.g. /dev and /dev/shm)", () => {
+    expect(canLinkPath("/dev", { kind: "dir" })).toBe(true);
+    expect(canLinkPath("/dev/shm", { kind: "dir" })).toBe(true);
+    // A device node reported with the new kind is still not a link.
+    expect(canLinkPath("/dev/sda", { kind: "device" })).toBe(false);
+  });
 });

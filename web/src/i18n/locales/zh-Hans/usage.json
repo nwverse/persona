@@ -33,7 +33,7 @@
   "window_model_used_label": "{name} {window}（{model}）：已用 {percent}",
   "unconnected_title": "未接入额度",
   "sidebar_unconnected": "用量未连接",
-  "sidebar_unconnected_tip": "尚未连接 {names} 的用量与额度数据。点击查看详情并完成接入。",
+  "sidebar_unconnected_tip": "尚未连接 {names} 的用量或额度数据。点击查看详情并完成接入。",
   "unconnected_more": "{names} +{more}",
   "unconnected_toggle_show": "展开未接入额度的 {count} 个服务商",
   "unconnected_toggle_hide": "收起未接入额度的 {count} 个服务商",

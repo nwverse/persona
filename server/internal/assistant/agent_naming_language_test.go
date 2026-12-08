@@ -47,17 +47,39 @@ func TestAgentTitleLanguageHint(t *testing.T) {
 		first string
 		want  string
 	}{
+		// Review finding 1: kanji-heavy Japanese with hiragana must be Japanese, not Chinese.
+		{"議事録を作成して共有する", "Japanese"},
+		{"この会議の議事録をまとめて", "Japanese"},
+		// Other scripts must not be misclassified as English via the old < 0x2FF0 range.
+		{"Создай протокол встречи и поделись им", ""}, // Russian (Cyrillic)
+		{"أنشئ محضر الاجتماع وشاركه", ""},              // Arabic
+		{"צור פרוטוקול פגישה", ""},                     // Hebrew
+		// An English request that quotes Chinese is mixed/quoted: do not hint Chinese.
+		{`Translate "请把报告翻译成英文" to English`, ""},
+		// The observed G16 Chinese request with embedded Latin product/path terms stays Chinese-dominant.
 		{"[体验测试] Agent 分享测试：请只读地列出 ~/persona-test-hub 目录下的文件", "Chinese"},
 		{"请把这个报告翻译成日文并总结", "Chinese"},
-		{"この会議の議事録をまとめて", "Japanese"},
 		{"List the files in ~/persona-test-hub and summarize them", "English"},
+		{"Fix the image export flow and add tests", "English"},
 		{"", ""},
 		{"~/---...", ""}, // symbols and punctuation only
-		{"~/persona-test-hub", "English"}, // Latin-script path words read as English
 	}
 	for _, tc := range cases {
 		if got := agentTitleLanguageHint(tc.first); got != tc.want {
 			t.Errorf("agentTitleLanguageHint(%q) = %q, want %q", tc.first, got, tc.want)
 		}
+	}
+}
+
+func TestAgentNamingLanguageSourcePrefersRecentUserLine(t *testing.T) {
+	// Ambiguous opening (Russian) with a clear recent Chinese subject uses the recent user line.
+	first := "Сделай задачу"
+	recent := "user: 帮我整理季度报告\nassistant: 好的"
+	if got := agentTitleLanguageHint(agentNamingLanguageSource(first, recent)); got != "Chinese" {
+		t.Fatalf("recent user line should clarify the language, got %q", got)
+	}
+	// A high-confidence opening is kept even when recent dialogue is present.
+	if got := agentNamingLanguageSource("議事録を作成して共有する", "user: 別の話\nassistant: ok"); got != "議事録を作成して共有する" {
+		t.Fatalf("high-confidence first message should win, got %q", got)
 	}
 }
