@@ -430,7 +430,8 @@ func safeRelaxedLarkDownloadOutput(val string, opts larkDownloadOpts) bool {
 // ~/.config, ~/.local/bin, ~/Library/LaunchAgents and the like. #26019 let Full access save attachments anywhere
 // without a card; the user decided on 2026-12-08 that these places still ask. An output the gate cannot resolve to
 // one path (a variable other than HOME, ~user, a relative path with no directory) is not judged here; $HOME/ and
-// ${HOME}/ read as ~/, as command paths do, and a directory (~/, ~/Library/LaunchAgents/) counts as itself.
+// ${HOME}/ read as ~/, as command paths do (a bare ~, $HOME or ${HOME} as ~/), and a directory (~/,
+// ~/Library/LaunchAgents/) counts as itself.
 func larkDownloadStartupTarget(flags []string, opts larkDownloadOpts) bool {
 	for i := 0; i < len(flags); i++ {
 		key, val, inline := strings.Cut(flags[i], "=")
@@ -450,6 +451,9 @@ func larkDownloadStartupTarget(flags []string, opts larkDownloadOpts) bool {
 				val = "~" + strings.TrimPrefix(val, home)
 				break
 			}
+		}
+		if val == "~" {
+			val = "~/" // the home directory itself, as ~/ is
 		}
 		if key != "--output" || strings.ContainsAny(val, "$`") || strings.HasPrefix(val, "~") && (!strings.HasPrefix(val, "~/") || opts.home == "") {
 			continue

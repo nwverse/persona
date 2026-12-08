@@ -522,6 +522,8 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 			{"bare $HOME config", `$HOME/.config/git/config`},
 			{"quoted ${HOME} LaunchAgents", `"${HOME}/Library/LaunchAgents/com.example.agent.plist"`},
 			{"home directory", "~/"},
+			{"bare ~", "~"},
+			{"quoted bare $HOME", `"$HOME"`},
 			{"LaunchAgents directory", "~/Library/LaunchAgents/"},
 			{"$HOME LaunchAgents directory", `"$HOME/Library/LaunchAgents/"`},
 		} {
