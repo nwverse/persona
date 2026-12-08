@@ -1245,10 +1245,10 @@ struct AssistantActionBar: View {
                                 mark: { taskMark(status: status, state: state, activity: activity, starting: isStarting) }) {
                             VStack(alignment: .leading, spacing: 0) {
                                 actions(todo, status: status, lead: lead)
-                                RowStepsView(steps: steps, openTask: {
+                                RowStepsView(steps: steps, onOpenTask: {
                                     open = nil
                                     store.detailTask = id
-                                }, openSubtask: { sub in
+                                }, onOpenSubtask: { sub in
                                     open = nil
                                     store.detailTask = sub
                                 })

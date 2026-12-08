@@ -4,8 +4,8 @@ import SwiftUI
 /// opens its task), else its Agent's checklist, then the Agent's own words marked as the original, then Open Task.
 struct RowStepsView: View {
     var steps: RowSteps
-    var openTask: () -> Void
-    var openSubtask: (String) -> Void
+    var onOpenTask: () -> Void
+    var onOpenSubtask: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -23,13 +23,13 @@ struct RowStepsView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("action-tray.original")
             }
-            TrayOpenTaskButton(action: openTask)
+            TrayOpenTaskButton(action: onOpenTask)
         }
     }
 
     private func subtask(_ s: RowSteps.Subtask) -> some View {
         let done = s.state == .done
-        return Button { openSubtask(s.id) } label: {
+        return Button { onOpenSubtask(s.id) } label: {
             HStack(spacing: Theme.Space.s) {
                 Group {
                     if done {
