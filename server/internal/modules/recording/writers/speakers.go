@@ -428,7 +428,7 @@ func (e *engine) recomputeSpeakersLocked(r *Recording, trimTo float64) ([]string
 	if err != nil {
 		return nil, false, err
 	}
-	record := st.TranscriptOfRecord(hubMode(m), device, hub.Segments)
+	record := st.TranscriptOfRecord(hubMode(&m), device, hub.Segments)
 	attendees := 0
 	if r.Calendar != nil {
 		attendees = len(r.Calendar.Attendees)
