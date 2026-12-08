@@ -793,7 +793,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 ) : null}
                 {hasRecentGroup ? (
                   <>
-                    <div data-arrange-group-head={hasPinnedTags && canGroup ? "" : undefined} className="rounded-[7px]">
+                    <div data-arrange-group-head={hasPinnedTags && canGroup ? "" : undefined} className="rounded-control">
                       <SubHeading
                         label={t("sidebar.recent_chats")}
                         folded={recentFolded}

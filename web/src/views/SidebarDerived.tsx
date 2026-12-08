@@ -728,7 +728,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                               </Suspense>
                               {recent.length > 0 && (
                                 <>
-                                  <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-[7px]">
+                                  <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-control">
                                     <SubHeading
                                       label={t("sidebar.recent_chats")}
                                       folded={recentFolded}
