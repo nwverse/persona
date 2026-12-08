@@ -84,6 +84,7 @@ import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
 import { AGENT_COMMANDS, Composer, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
+import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
 import { CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
@@ -1125,6 +1126,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       forward: (p: ForwardPick, now?: boolean) => openForward({ from: { chat: forwardFrom(), picks: [p] }, select: { first: p, start: setPicker }, now }),
       shareImage: (p: ForwardPick) => void import("../../lib/share-image").then(
         (m) => m.openShareMessage(forwardFrom(), p),
+        (e: unknown) => toast(errorText(e), "error"),
+      ),
+      shareSelection: (req) => void import("../../lib/share-image").then(
+        (m) => m.openShareSelection(forwardFrom(), req),
         (e: unknown) => toast(errorText(e), "error"),
       ),
       pick: picker,
@@ -4634,6 +4639,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           disabled={composerDisabled}
           top={short ? undefined : queue}
           hideTopWhenCollapsed={!hasQueue}
+          modelSummary={session ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
           {({ autoFocus, top }) => (
             <Composer
