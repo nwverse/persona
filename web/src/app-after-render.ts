@@ -8,12 +8,15 @@ import { appSocketReady, getState, onAppSocket, onHubEvent, send } from "./lib/s
 import { toast } from "./ui/atoms";
 import { setTextSize, textSize } from "./ui/look";
 import { setTheme, themePreference } from "./views/theme";
+import { startWhatsNew } from "./views/settings/open-whats-new";
 
 // An open page switches to a new build or another tab's language when idle, or offers to reload.
 startNewVersion((reloadNow, held) => toast(held ?? t("app.new_version"), "info", { label: t("app.new_version_reload"), run: reloadNow, sticky: true }));
 startLanguageSync();
 // Report the browser zone to the assistant profile so usage history and title dates use the user's zone (G16/G22).
 startBrowserTimezoneSync();
+// Show the what's-new card after a Hub/frontend upgrade (#26677).
+startWhatsNew();
 
 const receiveDevicePref = devicePrefReceiver({
   theme: { read: themePreference, write: setTheme },
