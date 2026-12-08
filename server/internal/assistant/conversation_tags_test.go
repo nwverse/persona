@@ -325,6 +325,11 @@ func TestConversationGroupsThroughTheBook(t *testing.T) {
 	if w.Code != http.StatusOK || len(groups) != 2 || groups[0].Tag != "planning" || groups[1].Tag != "trip" || groups[1].Color != "green" {
 		t.Fatalf("move: %d %s %v", w.Code, w.Body, groups)
 	}
+	// a second group tag through the tags route moves the chat there: it keeps one group tag
+	if w = tagRequest(ft.s, roleFull, "conv-b-0002", `{"tags":["trip","planning","misc"]}`); w.Code != http.StatusOK || strings.Join(*rowByID(ft.s.decorated("mac"), "conv-b-0002").Tags, ",") != "planning,misc" {
+		t.Fatalf("one group: %d %+v", w.Code, rowByID(ft.s.decorated("mac"), "conv-b-0002").Tags)
+	}
+	tagRequest(ft.s, roleFull, "conv-b-0002", `{"tags":["trip"]}`)
 	w = do(http.MethodPost, "conversation-groups/rename", `{"from":"planning","to":"plans"}`)
 	a, b := rowByID(ft.s.decorated("mac"), "conv-a-0001"), rowByID(ft.s.decorated("mac"), "conv-b-0002")
 	if w.Code != http.StatusOK || a.Tags == nil || strings.Join(*a.Tags, ",") != "plans,misc" || b.Tags == nil || strings.Join(*b.Tags, ",") != "trip" ||

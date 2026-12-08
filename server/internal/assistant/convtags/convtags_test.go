@@ -155,3 +155,22 @@ func TestRenamed(t *testing.T) {
 		t.Fatal("a chat without the tag is untouched")
 	}
 }
+
+// A tag write keeps one group tag: the one the chat is moving to (new to it), else the first in list order.
+func TestOneGroup(t *testing.T) {
+	groups := []group{{Tag: "planning"}, {Tag: "trip"}, {Tag: "home"}}
+	cases := []struct {
+		prev, next, want []string
+	}{
+		{[]string{"planning", "misc"}, []string{"planning", "misc", "trip"}, []string{"misc", "trip"}}, // added trip: it moves there
+		{nil, []string{"home", "trip", "misc"}, []string{"trip", "misc"}},                              // both new: first in list order
+		{[]string{"trip", "home"}, []string{"trip", "home"}, []string{"trip"}},                         // neither new (old data): first in list order
+		{[]string{"misc"}, []string{"misc", "trip"}, []string{"misc", "trip"}},                         // one group tag: as it is
+		{nil, []string{"misc"}, []string{"misc"}},
+	}
+	for _, c := range cases {
+		if got := OneGroup(c.prev, c.next, groups); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("OneGroup(%v, %v) = %v, want %v", c.prev, c.next, got, c.want)
+		}
+	}
+}

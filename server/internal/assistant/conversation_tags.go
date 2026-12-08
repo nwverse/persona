@@ -99,13 +99,20 @@ func (s *Service) setConversationTags(ctx context.Context, machine, id string, t
 	if st == nil {
 		return false, errors.New("no database")
 	}
+	groups := s.settings(ctx).ConversationGroups // read before the book's lock
 	b := &s.tags
 	b.mu.Lock()
 	if !s.tagsLocked(ctx) {
 		b.mu.Unlock()
 		return false, errors.New("conversation tags could not be read")
 	}
-	if cur := b.m[id]; cur != nil && slices.Equal(cur.Tags, normalized) {
+	cur := b.m[id]
+	var prev []string
+	if cur != nil {
+		prev = cur.Tags
+	}
+	// a chat is in one group (#25940): every write that tags it keeps one group tag
+	if normalized = convtags.OneGroup(prev, normalized, groups); cur != nil && slices.Equal(prev, normalized) {
 		b.mu.Unlock()
 		return false, nil
 	}
@@ -237,10 +244,17 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 		return "", err
 	}
 	name := conversationName(c, s.settings(ctx).Main)
+	// the tags it will carry (setConversationTags keeps one group tag), so what is confirmed and told is what is saved
+	book, _ := s.conversationTagsSet()
+	kept, oneGroup := convtags.OneGroup(book[c.SessionID], normalized, s.settings(ctx).ConversationGroups), ""
+	if len(kept) < len(normalized) {
+		oneGroup = " A conversation is in one group at a time, so it keeps only the group it moves to: " + convtags.GroupOf(kept, s.settings(ctx).ConversationGroups) + "."
+	}
+	normalized = kept
 	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_tags_set", strings.Join(normalized, ", "), "tag "+name, args, "nothing changed"); err != nil {
 		return "", err
 	}
-	changed, err := s.setConversationTags(ctx, c.MachineID, c.SessionID, a.Tags, titleByAssistant)
+	changed, err := s.setConversationTags(ctx, c.MachineID, c.SessionID, normalized, titleByAssistant)
 	if err != nil {
 		return "", err
 	}
@@ -254,11 +268,11 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 		return fmt.Sprintf("「%s」 has no tags already.", name), nil
 	case !changed:
 		// i18n-ignore: MCP tool output for the model; 「」 quotes conversation names like the neighboring conversation tools
-		return fmt.Sprintf("「%s」 already carries exactly these tags: %s.", name, strings.Join(normalized, ", ")), nil
+		return fmt.Sprintf("「%s」 already carries exactly these tags: %s.%s", name, strings.Join(normalized, ", "), oneGroup), nil
 	case c.SessionID == self:
-		return fmt.Sprintf("Tagged this conversation with: %s.", strings.Join(normalized, ", ")), nil
+		return fmt.Sprintf("Tagged this conversation with: %s.%s", strings.Join(normalized, ", "), oneGroup), nil
 	default:
 		// i18n-ignore: MCP tool output for the model; 「」 quotes conversation names like the neighboring conversation tools
-		return fmt.Sprintf("Set the tags of 「%s」 (%s) to: %s.", name, c.SessionID, strings.Join(normalized, ", ")), nil
+		return fmt.Sprintf("Set the tags of 「%s」 (%s) to: %s.%s", name, c.SessionID, strings.Join(normalized, ", "), oneGroup), nil
 	}
 }

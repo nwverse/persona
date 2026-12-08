@@ -162,6 +162,19 @@ func Moved(tags []string, groups []assistantwire.ConversationGroup, group string
 	return NormalizeTags(out)
 }
 
+// OneGroup keeps a chat in one group whatever writes its tags (the tags route, the assistant's tag tools): when next
+// carries more than one group tag, the one prev did not carry wins (the chat is moving there; among several, the first
+// in list order), else the first in list order, and the other group tags go. Ordinary tags are left as they are.
+func OneGroup(prev, next []string, groups []assistantwire.ConversationGroup) []string {
+	keep := ""
+	for _, g := range groups {
+		if slices.Contains(next, g.Tag) && (keep == "" || slices.Contains(prev, keep) && !slices.Contains(prev, g.Tag)) {
+			keep = g.Tag
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(next), func(t string) bool { return t != keep && indexOf(groups, t) >= 0 })
+}
+
 // Renamed is tags with from replaced by to in its place, each tag kept once; false when tags does not carry from.
 func Renamed(tags []string, from, to string) ([]string, bool) {
 	if !slices.Contains(tags, from) {

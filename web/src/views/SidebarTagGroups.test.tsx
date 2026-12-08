@@ -586,6 +586,10 @@ describe("Sidebar conversation groups (#25940)", () => {
     await openMenu("c-plain");
     expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
     await choose(t("conversation-groups.new_group"));
+    // c-both carries planning but is in trip already, so only c-plan would join a planning group
+    act(() => setInput(editor("new")!.querySelector("input")!, "planning"));
+    await flush();
+    expect(editor("new")!.textContent).toContain(t("conversation-groups.others_join", { count: 1, name: "planning" }));
     await enter(editor("new")!.querySelector("input")!, "reading");
     expect(writes.at(-1)).toEqual({ move: "c-plain", group: "reading", color: "blue" });
     expect(groupLinks("reading")).toEqual(["c-plain"]);

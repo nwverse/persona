@@ -4367,8 +4367,8 @@ The filter bar is a controlled component: its caller owns the entries, order, se
 Who it serves: anyone who keeps several Persona chats about the same thing and wants them together in the sidebar. The
 groups work like a browser's tab groups (the owner, 2026-12-08: no tag button on the rows; right-click a chat to make a
 group, drag chats in, or move them from the menu). A group **is a tag**: a chat is in "planning" exactly when it carries
-the tag "planning", and a chat carrying two group tags is in the first group of the list. A chat is in one group at a
-time; moving it replaces its group tag and keeps its other tags. The list, its order and its colors are the hub's
+the tag "planning". A chat is in one group at a time, which the hub keeps on every tag write (`docs/assistant/assistant.md`,
+"Conversation tags"): moving it replaces its group tag and keeps its other tags. The list, its order and its colors are the hub's
 `conversation_groups`, separate from All chats' filter entries (#12018), which stand in until it is set.
 
 - **A group** is a capsule (`rounded-full`, the group's `--hue-*` at 18 % over the sidebar, `text-label` semibold in
@@ -4386,7 +4386,7 @@ time; moving it replaces its group tag and keeps its other tags. The list, its o
   group when dropped on its capsule (a 2 px accent ring) or among its rows, and leaves its group when dropped on Recent.
 - **New group / Edit group** is a small card beside what opened it, a bottom sheet on a phone: a name field (the search
   field's look), the eight colors as a radio group, and for a new group the in-use tags that are not groups yet as one-click
-  names; a name other chats already carry says they join too. Enter creates; a color applies at once; a rename reaches
+  names; a name ungrouped chats already carry says they join too (one already in a group stays there). Enter creates; a color applies at once; a rename reaches
   every chat carrying the old name. The row hover card closes while it is open.
 - Every change shows at once and is put back with a toast when the hub refuses it. Without groups the sidebar is as before
   apart from the menu items; a hub without groups draws its filter entries as groups without editing them. No token,

@@ -4,7 +4,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
-import { GROUP_COLORS, nextGroupColor } from "../lib/conversation-groups";
+import { GROUP_COLORS, groupOf, nextGroupColor } from "../lib/conversation-groups";
 import { hue } from "../lib/extension-ui-colors";
 import { composing } from "../lib/send-history";
 import type { ConversationGroup, ConversationGroupColor, Session } from "../lib/types";
@@ -56,7 +56,8 @@ export function ConversationGroupEditor(p: ConversationGroupEditorProps) {
   const error = tooLong ? t("conversation-groups.too_long", { max: NAME_MAX }) : taken ? t("conversation-groups.name_taken") : "";
   const offered = useMemo(() => (editing ? [] : tagsNotGrouped(p.conversations ?? [], p.groups)), [editing, p.conversations, p.groups]);
   const joining = !editing && trimmed && !p.groups.some((g) => g.tag === trimmed)
-    ? (p.conversations ?? []).filter((c) => c.session_id !== p.chatId && c.tags?.includes(trimmed)).length
+    // a chat already in another group stays there (one group per chat): only the ungrouped ones join
+    ? (p.conversations ?? []).filter((c) => c.session_id !== p.chatId && c.tags?.includes(trimmed) && !groupOf(c.tags, p.groups)).length
     : 0;
   const canSubmit = trimmed !== "" && !error;
 
