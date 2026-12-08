@@ -121,41 +121,41 @@ func TestInfoTagTurn(t *testing.T) {
 	}
 }
 
-// A completed turn may be tagged by a slow Responses stream after the old 30-second deadline.
+// A completed turn may be tagged by a slow Responses stream after the old 30-second deadline: every budget at 1/5.
 func TestInfoTagSettledTurnWaitsForSlowResponse(t *testing.T) {
-	testInfoTagSettledResponse(t, 45*time.Second, true)
+	turn, gate := infoTagTurnTimeout, outboundPrivacyTimeout // the stream still outlasts gate/5 and infoTagExitTimeout
+	infoTagTurnTimeout, outboundPrivacyTimeout = turn/5, gate/5
+	t.Cleanup(func() { infoTagTurnTimeout, outboundPrivacyTimeout = turn, gate })
+	testInfoTagSettledResponse(t, 45*time.Second/5, 31*time.Second/5, true)
 }
 
 func TestInfoTagSettledTurnHonorsParentDeadline(t *testing.T) {
-	testInfoTagSettledResponse(t, 500*time.Millisecond, false)
+	testInfoTagSettledResponse(t, 500*time.Millisecond, 31*time.Second, false)
 }
 
-func testInfoTagSettledResponse(t *testing.T, parentBudget time.Duration, wantTag bool) {
+func testInfoTagSettledResponse(t *testing.T, parentBudget, streamDelay time.Duration, wantTag bool) {
 	t.Helper()
-	started := make(chan struct{}, 1)
+	started, release := make(chan struct{}, 1), make(chan struct{})
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
 		w.(http.Flusher).Flush()
 		started <- struct{}{}
-		ready := time.NewTimer(31 * time.Second)
-		defer ready.Stop()
 		select {
-		case <-r.Context().Done():
+		case <-release: // closed at cleanup, before model.Close
 			return
-		case <-ready.C:
+		case <-time.After(streamDelay):
 		}
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"categories\\\":[\\\"finance\\\"]}\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
 	}))
-	t.Cleanup(model.Close)
+	t.Cleanup(func() { close(release); model.Close() }) // end a stream still unanswered: Close would wait it out
 
 	f := newFakeHub()
 	f.infoTagModel, f.ownModels = true, true
 	f.hello.Models.TriageAI = &ai.Config{BaseURL: model.URL, APIKey: "fixture-key", API: "responses", Model: "sorting"}
 	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Assistant: true, Status: proto.StatusIdle}}
 	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Tag this monthly budget."}}
-	st := &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}
-	s := newServiceOn(t, f, st)
+	s := newServiceOn(t, f, &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}})
 	s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "qa-main"}})
 	ctx, cancel := context.WithTimeout(t.Context(), parentBudget)
 	defer cancel()
