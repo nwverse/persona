@@ -142,7 +142,6 @@ func TestWhereReincludedLiftsExclusionButNotPositivePlaces(t *testing.T) {
 	projectP := qaPlace(proto.AssistantEntryPlaceProject, "qa-project-p")
 	spaceS := qaPlace(proto.AssistantEntryPlaceSpace, "qa-space-s")
 	taskT := qaPlace(proto.AssistantEntryPlaceTask, "qa-task-t")
-	taskZ := qaPlace(proto.AssistantEntryPlaceTask, "qa-task-z")
 	at := func(space, task string) [4]string {
 		return CurrentPlace(SystemPersona, space, "qa-project-p", task)
 	}

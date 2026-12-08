@@ -48,7 +48,7 @@ func (s *qaDeliveryStore) DeleteAssistantMemoryDeliveriesBefore(_ context.Contex
 func TestRecordDeliveriesStoresOnlyIDsAndMetadata(t *testing.T) {
 	st := &qaDeliveryStore{}
 	at := time.Date(2026, 12, 7, 18, 0, 0, 0, time.UTC)
-	row := proto.AssistantMemoryDelivery{DeliveredAt: at, ConversationID: "qa-conversation", Role: "main", Space: "qa-space", Project: "qa-project", Scene: "standing"}
+	row := proto.AssistantMemoryDelivery{DeliveredAt: at, ConversationID: "qa-conversation", Actor: "main", Space: "qa-space", Project: "qa-project", Scene: "standing"}
 	secret := "qa-secret-entry-body-that-must-never-be-stored"
 	entries := []proto.AssistantEntry{
 		{ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + "qa-b"), Text: secret, MemoryExtension: "qa-memory"},

@@ -353,7 +353,7 @@ type AssistantEntry struct {
 	// MemoryExtension is the extension id that supplied a memory-source entry.
 	// It is assembly-only provenance for the delivery journal and is never part
 	// of the ledger wire (the custom marshal and json tag both omit it).
-	MemoryExtension string `json:"-,omitempty"`
+	MemoryExtension string `json:"-"`
 }
 
 // MarshalJSON keeps the ledger entry's original wire bytes: every field in

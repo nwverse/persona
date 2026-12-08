@@ -8,7 +8,6 @@ import (
 
 func TestProvenanceTailTriggerAndPlaceRelation(t *testing.T) {
 	projectA := qaPlace(proto.AssistantEntryPlaceProject, "qa-project-a")
-	projectB := qaPlace(proto.AssistantEntryPlaceProject, "qa-project-b")
 	spaceWork := qaPlace(proto.AssistantEntryPlaceSpace, "qa-work")
 	unstatedA := qaWhere(proto.AssistantEntryApplicabilityUnstated, []proto.AssistantEntryPlace{projectA}, nil)
 	mainPlace := CurrentPlace(SystemPersona, "", "", "qa-main")
