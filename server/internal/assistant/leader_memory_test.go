@@ -58,6 +58,7 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 		{ID: "d-other", Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "别的项目决定", Quote: "别的项目决定", At: now, Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"other-app"}, Personal: true}},
 		{ID: "d-expired", Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "已过期的暂停令", Quote: "已过期的暂停令", At: now, ExpiresAt: expired, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}},
 		{ID: "d-agent", Type: "decision", By: "agent", Trust: "agent", Status: "active", Text: "AGENT_INFERRED_DECISION", At: now, Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"天气-app"}}},
+		{ID: "d-card", Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "CONV1_CARD_ANSWER", Quote: "B", At: now, Source: proto.AssistantEntrySource{Machine: "server", Session: "conv1", Card: "ix-1"}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{"server"}, Personal: true}},
 	}}
 
 	// Leader context on start / resume / compaction carries both project extension memory and scoped user decisions.
@@ -72,7 +73,7 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 			t.Errorf("leader context missing %q:\n%s", want, got)
 		}
 	}
-	for _, bad := range []string{"qa: unrelated project note", "weather private tax info", "别的项目决定", "已过期的暂停令", "AGENT_INFERRED_DECISION"} {
+	for _, bad := range []string{"qa: unrelated project note", "weather private tax info", "别的项目决定", "已过期的暂停令", "AGENT_INFERRED_DECISION", "CONV1_CARD_ANSWER"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("leader context leaked %q:\n%s", bad, got)
 		}
@@ -81,6 +82,8 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 		t.Errorf("standing entry duplicated in leader context:\n%s", got)
 	}
 
+	// A card answered in another conversation stayed out above; once that conversation is the main one, its answer is global (#25801).
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	// Compaction recovery for leader deterministically restores direction notes, project extension block, and scoped user decisions.
 	s.directions.mu.Lock()
 	s.directions.m["conv_lead"].Notes = "DIRECTION_REDLINE_RULE"
@@ -91,7 +94,7 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 		"Weather release branch freezes every Friday",
 		"qa: 天气 App 打包前先检查签名证书",
 		"先出方案再动手",
-		"天气版暂缓上线",
+		"天气版暂缓上线", "CONV1_CARD_ANSWER",
 	} {
 		if !strings.Contains(rec, want) {
 			t.Errorf("leader compact recovery missing %q:\n%s", want, rec)

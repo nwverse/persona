@@ -224,7 +224,10 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 			scoped = append(scoped, e)
 			continue
 		}
-		inScope := len(e.Scope.Project) == 0 ||
+		// An unscoped decision is global, except a card answered outside the main conversation: that answer
+		// belongs to the task the card asked about, not to every other session (#25801).
+		global := len(e.Scope.Project) == 0 && (e.Source.Card == "" || s.isMain(ctx, e.Source.Session))
+		inScope := global ||
 			(projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)) ||
 			e.Source.Session == session ||
 			slices.Contains(e.RelayedVia, session)
