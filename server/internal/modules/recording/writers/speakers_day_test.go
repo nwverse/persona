@@ -22,7 +22,7 @@ func daySpeakerUpload() RecordingUpload {
 	return u
 }
 
-func daySpeakerImport(now time.Time) SpeakerTurnsImportRequest {
+func daySpeakerImport() SpeakerTurnsImportRequest {
 	return SpeakerTurnsImportRequest{
 		Run: "day-run-1", Engine: "generic-diarizer 1.0", Source: SpeakerSourceHub, Covered: []SpeakerSpan{{0, 120}},
 		Turns: []RawSpeakerTurn{
@@ -41,7 +41,7 @@ func TestDayRecordingSpeakersImportEditAndRecompute(t *testing.T) {
 	u := daySpeakerUpload()
 	mustPut(t, e, dayID, u, now)
 
-	if _, err := e.ImportSpeakerTurns(dayID, daySpeakerImport(now), now); err != nil {
+	if _, err := e.ImportSpeakerTurns(dayID, daySpeakerImport(), now); err != nil {
 		t.Fatalf("import into a device-transcribed day recording: %v", err)
 	}
 	d, err := e.Get(KindRecording, dayID, 0)
@@ -115,7 +115,7 @@ func TestSpeakerTimelineStillRefusedForDeviceMeetings(t *testing.T) {
 		Segments: []RecordingSegment{{Start: 0, End: 35, Text: "A long enough first sentence for the transcript."}},
 	}
 	mustPut(t, e, recID, u, now)
-	if _, err := e.ImportSpeakerTurns(recID, daySpeakerImport(now), now); !errors.Is(err, ErrNotMeeting) {
+	if _, err := e.ImportSpeakerTurns(recID, daySpeakerImport(), now); !errors.Is(err, ErrNotMeeting) {
 		t.Fatalf("device meeting import: got %v, want ErrNotMeeting", err)
 	}
 	if _, err := e.EditSpeakers(recID, 0, []SpeakerEditOp{{Op: SpeakerOpClear}}, ""); !errors.Is(err, ErrNotMeeting) {
@@ -155,8 +155,31 @@ func TestDayRecapSpeakerPromptLanguages(t *testing.T) {
 	}
 }
 
-// Speaker-aware chunk notes and the merge prompt carry the cited speaker ids; a roster change makes notes made under
-// the previous revision stale, while a recording with no timeline keeps the old prompt and input.
+// Stats and names do not change what the recap prompt sees, so they must not invalidate its notes; the me mapping,
+// merges, quality and timeline do.
+func TestSpeakerContextHashIgnoresStatsAndNames(t *testing.T) {
+	m := &Meeting{Speakers: &MeetingSpeakers{
+		State: SpeakerStateReady, Quality: SpeakerQualityOk,
+		People: []SpeakerPerson{{ID: "s1"}}, Stats: map[SpeakerID]SpeakerStat{},
+	}}
+	turns := &SpeakerTurnsFile{Turns: []SpeakerTurn{{Start: 0, End: 10, Speaker: "s1"}}, Covered: []SpeakerSpan{{0, 10}}}
+	before := speakerContextHash(m, turns)
+	if before == "" {
+		t.Fatal("a roster without a block must be the only empty hash")
+	}
+	m.Speakers.Stats["s1"] = SpeakerStat{Seconds: 10, Lines: 1}
+	m.Speakers.People[0].Name = "Ada"
+	if got := speakerContextHash(m, turns); got != before {
+		t.Fatalf("stats or a plain name changed the speaker hash: %s -> %s", before, got)
+	}
+	m.Speakers.People[0].Me = true
+	if got := speakerContextHash(m, turns); got == before {
+		t.Fatal("the owner mapping did not change the speaker hash")
+	}
+}
+
+// Speaker-aware chunk notes and the merge prompt carry the cited speaker ids; a changed speaker context makes notes
+// from the previous context stale, while a recording with no timeline keeps the old prompt and input.
 func TestDayRecapPassesSpeakersThroughChunksAndMerge(t *testing.T) {
 	now := dayClock.Add(2 * time.Hour)
 	f := &dayFake{}
@@ -173,7 +196,7 @@ func TestDayRecapPassesSpeakersThroughChunksAndMerge(t *testing.T) {
 		t.Fatalf("no-speaker system prompt changed:\n%s", f.system[0])
 	}
 
-	if _, err := e.ImportSpeakerTurns(dayID, daySpeakerImport(now), now); err != nil {
+	if _, err := e.ImportSpeakerTurns(dayID, daySpeakerImport(), now); err != nil {
 		t.Fatal(err)
 	}
 	d, err := e.Get(KindRecording, dayID, 0)
@@ -184,7 +207,7 @@ func TestDayRecapPassesSpeakersThroughChunksAndMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The speaker revision changed, so the already-noted hour is noted again with labels.
+	// The speaker context changed, so the already-noted hour is noted again with labels.
 	if n := e.WriteDayRecaps(context.Background(), 1); n != 1 {
 		t.Fatalf("speaker notes: worked on %d", n)
 	}

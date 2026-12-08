@@ -258,18 +258,13 @@ func recapLines(r *Recording, segs []RecordingSegment) (lines []minutesLine, to 
 // overlap rule as meeting transcripts. Unlike meeting minutes, an all-day recap keeps low-quality labels as "?"
 // rather than hiding them: a day's covered audio is often a small part of the recording, and the prompts treat those
 // attributions as uncertain. It returns the owner's merged id ("" when the roster does not mark one).
-func (e *engine) alignDayRecapSpeakers(id string, meeting *Meeting, hub HubTranscript, lines []minutesLine) SpeakerID {
-	if meeting == nil || meeting.Speakers == nil || meeting.Speakers.State != SpeakerStateReady ||
-		(meeting.Speakers.Quality != SpeakerQualityOk && meeting.Speakers.Quality != SpeakerQualityLow) || len(lines) == 0 {
+func (e *engine) alignDayRecapSpeakers(id string, meeting *Meeting, hub HubTranscript, turns *SpeakerTurnsFile, lines []minutesLine) SpeakerID {
+	if meeting == nil || meeting.Speakers == nil {
 		return ""
 	}
 	owner := ownerSpeakerID(meeting.Speakers)
-	turns, err := e.Store.speakerTurns(id)
-	if err != nil {
-		e.logf("recording %s: recap speaker turns: %v", id, err)
-		return owner
-	}
-	if turns == nil {
+	if meeting.Speakers.State != SpeakerStateReady || turns == nil || len(lines) == 0 ||
+		(meeting.Speakers.Quality != SpeakerQualityOk && meeting.Speakers.Quality != SpeakerQualityLow) {
 		return owner
 	}
 	segs := make([]RecordingSegment, len(lines))
@@ -297,13 +292,43 @@ func (e *engine) alignDayRecapSpeakers(id string, meeting *Meeting, hub HubTrans
 	return owner
 }
 
-// speakerRev is the roster revision recap notes were made under. A change (including clear) makes existing notes
-// stale even though the chunk hashes, which cover only the transcript lines, stay the same.
-func speakerRev(meeting *Meeting) int64 {
-	if meeting == nil || meeting.Speakers == nil || meeting.Revs == nil {
-		return 0
+// daySpeakerTurns reads the timeline only when the recording has a speaker block. A missing or unreadable file reads
+// as nil: the recap then has no labels, and the roster fingerprint below still distinguishes that state.
+func (e *engine) daySpeakerTurns(id string, meeting *Meeting) *SpeakerTurnsFile {
+	if meeting == nil || meeting.Speakers == nil {
+		return nil
 	}
-	return meeting.Revs[PartSpeakers]
+	turns, err := e.Store.speakerTurns(id)
+	if err != nil {
+		e.logf("recording %s: recap speaker turns: %v", id, err)
+		return nil
+	}
+	return turns
+}
+
+// speakerContextHash fingerprints only what can change the labels or the owner mapping the recap prompt sees:
+// state, quality, merges, minor marks, the "me" person, and the timeline turns and covered spans. Speaker stats and
+// plain name edits deliberately do not change it, so an upload that only advances the day does not force every old
+// chunk's notes to be written again. It is "" for a recording with no speaker block, keeping old notes valid.
+func speakerContextHash(meeting *Meeting, turns *SpeakerTurnsFile) string {
+	if meeting == nil || meeting.Speakers == nil {
+		return ""
+	}
+	s := meeting.Speakers
+	h := sha256.New()
+	fmt.Fprintf(h, "state=%s\nquality=%s\n", s.State, s.Quality)
+	for _, p := range s.People {
+		fmt.Fprintf(h, "person=%s>%s minor=%t me=%t\n", p.ID, p.MergedInto, p.Minor, p.Me)
+	}
+	if turns != nil {
+		for _, t := range turns.Turns {
+			fmt.Fprintf(h, "turn=%g,%g,%s\n", t.Start, t.End, t.Speaker)
+		}
+		for _, c := range turns.Covered {
+			fmt.Fprintf(h, "covered=%g,%g\n", c[0], c[1])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // dayChunk is a chunk of a day's lines: within one hour of its clock (hour), at most minutesChunk runes. Finished:
@@ -384,12 +409,12 @@ func selectChunks(chunks []dayChunk) ([]dayChunk, bool) {
 }
 
 // recapNotes is recap_notes.json: each chunk's notes by the hash of its lines, and the tries that failed (counted for
-// the base they were made on); Base is the base it was last written for. SpeakersRev is the roster revision whose
-// labels the notes were written under (0 when the recording has no speaker block).
+// the base they were made on); Base is the base it was last written for. SpeakersHash fingerprints the prompt-visible
+// speaker context the notes were written under ("" when the recording has no speaker block).
 type recapNotes struct {
-	Base        int64            `json:"base"`
-	SpeakersRev int64            `json:"speakers_rev,omitempty"`
-	Chunks      []recapChunkNote `json:"chunks"`
+	Base         int64            `json:"base"`
+	SpeakersHash string           `json:"speakers_hash,omitempty"`
+	Chunks       []recapChunkNote `json:"chunks"`
 }
 
 // recapChunkNote is one chunk's notes (Noted), or its tries so far: Fails unusable answers and Timeouts tries that
@@ -544,7 +569,7 @@ func (s *store) retryRecapNotes(id string) error {
 // updateRecapNotes changes recording id's notes with fn and writes them, keeping only the chunks of keep (the
 // recording's chunks now), only while it still has base and is neither deleted nor trimmed (errRecapStale
 // otherwise); the notes as written.
-func (e *engine) updateRecapNotes(id string, base, speakersRev int64, keep []dayChunk, fn func(n *recapNotes)) (recapNotes, error) {
+func (e *engine) updateRecapNotes(id string, base int64, speakersHash string, keep []dayChunk, fn func(n *recapNotes)) (recapNotes, error) {
 	st := e.Store
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
@@ -552,12 +577,12 @@ func (e *engine) updateRecapNotes(id string, base, speakersRev int64, keep []day
 		return recapNotes{}, errRecapStale
 	}
 	n := st.readRecapNotes(id)
-	if n.SpeakersRev != speakersRev {
-		// The speaker labels (or their absence) changed: notes and try counts made for the old roster cannot be
+	if n.SpeakersHash != speakersHash {
+		// The speaker labels (or their absence) changed: notes and try counts made for the old context cannot be
 		// reused, even though the transcript line hashes are unchanged.
 		n.Chunks = nil
 	}
-	n.SpeakersRev = speakersRev
+	n.SpeakersHash = speakersHash
 	fn(&n)
 	current := map[string]bool{}
 	for _, c := range keep {
@@ -765,8 +790,9 @@ func (e *engine) writeDayRecap(ctx context.Context, id string, now time.Time) (c
 	st := e.Store
 	zone := st.RecordingZone(&r)
 	lines, to := recapLines(&r, segs)
-	spkRev := speakerRev(meeting)
-	ownerSpeaker := e.alignDayRecapSpeakers(id, meeting, hub, lines)
+	speakerTurns := e.daySpeakerTurns(id, meeting)
+	speakersHash := speakerContextHash(meeting, speakerTurns)
+	ownerSpeaker := e.alignDayRecapSpeakers(id, meeting, hub, speakerTurns, lines)
 	chunks := dayChunks(lines, r.StartedAt, zone, to, e.heldGaps(&r, now))
 	target := r.RecapDue
 	due := target != nil && !recapFailed(target) && !recapWaiting(target, now)
@@ -786,16 +812,16 @@ func (e *engine) writeDayRecap(ctx context.Context, id string, now time.Time) (c
 		switch {
 		case !c.finished && !due: // the hour in progress: noted only for a recap
 			continue
-		case cn != nil && notes.SpeakersRev == spkRev && (cn.Noted || cn.gaveUp(r.Base)):
+		case cn != nil && notes.SpeakersHash == speakersHash && (cn.Noted || cn.gaveUp(r.Base)):
 			continue
-		case notes.SpeakersRev == spkRev && cn.waiting(r.Base, now):
+		case notes.SpeakersHash == speakersHash && cn.waiting(r.Base, now):
 			settled = false
 			continue
 		case jctx.Err() != nil:
 			return called, nil // the job's time is up: the rest at the next round
 		}
 		_, timeouts := cn.tries(r.Base)
-		if notes.SpeakersRev != spkRev {
+		if notes.SpeakersHash != speakersHash {
 			timeouts = 0 // the old roster's retry count does not delay the first note under the new one
 		}
 		need := minutesCallTime(timeouts)
@@ -830,7 +856,7 @@ func (e *engine) writeDayRecap(ctx context.Context, id string, now time.Time) (c
 			note := chunkNotes(ans, c)
 			// The notes as written replace the ones read: a write refused (errRecapStale) ends the job, so the notes are
 			// never read back empty and chunks noted already sent again.
-			if notes, err = e.updateRecapNotes(id, r.Base, spkRev, chunks, func(n *recapNotes) {
+			if notes, err = e.updateRecapNotes(id, r.Base, speakersHash, chunks, func(n *recapNotes) {
 				if old := n.chunk(c.hash); old != nil {
 					*old = note
 					return
@@ -843,7 +869,7 @@ func (e *engine) writeDayRecap(ctx context.Context, id string, now time.Time) (c
 			settled = false
 			timedOut := ranOut(err)
 			e.logf("recording %s: recap notes of %s: %v", id, in.From, err)
-			if notes, err = e.recapNotesFailed(id, r.Base, spkRev, chunks, c, timedOut, now); err != nil {
+			if notes, err = e.recapNotesFailed(id, r.Base, speakersHash, chunks, c, timedOut, now); err != nil {
 				return called, err
 			}
 			if timedOut && due {
@@ -1435,8 +1461,8 @@ func (e *engine) updateRecap(id string, fn func(r *Recording) bool) error {
 
 // recapNotesFailed counts a try of chunk c of recording id on base that ran out of time (timedOut: the next one put
 // off) or whose answer was unusable; the notes as written (updateRecapNotes).
-func (e *engine) recapNotesFailed(id string, base, speakersRev int64, chunks []dayChunk, c dayChunk, timedOut bool, now time.Time) (recapNotes, error) {
-	return e.updateRecapNotes(id, base, speakersRev, chunks, func(n *recapNotes) {
+func (e *engine) recapNotesFailed(id string, base int64, speakersHash string, chunks []dayChunk, c dayChunk, timedOut bool, now time.Time) (recapNotes, error) {
+	return e.updateRecapNotes(id, base, speakersHash, chunks, func(n *recapNotes) {
 		cn := n.chunk(c.hash)
 		if cn == nil {
 			n.Chunks = append(n.Chunks, recapChunkNote{Hash: c.hash, FromN: c.lines[0].N, ToN: c.lines[len(c.lines)-1].N})
