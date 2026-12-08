@@ -45,19 +45,14 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	for {
+	waitWithin(t, 3*time.Second, "fixture pane to become eligible", func() bool {
 		visible, err := c.PaneRead(ctx, ref.ID, "recent", 24)
 		if err == nil && strings.Contains(visible, "persona-reclaim-archive-proof") {
 			n.closeFinishedRound(ctx, time.Hour, start)
 		}
-		if _, ok := n.finishedSince[ref.String()]; ok {
-			break
-		}
-		if time.Since(start) > 3*time.Second {
-			t.Fatal("fixture pane never became eligible")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		_, ok := n.finishedSince[ref.String()]
+		return ok
+	})
 	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Minute)); len(got) != 0 {
 		t.Fatalf("closed during grace period: %v", got)
 	}
