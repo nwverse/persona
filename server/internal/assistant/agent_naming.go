@@ -163,10 +163,9 @@ func ValidAgentName(title string) bool {
 	if strings.ContainsAny(title, "\r\n<>`#") {
 		return false
 	}
-	// G16: reject kebab/snake slugs — an identifier, not a readable localized title.
 	if titlelang.IsSlugTitle(title) {
 		return false
-	}
+	} // G16: reject kebab/snake slugs
 	hasWords := false
 	for _, r := range title {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {

@@ -636,8 +636,6 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 	refining := len(input.Exchanges) > 1
 	thin := !refining && len(first.Contexts) == 0 && genericTitleText.MatchString(first.User) && genericTitleText.MatchString(input.Source)
 	day := titleDay(started, s.location(ctx))
-	// The owner's leading bracket label (e.g. "[体验测试]") survives the automatic title; the tag
-	// rules and composition live in the titletag component (UX review G16).
 	tag := titletag.LeadingTag(first.User)
 	fallback := func(final, answered bool) (string, bool, bool) {
 		if refining {
