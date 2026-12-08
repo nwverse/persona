@@ -122,7 +122,11 @@ struct ShellView: View {
             // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
             // it drew over a later sibling, so the cards took its rows' taps.
             // The pins (#24480's third batch) the same way, each on its slot between the last page and More.
+            .overlay { pinOverlays(width: g.size.width) }
             .overlay { moreOverlay(width: g.size.width) }
+            // Which pins this phone shows, from the list and More's cards, in a view of its own so the cards' counts
+            // do not lay the shell out again (`TabPinsFollower`).
+            .background { TabPinsFollower(shell: shell) }
             // Nothing stands in for the pages' own bars in the Tab Bar layout: each one slides with its page
             // (`ShellBarAtRest`). Drawn there, this is the old Assistant | Agents switch over a page that already has
             // the bar along its foot — two navigations at once, which is what a real phone showed (beta 343).
