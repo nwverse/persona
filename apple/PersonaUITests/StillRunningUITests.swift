@@ -1,0 +1,200 @@
+import XCTest
+
+/// The owner's Done or Pass closes a task at once (#25811; the hub's #25875, the web's #25895): no "Mark it done and
+/// stop?" first, and when its Agent still runs something the toast says what, with View (that Agent's background tasks)
+/// and Undo. Against scripts/mock/mock_hub.py with MOCK_STILL_RUNNING=1: the To-dos list on MOCK_TODO_VIEW=1
+/// (PERSONA_STILL_RUNNING_TODOS_HUB), where the Login fix Agent of T04 keeps a monitor and a wake; the main chat's facts
+/// card on MOCK_TASKS=1 MOCK_MANAGERS=0 MOCK_TASKS_NO_ASKS=1 (PERSONA_STILL_RUNNING_HUB), whose release notes Agent does.
+/// `testShots` asserts nothing, so it also takes the "before" pictures on a build from before #25811; each look in
+/// PERSONA_LOOKS (`light,dark` by default) is shot, and PERSONA_SHOTS=<dir> keeps `still-running-<shot>-<look>.png`.
+final class StillRunningUITests: XCTestCase {
+    private var app: XCUIApplication!
+    private let env = ProcessInfo.processInfo.environment
+    private let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
+
+    override func setUpWithError() throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("iPhone only") }
+    }
+
+    override func tearDown() {
+        app?.terminate()
+        XCUIDevice.shared.appearance = .light
+        super.tearDown()
+    }
+
+    /// The To-dos list: a to-do Persona works on, then one whose Agent still runs something, then View; and a Pass on the
+    /// main chat's facts card.
+    @MainActor func testShots() throws {
+        continueAfterFailure = true
+        let looks = env["PERSONA_LOOKS"] ?? "light,dark"
+        for look in looks.split(separator: ",").map(String.init) {
+            if let hub = env["PERSONA_STILL_RUNNING_TODOS_HUB"] {
+                reset(hub)
+                launchTodos(hub, look)
+                let working = element("todos.tick.t05")
+                XCTAssertTrue(working.waitForExistence(timeout: 30), "\(look): no T05:\n\(app.debugDescription)")
+                sleep(2)
+                working.tap()
+                sleep(1)
+                shot("working-\(look)") // before: "Mark it done and stop?"; now: ticked, Done · Undo
+                let cancel = app.buttons["取消"].firstMatch
+                if cancel.exists && cancel.isHittable { cancel.tap() }
+                let undo = app.buttons["toast-action"]
+                if undo.exists && undo.isHittable { undo.tap() }
+                sleep(1)
+                let agent = element("todos.tick.t04")
+                bringUp(agent)
+                agent.tap()
+                _ = notice("Login fix").waitForExistence(timeout: 20)
+                shot("agent-\(look)") // now: what Login fix still runs, View and Undo
+                let view = app.buttons["toast-secondary"]
+                if view.exists && view.isHittable {
+                    view.tap()
+                    _ = app.staticTexts["后台任务"].waitForExistence(timeout: 15)
+                    sleep(1)
+                    shot("view-\(look)")
+                }
+            }
+            if let hub = env["PERSONA_STILL_RUNNING_HUB"] {
+                reset(hub)
+                launchMain(hub, look)
+                let pass = passButton()
+                if pass.exists {
+                    pass.tap()
+                    _ = notice("整理发布说明").waitForExistence(timeout: 20)
+                    shot("pass-\(look)")
+                }
+            }
+        }
+    }
+
+    /// Ticking a to-do Persona works on closes it with no question first; ticking one whose Agent still runs something
+    /// says what, and View opens that Agent's background tasks.
+    @MainActor func testATickClosesAtOnceAndSaysWhatStillRuns() throws {
+        guard let hub = env["PERSONA_STILL_RUNNING_TODOS_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_TODO_VIEW=1 MOCK_STILL_RUNNING=1 (PERSONA_STILL_RUNNING_TODOS_HUB)")
+        }
+        continueAfterFailure = false
+        reset(hub)
+        defer { reset(hub) }
+        launchTodos(hub, "light")
+        let working = element("todos.tick.t05")
+        XCTAssertTrue(working.waitForExistence(timeout: 30), "no T05:\n\(app.debugDescription)")
+        working.tap()
+        XCTAssertTrue(app.buttons["toast-action"].waitForExistence(timeout: 3), "Done · Undo:\n\(app.debugDescription)")
+        XCTAssertFalse(app.buttons["todos.stop.confirm"].exists, "asked first")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '标为完成并停下'")).firstMatch.exists, "asked first")
+        app.buttons["toast-action"].tap()
+
+        let agent = element("todos.tick.t04")
+        bringUp(agent)
+        agent.tap()
+        let said = notice("Login fix")
+        XCTAssertTrue(said.waitForExistence(timeout: 20), "nothing said of what still runs:\n\(app.debugDescription)")
+        XCTAssertTrue(said.label.contains("Fix login crash for SSO users") && said.label.contains("监听"), said.label)
+        XCTAssertTrue(app.buttons["toast-action"].exists, "no Undo")
+        let view = app.buttons["toast-secondary"]
+        XCTAssertTrue(view.exists, "no View")
+        XCTAssertEqual(view.label, "查看")
+        view.tap()
+        XCTAssertTrue(app.staticTexts["后台任务"].waitForExistence(timeout: 15), "View did not open its background tasks:\n\(app.debugDescription)")
+    }
+
+    /// Passing a finished task whose Agent still runs something says so, as passed; Undo opens it again.
+    @MainActor func testAPassSaysWhatStillRunsAndUndoReopens() throws {
+        guard let hub = env["PERSONA_STILL_RUNNING_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_TASKS=1 MOCK_MANAGERS=0 MOCK_TASKS_NO_ASKS=1 MOCK_STILL_RUNNING=1 (PERSONA_STILL_RUNNING_HUB)")
+        }
+        continueAfterFailure = false
+        reset(hub)
+        defer { reset(hub) }
+        launchMain(hub, "light")
+        let pass = passButton()
+        XCTAssertTrue(pass.exists, "no Pass on the release notes:\n\(app.debugDescription)")
+        pass.tap()
+        let said = notice("整理发布说明")
+        XCTAssertTrue(said.waitForExistence(timeout: 20), "nothing said of what still runs:\n\(app.debugDescription)")
+        XCTAssertTrue(said.label.hasPrefix("已通过") && said.label.contains("它的 Agent"), said.label)
+        let undo = app.buttons["toast-action"]
+        XCTAssertTrue(undo.exists, "no Undo")
+        undo.tap()
+        XCTAssertTrue(app.staticTexts["任务已重新打开"].waitForExistence(timeout: 10), "Undo did not reopen it:\n\(app.debugDescription)")
+    }
+
+    // MARK: -
+
+    @MainActor private func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+
+    /// The toast's words, found by a part of them.
+    @MainActor private func notice(_ words: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", words, "还在")).firstMatch
+    }
+
+    private func reset(_ hub: String) {
+        guard let url = URL(string: hub + "/mock/reset") else { return }
+        let done = expectation(description: "reset")
+        URLSession.shared.dataTask(with: url) { _, _, _ in done.fulfill() }.resume()
+        wait(for: [done], timeout: 20)
+    }
+
+    @MainActor private func launch(_ hub: String, _ look: String, _ extra: [String]) {
+        app?.terminate()
+        XCUIDevice.shared.appearance = look == "dark" ? .dark : .light
+        app = XCUIApplication()
+        let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        // `-ui.scheme system`: the app follows the simulator's look and keeps its icon, so no icon notice comes over it.
+        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-ui.scheme", "system",
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"] + extra
+        app.launchPinned()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let deny = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Don’t Allow", "Don't Allow", "不允许"])).firstMatch
+        if deny.waitForExistence(timeout: 3) { deny.tap() }
+    }
+
+    @MainActor private func launchTodos(_ hub: String, _ look: String) {
+        launch(hub, look, ["-openShellPage", "todos", "-app.navigation", "sidebar", "-showTodosV1", "YES"])
+    }
+
+    @MainActor private func launchMain(_ hub: String, _ look: String) {
+        launch(hub, look, ["-openAssistant", main])
+    }
+
+    /// The list moved up until `element` sits clear of the bars, in the upper half, where its toast leaves it in sight.
+    @MainActor private func bringUp(_ element: XCUIElement) {
+        let window = app.windows.firstMatch.frame
+        let band = (window.minY + window.height * 0.2)...(window.minY + window.height * 0.6)
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        for _ in 0..<10 where !(element.exists && band.contains(element.frame.midY) && element.isHittable) {
+            let up = !element.exists || element.frame.midY > band.upperBound
+            middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: up ? -140 : 140)), withVelocity: .slow,
+                         thenHoldForDuration: 0.3)
+            sleep(1)
+        }
+    }
+
+    /// The facts card's Pass on the release notes, its past rows unfolded and the button brought into sight.
+    @MainActor private func passButton() -> XCUIElement {
+        let card = element("brief.card")
+        _ = card.waitForExistence(timeout: 30)
+        let past = app.buttons["brief.past"]
+        if past.waitForExistence(timeout: 10), past.value as? String == "已收起" {
+            bringUp(past)
+            past.tap()
+        }
+        let pass = app.buttons["brief.accept.todo_task_release"]
+        _ = pass.waitForExistence(timeout: 10)
+        bringUp(pass)
+        return pass
+    }
+
+    @MainActor private func shot(_ name: String) {
+        let s = app.screenshot()
+        let a = XCTAttachment(screenshot: s)
+        a.name = name
+        a.lifetime = .keepAlways
+        add(a)
+        if let dir = env["PERSONA_SHOTS"] {
+            try? s.pngRepresentation.write(to: URL(fileURLWithPath: dir).appendingPathComponent("still-running-\(name).png"))
+        }
+    }
+}
