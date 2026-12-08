@@ -7,7 +7,7 @@ final class HealthHomeUITests: XCTestCase {
 
     @MainActor private func launch(scheme: String = "light", largest: Bool = false,
                                    activity: String = "full", bottom: Bool = false, trends: String = "sample") throws -> XCUIApplication {
-        guard let hub = env["PERSONA_HEALTH_HUB"] else { throw XCTSkip("needs PERSONA_HEALTH_HUB pointing to a local mock") }
+        let hub = try UITestHub.url("PERSONA_HEALTH_HUB")
         continueAfterFailure = false
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         let app = XCUIApplication()
@@ -92,7 +92,7 @@ final class HealthHomeUITests: XCTestCase {
     }
 
     @MainActor func testOldHubShowsUpdateHint() throws {
-        guard let hub = env["PERSONA_HEALTH_OLD_HUB"] else { throw XCTSkip("needs a local mock without health_intake") }
+        let hub = try UITestHub.url("PERSONA_HEALTH_OLD_HUB", flags: "MOCK_HEALTH_ITEMS=off")
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-demo.on", "NO", "-dev.openChat", "",
