@@ -296,7 +296,9 @@ func TestDistBudget(t *testing.T) {
 	// `Verification Required` in `runtime.js` (issue #25726) adds 393 B (433,298 B -> 433,691 B).
 	// Gating refreshUsageWindows and launchers.check quota refresh on isNativeOAuthChannel in
 	// antigravity/lib/runtime.js (#25755) adds 19 B (433,691 B -> 433,710 B).
-	const budget = 433_710
+	// Cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding
+	// old-binary respawn in recycleStale (antigravity/lib/runtime.js; #25794) adds 20 B (433,710 B -> 433,730 B).
+	const budget = 433_730
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
