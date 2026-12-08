@@ -15,7 +15,7 @@
   "platform_apple": "iPhone or iPad",
   "platform_android": "Android",
   "path_web_devices": "Settings › Advanced › Devices",
-  "path_apple_devices": "Settings › Advanced › Devices & Pairing › Devices",
+  "path_apple_devices": "Settings › Scan to sign in on the web",
   "path_android_devices": "Settings › Advanced › Devices",
   "help_step2": "Choose Connect a new device, select Browser, and copy the sign-in link. Open the link in this browser or paste it into the field above.",
   "help_scan": "Prefer a QR code? The Phone scan panel on this page shows a code for your phone's Persona app to scan; on your phone open the Devices screen above and choose Scan browser sign-in code.",

@@ -198994,6 +198994,29 @@
       },
       "extractionState": "manual"
     },
+    "Scan to sign in on the web": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan to sign in on the web"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webログインをスキャン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫码登录网页"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Scan Document": {
       "localizations": {
         "en": {

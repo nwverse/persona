@@ -4,9 +4,9 @@ import ja from "./locales/ja/login.json";
 import zhHans from "./locales/zh-Hans/login.json";
 
 // UX review D1: the sign-in help and the QR hint must name the SAME current per-platform Settings paths in every
-// language. After the Settings › Advanced restructure, web and Android nest Devices under Advanced; Apple is
-// Advanced › Devices & Pairing › Devices. The old copy mixed "Settings › Devices" with the Advanced paths and omitted
-// Android from the English help.
+// language. After the Settings › Advanced restructure, web and Android nest Devices under Advanced; Apple's scanner
+// got a one-tap row on the Settings root ("Scan to sign in on the web", #26595), so the Apple path is that shortcut.
+// The old copy mixed "Settings › Devices" with the Advanced paths and omitted Android from the English help.
 describe("Pairing and browser sign-in settings path copy", () => {
   it("names the current web Devices path in en, zh-Hans, and ja", () => {
     expect(en.path_web_devices).toBe("Settings › Advanced › Devices");
@@ -17,10 +17,10 @@ describe("Pairing and browser sign-in settings path copy", () => {
     expect(ja.credential_note).toContain(ja.path_web_devices);
   });
 
-  it("names the current Apple path with the platform's own Advanced wording", () => {
-    expect(en.path_apple_devices).toBe("Settings › Advanced › Devices & Pairing › Devices");
-    expect(zhHans.path_apple_devices).toBe("设置 › 高级 › 设备与配对 › 设备");
-    expect(ja.path_apple_devices).toBe("設定 › 詳細設定 › デバイスとペアリング › デバイス");
+  it("names the Apple Settings-root scanner shortcut in every language", () => {
+    expect(en.path_apple_devices).toBe("Settings › Scan to sign in on the web");
+    expect(zhHans.path_apple_devices).toBe("设置 › 扫码登录网页");
+    expect(ja.path_apple_devices).toBe("設定 › Webログインをスキャン");
   });
 
   it("names the current Android path under Advanced in every language", () => {

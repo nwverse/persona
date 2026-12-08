@@ -327,7 +327,7 @@ struct DevicesView: View {
     var body: some View {
         SettingsForm {
             Section {
-                if canApproveBrowsers {
+                if BrowserLoginEntry.isAvailable(model) {
                     Button { scanningBrowser = true } label: {
                         Label("Scan Browser Sign-in Code", systemImage: Theme.Icon.scanCode).lineLimit(1)
                     }
@@ -406,19 +406,6 @@ struct DevicesView: View {
         } message: { t in
             Text(t.id == current ? Self.revokeSelfNote : String(localized: "That device disconnects right away and has to be paired again."))
         }
-    }
-
-    #if DEBUG
-    /// `-showBrowserLoginSample`, read once.
-    private static let browserSampleOn = UserDefaults.standard.string(forKey: "showBrowserLoginSample") != nil
-    #endif
-
-    /// The hub matches a number (`browser_qr_match`): only then can this device approve a browser.
-    private var canApproveBrowsers: Bool {
-        #if DEBUG
-        if Self.browserSampleOn { return true }
-        #endif
-        return model.hubFeatures.contains(APIClient.browserQRMatchFeature)
     }
 
     private static let upgradeNote = String(localized: "After the hub updates, this iPhone switches to its own credentials automatically.")
