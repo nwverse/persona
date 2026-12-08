@@ -35,7 +35,14 @@ All publishing settings live under the optional `artifacts` object in `hub.json`
       "max_pending_drafts_per_owner": 20,
       "max_versions_per_site": 20,
       "rate_limit_ip_per_min": 120,
-      "rate_limit_token_per_min": 240
+      "rate_limit_token_per_min": 240,
+      "max_state_value_bytes": 262144,
+      "max_state_bytes_per_page": 10485760,
+      "max_state_keys_per_page": 5000,
+      "max_state_bytes_per_owner": 104857600,
+      "max_state_total_hub_bytes": 1073741824,
+      "max_preview_state_bytes": 1048576,
+      "max_preview_state_keys": 200
     }
   }
 }
@@ -56,6 +63,7 @@ All publishing settings live under the optional `artifacts` object in `hub.json`
 | `artifacts.allow_indexing` | `false` | When `false`, serves `X-Robots-Tag: noindex, noarchive, nofollow` and `robots.txt` `Disallow: /`. |
 | `artifacts.cert_file` / `artifacts.key_file` | `""` | Optional TLS certificate and private key for `artifacts.public_origin`, served by `public.tls_listen` via SNI and reloaded automatically. Requires `public.tls_listen`. |
 | `artifacts.limits.*` | See example above | Per-site, per-file, file-count, hub-wide deduplicated storage, per-owner active/draft quotas, version retention, and HTML page-open rate limits. |
+| `artifacts.limits.max_state_*`, `max_preview_state_*` | See example above | Page storage quotas: one value (256 KiB), one page across both scopes (10 MiB, 5000 keys), one owner's pages together (100 MiB), every page on the hub (1 GiB), and one pre-publish preview's temporary data (1 MiB, 200 keys). |
 
 ### Startup origin isolation check
 
@@ -128,8 +136,8 @@ Both built-in assistant conversations (`source_kind: "assistant_tool"`) and elig
 
 ### Caller identity and `source_path` defaults
 
-- Agent sessions (Claude Code, Codex, Antigravity CLI, and Antigravity Desktop) reach `web_publish` through Persona's local MCP server and node socket (`mcp.call` / `cli.call`).
-- Caller identity `(machine, session)` is derived strictly from OS process lineage or runtime ownership attested by the node (`a2aCaller` / `runtimeAgentCaller`) and never accepted from tool arguments or forged request fields.
+- Agent sessions (Claude Code, Codex, Antigravity CLI, and Antigravity Desktop) reach `web_publish` through Persona's local MCP server and node socket (`mcp.call` / `cli.call`). For Antigravity Desktop-opened conversations, the node reconciles a scoped `"persona-desktop"` entry in `~/.gemini/config/mcp_config.json` and restricts Desktop callers to the phase-1 allowlist (`web_publish` only, vouched by the local `antigravity-desktop` companion and kernel process lineage with strict live-session checks).
+- Caller identity `(machine, session)` is derived strictly from OS process lineage or runtime ownership attested by the node (`a2aCaller` / `runtimeAgentCaller` / `authorizeDesktopCaller`) and never accepted from tool arguments or forged request fields.
 - When `source_path` is provided without an explicit `machine`, it reads from the caller's own computer (and resolves relative paths against the session's working directory on that computer). `from_view` remains limited to assistant conversations.
 - Drafts, published pages, and confirmation cards record origin provenance: `source_kind` (`owner_upload`, `assistant_tool`, or `agent_session`), `source_machine_id`, `source_machine_name`, `source_session_id`, `source_session_title`, and (when the session works on a task) `source_todo_id` and `source_todo_title`. The Hub HTTP API exposes these fields on `/api/v1/artifacts` and `/api/v1/artifact-drafts` (enriching live computer and session titles with stored snapshots as fallback), and the confirmation card renders a clear `"Drafted by Agent session <title> on <computer>"` provenance line.
 
