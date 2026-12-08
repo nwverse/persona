@@ -266,6 +266,9 @@ type Store struct {
 	// topicMu: a topic's points.json read-modify-write (the distill and merge steps, forgetting a source) and the
 	// sources' distill marks (topic_distill.go). Acquire before metaMu.
 	topicMu sync.Mutex
+	// Distill caches have their own leaf locks.
+	topicMarks    distillFileCache[topicMark]
+	distillHashes distillFileCache[string]
 	// docMu serializes controlled document read-compare-write (doc_write.go). Acquire before metaMu.
 	docMu    sync.Mutex
 	ingestMu sync.Mutex // live identity filtering through attachment preparation and commit
