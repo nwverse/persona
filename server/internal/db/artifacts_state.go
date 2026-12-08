@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Published page storage (#26565, docs/server/web-publishing.md "Page storage"): a published page keeps JSON values
+// Published page storage (#26565, docs/server/web-publishing.md): a published page keeps JSON values
 // under keys in two scopes, "mine" (only the owner reads and writes) and "public-read" (the owner writes, anyone with
 // the link reads). The data hangs on the stable artifact_id, never on the link token, so new versions, rollback,
 // takedown, republishing with a new link and expiry all keep it; permanent deletion removes it in the same

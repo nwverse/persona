@@ -63,7 +63,7 @@ type ArtifactsLimitsConfig struct {
 	RateLimitIPPerMin        int   `json:"rate_limit_ip_per_min,omitempty"`
 	RateLimitTokenPerMin     int   `json:"rate_limit_token_per_min,omitempty"`
 
-	// Page storage quotas (#26565, docs/server/web-publishing.md "Page storage").
+	// Page storage quotas (#26565, docs/server/web-publishing.md, "Keys and defaults").
 	MaxStateValueBytes    int   `json:"max_state_value_bytes,omitempty"`
 	MaxStateBytesPerPage  int64 `json:"max_state_bytes_per_page,omitempty"`
 	MaxStateKeysPerPage   int   `json:"max_state_keys_per_page,omitempty"`
