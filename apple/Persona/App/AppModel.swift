@@ -309,7 +309,10 @@ final class AppModel {
     private(set) var interactions: [String: Interaction] = [:] {
         didSet {
             let settled = oldValue.filter { interactions[$0.key] == nil }
-            for uid in settled.keys { answerDeliveryChangedAt[uid] = nil }
+            for uid in settled.keys {
+                answerDeliveryChangedAt[uid] = nil
+                interactionSourceObservedAt[uid] = nil
+            }
             saveSnapshot(); countBadges(); withdrawSettled(settled)
             PermissionDiff.prewarm(interactions.lazy.filter { oldValue[$0.key] == nil }.map(\.value))
             lookUpCardSessions()
@@ -486,6 +489,8 @@ final class AppModel {
     @ObservationIgnored var interactionsListedAt: [String: Date] = [:]
     /// A snapshot requested earlier cannot undo a newer delivery update for the same card (#21586).
     @ObservationIgnored private var answerDeliveryChangedAt: [String: Date] = [:]
+    // Availability comes from the node's inventory. An answer acknowledgement only describes delivery.
+    @ObservationIgnored private var interactionSourceObservedAt: [String: Date] = [:]
     /// Interactions ended locally (answered, cancelled or gone), by `uid`: neither the full list nor a card frame brings
     /// them back (#1688, #1521). By `uid`, not the hub's id: another group's card with the same id is another card.
     @ObservationIgnored var endedInteractionIDs: Set<String> = []
@@ -1059,6 +1064,9 @@ final class AppModel {
         }
         connection.lives = { [weak self] in self?.links.map(\.live) ?? [] }
         connection.onPathChange = { [weak self] in self?.recheckRoutes() }
+        #if DEBUG
+        connection.traceShown = { [weak self] phase in self?.traceLink(nil, line: "link shown \(phase)") }
+        #endif
         buildLinks()
         if registry.hubs.isEmpty, !registryUnreadable, UserDefaults.standard.bool(forKey: Self.demoKey) {
             links = [makeLink("", .demo)]
@@ -1240,6 +1248,24 @@ final class AppModel {
     }
 
 
+    #if DEBUG
+    /// The hub link as each open chat saw it, in DEBUG and UI test builds (`ChatTrace`, #25684): `group`'s socket state, or
+    /// `line`, written into its subscribed chats (every group's for a nil group). A UI run once stayed on the loading
+    /// skeleton with Connecting… though the hub had answered the first page and the socket had subscribed, and nothing on
+    /// the device said which way it went.
+    func traceLink(_ group: String?, line: String? = nil) {
+        let text: String
+        if let line {
+            text = line
+        } else if let group, let live = link(group)?.live {
+            text = "link \(ChatTrace.linkState(live.state)) stalled=\(live.stalled ? 1 : 0) grace=\(live.inGrace ? 1 : 0)"
+        } else {
+            return
+        }
+        for key in subscribers.keys where group == nil || key.group == group { ChatTrace.shared.note(key, text) }
+    }
+    #endif
+
     func makeLink(_ group: String, _ config: ServerConfig) -> HubLink {
         let pins = PinsStore(deps: .init(api: { [weak self] in self?.api(group) }, report: { [weak self] in self?.show($0) },
                                          suffix: group))
@@ -1282,6 +1308,9 @@ final class AppModel {
         link.live.onChange = { [weak self] in
             self?.connection.update()
             self?.socketChanged(group)
+            #if DEBUG
+            self?.traceLink(group)
+            #endif
         }
         link.live.onAttempt = { [weak self] config, outcome, since in self?.socketTried(group, config, outcome, since: since) }
         link.live.credential = { [weak self] config in DeviceCredentialTrade.current(config, traded: self?.tradedTokens ?? [:]) }
@@ -2777,6 +2806,9 @@ final class AppModel {
         if let c = chats[key] { return c }
         AgentSync.stopDiskPull(key)
         let c = ChatStore(key: key, cacheFolder: stateFolder)
+        #if DEBUG
+        ChatTrace.shared.note(key, "store made items=\(c.items.count) covered=\(c.covered)")
+        #endif
         c.onArrived = { [weak self] in self?.saveOutbox() }
         c.onArrivedMessages = { [weak self] messages in
             for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
@@ -2807,6 +2839,9 @@ final class AppModel {
         #if DEBUG && os(iOS)
         if let store = chats[key] { ProductionContinuityShadow.shared.close(store) }
         #endif
+        #if DEBUG
+        if chats[key] != nil { ChatTrace.shared.note(key, "store dropped: its group went away") }
+        #endif
         chats[key] = nil
         chatUse[key] = nil
         subscribers[key] = nil
@@ -2829,6 +2864,9 @@ final class AppModel {
             chats[k]?.stopCaching()
             #if DEBUG && os(iOS)
             if let store = chats[k] { ProductionContinuityShadow.shared.close(store) }
+            #endif
+            #if DEBUG
+            ChatTrace.shared.note(k, "store evicted from memory")
             #endif
             chats[k] = nil
             chatUse[k] = nil
@@ -3492,6 +3530,15 @@ final class AppModel {
     private func applyBatch(_ store: ChatStore, kind: NativeContinuityInput.Kind, items: [Item], span: ItemSpan,
                             backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false, fallback: Bool = false) -> ChatStore.Gap {
         guard store.acceptsClearBoundary(span) else { return .none }
+        #if DEBUG
+        let before = (count: store.items.count, resets: store.resets, history: store.history)
+        defer {
+            if store.resets != before.resets || (before.count > 0 && store.items.isEmpty) {
+                ChatTrace.shared.note(store.key, "store emptied by \(kind) batch: items \(before.count)→\(store.items.count) "
+                                      + "resets \(before.resets)→\(store.resets) history \(store.history == before.history ? "same" : "changed")")
+            }
+        }
+        #endif
         applyClearBoundary(span, to: store)
         #if DEBUG
         let gap = store.apply(.batch(kind, items: items, span: span, backlog: backlog,
@@ -3665,6 +3712,9 @@ final class AppModel {
             }
             settle(key, gap)
         } catch {
+            #if DEBUG
+            ChatTrace.shared.note(key, "items failed: \(ChatTrace.failure(error))" + (isAutoRetry ? " (auto retry)" : ""))
+            #endif
             guard !Task.isCancelled, itemsLoadGenerations[key] == generation else { return }
             if (error as? APIError)?.code == "conversation_deleted" {
                 landDeletedConversation(key)
@@ -3733,7 +3783,15 @@ final class AppModel {
         }
         for _ in 0..<8 {
             guard shouldApply?() ?? true else { return }
-            let response = try? await api.items(key, afterSeq: store.covered)
+            let response: APIClient.NewerResponse?
+            do {
+                response = try await api.items(key, afterSeq: store.covered)
+            } catch {
+                #if DEBUG
+                ChatTrace.shared.note(key, "fill failed after covered=\(store.covered): \(ChatTrace.failure(error))")
+                #endif
+                response = nil
+            }
             guard shouldApply?() ?? true else { return }
             guard let r = response, store.acceptsClearBoundary(r.span) else { return }
             let gap = applyBatch(store, kind: .after, items: r.items, span: r.span, moreAfter: r.moreAfter == true, fallback: r.fallback == true)
@@ -3785,6 +3843,9 @@ final class AppModel {
             #endif
             ChatTrace.shared.note(key, "reload n=\(page.items.count) to=\(page.span.to.map(String.init) ?? "?") kept=\(chat(key).items.count - page.items.count)")
         } catch {
+            #if DEBUG
+            ChatTrace.shared.note(key, "reload failed: \(ChatTrace.failure(error))")
+            #endif
             // The defer reports one failed completion for both transport errors and fence cancellation.
             if shouldApply?() ?? true {
                 let store = chat(key)
@@ -4088,6 +4149,7 @@ final class AppModel {
     /// One group's pending interactions (the other groups' stay). `askedAt`: when the hub was asked for this list; the
     /// pushes delivered before then that it does not have are over (#3513).
     func replaceInteractions(_ group: String, _ list: [Interaction], askedAt: Date? = nil) {
+        let sourceObservedAt = askedAt ?? .now
         var all = interactions.filter { $0.value.group != group }
         for ix in list where !endedInteraction(ix) {
             // The current group was filtered out of `all`: compare with the displayed value too, or an older
@@ -4097,19 +4159,27 @@ final class AppModel {
                 // the last live card; an older snapshot never replaces a newer one.
                 if laterOccurrence(occurrence(ix), than: occurrence(current)) {
                     answerDeliveryChangedAt[ix.uid] = ix.answerDelivery == nil ? nil : .now
+                    interactionSourceObservedAt[ix.uid] = sourceObservedAt
                     all[ix.uid] = ix
                 } else {
                     var updated = current
-                    if sameOccurrence(occurrence(ix), occurrence(current)),
-                       (askedAt ?? .distantFuture) >= (answerDeliveryChangedAt[ix.uid] ?? .distantPast) {
-                        updated.answerDelivery = ix.answerDelivery
-                        updated.canQueueAnswer = ix.canQueueAnswer
-                        noteAnswerDelivery(updated, replacing: current)
+                    if sameOccurrence(occurrence(ix), occurrence(current)) {
+                        if (askedAt ?? .distantFuture) >= (answerDeliveryChangedAt[ix.uid] ?? .distantPast) {
+                            updated.answerDelivery = ix.answerDelivery
+                            updated.canQueueAnswer = ix.canQueueAnswer
+                            noteAnswerDelivery(updated, replacing: current)
+                        }
+                        if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
+                            updated.terminalOnly = ix.terminalOnly
+                            updated.questionSourceUnavailable = ix.questionSourceUnavailable
+                            interactionSourceObservedAt[ix.uid] = sourceObservedAt
+                        }
                     }
                     all[ix.uid] = updated
                 }
             } else {
                 if ix.answerDelivery != nil { answerDeliveryChangedAt[ix.uid] = .now }
+                interactionSourceObservedAt[ix.uid] = sourceObservedAt
                 all[ix.uid] = ix
             }
         }
@@ -4815,10 +4885,11 @@ final class AppModel {
             #endif
             _ = (id, state)
         case .sendReceipt(let receipt):
-            if let state = sendReceipts.received(receipt),
-               receipt.key.kind == .message,
-               case .session(let machineID, let sessionID) = receipt.target,
-               let id = UUID(uuidString: receipt.key.id) {
+            guard let state = sendReceipts.received(receipt) else { break }
+            if receipt.key.kind == .todo {
+                // A to-do answer's final receipt settles its row while it was on its way (#25289).
+                DecisionAnswers.shared.received(receipt.key, state)
+            } else if case .session(let machineID, let sessionID) = receipt.target, let id = UUID(uuidString: receipt.key.id) {
                 existingChat(SessionKey(group: receipt.key.group, machineID: machineID, sessionID: sessionID))?
                     .receiveSendReceipt(id, state: state)
             }
@@ -4904,6 +4975,7 @@ final class AppModel {
             } else {
                 answerDeliveryChangedAt[ix.uid] = ix.answerDelivery == nil ? nil : .now
             }
+            interactionSourceObservedAt[ix.uid] = .now
             interactions[ix.uid] = ix
             noteScreenCard(ix, live: true)
             if announces { Haptics.attention() }
@@ -4930,6 +5002,9 @@ final class AppModel {
                 guard !isDeletedConversation(key) else { break }
                 connection.caughtUp(Self.catchUpPart(key))
                 let store = chat(key)
+                #if DEBUG
+                ChatTrace.shared.note(key, "hub error frame (items \(store.items.count), anchored \(store.anchored ? 1 : 0))")
+                #endif
                 if store.items.isEmpty || !store.anchored {
                     let failure = ItemsLoadErrorClassifier.classifyAPIError(status: 0, code: nil, message: message, rawMessage: message)
                     store.recordItemsLoadError(failure, historyNotFound: false)
@@ -5094,8 +5169,9 @@ final class AppModel {
     func resolve(_ ix: Interaction, _ r: Resolution, handoffCard: Bool = false) async {
         // To the hub of the interaction's own group (docs/protocol/multi-hub.md「Connections and routing」).
         // A stopped Agent's work card still takes the answers that send it nothing: put off, or dismissed (#6839).
-        guard (interactions[ix.uid] ?? ix).answerDeliveryState?.blocksAnswer != true,
-              canAnswer(ix) || ix.isLocalResolution(r), let api = api(ix.group) else { return }
+        let current = interactions[ix.uid] ?? ix
+        guard !current.answerLocked, canAnswer(current) || current.isLocalResolution(r),
+              let api = api(ix.group) else { return }
         if let phrase = r.ownerApprovalPhrase {
             guard ix.ownerApprovalPhrase == phrase else { return }
         }

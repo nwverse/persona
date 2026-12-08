@@ -191,6 +191,10 @@ Exercise the actual answer, its assistant attribution, origin reload and expiry,
 negative control. Bypass still permits a conservative command gate to ask about an unresolved executable expansion;
 that card's recipient is a separate decision from whether the shell command was classified.
 
+For native Codex children, test the reply at the app-server boundary too (#26078). Approval can arrive before the
+first inventory update. The same-home parent can identify the dispatch, while the original child and card occurrence
+identify the reply. An assistant-attributed resolution alone cannot prove that a routed supervisor decided it.
+
 ## A stopped Agent's row is a contract beyond the node (#17809)
 
 - `send` missing from a stopped row is what the assistant's `stoppedAgent` reads. Making stopped Codex rows sendable,
@@ -205,6 +209,13 @@ that card's recipient is a separate decision from whether the shell command was 
 Codex 0.172 shares submit/cancel hints between approvals and questions; match the active title and options, and
 ignore approval titles above a composer or a newer question. PlainScreen drops dim styling: compare complete known
 placeholders after joining wrapped rows, and preserve text that only starts with a placeholder.
+
+## Codex can draw a settled child approval on the parent's pane (#26079)
+
+Use the native request as the authority for an app-server approval. The hook's session ID identifies the requesting
+thread, while the terminal read identifies the pane that draws it. A pane can stay blocked or repaint a queued
+confirmation after the native request is gone. Carry screen ownership through capture and keep independent terminal
+dialogs available. Never send terminal keys to clear a supposed duplicate.
 
 ## A missing queue receipt leaves delivery unknown (#17444)
 
@@ -441,6 +452,13 @@ The Manager's call deadline does not travel with the Node RPC (#17773). Bound
 workspace preparation on the Node as well, so waiting for a network Git slot
 and running the command share a finite budget. Start the command timeout
 after admission to keep queue time out of that smaller budget.
+
+Task worktrees on a machine share a bare work store for each remote repository (#25963).
+Fetch into that store while holding the mirror's repository lock and pin the base per operation.
+The separate store uses the real upstream as `origin`, so deleting the mirror frees its cache
+while active worktrees keep their objects and can push. Keep the lock file during deletion
+because an existing waiter may already have opened it. Temporary pack cleanup is only safe
+in an idle, exclusively owned legacy store.
 
 ## A feature branch in a task worktree is not drift (#25383)
 
