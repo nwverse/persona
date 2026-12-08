@@ -1,7 +1,9 @@
-// What a local share-image export draws (#26108): the source types every entry hands the dialog. The entry that opens
-// it (openShareImage, openShareMessage) is views/chat/share-image.ts, since it loads the ExportImage view and lib/ may not
-// import views/ (core/no-panel-imports.lint.test.ts, #26208). A new kind of source adds its type here and its entry there.
+// What a local share-image export draws (#26108): the source types every entry hands the dialog. The entries that open
+// it (openShareImage, openShareMessage, openShareSelection) are views/chat/share-image.ts, since they load the ExportImage
+// view and lib/ may not import views/ (core/no-panel-imports.lint.test.ts, #26208). A new kind of source adds its type
+// here and its entry there.
 import type { ForwardChat, ForwardPick } from "./forward";
+import type { SelectionSnapshot } from "./selection-snapshot";
 
 /** Messages-based share source: single-message quick share or multi-select Picking. */
 export interface ShareImageMessagesSource {
@@ -15,5 +17,30 @@ export interface ShareImageMessagesSource {
   onIncludeChange?: (on: boolean) => boolean | void;
 }
 
-/** Discriminated union for local share-image sources; PR 2 extends this with `kind: "selection"`. */
-export type ShareImageSource = ShareImageMessagesSource;
+/** Selection-based share source: normalized rich-DOM excerpt from a chat message or side reading panel. */
+export interface ShareImageSelectionSource {
+  kind: "selection";
+  chat: ForwardChat;
+  role: "user" | "assistant";
+  speaker?: string;
+  /** Message timestamp (ISO string or epoch ms) shown in the optional heading. */
+  ts?: string | number;
+  snapshot: SelectionSnapshot;
+  /** Optional preceding user question for assistant selections (enables "Include questions"). */
+  question?: ForwardPick;
+  /** Initial state for "Include questions" (defaults to false for partial excerpts). */
+  initialInclude?: boolean;
+}
+
+/** Discriminated union for all local share-image sources. */
+export type ShareImageSource = ShareImageMessagesSource | ShareImageSelectionSource;
+
+export interface ShareSelectionInput {
+  role: "user" | "assistant";
+  itemId?: string;
+  speaker?: string;
+  ts?: string | number;
+  snapshot: SelectionSnapshot;
+  question?: ForwardPick;
+  initialInclude?: boolean;
+}
