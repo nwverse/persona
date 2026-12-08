@@ -8,7 +8,8 @@ CREATE TABLE assistant_memory_deliveries (
     extension_id text NOT NULL CHECK (btrim(extension_id) <> ''),
     entry_ids text[] NOT NULL CHECK (cardinality(entry_ids) > 0),
     conversation_id text NOT NULL DEFAULT '',
-    role text NOT NULL DEFAULT '',
+    -- Values of proto.AssistantMemoryRole; '' means the role was not known.
+    role text NOT NULL DEFAULT '' CHECK (role IN ('', 'main', 'leader', 'worker', 'background')),
     space text NOT NULL DEFAULT '',
     project text NOT NULL DEFAULT '',
     scene text NOT NULL DEFAULT ''

@@ -112,7 +112,7 @@ func whereAllows(w *proto.AssistantEntryWhere, place [4]string, main bool) bool 
 func placeCoverDepth(ref proto.AssistantEntryPlace, place [4]string, main bool) int {
 	if main {
 		if ref.Kind == proto.AssistantEntryPlaceSystem {
-			if system := place[PlaceSystem]; system != "" && placeCoord(ref.ID) == system {
+			if system := place[PlaceSystem]; system != "" && placeCoord(string(ref.ID)) == system {
 				return PlaceSystem
 			}
 			return -1
@@ -145,7 +145,7 @@ func mainExplicitlyNames(x proto.AssistantEntryPlace, place [4]string, main bool
 	if !main {
 		return false
 	}
-	id := placeCoord(x.ID)
+	id := placeCoord(string(x.ID))
 	switch x.Kind {
 	case proto.AssistantEntryPlaceSpace:
 		return id == "main" || (place[PlaceSpace] != "" && id == place[PlaceSpace])
@@ -234,7 +234,7 @@ func sessionPlaceNode(place [4]string, main bool) placeNode {
 // external origin sends an explicit system ref.
 func referencePlaceNode(p proto.AssistantEntryPlace, currentSystem string) placeNode {
 	n := placeNode{}
-	id := placeCoord(p.ID)
+	id := placeCoord(string(p.ID))
 	switch p.Kind {
 	case proto.AssistantEntryPlaceSystem:
 		n.coords[PlaceSystem] = id
