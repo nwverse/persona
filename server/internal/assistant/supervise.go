@@ -193,6 +193,8 @@ type TaskReview struct {
 	// Evidence is absent on legacy parks. A new park records its external wait, inspected source receipt and
 	// recording conversation here, in the existing Reviews JSON; it needs no new state store.
 	Evidence *ParkEvidence `json:"evidence,omitempty"`
+	// AgentWait is present only for a wait the executing Agent registered itself (wait_until).
+	AgentWait *agentWaitState `json:"agent_wait,omitempty"`
 	// Automatic keeps closeout admission and its unchanged-dependency streak in the existing review JSON.
 	Automatic *automaticPark `json:"automatic,omitempty"`
 	// Reply is the source receipt that ended this exact park, committed with the pending-review transition.
@@ -288,6 +290,7 @@ func (v *Supervision) clone() *Supervision {
 		out.Reviews[i].Options = slices.Clone(r.Options)
 		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
 		out.Reviews[i].Evidence = r.Evidence.clone()
+		out.Reviews[i].AgentWait = r.AgentWait.clone()
 		if r.Automatic != nil {
 			a := *r.Automatic
 			out.Reviews[i].Automatic = &a

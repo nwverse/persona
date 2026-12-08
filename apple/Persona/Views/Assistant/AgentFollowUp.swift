@@ -38,6 +38,7 @@ import SwiftUI
         case digestTodoInterval(Int)
         case digestDedupWindow(Int)
         case agentTasks(Bool)
+        case waitUntil(Bool)
         case closeEndedTerminals(Bool)
         case idleHours(Int)
         case archiveDays(Int)
@@ -45,7 +46,7 @@ import SwiftUI
         case namingMax(Int)
         case namingInterval(Int)
 
-        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, closeEndedTerminals, idleHours, archiveDays, naming, namingMax, namingInterval }
+        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, waitUntil, closeEndedTerminals, idleHours, archiveDays, naming, namingMax, namingInterval }
 
         var field: Field {
             switch self {
@@ -59,6 +60,7 @@ import SwiftUI
             case .digestTodoInterval: .digestTodoInterval
             case .digestDedupWindow: .digestDedupWindow
             case .agentTasks: .agentTasks
+            case .waitUntil: .waitUntil
             case .closeEndedTerminals: .closeEndedTerminals
             case .idleHours: .idleHours
             case .archiveDays: .archiveDays
@@ -82,6 +84,7 @@ import SwiftUI
             case .digestTodoInterval(let n): b.supervisionTodoIntervalMinutes = n
             case .digestDedupWindow(let n): b.supervisionDedupWindowMinutes = n
             case .agentTasks(let on): b.agentTasks = on
+            case .waitUntil(let on): b.waitUntil = on
             case .closeEndedTerminals(let on): b.closeEndedTerminals = on
             case .idleHours(let hours): b.idleCloseHours = hours
             case .archiveDays(let days): b.archiveClosedDays = days
@@ -104,6 +107,7 @@ import SwiftUI
             case .digestTodoInterval(let n): s.supervisionTodoIntervalMinutes = n
             case .digestDedupWindow(let n): s.supervisionDedupWindowMinutes = n
             case .agentTasks(let on): s.agentTasks = on
+            case .waitUntil(let on): s.waitUntil = on
             case .closeEndedTerminals(let on): s.closeEndedTerminals = on
             case .idleHours(let hours): s.idleCloseHours = hours
             case .archiveDays(let days): s.archiveClosedDays = days
@@ -127,6 +131,7 @@ import SwiftUI
         case .digestTodoInterval: if let v = source.supervisionTodoIntervalMinutes { target.supervisionTodoIntervalMinutes = v }
         case .digestDedupWindow: if let v = source.supervisionDedupWindowMinutes { target.supervisionDedupWindowMinutes = v }
         case .agentTasks: if let v = source.agentTasks { target.agentTasks = v }
+        case .waitUntil: if let v = source.waitUntil { target.waitUntil = v }
         case .closeEndedTerminals: if let v = source.closeEndedTerminals { target.closeEndedTerminals = v }
         case .idleHours: if let v = source.idleCloseHours { target.idleCloseHours = v }
         case .archiveDays: if let v = source.archiveClosedDays { target.archiveClosedDays = v }
@@ -668,7 +673,7 @@ struct AgentFollowUpView: View {
     }
 
     @ViewBuilder private func followUpSection(_ s: APIClient.AssistantState) -> some View {
-        if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil {
+        if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil || s.waitUntil != nil {
             Section {
                 if let on = s.mainSupervisesOwnTasks {
                     SettingsSwitchRow(title: String(localized: "Main Chat Supervises Its Own Tasks"), symbol: Theme.Icon.supervised, titleLines: 2,
@@ -680,10 +685,15 @@ struct AgentFollowUpView: View {
                                       accessibilityID: "followup-agent-tasks", isOn: binding(on) { .agentTasks($0) })
                         .disabled(page.saving.contains(.agentTasks))
                 }
+                if let on = s.waitUntil {
+                    SettingsSwitchRow(title: String(localized: "Let Agents Wait for External Results"), symbol: Theme.Icon.time, titleLines: 2,
+                                      accessibilityID: "followup-wait-until", isOn: binding(on) { .waitUntil($0) })
+                        .disabled(page.saving.contains(.waitUntil))
+                }
             } header: {
                 Text("Follow-up [Agent Follow-Up]")
             } footer: {
-                Text("Both off by default. While the first is off, the background supervisor follows up the tasks Persona hands out, so the main chat answers you first. The second also follows up Agents started outside the main chat, and uses extra model calls.")
+                Text("These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling.")
             }
         }
     }

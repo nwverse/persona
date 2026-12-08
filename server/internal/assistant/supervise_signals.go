@@ -1157,6 +1157,9 @@ func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p sup
 // signal records g for the supervisor, unless the same stretch of state was told already, and sees that the message
 // goes out when it is due.
 func (s *Service) signal(g superviseSignal) {
+	if s.interceptAgentWaitReview(g) {
+		return
+	}
 	s.signalReplacing(nil, g)
 }
 
@@ -1714,6 +1717,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.pruneAllStoppedDedup(ctx)
 	s.prunePRMergeWakes(ctx)
 	s.startParkWatchSweep(ctx, now)
+	s.sweepAgentWaits(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
 	if err := s.replayPRStatusClaims(ctx); err != nil {

@@ -16,19 +16,20 @@ import (
 )
 
 func TestSupervisionHoldAcrossRestart(t *testing.T) {
-	const refusal = "this is not an unpromoted supervision turn; normal user messages cannot be hidden"
 	for _, tc := range []struct {
 		name       string
 		held       bool
 		wantSilent bool
+		wantNoop   bool
+		wantErr    error
 	}{
 		{name: "active", held: true, wantSilent: true},
-		{name: "promoted", held: true},
-		{name: "user finish", held: true},
-		{name: "released"},
-		{name: "normal send"},
-		{name: "owner send params"},
-		{name: "turn ended"},
+		{name: "promoted", held: true, wantErr: errSupervisionFinishPromoted},
+		{name: "user finish", held: true, wantErr: errSupervisionFinishPromoted},
+		{name: "released", wantNoop: true},
+		{name: "normal send", wantNoop: true},
+		{name: "owner send params", wantNoop: true},
+		{name: "turn ended", wantNoop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -85,8 +86,12 @@ func TestSupervisionHoldAcrossRestart(t *testing.T) {
 				if err != nil || !strings.Contains(result, `"visibility":"silent"`) {
 					t.Fatalf("silent finish after restart = %q, %v", result, err)
 				}
-			} else if err == nil || err.Error() != refusal {
-				t.Fatalf("silent finish after restart = %q, %v, want %q", result, err, refusal)
+			} else if tc.wantNoop {
+				if err != nil || !strings.Contains(result, `"noop":true`) || strings.Contains(result, `"visibility"`) {
+					t.Fatalf("ordinary finish after restart = %q, %v, want no-op", result, err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("silent finish after restart = %q, %v, want %v", result, err, tc.wantErr)
 			}
 		})
 	}
@@ -149,8 +154,8 @@ func TestQueuedOwnerInputPreservesSupervisionFinish(t *testing.T) {
 			f.mu.Lock()
 			f.items = append(f.items, proto.Item{Seq: 2, Role: "user", Kind: proto.KindText, Text: "Next request."})
 			f.mu.Unlock()
-			if receipt, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err == nil {
-				t.Fatalf("normal user messages cannot be hidden: %s", receipt)
+			if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err == nil {
+				t.Fatal("normal user messages cannot be hidden")
 			}
 		})
 	}
@@ -288,8 +293,8 @@ func TestQueuedOwnerInputSupervisionPushFollowsTheEndingTurn(t *testing.T) {
 				stopped := work
 				stopped.Status = proto.StatusInterrupted
 				ft.sessions(work.MachineID, stopped)
-				if _, err := ft.s.toolSupervisionFinish(ctx, work.SessionID, silentSupervisionFinish); err == nil {
-					t.Fatal("interrupted supervision kept its silent-finish eligibility")
+				if receipt, err := ft.s.toolSupervisionFinish(ctx, work.SessionID, silentSupervisionFinish); err != nil || !strings.Contains(receipt, `"noop":true`) || strings.Contains(receipt, `"visibility":"silent"`) {
+					t.Fatalf("interrupted finish = %q, %v; want non-folding no-op", receipt, err)
 				}
 				ft.sessions(work.MachineID, work)
 			}
@@ -321,8 +326,15 @@ func TestSupervisionHoldExpiry(t *testing.T) {
 	if s.supervising("expired") || !s.supervising("conv1") {
 		t.Fatal("startup did not distinguish expired and active holds")
 	}
-	if _, err := s.toolSupervisionFinish(ctx, "expired", silentSupervisionFinish); err == nil {
-		t.Fatal("an expired hold could hide an ordinary turn")
+	if receipt, err := s.toolSupervisionFinish(ctx, "expired", silentSupervisionFinish); err != nil || !strings.Contains(receipt, `"noop":true`) {
+		t.Fatalf("cleared expired hold finish = %q, %v; ordinary no-op expected", receipt, err)
+	}
+	// A persisted but not yet swept expired hold has its own actionable reason.
+	s.supervise.mu.Lock()
+	s.supervise.holds["expired-live"] = supervisionHold{At: now.Add(-superviseHoldMax - time.Minute)}
+	s.supervise.mu.Unlock()
+	if _, err := s.toolSupervisionFinish(ctx, "expired-live", silentSupervisionFinish); !errors.Is(err, errSupervisionFinishExpired) {
+		t.Fatalf("expired hold finish error = %v, want %v", err, errSupervisionFinishExpired)
 	}
 	assertStored := func(want int) {
 		t.Helper()
