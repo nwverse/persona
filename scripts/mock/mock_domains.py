@@ -116,6 +116,7 @@ DOMAINS = [
     "add_computer_mock",  # Adding a computer from a signed-in device (#287), MOCK_ADD_COMPUTER
     "reply_translation_mock",  # a reply translated block by block, POST /api/v1/translate/message (#20662), MOCK_REPLY_TRANSLATE
     "reply_table_mock",  # a long reply with a table mid-reply whose cells wrap on a phone (#21184), MOCK_REPLY_TABLE
+    "reply_files_mock",  # answers naming files on the computer: pictures as thumbnails, the rest folded (#25541), MOCK_REPLY_FILES
     "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
     "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
     "inbox_scopes_mock",  # connector items with channels and an extension's Inbox scopes (#21259), MOCK_INBOX_SCOPES
@@ -130,11 +131,14 @@ DOMAINS = [
     "refusal_answering_mock",  # after an upstream refusal the fallback model answers (#24276), MOCK_MODEL_FALLBACK=answering
     "home_terminal_mock",  # each computer's home space, My terminals (POST …/panes {home}, #24421), MOCK_HOME_TERMINAL
     "put_in_terminal_mock",  # replies with commands to put in a terminal, a chat in a folder (#24423), MOCK_PUT_IN_TERMINAL
+    "code_bar_mock",  # a reply with a code block much taller than a screen (#25186), MOCK_CODE_BAR
+    "model_prices_mock",  # prices from OpenRouter's model list, an exchange on another model (#25200), MOCK_REFERENCE_PRICES, MOCK_TURN_USAGE_MODEL
     "card_actions_mock",  # a task decision's card as the hub declares it (#24224), MOCK_CARD_ACTIONS
     "withdrawn_turn_mock",  # a message Claude Code took back on Esc before answering it (#24231), MOCK_WITHDRAWN
     "core_tasks_mock",  # Core Task reads, idle tasks saying why they are idle (#24266), MOCK_CORE_TASKS
     "personal_todos_mock",  # Personal To-dos module routes and items around today (#24892), MOCK_PERSONAL_TODOS
     "other_conversation_mock",  # the to-dos' conversation as another one, not the main (#25010), MOCK_MAIN_OTHER
+    "today_times_mock",  # the Today card's task rows with the hub's times (#25119, #25225), MOCK_TODAY_AT
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

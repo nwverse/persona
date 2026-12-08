@@ -87,9 +87,8 @@ func matcher(query string) func(string) bool {
 // (recording_photos.go: digests, deletions; photos.md has the photos' words), and the photos themselves are in
 // attachments/, which the walk never enters (nor a hub-mode meeting's audio, attachments/audio/). Nor is
 // hub_segments.json (hub_segments.go): transcript.md, rendered from the transcript of record, is the searched text.
-// Nor is live ingestion's bookkeeping in a chat (ingest.go): the receipts
-// (.receipts.json: the source, every message's id and time, one long line), the intent of a write in progress
-// (.ingest.json) and the zone the days are in (messages/.zone, zone.go). Profile files are read before any day, so a
+// Nor is chat bookkeeping: the receipt and retention files and their delta logs, the intent of a write in progress
+// (.ingest.json), and the zone the days are in (messages/.zone, zone.go). Profile files are read before any day, so a
 // query of digits, a date or the source's name matched every chat's receipts and filled the limit (#5991). Nor is the
 // search index itself (.search/, search_index.go).
 func searchable(rel string) bool {
@@ -97,7 +96,8 @@ func searchable(rel string) bool {
 	switch {
 	case parts[0] == "cursors" || parts[0] == "history" || parts[0] == selectDir || parts[0] == trashDirName || parts[0] == SearchIndexDir:
 		return false
-	case len(parts) == 3 && parts[0] == KindChat && (parts[2] == retentionFile || parts[2] == ingestReceipts || parts[2] == ingestJournal):
+	case len(parts) == 3 && parts[0] == KindChat && (parts[2] == retentionFile || parts[2] == retentionLog ||
+		parts[2] == ingestReceipts || parts[2] == ingestReceiptLog || parts[2] == ingestJournal):
 		return false
 	case len(parts) == 4 && parts[0] == KindChat && parts[2] == "messages" && parts[3] == zoneFile:
 		return false
@@ -111,6 +111,8 @@ func searchable(rel string) bool {
 		return false // meeting.json (meeting.go): the manager's bookkeeping of the room and the mark
 	case len(parts) >= 3 && parts[0] == KindRecording && strings.HasPrefix(parts[2], photosFile):
 		return false // photos.json (recording_photos.go): digests and deletions; photos.md has the photos' words
+	case len(parts) >= 3 && parts[0] == KindRecording && strings.HasPrefix(parts[2], artifactsFile):
+		return false // artifacts.json (recording_artifacts_keep.go): bookkeeping; artifacts.md has the searchable text
 	case len(parts) >= 3 && parts[0] == KindRecording && strings.HasPrefix(parts[2], hubSegmentsFile):
 		return false // hub_segments.json and its temporary file: transcript.md has the transcript of record
 	case len(parts) >= 3 && parts[0] == KindRecording && strings.HasPrefix(parts[2], speakerTurnsFile):
@@ -165,7 +167,7 @@ func shown(kind, rel string) bool {
 		day, ok := strings.CutPrefix(rest, "messages/")
 		return kind == KindChat && ok && strings.HasSuffix(day, ".md") && !strings.Contains(day, "/")
 	case KindRecording:
-		return rest == "summary.md" || rest == "minutes.md" || rest == recapMarkdown || rest == "transcript.md" || rest == photosText || rest == "meta.json"
+		return rest == "summary.md" || rest == "minutes.md" || rest == recapMarkdown || rest == "transcript.md" || rest == photosText || rest == artifactsText || rest == "meta.json"
 	case KindTopic:
 		return rest == "summary.md" || rest == "meta.json"
 	case KindDoc, KindMeeting, KindEvent:
@@ -550,7 +552,7 @@ func sortHits(h []Found) []Found {
 			return 0
 		case strings.HasSuffix(f.Path, "/log.md"):
 			return 1
-		case strings.Contains(f.Path, "/messages/"), strings.HasSuffix(f.Path, "/transcript.md"), strings.HasSuffix(f.Path, "/"+photosText):
+		case strings.Contains(f.Path, "/messages/"), strings.HasSuffix(f.Path, "/transcript.md"), strings.HasSuffix(f.Path, "/"+photosText), strings.HasSuffix(f.Path, "/"+artifactsText):
 			return 2
 		}
 		return 3

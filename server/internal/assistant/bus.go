@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,6 +35,13 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+var (
+	decodeBody      = reqbody.Decode
+	decodeLargeBody = reqbody.DecodeLarge
+	newRelayedBody  = reqbody.NewRelayed
+	writeBodyErr    = reqbody.WriteErr
 )
 
 // The assistant on the hub's bus (docs/protocol/protocol.md "Bus"): BusHub is Hub over a bus.Client connection, and serves
@@ -202,7 +210,7 @@ func NewBusHub(o BusOptions) *BusHub {
 				capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 			}
 			capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityFeedTail,
-				assistantwire.CapabilityNavigationTabs)
+				assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes)
 			b.mu.Lock()
 			svc := b.svc
 			b.mu.Unlock()
@@ -402,7 +410,7 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 			if b.client.Wait(ctx) == nil {
 				d.BusUp()
 				if svc != nil {
-					svc.FleetUp(ctx) // the interactions, the lists and the fleet (fleet_events.go)
+					svc.fleetUpReset(ctx, !h.SessionsPatch) // the interactions, the lists and the fleet (fleet_events.go)
 				}
 			}
 		}()
@@ -433,6 +441,7 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 		go func() {
 			if b.client.Wait(ctx) == nil {
 				svc.Resync(context.WithoutCancel(ctx))
+				svc.replayPendingDecisionAnswers(context.WithoutCancel(ctx), 24*time.Hour) // and the answers settled while the hub was away (#25289)
 			}
 		}()
 		// The modules' handshake hooks (kernel/seam: the Inbox's "Needs you" count, which the hub keeps of this
@@ -447,6 +456,13 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 		// The modules' hooks for a kept hello (kernel/seam: turns the hub sent as it connected can be taken before
 		// this answer is kept; without the hub's kb settings they could not be filed and wait — now they can).
 		go svc.kernel.Helloed(context.WithoutCancel(ctx))
+		if h.SessionsPatch {
+			// The client publishes its new peer only after onHello returns. A publisher can beat FleetUp to
+			// that peer, so forget the previous connection's lists here, under the publishers' lock.
+			svc.fleet.sentMu.Lock()
+			svc.fleet.sent.Reset()
+			svc.fleet.sentMu.Unlock()
+		}
 	}
 	return nil
 }
@@ -1311,6 +1327,10 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		s.Resync(ctx)         // and the hub gets the profile in effect now (the default machine may be another)
 	case assistantwire.EventResync:
 		go s.Resync(ctx)
+	case assistantwire.EventFleetSessionsResync:
+		if ev.conn == 0 || ev.conn == b.conns.Load() {
+			s.FleetEvent(ctx, ev.name, ev.params)
+		}
 	case assistantwire.EventSessionSeen:
 		var p SessionSeen
 		if err := decode(&p); err != nil {

@@ -2228,8 +2228,31 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	h.mu.Lock()
 	h.sessions = list
 	h.sessionsListed = true
+	if len(h.closed) > 0 {
+		keepClosed := make(map[string]bool, len(h.closed))
+		for _, s := range list {
+			if !h.closed[s.SessionID] {
+				continue
+			}
+			if s.Starting || s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
+				delete(h.stopCauses, s.SessionID)
+				continue
+			}
+			// Keep the closed mark only while an in-flight pre-close snapshot still reports
+			// the session idle/done (not starting, working, blocked, offline, or archived).
+			if !s.Archived && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone) {
+				keepClosed[s.SessionID] = true
+			}
+		}
+		if len(keepClosed) == 0 {
+			h.closed = nil
+		} else {
+			h.closed = keepClosed
+		}
+	}
 	h.agyPaneBackground = agy.background
 	h.agyNative = agy.native
+	h.agyACPActive = agy.acpActive
 	h.inputWaits = b.reconcileInputs(h, list, waits)
 	if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
 		h.agyPreviews = nextAgyPreviews(h.agyPreviews, list)
@@ -2338,15 +2361,21 @@ func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
 	return b.owner[id]
 }
 
-// agyCompanionRows are the rows the Antigravity companion on this computer (not a daemon's) lists now, each true when
-// it marks the row agy_native (agyexited.go); nil when there are none.
-func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
+type agyCompanionRow struct {
+	native            bool
+	acpActive         bool
+	acpKnown          bool
+	hasPaneBackground bool
+}
+
+// agyCompanionRows reports the local Antigravity companion's row provenance and activity as of its last list.
+func (b *runtimeRegistry) agyCompanionRows() map[string]agyCompanionRow {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var rows map[string]bool
+	var rows map[string]agyCompanionRow
 	for _, h := range b.conns {
 		h.mu.Lock()
 		if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
@@ -2355,9 +2384,15 @@ func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
 					continue
 				}
 				if rows == nil {
-					rows = make(map[string]bool, len(h.sessions))
+					rows = make(map[string]agyCompanionRow, len(h.sessions))
 				}
-				rows[s.SessionID] = h.agyNative[s.SessionID]
+				active, known := h.agyACPActive[s.SessionID]
+				rows[s.SessionID] = agyCompanionRow{
+					native:            h.agyNative[s.SessionID],
+					acpActive:         active,
+					acpKnown:          known,
+					hasPaneBackground: len(h.agyPaneBackground[s.SessionID]) > 0,
+				}
 			}
 		}
 		h.mu.Unlock()
@@ -2707,6 +2742,24 @@ func (b *runtimeRegistry) sessionInPane(pane string, own func(string) string) st
 		h.mu.Unlock()
 	}
 	return ""
+}
+
+// markClosed records that session.close succeeded on h for id, immediately evicting any stale listed row from h
+// without forgetting b.known[id] (so history reads still route to h) while waiting for the runtime's next snapshot.
+func (b *runtimeRegistry) markClosed(h *runtimeConn, id string) {
+	if b == nil || h == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h.mu.Lock()
+	h.sessions = slices.DeleteFunc(h.sessions, func(s proto.Session) bool { return s.SessionID == id })
+	if h.closed == nil {
+		h.closed = map[string]bool{}
+	}
+	h.closed[id] = true
+	h.mu.Unlock()
+	b.recomputeOwners()
 }
 
 // rowOf is the row of the runtime that answers for session id (ownerOf), with that runtime.

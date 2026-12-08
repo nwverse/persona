@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
@@ -354,10 +355,25 @@ func (p *runnerCache) Tick(ctx context.Context, now time.Time, policy *assistant
 	}
 }
 
+// runnerPathsFit refuses a launch none of whose directories can hold conv's runner socket names
+// (noderunner.CheckSocketPaths), in words the user can act on: the data folder's path is too long. It runs before
+// anything binds a name, the gate socket included; that bind would only fail with "invalid argument".
+func runnerPathsFit(dataDir, conv string) error {
+	err := noderunner.CheckSocketPaths(dataDir, conv)
+	if errors.Is(err, noderunner.ErrSocketPathTooLong) {
+		return refusal("data_dir_too_long", i18n.Err("rpc-errors.data_dir_too_long", i18n.Args{"folder": dataDir}).Error(), map[string]any{"folder": dataDir})
+	}
+	return err
+}
+
 // prepareRunnerProcess launches a detached runner process and exchanges its
 // bootstrap resources before the runtime command is started. Both Claude
 // headless sessions (PR-4) and future hosted runtimes (PR-5) share this entry.
 func (n *Node) prepareRunnerProcess(parent context.Context, id string, resources runnerproto.Resources, withGate bool) (*runnerProcess, error) {
+	if err := runnerPathsFit(n.dir, id); err != nil {
+		n.logf("runner conv=%s: %v", short(id), noderunner.CheckSocketPaths(n.dir, id))
+		return nil, err
+	}
 	// One launch per conversation in this process at a time, unified through runnerSlots: a retiring or cache-only
 	// previous owner is waited out, a genuine live collision gets a structured coded busy refusal. Whatever a runner
 	// of another node process left for the conversation is reclaimed first, or its names would fail this launch

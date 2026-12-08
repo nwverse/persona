@@ -338,10 +338,10 @@ struct TasksKernelSessionTests {
         func set() { lock.withLock { restarted = true } }
     }
 
-    @Test func labModelTogglesTasksKernelAndHandlesUnsupportedHub() async {
+    @Test func labModelReadsDefaultOnAndCanOptOutWithoutStartingPersonalToDos() async {
         let mock = MockHTTP()
-        await mock.on("GET", "/api/v1/assistant", json: #"{"tasks_kernel":false}"#)
-        await mock.on("PUT", "/api/v1/assistant", json: #"{"tasks_kernel":true}"#)
+        await mock.on("GET", "/api/v1/assistant", json: #"{"tasks_kernel":true}"#)
+        await mock.on("PUT", "/api/v1/assistant", json: #"{"tasks_kernel":false}"#)
 
         let lab = TasksKernelLabModel()
         lab.configure(.init(
@@ -354,16 +354,19 @@ struct TasksKernelSessionTests {
 
         await lab.load()
         #expect(lab.isSupported)
-        #expect(!lab.isEnabled)
-
-        await lab.setEnabled(true)
         #expect(lab.isEnabled)
+
+        await lab.setEnabled(false)
+        #expect(!lab.isEnabled)
         #expect(lab.savedNotice)
+        #expect(lab.split == .idle)
 
-        let putReq = await mock.requests.first { $0.method == "PUT" && $0.url.path == "/api/v1/assistant" }
-        #expect(putReq?.managerHeader == "assistant")
+        let requests = await mock.requests
+        #expect(requests.map { "\($0.method) \($0.url.path)" } == ["GET /api/v1/assistant", "PUT /api/v1/assistant"])
+        #expect(requests.last?.managerHeader == "assistant")
+    }
 
-        // Older assistant omitting tasks_kernel reports unsupported.
+    @Test func labModelReportsUnsupportedWhenTheHubOmitsTheSetting() async {
         let oldMock = MockHTTP()
         await oldMock.on("GET", "/api/v1/assistant", json: #"{}"#)
         let oldLab = TasksKernelLabModel()
@@ -411,5 +414,36 @@ struct TasksKernelSessionTests {
         #expect(title(.idle, .unknown("later_reason")) == idle)
         #expect(title(.working, .stopped) == TasksKernelFormat.phaseTitle(.working))
         #expect(title(.idle, .stopped) != idle)
+    }
+
+    /// 「交给 Agent」 on the task page (#24893): an open task with no Agent working on it, the web's and the to-dos page's rule.
+    @Test func taskPageOffersHandOffOnlyOnAnOpenTaskWithNoAgentAtWork() {
+        let offers = CoreTaskDetailView.offersHandOff
+        #expect(offers(.idle, false, false))
+        #expect(offers(.needsYou, false, false))
+        #expect(!offers(.idle, false, true))
+        #expect(!offers(.working, false, true))
+        #expect(!offers(.done, false, false))
+        #expect(!offers(.cancelled, false, false))
+        #expect(!offers(.idle, true, false))
+    }
+
+    /// Personal To-dos' search (#24893), the web's rule: the title, notes, section or a step, case ignored; "" is all.
+    @Test func personalSearchMatchesTitleNotesSectionAndSteps() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let item = try decoder.decode(PersonalTodoItem.self, from: Data(#"""
+        {"id":"todo_p1","title":"Renew the passport","notes":"Bring two photos","section":"Paperwork",
+         "created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z",
+         "checklist":[{"id":"s1","title":"Book the appointment","done":false}]}
+        """#.utf8))
+        let matches = { (query: String) in TasksKernelFormat.personalItem(item, matches: TodoSearch.words(query)) }
+        #expect(matches(""))
+        #expect(matches("   "))
+        #expect(matches("PASSPORT"))
+        #expect(matches(" photos "))
+        #expect(matches("paperwork"))
+        #expect(matches("appointment"))
+        #expect(!matches("groceries"))
     }
 }

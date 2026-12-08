@@ -102,6 +102,8 @@ type assistantProc struct {
 	categories sessionCategoriesState
 	// guest: started as a guest conversation (no Bash, no gateEnv / PERSONA_CATEGORIES).
 	guest bool
+	// guestLaunchDone: the one-shot pre-start launcher.env bootstrap for a local Claude guest has completed.
+	guestLaunchDone atomic.Bool
 	// origin is set before the process can make its first model tool call, including while Codex still has a proc-* id.
 	origin string
 	// stderrDone closes when its stderr ends (watchAssistantStderr has read all of it): what a failed start printed
@@ -1559,6 +1561,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.forgetTaskInventory()
 				p.stop()
 				n.rememberTasks(id, nil)
+				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
+				// retiring runner's slot to be released (including restartForRecovery); no per-call-site wait needed.
 			} else {
 				n.stopAssistantProcessAndForgetTasks(id)
 				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this

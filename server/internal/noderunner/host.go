@@ -2,6 +2,7 @@ package noderunner
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ type Options struct {
 	ready                        func(runnerproto.Metadata) error
 	cache                        cacheCapability // nil: the hosted runtime keeps no cache
 	cachePolicy                  *assistantwire.CacheKeepalive
+	inputGrace                   time.Duration // 0: inputLostGrace
 }
 
 // cacheCapability is a conversation's prompt-cache proxy, an optional capability of a hosted runtime: the host keeps
@@ -76,9 +78,42 @@ type host struct {
 	firstControl chan struct{}
 	attachOnce   sync.Once
 	childExited  bool
+	inputGrace   time.Duration
 }
 
+// inputLostGrace is how long an input the child could not take waits for the child's end before it is reported.
+const inputLostGrace = 5 * time.Second
+
 func (h *host) requestStop() { h.stopOnce.Do(func() { close(h.stop) }) }
+
+// childStartError is Run's failure to start the child itself, as opposed to its own set-up (the launch handshake
+// tells the two apart, runnerproto.LaunchFailureCode). Its text is the start's own.
+type childStartError struct{ err error }
+
+func (e *childStartError) Error() string { return e.err.Error() }
+func (e *childStartError) Unwrap() error { return e.err }
+
+// stopChild stops the child. The CLI a shell runs is not necessarily in the shell's group: with job control, an
+// interactive zsh or bash starts it in a group of its own. A stop that signalled the shell's group alone and left stdin
+// open let that CLI run on, holding the output pipes the runner reads to EOF before it waits for the child: the runner
+// never reaped the shell, never reported the end and never exited, and the node kept the conversation running.
+//
+// So term closes stdin first, and a CLI waiting for input ends on EOF, as it does when a node stops a direct child;
+// then it signals the shell's group (SIGTERM), as a node's stop does. Term does not reach the other groups: a CLI
+// killed by SIGTERM under an interactive shell left the shell running until the kill, seconds later. Kill, the
+// fallback a stop sends when term was not enough, signals every process group of the child's session first (SIGKILL,
+// osproc.StopSession), so a CLI that neither read EOF nor ended is reached, and closes stdin after: closed first, a
+// child that ends on EOF could exit cleanly before the signal and be reported as ended rather than killed. Call it only
+// before the child is reaped.
+func (h *host) stopChild(force bool) error {
+	if force {
+		err := osproc.StopSession(h.child.Process.Pid, true)
+		_ = h.stdin.Close()
+		return err
+	}
+	_ = h.stdin.Close()
+	return osproc.StopGroup(h.child.Process.Pid, false)
+}
 
 // Run owns the CLI pipes and its private rendezvous until graceful shutdown.
 // It never reads or writes conversation business state.
@@ -125,7 +160,7 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer os.RemoveAll(j.dir)
-	h := &host{meta: runnerproto.Metadata{Conv: o.conv, PID: os.Getpid(), StartTime: id.Start, RunnerProtocol: runnerproto.Protocol, BinaryVersion: o.binaryVersion, Socket: socket, Runtime: o.runtime}, journal: j, cache: o.cache, cachePolicy: o.cachePolicy, cacheTripped: make(chan struct{}), stop: make(chan struct{}), firstControl: make(chan struct{}), detached: time.Now()}
+	h := &host{meta: runnerproto.Metadata{Conv: o.conv, PID: os.Getpid(), StartTime: id.Start, RunnerProtocol: runnerproto.Protocol, BinaryVersion: o.binaryVersion, Socket: socket, Runtime: o.runtime}, journal: j, cache: o.cache, cachePolicy: o.cachePolicy, cacheTripped: make(chan struct{}), stop: make(chan struct{}), firstControl: make(chan struct{}), detached: time.Now(), inputGrace: cmp.Or(o.inputGrace, inputLostGrace)}
 	if h.cache != nil {
 		h.cache.SetTripHandler(func() {
 			h.tripOnce.Do(func() { close(h.cacheTripped) })
@@ -133,9 +168,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	h.child = exec.Command(o.command[0], o.command[1:]...)
 	// The child starts as a node starts its own: on Unix a session and process group of its own (no controlling
-	// terminal to stop it, StopGroup reaches all it starts). A runner has no console (osproc.RunnerCommand), so on
-	// Windows the child gets a console without a window of its own: a plain new console would open a Windows Terminal
-	// window for every hosted child (#24417).
+	// terminal to stop it; stopChild signals every group of the session, so it reaches all the child starts). A runner
+	// has no console (osproc.RunnerCommand), so on Windows the child gets a console without a window of its own: a plain
+	// new console would open a Windows Terminal window for every hosted child (#24417).
 	h.child.SysProcAttr = osproc.HostedChildAttr()
 	h.child.Env, h.child.Dir = o.environment, o.cwd
 	applyCommandLine(h.child, o.commandLine)
@@ -155,7 +190,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	defer stderr.Close()
 	if err = h.child.Start(); err != nil {
-		return err
+		return &childStartError{err: err}
 	}
 	h.meta.ChildPID = h.child.Process.Pid
 	h.meta.ChildStartTime = osproc.Identify(h.child.Process.Pid).Start
@@ -195,7 +230,7 @@ func Run(ctx context.Context, o Options) error {
 	defer func() {
 		// A retained cache can outlive its CLI by an hour. Never signal a reused pid.
 		if (osproc.ProcIdentity{Start: h.meta.ChildStartTime}).StillIs(h.child.Process.Pid) {
-			_ = osproc.StopGroup(h.child.Process.Pid, true)
+			_ = osproc.StopSession(h.child.Process.Pid, true)
 		}
 	}()
 	data, err := json.Marshal(h.meta)
@@ -213,13 +248,13 @@ func Run(ctx context.Context, o Options) error {
 		defer os.Remove(metaPath)
 	}
 	if err != nil {
-		_ = osproc.StopGroup(h.child.Process.Pid, true)
+		_ = osproc.StopSession(h.child.Process.Pid, true)
 		<-exited
 		return err
 	}
 	if o.ready != nil {
 		if err := o.ready(h.meta); err != nil {
-			_ = osproc.StopGroup(h.child.Process.Pid, true)
+			_ = osproc.StopSession(h.child.Process.Pid, true)
 			<-exited
 			return err
 		}
@@ -309,12 +344,11 @@ func Run(ctx context.Context, o Options) error {
 				running = false
 				continue
 			}
-			_ = h.stdin.Close()
-			_ = osproc.StopGroup(h.child.Process.Pid, false)
+			_ = h.stopChild(false)
 			select {
 			case result = <-exited:
 			case <-time.After(5 * time.Second):
-				_ = osproc.StopGroup(h.child.Process.Pid, true)
+				_ = h.stopChild(true)
 				result = <-exited
 			}
 			running = false
@@ -442,6 +476,10 @@ func (h *host) serve(c net.Conn) {
 					}
 				}
 				h.inputMu.Unlock()
+				if err != nil {
+					go h.reportLostInput(err, send)
+					err = nil
+				}
 			case runnerproto.RequestHeartbeat:
 				err = send(runnerproto.Event{Type: runnerproto.EventHeartbeat})
 			case runnerproto.RequestIdle:
@@ -463,9 +501,9 @@ func (h *host) serve(c net.Conn) {
 				}
 				switch r.Signal {
 				case "term":
-					err = osproc.StopGroup(h.child.Process.Pid, false)
+					err = h.stopChild(false)
 				case "kill":
-					err = osproc.StopGroup(h.child.Process.Pid, true)
+					err = h.stopChild(true)
 				default:
 					err = errors.New("unsupported runner signal")
 				}
@@ -601,6 +639,18 @@ func (h *host) retireEmptyCache() {
 	if exited && h.cache != nil && h.cache.Discarded() {
 		h.requestStop()
 	}
+}
+
+// reportLostInput reports an input the child could not take (err), unless the child ends within the grace. A child
+// that exits closes its stdin first, so the input written right after fails; its exit event, sent after everything it
+// wrote, says more than this error. Sent at once, the error could overtake that output, and the node stops reading at
+// the first error: a CLI that exited at start lost the lines saying why (#25596). A child that closed its stdin and
+// lives on is still reported.
+func (h *host) reportLostInput(err error, send func(runnerproto.Event) error) {
+	if h.journal.waitEnded(h.inputGrace) {
+		return
+	}
+	_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: err.Error()})
 }
 
 func (h *host) childComplete() bool {

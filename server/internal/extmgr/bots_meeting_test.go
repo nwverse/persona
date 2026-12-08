@@ -14,14 +14,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
 
 type fakeMeetingService struct {
-	mu      sync.Mutex
-	invites []larkmeetingwire.Invite
-	ended   []larkmeetingwire.Ended
-
+	mu       sync.Mutex
+	invites  []larkmeetingwire.Invite
+	ended    []larkmeetingwire.Ended
 	onInvite func(context.Context, larkmeetingwire.Invite)
 	onEnded  func(context.Context, larkmeetingwire.Ended)
 }
@@ -495,6 +495,27 @@ func TestBotMeetingConfigureEndpoint(t *testing.T) {
 		if out["apply_url"] != wantApplyURL {
 			t.Fatalf("apply_url = %v, want %q", out["apply_url"], wantApplyURL)
 		}
+
+		// Verify all three locales clarify that manual console setup (permissions + events + published version) needs no further action.
+		rep := botcard.ConfigureReport{Issue: botcard.IssuePatchScope}
+		enReason := meetingConfigureReason(i18n.En, rep)
+		for _, want := range []string{"application:application:patch", "already added", "two meeting events", "published", "ignore", "apply link"} {
+			if !strings.Contains(enReason, want) {
+				t.Errorf("en patch_scope reason %q missing %q", enReason, want)
+			}
+		}
+		zhReason := meetingConfigureReason(i18n.ZhHans, rep)
+		for _, want := range []string{"application:application:patch", "手动添加", "两个会议事件", "发布了版本", "忽略", "申请链接"} { // i18n-ignore: verifying localized zh-Hans hub-bots copy
+			if !strings.Contains(zhReason, want) {
+				t.Errorf("zh-Hans patch_scope reason %q missing %q", zhReason, want)
+			}
+		}
+		jaReason := meetingConfigureReason(i18n.Ja, rep)
+		for _, want := range []string{"application:application:patch", "会議権限", "2つの会議イベント", "公開済み", "無視", "申請リンク"} { // i18n-ignore: verifying localized ja hub-bots copy
+			if !strings.Contains(jaReason, want) {
+				t.Errorf("ja patch_scope reason %q missing %q", jaReason, want)
+			}
+		}
 	})
 
 	t.Run("tenant admin review (210302) returns reason and apply link", func(t *testing.T) {
@@ -517,6 +538,27 @@ func TestBotMeetingConfigureEndpoint(t *testing.T) {
 		}
 		if out["apply_url"] != wantApplyURL {
 			t.Fatalf("apply_url = %v, want %q", out["apply_url"], wantApplyURL)
+		}
+
+		// Verify all three locales clarify that manual console setup (permissions + events + published version) needs no further action.
+		rep := botcard.ConfigureReport{Issue: botcard.IssuePatchScope}
+		enReason := meetingConfigureReason(i18n.En, rep)
+		for _, want := range []string{"application:application:patch", "already added", "two meeting events", "published", "ignore", "apply link"} {
+			if !strings.Contains(enReason, want) {
+				t.Errorf("en patch_scope reason %q missing %q", enReason, want)
+			}
+		}
+		zhReason := meetingConfigureReason(i18n.ZhHans, rep)
+		for _, want := range []string{"application:application:patch", "手动添加", "两个会议事件", "发布了版本", "忽略", "申请链接"} { // i18n-ignore: verifying localized zh-Hans hub-bots copy
+			if !strings.Contains(zhReason, want) {
+				t.Errorf("zh-Hans patch_scope reason %q missing %q", zhReason, want)
+			}
+		}
+		jaReason := meetingConfigureReason(i18n.Ja, rep)
+		for _, want := range []string{"application:application:patch", "会議権限", "2つの会議イベント", "公開済み", "無視", "申請リンク"} { // i18n-ignore: verifying localized ja hub-bots copy
+			if !strings.Contains(jaReason, want) {
+				t.Errorf("ja patch_scope reason %q missing %q", jaReason, want)
+			}
 		}
 	})
 
@@ -560,5 +602,30 @@ func TestLarkMeetingHostCaptureAndPreferences(t *testing.T) {
 	tr, att = host.MeetingPreferences(t.Context())
 	if tr != "device" || att != "participant" {
 		t.Fatalf("stored preferences = (%q, %q), want (device, participant)", tr, att)
+	}
+}
+
+func TestLarkMeetingHostWebBaseAndDecorateOwnerCard(t *testing.T) {
+	w := newBotWorld(t)
+	w.pair(t)
+	w.h.cfg.PublicURL = "https://hub.example.test/"
+
+	host := larkMeetingHost{h: w.h}
+	if got := host.WebBase(); got != "https://hub.example.test" {
+		t.Fatalf("WebBase = %q, want https://hub.example.test", got)
+	}
+	if host.UserLocation() == nil {
+		t.Fatal("UserLocation returned nil")
+	}
+
+	// DecorateOwnerCard leaves non-hub links untouched and does not panic without a hub view-link RPC.
+	rawCard := botcard.BuildMeetingCard(i18n.En, larkmeetingwire.MeetingCard{
+		State:       larkmeetingwire.MeetingCardFinal,
+		RecordingID: "11111111-1111-4111-8111-111111111111",
+		WebBase:     host.WebBase(),
+		Title:       "Sync",
+	}).JSON()
+	if got := host.DecorateOwnerCard(w.ctx, rawCard); !strings.Contains(got, "https://hub.example.test/kb/recordings/11111111-1111-4111-8111-111111111111") {
+		t.Fatalf("DecorateOwnerCard altered URL unexpectedly:\n%s", got)
 	}
 }

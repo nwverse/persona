@@ -543,6 +543,8 @@ notify               GET /api/v1/push/stats/daily
 -                    GET /api/v1/read-settings
 -                    GET /api/v1/ready
 -                    GET /api/v1/recordings
+-                    GET /api/v1/recordings/{id}/artifacts
+-                    GET /api/v1/recordings/{id}/artifacts/{n}
 -                    GET /api/v1/recordings/{id}/audio
 -                    GET /api/v1/recordings/{id}/live
 -                    GET /api/v1/recordings/{id}/photos
@@ -693,6 +695,7 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/usage-sources
 -                    POST /api/v1/admin/usage-sources/test
 -                    POST /api/v1/agent-shares
+-                    POST /api/v1/agent-shares/{share_id}/link
 -                    POST /api/v1/agents/sessions/{id}/hide
 agents.control       POST /api/v1/agents/sessions/{id}/messages
 agents.control       POST /api/v1/agents/sessions/{id}/read
@@ -706,6 +709,7 @@ agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/artifacts/{id}/restore
 -                    POST /api/v1/assistant-shares
 -                    POST /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview
+-                    POST /api/v1/assistant-shares/{share_id}/link
 -                    POST /api/v1/assistant/agents/{mid}/{sid}/supervisor
 -                    POST /api/v1/assistant/ai-search
 -                    POST /api/v1/assistant/approvals/{id}/explanation
@@ -810,7 +814,10 @@ bots.feishu.handoff  POST /api/v1/bots/feishu/handoffs
 -                    POST /api/v1/channels/{id}/test
 -                    POST /api/v1/collab/groups
 -                    POST /api/v1/collab/groups/{id}/members
+-                    POST /api/v1/collab/groups/{id}/messages/{msg}/annotations
 -                    POST /api/v1/collab/groups/{id}/messages/{msg}/relay
+-                    POST /api/v1/collab/groups/{id}/messages/{msg}/request-revision
+-                    POST /api/v1/collab/groups/{id}/roundtable
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/pause
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/stop
 -                    POST /api/v1/collab/groups/{id}/takeover
@@ -905,6 +912,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/launchers/test
 -                    POST /api/v1/launchers/{name}/check
 -                    POST /api/v1/launchers/{name}/refresh-key
+-                    POST /api/v1/launchers/{name}/refresh-models
 -                    POST /api/v1/launchers/{name}/restore
 -                    POST /api/v1/looks/uploads
 -                    POST /api/v1/machines/ssh

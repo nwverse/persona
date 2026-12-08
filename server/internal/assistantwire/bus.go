@@ -135,6 +135,8 @@ const (
 	// to-do writes and stable view classes (#13804). The hub lists todo_revision only while every manager whose to-dos it
 	// merges names it; older and mixed fleets keep reading the complete list after a push.
 	CapabilityTodoRevision = "todo_revision"
+	// CapabilityTodoListNotes names support for the full-notes projection of GET /api/v1/todos.
+	CapabilityTodoListNotes = "todo_list_notes"
 	// TodoRevisionHeader carries the manager's or merged hub's lightweight to-do validator on GET /api/v1/todos and
 	// GET /api/v1/todos/revision. It is separate from the full body's ETag.
 	TodoRevisionHeader = "X-Persona-Todos-Revision"
@@ -168,6 +170,19 @@ type ManagerStatus struct {
 	PendingRestart bool `json:"pending_restart"`
 }
 
+// TodoAnswerDelivery is EventTodoAnswerDelivery's params (#25289): how the way to its Agent ended for an owner's answer
+// the manager recorded and answered with delivered "pending", said as the answer to the write would have said it.
+// Ref is that answer's delivery_ref. Delivered "yes": its Agent has it. "none" with Handed: no Agent could take it
+// and the to-do's supervisor has it (as a 200 that says delivered "none": delivered on the hub). "none" alone: the
+// Agent's computer refused it before anything was typed (as a refusal that says delivered "none": failed). The hub
+// settles the receipts of the app writes answered with Ref and tells their final todo_send_state; telling it again
+// changes nothing. Sent only to a hub whose Hello says TodoAnswerDelivery.
+type TodoAnswerDelivery struct {
+	Ref       string `json:"ref"`
+	Delivered string `json:"delivered"`
+	Handed    bool   `json:"handed,omitempty"`
+}
+
 // BodyStream is where MethodHTTPStreamed's body comes from: the relay the hub holds with ID (devicewire.RelayPath
 // ?id=, only the manager the request is for may take it), which carries exactly Size bytes as a body stream
 // (bus.WriteBody) and then closes normally.
@@ -189,6 +204,8 @@ const (
 	MethodSnapshot     = "manager.snapshot"
 	EventBroadcast     = "ws.broadcast"   // one way
 	EventManagerStatus = "manager.status" // one way: ManagerStatus (live roster status, e.g. pending_restart)
+	// EventTodoAnswerDelivery is one way: TodoAnswerDelivery, a recorded answer's delivery settled.
+	EventTodoAnswerDelivery = "todo.answer_delivery"
 
 	// The hub calls the assistant (Handler).
 	MethodHTTP = "http.request" // HTTPRequest → HTTPResponse

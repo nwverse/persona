@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -487,7 +488,7 @@ type Service struct {
 	directions         directionBook                // directions.go: the leaders' records and what the extensions were told of them
 
 	lreports                 leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
-	outbound                 outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
+	outbound                 outboundonce.Once // one card per hand-off the owner is asked about, none again once allowed
 	dtree                    directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                    todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
@@ -1357,6 +1358,7 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 
 // publish reports the whole snapshot (manager.snapshot) after a change; the hub shows it.
 func (s *Service) publish(ctx context.Context) {
+	s.seedFleetSessionViews(ctx)
 	s.pubMu.Lock()
 	snap := s.snapshot(ctx)
 	s.seq++
@@ -1372,15 +1374,15 @@ func (s *Service) publish(ctx context.Context) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	if finishFleet != nil {
-		go finishFleet()
+		s.fleet.followUps.Add(1)
+		go func() { defer s.fleet.followUps.Add(-1); finishFleet() }()
 	}
 	s.directionsSoon() // a leader, its title or its tasks may have changed (directions.go)
 }
 
 func (s *Service) Resync(ctx context.Context) { s.publish(ctx) }
 
-// snapshot is what the assistant shows now; parts that could not be read are left out and the snapshot is partial.
-func (s *Service) snapshot(ctx context.Context) Snapshot {
+func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}
 	view := func(id, machine string) *SessionView {
 		v := views[id]
@@ -1390,18 +1392,15 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		}
 		return v
 	}
-	var snap Snapshot
 	titles, ok := s.conversationTitles()
-	snap.Partial = snap.Partial || !ok
+	partial := !ok
 	for id, t := range titles {
 		view(id, t.machine).Title = t.title
 	}
 	archived, ok := s.archivedSet()
-	snap.Partial = snap.Partial || !ok
+	partial = partial || !ok
 	origins, ok := s.conversationOrigins()
-	snap.Partial = snap.Partial || !ok
-	cfg := s.settings(ctx)
-	snap.TasksKernel = cfg.tasksKernelOn()
+	partial = partial || !ok
 	for id, o := range origins {
 		v := view(id, o.machine)
 		v.Origin, v.OriginRef, v.OpenedBy = o.origin, o.ref, o.ext
@@ -1413,17 +1412,25 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		view(id, machine).Archived = true
 	}
 	tagRecords, ok := s.conversationTagsRecords()
-	snap.Partial = snap.Partial || !ok
+	partial = partial || !ok
 	for id, rec := range tagRecords {
 		if len(rec.Tags) > 0 {
 			view(id, rec.MachineID).Tags = slices.Clone(rec.Tags)
 		}
 	}
 	picks, ok := s.models().ModelPicksSet()
-	snap.Partial = snap.Partial || !ok
+	partial = partial || !ok
 	for id, p := range picks {
 		view(id, p.MachineID).ModelPick = p.ProtoPick()
 	}
+	return views, view, titles, partial
+}
+
+// snapshot is what the assistant shows now; parts that could not be read are left out and the snapshot is partial.
+func (s *Service) snapshot(ctx context.Context) Snapshot {
+	cfg := s.settings(ctx)
+	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
+	snap := Snapshot{Partial: partial, TasksKernel: cfg.tasksKernelOn()}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
 	for id, d := range directions {
@@ -1472,7 +1479,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	for _, id := range s.heldConversations() {
 		view(id, s.directionMachine(ctx, cfg, id)).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
-	if cfg.Main != "" { // not snap.Profile: that is left out while a settings read fails
+	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
 	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetKeepSnapshot reads both

@@ -686,7 +686,7 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     // A paged hint can describe a change the summary omits. Only a fresh complete row is evidence of a switch.
     val details = remember(key, chrome.actions, chrome.connection) { SessionDetailObservations(key) }
     val features = LocalHubFeatures.current
-    val trackSwitch = !readOnly && renderStyle == ChatRenderStyle.Agent && PersonaTheme.style == AppStyle.Glass &&
+    val trackSwitch = !readOnly && renderStyle == ChatRenderStyle.Agent &&
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
@@ -1162,13 +1162,16 @@ internal fun rememberChatPageProjection(
     timeline: ChatTimeline,
     projectionVersion: Int,
     projectedFrom: MutableState<List<Item>?>,
+    repository: ChatRepository? = null,
+    detached: Boolean = false,
+    outgoing: Int = 0,
 ): ChatPageProjection {
     val items = snapshot.items
     val emptyGuards = emptyResponseGuards(
         session = session,
         sessionKey = key,
         pendingInteractions = requests,
-        verified = snapshot.verified,
+        verified = snapshot.verified && !snapshot.partial,
         loading = snapshot.loading,
         hasError = snapshot.error != null,
         streaming = snapshot.streamingItemIds.isNotEmpty(),
@@ -1188,7 +1191,17 @@ internal fun rememberChatPageProjection(
         value = ProjectedTimeline(lines, items, hasOlder, olderBoundaryKnown, loading)
         projectedFrom.value = items
     }
-    val projection = projected.snapshot
+    val projection = rememberEmptyResponseConfirmation(
+        key = key,
+        repository = repository,
+        snapshot = snapshot,
+        session = session,
+        projection = projected.snapshot,
+        emptyGuards = emptyGuards,
+        live = live,
+        detached = detached,
+        outgoing = outgoing,
+    )
     val projectedSnapshot = remember(snapshot, projected) {
         projected.items?.let { built ->
             snapshot.copy(items = built, hasOlder = projected.hasOlder,

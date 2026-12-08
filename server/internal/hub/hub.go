@@ -253,6 +253,7 @@ type Store interface {
 	BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error)
 	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
 	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
+	SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error)
 	RecoverClientOps(ctx context.Context) error
 	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
@@ -368,7 +369,14 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 			return err
 		}
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())))
+	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
+	const hubControlConns = 2
+	database, err := db.Open(
+		ctx, cfg.DatabaseURL, db.HubSet,
+		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
+		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithLogf(h.logf),
+	)
 	if err != nil {
 		return err
 	}

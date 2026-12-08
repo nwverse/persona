@@ -499,6 +499,16 @@ data class OwnerAsk(
      */
     val recommend: String? = null,
     /**
+     * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+     * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends
+     * the recorded answer (#25490). Absent otherwise.
+     */
+    val delivery: String? = null,
+    /**
+     * With delivery blocked: the answer recorded for this round (an option's label, or the owner's words).
+     */
+    val chosen: String? = null,
+    /**
      * A decision's options, the recommended one first; absent when the ask has none.
      */
     val options: List<OwnerAskOption>? = null,
@@ -1131,6 +1141,12 @@ data class TodoAskAnswered(
      * reconciliation. Absent when it reached the Agent or nothing had to be sent.
      */
     val delivered: String? = null,
+    /**
+     * With delivered pending: the reference of the answer's delivery receipt, by which the hub settles the receipts
+     * of the writes that were answered pending once the manager says how the delivery went (todo_answer_delivery,
+     * #25289). Apps need not read it.
+     */
+    @SerialName("delivery_ref") val deliveryRef: String? = null,
     /**
      * With outcome declined: the receipt outcome undo takes.
      */
