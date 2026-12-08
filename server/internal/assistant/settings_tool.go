@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -171,6 +172,11 @@ func (s *Service) ownModuleSetting(key, cardKey, applied string) ownSetting {
 
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
+	communicationSetting := ownSetting{Setting: settings.ManagerEntry(agentCommunicationKey, getSet),
+		get: func(ctx context.Context) (string, error) {
+			v, err := s.agentCommunicationEnabled(ctx)
+			return fmt.Sprint(v), err
+		}, set: s.setAgentCommunication}
 	settings := []ownSetting{
 		{Setting: settings.ManagerEntry(outboundPrivacyKey, getSet),
 			get: s.outboundPrivacyMode, set: s.setOutboundPrivacy,
@@ -410,35 +416,30 @@ func (s *Service) allOwnSettings() []ownSetting {
 			},
 			set: s.setChatReplyRelay},
 		s.chatReplyMutedChatsSetting(),
-		{Setting: settings.ManagerEntry("assistant.launcher", getSet),
-			get: s.getLauncher,
-			set: s.setLauncher},
-		{Setting: settings.ManagerEntry("assistant.limit_fallbacks", getSet),
-			get: s.getLimitFallbacks,
-			set: s.setLimitFallbacks},
-		{Setting: settings.ManagerEntry("assistant.rulebooks", getSet),
-			get: s.getRulebooks,
-			set: s.setRulebooks},
-		{Setting: settings.ManagerEntry("assistant.factbooks", getSet),
-			get: s.getFactbooks,
-			set: s.setFactbooks},
-		{Setting: settings.ManagerEntry("assistant.machine_fallbacks", getSet),
-			get: s.getMachineFallbacks,
-			set: s.setMachineFallbacks},
+		{Setting: settings.ManagerEntry("assistant.launcher", getSet), get: s.getLauncher, set: s.setLauncher},
+		{Setting: settings.ManagerEntry("assistant.limit_fallbacks", getSet), get: s.getLimitFallbacks, set: s.setLimitFallbacks},
+		{Setting: settings.ManagerEntry("assistant.rulebooks", getSet), get: s.getRulebooks, set: s.setRulebooks},
+		{Setting: settings.ManagerEntry("assistant.factbooks", getSet), get: s.getFactbooks, set: s.setFactbooks},
+		{Setting: settings.ManagerEntry("assistant.machine_fallbacks", getSet), get: s.getMachineFallbacks, set: s.setMachineFallbacks},
 		{Setting: settings.ManagerEntry("assistant.machine_fallback_minutes", getSet),
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(machineFallbackMinutesOf(s.settings(ctx))), nil
 			},
 			set: s.setMachineFallbackMinutes},
-		{Setting: settings.ManagerEntry(modelProfileBindingsKey, getSet),
-			get: s.getModelProfileBindings,
-			set: s.setModelProfileBindings},
-		{Setting: settings.ManagerEntry("model_profiles.tiers", getSet),
-			get: s.getModelTiers,
-			set: s.setModelTiers},
-		{Setting: settings.ManagerEntry(admissionSettingsKey, getSet),
-			get: s.getAdmission,
-			set: s.setAdmission},
+		{Setting: settings.ManagerEntry(modelProfileBindingsKey, getSet), get: s.getModelProfileBindings, set: s.setModelProfileBindings},
+		{Setting: settings.ManagerEntry("model_profiles.tiers", getSet), get: s.getModelTiers, set: s.setModelTiers},
+		{Setting: settings.ManagerEntry(models.DiscoveredOptInKey, getSet), get: s.models().GetDiscoveredOptInSetting,
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				p, err := s.models().PrepareDiscoveredOptInSetting(ctx, raw)
+				if err != nil {
+					return nil, err
+				}
+				if !p.HasApply() {
+					return &ownChange{summary: p.Summary()}, nil
+				}
+				return &ownChange{cardText: p.CardText, apply: p.Apply, preview: &settingChangePreview{before: p.PreviewBefore(), after: p.PreviewAfter(), note: p.PreviewNote()}}, nil
+			}},
+		{Setting: settings.ManagerEntry(admissionSettingsKey, getSet), get: s.getAdmission, set: s.setAdmission},
 		// Dashboards (#15017, views/pages_tool.go): read only. The owner turns it on in Settings › Assistant; a change from
 		// here would be a phone card the card ledger counts as a bug.
 		{Setting: settings.ManagerEntry(dashboardsSettingKey, []string{"get"}),
@@ -481,10 +482,16 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(s.memoryEntityNonMainOn(ctx)), nil
 			},
 			set: s.setMemoryEntityNonMain},
+		{Setting: settings.ManagerEntry(memoryApplicabilitySettingKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.memoryApplicabilityOn(ctx)), nil
+			},
+			set: s.setMemoryApplicability},
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
-	return append(settings, s.idleAutoRotateSettings(getSet)...)
+	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
+	return append(settings, communicationSetting)
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
@@ -502,7 +509,7 @@ func (s *Service) lookupManagedOwnSetting(ctx context.Context, key string) (ownS
 }
 
 func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall, a personaSettingsInput) error {
-	if a.Key == standingAuthorizationsKey && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main || call.MachineID != s.settings(ctx).MachineID) {
+	if (a.Key == standingAuthorizationsKey || a.Key == agentCommunicationKey) && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main || call.MachineID != s.settings(ctx).MachineID) {
 		return errors.New("only the main conversation may change standing authorizations")
 	}
 	if _, ok := directionPromptSettingID(a.Key); ok && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main) {
@@ -846,6 +853,7 @@ const (
 	todosV2DigestWindowMinutesSettingKey = "assistant.todos_v2_digest_window_minutes"
 	memoryExtensionStandingSettingKey    = "assistant.memory_extension_standing_bytes"
 	memoryEntityNonMainSettingKey        = "assistant.memory_entity_non_main"
+	memoryApplicabilitySettingKey        = "assistant.memory_applicability"
 )
 
 // memoryExtensionStandingBytesInvalid is the refusal of a standing budget that is not one of
@@ -1134,7 +1142,7 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
 	current := func(ctx context.Context) bool {
 		v := s.settings(ctx)
-		return settings.BoolOn(*field(&v))
+		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
 	}
 	return ownSetting{
 		Setting: settings.ManagerEntry(key, actions),
@@ -1167,7 +1175,8 @@ func (s *Service) approvalPlainExplainOn(ctx context.Context) bool {
 }
 
 func (s *Service) promptWorkerSlimOn(ctx context.Context) bool {
-	return settings.BoolOn(s.settings(ctx).PromptWorkerSlim)
+	v := s.settings(ctx)
+	return autonomy.BoolSetting(v.OrchestrationPolicy, settings.PromptWorkerSlimKey, v.PromptWorkerSlim)
 }
 
 func (s *Service) setPromptWorkerSlim(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -1515,6 +1524,14 @@ func (s *Service) setMemoryEntityNonMain(ctx context.Context, v json.RawMessage)
 		return i18n.T(l, "assistant-settings_tool.change_memory_entity_non_main", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.MemoryEntityNonMain },
 		memoryEntityNonMainSettingKey+" is %v from the next message on (entity-mentioned memory also reaches the owner's direction leaders, space/track and ordinary non-main conversations; the main chat is unchanged).")
+}
+
+// setMemoryApplicability sets the H2 triple-check and delivery-journal switch; the generic bool path rejects non-booleans.
+func (s *Service) setMemoryApplicability(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.memoryApplicabilityOn, memoryApplicabilitySettingKey+" is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_memory_applicability", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.MemoryApplicability },
+		memoryApplicabilitySettingKey+" is %v from the next message on (triple-carrying memory entries are checked against the current place, actor and time, and delivered entry ids are journaled without text).")
 }
 
 func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage) (*ownChange, error) {

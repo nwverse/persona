@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"io"
@@ -154,6 +155,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
+	worktreeBuildCache         atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
@@ -286,6 +288,7 @@ type Node struct {
 	codexPanePIDs       map[string]codexPanePID           // pane -> its running codex pid (codex_terminal_modes.go)
 	paneSeen            map[string]time.Time              // claude pane without a host session id -> first seen (zero: there when node started)
 	modes               map[string]sessionModes           // session id -> mode / effort set from the app (modes.go)
+	heldSends           heldSendLog                       // messages outside Claudes held, by session (heldsend.go)
 	terms               map[string]*termStream            // session id -> its terminal streaming to the hub (terminal.go)
 	fulls               map[string]*fullClient            // client id -> a full herdr client running for the web (fullclient.go)
 	focus               focusState                        // focus sync for the full views (focus.go)
@@ -1121,7 +1124,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.handleUpdate(ctx, method, params)
 	}
 	if method == "task.workspace.capabilities" {
-		return taskworkspace.Capabilities{Capability: taskworkspace.Capability, Start: true, EmptyRepositories: true, LocalGit: true}, nil
+		return taskworkspace.Capabilities{
+			Capability:        taskworkspace.Capability,
+			Start:             true,
+			EmptyRepositories: true,
+			LocalGit:          true,
+			SafeReclaim:       n.safeWorkspaceReclaim(),
+			MirrorCacheOnly:   true,
+		}, nil
 	}
 	if strings.HasPrefix(method, "task.workspace.") {
 		return n.taskWorkspace(ctx, strings.TrimPrefix(method, "task.workspace."), params, nil)
@@ -1800,7 +1810,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// package the built-in reader answers exactly as before (connectors.go). No new method label is added: the
 		// hand-off stays inside this existing branch.
 		if ph := n.pluginHostIfAny(); ph != nil {
-			if out, ok, err := ph.callHandoff(ctx, imessagewire.ID, method, params); ok {
+			call := proto.PluginNodeCall{
+				ID:     proto.PluginNodeExtensionID(imessagewire.ID),
+				Method: method,
+				Params: proto.PluginNodeCallParams(params),
+			}
+			if out, ok, err := ph.callHandoff(ctx, call); ok {
 				return out, err
 			}
 		}
@@ -1906,6 +1921,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// PendingInteractionSessions: session IDs on this machine currently holding pending hub interaction cards
 			// (ask_user / approval), so idle auto-compaction does not compact sessions waiting on the user.
 			PendingInteractionSessions *[]string `json:"pending_interaction_sessions"`
+			// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264);
+			// nil leaves the current setting unchanged.
+			WorktreeBuildCache *bool `json:"worktree_build_cache"`
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (hostbotmux_owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
@@ -2025,6 +2043,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
+		}
+		if c.WorktreeBuildCache != nil {
+			n.worktreeBuildCache.Store(*c.WorktreeBuildCache)
 		}
 		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
 			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly
@@ -2872,10 +2893,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		ctx = context.WithValue(ctx, sendTraceKey{}, opts.ClientMsgID)
 		ctx = withSupervisionDelivery(ctx, p.MessageSource)
-		ctx = withRelayFrom(ctx, opts.RelayFrom) // claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox
-		ctx, waits := withComputerWait(ctx)      // claudebg.go: an outside Claude took it behind a dialog
-		ctx, queued := withSendQueued(ctx)       // codex_desktop_queue.go: it waits behind the turn under way
-		ctx, compacted := withCompactNote(ctx)   // compact_before_send.go: compacted first, or held for it (#11137)
+		// claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox and the card of a message it holds
+		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession})
+		ctx, waits := withComputerWait(ctx)    // claudebg.go: an outside Claude took it behind a dialog
+		ctx, queued := withSendQueued(ctx)     // codex_desktop_queue.go: it waits behind the turn under way
+		ctx, compacted := withCompactNote(ctx) // compact_before_send.go: compacted first, or held for it (#11137)
 		var owner *ownerDelivery
 		if opts.OwnerInput && ownerInputExact(params) {
 			ctx, owner = withOwnerDelivery(ctx) // ccplugin.go: which way the owner's message went in
@@ -3109,10 +3131,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.screenBefore(ctx, a.SessionID, a.Anchor, a.Lines, a.Loaded, a.Format == "ansi")
 	case "session.screen":
-		text, status, err := n.readScreen(ctx, p.SessionID, p.Lines, p.Source, p.Format == "ansi", p.Dialog)
+		text, status, approvalOwned, err := n.readScreen(ctx, p.SessionID, p.Lines, p.Source, p.Format == "ansi", p.Dialog)
 		res := map[string]any{"text": text, "status": status}
+		if approvalOwned {
+			res["codex_approval_owned"] = true
+		}
 		if rev := dialogRev(text, p.Lines, p.Source, p.Format); rev != "" {
 			res["dialog_rev"] = rev
+		}
+		if held, ok := n.heldSends.on(p.SessionID, text); p.Dialog && ok {
+			res["held"] = held // the message an outside Claude holds on this screen, sent by this node (heldsend.go)
 		}
 		if ms := n.screenRefresh(p.SessionID); ms > 0 {
 			res["refresh_ms"] = ms // a client polling a screen that cannot stream may read it this often (#17048)

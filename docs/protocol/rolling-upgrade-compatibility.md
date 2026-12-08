@@ -109,14 +109,23 @@ the current value. An older node continues to list all discovered sessions until
 Session state carries optional `external_resume` and `launch_transcript` provenance. When the filter is enabled,
 `state.load` also returns `older_persona_starts`, a list of session and transcript IDs outside the full session-state
 window. Enabling the option on a connected node includes that list in the partial `node.configure` update.
-`GET` and `PUT /api/v1/machines/persona-session-filter` return `{on, configured}`. They are a devices manager's
-routes (`devicewire.Routes`): the hub relays them to the manager the request names, else the default one, and
-answers 503 `assistant_offline` while it is away. `PUT` accepts `{on}` from a full-credential device and saves one
-override, in that manager's settings, for all of its computers; the manager then tells the apps
-`persona_session_filter`. Until the switch is first changed, the machines' file defaults hold. A client hides the
-control when the route is absent. Hubs built between #18350 and #18480 answered these routes themselves and sent
-the choice to the managers as `persona_session_filter_mode` in the hello and `devices.config`; no released hub did,
-and a current manager ignores that field.
+`GET` and `PUT /api/v1/machines/{mid}/persona-session-filter` return `{on, source}` (`"machine"` when set on that
+computer, `"default"` when inherited). They are a devices manager's routes (`devicewire.Routes`): the hub relays them
+by `{mid}` to that computer's manager (404 when the computer does not exist, 503 `assistant_offline` while its manager
+is away). `PUT` accepts `{on}` from a full-credential device, saves that computer's choice in manager settings
+(`agents.persona_started_sessions_only/<machine id>`), applies `node.configure` immediately to that computer's node
+alone, and broadcasts `persona_session_filter` carrying `machine_id`. Precedence for each computer is its own setting,
+then the legacy manager-wide default (`agents.persona_started_sessions_only`), then its config file default
+(`machines[].persona_started_sessions_only`), so existing computers keep their prior behavior on upgrade until
+changed. No node binary change is required because `node.configure` is already per node.
+Legacy `GET` and `PUT /api/v1/machines/persona-session-filter` (`{on, configured}`) remain available for older
+clients: they are relayed to the manager the request names (else the default one) and read or update the inherited
+default for computers without a per-computer setting, pushing updates only to those computers and broadcasting
+`persona_session_filter` without `machine_id`. Newer web clients fall back to the legacy route when the per-computer
+route answers 404 or 405 (keeping the hub-wide explanation), and hide the control when both routes are absent. Hubs
+built between #18350 and #18480 answered the legacy routes themselves and sent the choice to the managers as
+`persona_session_filter_mode` in the hello and `devices.config`; no released hub did, and a current manager ignores
+that field.
 
 ### Agent tab naming (#15387)
 
@@ -959,6 +968,18 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
+### The owner's close while an Agent still runs (#25811)
+
+Done or Pass pressed in an app closes the task at once; the manager no longer asks through a permission card in the
+main chat. The success reply carries an optional `still_running` (`TodoStillRunning`) on `PATCH /todos|tasks/{id}`,
+`POST /todos/{id}/accept` and `POST /todos/{id}/asks/{ask}/answer`. No new route or capability.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The task closes at once; the client says what its Agent still runs, with View and Undo. |
+| New client, older manager | The manager still raises its permission card in the main chat and waits up to 45 s; no reply carries `still_running`, so the client says nothing more than it did. |
+| Older client, new manager | The task closes at once; the older client ignores `still_running` and shows its usual "Done". |
+
 ## Outbound sender selection and `outbound_send`
 
 `sender_options`, `default_sender`, and `selected_sender` on `Interaction` / `Resolution`, the connector capability `outbound_send` (`connector.outbound.prepare` / `connector.outbound.send`), and the optional `reply_to`, `reply_in_thread`, `source_account`, and `canonical_target` outbound protocol fields (plus server-internal `dispatch_target` binding) are additive and do not raise any protocol version floor.
@@ -990,6 +1011,24 @@ Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of t
 | --- | --- |
 | New manager upgrading an existing database | On first relay state load, any unconsumed `later` and `later_sends` entries still present in `settings['assistant.relay']` are imported idempotently (`ON CONFLICT DO NOTHING`) into the new tables before those legacy keys are cleared from `settings['assistant.relay']`. Empty or already-migrated databases perform no migration writes. |
 | Older manager reading a database after upgrade | `settings['assistant.relay']` remains a valid JSON object without `later` or `later_sends`; if an older manager briefly runs and writes new legacy entries back into `settings['assistant.relay']`, the next start of a newer manager re-imports them without loss. |
+
+## Conversation tray (`assistant_tray`, #25810)
+
+The manager sorts each conversation's tray (the entries above the composer, their rows, groups and numbers) and sends
+it two ways: `tray` in `GET /api/v1/assistant/conversations/{id}/feed`, and the client message `assistant_tray` when it
+changes ([protocol.md](protocol.md), "Conversation tray"). The hub only lets the message through (`managerMessageTypes`)
+and lists the feature `assistant_tray` always. No route, column or stored field is added.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new hub and manager | The client draws its tray's rows, groups and numbers from `tray` and each newer `assistant_tray` (the highest `rev` of an epoch; a new epoch replaces it). |
+| New client, older hub or manager (no `tray` in the feed answer) | The client sorts the tray itself as before, a frozen fallback, and draws In progress with no number; it still opens (#25810 D5, as the Summary entry does without `entry_count`). Needs you keeps the client's own number. |
+| New client, the manager has not read its to-dos yet since it started | No `tray` yet: as with an older manager, until the first `assistant_tray` arrives. |
+| Older client, new manager | The older client ignores `tray` and `assistant_tray` and sorts and counts as before. |
+| Older hub, new manager | The hub drops `assistant_tray`, a type it does not list; feed answers still carry `tray`, so a new client draws the tray when it opens the conversation and the fallback rule never mixes two numbers in one entry. |
+
+Clients adopt the tray entry by entry (#25810 phases 2 to 4); the fallback goes once a floor release is stable, on
+`docs/protocol/counts.md`'s step 13 conditions.
 
 ## Follow-ups that wait for a reply (`wake_on`)
 

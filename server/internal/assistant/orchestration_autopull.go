@@ -402,7 +402,7 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 				OnceID:    autopull.OnceID(dir.id, now, previews),
 			}
 			c, listed := s.session(ctx, dir.machine, dir.id)
-			if !listed || !autopull.SessionIdle(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
+			if !listed || !autopull.SessionWakeable(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
 				recordSkip(dir.id, assistantwire.SelfCheckAutopullLeaderBusy)
 				continue
 			}
@@ -479,7 +479,7 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 			OnceID:    autopull.ReplenishOnceID(dir.id, now),
 		}
 		c, listed := s.session(ctx, dir.machine, dir.id)
-		if !listed || !autopull.SessionIdle(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
+		if !listed || !autopull.SessionWakeable(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
 			recordSkip(dir.id, assistantwire.SelfCheckAutopullLeaderBusy)
 			continue
 		}
@@ -900,13 +900,10 @@ func (s *Service) autopullLeaderStatus(ctx context.Context, machine, dirID strin
 	if !ok {
 		c, ok = s.session(ctx, machine, dirID)
 	}
-	if !ok || c.Status == proto.StatusOffline {
-		return assistantwire.SelfCheckAutopullLeaderOffline
+	if outcome := autopull.LeaderSessionStatus(c, ok); outcome != "" {
+		return outcome
 	}
-	if c.PendingInteractions > 0 || c.State == proto.StateNeedsYou {
-		return assistantwire.SelfCheckAutopullPendingDecision
-	}
-	if !autopull.SessionIdle(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.runtimeWithoutSupervisionPolicy(ctx, machine, dirID) {
+	if s.runtimeWithoutSupervisionPolicy(ctx, machine, dirID) {
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
 	if waiting, ok := s.relayWaitingFor(dirID); !ok || waiting {
@@ -962,7 +959,7 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 		}
 		// Evaluate structural readiness before copyTodoLocked so unaligned Supervision.Criteria
 		// are checked verbatim before Supervision.clone() runs db.AlignTodoCriteria.
-		if autopullTodoStructurallyReady(*todo, now) {
+		if autopullTodoStructurallyReady(*todo, cfg.OrchestrationPolicy, now) {
 			candidates = append(candidates, copyTodoLocked(todo))
 			continue
 		}
@@ -1010,7 +1007,7 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 	return out
 }
 
-func autopullTodoStructurallyReady(t Todo, now time.Time) bool {
+func autopullTodoStructurallyReady(t Todo, policy string, now time.Time) bool {
 	if t.DoneAt != nil || t.Cancelled() || t.StartError != "" ||
 		t.isConcern() || isAskTodo(t.ID) || strings.TrimSpace(t.MergedInto) != "" ||
 		strings.TrimSpace(string(t.Phase)) != "" || todoHasActiveAgent(t) || t.planPending ||
@@ -1022,38 +1019,21 @@ func autopullTodoStructurallyReady(t Todo, now time.Time) bool {
 		t.Responsible != nil || t.Audience == db.AudienceHuman || t.Thread != nil || t.Source != nil || strings.TrimSpace(t.InboxItem) != "" {
 		return false
 	}
-	return !autopullTodoCategoryOrTextBlocked(t)
+	return !autopullTodoCategoryOrTextBlocked(t, policy)
 }
 
-func autopullTodoCategoryOrTextBlocked(t Todo) bool {
-	if autopull.CategoryBlocked(string(t.CategoryID)) ||
-		autopull.ExternalOrRiskPhrase.MatchString(t.Title) ||
-		autopull.ExternalOrRiskPhrase.MatchString(t.Notes) {
-		return true
-	}
+func autopullTodoCategoryOrTextBlocked(t Todo, policy string) bool {
+	texts := []string{t.Title, t.Notes}
 	if t.Brief != nil {
-		if autopull.ExternalOrRiskPhrase.MatchString(t.Brief.Goal) || autopull.ExternalOrRiskPhrase.MatchString(t.Brief.Reason) {
-			return true
-		}
-		for _, c := range t.Brief.Criteria {
-			if autopull.ExternalOrRiskPhrase.MatchString(c) {
-				return true
-			}
-		}
+		texts = append(append(texts, t.Brief.Goal, t.Brief.Reason), t.Brief.Criteria...)
 	}
 	if t.Supervision != nil {
-		for _, d := range t.Supervision.DoneWhen {
-			if autopull.ExternalOrRiskPhrase.MatchString(d) {
-				return true
-			}
-		}
+		texts = append(texts, t.Supervision.DoneWhen...)
 		for _, c := range t.Supervision.Criteria {
-			if autopull.ExternalOrRiskPhrase.MatchString(c.Criterion) {
-				return true
-			}
+			texts = append(texts, c.Criterion)
 		}
 	}
-	return false
+	return autopull.CategoryBlocked(string(t.CategoryID)) || autopull.MatchesRiskPhrase(policy, texts...)
 }
 
 func (s *Service) autopullTodoPolicyOrSpacesBlocked(ctx context.Context, machine string, todo Todo) bool {
@@ -1100,7 +1080,7 @@ func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, 
 			(anc.WaitState != nil && (anc.WaitState.WaitingOn != "" || strings.TrimSpace(anc.WaitState.Reason) != "" || (!anc.WaitState.Until.IsZero() && anc.WaitState.Until.After(now)))) ||
 			(anc.Supervision != nil && (anc.Supervision.parking() != nil || anc.Supervision.Waits != nil || strings.TrimSpace(anc.Supervision.State) != "")) ||
 			(anc.Delivery != nil && anc.Delivery.held()) ||
-			autopullPendingHasTodoCard(pending, anc) || autopullTodoCategoryOrTextBlocked(anc) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, anc) {
+			autopullPendingHasTodoCard(pending, anc) || autopullTodoCategoryOrTextBlocked(anc, s.settings(ctx).OrchestrationPolicy) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, anc) {
 			return true
 		}
 		parentID = strings.TrimSpace(anc.PartOf)
@@ -1301,6 +1281,10 @@ func (s *Service) autopullReplenishQuality(ctx context.Context, dirID string, no
 }
 
 func (s *Service) collectSelfCheckAutopullStatus(ctx context.Context, until time.Time) *assistantwire.SelfCheckAutopullStatus {
+	return s.autopullStatusWithOldestReady(ctx, until, nil)
+}
+
+func (s *Service) autopullStatusWithOldestReady(ctx context.Context, until time.Time, oldestReady map[string]time.Time) *assistantwire.SelfCheckAutopullStatus {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -1402,6 +1386,13 @@ func (s *Service) collectSelfCheckAutopullStatus(ctx context.Context, until time
 		var classified autopullDirectionTodos
 		if todosOK && pickErr == nil {
 			classified = s.classifyAutopullDirectionTodos(sctx, cfg, admCfg, dir, active, dirPick, sessionsByMachine, sessionReadOK, headroomByMachine, pending, until)
+		}
+		if oldestReady != nil {
+			for _, t := range classified.ready {
+				if at := oldestReady[dir.id]; !t.CreatedAt.IsZero() && (at.IsZero() || t.CreatedAt.Before(at)) {
+					oldestReady[dir.id] = t.CreatedAt
+				}
+			}
 		}
 		boundRepos := s.autopullDirectionBoundRepos(sctx, dir)
 		quality := s.autopullReplenishQuality(sctx, dir.id, until)

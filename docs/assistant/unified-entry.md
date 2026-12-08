@@ -148,6 +148,11 @@ retire, while the checkout is retained (`docs/integrations/engines.md` "Task wor
 
 ### Needs you and In progress: each thing once (#3387)
 
+**Who sorts it (#25810).** The manager sorts each conversation's tray by the rules below and sends it with the feed
+and on every change ([protocol.md](../protocol/protocol.md), "Conversation tray"); `spec/fixtures/entries` pins it, and
+`server/internal/assistant/tray` and the clients replay the same cases. Clients move to drawing it entry by entry, In
+progress first; until then each sorts its own as described here, and against a hub without it keeps doing so.
+
 Above the Assistant's composer, **Needs you** lists the user's turn and **In progress** the work that does not need
 them. On the web, **Parked** is their peer for external waits, including ready review/merge waits (#9325), not a fold
 inside active work. Each thing is one row in exactly one entry, Needs you first; task badges use the shared open-count
@@ -200,8 +205,8 @@ rule below. Native clients keep their existing two-entry presentation until they
 - **In progress**: every other task the To-dos page counts open (#3331), and in the main chat each working Agent opened by
   hand. A task's agents are never rows of their own: the task's row carries their state and progress meter, and opens the
   task's details, which switch between its agents' chats. Shelved tasks fold under one uncounted line. An unaccepted
-  review still counts after Seen (#5732). On the web, the In progress badge and tray header count groups of related work
-  (see [the web tray](../web/web.md#assistant-task-rows-2878)). The To-dos header counts individual open tasks. Live
+  review still counts after Seen (#5732). On the web, the In progress badge and tray header show the manager's number, which counts groups of related work
+  (#25810; see [the web tray](../web/web.md#assistant-task-rows-2878)). The To-dos header counts individual open tasks. Live
   questions, owner decisions and active work outrank both types of wait. The supervisor's review keeps its
   own entry. Existing acceptance/deployed precedence, delivered-awaiting-review behavior and PR freshness stay unchanged.
 - Finished tasks (done, cancelled, accepted) are in neither. The ones the conversation handed out that finished in the
@@ -1543,6 +1548,12 @@ In every scope but `off`, an Agent a party dispatched (a to-do's worker, a task 
 conversation started with `task_plan` or `agent_start`) has its cards climb its custody chain ("One route for every
 card"): the scope never sends them straight to the owner. Without configured leaders, a dispatched Agent's plan still
 goes to its to-do's supervisor. A space's conversation is told by its directory (`tracks/<slug>`), as its node lists it.
+
+A native Codex child thread can use its dispatched ancestor's card route even when the child has no direct to-do
+link. Persona uses the node's same-machine parent identity, including a parent the inventory identifies by its
+runtime session ID. The leader answers with the child's full session ID and the card's interaction ID. The owner's
+six decision classes and the `off` setting keep their owner route. Sharing a working directory does not confer this
+route on a manually opened Agent.
 
 The older boolean switch (`agent_cards_to_owner` / `assistant.agent_cards_to_owner`) stays supported for rolling
 upgrades: it reads `true` only when `agent_card_supervision` is `off`, and writing `true`/`false` maps to `off`/

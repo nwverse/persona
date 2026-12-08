@@ -36,6 +36,7 @@ import type {
   WriteBackCardActions
 } from '../core/CardActions';
 import {
+  blockedDecisionChoice,
   classifyRecordedDelivery,
   foldCardText,
   outwardSafeMarkdown,
@@ -46,6 +47,38 @@ import {
 } from '../core/CardActions';
 import { assistantCardResource } from '../models/AssistantCardLinks';
 import { ComposeListItemV2, ContentItemV2, OperateItemV2, OperateCheckV2, LengthMetrics } from '@kit.ArkUI';
+import { image } from '@kit.ImageKit';
+import {
+  FoldRunningTaskResult,
+  PlanSettledCoveredTask,
+  PlanSettledSummary,
+  RowStepsChecklistItem,
+  RowStepsChecklistStatus,
+  RowStepsCountLabels,
+  RowStepsModel,
+  RowStepsSubtask,
+  StartFailureLineStrings,
+  SupersededCopyStrings,
+  SupersededInfo,
+  SupersededTarget,
+  UnstartedHandoffMeta,
+  VisualEvidenceScreenshot,
+  buildTodoRowSteps,
+  extractVisualEvidenceScreenshots,
+  fileBaseName,
+  findSupersededFailedStartTargets,
+  foldRunningTaskIds,
+  formatRowStepsLine,
+  isFreshFinishedTodo,
+  parseDecisionProse,
+  parseTodoUrlId,
+  resolvePlanUnstartedMeta,
+  resolveSupersededSummary,
+  shouldClampDecisionText,
+  startFailureCardLine,
+  startFailureRowLine,
+  summarizeSettledPlan
+} from '../core/AssistantCardText';
 import { ClientModel } from '../models/ClientModel';
 import { deviceFeatures } from '../models/DeviceFeatures';
 import { AssistantFeedModel, PlanEditTask } from '../models/AssistantFeed';
@@ -71,7 +104,10 @@ import {
   summaryTrayHeaderText,
   summaryTrayTitle
 } from '../core/PinnedProgressModel';
-import { SummaryLine } from './PinnedProgressCard';
+import type { ProgressCardActionSpec } from '../core/PinnedProgressModel';
+import { PinnedProgressActionStrip, SummaryLine } from './PinnedProgressCard';
+import type { ExtensionUIPageActionSlot } from '../core/ExtensionViewTree';
+import { AssistantViewModel } from '../models/AssistantView';
 import {
   AcceptVerificationItem,
   acceptAllItems,
@@ -82,7 +118,19 @@ import {
 } from '../core/AcceptVerifications';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
-import { assistantBoardRows, assistantTrayRows, TaskTrayRow, TrayRequest } from '../models/AssistantTrays';
+import type { ConversationTray } from '../models/ConversationTrayWire';
+import {
+  acceptConversationTray,
+  assistantBoardRows,
+  parseConversationTray,
+  projectTrayWithServerEntries,
+  TaskTrayRow,
+  TrayEntryBucketResult,
+  TrayRequest,
+  TraySnapshotProjection,
+  TraySyncDecision,
+  TraySyncSnapshot
+} from '../models/AssistantTrays';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
 import { projectAssistantReceipt, AssistantReceiptProjection, AssistantReceiptCriterion } from '../models/AssistantReceipt';
@@ -168,6 +216,23 @@ export struct AssistantCards {
   @Local private trayVerifyDrawerRow: Record<string, Object> | undefined = undefined;
   @Local private boardBucketFilter: string = '';
   @Local private waveTrayInputFocused: boolean = false;
+  private keptServerTray: TraySyncSnapshot | undefined = undefined;
+  private keptServerTrayScope: string = '';
+  @Local private decisionImagePixels: Record<string, image.PixelMap> = {};
+  @Local private decisionImageFailed: Record<string, boolean> = {};
+  @Local private decisionImageAttempt: Record<string, number> = {};
+  @Local private enlargedImageOpen: boolean = false;
+  @Local private enlargedImageTitle: string = '';
+  @Local private enlargedImageCaption: string = '';
+  @Local private enlargedImageUrl: string = '';
+  @Local private enlargedImageKey: string = '';
+  private decisionImageOrder: string[] = [];
+  private decisionImagesUnmounted: boolean = false;
+  private loadingDecisionImageKeys: Set<string> = new Set<string>();
+  private cachedSupersededTodos: readonly Record<string, Object>[] | undefined = undefined;
+  private cachedSupersededViews: Record<string, Object> | undefined = undefined;
+  private cachedSupersededAt: number = 0;
+  private cachedSupersededMap: Map<string, SupersededTarget> = new Map<string, SupersededTarget>();
 
   private setWaveTrayInputFocus(focused: boolean): void {
     if (focused === this.waveTrayInputFocused) return;
@@ -283,12 +348,36 @@ export struct AssistantCards {
       this.trayVerifyDrawerItem = undefined;
       this.trayVerifyDrawerRow = undefined;
       this.cardDetailsOpen = false;
+      this.enlargedImageOpen = false;
+      this.releaseDecisionImages();
       this.markDoneArmedId = '';
       this.expandedEntry = '';
       this.setWaveTrayInputFocus(false);
       this.hideFailure();
     }
+    if (!this.active || this.trayScope() !== this.keptServerTrayScope) {
+      this.keptServerTray = undefined;
+      this.keptServerTrayScope = this.active ? this.trayScope() : '';
+    }
     this.syncRequests();
+  }
+  @Monitor('feed.serverTrayRevision', 'feed.serverTraySnapshot', 'feed.conversationId', 'model.profile')
+  onServerTrayChanged(): void {
+    const scope = this.trayScope();
+    if (!this.active || scope !== this.keptServerTrayScope) {
+      this.keptServerTray = undefined;
+      this.keptServerTrayScope = this.active ? scope : '';
+    }
+    if (!this.feed.serverTraySnapshot) {
+      this.keptServerTray = undefined;
+      return;
+    }
+    const raw = this.feed.serverTraySnapshot.tray as Object | undefined;
+    const parsed = parseConversationTray(raw);
+    const decision: TraySyncDecision = acceptConversationTray(this.keptServerTray, parsed);
+    if (decision.accepted && decision.snapshot) {
+      this.keptServerTray = decision.snapshot;
+    }
   }
   private summaryProgressView(): PinnedProgressView | null {
     return selectPinnedTopView(this.feed.views, this.feed.conversationId, this.feed.viewBlocks);
@@ -330,16 +419,46 @@ export struct AssistantCards {
       .map((c:AgentDecisionCard) => new TrayRequest(c.machine,c.session,c.request.id,
         c.request.kind==='permission' ? interactionPermissionSubject(c.request) : c.preview,c.since,directUserRequest(c.request),interactionIsDelegated(c.request)));
   }
+  private resolvedServerTray(): ConversationTray | undefined {
+    void this.feed.serverTrayRevision;
+    if (!this.feed.serverTraySnapshot) {
+      this.keptServerTray = undefined;
+      return undefined;
+    }
+    const baseSnapshot = this.keptServerTrayScope === this.trayScope() ? this.keptServerTray : undefined;
+    const raw = this.feed.serverTraySnapshot.tray as Object | undefined;
+    const parsed = parseConversationTray(raw);
+    const decision: TraySyncDecision = acceptConversationTray(baseSnapshot, parsed);
+    return decision.accepted ? decision.snapshot?.tray : baseSnapshot?.tray;
+  }
+  private trayProjectionActive(): boolean {
+    return this.dockOnly && this.active && this.feed.todosReady && this.feed.owner === this.model.profile.manager;
+  }
+  private emptyTrayBucket(): TrayEntryBucketResult {
+    return { n: 0, rows: [], shelved: [], more: 0, fromServer: false };
+  }
+  @Computed get trayProjection(): TraySnapshotProjection {
+    if (!this.trayProjectionActive()) {
+      const empty = this.emptyTrayBucket();
+      return { source: 'fallback', epoch: '', rev: -1, asOf: 0, needsRows: [], running: empty, verify: empty, parked: empty, review: empty, finished: empty, rows: [] };
+    }
+    const serverTray: ConversationTray | undefined = this.resolvedServerTray();
+    const manager = this.feed.owner, session = this.feed.conversationId;
+    const main = !this.model.mainMachineId || this.model.mainMachineId === this.model.selected.machine ? this.model.mainId : '';
+    const requests = this.trayRequests(manager);
+    const openFeed = this.feed.items.filter((i: Record<string, Object>) => Wire.text(i, 'kind') !== 'message' || this.feed.messageState(i) === 'open');
+    return projectTrayWithServerEntries(serverTray, this.feed.directoryTodos, this.model.sessions,
+      openFeed, this.feed.plans, requests, manager, this.model.profile.id, session, main, Date.now());
+  }
   @Computed get trayRows(): TaskTrayRow[] {
-    if (!this.dockOnly || !this.active || !this.feed.todosReady || this.feed.owner!==this.model.profile.manager) return [];
-    const manager=this.feed.owner, session=this.feed.conversationId;
-    const main=!this.model.mainMachineId || this.model.mainMachineId===this.model.selected.machine ? this.model.mainId : '';
-    const requests=this.trayRequests(manager);
-    const feed=this.feed.items.filter((i:Record<string,Object>) => Wire.text(i,'kind')!=='message' || this.feed.messageState(i)==='open');
-    const rows=assistantTrayRows(this.feed.directoryTodos,this.model.sessions,feed,this.feed.plans,requests,manager,this.model.profile.id,session,main,Date.now());
+    if (!this.trayProjectionActive()) return [];
+    const manager = this.feed.owner, session = this.feed.conversationId;
+    const main = !this.model.mainMachineId || this.model.mainMachineId === this.model.selected.machine ? this.model.mainId : '';
+    const requests = this.trayRequests(manager);
+    const rows = this.trayProjection.rows.slice();
     for (const req of requests) {
-      if (req.machine!==this.model.selected.machine || req.session!==session || session===main && !req.direct) continue;
-      rows.unshift(new TaskTrayRow('question',req.id,'needs','needs_you',req.title,'',{}));
+      if (req.machine !== this.model.selected.machine || req.session !== session || session === main && !req.direct) continue;
+      rows.unshift(new TaskTrayRow('question', req.id, 'needs', 'needs_you', req.title, '', {}));
     }
     return rows;
   }
@@ -355,8 +474,16 @@ export struct AssistantCards {
   private openBoardRow(entry: TaskTrayRow): void {
     if (!this.boardOpen || this.trayScope()!==this.trayOwner) return;
     const actual=this.boardRows.find((value:TaskTrayRow) => value.key()===entry.key()), row=actual?.resource;
-    if (!row || !actual) return;
-    if (actual.kind==='todo' && actual.status==='failed' && this.openFailedTask(row,true)) return;
+    if (!actual) return;
+    if (actual.kind==='todo' && actual.status==='failed') {
+      const sup = this.supersededInfoForTodo(actual.data, actual.id);
+      if (sup?.todoId) {
+        this.openCoveringTodoTarget(sup.todoId, sup.todoTitle || '');
+        return;
+      }
+      if (row && this.openFailedTask(row,true)) return;
+    }
+    if (!row) return;
     this.boardOpen=false;
     if (row.kind==='session') this.onOpenSession(row); else this.onOpenTodo(row);
   }
@@ -425,6 +552,9 @@ export struct AssistantCards {
       return empty;
     }
     let model = entry.kind === 'todo' ? todoAskNeedsYouTime(entry.data) : undefined;
+    if (model && entry.kind === 'todo' && this.blockedChoiceFor(entry.data)) {
+      model = { since: model.since, asked: model.asked, deadline: undefined, holds: true };
+    }
     if (!model && entry.kind === 'question') {
       const card = this.requests.cards.find((c: AgentDecisionCard) => c.request.id === entry.id);
       if (card) model = interactionNeedsYouTime(Wire.parse(card.request.raw));
@@ -451,10 +581,463 @@ export struct AssistantCards {
     return !done && Wire.text(delivery, 'unblock') === 'user' && ['pr', 'merged', 'off'].includes(Wire.text(delivery, 'state'));
   }
 
+  private startFailureStrings(): StartFailureLineStrings {
+    return {
+      connectionLost: tr('w42b2_fail_cause_connection_lost'),
+      offline: tr('w42b2_fail_cause_offline'),
+      timedOut: tr('w42b2_fail_cause_timed_out'),
+      notAllowed: tr('w42b2_fail_cause_not_allowed'),
+      needsUpdate: tr('w42b2_fail_cause_needs_update'),
+      didnTStart: tr('w42b2_plan_unstarted_failed'),
+      didnTStartReason: tr('w42b2_plan_failed_reason'),
+      didnTStartDetails: tr('w42b2_plan_failed_details')
+    };
+  }
+
+  private supersededCopyStrings(): SupersededCopyStrings {
+    return {
+      coveredByTitle: tr('w42b2_covered_by_title'),
+      coveredByOther: tr('w42b2_covered_by_other')
+    };
+  }
+
+  private rowStepsCountLabels(): RowStepsCountLabels {
+    return {
+      stepFormat: tr('w42b2_row_step_count'),
+      subtasksFormat: tr('w42b2_row_subtask_count')
+    };
+  }
+
+  private allFeedTodos(): Record<string, Object>[] {
+    return this.feed.directoryTodos.length > 0 ? this.feed.directoryTodos : this.feed.todos;
+  }
+
+  private blockedChoiceFor(todo: Record<string, Object>): string {
+    const ask = Wire.object(todo, 'ask');
+    const askedAt = Wire.text(ask, 'asked_at');
+    const key = this.feed.decisionRoundKey(Wire.text(todo, 'id'), askedAt);
+    const blocker = this.feed.decisionBlocker(key);
+    const rawChoice = blockedDecisionChoice(ask, blocker, askedAt);
+    if (!rawChoice) return '';
+    return this.todoFixedResponses(todo).includes(rawChoice)
+      ? this.fixedResponseLabel(rawChoice)
+      : rawChoice;
+  }
+
+  private runningFoldedResult(): FoldRunningTaskResult {
+    const progressIds: string[] = [];
+    const byId = new Map<string, Record<string, Object>>();
+    const allTodos = this.allFeedTodos();
+    for (let i = 0; i < allTodos.length; i++) {
+      const td = allTodos[i];
+      const tid = Wire.text(td, 'id');
+      if (tid) byId.set(tid, td);
+    }
+    for (let i = 0; i < this.trayRows.length; i++) {
+      const r = this.trayRows[i];
+      if (r.bucket === 'progress' && r.kind === 'todo' && r.id) {
+        progressIds.push(r.id);
+        if (!byId.has(r.id)) byId.set(r.id, r.data);
+      }
+    }
+    return foldRunningTaskIds(progressIds, (id: string) => {
+      const row = byId.get(id);
+      return row ? Wire.text(row, 'part_of') : undefined;
+    });
+  }
+
+  private visibleTrayRows(bucket: string): TaskTrayRow[] {
+    const filtered = this.trayRows.filter((row: TaskTrayRow) => row.bucket === bucket);
+    if (bucket !== 'progress' || filtered.length <= 1) return filtered;
+    const folded = this.runningFoldedResult();
+    return filtered.filter((row: TaskTrayRow) => row.kind !== 'todo' || folded.visibleRootIds.has(row.id));
+  }
+
+  private rowStepsStatusOf(todoObj: Object): string {
+    const td = todoObj as Record<string, Object>;
+    if (Wire.text(td, 'start_error')) return 'failed';
+    if (Wire.text(td, 'done_at') || Wire.bool(td, 'done')) return 'done';
+    const agents = Wire.rows(td, 'agents').filter((a: Record<string, Object>) =>
+      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+    );
+    for (let i = 0; i < agents.length; i++) {
+      const a = agents[i];
+      const m = Wire.text(a, 'machine_id');
+      const sid = Wire.text(a, 'session_id');
+      const sess = this.model.sessions.find((s: ResourceRow) =>
+        s.manager === this.feed.owner &&
+        (!s.group || s.group === this.model.profile.id) &&
+        s.machine === m && (s.session || s.id) === sid
+      );
+      if (!sess || Wire.text(a, 'start_error')) continue;
+      if (sess.state === 'needs_you') return 'needs_you';
+      if (sess.state === 'working') return 'working';
+      if (sess.state === 'waiting') return 'waiting';
+      if (sess.state === 'unread') return 'unread';
+    }
+    return 'not_started';
+  }
+
+  private leadSessionDataForTodo(todo: Record<string, Object>): Record<string, Object> | undefined {
+    const agents = Wire.rows(todo, 'agents').filter((a: Record<string, Object>) =>
+      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+    );
+    for (let i = 0; i < agents.length; i++) {
+      const a = agents[i];
+      const m = Wire.text(a, 'machine_id');
+      const sid = Wire.text(a, 'session_id');
+      const sess = this.model.sessions.find((s: ResourceRow) =>
+        s.manager === this.feed.owner &&
+        (!s.group || s.group === this.model.profile.id) &&
+        s.machine === m && (s.session || s.id) === sid
+      );
+      if (sess) return sess.data();
+    }
+    return undefined;
+  }
+
+  private rowStepsFor(entry: TaskTrayRow): RowStepsModel | undefined {
+    if (entry.kind !== 'todo' || entry.bucket !== 'progress') return undefined;
+    return buildTodoRowSteps({
+      todo: entry.data,
+      todos: this.allFeedTodos(),
+      leadSession: this.leadSessionDataForTodo(entry.data),
+      statusOf: (td: Object): string => this.rowStepsStatusOf(td),
+      usageLimit: entry.status === 'usage_limit',
+      labels: this.rowStepsCountLabels()
+    });
+  }
+
+  private checklistStatusWord(status: RowStepsChecklistStatus): string {
+    switch (status) {
+      case 'done': return tr('w42b2_step_done');
+      case 'in_progress': return tr('w42b2_step_in_progress');
+      case 'skipped': return tr('w42b2_step_skipped');
+      case 'failed': return tr('w42b2_step_failed');
+      default: return tr('w42b2_step_pending');
+    }
+  }
+
+  private subtaskStateLabel(state: string): string {
+    if (state === 'needs_you') return tr('needs_you');
+    if (state === 'failed') return tr('failed');
+    if (state === 'done') return tr('done');
+    if (state === 'interrupted' || state === 'usage_limit') return this.stateLabel(state);
+    if (state === 'unread') return tr('todo_state_checking');
+    if (state === 'waiting') return tr('todo_state_working');
+    if (state === 'working') return tr('todo_state_working');
+    if (state === 'not_started' || state === 'followup') return tr('w42b2_step_pending');
+    return this.rowState(new TaskTrayRow('todo', '', 'progress', state, '', '', {}));
+  }
+
+  private openSubtaskById(subtaskId: string): void {
+    const cleanId = (subtaskId || '').trim();
+    if (!cleanId) return;
+    const row = this.feed.openCoveringTodo(cleanId) || this.feed.openTodo(cleanId);
+    if (row) {
+      this.trayOpen = false;
+      this.onOpenTodo(row);
+    }
+  }
+
+  private supersededTargetsMap(): Map<string, SupersededTarget> {
+    const todos = this.allFeedTodos();
+    if (!todos.length) {
+      this.cachedSupersededTodos = todos;
+      this.cachedSupersededViews = this.feed.views;
+      this.cachedSupersededMap = new Map<string, SupersededTarget>();
+      return this.cachedSupersededMap;
+    }
+    const now = Date.now();
+    if (
+      this.cachedSupersededTodos === todos &&
+      this.cachedSupersededViews === this.feed.views &&
+      Math.abs(now - this.cachedSupersededAt) < 1000
+    ) {
+      return this.cachedSupersededMap;
+    }
+    this.cachedSupersededTodos = todos;
+    this.cachedSupersededViews = this.feed.views;
+    this.cachedSupersededAt = now;
+    this.cachedSupersededMap = findSupersededFailedStartTargets(todos, this.feed.views, now);
+    return this.cachedSupersededMap;
+  }
+
+  private supersededInfoForTodo(todo: Record<string, Object>, todoId: string): SupersededInfo | undefined {
+    const view = todoId ? this.feed.views[todoId] : undefined;
+    const targets = this.supersededTargetsMap();
+    const target = todoId ? (targets.get(todoId) || null) : null;
+    const allTodos = this.allFeedTodos();
+    return resolveSupersededSummary({
+      view: view || null,
+      superseded: Boolean(target),
+      target,
+      titleOf: (id: string): string | undefined => {
+        const hit = allTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === id);
+        return hit ? Wire.text(hit, 'title') : undefined;
+      },
+      copy: this.supersededCopyStrings()
+    });
+  }
+
+  private settledPlanSummary(item: Record<string, Object>): PlanSettledSummary {
+    const planObj = this.plan(item);
+    const taskCount = this.planTasks(item).length;
+    const startedFormat = taskCount === 1 ? tr('assistant_feed_plan_started') + ' · 1' : tr('assistant_feed_plan_started') + ' · {count}';
+    return summarizeSettledPlan({
+      plan: planObj,
+      todos: this.allFeedTodos(),
+      views: this.feed.views,
+      copy: {
+        startedTasksFormat: startedFormat,
+        coveredCountFormat: tr('w42b2_plan_covered_count'),
+        coveredByTitle: tr('w42b2_covered_by_title'),
+        coveredByOther: tr('w42b2_covered_by_other'),
+        skippedText: tr('w42b2_plan_skipped')
+      }
+    });
+  }
+
+  private openCoveringTodoTarget(todoId: string = '', todoTitle: string = '', todoUrl: string = ''): void {
+    const cleanId = (todoId || parseTodoUrlId(todoUrl)).trim();
+    if (cleanId) {
+      const row = this.feed.openCoveringTodo(cleanId, todoTitle);
+      if (row) {
+        this.trayOpen = false;
+        this.boardOpen = false;
+        this.onOpenTodo(row);
+        return;
+      }
+    }
+    if (todoUrl) {
+      this.onLink(todoUrl);
+    }
+  }
+
+  private decisionMachineId(todo: Record<string, Object>): string {
+    const ask = Wire.object(todo, 'ask');
+    const from = Wire.object(ask, 'from');
+    const fromMid = Wire.text(from, 'machine_id') || Wire.text(from, 'machine');
+    if (fromMid) return fromMid;
+    const agents = Wire.rows(todo, 'agents');
+    for (let i = 0; i < agents.length; i++) {
+      const m = Wire.text(agents[i], 'machine_id');
+      if (m) return m;
+    }
+    return this.model.selected.machine || '';
+  }
+
+  private releaseDecisionImages(): void {
+    const entries = Object.values(this.decisionImagePixels);
+    for (let i = 0; i < entries.length; i++) {
+      try { entries[i].release(); } catch (_) {}
+    }
+    this.decisionImagePixels = {};
+    this.decisionImageOrder = [];
+    this.decisionImageFailed = {};
+    this.decisionImageAttempt = {};
+    this.loadingDecisionImageKeys.clear();
+    this.enlargedImageKey = '';
+    this.enlargedImageUrl = '';
+    this.enlargedImageOpen = false;
+  }
+
+  private markDecisionImageFailed(cacheKey: string, scope: string): void {
+    if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+    const failNext: Record<string, boolean> = {};
+    Object.keys(this.decisionImageFailed).forEach((k: string) => { failNext[k] = this.decisionImageFailed[k]; });
+    failNext[cacheKey] = true;
+    this.decisionImageFailed = failNext;
+  }
+
+  private async decodeDecisionImageBytes(cacheKey: string, bytes: ArrayBuffer, scope: string): Promise<void> {
+    if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+    if (!bytes || bytes.byteLength === 0) {
+      this.markDecisionImageFailed(cacheKey, scope);
+      return;
+    }
+    const source = image.createImageSource(bytes);
+    let pixels: image.PixelMap | undefined = undefined;
+    try {
+      const info = await source.getImageInfo();
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+      const w = info.size.width;
+      const h = info.size.height;
+      if (!(w > 0 && h > 0) || w * h > 40000000) throw new Error('preview_unavailable');
+      const factor = Math.min(1, 2048 / Math.max(w, h));
+      pixels = await source.createPixelMap({
+        desiredSize: { width: Math.max(1, Math.round(w * factor)), height: Math.max(1, Math.round(h * factor)) }
+      });
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+        try { pixels.release(); } catch (_) {}
+        pixels = undefined;
+        return;
+      }
+      const nextOrder = this.decisionImageOrder.filter((k: string) => k !== cacheKey);
+      nextOrder.push(cacheKey);
+      const evictedKeys = new Set<string>();
+      while (nextOrder.length > 24) {
+        const evictIdx = nextOrder.findIndex((k: string) => k !== cacheKey && k !== this.enlargedImageKey);
+        if (evictIdx < 0) break;
+        evictedKeys.add(nextOrder.splice(evictIdx, 1)[0]);
+      }
+      const next: Record<string, image.PixelMap> = {};
+      const evicted: image.PixelMap[] = [];
+      const prev = this.decisionImagePixels[cacheKey];
+      Object.keys(this.decisionImagePixels).forEach((k: string) => {
+        if (k === cacheKey) return;
+        if (evictedKeys.has(k)) {
+          evicted.push(this.decisionImagePixels[k]);
+        } else {
+          next[k] = this.decisionImagePixels[k];
+        }
+      });
+      next[cacheKey] = pixels;
+      pixels = undefined;
+      this.decisionImageOrder = nextOrder;
+      this.decisionImagePixels = next;
+      if (prev) {
+        try { prev.release(); } catch (_) {}
+      }
+      for (let i = 0; i < evicted.length; i++) {
+        try { evicted[i].release(); } catch (_) {}
+      }
+      if (this.decisionImageFailed[cacheKey]) {
+        const cleanFail: Record<string, boolean> = {};
+        Object.keys(this.decisionImageFailed).forEach((k: string) => {
+          if (k !== cacheKey) cleanFail[k] = this.decisionImageFailed[k];
+        });
+        this.decisionImageFailed = cleanFail;
+      }
+    } catch (_) {
+      if (pixels) {
+        try { pixels.release(); } catch (_) {}
+        pixels = undefined;
+      }
+      this.markDecisionImageFailed(cacheKey, scope);
+    } finally {
+      try { await source.release(); } catch (_) {}
+    }
+  }
+
+  private ensureVisualShotLoaded(todoId: string, shot: VisualEvidenceScreenshot): void {
+    if (!shot.imageUrl || this.decisionImagesUnmounted) return;
+    const attempt = this.decisionImageAttempt['vs:' + todoId + ':' + shot.imageUrl] || 0;
+    const cacheKey = 'vs:' + todoId + ':' + shot.imageUrl + '#' + String(attempt);
+    if (this.decisionImagePixels[cacheKey] || this.decisionImageFailed[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
+    this.loadingDecisionImageKeys.add(cacheKey);
+    const scope = this.trayScope();
+    void this.feed.fetchDecisionVisualImageBytes(todoId, shot.imageUrl).then(async (bytes: ArrayBuffer | undefined) => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+      if (bytes) {
+        await this.decodeDecisionImageBytes(cacheKey, bytes, scope);
+      } else {
+        this.markDecisionImageFailed(cacheKey, scope);
+      }
+    }).catch(() => {
+      this.markDecisionImageFailed(cacheKey, scope);
+    }).finally(() => {
+      this.loadingDecisionImageKeys.delete(cacheKey);
+    });
+  }
+
+  private ensureInlineImageLoaded(todoId: string, machineId: string, filePath: string): void {
+    if (!machineId || !filePath || this.decisionImagesUnmounted) return;
+    const attemptKey = 'in:' + todoId + ':' + machineId + ':' + filePath;
+    const attempt = this.decisionImageAttempt[attemptKey] || 0;
+    const cacheKey = attemptKey + '#' + String(attempt);
+    if (this.decisionImagePixels[cacheKey] || this.decisionImageFailed[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
+    this.loadingDecisionImageKeys.add(cacheKey);
+    const scope = this.trayScope();
+    void this.feed.fetchDecisionMachineImageBytes(machineId, filePath).then(async (bytes: ArrayBuffer | undefined) => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+      if (bytes) {
+        await this.decodeDecisionImageBytes(cacheKey, bytes, scope);
+      } else {
+        this.markDecisionImageFailed(cacheKey, scope);
+      }
+    }).catch(() => {
+      this.markDecisionImageFailed(cacheKey, scope);
+    }).finally(() => {
+      this.loadingDecisionImageKeys.delete(cacheKey);
+    });
+  }
+
+  private prefetchDecisionImages(todo: Record<string, Object>): void {
+    const todoId = Wire.text(todo, 'id');
+    if (!todoId || !this.active || this.decisionImagesUnmounted) return;
+    const shots = this.visualScreenshotsFor(todoId, todo);
+    for (let i = 0; i < shots.length; i++) {
+      if (shots[i].hasFetchableImage && shots[i].imageUrl) {
+        this.ensureVisualShotLoaded(todoId, shots[i]);
+      }
+    }
+    const mid = this.decisionMachineId(todo);
+    if (mid) {
+      const paths = this.decisionInlineImagePaths(todo);
+      for (let i = 0; i < paths.length; i++) {
+        this.ensureInlineImageLoaded(todoId, mid, paths[i]);
+      }
+    }
+  }
+
+  @Monitor('trayOpen', 'expandedEntry', 'feed.todos', 'feed.directoryTodos', 'active')
+  syncExpandedTodoImages(): void {
+    if (!this.active || !this.trayOpen || !this.expandedEntry.startsWith('todo:') || this.decisionImagesUnmounted) return;
+    const row = this.trayRows.find((r: TaskTrayRow) => r.key() === this.expandedEntry && r.kind === 'todo');
+    if (row) {
+      this.prefetchDecisionImages(row.data);
+    }
+  }
+
+  private retryDecisionImage(baseKey: string): void {
+    const prevAttempt = this.decisionImageAttempt[baseKey] || 0;
+    const prevCacheKey = baseKey + '#' + String(prevAttempt);
+    this.loadingDecisionImageKeys.delete(prevCacheKey);
+    const prevPixel = this.decisionImagePixels[prevCacheKey];
+    if (prevPixel) {
+      const nextPixels: Record<string, image.PixelMap> = {};
+      Object.keys(this.decisionImagePixels).forEach((k: string) => {
+        if (k !== prevCacheKey) nextPixels[k] = this.decisionImagePixels[k];
+      });
+      this.decisionImagePixels = nextPixels;
+      this.decisionImageOrder = this.decisionImageOrder.filter((k: string) => k !== prevCacheKey);
+      if (this.enlargedImageKey === prevCacheKey) this.enlargedImageKey = '';
+      try { prevPixel.release(); } catch (_) {}
+    }
+    if (this.decisionImageFailed[prevCacheKey]) {
+      const cleanFail: Record<string, boolean> = {};
+      Object.keys(this.decisionImageFailed).forEach((k: string) => {
+        if (k !== prevCacheKey) cleanFail[k] = this.decisionImageFailed[k];
+      });
+      this.decisionImageFailed = cleanFail;
+    }
+    const next: Record<string, number> = {};
+    Object.keys(this.decisionImageAttempt).forEach((k: string) => { next[k] = this.decisionImageAttempt[k]; });
+    next[baseKey] = prevAttempt + 1;
+    this.decisionImageAttempt = next;
+  }
+
+  private openEnlargedDecisionImage(title: string, caption: string, cacheKey: string, url: string = ''): void {
+    const hasPixel = Boolean(cacheKey && this.decisionImagePixels[cacheKey]);
+    if (!hasPixel && !url) return;
+    Haptics.selection();
+    this.enlargedImageTitle = title;
+    this.enlargedImageCaption = caption;
+    this.enlargedImageKey = hasPixel ? cacheKey : '';
+    this.enlargedImageUrl = url;
+    this.enlargedImageOpen = true;
+  }
+
   private todoDecisionHeadline(todo: Record<string, Object>): string {
     const ask = Wire.object(todo, 'ask');
-    if (Wire.text(ask, 'delivery') === 'blocked' && Wire.text(ask, 'chosen')) {
-      return tr('card_action_recorded_refused');
+    const kept = this.blockedChoiceFor(todo);
+    if (kept) {
+      return tr('w42b2_ask_blocked_kept').replace('{option}', kept);
+    }
+    const key = this.feed.decisionRoundKey(Wire.text(todo, 'id'), Wire.text(ask, 'asked_at'));
+    if (this.feed.decisionBlocker(key)?.recorded) {
+      return tr('w42b2_recorded_refused_short');
     }
     return Wire.text(ask, 'headline') || Wire.text(ask, 'verdict') || Wire.text(ask, 'question');
   }
@@ -501,6 +1084,9 @@ export struct AssistantCards {
     const sameRoundDismissed = !!dismissalId && (!askedAt || reviewAt === askedAt);
     const isVerify = this.todoIsUserCheck(todo);
     const hasAsk = !!Wire.text(ask, 'asked_at') || !!Wire.text(ask, 'verdict') || opts.length > 0;
+    const roundKey = this.feed.decisionRoundKey(Wire.text(todo, 'id'), askedAt);
+    const blocker = this.feed.decisionBlocker(roundKey);
+    const blockerSameRound = Boolean(blocker?.recorded && (!blocker.round || !askedAt || blocker.round === askedAt));
     return resolveDecisionCardActions({
       card: ask['card'],
       inTray,
@@ -515,7 +1101,9 @@ export struct AssistantCards {
       done: !!Wire.text(todo, 'done_at') || Wire.bool(todo, 'done'),
       canApprove: this.model.canApprove(),
       delivery: Wire.text(ask, 'delivery'),
-      chosen: Wire.text(ask, 'chosen')
+      chosen: Wire.text(ask, 'chosen'),
+      blockerRecorded: blockerSameRound,
+      blockerChoice: blocker?.choice || ''
     });
   }
 
@@ -557,7 +1145,8 @@ export struct AssistantCards {
   }
 
   private isTrayRowExpandableInPlace(entry: TaskTrayRow): boolean {
-    return (entry.bucket === 'needs' && entry.kind === 'todo' && entry.status !== 'failed') ||
+    return ((entry.bucket === 'needs' || entry.bucket === 'verify') && entry.kind === 'todo' && entry.status !== 'failed') ||
+      (entry.bucket === 'progress' && entry.kind === 'todo' && Boolean(this.rowStepsFor(entry)?.opens)) ||
       entry.kind === 'message' ||
       entry.kind === 'plan';
   }
@@ -567,7 +1156,7 @@ export struct AssistantCards {
     const ask = Wire.object(todo, 'ask');
     const opts = this.todoDecisionOptions(todo);
     const fixed = this.todoFixedResponses(todo);
-    const blocked = resolveBlockedDecisionRound(Wire.text(ask, 'delivery'), Wire.text(ask, 'chosen')).blocked;
+    const blocked = resolveBlockedDecisionRound(Wire.text(ask, 'delivery'), Wire.text(ask, 'chosen')).blocked || Boolean(this.blockedChoiceFor(todo));
     return opts.length > 0 ||
       Wire.text(ask, 'outcome') === 'decide' ||
       fixed.length > 0 ||
@@ -670,12 +1259,23 @@ export struct AssistantCards {
   }
 
   private rowNote(entry: TaskTrayRow): string {
-    if (entry.kind === 'todo' && this.todoIsHeldDelivery(entry.data) && entry.note) {
-      return entry.note;
-    }
     if (entry.kind === 'todo') {
+      const superseded = this.supersededInfoForTodo(entry.data, entry.id);
+      if (superseded) return superseded.text;
+      if (entry.status === 'failed') {
+        const rawErr = Wire.text(entry.data, 'start_error') || entry.note;
+        return startFailureRowLine(rawErr, this.startFailureStrings());
+      }
+      if (this.todoIsHeldDelivery(entry.data) && entry.note) {
+        return entry.note;
+      }
       const headline = this.todoDecisionHeadline(entry.data);
       if (headline) return headline;
+      if (entry.bucket === 'progress') {
+        const detail = entry.waitingForOwner ? tr('tray_waiting_answer') : entry.note;
+        const stepsLine = formatRowStepsLine(this.rowStepsFor(entry), detail);
+        if (stepsLine) return stepsLine;
+      }
     }
     return entry.waitingForOwner ? tr('tray_waiting_answer') : entry.note;
   }
@@ -684,7 +1284,10 @@ export struct AssistantCards {
     return state+(entry.agentCount>1 ? ' · '+tr('project_agent_count').replace('{count}',String(entry.agentCount)) : '');
   }
   private trayHeight(): number {
-    const cap = this.expandedEntry || this.trayBucket === 'summary' ? 380 : 280;
+    const ratioCap = this.dockRoom > 0 ? Math.round(this.dockRoom * 0.7) : 520;
+    const cap = this.expandedEntry || this.trayBucket === 'summary'
+      ? Math.max(380, Math.min(620, ratioCap))
+      : Math.max(280, Math.min(460, Math.round((this.dockRoom || 520) * 0.55)));
     const actions = this.pinnedTrayPlan ? this.planActionsHeight || 56 : 0;
     const available = Math.max(actions ? 0 : 48,this.dockRoom-this.composerHeight-this.actionBarHeight-70-actions);
     return Math.min(cap,available,this.trayContentHeight || 54);
@@ -729,14 +1332,25 @@ export struct AssistantCards {
     if (!this.active || !this.trayOpen || this.trayScope()!==this.trayOwner) return;
     const actual=this.trayRows.find((r:TaskTrayRow) => r.key()===entry.key());
     if (!actual) return;
-    if (actual.kind==='todo' && actual.status==='failed' && actual.resource && this.openFailedTask(actual.resource,false)) return;
-    if (actual.kind==='message' || actual.kind==='plan' || (actual.kind === 'todo' && actual.bucket === 'needs')) {
+    if (actual.kind==='todo' && actual.status==='failed') {
+      const sup = this.supersededInfoForTodo(actual.data, actual.id);
+      if (sup?.todoId) {
+        this.openCoveringTodoTarget(sup.todoId, sup.todoTitle || '');
+        return;
+      }
+      if (actual.resource && this.openFailedTask(actual.resource,false)) return;
+    }
+    if (actual.kind==='message' || actual.kind==='plan' ||
+      (actual.kind === 'todo' && (actual.bucket === 'needs' || actual.bucket === 'verify')) ||
+      (actual.kind === 'todo' && actual.bucket === 'progress' && Boolean(this.rowStepsFor(actual)?.opens))) {
       this.expandedEntry=this.expandedEntry===actual.key() ? '' : actual.key();
       this.markDoneArmedId = '';
       this.planScrollKey=this.expandedEntry && actual.kind==='plan' ? actual.key() : '';
       if (this.expandedEntry && actual.kind==='plan') {
         const id=this.planId(actual.data);
         if (!this.feed.planIsFresh(id) && !this.feed.planLoading(id)) this.feed.refreshPlan(id);
+      } else if (this.expandedEntry && actual.kind === 'todo') {
+        this.prefetchDecisionImages(actual.data);
       }
       return;
     }
@@ -748,14 +1362,28 @@ export struct AssistantCards {
     if (actual.resource && actual.kind==='todo') this.onOpenTodo(actual.resource);
     if (actual.resource && actual.kind==='agent') this.onOpenSession(actual.resource);
   }
-  private trayLabel(bucket: string): string { return tr(bucket === 'needs' ? 'chat_tray_needs' : bucket === 'done' ? 'done' : 'chat_tray_progress'); }
-  private trayColor(bucket: string): ResourceColor { return bucket === 'needs' ? Colors.needs : bucket === 'done' ? Colors.positive : Colors.working; }
+  private trayLabel(bucket: string): string {
+    if (bucket === 'needs') return tr('chat_tray_needs');
+    if (bucket === 'verify') return tr('chat_tray_verify');
+    if (bucket === 'parked') return tr('chat_tray_parked');
+    if (bucket === 'review') return tr('chat_tray_review');
+    if (bucket === 'done') return tr('done');
+    return tr('chat_tray_progress');
+  }
+  private trayColor(bucket: string): ResourceColor {
+    if (bucket === 'needs') return Colors.needs;
+    if (bucket === 'verify') return Colors.link;
+    if (bucket === 'review') return Colors.ai;
+    if (bucket === 'parked') return Colors.secondary;
+    if (bucket === 'done') return Colors.positive;
+    return Colors.working;
+  }
 
   private acceptAllCandidates(): AcceptVerificationItem[] {
     if (!this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
     const candidates: VerificationCandidate[] = [];
     for (const row of this.trayRows) {
-      if (row.bucket !== 'needs' || row.kind !== 'todo') continue;
+      if ((row.bucket !== 'needs' && row.bucket !== 'verify') || row.kind !== 'todo') continue;
       const agents = Wire.rows(row.data, 'agents').filter((a: Record<string, Object>) =>
         !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
       );
@@ -843,6 +1471,7 @@ export struct AssistantCards {
   @Local private needsTimeNow: number = Date.now();
   private needsTickTimer: number = -1;
   aboutToAppear(): void {
+    this.decisionImagesUnmounted = false;
     this.updateReceiptView();
     this.syncRequests();
     this.needsTimeNow = Date.now();
@@ -850,7 +1479,9 @@ export struct AssistantCards {
   }
   aboutToDisappear():void {
     if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; }
+    this.decisionImagesUnmounted = true;
     this.setWaveTrayInputFocus(false);
+    this.releaseDecisionImages();
     this.hideFailure(); if (this.dockOnly) this.onDockVisibility(false); this.offRequests?.(); this.offRequests=undefined; this.requests.clear(); this.subscribedOwner=''; this.requestModel=undefined;
   }
   @Monitor('item', 'feed.items', 'feed.todos', 'feed.todosReady', 'feed.todoError', 'feed.busyKeys', 'feed.uncertainKeys', 'model.sessions', 'model.machines', 'model.unresolvedWrites', 'model.selected', 'model.profile', 'model.pendingDecisions', 'model.decision', 'model.connected')
@@ -1025,7 +1656,13 @@ export struct AssistantCards {
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium).fontColor(Colors.ai).width('100%')
-          Text(this.planSummaryTitle(item))
+          Text(
+            this.planState(item) === 'started' &&
+              this.settledPlanSummary(item).dispatchedCount === 0 &&
+              this.settledPlanSummary(item).coveredTasks.length > 0
+              ? this.settledPlanSummary(item).headerText
+              : this.planSummaryTitle(item)
+          )
             .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('cardTitle'))
             .maxFontScale(Tokens.typeMaxScale('cardTitle'))
@@ -1090,6 +1727,9 @@ export struct AssistantCards {
         ForEach(this.planTasks(item), (task: Record<string, Object>, index: number) => {
           this.plannedTask(task, index)
         }, (task: Record<string, Object>, index: number) => this.planTaskKey(task, index))
+        if (this.planState(item) === 'started') {
+          this.planSettledSection(item)
+        }
         if (this.planState(item) === 'open') {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('assistant_feed_remember') }),
             operateItemV2: new OperateItemV2({ checkbox: new OperateCheckV2({ isCheck: this.feed.rememberPlan(this.planId(item)),
@@ -1263,12 +1903,154 @@ export struct AssistantCards {
       if (Wire.text(task, 'prompt') && (this.taskGoal(task) || this.taskOutOfBounds(task).length || this.taskDoneWhen(task).length || this.taskBriefSource(task).length))
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       if (Wire.text(task, 'prompt')) MarkdownText({ text: Wire.text(task, 'prompt'), onLink: (address: string) => this.onLink(address) })
-      if (Wire.text(task, 'error')) Text(Wire.text(task, 'error'))
+      this.plannedTaskStatusSection(this.plannedTaskSettledNotice(task), task, index)
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.gap, bottom: Tokens.gap })
+  }
+
+  @Builder plannedTaskStatusSection(notice: UnstartedHandoffMeta, task: Record<string, Object>, index: number) {
+    if (notice.kind === 'covered') {
+      Row({ space: Tokens.spaceS }) {
+        Text(notice.text)
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .layoutWeight(1)
+        if (this.plannedTaskCoveredTargetId(task) || Wire.text(Wire.object(task, 'covered_by'), 'todo_url')) {
+          Button(tr('w42b2_plan_view_task'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .constraintSize({ minHeight: Tokens.touch })
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.link)
+            .onClick(() => {
+              const cov = Wire.object(task, 'covered_by');
+              this.openCoveringTodoTarget(
+                this.plannedTaskCoveredTargetId(task),
+                Wire.text(cov, 'todo_title'),
+                Wire.text(cov, 'todo_url')
+              );
+            })
+            .id('assistant.plan.task.view_covering.' + String(index))
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+    } else if (notice.kind === 'closed_early' || notice.kind === 'gone' || notice.kind === 'placement_wait') {
+      Text(
+        notice.kind === 'closed_early'
+          ? tr('activity_closed')
+          : notice.kind === 'gone'
+            ? tr('activity_task_gone')
+            : notice.text
+      )
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary'))
         .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('app.color.persona_danger'))
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.gap, bottom: Tokens.gap })
+        .fontColor(Colors.secondary)
+        .width('100%')
+        .id('assistant.plan.task.settled.' + String(index))
+    } else if (notice.kind === 'failed' || Wire.text(task, 'error')) {
+      Text(
+        notice.kind === 'failed' && notice.text
+          ? notice.text
+          : startFailureCardLine(
+              Wire.text(task, 'error'),
+              Boolean(Wire.text(task, 'todo_id')),
+              this.startFailureStrings()
+            )
+      )
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.danger)
+        .width('100%')
+        .id('assistant.plan.task.failure.' + String(index))
+    }
+  }
+
+  private plannedTaskCoveredTargetId(task: Record<string, Object>): string {
+    const cov = Wire.object(task, 'covered_by');
+    const covId = Wire.text(cov, 'todo_id') || parseTodoUrlId(Wire.text(cov, 'todo_url'));
+    if (covId) return covId;
+    const tid = Wire.text(task, 'todo_id');
+    if (!tid) return '';
+    const sup = this.supersededInfoForTodo({}, tid);
+    return sup?.todoId || '';
+  }
+
+  private plannedTaskSettledNotice(task: Record<string, Object>): UnstartedHandoffMeta {
+    const tid = Wire.text(task, 'todo_id');
+    const allTodos = this.allFeedTodos();
+    const todo = tid ? allTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === tid) : undefined;
+    const targets = this.supersededTargetsMap();
+    return resolvePlanUnstartedMeta({
+      task,
+      todo: todo || null,
+      view: (tid && this.feed.views[tid]) ? this.feed.views[tid] : null,
+      supersededTarget: tid ? (targets.get(tid) || null) : null,
+      titleOf: (id: string): string | undefined => {
+        const hit = allTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === id);
+        return hit ? Wire.text(hit, 'title') : undefined;
+      },
+      hasLoadedTodos: allTodos.length > 0,
+      skippedText: tr('w42b2_plan_skipped'),
+      supersededCopy: this.supersededCopyStrings(),
+      failureStrings: this.startFailureStrings()
+    });
+  }
+
+  private settledPlanCoveredTasks(item: Record<string, Object>): PlanSettledCoveredTask[] {
+    return [...this.settledPlanSummary(item).coveredTasks];
+  }
+
+  private stepsSubtasks(steps: RowStepsModel): RowStepsSubtask[] {
+    return [...steps.subtasks];
+  }
+
+  private stepsChecklist(steps: RowStepsModel): RowStepsChecklistItem[] {
+    return [...steps.checklist];
+  }
+
+  @Builder planSettledSection(item: Record<string, Object>) {
+    Column({ space: Tokens.spaceXs }) {
+      Text(this.settledPlanSummary(item).headerText)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.secondary)
+        .width('100%')
+        .id('assistant.plan.settled.summary.' + this.planId(item))
+      ForEach(this.settledPlanCoveredTasks(item), (cov: PlanSettledCoveredTask, idx: number) => {
+        Row({ space: Tokens.spaceS }) {
+          Column({ space: 2 }) {
+            if (cov.taskTitle) {
+              Text(cov.taskTitle)
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.ink)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            Text(cov.text)
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          if (cov.todoId || cov.todoUrl) {
+            Button(tr('w42b2_plan_view_task'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.touch })
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.link)
+              .onClick(() => this.openCoveringTodoTarget(cov.todoId || '', cov.todoTitle || '', cov.todoUrl || ''))
+              .id('assistant.plan.settled.view.' + this.planId(item) + '.' + String(idx))
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
+      }, (cov: PlanSettledCoveredTask, idx: number) => String(idx) + ':' + cov.taskTitle + ':' + cov.text)
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   private sessionProgress(todoId: string, agent: Record<string, Object>): string {
@@ -1327,13 +2109,14 @@ export struct AssistantCards {
                   Wire.text(todo, 'id'),
                   Wire.text(ask, 'asked_at'),
                   '',
-                  actions.isBlockedRound
+                  actions.isBlockedRound || Boolean(this.blockedChoiceFor(todo))
                 );
               })
           }
         }
       }
-      if (!actions.isBlockedRound && (actions.askInMain || this.todoFixedResponses(todo).length > 0 || this.todoDecisionOptions(todo).length > 2)) {
+      if (!actions.isBlockedRound && !this.blockedChoiceFor(todo) &&
+        (actions.askInMain || this.todoFixedResponses(todo).length > 0)) {
         MenuItemGroup({ header: tr('card_action_answer_another_way') }) {
           if (actions.askInMain) {
             MenuItem({ content: tr('card_action_ask_in_main') })
@@ -1346,23 +2129,511 @@ export struct AssistantCards {
                   Wire.text(todo, 'id'),
                   Wire.text(Wire.object(todo, 'ask'), 'asked_at'),
                   '',
-                  code
+                  code,
+                  this.fixedResponseLabel(code)
                 );
               })
           }, (code: string) => code)
-          ForEach(this.todoDecisionOptions(todo).slice(2), (opt: Record<string, Object>, idx: number) => {
-            MenuItem({ content: Wire.text(opt, 'label') })
-              .onClick(() => {
-                void this.feed.answerTodoDecision(
-                  Wire.text(todo, 'id'),
-                  Wire.text(Wire.object(todo, 'ask'), 'asked_at'),
-                  Wire.text(opt, 'label')
-                );
-              })
-          }, (opt: Record<string, Object>, idx: number) => String(idx) + ':' + Wire.text(opt, 'label'))
         }
       }
     }
+  }
+
+  private decisionAskText(todo: Record<string, Object>): string {
+    const ask = Wire.object(todo, 'ask');
+    return Wire.text(ask, 'verdict') || Wire.text(ask, 'question') || Wire.text(ask, 'headline');
+  }
+
+  private decisionSourceText(todo: Record<string, Object>): string {
+    const ask = Wire.object(todo, 'ask');
+    const from = Wire.object(ask, 'from');
+    return Wire.text(from, 'message');
+  }
+
+  private decisionProseText(todo: Record<string, Object>, rawText: string): string {
+    return parseDecisionProse(rawText, this.decisionSourceText(todo)).text;
+  }
+
+  private decisionInlineImagePaths(todo: Record<string, Object>): string[] {
+    const ask = Wire.object(todo, 'ask');
+    const combined = [
+      this.decisionAskText(todo),
+      Wire.text(ask, 'detail'),
+      Wire.text(ask, 'background'),
+      this.decisionSourceText(todo)
+    ].filter((part: string) => part.length > 0).join('\n');
+    return parseDecisionProse(combined, this.decisionSourceText(todo)).imagePaths as string[];
+  }
+
+  private visualScreenshotsFor(todoId: string, todo: Record<string, Object>): VisualEvidenceScreenshot[] {
+    const ask = Wire.object(todo, 'ask');
+    return extractVisualEvidenceScreenshots(ask, todoId, tr('w42b2_image_label'));
+  }
+
+  private visualShotCacheKey(todoId: string, shot: VisualEvidenceScreenshot): string {
+    const attempt = this.decisionImageAttempt['vs:' + todoId + ':' + shot.imageUrl] || 0;
+    return 'vs:' + todoId + ':' + shot.imageUrl + '#' + String(attempt);
+  }
+
+  private visualShotPixel(todoId: string, shot: VisualEvidenceScreenshot): image.PixelMap | undefined {
+    return this.decisionImagePixels[this.visualShotCacheKey(todoId, shot)];
+  }
+
+  private visualShotFailed(todoId: string, shot: VisualEvidenceScreenshot): boolean {
+    if (!shot.imageUrl || shot.previewUrl) return false;
+    return Boolean(this.decisionImageFailed[this.visualShotCacheKey(todoId, shot)]);
+  }
+
+  private inlineImageCacheKey(todoId: string, machineId: string, filePath: string): string {
+    const attemptKey = 'in:' + todoId + ':' + machineId + ':' + filePath;
+    const attempt = this.decisionImageAttempt[attemptKey] || 0;
+    return attemptKey + '#' + String(attempt);
+  }
+
+  private inlineImagePixel(todoId: string, machineId: string, filePath: string): image.PixelMap | undefined {
+    return this.decisionImagePixels[this.inlineImageCacheKey(todoId, machineId, filePath)];
+  }
+
+  private inlineImageFailed(todoId: string, machineId: string, filePath: string): boolean {
+    return Boolean(this.decisionImageFailed[this.inlineImageCacheKey(todoId, machineId, filePath)]);
+  }
+
+  private blockedTerminalTarget(todo: Record<string, Object>): string[] | undefined {
+    const ask = Wire.object(todo, 'ask');
+    const key = this.feed.decisionRoundKey(Wire.text(todo, 'id'), Wire.text(ask, 'asked_at'));
+    const blocker = this.feed.decisionBlocker(key);
+    if (blocker?.mid && blocker?.sid) {
+      return [blocker.mid, blocker.sid];
+    }
+    const from = Wire.object(ask, 'from');
+    const fromMid = Wire.text(from, 'machine_id') || Wire.text(from, 'machine');
+    const fromSid = Wire.text(from, 'session_id') || Wire.text(from, 'session');
+    if (fromMid && fromSid) {
+      return [fromMid, fromSid];
+    }
+    const agents = Wire.rows(todo, 'agents');
+    for (let i = 0; i < agents.length; i++) {
+      const agent = agents[i];
+      if (Wire.text(agent, 'released_at') || Wire.text(agent, 'dismissed_at')) continue;
+      const mid = Wire.text(agent, 'machine_id');
+      const sid = Wire.text(agent, 'session_id');
+      if (mid && sid) return [mid, sid];
+    }
+    for (let i = 0; i < agents.length; i++) {
+      const mid = Wire.text(agents[i], 'machine_id');
+      const sid = Wire.text(agents[i], 'session_id');
+      if (mid && sid) return [mid, sid];
+    }
+    return undefined;
+  }
+
+  private openBlockedTerminal(todo: Record<string, Object>): void {
+    const target = this.blockedTerminalTarget(todo);
+    if (!target) return;
+    const mid = target[0];
+    const sid = target[1];
+    const listed = this.model.sessions.find((row: ResourceRow) =>
+      row.machine === mid && (row.session || row.id) === sid
+    );
+    this.trayOpen = false;
+    if (listed) {
+      this.onOpenSession(listed);
+      return;
+    }
+    const row = new ResourceRow(sid, sid, 'session');
+    row.machine = mid;
+    row.session = sid;
+    row.manager = this.feed.owner;
+    this.onOpenSession(row);
+  }
+
+  private hasBlockedTerminalTarget(todo: Record<string, Object>): boolean {
+    return Boolean(this.blockedTerminalTarget(todo));
+  }
+
+  @Builder decisionVisualEvidenceSection(todoId: string, todo: Record<string, Object>) {
+    if (this.visualScreenshotsFor(todoId, todo).length > 0) {
+      Column({ space: Tokens.spaceXs }) {
+        Text(tr('w42b2_images_section').replace('{count}', String(this.visualScreenshotsFor(todoId, todo).length)))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+          .width('100%')
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Start,
+          alignContent: FlexAlign.Center,
+          space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
+        }) {
+          ForEach(this.visualScreenshotsFor(todoId, todo), (shot: VisualEvidenceScreenshot) => {
+            Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              Column({ space: Tokens.fine }) {
+                if (this.visualShotPixel(todoId, shot)) {
+                  Image(this.visualShotPixel(todoId, shot)!)
+                    .width(152)
+                    .height(96)
+                    .objectFit(ImageFit.Contain)
+                    .borderRadius(Tokens.radiusControl)
+                    .backgroundColor(Colors.subtle)
+                } else if (shot.previewUrl) {
+                  Image(shot.previewUrl)
+                    .width(152)
+                    .height(96)
+                    .objectFit(ImageFit.Contain)
+                    .borderRadius(Tokens.radiusControl)
+                    .backgroundColor(Colors.subtle)
+                } else if (this.visualShotFailed(todoId, shot)) {
+                  Row({ space: Tokens.spaceXs }) {
+                    SymbolGlyph(IconActions.symbol('retry')).fontSize('14vp').fontColor([Colors.link])
+                    Text(tr('w42b2_image_retry'))
+                      .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.link)
+                  }
+                  .width(152)
+                  .height(96)
+                  .justifyContent(FlexAlign.Center)
+                  .backgroundColor(Colors.subtle)
+                  .borderRadius(Tokens.radiusControl)
+                } else if (shot.hasFetchableImage) {
+                  Column() {
+                    LoadingProgress().width(20).height(20).color(Colors.activity)
+                  }
+                  .width(152)
+                  .height(96)
+                  .justifyContent(FlexAlign.Center)
+                  .backgroundColor(Colors.subtle)
+                  .borderRadius(Tokens.radiusControl)
+                }
+                Text(shot.label)
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width(152)
+                if (shot.caption) {
+                  Text(shot.caption)
+                    .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.secondary)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width(152)
+                }
+              }.alignItems(HorizontalAlign.Start)
+            }
+            .padding(0)
+            .backgroundColor(Color.Transparent)
+            .constraintSize({ minHeight: Tokens.touch })
+            .accessibilityText(tr('w42b2_image_open').replace('{name}', shot.label))
+            .onClick(() => {
+              if (this.visualShotFailed(todoId, shot)) {
+                this.retryDecisionImage('vs:' + todoId + ':' + shot.imageUrl);
+                this.ensureVisualShotLoaded(todoId, shot);
+                return;
+              }
+              this.openEnlargedDecisionImage(
+                shot.label,
+                shot.caption,
+                this.visualShotCacheKey(todoId, shot),
+                shot.previewUrl
+              );
+            })
+            .id('tray.decision.visual.' + todoId + '.' + shot.id)
+          }, (shot: VisualEvidenceScreenshot) => todoId + ':' + shot.id + ':' + shot.imageUrl + ':' + shot.previewUrl)
+        }.width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .onAppear(() => this.prefetchDecisionImages(todo))
+      .id('tray.decision.visual_evidence.' + todoId)
+    }
+  }
+
+  @Builder decisionInlineImagesSection(todoId: string, todo: Record<string, Object>) {
+    if (this.decisionMachineId(todo) && this.decisionInlineImagePaths(todo).length > 0) {
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Start,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
+      }) {
+        ForEach(this.decisionInlineImagePaths(todo), (filePath: string, idx: number) => {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            if (this.inlineImagePixel(todoId, this.decisionMachineId(todo), filePath)) {
+              Image(this.inlineImagePixel(todoId, this.decisionMachineId(todo), filePath)!)
+                .constraintSize({ maxWidth: '100%', maxHeight: 160 })
+                .objectFit(ImageFit.Contain)
+                .borderRadius(Tokens.radiusControl)
+            } else if (this.inlineImageFailed(todoId, this.decisionMachineId(todo), filePath)) {
+              Row({ space: Tokens.spaceXs }) {
+                SymbolGlyph(IconActions.symbol('retry')).fontSize('14vp').fontColor([Colors.link])
+                Text(tr('w42b2_image_retry') + ' · ' + fileBaseName(filePath))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.link)
+              }
+              .padding(Tokens.spaceS)
+              .backgroundColor(Colors.subtle)
+              .borderRadius(Tokens.radiusControl)
+            } else {
+              Row({ space: Tokens.spaceXs }) {
+                LoadingProgress().width(16).height(16).color(Colors.activity)
+                Text(fileBaseName(filePath))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }
+              .padding(Tokens.spaceS)
+              .backgroundColor(Colors.subtle)
+              .borderRadius(Tokens.radiusControl)
+            }
+          }
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .constraintSize({ minHeight: Tokens.touch })
+          .accessibilityText(tr('w42b2_image_open').replace('{name}', fileBaseName(filePath)))
+          .onClick(() => {
+            const mid = this.decisionMachineId(todo);
+            if (this.inlineImageFailed(todoId, mid, filePath)) {
+              this.retryDecisionImage('in:' + todoId + ':' + mid + ':' + filePath);
+              this.ensureInlineImageLoaded(todoId, mid, filePath);
+              return;
+            }
+            this.openEnlargedDecisionImage(
+              fileBaseName(filePath),
+              '',
+              this.inlineImageCacheKey(todoId, mid, filePath),
+              ''
+            );
+          })
+          .id('tray.decision.inline_img.' + todoId + '.' + String(idx))
+        }, (filePath: string, idx: number) => String(idx) + ':' + filePath)
+      }.width('100%').onAppear(() => this.prefetchDecisionImages(todo))
+    }
+  }
+
+  @Builder trayProgressStepsBody(entry: TaskTrayRow, steps: RowStepsModel) {
+    Column({ space: Tokens.spaceXxs }) {
+      ForEach(this.stepsSubtasks(steps), (sub: RowStepsSubtask) => {
+        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Row({ space: Tokens.spaceS }) {
+            if (sub.state === 'done') {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                .fontSize('14vp')
+                .fontColor([Colors.positive])
+                .accessibilityLevel('no')
+            } else {
+              Circle()
+                .width(7)
+                .height(7)
+                .fill(sub.state === 'needs_you' ? Colors.needsMark : sub.state === 'failed' ? Colors.danger : Colors.workingMark)
+                .accessibilityLevel('no')
+            }
+            Text(sub.title)
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(sub.state === 'done' ? Colors.secondary : Colors.ink)
+              .decoration({ type: sub.state === 'done' ? TextDecorationType.LineThrough : TextDecorationType.None })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text(this.subtaskStateLabel(sub.state))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+        }
+        .width('100%')
+        .padding({ left: 22, right: 12 })
+        .backgroundColor(Color.Transparent)
+        .accessibilityText(
+          tr('w42b2_open_subtask_a11y')
+            .replace('{title}', sub.title)
+            .replace('{state}', this.subtaskStateLabel(sub.state))
+        )
+        .onClick(() => {
+          Haptics.tap();
+          this.openSubtaskById(sub.id);
+        })
+        .id('action-tray.step.' + sub.id)
+      }, (sub: RowStepsSubtask) => sub.id + ':' + sub.state + ':' + sub.title)
+
+      ForEach(this.stepsChecklist(steps), (item: RowStepsChecklistItem, idx: number) => {
+        Row({ space: Tokens.spaceS }) {
+          if (item.status === 'done') {
+            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+              .fontSize('14vp')
+              .fontColor([Colors.positive])
+              .accessibilityLevel('no')
+          } else if (item.status === 'failed') {
+            SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill'))
+              .fontSize('14vp')
+              .fontColor([Colors.danger])
+              .accessibilityLevel('no')
+          } else {
+            Circle()
+              .width(7)
+              .height(7)
+              .fill(item.status === 'in_progress' ? Colors.workingMark : Colors.tertiary)
+              .accessibilityLevel('no')
+          }
+          Text(item.text)
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(
+              item.status === 'failed'
+                ? Colors.danger
+                : item.status === 'in_progress'
+                  ? Colors.ink
+                  : Colors.secondary
+            )
+            .decoration({
+              type: (item.status === 'done' || item.status === 'skipped')
+                ? TextDecorationType.LineThrough
+                : TextDecorationType.None
+            })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          if (item.status === 'failed' || item.status === 'skipped') {
+            Text(this.checklistStatusWord(item.status))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+          }
+        }
+        .width('100%')
+        .padding({ left: 22, right: 12, top: 4, bottom: 4 })
+        .accessibilityGroup(true)
+        .accessibilityText(item.text + ' · ' + this.checklistStatusWord(item.status))
+        .id('action-tray.plan-step.' + entry.id + '.' + String(idx))
+      }, (item: RowStepsChecklistItem, idx: number) => String(idx) + ':' + item.status + ':' + item.text)
+
+      if (steps.original) {
+        Row({ space: Tokens.spaceXs }) {
+          Text(tr('w42b2_row_original'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.tertiary)
+          Text(steps.original)
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 34, right: 12, top: 4, bottom: 4 })
+        .accessibilityGroup(true)
+        .id('action-tray.original.' + entry.id)
+      }
+
+      if (entry.resource) {
+        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Row({ space: Tokens.spaceXxs }) {
+            Text(tr('card_action_open_task'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.secondary)
+            DisclosureChevron({ open: false, tint: Colors.secondary, chevronSize: '11vp' })
+          }
+        }
+        .constraintSize({ minHeight: Tokens.touch })
+        .padding({ left: 34, right: 12 })
+        .backgroundColor(Color.Transparent)
+        .accessibilityText(tr('card_action_open_task') + ' ' + entry.title)
+        .onClick(() => {
+          this.trayOpen = false;
+          this.onOpenTodo(entry.resource!);
+        })
+        .id('action-tray.open-task.' + entry.id)
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ top: 2, bottom: 8 })
+    .id('action-tray.row-steps.' + entry.id)
+  }
+
+  @Builder enlargedImageSheetBuilder() {
+    Column({ space: 0 }) {
+      Row({ space: Tokens.spaceS }) {
+        Text(this.enlargedImageTitle || tr('image'))
+          .fontSize(Tokens.typeSize('navTitle', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('navTitle'))
+          .maxFontScale(Tokens.typeMaxScale('navTitle'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Button(tr('close'), { type: ButtonType.Capsule })
+          .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .constraintSize({ minHeight: Tokens.touch })
+          .onClick(() => { this.enlargedImageOpen = false; })
+          .id('tray.decision.image_viewer.close')
+      }
+      .width('100%')
+      .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceS })
+
+      if (this.enlargedImageCaption) {
+        Text(this.enlargedImageCaption)
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.spaceS })
+      }
+
+      Column() {
+        if (this.enlargedImageKey && this.decisionImagePixels[this.enlargedImageKey]) {
+          Image(this.decisionImagePixels[this.enlargedImageKey]!)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+        } else if (this.enlargedImageUrl) {
+          Image(this.enlargedImageUrl)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .padding(Tokens.page)
+      .backgroundColor(Colors.canvas)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.sheetBackground)
+    .id('tray.decision.image_viewer')
   }
 
   @Builder trayTodoDecisionBody(entry: TaskTrayRow, todo: Record<string, Object>) {
@@ -1425,41 +2696,84 @@ export struct AssistantCards {
           .width('100%')
           .id('tray.decision.outcome.' + entry.id)
       } else {
-        if (Wire.text(Wire.object(todo, 'ask'), 'verdict')) {
-          Text(foldCardText(Wire.text(Wire.object(todo, 'ask'), 'verdict'), { maxLines: 4 }).text)
+        if (this.decisionAskText(todo)) {
+          Text(this.decisionProseText(todo, this.decisionAskText(todo)))
             .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
             .fontColor(Colors.ink)
-            .maxLines(4)
+            .maxLines(shouldClampDecisionText(this.decisionProseText(todo, this.decisionAskText(todo)), false) ? 30 : 200)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
+            .id('tray.decision.question.' + entry.id)
         }
-        if (this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
+        if (Wire.text(Wire.object(todo, 'ask'), 'detail')) {
+          Text(this.decisionProseText(todo, Wire.text(Wire.object(todo, 'ask'), 'detail')))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .maxLines(shouldClampDecisionText(this.decisionProseText(todo, Wire.text(Wire.object(todo, 'ask'), 'detail')), false) ? 30 : 200)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .id('tray.decision.detail.' + entry.id)
+        }
+        if (Wire.text(Wire.object(todo, 'ask'), 'follow_up')) {
+          Text(this.decisionProseText(todo, Wire.text(Wire.object(todo, 'ask'), 'follow_up')))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .padding(Tokens.spaceS)
+            .backgroundColor(Colors.subtle)
+            .borderRadius(Tokens.radiusControl)
+            .id('tray.decision.follow_up.' + entry.id)
+        }
+        this.decisionVisualEvidenceSection(entry.id, todo)
+        this.decisionInlineImagesSection(entry.id, todo)
+        if (!this.blockedChoiceFor(todo) && this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
           Column({ space: Tokens.spaceXxs }) {
-            Text(tr('card_action_recorded_refused'))
+            Text(tr('w42b2_recorded_refused_short'))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
+              .fontColor(Colors.needs)
               .width('100%')
           }
           .width('100%')
           .padding(Tokens.spaceS)
-          .backgroundColor(Colors.subtle)
+          .backgroundColor(Colors.needsWash)
           .borderRadius(Tokens.radiusControl)
           .id('tray.decision.blocker.' + entry.id)
         }
-        if (resolveBlockedDecisionRound(Wire.text(Wire.object(todo, 'ask'), 'delivery'), Wire.text(Wire.object(todo, 'ask'), 'chosen')).blocked) {
+        if (this.blockedChoiceFor(todo)) {
           Column({ space: Tokens.spaceXs }) {
-            Text(tr('card_action_recorded_refused'))
-              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.secondary)
-              .width('100%')
-            Text(tr('card_action_blocked_dismiss_note'))
+            Column({ space: Tokens.spaceXxs }) {
+              Text(tr('w42b2_ask_blocked_kept').replace('{option}', this.blockedChoiceFor(todo)))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.needs)
+                .width('100%')
+              if (this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))?.dialog) {
+                Text(this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))!.dialog)
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.needs)
+                  .width('100%')
+              }
+            }
+            .width('100%')
+            .padding(Tokens.spaceS)
+            .backgroundColor(Colors.needsWash)
+            .borderRadius(Tokens.radiusControl)
+            .id('tray.decision.blocked_banner.' + entry.id)
+            Text(tr('w42b2_dismiss_blocked_detail').replace('{option}', this.blockedChoiceFor(todo)))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1471,17 +2785,48 @@ export struct AssistantCards {
               alignContent: FlexAlign.Center,
               space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
             }) {
-              Button(tr('card_action_blocked_resend').replace('{choice}', Wire.text(Wire.object(todo, 'ask'), 'chosen')), { type: ButtonType.Capsule })
+              Button(tr('w42b2_ask_blocked_resend'), { type: ButtonType.Capsule })
                 .attributeModifier(ButtonStyles.primaryFor(this.environment.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.touch })
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .enabled(this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
+                .enabled(
+                  this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy' &&
+                  this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'sending'
+                )
                 .onClick(() => {
                   const ask = Wire.object(todo, 'ask');
-                  void this.feed.answerTodoDecision(entry.id, Wire.text(ask, 'asked_at'), Wire.text(ask, 'chosen'));
+                  const askedAt = Wire.text(ask, 'asked_at');
+                  const roundKey = this.feed.decisionRoundKey(entry.id, askedAt);
+                  const blocker = this.feed.decisionBlocker(roundKey);
+                  if (blocker?.customReply) {
+                    const askId = blocker.askId || Wire.text(ask, 'id') || Wire.text(ask, 'ask_id');
+                    const origin = blocker.origin || Wire.text(todo, 'origin') || this.feed.conversationId;
+                    void this.feed.sendTodoDecisionWords(entry.id, askedAt, askId, origin, blocker.choice || this.blockedChoiceFor(todo));
+                    return;
+                  }
+                  const chosenRaw = Wire.text(ask, 'chosen');
+                  const fixedCode = blocker?.fixedResponse ||
+                    (this.todoFixedResponses(todo).includes(chosenRaw) ? chosenRaw : '');
+                  if (fixedCode) {
+                    void this.feed.answerTodoDecision(entry.id, askedAt, '', fixedCode, blocker?.choice || this.fixedResponseLabel(fixedCode));
+                    return;
+                  }
+                  const choice = this.blockedChoiceFor(todo);
+                  void this.feed.answerTodoDecision(entry.id, askedAt, choice);
                 })
                 .id('tray.decision.blocked_resend.' + entry.id)
+              if (this.hasBlockedTerminalTarget(todo)) {
+                Button(tr('screen_view_terminal'), { type: ButtonType.Capsule })
+                  .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
+                  .constraintSize({ minHeight: Tokens.touch })
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .onClick(() => this.openBlockedTerminal(todo))
+                  .id('tray.decision.blocked_terminal.' + entry.id)
+              }
               Button({ type: ButtonType.Circle }) { this.moreDotsGlyph(Colors.secondary) }
                 .attributeModifier(ButtonStyles.chrome)
                 .responseRegion(ButtonStyles.touchRegion(Tokens.chrome))
@@ -1497,7 +2842,7 @@ export struct AssistantCards {
             alignContent: FlexAlign.Center,
             space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
           }) {
-            ForEach(this.todoDecisionOptions(todo).slice(0, 2), (opt: Record<string, Object>, idx: number) => {
+            ForEach(this.todoDecisionOptions(todo), (opt: Record<string, Object>, idx: number) => {
               Button(
                 this.feed.isDecisionArmed(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')), idx)
                   ? tr('confirm') + ': ' + Wire.text(opt, 'label')
@@ -1505,6 +2850,7 @@ export struct AssistantCards {
                 { type: ButtonType.Capsule }
               )
                 .attributeModifier(idx === 0 ? ButtonStyles.primaryFor(this.environment.isCompactSlab) : ButtonStyles.secondaryFor(this.environment.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.touch })
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1523,6 +2869,7 @@ export struct AssistantCards {
               !this.feed.isDecisionReplyOpen(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
               Button(tr('card_action_other'), { type: ButtonType.Capsule })
                 .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.touch })
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1536,8 +2883,7 @@ export struct AssistantCards {
             }
 
             if (this.decisionActionsFor(todo, true).later || this.decisionActionsFor(todo, true).dismiss ||
-              this.decisionActionsFor(todo, true).askInMain || this.todoFixedResponses(todo).length > 0 ||
-              this.todoDecisionOptions(todo).length > 2) {
+              this.decisionActionsFor(todo, true).askInMain || this.todoFixedResponses(todo).length > 0) {
               Button({ type: ButtonType.Circle }) { this.moreDotsGlyph(Colors.secondary) }
                 .attributeModifier(ButtonStyles.chrome)
                 .responseRegion(ButtonStyles.touchRegion(Tokens.chrome))
@@ -2045,7 +3391,8 @@ export struct AssistantCards {
       }.width('100%').padding(0).backgroundColor(Color.Transparent)
         .id('chat.tasks.'+entry.kind+'.'+entry.id).accessibilityText([entry.title,this.trayDetail(entry),this.rowNote(entry)].filter((v:string) => !!v).join('、'))
         .onClick(() => { Haptics.tap(); this.activateTray(entry); })
-      if (this.expandedEntry === entry.key() && entry.kind === 'todo' && entry.bucket === 'needs') this.trayTodoExpanded(entry)
+      if (this.expandedEntry === entry.key() && entry.kind === 'todo' && (entry.bucket === 'needs' || entry.bucket === 'verify')) this.trayTodoExpanded(entry)
+      if (this.expandedEntry === entry.key() && entry.kind === 'todo' && entry.bucket === 'progress' && this.rowStepsFor(entry)?.opens) this.trayProgressStepsBody(entry, this.rowStepsFor(entry)!)
       if (this.expandedEntry===entry.key() && entry.kind==='message') this.message(entry.data)
       if (this.expandedEntry===entry.key() && entry.kind==='plan') this.planCard(entry.data,this.pinnedTrayPlan?.id===entry.id)
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -2161,11 +3508,11 @@ export struct AssistantCards {
       Divider().strokeWidth(Tokens.hairline).color(Colors.divider).padding({left:12,right:12})
       Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
         Button(Wire.rows(entry.data,'tasks').length>1 ? tr('tray_plan_start_many').replace('{count}',String(Wire.rows(entry.data,'tasks').length)) : tr('tray_plan_start'))
-          .attributeModifier(ButtonStyles.primary).flexGrow(1).flexShrink(0).id('assistant.plan.start')
+          .attributeModifier(ButtonStyles.primary).flexGrow(1).flexShrink(0).id('tray.plan.start')
           .enabled(this.feed.planCanStart(entry.id) && Wire.rows(entry.data,'tasks').length>0)
           .onClick(() => this.trayPlanAction(entry,owner,'start'))
         Row({space:8}) {
-          Button(tr('tray_plan_edit')).attributeModifier(ButtonStyles.secondary).id('assistant.plan.edit')
+          Button(tr('tray_plan_edit')).attributeModifier(ButtonStyles.secondary).id('tray.plan.edit')
             .enabled(this.feed.planCanEdit(entry.id)).onClick(() => this.trayPlanAction(entry,owner,'edit'))
           Button(tr('tray_plan_dismiss')).attributeModifier(ButtonStyles.secondary).id('assistant.plan.dismiss')
             .enabled(this.feed.planCanDismiss(entry.id)).onClick(() => this.trayPlanAction(entry,owner,'dismiss'))
@@ -2190,9 +3537,11 @@ export struct AssistantCards {
                 summaryTrayTitle(this.summaryProgressView(), tr('summary_entry_title')),
                 summaryEntryCount(this.summaryProgressView())
               )
-            : tr('card_action_section_count')
-                .replace('{title}', this.trayLabel(this.trayBucket))
-                .replace('{count}', String(this.trayCount(this.trayBucket)))
+            : this.trayTitleHasCount(this.trayBucket)
+              ? tr('card_action_section_count')
+                  .replace('{title}', this.trayLabel(this.trayBucket))
+                  .replace('{count}', String(this.trayCount(this.trayBucket)))
+              : this.trayLabel(this.trayBucket)
         )
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -2203,7 +3552,7 @@ export struct AssistantCards {
           .flexGrow(1)
           .flexShrink(1)
           .id('action-tray.title')
-        if (this.trayBucket === 'needs' && isAcceptAllEligibleCount(this.acceptAllCandidates().length)) {
+        if ((this.trayBucket === 'needs' || this.trayBucket === 'verify') && isAcceptAllEligibleCount(this.acceptAllCandidates().length)) {
           Button({ type: ButtonType.Capsule }) {
             if (this.feed.acceptingVerifications) {
               LoadingProgress().width(16).height(16).color(Colors.onAction)
@@ -2264,6 +3613,12 @@ export struct AssistantCards {
                     .padding({ left: 12, right: 12, top: 2 })
                     .id('action-tray.summary-status')
                 }
+                PinnedProgressActionStrip({
+                  view: this.summaryProgressView()!,
+                  onTriggerAction: (spec: ProgressCardActionSpec): void => {
+                    void this.runProgressStripAction(this.summaryProgressView()!, spec);
+                  }
+                })
                 AssistantViewCard({
                   model: this.model,
                   feed: this.feed,
@@ -2290,7 +3645,7 @@ export struct AssistantCards {
                 .id('action-tray.empty')
             }
           } else {
-            ForEach(this.trayRows.filter((row:TaskTrayRow) => row.bucket===this.trayBucket),(row:TaskTrayRow) => {
+            ForEach(this.visibleTrayRows(this.trayBucket),(row:TaskTrayRow) => {
               if (row.groupHeading) Text(this.trayGroupTitle(row.groupHeading))
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
@@ -2299,7 +3654,7 @@ export struct AssistantCards {
                 .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
               this.taskRow(row)
             },(row:TaskTrayRow) => row.key() + ':' + row.title + ':' + row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' + String(row.waitingForOwner))
-            if (!this.trayRows.some((row:TaskTrayRow) => row.bucket===this.trayBucket)) Text(tr('empty'))
+            if (!this.visibleTrayRows(this.trayBucket).length) Text(this.trayEmptyText(this.trayBucket))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -2440,10 +3795,60 @@ export struct AssistantCards {
   }
   private trayDotColor(bucket: string): ResourceColor {
     if (bucket === 'needs') return Colors.needsMark;
+    if (bucket === 'verify') return Colors.link;
+    if (bucket === 'review') return Colors.ai;
+    if (bucket === 'parked') return Colors.secondary;
     if (bucket === 'done') return Colors.positive;
     return Colors.workingMark;
   }
+  private trayCountBadgeShown(bucket: string): boolean {
+    if (bucket === 'progress') return this.trayProjection.running.fromServer || !this.model.supportsAssistantTray();
+    return true;
+  }
+  private trayTitleHasCount(bucket: string): boolean {
+    return this.trayCountBadgeShown(bucket);
+  }
+  private trayEmptyText(bucket: string): string {
+    if (bucket === 'verify') return tr('chat_tray_empty_verify');
+    if (bucket === 'parked') return tr('chat_tray_empty_parked');
+    if (bucket === 'review') return tr('chat_tray_empty_review');
+    return tr('empty');
+  }
+  private async runProgressStripAction(view: PinnedProgressView, spec: ProgressCardActionSpec): Promise<void> {
+    const item = summaryEnvelopeItem(view);
+    const presentation = AssistantViewModel.acquire(this.model, this.feed, item, view.id, this.active && this.trayOpen);
+    if (!presentation) return;
+    const slots: ExtensionUIPageActionSlot[] = presentation.allActionSlots();
+    const found: ExtensionUIPageActionSlot | undefined = slots.find((slot: ExtensionUIPageActionSlot) => Wire.text(slot.action, 'id') === spec.id);
+    if (!found) return;
+    const confirmText = spec.confirm || Wire.text(found.action, 'confirm');
+    if (confirmText) {
+      this.getUIContext().showAlertDialog({
+        title: confirmText,
+        message: spec.title || tr('progress_undo_action'),
+        primaryButton: { value: tr('cancel'), action: () => {} },
+        secondaryButton: {
+          value: tr('confirm'),
+          action: () => {
+            presentation.performPageAction(found.key, spec.id, found.page, true).catch(() => {});
+          }
+        }
+      });
+      return;
+    }
+    await presentation.performPageAction(found.key, spec.id, found.page, false).catch(() => {});
+  }
   private trayCount(bucket: string): number {
+    if (bucket === 'progress' && this.trayProjection.running.fromServer) return this.trayProjection.running.n;
+    if (bucket === 'verify' && this.trayProjection.verify.fromServer) return this.trayProjection.verify.n;
+    if (bucket === 'parked' && this.trayProjection.parked.fromServer) return this.trayProjection.parked.n;
+    if (bucket === 'review' && this.trayProjection.review.fromServer) return this.trayProjection.review.n;
+    if (bucket === 'done') {
+      if (this.trayProjection.finished.fromServer) return this.trayProjection.finished.n;
+      return this.trayRows.filter((r: TaskTrayRow) =>
+        r.bucket === 'done' && (r.kind !== 'todo' || isFreshFinishedTodo(r.data, r.at))
+      ).length;
+    }
     return this.trayRows.filter((r: TaskTrayRow) => r.bucket === bucket).length;
   }
   @Builder decisionEntry() {
@@ -2589,8 +3994,8 @@ export struct AssistantCards {
         Scroll() {
           Row({space:8}) {
             if (this.decisionPager && this.decisionIds.length) this.decisionEntry()
-            ForEach(['needs','progress','done'],(bucket:string) => {
-              if (bucket!=='done' || this.trayBucket==='done' && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
+            ForEach(['needs','progress','verify','parked','review','done'],(bucket:string) => {
+              if (bucket==='needs' || bucket==='progress' || this.trayBucket===bucket && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
                 Row({space:6}) {
                   Circle()
                     .width(7.5)
@@ -2604,7 +4009,7 @@ export struct AssistantCards {
                     .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? Colors.ink : Colors.secondary)
-                  Text(String(this.trayCount(bucket)))
+                  if (this.trayCountBadgeShown(bucket)) Text(String(this.trayCount(bucket)))
                     .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('badge'))
                     .maxFontScale(Tokens.typeMaxScale('badge'))
@@ -2638,7 +4043,7 @@ export struct AssistantCards {
                   }
                 })
                 .responseRegion({x:0,y:-6,width:'100%',height:44}).accessibilitySelected(this.trayOpen && this.trayBucket===bucket)
-                .accessibilityText(this.trayLabel(bucket)+'、'+String(this.trayCount(bucket)))
+                .accessibilityText(this.trayCountBadgeShown(bucket) ? this.trayLabel(bucket)+'、'+String(this.trayCount(bucket)) : this.trayLabel(bucket))
                 .onClick(() => { Haptics.tap(); this.openTray(bucket); }).id('chat.tasks.'+bucket)
             },(bucket:string) => bucket)
             if (this.hasSummaryEntry()) this.summaryEntry()
@@ -3281,6 +4686,39 @@ export struct AssistantCards {
     return this.feed.directoryTodos.length > 0 ? this.feed.directoryTodos : this.feed.todos;
   }
 
+  private carryoverSupersededInfo(item: Record<string, Object>): SupersededInfo | undefined {
+    const summary = projectCarryoverTask(item, this.carryoverTodos());
+    if (!summary.todoId) return undefined;
+    return this.supersededInfoForTodo({}, summary.todoId);
+  }
+
+  private carryoverStatusLabel(item: Record<string, Object>): string {
+    const sup = this.carryoverSupersededInfo(item);
+    if (sup) return sup.text;
+    const status = projectCarryoverTask(item, this.carryoverTodos()).status;
+    return tr(
+      status === 'done'
+        ? 'carryover_handover_status_done'
+        : status === 'failed'
+          ? 'carryover_handover_status_failed'
+          : status === 'needs_you'
+            ? 'carryover_handover_status_waiting'
+            : status === 'working'
+              ? 'carryover_handover_status_running'
+              : 'carryover_handover_status_starting'
+    );
+  }
+
+  private carryoverStatusColor(item: Record<string, Object>): ResourceColor {
+    if (this.carryoverSupersededInfo(item)) return Colors.secondary;
+    const status = projectCarryoverTask(item, this.carryoverTodos()).status;
+    return status === 'failed'
+      ? Colors.danger
+      : status === 'needs_you'
+        ? Colors.needs
+        : Colors.secondary;
+  }
+
   @Builder taskCarryover(item: Record<string, Object>) {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Row({ space: Tokens.spaceS }) {
@@ -3316,28 +4754,13 @@ export struct AssistantCards {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.tertiary)
-            Text(tr(
-              projectCarryoverTask(item, this.carryoverTodos()).status === 'done'
-                ? 'carryover_handover_status_done'
-                : projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
-                  ? 'carryover_handover_status_failed'
-                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
-                    ? 'carryover_handover_status_waiting'
-                    : projectCarryoverTask(item, this.carryoverTodos()).status === 'working'
-                      ? 'carryover_handover_status_running'
-                      : 'carryover_handover_status_starting'
-            ))
+            Text(this.carryoverStatusLabel(item))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(
-                projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
-                  ? Colors.danger
-                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
-                    ? Colors.needs
-                    : Colors.secondary
-              )
+              .fontColor(this.carryoverStatusColor(item))
               .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }
         .layoutWeight(1)
@@ -3362,11 +4785,16 @@ export struct AssistantCards {
       radius: Tokens.radiusCard
     })
     .constraintSize({ minHeight: Tokens.touch })
-    .enabled(!!projectCarryoverTask(item, this.carryoverTodos()).todoId)
+    .enabled(!!projectCarryoverTask(item, this.carryoverTodos()).todoId || Boolean(this.carryoverSupersededInfo(item)?.todoId))
     .accessibilityText(
       (projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title')) + ' · ' + tr('carryover_handover_title')
     )
     .onClick(() => {
+      const sup = this.carryoverSupersededInfo(item);
+      if (sup?.todoId) {
+        this.openCoveringTodoTarget(sup.todoId, sup.todoTitle || '');
+        return;
+      }
       const summary = projectCarryoverTask(item, this.carryoverTodos());
       if (summary.machineId && summary.sessionId) {
         const listed = this.model.sessions.find((row: ResourceRow) =>
@@ -3568,6 +4996,17 @@ export struct AssistantCards {
         dragBar: true,
         backgroundColor: Colors.sheetBackground,
         onDisappear: () => { this.cardDetailsOpen = false; }
+      })
+      Column().width(0).height(0).bindSheet($$this.enlargedImageOpen, this.enlargedImageSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.enlargedImageOpen = false;
+          this.enlargedImageKey = '';
+          this.enlargedImageUrl = '';
+        }
       })
     }.width('100%')
   }

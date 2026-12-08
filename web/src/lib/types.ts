@@ -189,6 +189,8 @@ export interface SessionCapabilities {
   queue_edit?: boolean;
   queue_send_now?: boolean;
   approve?: boolean;
+  /** This session can receive replies to its native Codex async questions. */
+  answer_questions?: boolean;
   terminal?: boolean;
   attach?: boolean;
   /** Whether the runtime explicitly supports session model changes. */
@@ -1129,6 +1131,20 @@ export interface ScreenDialog {
   deadline?: string;
   deadline_action?: string;
   deadline_at?: string;
+  /** Claude Code's "Held message from another session" (#25941): why it held it, the keys of its Deliver and Deny
+   *  options (both absent when Persona cannot press them), and, when the node that sent it kept it, who wrote it and
+   *  all of it. The card offers only those two choices, never "always deliver". */
+  held?: HeldMessage;
+}
+
+export interface HeldMessage {
+  cause?: "no_mode" | "mismatch" | "setting" | (string & {});
+  deliver?: string;
+  deny?: string;
+  from?: string;
+  from_runtime?: string;
+  from_session?: string;
+  text?: string;
 }
 
 /** What an MCP server asks for: a form (`requested_schema`, a JSON Schema subset) or a link to open (`url`). */
@@ -1189,6 +1205,9 @@ export interface GatedCommandSummary {
 }
 
 export interface Interaction {
+  native_question_indices?: number[];
+  question_source_unavailable?: boolean;
+  terminal_only?: boolean;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
@@ -1392,6 +1411,15 @@ export interface TodosV2AttentionPrefs {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
 }
 
+/** One sidebar group of Persona chats (#25940): a chat is in it when it carries the tag. */
+export interface ConversationGroup {
+  tag: string;
+  color: ConversationGroupColor;
+}
+
+/** The colors a group takes, named as the --hue-* tokens (the hub's assistantwire.ConversationGroupColors). */
+export type ConversationGroupColor = "gray" | "blue" | "green" | "amber" | "orange" | "pink" | "purple" | "teal";
+
 export interface AssistantInfo extends TodoReadMetadata {
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
@@ -1432,6 +1460,9 @@ export interface AssistantInfo extends TodoReadMetadata {
   conversation_order?: string[];
   /** Exact user-chosen tag filter entries (#12018); null or absent means the automatic all-in-use-tag row. */
   conversation_tag_filters?: string[] | null;
+  /** The sidebar's groups of chats (#25940), in order, each a tag and its color; the hub derives them from the filter
+   *  entries until the user sets them. Null is no group; absent is a hub without groups (lib/conversation-groups.ts). */
+  conversation_groups?: ConversationGroup[] | null;
   /** The background supervisor's conversation (#4927, lib/background-supervisor.ts): its session id once the hub made
    *  it; absent before that and from an older hub. Read-only. */
   background_supervisor?: string;
@@ -1465,6 +1496,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   intelligent_ui_v1?: boolean;
   /** Phase 3 pure-Web Lane 2B opaque-origin srcdoc sandbox Lab toggle for non-sensitive visuals; off by default. */
   visual_answers_lane2b?: boolean;
+  /** Reuse dependency build caches between Git worktrees Labs toggle; off by default and absent from older managers. */
+  worktree_build_cache?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

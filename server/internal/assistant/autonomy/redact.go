@@ -1,6 +1,7 @@
 package autonomy
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -27,9 +28,22 @@ func IsRedactedAuditKind(kind assistantwire.AutonomousActionKind) bool {
 }
 
 func canonicalInnerTool(toolName string) string {
-	tool := strings.TrimSpace(toolName)
+	tool := strings.ToLower(strings.TrimSpace(toolName))
 	if inner, ok := compat.PersonaMCPTool(tool); ok {
-		return inner
+		tool = strings.ToLower(strings.TrimSpace(inner))
+	} else {
+		for _, prefix := range []string{"persona.", compat.MCPServer + "."} {
+			if rest, ok := strings.CutPrefix(tool, prefix); ok && rest != "" {
+				tool = strings.TrimSpace(rest)
+				break
+			}
+		}
+	}
+	if tool == compat.SettingsTool {
+		return settings.ToolName
+	}
+	if id := strings.ToLower(strings.TrimSpace(compat.MCPToolIdentity(tool))); id != "" {
+		return id
 	}
 	return tool
 }
@@ -375,30 +389,37 @@ var phoneReadOnlyTools = map[string]bool{
 
 // IsPhoneWriteTool reports whether name is a mutating phone_* tool subject to confirmation on device.
 func IsPhoneWriteTool(name string) bool {
-	return strings.HasPrefix(name, "phone_") && !phoneReadOnlyTools[name]
+	norm := canonicalInnerTool(name)
+	return strings.HasPrefix(norm, "phone_") && !phoneReadOnlyTools[norm]
 }
 
 // EvaluatePhoneWrite decides whether a mutating phone_* tool call may carry autonomous approval
 // under autonomous mode. OS permission sheets, secret clipboard files, physical home locks/security
-// systems, and privacy-space boundaries always stay owner-confirmed.
-func EvaluatePhoneWrite(caller TrustDecision, name string, args json.RawMessage, privacySpaceOutbound bool) GateDecision {
+// systems, and privacy-space boundaries always stay owner-confirmed. privacySpaceOutbound is asked as
+// EvaluatePreparedCard asks it.
+func EvaluatePhoneWrite(caller TrustDecision, name string, args json.RawMessage, privacySpaceOutbound func() bool) GateDecision {
 	if !caller.Allowed() {
 		return denyGate(caller.Reason())
 	}
+	name = canonicalInnerTool(name)
 	if !IsPhoneWriteTool(name) {
 		return denyGate("not_phone_write_tool")
 	}
-	if privacySpaceOutbound {
+	if privacySpaceOutbound() {
 		return denyGate("privacy_space_outbound_protected")
 	}
 	if name == "phone_health_request_access" {
 		return denyGate("phone_os_permission_protected")
 	}
 	if name == "phone_clipboard_set" {
+		trimmed := bytes.TrimSpace(args)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return denyGate("unparseable_phone_clipboard_args")
+		}
 		var in struct {
 			File string `json:"file"`
 		}
-		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+		if json.Unmarshal(trimmed, &in) != nil {
 			return denyGate("unparseable_phone_clipboard_args")
 		}
 		if strings.TrimSpace(in.File) != "" {
@@ -406,13 +427,21 @@ func EvaluatePhoneWrite(caller TrustDecision, name string, args json.RawMessage,
 		}
 	}
 	if name == "phone_home_control" {
+		trimmed := bytes.TrimSpace(args)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return denyGate("unparseable_phone_home_args")
+		}
 		var in struct {
 			Control string `json:"control"`
 		}
-		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+		if json.Unmarshal(trimmed, &in) != nil {
 			return denyGate("unparseable_phone_home_args")
 		}
-		switch strings.ToLower(strings.TrimSpace(in.Control)) {
+		ctrl := strings.ToLower(strings.TrimSpace(in.Control))
+		if ctrl == "" {
+			return denyGate("missing_phone_home_control")
+		}
+		switch ctrl {
 		case "lock", "door", "garage_door", "security_system":
 			return denyGate("phone_physical_lock_protected")
 		}

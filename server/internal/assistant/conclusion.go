@@ -654,7 +654,7 @@ type conclusionInput struct {
 func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *FeedItem {
 	title := i18n.T(s.lang(ctx), "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 80)})
 	body, _ := json.Marshal(noticeBody{Text: title + "\n" + clip(result, 2000)})
-	return &FeedItem{ID: "feed_" + randomHex(8), Conversation: t.Origin, Kind: feedNotice, Ref: t.ID, Body: body}
+	return &FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}
 }
 
 // askConclusion keeps supervised task t's conclusion as its ask and posts its card when the bot can; true when the card
@@ -736,6 +736,9 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if a.VisualEvidence == nil {
 			a.VisualEvidence = in.Decision.VisualEvidence.Clone()
 		}
+		// Include the to-do's own attachments before the ask is saved: risk=open and batch
+		// exclusion apply even while the decision is held for a briefing or the bot is off.
+		s.prepareDecisionTodoImages(t, &a)
 		a.CostOfWaiting, a.CostOfWaitingFull = in.Decision.CostOfWaiting, in.Decision.CostOfWaitingFull
 		a.From, a.Stands = s.decisionBackground(ctx, t) // the hub's, not the model's: where it came from, where it stands
 		a.ForBriefing, a.Check = in.ForBriefing, in.Check
@@ -942,7 +945,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 	}
 	if a.Check == "" && a.OutsideID == "" {
 		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
-		if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, a.Recommend, func(cur Todo) bool {
+		if _, err := s.relayToTask(sendCtx, cmp.Or(t.Origin, supervisorOf(t)), id, msg, a.Recommend, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)
 		}); err != nil {
 			s.logf("task %s: conclusion to agent: %v", id, err)

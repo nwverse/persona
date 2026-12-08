@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,6 +36,41 @@ var ExternalOrRiskPhrase = lazyre.New(`(?i)(?:` +
 	`发消息|对外发言|对外沟通|外部协作|等待外部|等外部回复|等待回复|联系客户|回复客户|发邮件|` + // i18n-ignore: fail-closed unattended task classifier
 	`生产发布|生产部署|上线发布|发布上线|正式发布|推上生产|提审|发版|` + // i18n-ignore: fail-closed unattended task classifier
 	`购买|付费|续费|充值|人工审批)`) // i18n-ignore: fail-closed unattended task classifier
+
+// AutonomousRiskPhrase is ExternalOrRiskPhrase narrowed for the autonomous tier, where the owner has handed routine
+// development, releases and messages to the Agents: it no longer stops a to-do that mentions a release, a deployment
+// or a message to send. It still stops one that needs the owner's money (buying, paying, renewing, topping up,
+// billing, a subscription), the owner's approval, the owner in person (a physical login, a second factor, a
+// password, an unlock), or a party that has not answered yet (awaiting / waiting on external, reply, approval).
+var AutonomousRiskPhrase = lazyre.New(`(?i)(?:` +
+	`\b(?:purchas(?:e|es|ed|ing)|pay(?:s|ing|ment|ments)?|billing|charge[sd]?|subscriptions?|` +
+	`manual\s+approval|(?:owner|user|human)\s+approval|needs?\s+(?:owner|user|manual|human)\s+approval|` +
+	`p0\s*(?:approval|gate|sign[- ]?off)|requires?\s+p0|` +
+	`physical\s+login|2fa|two[- ]factor|passwords?|unlock(?:s|ed|ing)?|` +
+	`awaiting\s+(?:external|reply|response|approval|sign[- ]?off)|` +
+	`waiting\s+(?:for|on)\s+(?:external|reply|response|approval|user|owner))\b|` +
+	`购买|付费|续费|充值|支付|付款|人工审批|物理登录|二步验证|两步验证|双重验证|密码|解锁|` + // i18n-ignore: fail-closed unattended task classifier
+	`等待外部|等外部回复|等待回复)`) // i18n-ignore: fail-closed unattended task classifier
+
+// RiskPhraseForPolicy is the phrase guard of an orchestration policy: AutonomousRiskPhrase under autonomous, else
+// ExternalOrRiskPhrase, so guided and model_led keep exactly the list they had.
+func RiskPhraseForPolicy(policy string) *lazyre.Regexp {
+	if settings.IsAutonomousOrchestration(policy) {
+		return AutonomousRiskPhrase
+	}
+	return ExternalOrRiskPhrase
+}
+
+// MatchesRiskPhrase reports whether any of texts trips the phrase guard of policy (RiskPhraseForPolicy).
+func MatchesRiskPhrase(policy string, texts ...string) bool {
+	re := RiskPhraseForPolicy(policy)
+	for _, text := range texts {
+		if re.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
 
 // WithinRecentWindow reports whether at falls within window before now,
 // tolerating small cross-node clock skew (at ahead of now by <= ClockSkewTolerance).
@@ -574,6 +611,58 @@ func SessionIdle(c proto.Session) bool {
 		return false
 	}
 	return true
+}
+
+// StopBarsWake reports whether the way c stopped rules out starting it again for a wake: the stop causes a cold start
+// for a message refuses (the user's stop or quit, a failed resume or compaction), or a turn Persona's own Stop
+// interrupted. Those wait for a person.
+func StopBarsWake(c proto.Session) bool {
+	if c.TurnErrorKind == proto.TurnErrorStopped {
+		return true
+	}
+	if c.Capabilities == nil {
+		return false
+	}
+	switch c.Capabilities.StopCause {
+	case proto.StopUser, proto.StopExit, proto.StopResumeFailed, proto.StopCompactFailed:
+		return true
+	}
+	return false
+}
+
+// SessionWakeable reports whether a wake may be sent to a leader session: it is cleanly idle (SessionIdle), or it is
+// resting, its process released after a quiet spell, with nothing queued or pending and no stop that waits for a person
+// (StopBarsWake). A resting conversation resumes on its next message, so the wake is what brings it back.
+func SessionWakeable(c proto.Session) bool {
+	if SessionIdle(c) {
+		return true
+	}
+	if !c.Assistant || c.Archived || c.IsDeleted() || c.Status != proto.StatusOffline {
+		return false
+	}
+	if c.Starting || len(c.Queued) != 0 || c.BackgroundWorking || len(c.Background) > 0 || c.PendingInteractions > 0 || c.AwaitsReply {
+		return false
+	}
+	if c.State == proto.StateWorking || c.State == proto.StateNeedsYou {
+		return false
+	}
+	return !StopBarsWake(c)
+}
+
+// LeaderSessionStatus classifies a leader session for autopull self-check before checking service-level relay or plan
+// holds: a missing session or an offline session whose stop bars wake is leader_offline, pending user interactions are
+// pending_decision, and an un-wakeable or non-ReportsTurnErrors session is leader_busy.
+func LeaderSessionStatus(c proto.Session, ok bool) assistantwire.SelfCheckAutopullOutcome {
+	if !ok || (c.Status == proto.StatusOffline && StopBarsWake(c)) {
+		return assistantwire.SelfCheckAutopullLeaderOffline
+	}
+	if c.PendingInteractions > 0 || c.State == proto.StateNeedsYou {
+		return assistantwire.SelfCheckAutopullPendingDecision
+	}
+	if !SessionWakeable(c) || !assistantwire.ReportsTurnErrors(c.Agent) {
+		return assistantwire.SelfCheckAutopullLeaderBusy
+	}
+	return ""
 }
 
 // BuildThroughputUsageBounds constructs strictly increasing microsecond-aligned span boundaries over
