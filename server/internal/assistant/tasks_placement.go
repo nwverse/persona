@@ -825,7 +825,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			params["images"] = todoProtoImages(rows)
 		}
 	}
-	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompt, localTabName(t.Title)
+	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompts.MessageSourceText(prompt, prompts.SentSource("", prompt)), localTabName(t.Title)
 	if t.WaitInputID != "" {
 		params["client_msg_id"] = t.WaitInputID
 	}

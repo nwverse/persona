@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -309,7 +310,8 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		Session proto.Session `json:"session"`
 	}
 	full := contextFull(c) // resumeAllowed let only a compactable one through
-	startParams := resumeParams(c, text)
+	src, _ := params["message_source"].(*proto.MessageSource)
+	startParams := resumeParams(c, prompts.MessageSourceText(text, src))
 	if full {
 		// Resumed without a first message, then the text sent with compact_if_full: the node compacts it with its own
 		// /compact first and sends once that is done (#11137).

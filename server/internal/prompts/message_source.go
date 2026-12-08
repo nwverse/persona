@@ -120,6 +120,18 @@ func IsSideConversation(text string) bool {
 	return sideConversationContextRe.MatchString(text) || sideConversationMarkerRe.MatchString(text)
 }
 
+// SentSource is the source of words one of Persona's conversations sends an Agent itself: agent_send, an interrupt's
+// next instruction, the owner's words a task card routes, a task's first prompt. A side conversation's when text
+// carries RenderSideConversation's wrapping, else another conversation's (conversation may be empty when the sender
+// is not one conversation). The block MessageSourceText makes of it tells the Agent's computer the line is not the
+// owner typing there (docs/assistant/owner-utterances.md), as an A2A delivery's does.
+func SentSource(conversation, text string) *proto.MessageSource {
+	if IsSideConversation(text) {
+		return &proto.MessageSource{Kind: proto.SourceSideConversation, ConversationID: conversation}
+	}
+	return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: conversation}
+}
+
 // ParseRelaySource recognizes only the complete canonical relay context, whichever of Persona's tools sent it
 // (relayBodyRe). A title, an emoji, or ordinary words alone never establish conversation provenance.
 func ParseRelaySource(text string) *proto.MessageSource {
