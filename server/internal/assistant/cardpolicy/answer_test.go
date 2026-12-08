@@ -2,11 +2,21 @@ package cardpolicy
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
+
+func TestInteractionAnswerItemsRejectCommaJoinedOption(t *testing.T) {
+	ix := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Which options?",
+		MultiSelect: true, Options: []proto.QuestionOption{{Label: "A"}, {Label: "B"}, {Label: "C"}}}}}
+	_, err := AnswerRaw(ix, nil, json.RawMessage(`[{"question":"Which options?","options":["A, C"]}]`))
+	if err == nil || !strings.Contains(err.Error(), "not one of") {
+		t.Fatalf("error = %v", err)
+	}
+}
 
 func TestOptionlessAnswersRejectEmptyAndMultipleTexts(t *testing.T) {
 	ix := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Explain the scope"}}}

@@ -403,16 +403,20 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	}
 	early := ix
 	early.ID, early.SessionID = "codex-early-child", "0190abcd-0002-7000-8000-000000000002"
-	payload, _ := json.Marshal(map[string]any{"interaction": early, "codex_parent_session_id": parent.SessionID})
-	reply := make(chan []byte, 1)
-	e.raiseWG.Add(1)
-	go func() {
-		defer e.raiseWG.Done()
-		result, _, _ := e.s.NodeRequest(e.raiseCtx, early.MachineID, "interaction.create", payload)
-		raw, _ := json.Marshal(result)
-		reply <- raw
-	}()
-	e.noticeWith("lead1", "interaction_id="+early.ID)
+	raiseNative := func(ix proto.Interaction) <-chan []byte {
+		payload, _ := json.Marshal(map[string]any{"interaction": ix, "codex_parent_session_id": parent.SessionID})
+		reply := make(chan []byte, 1)
+		e.raiseWG.Add(1)
+		go func() {
+			defer e.raiseWG.Done()
+			result, _, _ := e.s.NodeRequest(e.raiseCtx, ix.MachineID, "interaction.create", payload)
+			raw, _ := json.Marshal(result)
+			reply <- raw
+		}()
+		e.noticeWith("lead1", "interaction_id="+ix.ID)
+		return reply
+	}
+	reply := raiseNative(early)
 	if err := answer("lead1", early, early.SessionID); err != nil {
 		t.Fatalf("the leader could not answer before the child was listed: %v", err)
 	}
@@ -442,10 +446,17 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 		owner.DecisionClass = class
 		assertOwner(owner)
 	}
+	early.ID = "codex-early-child-off"
+	raiseNative(early)
 	cardSupervisionScope(t, e.s, agentCardSupervisionOff)
-	off := askPermission("ix_native_child_off", child.SessionID)
-	assertOwner(off)
-	waitFor(t, "off card pushed", func() bool { return e.pushesOf(off.ID) > 0 })
+	e.s.settingsChanged(t.Context())
+	waitFor(t, "unlisted child released and pushed in off", func() bool {
+		return !heldBySupervisor(e.s, early.ID) && e.pushesOf(early.ID) > 0
+	})
+	if err := answer("lead1", early, early.SessionID); err == nil {
+		t.Fatal("the leader answered an unlisted child after supervision was turned off")
+	}
+	assertOwner(askPermission("ix_native_child_off", child.SessionID))
 }
 
 // Under scope "supervised", any open supervised to-do (including direction-lead tasks) routes to its supervisor,

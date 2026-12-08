@@ -129,13 +129,17 @@ func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction)
 	}
 	// A dispatched agent's card climbs its custody chain (its to-do's ladder first, card_route.go) in every scope but
 	// "off", the owner's own switch: the scope governs only agents no party started.
-	if scope != agentCardSupervisionOff && s.cardDispatch(ctx, ix) != "" {
+	dispatch := s.cardDispatch(ctx, ix)
+	if scope != agentCardSupervisionOff && dispatch != "" {
 		return false
 	}
 	// A scheduled or hub-opened assistant conversation is known from what the manager persisted, so it keeps its
 	// reviewer while its node cannot be asked (#18619).
 	if s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
 		return false
+	}
+	if scope == agentCardSupervisionOff && dispatch != "" && dispatch != ix.SessionID {
+		return true // A verified native child is an ordinary Agent even before its first session listing.
 	}
 	// The scope is checked before the node is asked; a to-do store error fails closed toward the existing route.
 	if scope == agentCardSupervisionMainOnly || scope == agentCardSupervisionSupervised {
