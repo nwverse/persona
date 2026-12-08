@@ -916,7 +916,7 @@ Inspired by dot and ChatGPT App (user-provided screenshots). Code in `Persona/Vi
   Main chat is the first row (Main Chat with the main conversation's symbol, identical to the new-shell drawer, #9973), then a separator; actions below: New chat, Scheduled tasks, Knowledge, Health (icon + text, no cards; Health in `docs/assistant/health.md` ("iOS and Mac entry points")); separator; Directions (the leader conversations in the hub's order, each with its "N need you" and its spinner while anything under it runs, as in the new shell) then Recent (the 5 most recently active other chats whoever opened them, except the scheduled tasks' own chats #6228, the others with their source's mark, #4873, #5195; the heading folds it, #6228; **Show Scheduled Task Chats** brings the scheduled tasks' chats and the background supervisor back by time, #8324: the hub's `recent_task_chats`, one value for all of the user's devices, off by default, switched in Assistant Profile › **Sidebar's Recent** or the ⋯ at the top left of All Chats, opposite Done, a menu with its check; `AppModel.setRecentTaskChats` shows it at once and puts it back if the hub says no; a hub without it shows neither; the app reads the assistant's settings again when it comes back to the front, so a change made on another device shows) and one **All Chats** row opening the full list; no inline Pinned group (#4331). Each row has one circular marker (pale chat bubble color chosen by session id, adjacent rows different) + one-line title,
   with a right-side state mark only for Needs you / Unread / Working (`RowStateMark`: a blue dot, a green dot, the amber spinner; the same mark on the main chat's row, the Directions rows and in All Chats, #4538); the last message appears only in long-press preview. Current chat has a rounded gray background. Bottom row: avatar + name + Online / Offline and machine
   (tap for profile), Settings on the right (drawer only; split mode has the tab bar beside it). Search lists only results (N chats). Long-press also copies session ID or ends the chat.
-  **All Chats** (#3264, `AutoConversationsView`): every conversation, filtered along the top by All, Mine and each origin the hub reports (`conversation_origin`, session `origin`, `docs/protocol/protocol.md` ("Origin of assistant chats")): Inbox AI twin, scheduled tasks, Lark /agent, derived chats and extension-created chats. It opens on All every time (the last pick is not kept), and its rows carry the same source mark as the sidebar's (#5195): for a chat an extension opened, that extension's own icon once it is drawn, with "From <its name>" for VoiceOver and under the first message (#10358, `ConversationOpener.swift`; `docs/design/DESIGN_SYSTEM.md`). Same view in iPhone drawer, iPad split and Mac sidebar. Search still searches all. Old hubs without origins omit the source filters.
+  **All Chats** (#3264, `AutoConversationsView`): every conversation, filtered along the top by All, Mine and each origin the hub reports (`conversation_origin`, session `origin`, `docs/protocol/protocol.md` ("Origin of assistant chats")): Inbox AI twin, scheduled tasks, Lark /agent, derived chats and extension-created chats. **Archived** ends the filters while there are any (#25970, as the web's): it lists the archived chats, which a swipe or a long press brings back (`ArchivedConversationRow`, the rows of the Archived sheet). It opens on All every time (the last pick is not kept), and its rows carry the same source mark as the sidebar's (#5195): for a chat an extension opened, that extension's own icon once it is drawn, with "From <its name>" for VoiceOver and under the first message (#10358, `ConversationOpener.swift`; `docs/design/DESIGN_SYSTEM.md`). Same view in iPhone drawer, iPad split and Mac sidebar. Search still searches all. Old hubs without origins omit the source filters.
   **The user's own order** (#23285; the web's #12017, #21215): Recent and All Chats list the Assistant's conversations by the hub's `conversation_order` (GET / PUT /api/v1/assistant): the ones it names first, in its order, the rest after them by last activity, as on the web and Android (`ConversationOrder`); the main conversation and the Directions keep their places, and an empty order is the activity-time list as before. A row pressed and held lifts and moves (`List`'s `onMove`): the long press shares the gesture with the row's menu, as in Reminders and Files (the menu comes up, a finger that moves on drags the row instead), the list opens a gap where it will land, and the release saves the whole order, with the ids this device does not list kept at its end, and opens nothing. A Recent row therefore lifts itself on a long press, without the preview of its last message the other sidebar rows show (`SidebarRowMenu`): with a custom preview the press stays in the menu once it has opened, and the row no longer drags. `ConversationArrange` shows a move at once, writes one at a time in the order asked, and keeps the newest move shown until its own write settles; a failed write, or an older hub's answer without the field, puts the hub's order back with a notice. The row's menu has Move Up / Move Down and, once the order is the user's own, Use Activity Time (an empty order, with Undo unless a newer order was saved meanwhile). The background supervisor's row does not move.
 - **Health home**: on iPhone and iPad, the water-extension migration notice appears above Today only when intake reports
   `water_extension:"pending"`, outside demo mode. Its explicit import button disables during the request; success refreshes
@@ -1137,8 +1137,9 @@ One App for iPhone and iPad (`TARGETED_DEVICE_FAMILY` 1,2). Previously only 1, g
 
 ## Tab Bar layout (#24480)
 
-The iPhone's places lie along the foot: **Agents**, **Assistant**, the pages the owner pinned there (at most two) and
-**More** (the owner's order, 2026-12-06). Settings › Appearance › Sidebar offers it beside Merged and Separate, and
+The iPhone's places lie along the foot: **Assistant**, **Agents**, the pages the owner pinned there (at most two) and
+**More** (the owner's order of 2026-12-08, #25980: the Persona conversation on the left and Agents beside it, the habit
+of the old Assistant | Agents switch; it replaced 2026-12-06's Agents first). Settings › Appearance › Sidebar offers it beside Merged and Separate, and
 with nothing picked it is what a phone gets (`NavigationLayout.effective`); regular width (the iPad, the open Duo) is
 Merged as before, and the folded Duo keeps the side rail it was given (#4231).
 
@@ -1157,23 +1158,24 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   and a height that changes while something moves lays the page's content out for the height it is heading to — which
   is what left a bare band at the foot for the length of every push (#25140). The bar does not ask for the home
   indicator a second time (`docs/lessons/ios.md` "Room for a bar drawn on the window").
-- **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room.
-  A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Every card of More
-  opens inside More's own stack and keeps the bar, **Health** included since #24916 (`ShellRoute.health`,
-  `HealthPlacePage`); it was the one exception while its home was only the Assistant page's
-  (`AssistantView.healthPage`). Tapping a place switches
-  to it, and so does a drag across the middle of the page: the places lie side by side on the strip in the bar's own
-  order (Agents, Assistant, Messages — `ShellState.slot(for:)`), so both ways go the way the bar reads, the target on
-  the left coming in from the left. **More is the far end of that strip** (#25697, `ShellState.moreSlot`): a drag to
-  the left across the middle of the last place brings its cards in from the right and a drag to the right takes the
-  place back, as the bar's own order asks (Agents · Assistant · More, with Messages between when it is pinned). Its
-  cards stay an overlay over the strip rather than a page in it — the Agents list is UIKit, and a sibling in the same
-  stack would hold its scrolling — and they ride the drag by the distance left to their slot (`ShellView.moreOverlay`),
-  take no taps and are hidden from VoiceOver while the strip moves. The drawer is the screen's left edge there
-  (`DrawerPan.edgeOpens`, the band the system's back gesture reads), ☰ and the face as always; a drag to the right
-  across the middle of Agents, the leftmost place, has nowhere to go and does nothing, and so does a drag to the left
-  on More's own cards. A page opened from More pages nowhere: it is a pushed page over More, with its own way back. A
-  page pushed over a place keeps the system's back edge, which is refused to the drawer before the edge is read.
+- **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room. A
+  page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Every card of More opens
+  inside More's own stack and keeps the bar, **Health** included since #24916 (`ShellRoute.health`, `HealthPlacePage`);
+  it was the one exception while its home was only the Assistant page's (`AssistantView.healthPage`). Tapping a place
+  switches to it, and so does a drag across the middle of the page: the places lie side by side on the strip in the
+  bar's own order (Assistant, Agents, Messages — `ShellState.slot(for:)`, which is now the page's own number in both
+  layouts), so both ways go the way the bar reads: a drag to the left on the conversation brings Agents in from the
+  right, and one to the right on Agents takes the conversation back. **More is the far end of that strip** (#25697,
+  `ShellState.moreSlot`): a drag to the left across the middle of the last place brings its cards in from the right and
+  a drag to the right takes the place back, as the bar's own order asks (Assistant · Agents · More, with Messages or the
+  pins between when there are any). Its cards stay an overlay over the strip rather than a page in it — the Agents list
+  is UIKit, and a sibling in the same stack would hold its scrolling — and they ride the drag by the distance left to
+  their slot (`ShellView.moreOverlay`), take no taps and are hidden from VoiceOver while the strip moves. The drawer is
+  the screen's left edge there (`DrawerPan.edgeOpens`, the band the system's back gesture reads), ☰ and the face as
+  always; a drag to the right across the middle of the conversation, the leftmost place, has nowhere to go and does
+  nothing, and so does a drag to the left on More's own cards. A page opened from More pages nowhere: it is a pushed
+  page over More, with its own way back. A page pushed over a place keeps the system's back edge, which is refused to
+  the drawer before the edge is read.
 - **The top bars** lose the Assistant | Agents switch: the conversation keeps the drawer row (the face opens the
   drawer, the name holds its menu, New Chat on the right, `AssistantTopBar.drawerRow`), and the Agents page keeps the
   drawer button with its options menu and New Session.
@@ -1194,8 +1196,10 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
 - **The drawer** in this layout (the owner picked it on 2026-12-06 from two drafts): the bar's own places over the
   chats, in the bar's order and from the bar's own list (`ShellTabBar.Item.places`), so the two never drift; the place
   in front is shaded. No Main Chat row — Assistant is the way back to that conversation — and no pages, which are
-  More's cards; the drawer is the assistant's chats. **All** sits at the trailing end of their heading
-  (`sidebar-all-chats`, the same full list as the row it replaces) instead of in a row under them. The bar is not
+  More's cards; the drawer is the assistant's chats. They end with **View All Chats ›** (`sidebar-all-chats`, #25970,
+  the owner: as the web's sidebar ends its Persona chats), a row in the Recent heading's size and color that stays
+  while Recent is folded or empty. It shows no count: the web counts the chats it holds, but the hub sends no total.
+  The drawer has no Archived row here: the archived chats are All Chats' **Archived** filter, as on the web. The bar is not
   drawn while the drawer is out, since the drawer is the navigation then, but the page keeps the bar's room
   throughout, so nothing moves under the drawer as it slides (`ShellView.barRoom`).
 - **The first screen says where the navigation went** (`TabBarNotice`): one notice over the composer with **Switch
@@ -1206,8 +1210,9 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
 - The pages pinned to the bar are the owner's, kept on the hub (`navigation`'s `tabs`,
   `docs/protocol/protocol.md` "Navigation", #24479); pinning them is #24480's own change.
 - Tests: `PersonaUITests/TabBarLayoutTests` (the order, each place opening, a page from More keeping the bar, the
-  notice switching back), `PersonaUITests/TabBarMoreSwipeTests` (the conversation swiping to More and back, More as
-  the far end, its cards taking their own taps afterwards, a page opened from More not paging),
+  notice switching back), `PersonaUITests/TabBarMoreSwipeTests` (the strip paging in the bar's order — the conversation
+  to Agents to More and back — More as the far end, its cards taking their own taps afterwards, a page opened from More
+  not paging),
   `PersonaTests/ShellStateTests` (the strip's numbers: More's slot, where a drag settles),
   `PersonaTests/SidebarLayoutRoutingTests` (which layout a width and a pick give).
   DEBUG: `-app.navigation tabs` launches in it, `-shell.tabs.noticeSeen NO` brings the notice back.

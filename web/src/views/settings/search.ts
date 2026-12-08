@@ -129,6 +129,18 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.workspace_preference"), anchor: "workspace-preference" },
   {
     tab: "persona",
+    group: t("settings-assistantsettings.workspace_cleanup_retention"),
+    hint: words(
+      t("settings-assistantsettings.workspace_cleanup_retention_hint"),
+      t("settings-assistantsettings.workspace_cleanup_retention_off"),
+      t("settings-assistantsettings.workspace_cleanup_retention_immediate"),
+      t("settings-assistantsettings.workspace_cleanup_retention_24h"),
+      t("settings-assistantsettings.workspace_cleanup_retention_168h"),
+    ),
+    anchor: "workspace-cleanup-retention",
+  },
+  {
+    tab: "persona",
     group: t("workspace-naming.title"),
     hint: words(
       t("workspace-naming.base_directory"),
@@ -198,6 +210,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-directionnotes.title"), anchor: "direction-notes" },
   { tab: "persona", group: t("settings-assistantsettings.task_lessons"), hint: t("settings-assistantsettings.task_lessons_hint"), anchor: "task-lessons" },
   { tab: "persona", group: t("settings-repositories.title"), anchor: "repositories" },
+  { tab: "persona", group: t("settings-repositories.mirror_defaults_title"), hint: t("settings-repositories.mirror_defaults_mode_hint"), anchor: "repository-mirror-defaults" },
   { tab: "persona", group: t("settings-skills.title"), anchor: "skills" },
   { tab: "persona", group: t("settings-assistantsettings.machine"), hint: t("settings-assistantsettings.runs_on_title"), anchor: "runs-on-machine" },
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },

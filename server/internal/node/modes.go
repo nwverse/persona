@@ -557,6 +557,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 					if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
 						return err
 					}
+					guestKind = guestRuntimeKind(guestKind)
 				}
 				cwd := guestCwd
 				if !isGuest {
@@ -1352,6 +1353,13 @@ func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 	p.mu.Lock()
 	if p.model.UseEffort {
 		effort = p.model.Effort
+		if effort == "" && p.effort != "" && p.effort != effortAuto &&
+			(p.model.Exec == nil || p.model.Exec.Spec.Effort == "") {
+			// A running Claude process keeps its prior apply_flag_settings effortLevel
+			// until cleared back to auto (effortLevel: null). Folded-suffix models carry
+			// effort in WireModel (Exec.Spec.Effort != "") and skip wire control.
+			effort = effortAuto
+		}
 	}
 	p.mu.Unlock()
 	return n.setAssistantModes(ctx, p, mode, effort)
