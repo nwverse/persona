@@ -96,6 +96,10 @@ func (e *workspaceExecutor) sharedCommonDir(repoID string) string {
 func (e *workspaceExecutor) withRepositoryLock(ctx context.Context, repoID string, action func() string) string {
 	lock, err := e.n.lockRepository(ctx, repoID)
 	if err != nil {
+		var problem *taskworkspace.Problem
+		if errors.As(err, &problem) {
+			return problem.Code
+		}
 		if ctx.Err() != nil {
 			return "operation_busy"
 		}
@@ -134,11 +138,17 @@ func (e *workspaceExecutor) prepareRepository(ctx context.Context, r *taskworksp
 		RepoID: repository.RepositoryID(r.RepoID), Identity: snapshot.Identity,
 		CloneURL: snapshot.CloneURL, TTLSeconds: e.mirrorTTLSeconds,
 	}
-	var mirror repository.MirrorInfo
-	if r.ResolvedCommit == "" && slices.Contains(e.mirrorRepos, r.RepoID) && repository.ValidateMirrorRepoID(r.RepoID) {
-		mirror, _ = e.n.ensureRepoMirror(ctx, req)
-	}
+	useMirror := r.ResolvedCommit == "" && slices.Contains(e.mirrorRepos, r.RepoID) && repository.ValidateMirrorRepoID(r.RepoID)
 	for {
+		var mirror repository.MirrorInfo
+		if useMirror {
+			info, err := e.n.ensureRepoMirror(ctx, req)
+			var problem *taskworkspace.Problem
+			if errors.As(err, &problem) {
+				return stage, problem.Code
+			}
+			mirror = info
+		}
 		prepare := func() string {
 			if code := e.remoteSource(ctx, r, mirror, !req.Force && !mirror.Fetched); code != "" {
 				return code
@@ -155,7 +165,6 @@ func (e *workspaceExecutor) prepareRepository(ctx context.Context, r *taskworksp
 			return stage, code
 		}
 		req.Force = true
-		mirror, _ = e.n.ensureRepoMirror(ctx, req)
 	}
 }
 
