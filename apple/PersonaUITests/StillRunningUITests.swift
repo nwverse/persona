@@ -32,7 +32,7 @@ final class StillRunningUITests: XCTestCase {
             if let hub = env["PERSONA_STILL_RUNNING_TODOS_HUB"] {
                 reset(hub)
                 launchTodos(hub, look)
-                let working = element("todos.tick.t02")
+                let working = tick("t02")
                 XCTAssertTrue(working.waitForExistence(timeout: 30), "\(look): no T02:\n\(app.debugDescription)")
                 sleep(2)
                 working.tap()
@@ -43,10 +43,11 @@ final class StillRunningUITests: XCTestCase {
                 let undo = app.buttons["toast-action"]
                 if undo.exists && undo.isHittable { undo.tap() }
                 sleep(1)
-                let agent = element("todos.tick.t04")
+                let agent = tick("t04")
                 bringUp(agent)
                 agent.tap()
                 _ = notice("Login fix").waitForExistence(timeout: 20)
+                sleep(2) // the tick's own Done · Undo gives way to it
                 shot("agent-\(look)") // now: what Login fix still runs, View and Undo
                 let view = app.buttons["toast-secondary"]
                 if view.exists && view.isHittable {
@@ -63,6 +64,7 @@ final class StillRunningUITests: XCTestCase {
                 if pass.exists {
                     pass.tap()
                     _ = notice("整理发布说明").waitForExistence(timeout: 20)
+                    sleep(2)
                     shot("pass-\(look)")
                 }
             }
@@ -79,7 +81,7 @@ final class StillRunningUITests: XCTestCase {
         reset(hub)
         defer { reset(hub) }
         launchTodos(hub, "light")
-        let working = element("todos.tick.t02")
+        let working = tick("t02")
         XCTAssertTrue(working.waitForExistence(timeout: 30), "no T02:\n\(app.debugDescription)")
         working.tap()
         XCTAssertTrue(app.buttons["toast-action"].waitForExistence(timeout: 3), "Done · Undo:\n\(app.debugDescription)")
@@ -87,11 +89,12 @@ final class StillRunningUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '标为完成并停下'")).firstMatch.exists, "asked first")
         app.buttons["toast-action"].tap()
 
-        let agent = element("todos.tick.t04")
+        let agent = tick("t04")
         bringUp(agent)
         agent.tap()
         let said = notice("Login fix")
         XCTAssertTrue(said.waitForExistence(timeout: 20), "nothing said of what still runs:\n\(app.debugDescription)")
+        sleep(2) // the tick's own Done · Undo gives way to it
         XCTAssertTrue(said.label.contains("Fix login crash for SSO users") && said.label.contains("监听"), said.label)
         XCTAssertTrue(app.buttons["toast-action"].exists, "no Undo")
         let view = app.buttons["toast-secondary"]
@@ -125,6 +128,14 @@ final class StillRunningUITests: XCTestCase {
     // MARK: -
 
     @MainActor private func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+
+    /// Row `id`'s tick: by its identifier, else the row's first button. After a relaunch iOS 27 sometimes lists the tick
+    /// under its glyph's name ("circle") without the identifier or label the app gives it, on main's build too.
+    @MainActor private func tick(_ id: String) -> XCUIElement {
+        let tick = element("todos.tick." + id), row = element("todos.row." + id)
+        _ = row.waitForExistence(timeout: 10)
+        return tick.exists ? tick : row.buttons.firstMatch
+    }
 
     /// The toast's words, found by a part of them.
     @MainActor private func notice(_ words: String) -> XCUIElement {

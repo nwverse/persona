@@ -17,32 +17,74 @@ struct ToastCapsule: View {
     var focus: AccessibilityFocusState<ToastFocus?>.Binding?
 
     var body: some View {
-        let row = HStack(spacing: Theme.Space.m) {
-            ThemedIcon(toast.style == .error ? Theme.Icon.errorFilled : toast.style == .success ? Theme.Icon.successFilled : Theme.Icon.infoFilled)
-                .foregroundStyle(toast.style == .error ? Theme.danger : toast.style == .success ? Theme.positive : Theme.accent)
-            Text(toast.message)
-                .font(Theme.Font.secondaryMedium)
-                .lineLimit(3)
-                .toastAccessibilityAction(toast.action, dismiss: dismiss)
-                .toastFocus(focus, .message)
-            if let second = toast.secondary {
-                button(second, frame: nil)
-                    .accessibilityIdentifier("toast-secondary")
-                    .toastFocus(focus, .secondary)
-            }
-            if let action = toast.action {
-                button(action, frame: onActionFrame)
-                    .accessibilityIdentifier("toast-action")
-                    .toastFocus(focus, .action)
-                    .onDisappear { onActionFrame?(.null) }
+        let row = Group {
+            if toast.secondary != nil, toast.action != nil {
+                // Two buttons: beside the words while all of it fits on one line, else under them, so a long message
+                // (what a closed task's Agent still runs, #25811) is read whole rather than cut short beside them.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.m) {
+                        mark
+                        message().fixedSize()
+                        buttons
+                    }
+                    VStack(alignment: .trailing, spacing: Theme.Space.flush) {
+                        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
+                            mark
+                            message(lines: 5).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.top, Theme.Space.s)
+                        HStack(spacing: Theme.Space.m) { buttons }
+                    }
+                }
+            } else {
+                HStack(spacing: Theme.Space.m) {
+                    mark
+                    message()
+                    buttons
+                }
             }
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, toast.action == nil && toast.secondary == nil ? Theme.Space.m : Theme.Space.xs)
-        if AppStyle.current.usesBeautifulUI {
+        if toast.secondary != nil, toast.action != nil {
+            // A capsule while on one line (its height is the buttons' plus the padding), rounded as one when stacked.
+            let shape = RoundedRectangle(cornerRadius: (Theme.Size.tapTarget + Theme.Space.xs * 2) / 2, style: .continuous)
+            if AppStyle.current.usesBeautifulUI {
+                row.buiSurface(shape, elevation: .button)
+            } else {
+                row.surface(in: shape)
+            }
+        } else if AppStyle.current.usesBeautifulUI {
             row.buiSurface(Capsule(), elevation: .button)
         } else {
             row.surface(in: .capsule)
+        }
+    }
+
+    private var mark: some View {
+        ThemedIcon(toast.style == .error ? Theme.Icon.errorFilled : toast.style == .success ? Theme.Icon.successFilled : Theme.Icon.infoFilled)
+            .foregroundStyle(toast.style == .error ? Theme.danger : toast.style == .success ? Theme.positive : Theme.accent)
+    }
+
+    private func message(lines: Int = 3) -> some View {
+        Text(toast.message)
+            .font(Theme.Font.secondaryMedium)
+            .lineLimit(lines)
+            .toastAccessibilityAction(toast.action, dismiss: dismiss)
+            .toastFocus(focus, .message)
+    }
+
+    @ViewBuilder private var buttons: some View {
+        if let second = toast.secondary {
+            button(second, frame: nil)
+                .accessibilityIdentifier("toast-secondary")
+                .toastFocus(focus, .secondary)
+        }
+        if let action = toast.action {
+            button(action, frame: onActionFrame)
+                .accessibilityIdentifier("toast-action")
+                .toastFocus(focus, .action)
+                .onDisappear { onActionFrame?(.null) }
         }
     }
 

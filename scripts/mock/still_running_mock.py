@@ -87,6 +87,15 @@ def register(d):
         b = body(req)
         return say(h, req.match["id"]) if not any(b.get(k) for k in PLAIN_ONLY) else False
 
+    def reset():
+        """Every test starts again: the facts card's Pass may be pressed again (mock_hub.py keeps its accepts across
+        /mock/reset), and no session keeps the monitor a close gave it."""
+        hub.BRIEF_ACCEPTED.clear()
+        for s in hub.SESSIONS:
+            if any(b.get("id") == MONITOR["id"] for b in s.get("background") or []):
+                s["background"] = [b for b in s["background"] if b.get("id") != MONITOR["id"]]
+
+    d.on_reset(reset)
     d.route("PATCH", r"/api/v1/todos/(?P<id>[^/]+)", patch)
     d.route("POST", r"/api/v1/todos/(?P<id>[^/]+)/accept", plain)
     d.route("POST", r"/api/v1/todos/(?P<id>[^/]+)/asks/.+/answer", plain)

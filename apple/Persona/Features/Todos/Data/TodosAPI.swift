@@ -173,21 +173,9 @@ nonisolated extension APIClient {
     /// `X-Persona-Op-Id`: a repeat after an unknown outcome gets the first one's answer. The answer carries the row as it
     /// reads after it, which says whether the ask still waits.
     func answerAsk(todo id: String, ask: String, _ answer: TodoAskAnswer, opID: UUID) async throws -> TodoAskAnswered {
-        try await answerAskReply(todo: id, ask: ask, answer, opID: opID).answered
-    }
-
-    /// `answerAsk` with what the to-do's Agent still runs once a Pass closed it (#25811): read here until the generated
-    /// `TodoAskAnswered` carries `still_running` (#25875).
-    func answerAskReply(todo id: String, ask: String, _ answer: TodoAskAnswer,
-                        opID: UUID) async throws -> (answered: TodoAskAnswered, stillRunning: StillRunningWork?) {
-        struct Still: Decodable {
-            var stillRunning: StillRunningWork?
-            enum CodingKeys: String, CodingKey { case stillRunning = "still_running" }
-        }
         let data = try await request("POST", "/api/v1/todos/\(Self.todoPath(id))/asks/\(Self.todoPath(ask))/answer", body: answer,
                                      timeout: Self.todoRelayWait, opID: opID)
-        let work = (try? JSON.decoder.decode(Still.self, from: data))?.stillRunning
-        return (try JSON.decoder.decode(TodoAskAnswered.self, from: data), work?.isSaid == true ? work : nil)
+        return try JSON.decoder.decode(TodoAskAnswered.self, from: data)
     }
 
     /// Restore on an inactive to-do (`PUT …/restored`): activity for its status, never an edit.
