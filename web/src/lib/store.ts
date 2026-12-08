@@ -131,7 +131,7 @@ export interface State {
   /** Per-manager cursors for closed rows older than the bounded default list (#15683). */
   closedCursors: Record<string, TodoClosedCursor>;
   closedLoading: boolean;
-  closedError: string | null;
+  closedErrors: Partial<Record<string, { cursor: string; message: string }>>;
   /** Optional server-computed `board` projection tree from GET /todos under todos_v2 (#15800). */
   todoBoard: TodoBoardProjection | null;
   /** Per-assistant boards from the same response as the rows and the merged board. */
@@ -167,7 +167,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     sharedBlockers: [],
     closedCursors: {},
     closedLoading: false,
-    closedError: null,
+    closedErrors: {},
     todoBoard: null,
     boardsByManager: undefined,
     scopedTodoBoard: undefined,
@@ -1664,6 +1664,20 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
   set({ sessions: { ...state.sessions, [s.machine_id]: next }, ...syncAssistant(s.machine_id, [s]) });
 }
 
+/**
+ * Optimistically records an archive/unarchive on the machine's live session row (#26006).
+ * The archive POST succeeds and `refreshAssistant()` drops the conversation from the
+ * assistant snapshot (withArchived=false), but the WS `sessions` list can lag; without
+ * this flag `sidebarConversations` re-injects the stale unarchived live row into Recent
+ * until the next push. The hub's own next sessions push agrees (it carries archived).
+ */
+export function setConversationArchived(machineId: string, sessionId: string, archived: boolean) {
+  const list = state.sessions[machineId];
+  if (!list?.some((x) => x.session_id === sessionId)) return;
+  const next = list.map((x) => (x.session_id === sessionId ? { ...x, archived } : x));
+  set({ sessions: { ...state.sessions, [machineId]: next }, ...syncAssistant(machineId, next) });
+}
+
 /** What became of each conversation the assistant was read again for (unlistedConversations), by the page it was read
  *  for (pageOf: another manager's page reads its own answer): the reads so far, at most UNLISTED_TRIES; whether one is
  *  on its way; and whether a row of it came meanwhile (archived, renamed: a state newer than that read's), in which case
@@ -2096,9 +2110,9 @@ function applyTodos({ answer, owner, etag, revision, notModified, boardReady }: 
     boardsByManager,
     todoRead: { settings_revision, settings_revisions_by_manager, todo_contract, count_revision, count_revisions_by_manager },
     scopedTodoBoard: board && !boardsByManager ? scopedTodoBoard : undefined,
+    // A full refresh invalidates in-flight history reads but preserves the cursors and their failures.
     closedCursors: { ...answer.closed_cursors, ...state.closedCursors },
     closedLoading: false,
-    closedError: null,
     todosSupported: true,
     todosLoaded: true,
     todosError: null,
@@ -2184,8 +2198,8 @@ export function putTodo(todo: Todo, insert = false) {
   publishTodoCache(replaceTodo(cache, before, { ...before, ...todo, primary_wait: todo.primary_wait, wait: todo.wait }));
 }
 
-export function setClosedHistoryLoading(closedLoading: boolean, closedError: string | null) {
-  set({ closedLoading, closedError });
+export function setClosedHistoryLoading(closedLoading: boolean) {
+  set({ closedLoading });
 }
 
 export function updateTodoCache(
