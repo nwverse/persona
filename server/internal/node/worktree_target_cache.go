@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -486,6 +487,7 @@ func seedExt4FromCache(ctx context.Context, cacheTarget, stageTarget string) err
 
 func isWritableCachePath(slashRel string) bool {
 	return filepath.Dir(slashRel) == "." ||
+		strings.HasSuffix(slashRel, ".d") ||
 		strings.Contains("/"+slashRel, "/"+cargoProfileFinger+"/") ||
 		strings.Contains("/"+slashRel, "/fingerprint/") ||
 		strings.Contains("/"+slashRel, "/run/")
@@ -526,20 +528,14 @@ type cargoTargetPlan struct {
 
 func classifyCargoTarget(wtDir, wtTarget string) (cargoTargetPlan, error) {
 	wsCrates := workspaceCrateNames(wtDir)
-	absRoot, err := filepath.Abs(wtDir)
-	if err != nil {
-		return cargoTargetPlan{}, err
-	}
-	roots := []string{filepath.Clean(absRoot)}
-	if real := realPath(roots[0]); real != "" && real != roots[0] {
-		roots = append(roots, filepath.Clean(real))
-	}
+	roots := uniqueCleanPaths(wtDir)
+	targetRoots := uniqueCleanPaths(wtTarget)
 
 	profiles := discoverCargoProfiles(wtTarget)
 	out := cargoTargetPlan{profiles: make([]cargoProfilePlan, 0, len(profiles))}
 	for _, relProfile := range profiles {
 		profDir := filepath.Join(wtTarget, relProfile)
-		plan, err := classifyCargoProfile(profDir, relProfile, roots, wsCrates)
+		plan, err := classifyCargoProfile(profDir, relProfile, roots, targetRoots, wsCrates)
 		if err != nil {
 			return cargoTargetPlan{}, err
 		}
@@ -548,6 +544,19 @@ func classifyCargoTarget(wtDir, wtTarget string) (cargoTargetPlan, error) {
 		}
 	}
 	return out, nil
+}
+
+func uniqueCleanPaths(p string) []string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return []string{filepath.Clean(p)}
+	}
+	clean := filepath.Clean(abs)
+	out := []string{clean}
+	if real := realPath(clean); real != "" && filepath.Clean(real) != clean {
+		out = append(out, filepath.Clean(real))
+	}
+	return out
 }
 
 func discoverCargoProfiles(wtTarget string) []string {
@@ -611,35 +620,41 @@ func isHex16(s string) bool {
 	return len(s) == 16 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
-func classifyCargoProfile(profDir, relProfile string, roots []string, wsCrates map[string]bool) (cargoProfilePlan, error) {
+func classifyCargoProfile(profDir, relProfile string, roots, targetRoots []string, wsCrates map[string]bool) (cargoProfilePlan, error) {
 	plan := cargoProfilePlan{relProfile: relProfile}
 	if isDir(filepath.Join(profDir, cargoProfileDep)) && isDir(filepath.Join(profDir, cargoProfileFinger)) {
-		if err := classifyClassicCargoProfile(profDir, roots, wsCrates, &plan); err != nil {
+		if err := classifyClassicCargoProfile(profDir, roots, targetRoots, wsCrates, &plan); err != nil {
 			return cargoProfilePlan{}, err
 		}
 	}
 	if isCargoNewLayoutProfile(profDir) {
-		if err := classifyNewLayoutCargoProfile(profDir, roots, wsCrates, &plan); err != nil {
+		if err := classifyNewLayoutCargoProfile(profDir, roots, targetRoots, wsCrates, &plan); err != nil {
 			return cargoProfilePlan{}, err
 		}
 	}
 	return plan, nil
 }
 
-func classifyNewLayoutCargoProfile(profDir string, roots []string, wsCrates map[string]bool, plan *cargoProfilePlan) error {
+func classifyNewLayoutCargoProfile(profDir string, roots, targetRoots []string, wsCrates map[string]bool, plan *cargoProfilePlan) error {
 	buildRoot := filepath.Join(profDir, cargoProfileBuild)
 	crateEntries, err := os.ReadDir(buildRoot)
 	if err != nil {
 		return err
 	}
+	tainted := maps.Clone(wsCrates)
+	crateDeps := make(map[string]map[string]bool)
+	type crateUnits struct {
+		dirName   string
+		crateName string
+		hashes    []string
+	}
+	var candidates []crateUnits
+
 	for _, ce := range crateEntries {
 		if !ce.IsDir() {
 			continue
 		}
 		crateName := normalizeCrateName(ce.Name())
-		if wsCrates[crateName] {
-			continue
-		}
 		crateDir := filepath.Join(buildRoot, ce.Name())
 		unitEntries, err := os.ReadDir(crateDir)
 		if err != nil {
@@ -647,36 +662,47 @@ func classifyNewLayoutCargoProfile(profDir string, roots []string, wsCrates map[
 		}
 		var hashes []string
 		depFiles := 0
-		skipCrate := false
+		directTaint := tainted[crateName]
 		for _, ue := range unitEntries {
 			if !ue.IsDir() || !isHex16(ue.Name()) {
 				continue
 			}
-			hashes = append(hashes, ue.Name())
-			outDir := filepath.Join(crateDir, ue.Name(), "out")
-			outEntries, err := os.ReadDir(outDir)
-			if err != nil {
-				continue
-			}
-			for _, oe := range outEntries {
-				if oe.IsDir() || !strings.HasSuffix(oe.Name(), ".d") {
-					continue
+			h := ue.Name()
+			hashes = append(hashes, h)
+			unitDir := filepath.Join(crateDir, h)
+			outDir := filepath.Join(unitDir, "out")
+			if outEntries, err := os.ReadDir(outDir); err == nil {
+				for _, oe := range outEntries {
+					if oe.IsDir() || !strings.HasSuffix(oe.Name(), ".d") {
+						continue
+					}
+					depFiles++
+					touches, perr := depinfoTouchesWorkspace(filepath.Join(outDir, oe.Name()), roots, targetRoots)
+					if perr != nil || touches {
+						directTaint = true
+					}
 				}
-				depFiles++
-				touches, perr := depinfoTouchesWorkspace(filepath.Join(outDir, oe.Name()), roots)
-				if perr != nil || touches {
-					skipCrate = true
-					break
-				}
 			}
-			if skipCrate {
-				break
+			if runStdoutContainsRoot(filepath.Join(unitDir, "run"), roots) {
+				directTaint = true
 			}
+			recordCrateDeps(crateDeps, crateName, readFingerprintDepNames(filepath.Join(unitDir, "fingerprint")))
 		}
-		if skipCrate || depFiles == 0 {
+		if directTaint || depFiles == 0 {
+			tainted[crateName] = true
 			continue
 		}
-		for _, h := range hashes {
+		candidates = append(candidates, crateUnits{dirName: ce.Name(), crateName: crateName, hashes: hashes})
+	}
+
+	propagateTaintedCrates(tainted, crateDeps)
+
+	for _, c := range candidates {
+		if tainted[c.crateName] {
+			continue
+		}
+		crateDir := filepath.Join(buildRoot, c.dirName)
+		for _, h := range c.hashes {
 			unitDir := filepath.Join(crateDir, h)
 			outDir := filepath.Join(unitDir, "out")
 			_ = filepath.WalkDir(outDir, func(p string, d fs.DirEntry, walkErr error) error {
@@ -695,11 +721,10 @@ func classifyNewLayoutCargoProfile(profDir string, roots []string, wsCrates map[
 				return nil
 			})
 			if isDir(filepath.Join(unitDir, "fingerprint")) {
-				plan.thirdPartyWritableTrees = append(plan.thirdPartyWritableTrees, filepath.Join(cargoProfileBuild, ce.Name(), h, "fingerprint"))
+				plan.thirdPartyWritableTrees = append(plan.thirdPartyWritableTrees, filepath.Join(cargoProfileBuild, c.dirName, h, "fingerprint"))
 			}
-			runDir := filepath.Join(unitDir, "run")
-			if isDir(runDir) && !runStdoutContainsRoot(runDir, roots) {
-				plan.thirdPartyWritableTrees = append(plan.thirdPartyWritableTrees, filepath.Join(cargoProfileBuild, ce.Name(), h, "run"))
+			if isDir(filepath.Join(unitDir, "run")) {
+				plan.thirdPartyWritableTrees = append(plan.thirdPartyWritableTrees, filepath.Join(cargoProfileBuild, c.dirName, h, "run"))
 			}
 		}
 	}
@@ -719,17 +744,19 @@ func runStdoutContainsRoot(runDir string, roots []string) bool {
 	return false
 }
 
-func classifyClassicCargoProfile(profDir string, roots []string, wsCrates map[string]bool, plan *cargoProfilePlan) error {
+func classifyClassicCargoProfile(profDir string, roots, targetRoots []string, wsCrates map[string]bool, plan *cargoProfilePlan) error {
 	depsDir := filepath.Join(profDir, cargoProfileDep)
 	depEntries, err := os.ReadDir(depsDir)
 	if err != nil {
 		return err
 	}
 
-	// Build map from depinfo stem ("crate_name-0123456789abcdef") to whether it is strictly third-party.
+	// Build map from depinfo stem ("crate_name-0123456789abcdef") to whether it is direct third-party,
+	// and collect direct taints + fingerprint dependency edges before propagating taint transitively.
 	stemThirdParty := make(map[string]bool)
 	crateThirdParty := make(map[string]bool)
-	crateWorkspace := make(map[string]bool)
+	tainted := maps.Clone(wsCrates)
+	crateDeps := make(map[string]map[string]bool)
 
 	for _, e := range depEntries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".d") {
@@ -737,20 +764,50 @@ func classifyClassicCargoProfile(profDir string, roots []string, wsCrates map[st
 		}
 		stem := strings.TrimSuffix(e.Name(), ".d")
 		crateName := normalizeCrateName(stripCargoHash(stem))
-		if wsCrates[crateName] {
+		if tainted[crateName] {
 			stemThirdParty[stem] = false
-			crateWorkspace[crateName] = true
 			continue
 		}
-		touches, perr := depinfoTouchesWorkspace(filepath.Join(depsDir, e.Name()), roots)
+		touches, perr := depinfoTouchesWorkspace(filepath.Join(depsDir, e.Name()), roots, targetRoots)
 		if perr != nil || touches {
 			stemThirdParty[stem] = false
-			crateWorkspace[crateName] = true
+			tainted[crateName] = true
 			continue
 		}
 		stemThirdParty[stem] = true
 		crateThirdParty[crateName] = true
 	}
+
+	buildRoot := filepath.Join(profDir, cargoProfileBuild)
+	skippedBuildDir := make(map[string]bool)
+	buildEntries, buildReadErr := os.ReadDir(buildRoot)
+	if buildReadErr == nil {
+		for _, be := range buildEntries {
+			if !be.IsDir() {
+				continue
+			}
+			crateName := normalizeCrateName(stripCargoHash(be.Name()))
+			subDir := filepath.Join(buildRoot, be.Name())
+			if tainted[crateName] || !crateThirdParty[crateName] || buildDirContainsWorkspaceRoot(subDir, roots) {
+				tainted[crateName] = true
+				skippedBuildDir[be.Name()] = true
+			}
+		}
+	}
+
+	fpRoot := filepath.Join(profDir, cargoProfileFinger)
+	fpEntries, fpReadErr := os.ReadDir(fpRoot)
+	if fpReadErr == nil {
+		for _, fe := range fpEntries {
+			if !fe.IsDir() {
+				continue
+			}
+			crateName := normalizeCrateName(stripCargoHash(fe.Name()))
+			recordCrateDeps(crateDeps, crateName, readFingerprintDepNames(filepath.Join(fpRoot, fe.Name())))
+		}
+	}
+
+	propagateTaintedCrates(tainted, crateDeps)
 
 	for _, e := range depEntries {
 		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
@@ -758,6 +815,10 @@ func classifyClassicCargoProfile(profDir string, roots []string, wsCrates map[st
 		}
 		stem := depArtifactStem(e.Name(), stemThirdParty)
 		if stem == "" || !stemThirdParty[stem] {
+			continue
+		}
+		crateName := normalizeCrateName(stripCargoHash(stem))
+		if tainted[crateName] {
 			continue
 		}
 		info, err := e.Info()
@@ -770,22 +831,18 @@ func classifyClassicCargoProfile(profDir string, roots []string, wsCrates map[st
 		})
 	}
 
-	buildRoot := filepath.Join(profDir, cargoProfileBuild)
 	thirdPartyBuildKeys := make(map[string]bool)
-	if buildEntries, err := os.ReadDir(buildRoot); err == nil {
+	if buildReadErr == nil {
 		for _, be := range buildEntries {
-			if !be.IsDir() {
+			if !be.IsDir() || skippedBuildDir[be.Name()] {
 				continue
 			}
 			crateName := normalizeCrateName(stripCargoHash(be.Name()))
-			if wsCrates[crateName] || crateWorkspace[crateName] || !crateThirdParty[crateName] {
-				continue
-			}
-			subDir := filepath.Join(buildRoot, be.Name())
-			if buildDirContainsWorkspaceRoot(subDir, roots) {
+			if tainted[crateName] || !crateThirdParty[crateName] {
 				continue
 			}
 			thirdPartyBuildKeys[be.Name()] = true
+			subDir := filepath.Join(buildRoot, be.Name())
 			_ = filepath.WalkDir(subDir, func(p string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil || d.IsDir() || !d.Type().IsRegular() {
 					return nil
@@ -804,14 +861,13 @@ func classifyClassicCargoProfile(profDir string, roots []string, wsCrates map[st
 		}
 	}
 
-	fpRoot := filepath.Join(profDir, cargoProfileFinger)
-	if fpEntries, err := os.ReadDir(fpRoot); err == nil {
+	if fpReadErr == nil {
 		for _, fe := range fpEntries {
 			if !fe.IsDir() {
 				continue
 			}
 			crateName := normalizeCrateName(stripCargoHash(fe.Name()))
-			if wsCrates[crateName] || crateWorkspace[crateName] || !crateThirdParty[crateName] {
+			if tainted[crateName] || !crateThirdParty[crateName] {
 				continue
 			}
 			if strings.Contains(fe.Name(), "-") {
@@ -825,6 +881,75 @@ func classifyClassicCargoProfile(profDir string, roots []string, wsCrates map[st
 	}
 
 	return nil
+}
+
+func readFingerprintDepNames(fpDir string) []string {
+	entries, err := os.ReadDir(fpDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(fpDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Deps [][]json.RawMessage `json:"deps"`
+		}
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		for _, row := range doc.Deps {
+			if len(row) < 2 {
+				continue
+			}
+			var depName string
+			if json.Unmarshal(row[1], &depName) != nil || depName == "" || depName == "build_script_build" {
+				continue
+			}
+			out = append(out, normalizeCrateName(depName))
+		}
+	}
+	return out
+}
+
+func recordCrateDeps(crateDeps map[string]map[string]bool, crateName string, deps []string) {
+	if len(deps) == 0 {
+		return
+	}
+	set := crateDeps[crateName]
+	if set == nil {
+		set = make(map[string]bool, len(deps))
+		crateDeps[crateName] = set
+	}
+	for _, dep := range deps {
+		if dep != crateName {
+			set[dep] = true
+		}
+	}
+}
+
+func propagateTaintedCrates(tainted map[string]bool, crateDeps map[string]map[string]bool) {
+	changed := true
+	for changed {
+		changed = false
+		for crateName, deps := range crateDeps {
+			if tainted[crateName] {
+				continue
+			}
+			for dep := range deps {
+				if tainted[dep] {
+					tainted[crateName] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
 }
 
 func isBuildRunFingerprint(fpDir string) bool {
@@ -931,13 +1056,22 @@ func workspaceCrateNames(wtDir string) map[string]bool {
 }
 
 // depinfoTouchesWorkspace parses a Cargo .d file and returns true when any prerequisite path is
-// relative (or resolves inside wtRoots), keeping third-party sharing strictly limited to external deps.
-func depinfoTouchesWorkspace(depPath string, wtRoots []string) (bool, error) {
+// relative (or resolves inside wtRoots outside targetRoots), keeping third-party sharing strictly limited
+// to external deps while ignoring generated $OUT_DIR artifacts under targetRoots.
+func depinfoTouchesWorkspace(depPath string, wtRoots, targetRoots []string) (bool, error) {
 	data, err := os.ReadFile(depPath)
 	if err != nil {
 		return true, err
 	}
 	for _, line := range splitDepinfoLogicalLines(string(data)) {
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "#") {
+			for _, root := range wtRoots {
+				if strings.Contains(trimmed, root) {
+					return true, nil
+				}
+			}
+			continue
+		}
 		depsPart, ok := splitDepinfoRule(line)
 		if !ok {
 			continue
@@ -953,6 +1087,16 @@ func depinfoTouchesWorkspace(depPath string, wtRoots []string) (bool, error) {
 			resolved := cleanTok
 			if r := realPath(cleanTok); r != "" {
 				resolved = filepath.Clean(r)
+			}
+			inTarget := false
+			for _, tRoot := range targetRoots {
+				if targetCachePathWithin(cleanTok, tRoot) || targetCachePathWithin(resolved, tRoot) {
+					inTarget = true
+					break
+				}
+			}
+			if inTarget {
+				continue
 			}
 			for _, root := range wtRoots {
 				if targetCachePathWithin(cleanTok, root) || targetCachePathWithin(resolved, root) {

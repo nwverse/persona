@@ -75,16 +75,29 @@ func TestDepinfoClassificationAndDParser(t *testing.T) {
 	if err := os.WriteFile(extDep, []byte(contentExt), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	touches, err := depinfoTouchesWorkspace(extDep, []string{wsRoot})
+	targetRoot := filepath.Join(wsRoot, "target")
+	escapeDepPath := func(p string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(p, "\\", "\\\\"), " ", "\\ ")
+	}
+	contentOutDir := "/out/libserde.rlib: \\\n  " + escapeDepPath(filepath.Join(extRoot, "lib.rs")) + " \\\n  " + escapeDepPath(filepath.Join(targetRoot, "debug", "build", "serde", "50f2", "out", "private.rs")) + "\n"
+	outDirDep := filepath.Join(dir, "outdir.d")
+	if err := os.WriteFile(outDirDep, []byte(contentOutDir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	touches, err := depinfoTouchesWorkspace(extDep, []string{wsRoot}, []string{targetRoot})
 	if err != nil || touches {
 		t.Fatalf("ext depinfo: touches=%t err=%v, want false/nil", touches, err)
+	}
+	touches, err = depinfoTouchesWorkspace(outDirDep, []string{wsRoot}, []string{targetRoot})
+	if err != nil || touches {
+		t.Fatalf("generated OUT_DIR depinfo under target/: touches=%t err=%v, want false/nil", touches, err)
 	}
 
 	relDep := filepath.Join(dir, "rel.d")
 	if err := os.WriteFile(relDep, []byte("/out/app.d: src/lib.rs\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	touches, err = depinfoTouchesWorkspace(relDep, []string{wsRoot})
+	touches, err = depinfoTouchesWorkspace(relDep, []string{wsRoot}, []string{targetRoot})
 	if err != nil || !touches {
 		t.Fatalf("relative depinfo: touches=%t err=%v, want true/nil", touches, err)
 	}
@@ -94,9 +107,55 @@ func TestDepinfoClassificationAndDParser(t *testing.T) {
 	if err := os.WriteFile(absWsDep, []byte("/out/app.rlib: "+wsFileEscaped+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	touches, err = depinfoTouchesWorkspace(absWsDep, []string{wsRoot})
+	touches, err = depinfoTouchesWorkspace(absWsDep, []string{wsRoot}, []string{targetRoot})
 	if err != nil || !touches {
 		t.Fatalf("workspace-abs depinfo: touches=%t err=%v, want true/nil", touches, err)
+	}
+
+	envDep := filepath.Join(dir, "envdep.d")
+	contentEnvDep := "/out/libserde_core.rlib: /opt/registry/lib.rs\n\n# env-dep:OUT_DIR=" + filepath.Join(targetRoot, "debug", "build", "serde_core", "b0f5", "out") + "\n"
+	if err := os.WriteFile(envDep, []byte(contentEnvDep), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	touches, err = depinfoTouchesWorkspace(envDep, []string{wsRoot}, []string{targetRoot})
+	if err != nil || !touches {
+		t.Fatalf("env-dep OUT_DIR depinfo: touches=%t err=%v, want true/nil", touches, err)
+	}
+
+	// Verify transitive taint excludes downstream crates whose fingerprint JSON deps reference a tainted crate.
+	prof := filepath.Join(dir, "prof")
+	for _, d := range []string{
+		filepath.Join(prof, "deps"),
+		filepath.Join(prof, ".fingerprint", "ext_pure-1111111111111111"),
+		filepath.Join(prof, ".fingerprint", "serde_core-2222222222222222"),
+		filepath.Join(prof, ".fingerprint", "serde_json-3333333333333333"),
+	} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(prof, "deps", "ext_pure-1111111111111111.d"), []byte("/x/libext_pure.rlib: /opt/registry/ext_pure/lib.rs\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, "deps", "libext_pure-1111111111111111.rlib"), []byte("pure"), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, "deps", "serde_core-2222222222222222.d"), []byte("/x/libserde_core.rlib: /opt/registry/serde_core/lib.rs\n# env-dep:OUT_DIR="+filepath.Join(targetRoot, "debug", "build", "serde_core", "out")+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, "deps", "libserde_core-2222222222222222.rlib"), []byte("core"), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, "deps", "serde_json-3333333333333333.d"), []byte("/x/libserde_json.rlib: /opt/registry/serde_json/lib.rs\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, "deps", "libserde_json-3333333333333333.rlib"), []byte("json"), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, ".fingerprint", "ext_pure-1111111111111111", "lib-ext_pure.json"), []byte(`{"deps":[]}`), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, ".fingerprint", "serde_core-2222222222222222", "lib-serde_core.json"), []byte(`{"deps":[]}`), 0o644)
+	_ = os.WriteFile(filepath.Join(prof, ".fingerprint", "serde_json-3333333333333333", "lib-serde_json.json"), []byte(`{"deps":[[1,"serde_core",false,99],[2,"ext_pure",false,11]]}`), 0o644)
+
+	plan, err := classifyCargoProfile(prof, "debug", []string{wsRoot}, []string{targetRoot}, map[string]bool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotFiles []string
+	for _, f := range plan.thirdPartyFiles {
+		gotFiles = append(gotFiles, filepath.ToSlash(f.rel))
+	}
+	gotJoined := strings.Join(gotFiles, ",")
+	if !strings.Contains(gotJoined, "libext_pure-1111111111111111.rlib") {
+		t.Fatalf("expected untainted ext_pure retained, got %v", gotFiles)
+	}
+	if strings.Contains(gotJoined, "serde_core") || strings.Contains(gotJoined, "serde_json") {
+		t.Fatalf("expected OUT_DIR-tainted serde_core and downstream serde_json excluded, got %v", gotFiles)
 	}
 }
 
@@ -233,6 +292,20 @@ func TestWorktreeTargetCacheExt4HardlinkRoAndEvictionAndRollback(t *testing.T) {
 	fpFile, err := os.Stat(filepath.Join(wt2, "target", "debug", ".fingerprint", "ext_dep-0123456789abcdef", "lib-ext_dep"))
 	if err != nil || fpFile.Mode()&0o200 == 0 {
 		t.Fatalf("expected 3p .fingerprint file to remain writable, got %v err=%v", fpFile, err)
+	}
+	cacheDep, err := os.Stat(filepath.Join(cacheRoot, key, "target", "debug", "deps", "ext_dep-0123456789abcdef.d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDep, err := os.Stat(filepath.Join(wt2, "target", "debug", "deps", "ext_dep-0123456789abcdef.d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(cacheDep, wtDep) {
+		t.Fatal("expected ext4 seeded .d depinfo to be copied per worktree rather than hardlinked")
+	}
+	if wtDep.Mode()&0o200 == 0 {
+		t.Fatalf("expected ext4 seeded .d depinfo to remain writable, got %o", wtDep.Mode())
 	}
 	if _, err := os.Stat(filepath.Join(wt2, "target", "debug", "deps", "libws_app-fedcba9876543210.rlib")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected workspace crate rlib NOT to be seeded in ext4 mode, got err=%v", err)
@@ -460,6 +533,7 @@ mod tests {
 		}
 		if meta, merr := readTargetCacheMeta(filepath.Join(cacheDir, targetCacheMetaFile)); merr == nil && meta.Mode == targetCacheModeExt4 {
 			assertFirstRlibSharedReadOnly(t, cacheDir, filepath.Join(wt2, "target"))
+			assertAllDepinfoWritable(t, filepath.Join(wt2, "target"))
 		}
 	}
 
@@ -467,6 +541,28 @@ mod tests {
 	n.worktreeBuildCache.Store(false)
 	if _, err := n.worktreeRemove(t.Context(), "", wt2, false, false); err != nil {
 		t.Fatalf("worktreeRemove wt2 after rollback failed: %v", err)
+	}
+}
+
+func assertAllDepinfoWritable(t *testing.T, wtTarget string) {
+	t.Helper()
+	var checked int
+	_ = filepath.WalkDir(wtTarget, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".d") {
+			return nil
+		}
+		info, ierr := os.Stat(p)
+		if ierr != nil {
+			t.Fatal(ierr)
+		}
+		if info.Mode()&0o200 == 0 {
+			t.Fatalf("expected seeded depinfo %s to remain writable, got %o", p, info.Mode())
+		}
+		checked++
+		return nil
+	})
+	if checked == 0 {
+		t.Fatalf("expected at least one .d depinfo file under %s", wtTarget)
 	}
 }
 
