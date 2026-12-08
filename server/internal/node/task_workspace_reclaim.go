@@ -179,9 +179,14 @@ func (e *workspaceExecutor) removeReclaimCheckout(ctx context.Context, r *taskwo
 	if !slices.Contains(j.Cleanup.RetainedPaths, r.CommonDir) {
 		j.Cleanup.RetainedPaths = append(j.Cleanup.RetainedPaths, r.CommonDir)
 	}
+	if e.n != nil {
+		e.n.harvestWorktreeTargetCache(ctx, r.Path)
+	}
 	measure := measureWorkspaceRemoval(r.Path, j.Cleanup)
 	if !managedworkspace.RemoveCheckout(ctx, r.CommonDir, r.Path, false, e.git) {
-		return nil, false
+		if !removeSeededWorktreeTarget(r.Path) || !managedworkspace.RemoveCheckout(ctx, r.CommonDir, r.Path, false, e.git) {
+			return nil, false
+		}
 	}
 	r.Removed = true
 	return measure(), true
