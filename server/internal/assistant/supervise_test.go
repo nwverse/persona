@@ -264,9 +264,9 @@ func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {
 // it (one message, not pushed); it answers, stops with the work done: waits for review; rework sends the gaps back
 // (round 1, 2); a third rework goes to the user; accepted closes the todo by review.
 func TestSupervisedTaskRound(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
 	presenceTimes(t, 0, 0)  // the user speaks below; what comes after is not held for them (relay_presence.go)
 	ownerTurnTimes(t, 0, 0) // and no owner-turn gate holds it either (#6394)
+	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
 	f.mu.Lock()
 	prompt, _ := f.starts[0]["prompt"].(string)
