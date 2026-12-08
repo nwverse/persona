@@ -273,7 +273,36 @@ func TestDistBudget(t *testing.T) {
 	// 431,991 B with Go 1.27.4 on the releasecheck generation path (pristine origin/main measures 431,581 B with the
 	// same toolchain, so the hardening adds 410 packed bytes on this merged base). Raise the budget to the measured
 	// union size rather than weakening the gate.
-	const budget = 431_991
+	// PR #25402 (issue #25370, commit 2d435a8dec: reclaim closed runtime launch leases on continuation) reports
+	// `closed: true` on Antigravity session.items for irreversibly closed sessions and flushes runtime-sdk
+	// session.close list updates with schedulePush(0); the only integrations/ change between the #25258 budget raise
+	// and the v0.11.0-beta.4 source 0fec159ed0. The generated set measures 432,022 B with the module-pinned
+	// Go 1.27.1 on both the macOS CLI/Web release runner (run 47868293557, job 146805189808:
+	// "generated runtime packages are 432022 bytes, over the budget of 431991") and a Linux host at origin/main
+	// 23ecf0c892 (the five later commits do not touch integrations/). Raise the budget by the measured 31 B rather
+	// than weakening the gate (#25523).
+	// The v0.12.0 stable CLI/Web run 47951550686 (dispatched from 09376629b9, job 147090659311, step 8) failed at
+	// 433,177 B against this 432,022 ceiling. The growth is the #25622 runtime wave (commit a0b3263af1,
+	// "fix(update,nodeupdate,devices): reject node binaries built without embedded runtime packages"): it adds the
+	// new integrations/runtime-sdk/lib/powershell.js PowerShell 7 helper (+51 lines) with its test and a
+	// package.js entry, plus small Antigravity runtime.js and dsh/companion.mjs additions. The same deterministic
+	// measurement reproduces at 433,177 B on a Linux host with the module-pinned Go 1.27.1 (GOTOOLCHAIN=auto) at
+	// the budget branch base 5022dee5db (current origin/main); the macOS release runner reported the identical
+	// number. Raise the budget by the measured 1,155 B rather than weakening the gate (#25683).
+	// Skipping content-search tool (Grep/grep_search/ripgrep) regex `pattern` in the Inbox path-glob check
+	// (antigravity/lib/inbox-policy.js isContentSearchTool; #25728) adds 121 B (433,177 B -> 433,298 B).
+	// Classifying Antigravity `Verification Required` streamed/native errors, preserving owner `prompt_notice.error`
+	// across intermediate tool calls in `map.js`/`transcriptStateEvidence`, and rotating stale ACP workers on
+	// `Verification Required` in `runtime.js` (issue #25726) adds 393 B (433,298 B -> 433,691 B).
+	// Gating refreshUsageWindows and launchers.check quota refresh on isNativeOAuthChannel in
+	// antigravity/lib/runtime.js (#25755) adds 19 B (433,691 B -> 433,710 B).
+	// Enforcing Agy declaration budgets and #10756 meta-tool protection in folded mode (`mcp-proxy.mjs`), merging
+	// proxy-hidden core tools into `persona_tools_search`, and rewriting `persona_tool_call` for withheld core tools
+	// to direct upstream `tools/call` (issue #25770) adds 1,742 B (433,710 B -> 435,452 B).
+	// Pi model listing and thinking-level switching in `integrations/pi/lib/pi.js` (#25768, landed before #25788)
+	// plus cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding old-binary respawn
+	// in recycleStale (`antigravity/lib/runtime.js`, #25794, +20 B) bring the measured total to 436,988 B.
+	const budget = 436_988
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
