@@ -58,7 +58,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if effectivePerm == "" {
 		effectivePerm = srcPerm
 	}
-	if err := s.checkContinuationBlockers(ctx, todo, effectivePerm, effectivePerm == "plan", true); err != nil {
+	if err := s.checkContinuationBlockers(ctx, todo, effectivePerm, effectivePerm == "plan", true, false); err != nil {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, continuationBlockerCode(err, "handoff_blocked"), err
 	}
 
@@ -346,7 +346,7 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 }
 
 func (s *Service) stopPlannedPredecessor(ctx context.Context, conversation string, task *PlanTask) ([]TodoAgent, error) {
-	todo, err := s.taskTodoForConversation(conversation, task.ReuseTodo)
+	todo, err := s.taskTodoForConversation(ctx, conversation, task.ReuseTodo)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +402,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 	if live, ok := s.session(ctx, snapshot.SourceMachine, snapshot.SourceSession); ok && live.PermissionMode != "" {
 		pred.session, pred.hasSess = live, true
 	}
-	return todo, checkContinuationPermission(todo.ID, pred, task.Permission, task.Readonly)
+	return todo, checkContinuationPermission(todo.ID, pred, task.Permission, task.Readonly, task.ReadonlyOwnerApproved || ownerStarts(ctx))
 }
 
 func checkHandoffBrief(task *PlanTask, snapshot TodoContextHandoff) error {

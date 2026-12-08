@@ -735,8 +735,8 @@ type agyIdleMatch struct {
 func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThresholds, now time.Time, proactive bool) agyIdleMatch {
 	tokens := int(row.ContextTokens)
 	age := now.Sub(row.UpdatedAt)
-	warm := proactive && policy.warmTokens > 0 && tokens >= policy.warmTokens &&
-		!row.UpdatedAt.IsZero() && age >= 0 && age <= agyWarmCompactMaxAge
+	warmCandidate := policy.assistant && policy.warmTokens > 0 && tokens >= policy.warmTokens
+	warm := warmCandidate && (!proactive || (!row.UpdatedAt.IsZero() && age >= 0 && age <= agyWarmCompactMaxAge))
 	if !policy.Enabled || (!warm && tokens < policy.ContextTokens) {
 		return agyIdleMatch{}
 	}
@@ -770,8 +770,12 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 	switch {
 	case idleEligible:
 		match.threshold = policy.ContextTokens
-	case warm && now.Sub(warmSince) >= agyWarmCompactGrace:
-		match = agyIdleMatch{idleFor: now.Sub(warmSince), threshold: policy.warmTokens, warm: true}
+	case warm && (!proactive || now.Sub(warmSince) >= agyWarmCompactGrace):
+		idleFor := match.idleFor
+		if proactive {
+			idleFor = now.Sub(warmSince)
+		}
+		match = agyIdleMatch{idleFor: idleFor, threshold: policy.warmTokens, warm: true}
 	default:
 		return match
 	}
@@ -815,11 +819,9 @@ func (n *Node) markAgyIdleAttempt(h *runtimeConn, id string, now time.Time, warm
 }
 
 func (n *Node) recordAgyIdleSuccess(h *runtimeConn, id string, attempt agyIdleAttempt, rowUpdatedAt time.Time) {
-	if runtimeConnClosed(h) || (n.runtimes != nil && n.runtimes.ownerOf(id) != h) {
-		return
-	}
+	staleOwner := runtimeConnClosed(h) || (n.runtimes != nil && n.runtimes.ownerOf(id) != h)
 	watermark := rowUpdatedAt
-	if h != nil {
+	if !staleOwner && h != nil {
 		if cur, ok := h.row(id); ok && cur.UpdatedAt.After(watermark) {
 			watermark = cur.UpdatedAt
 		}
@@ -828,12 +830,18 @@ func (n *Node) recordAgyIdleSuccess(h *runtimeConn, id string, attempt agyIdleAt
 	n.agyIdleMu.Lock()
 	if st := n.agyIdleSessions[id]; st != nil && attempt.token != 0 && st.attemptToken == attempt.token {
 		st.attemptToken = 0
-		if st.lastRowTime.After(watermark) {
-			watermark = st.lastRowTime
+		if staleOwner {
+			st.attempted = attempt.previousAttempted
+			st.lastAttempt = attempt.previousAt
+			st.warmAttempt = attempt.previousWarm
+		} else {
+			if st.lastRowTime.After(watermark) {
+				watermark = st.lastRowTime
+			}
+			st.compactedRowAt = watermark
+			persist = true
 		}
-		st.compactedRowAt = watermark
 		st.gen++
-		persist = true
 	}
 	n.agyIdleMu.Unlock()
 	if persist {
@@ -1057,9 +1065,10 @@ func isAgySkipPreInputCompactCommand(text string, images int) bool {
 	}
 }
 
-// agyIdleCompactBeforeInput ensures an idle Antigravity session over both thresholds is compacted before delivering
-// new input. If a silent idle compaction is already in flight, it waits for it to finish so the input lands cleanly
-// right after compaction. Failures are logged and never block delivering the caller's message.
+// agyIdleCompactBeforeInput ensures a safe-idle Antigravity session over its idle thresholds—or an Assistant
+// conversation already at its warm compaction window—is compacted before delivering new input. If a silent
+// compaction is already in flight, it waits for it to finish so the input lands cleanly right after compaction.
+// Failures are logged and never block delivering the caller's message.
 func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id, text string, images []proto.Image, isAssistant, lockHeld bool) error {
 	if h == nil || h.agent() != agyAgent || id == "" {
 		return nil
@@ -1121,7 +1130,8 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	}
 	now := n.agyNow()
 	limits := n.agyIdleLimits(n.agyIdleCompactionPolicy(), id, isAssistant)
-	// The short grace is for proactive compaction between messages. A send only starts the existing idle backstop.
+	// Proactive sweeps wait for the one-minute warm grace; on pre-input, a safe-idle Assistant conversation already at
+	// warmTokens compacts immediately before sending so back-to-back (<60s) turns cannot starve warm compaction.
 	match := n.agyIdleReady(h, row, limits, now, false)
 	if match.threshold == 0 {
 		return nil
@@ -1138,7 +1148,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 			n.releaseAgyIdleSlot()
 		}
 	}()
-	attempt := n.markAgyIdleAttempt(h, id, now, false)
+	attempt := n.markAgyIdleAttempt(h, id, now, match.warm)
 	rowUpdatedAt := row.UpdatedAt
 	compaction, err := n.startRuntimeCompactionLocked(ctx, h, id, limits.assistant, true, false)
 	if err != nil {
@@ -1156,7 +1166,11 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 		}
 		return nil
 	}
-	n.logger.Printf("agy %s: pre-input auto-compact after %s idle with %d tokens (>= %d)", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
+	if match.warm {
+		n.logger.Printf("agy %s: pre-input warm auto-compact after %s idle with %d tokens (>= %d)", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
+	} else {
+		n.logger.Printf("agy %s: pre-input auto-compact after %s idle with %d tokens (>= %d)", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
+	}
 	recordFailure := func() {
 		if failure := compaction.failureMessage(); failure != "" {
 			permanent := isAgyIdleUnreadableMessage(failure)

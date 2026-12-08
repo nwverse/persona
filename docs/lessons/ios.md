@@ -50,6 +50,17 @@ while retaining every existing path; pass each printed path as one argument, not
 spaces cannot select another identity. Never fall back to an ad-hoc, Debug or alternate certificate. Verify the formal
 archive **and** export, then entitlements, and keep TestFlight processing as a separate result.
 
+## A hosted release config must carry every value the local one did (2026-12-08, #25892)
+
+The first TestFlight build archived by the hosted iOS release workflow shipped an empty `PersonaPushRelay`:
+`ci_release_config.py apple` builds the config from protected values and had no `app.push_relay`, which the local
+config of every earlier release carried. Nothing failed. The archive, export, upload and TestFlight processing all
+passed, and the phones that installed it told their hubs they had no relay, so the hubs dropped it and background
+pushes stopped. An empty build setting is a valid build setting. When a release moves to another source of
+configuration, check every value the App reads from Info.plist against the old build (`plutil -p` on both
+archives), and give each value the App cannot work without a release check that fails on empty
+(`scripts/release/check_push_relay.py`), not only a key in the generated config.
+
 ## What a development build redid with nothing changed (2026-11-19, #10713)
 
 `scripts/app/sim.sh` rebuilt more than the change it was run for (`docs/operations/testing.md`, "Development builds"):
@@ -297,6 +308,21 @@ launched there, not only after a page is opened again.
 ## A UI test cannot see a label that is cut (#9121)
 
 The Agents capsule drew a filter that was neither chosen nor in the strip's middle as its first two characters and an ellipsis (「工作…」), while VoiceOver and `XCUIElement.label` read the whole name: the button carries its own accessibility label, so the drawn text is not in the accessibility tree and a UI test that asserts labels passes whatever is painted. A width check does not catch it either, since three Chinese or Japanese characters and two characters with an ellipsis take the same room. Guard what is drawn by its pixels: `FilterCapsuleTests` renders a chip and the bare name with `ImageRenderer`, crops both to the ink and compares them, after checking that the comparison tells 「工作中」 from 「工作…」. Screenshots in every shipped language are the other evidence.
+
+## A UI test's burst of typed Chinese can be lost; a person's typing and a paste are not (2026-12-08, #26013)
+
+An eight-character Chinese comment typed with one `typeText` in the Feishu doc comments sheet reached the field as its
+first two characters and nothing more, and the recording showed the keyboard going down: it looked like the box losing
+a user's typing. A build logging the field's every text change, its focus and its appearing showed a single change,
+from empty to those two characters, with no focus change, no field rebuilt and nothing reverted; the same words typed
+one character every 0.5 s, English at 0.3 s a character and a whole sentence pasted from the edit menu all arrived
+whole (the chat's box, the same `LarkComposer`, kept the burst too). XCUITest sends a whole string as one synthesized
+event, which a heavier page can lose past its first characters. Type Chinese in a UI test one character at a time and
+wait for the field to hold what has been typed (`XCTNSPredicateExpectation` on `value == …`,
+`FeishuDocCommentsTests.typeSteadily`): a condition, not a longer sleep. Test a user's "many characters at once" with a
+paste (`UIPasteboard.general.string` set in the test runner, then the field's Paste menu item), asserting every
+character arrives. Before calling lost typing a product bug, log the field's text changes and compare a burst with
+steady typing.
 
 ## Words cut off by a clip still take touches, over the rows below them (2026-11-13, #6645)
 
@@ -2089,6 +2115,22 @@ When a computer disconnects, hub marks sessions unknown, not offline; `AgentStat
   2000 pt/s in a Debug build); a far jump draws the screen it lands on; jumps to a line still animate SwiftUI's
   scroll position.
 
+## A jump to a row an older page just brought in lands off it (2026-12-08, #25685)
+
+- **What happened**: the edge navigator's pick from beyond the loaded history (`ChatView.jumpToInput`) loads the older
+  pages it needs, prepends them, then went to the line with SwiftUI's animated `scrollTo(id:anchor: .center)`.
+  `NewChatLayoutTests/testLongHistoryNavigatorLoadsTheReleasedInput` failed 2 runs in 10: the preview said input 32
+  as the finger let go, the list glided past the rows in between and came to rest on input 30, or in another run on 34.
+- **Why**: none of the rows the page brought in had been laid out. The animated scroll aims once, by the lazy stack's
+  estimated heights, and the real heights of the rows it passes do not move its end: off by a message or two, above
+  or below, depending on how the estimates fall.
+- **Fix**: a line that only an older page brought in is put there without animation, looked for again 0.3 s later
+  (the rows around it are laid out by then, so the second request lands on it), then lit up; the way `landEntry` lands
+  a chat on its saved place. A line already loaded keeps the animated scroll. There is no long glide to it any more:
+  it was a glide over rows the user never saw.
+- **Rule**: a jump to rows that have never been laid out goes there at once and corrects after layout; an animation
+  is only for a target whose way there is already measured.
+
 ## Context compaction as a divider (2026-11-04, #1064)
 
 Claude Code writes three things: `system/compact_boundary` (`compactMetadata.trigger` `manual` / `auto`; idle compaction also `auto`), a following `isCompactSummary` user line,
@@ -2796,7 +2838,9 @@ A worktree's display name and its Agents' conversation names are different comma
   needs a real touch through `idb`), so a DEBUG switch picks the launcher for the screenshot instead (`-showRunHereLauncher`).
 - **DisclosureGroup**: `.tint(.secondary)` on it leaves its chevron in the primary color, so a gray "Details" label sat
   next to a black / white chevron that read as a navigation link. Use a borderless button with the expand / collapse icon
-  in `.secondary`, as `ReadinessCard`'s Details does.
+  in `.secondary`, as `ReadinessCard`'s Details does. Since #23900 a section's own fold is `DisclosureSection`
+  (`apple/Persona/DesignSystem/Disclosure.swift`), which draws its chevron in the accent; the app has no
+  `DisclosureGroup` left.
 
 ## A `Menu` draws no section header over an inline picker (2026-11-11, #3719)
 

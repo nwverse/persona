@@ -14,6 +14,7 @@ import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dic
 import type { HubExtension } from "../../lib/extensions";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
+import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
 import { PERMISSION_MODES } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
@@ -47,6 +48,7 @@ import {
 import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib/task-trust";
 import { ModelLedBundleEntryRow } from "./ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "./WorkspaceCleanupRetention";
 
 const ModelLedBundleDialog = lazyPage(() => import("./ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
@@ -90,6 +92,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  workspace_cleanup_retention?: string;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
   fold_routine_relay_replies?: boolean;
@@ -357,6 +360,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [workspaceRetentionBusy, setWorkspaceRetentionBusy] = useState(false);
   const setWorkspacePreference = async (value: "prefer-existing" | "prefer-new") => {
     setWorkspaceBusy(true);
     try {
@@ -366,6 +370,27 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setWorkspaceBusy(false); }
+  };
+  const setWorkspaceCleanupRetention = async (value: string) => {
+    if (!info || info.manager !== manager || workspaceRetentionBusy) return;
+    if (value === resolveWorkspaceCleanupRetention(info.workspace_cleanup_retention)) return;
+    const previous = info.workspace_cleanup_retention;
+    setWorkspaceRetentionBusy(true);
+    setInfo((i) => i ? { ...i, workspace_cleanup_retention: value } : i);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { workspace_cleanup_retention: value } });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || r.workspace_cleanup_retention !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_cleanup_retention_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, workspace_cleanup_retention: r.workspace_cleanup_retention } : i);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((i) => i ? { ...i, workspace_cleanup_retention: previous } : i);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setWorkspaceRetentionBusy(false);
+    }
   };
   const setPermission = async (mode: string) => {
     setPermissionBusy(true);
@@ -1106,10 +1131,28 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
           </select>
         </Row>
+        <WorkspaceCleanupRetentionRow
+          value={info?.workspace_cleanup_retention}
+          disabled={!info || info.manager !== manager || workspaceRetentionBusy}
+          onChange={(val) => void setWorkspaceCleanupRetention(val)}
+        />
         <TaskTrust manager={manager} machineName={(id) => machines.find((machine) => machine.id === id)?.name || id} />
       </Group>
 
-      {workspaceSettingsInModule ? (
+      {info?.manager === manager && info.workspace_naming_version === WORKSPACE_NAMING_VERSION && (
+        <PageBoundary page="workspace-naming">
+          <Suspense fallback={<Group anchor="workspace-naming"><Loading /></Group>}>
+            <WorkspaceNaming
+              manager={manager}
+              owner={owner}
+              version={info.workspace_naming_version}
+              anchor="workspace-naming"
+            />
+          </Suspense>
+        </PageBoundary>
+      )}
+
+      {workspaceSettingsInModule && (
         <Group anchor="task-workspace-settings" title={t("settings-assistantsettings.task_workspace_moved_title")}>
           <a
             data-settings-row="task-workspace-moved"
@@ -1129,14 +1172,6 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
           </a>
         </Group>
-      ) : info?.manager === manager && info.workspace_naming_version && (
-        <div data-settings-group="workspace-naming">
-          <PageBoundary page="workspace-naming">
-            <Suspense fallback={<Loading />}>
-              <WorkspaceNaming manager={manager} owner={owner} version={info.workspace_naming_version} />
-            </Suspense>
-          </PageBoundary>
-        </div>
       )}
 
       {/* Everyday Agent follow-up and retention. Internal supervision and orchestration controls live below in Advanced automation. */}
@@ -1553,7 +1588,16 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
 
       <PageBoundary page="repositories">
         <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
-          <Repositories manager={manager} owner={owner} defaultExpanded={settingsHash === "repositories"} />
+          <Repositories
+            manager={manager}
+            owner={owner}
+            defaultExpanded={
+              settingsHash === "repositories" ||
+              settingsHash === "repository-mirror-defaults" ||
+              revealAnchor === "repositories" ||
+              revealAnchor === "repository-mirror-defaults"
+            }
+          />
         </Suspense>
       </PageBoundary>
       {!workspaceSettingsInModule && typeof info?.tasks_kernel === "boolean" && (

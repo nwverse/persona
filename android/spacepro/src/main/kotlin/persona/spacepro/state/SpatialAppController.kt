@@ -30,6 +30,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -49,6 +50,7 @@ import persona.core.contracts.ItemsEvent
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Machine
 import persona.core.contracts.MachinesEvent
+import persona.core.contracts.MetricSample
 import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -72,12 +74,14 @@ import persona.core.contracts.api.TunnelException
 import persona.core.contracts.api.ItemsErrorKind
 import persona.core.contracts.api.ItemsQuery
 import persona.core.contracts.api.hubCodedFailure
+import persona.core.contracts.api.InboxAssistantTransport
 import persona.core.contracts.api.InboxFolded
 import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.MessageTransportResult
 import persona.core.contracts.api.ResolveOutcome
 import persona.core.contracts.api.ReviewApi
+import persona.core.contracts.api.TasksApi
 import persona.core.contracts.api.TerminalSize
 import persona.core.contracts.api.UsageDay
 import persona.core.demo.DemoHub
@@ -135,6 +139,7 @@ import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.tunnel.SpaceProSshTunnel
 import persona.spacepro.tunnel.SpaceProTunnelStore
 import persona.spacepro.tunnel.SshTunnelForm
+import persona.spacepro.ui.NativeSpatialWorkbenchDestinations
 import persona.spacepro.ui.SpatialDictationHold
 import persona.spacepro.voice.HubDictationConfig
 import persona.spacepro.voice.ImeVoiceTriggerOutcome
@@ -144,6 +149,8 @@ import persona.spacepro.voice.VoiceOrbState as RecognitionState
 import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -178,8 +185,8 @@ class SpatialAppController(
     /** Turns a capture into the JPEG that goes up; replaced in tests, which cannot decode images. */
     internal var photoStager: suspend (File, ImageLimits) -> File = PhotoStager::stage
     @Volatile private var activeTerminalTransport: HubTerminalTransport? = null
-    private var activeInboxTransport: HttpInboxAssistantTransport? = null
-    private var activeTasksApi: HttpTasksApi? = null
+    private var activeInboxTransport: InboxAssistantTransport? = null
+    private var activeTasksApi: TasksApi? = null
     @Volatile private var activeReviewApi: ReviewApi? = null
     /** Injectable override for deterministic unit tests of SpacePro independent session reviews. */
     internal var reviewApiOverride: ReviewApi? = null
@@ -410,11 +417,13 @@ class SpatialAppController(
         val savedLang = SpatialLocale.loadSavedSelection(app)
         val savedAppearance = SpatialAppearance.fromPrefKey(SpatialLocale.loadAppearanceKey(app))
         val savedCollapsed = SpatialLocale.loadSidebarCollapsed(app)
+        val savedWorkspace = SpatialWorkspacePrefs.load(app)
         _state.update {
             it.copy(
                 selectedLanguageTag = savedLang,
                 spatialAppearance = savedAppearance,
                 sidebarCollapsed = savedCollapsed,
+                savedWorkspace = savedWorkspace,
             )
         }
         val captures = File(app.cacheDir, PhotoCaptureActivity.CAPTURE_DIRECTORY)
@@ -433,17 +442,383 @@ class SpatialAppController(
                 primaryDestination = destination,
                 settingsOpen = false,
                 activeWebDestination = null,
+                forceWebParity = false,
             )
         }
     }
 
-    fun openHubWebDestination(destination: HubWebDestination?) {
+    fun openHubWebDestination(destination: HubWebDestination?, forceWeb: Boolean = false) {
         _state.update {
             it.copy(
                 activeWebDestination = destination,
+                forceWebParity = forceWeb,
                 settingsOpen = false,
             )
         }
+        if (destination != null && !forceWeb && destination in NativeSpatialWorkbenchDestinations) {
+            refreshHubParity()
+        }
+    }
+
+    /** Refreshes Hub parity snapshot (Inbox, To-dos, Machine loads, Usage, Extensions) for native workbenches. */
+    fun refreshHubParity() {
+        val hubGen: Long
+        val connection: OkHttpHubConnection?
+        val demo: DemoHub?
+        val childScope: CoroutineScope
+        synchronized(hubStorageLock) {
+            hubGen = lifecycleGen
+            connection = activeLiveConnection
+            demo = activeDemoHub
+            childScope = hubCoroutineScope ?: scope
+        }
+        if (connection != null) {
+            refreshHubParityFor(hubGen, connection, childScope)
+            return
+        }
+        if (demo != null) {
+            childScope.launch(Dispatchers.IO) {
+                val refreshed = runCatching { parseInboxItems(demo.inbox()) }.getOrNull() ?: return@launch
+                synchronized(hubStorageLock) {
+                    if (lifecycleGen != hubGen || activeDemoHub !== demo) return@launch
+                    _state.update { current ->
+                        // Keep local demo done toggles by id while picking up any refreshed demo items.
+                        val doneById = current.hubParity.inboxItems.associate { it.id to it.done }
+                        val merged = refreshed.map { item -> doneById[item.id]?.let { item.copy(done = it) } ?: item }
+                        current.copy(hubParity = current.hubParity.copy(inboxItems = merged, loading = false))
+                    }
+                }
+            }
+        }
+    }
+
+    /** Marks an Inbox item done or reopens it with optimistic feedback and error rollback on Live hubs. */
+    fun setInboxItemDone(itemId: String, done: Boolean) {
+        if (itemId.isBlank()) return
+        val hubGen: Long
+        val inbox: InboxAssistantTransport?
+        val isDemo: Boolean
+        val activeScope: CoroutineScope
+        var previousItem: InboxItemSummary? = null
+        synchronized(hubStorageLock) {
+            if (itemId in _state.value.mutatingInboxIds) return
+            hubGen = lifecycleGen
+            inbox = activeInboxTransport
+            isDemo = activeDemoHub != null && _state.value.workspaceMode == WorkspaceMode.Demo
+            activeScope = hubCoroutineScope ?: scope
+            val currentItems = _state.value.hubParity.inboxItems
+            previousItem = currentItems.firstOrNull { it.id == itemId } ?: return
+            _state.update { current ->
+                val updated = current.hubParity.inboxItems.map { item ->
+                    if (item.id == itemId) item.copy(done = done, unread = if (done) false else item.unread) else item
+                }
+                current.copy(
+                    hubParity = current.hubParity.copy(inboxItems = updated),
+                    mutatingInboxIds = if (isDemo) current.mutatingInboxIds else current.mutatingInboxIds + itemId,
+                )
+            }
+        }
+        if (isDemo) return
+        val liveInbox = inbox ?: run {
+            synchronized(hubStorageLock) {
+                if (lifecycleGen == hubGen) {
+                    _state.update { current ->
+                        current.copy(mutatingInboxIds = current.mutatingInboxIds - itemId)
+                    }
+                }
+            }
+            return
+        }
+        activeScope.launch {
+            runCatching { liveInbox.setDone(itemId, done) }
+                .onSuccess {
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onSuccess
+                        _state.update { it.copy(mutatingInboxIds = it.mutatingInboxIds - itemId) }
+                    }
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onFailure
+                        _state.update { current ->
+                            val restored = previousItem?.let { prev ->
+                                current.hubParity.inboxItems.map { if (it.id == itemId) prev else it }
+                            } ?: current.hubParity.inboxItems
+                            current.copy(
+                                hubParity = current.hubParity.copy(inboxItems = restored),
+                                mutatingInboxIds = current.mutatingInboxIds - itemId,
+                                bannerNotice = formatUserFacingError(err, current.selectedLanguageTag),
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    /** Creates a new To-do item from the native spatial To-dos workbench. */
+    fun createTodo(title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        val hubGen: Long
+        val tasks: TasksApi?
+        val isDemo: Boolean
+        val activeScope: CoroutineScope
+        synchronized(hubStorageLock) {
+            if (_state.value.creatingTodo) return
+            hubGen = lifecycleGen
+            tasks = activeTasksApi
+            isDemo = activeDemoHub != null && _state.value.workspaceMode == WorkspaceMode.Demo
+            activeScope = hubCoroutineScope ?: scope
+            if (isDemo) {
+                val nowIso = Instant.now().toString()
+                val localTodo = Todo(
+                    id = "demo-todo-${UUID.randomUUID()}",
+                    title = trimmed,
+                    createdAt = nowIso,
+                    updatedAt = nowIso,
+                )
+                _state.update { current ->
+                    current.copy(hubParity = current.hubParity.copy(todos = listOf(localTodo) + current.hubParity.todos))
+                }
+                return
+            }
+            if (tasks == null) return
+            _state.update { it.copy(creatingTodo = true) }
+        }
+        val liveTasks = tasks ?: return
+        activeScope.launch {
+            runCatching { liveTasks.createTodo(title = trimmed) }
+                .onSuccess { created ->
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onSuccess
+                        _state.update { current ->
+                            val withoutDup = current.hubParity.todos.filterNot { it.id == created.id }
+                            current.copy(
+                                creatingTodo = false,
+                                hubParity = current.hubParity.copy(todos = listOf(created) + withoutDup),
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onFailure
+                        _state.update { current ->
+                            current.copy(
+                                creatingTodo = false,
+                                bannerNotice = formatUserFacingError(err, current.selectedLanguageTag),
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    /** Completes or reopens a To-do with optimistic feedback and error rollback on Live hubs. */
+    fun setTodoDone(todoId: String, done: Boolean) {
+        if (todoId.isBlank()) return
+        val hubGen: Long
+        val tasks: TasksApi?
+        val isDemo: Boolean
+        val activeScope: CoroutineScope
+        var previousTodo: Todo? = null
+        synchronized(hubStorageLock) {
+            if (todoId in _state.value.mutatingTodoIds) return
+            hubGen = lifecycleGen
+            tasks = activeTasksApi
+            isDemo = activeDemoHub != null && _state.value.workspaceMode == WorkspaceMode.Demo
+            activeScope = hubCoroutineScope ?: scope
+            previousTodo = _state.value.hubParity.todos.firstOrNull { it.id == todoId } ?: return
+            val nowIso = Instant.now().toString()
+            _state.update { current ->
+                val updated = current.hubParity.todos.map { todo ->
+                    if (todo.id == todoId) {
+                        todo.copy(
+                            doneAt = if (done) nowIso else null,
+                            updatedAt = nowIso,
+                            reopenedAt = if (!done) nowIso else todo.reopenedAt,
+                        )
+                    } else {
+                        todo
+                    }
+                }
+                current.copy(
+                    hubParity = current.hubParity.copy(todos = updated),
+                    mutatingTodoIds = if (isDemo) current.mutatingTodoIds else current.mutatingTodoIds + todoId,
+                )
+            }
+        }
+        if (isDemo) return
+        val liveTasks = tasks ?: run {
+            synchronized(hubStorageLock) {
+                if (lifecycleGen == hubGen) {
+                    _state.update { it.copy(mutatingTodoIds = it.mutatingTodoIds - todoId) }
+                }
+            }
+            return
+        }
+        activeScope.launch {
+            runCatching { liveTasks.patchTodo(id = todoId, done = done) }
+                .onSuccess { updated ->
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onSuccess
+                        _state.update { current ->
+                            current.copy(
+                                mutatingTodoIds = current.mutatingTodoIds - todoId,
+                                hubParity = current.hubParity.copy(
+                                    todos = current.hubParity.todos.map { if (it.id == todoId) updated else it },
+                                ),
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onFailure
+                        _state.update { current ->
+                            val restored = previousTodo?.let { prev ->
+                                current.hubParity.todos.map { if (it.id == todoId) prev else it }
+                            } ?: current.hubParity.todos
+                            current.copy(
+                                mutatingTodoIds = current.mutatingTodoIds - todoId,
+                                hubParity = current.hubParity.copy(todos = restored),
+                                bannerNotice = formatUserFacingError(err, current.selectedLanguageTag),
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    /** Retries a failed task To-do on the Live hub. */
+    fun retryTodoTask(todoId: String) {
+        if (todoId.isBlank()) return
+        val hubGen: Long
+        val tasks: TasksApi?
+        val activeScope: CoroutineScope
+        synchronized(hubStorageLock) {
+            if (todoId in _state.value.mutatingTodoIds) return
+            hubGen = lifecycleGen
+            tasks = activeTasksApi ?: return
+            activeScope = hubCoroutineScope ?: scope
+            _state.update { it.copy(mutatingTodoIds = it.mutatingTodoIds + todoId) }
+        }
+        val liveTasks = tasks ?: return
+        activeScope.launch {
+            runCatching { liveTasks.retryTask(todoId) }
+                .onSuccess { updated ->
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onSuccess
+                        _state.update { current ->
+                            current.copy(
+                                mutatingTodoIds = current.mutatingTodoIds - todoId,
+                                hubParity = current.hubParity.copy(
+                                    todos = current.hubParity.todos.map { if (it.id == todoId) updated else it },
+                                ),
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen != hubGen) return@onFailure
+                        _state.update { current ->
+                            current.copy(
+                                mutatingTodoIds = current.mutatingTodoIds - todoId,
+                                bannerNotice = formatUserFacingError(err, current.selectedLanguageTag),
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    /** Starts a fresh Assistant conversation via the Hub (or DemoHub) and switches straight into it. */
+    fun createNewAssistantChat() {
+        val hubGen: Long
+        val inbox: InboxAssistantTransport?
+        val demo: DemoHub?
+        val chatTransport: ChatTransport?
+        val activeScope: CoroutineScope
+        synchronized(hubStorageLock) {
+            if (_state.value.creatingAssistantChat) return
+            hubGen = lifecycleGen
+            inbox = activeInboxTransport
+            demo = activeDemoHub
+            chatTransport = activeChatTransport
+            activeScope = hubCoroutineScope ?: scope
+            if (inbox == null && demo == null) return
+            _state.update { it.copy(creatingAssistantChat = true) }
+        }
+        activeScope.launch {
+            val result = runCatching {
+                val payload = if (demo != null) demo.createConversation(main = false) else inbox!!.createConversation(main = false)
+                val decoded = payload["session"]?.let { el ->
+                    runCatching { JsonCodec.decodeFromJsonElement<Session>(el) }.getOrNull()
+                }
+                decoded ?: run {
+                    val refreshed = chatTransport?.sessions().orEmpty()
+                    refreshed.firstOrNull { it.assistant && it.sessionId != _state.value.mainAssistantSessionId }
+                        ?: refreshed.firstOrNull { it.assistant }
+                }
+            }
+            result.onSuccess { created ->
+                var selectedKey: SessionKey? = null
+                synchronized(hubStorageLock) {
+                    if (lifecycleGen != hubGen) return@onSuccess
+                    _state.update { current ->
+                        if (created == null) {
+                            current.copy(creatingAssistantChat = false)
+                        } else {
+                            selectedKey = created.key
+                            val nextSessions = listOf(created) + current.sessions.filterNot { it.key == created.key }
+                            current.copy(
+                                creatingAssistantChat = false,
+                                sessions = nextSessions,
+                                primaryDestination = PrimaryDestination.Assistant,
+                                selectedAssistantSessionKey = created.key,
+                                settingsOpen = false,
+                                activeWebDestination = null,
+                                forceWebParity = false,
+                                subwindowMode = if (current.subwindowMode is SubwindowMode.AgentInspector) {
+                                    SubwindowMode.None
+                                } else {
+                                    current.subwindowMode
+                                },
+                            )
+                        }
+                    }
+                }
+                selectedKey?.let { selectAssistantSession(it) }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                synchronized(hubStorageLock) {
+                    if (lifecycleGen != hubGen) return@onFailure
+                    _state.update { current ->
+                        current.copy(
+                            creatingAssistantChat = false,
+                            bannerNotice = formatUserFacingError(err, current.selectedLanguageTag),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** Loads full bytes for a lazy chat image item through the active [ChatTransport], guarded by hub generation. */
+    suspend fun loadChatImage(sessionKey: SessionKey, itemId: String): ByteArray? {
+        if (itemId.isBlank()) return null
+        val (hubGen, transport) = synchronized(hubStorageLock) {
+            lifecycleGen to activeChatTransport
+        }
+        val activeTransport = transport ?: return null
+        val bytes = runCatching { activeTransport.image(sessionKey, itemId) }.getOrNull() ?: return null
+        if (!isCurrentHubGen(hubGen)) return null
+        return bytes.takeIf { it.isNotEmpty() }
     }
 
     fun openSettings(section: SettingsSection = SettingsSection.Connection) {
@@ -455,12 +830,79 @@ class SpatialAppController(
         _state.update { it.copy(settingsOpen = false) }
     }
 
+    fun openQuickSwitcher() {
+        if (_state.value.workspaceMode == WorkspaceMode.Unpaired) return
+        _state.update { it.copy(quickSwitcherOpen = true) }
+    }
+
+    fun closeQuickSwitcher() {
+        _state.update { if (it.quickSwitcherOpen) it.copy(quickSwitcherOpen = false) else it }
+    }
+
+    fun toggleQuickSwitcher() {
+        if (_state.value.workspaceMode == WorkspaceMode.Unpaired) return
+        _state.update { it.copy(quickSwitcherOpen = !it.quickSwitcherOpen) }
+    }
+
+    /** Switches the main cockpit to Agents filtered for [machineId] (e.g., from a Remote Screen window). */
+    fun focusComputerAgents(machineId: String) {
+        if (machineId.isBlank()) return
+        if (_state.value.subwindowMode != SubwindowMode.None) closeSubwindow()
+        _state.update {
+            it.copy(
+                primaryDestination = PrimaryDestination.Agents,
+                selectedMachineFilterId = machineId,
+                settingsOpen = false,
+                activeWebDestination = null,
+                forceWebParity = false,
+                quickSwitcherOpen = false,
+            )
+        }
+    }
+
+    /** Reopens previously saved companion windows that are still valid in the active session/machine list. */
+    fun restoreSavedWorkspace(context: Context): Boolean {
+        val current = _state.value
+        val resolved = SpatialWorkspacePrefs.resolveAvailable(current.savedWorkspace, current) ?: return false
+        resolved.detachedAgentKey?.let { key -> popOutAgentWindow(context, key) }
+        resolved.remoteScreenMachineId?.let { id ->
+            current.machines.firstOrNull { it.id == id && it.online }?.let { machine ->
+                openRemoteScreenWindow(context, machine)
+            }
+        }
+        if (resolved.overviewOpen) {
+            if (current.overviewWindowOpen) PicoOsHooks.recallOverviewWindow(context)
+            else PicoOsHooks.openOverviewWindow(context)
+        }
+        closeQuickSwitcher()
+        return true
+    }
+
+    private fun recordWorkspaceUpdate(
+        context: Context? = appContext,
+        transform: (SpatialWorkspaceSnapshot) -> SpatialWorkspaceSnapshot,
+    ) {
+        var nextSnapshot: SpatialWorkspaceSnapshot? = null
+        _state.update { current ->
+            val updated = transform(current.savedWorkspace ?: SpatialWorkspaceSnapshot())
+                .takeIf { it.hasCompanionTarget }
+            nextSnapshot = updated
+            current.copy(savedWorkspace = updated)
+        }
+        val targetContext = context ?: return
+        SpatialWorkspacePrefs.save(targetContext, nextSnapshot ?: SpatialWorkspaceSnapshot())
+    }
+
     /**
-     * Dismisses the topmost spatial modal/detail layer (Subwindow -> Settings -> Secondary WebView) for
-     * 6DoF controller Back / Y / B interception without terminating the main cockpit window.
+     * Dismisses the topmost spatial modal/detail layer (Quick Switcher -> Subwindow -> Settings -> Secondary WebView)
+     * for hardware keyboard `Esc` and 6DoF controller Back interception without terminating the main cockpit window.
      */
     fun handleBackNavigation(): Boolean {
         val current = _state.value
+        if (current.quickSwitcherOpen) {
+            closeQuickSwitcher()
+            return true
+        }
         if (current.subwindowMode != SubwindowMode.None) {
             closeSubwindow()
             return true
@@ -796,6 +1238,7 @@ class SpatialAppController(
         dispatchWireDelta(delta)
         loadSessionItems(sessionKey)
         ensureTerminalPreview(sessionKey)
+        recordWorkspaceUpdate(context) { it.copy(detachedAgentKey = sessionKey) }
         PicoOsHooks.openDetachedAgentWindow(context, sessionKey.machineId, sessionKey.sessionId)
     }
 
@@ -851,6 +1294,7 @@ class SpatialAppController(
                 )
             }
         }
+        recordWorkspaceUpdate(context) { it.copy(remoteScreenMachineId = machine.id) }
         PicoOsHooks.openDetachedRemoteScreenWindow(context, machine.id)
     }
 
@@ -1269,18 +1713,7 @@ class SpatialAppController(
     /** The Overview glance window reports whether it is open, so the cockpit offers to bring it back instead of a second one. */
     fun setOverviewWindowOpen(open: Boolean) {
         _state.update { if (it.overviewWindowOpen == open) it else it.copy(overviewWindowOpen = open) }
-    }
-
-    fun refreshHubParity() {
-        val hubGen: Long
-        val connection: OkHttpHubConnection
-        val activeScope: CoroutineScope
-        synchronized(hubStorageLock) {
-            connection = activeLiveConnection ?: return
-            hubGen = lifecycleGen
-            activeScope = hubCoroutineScope ?: scope
-        }
-        refreshHubParityFor(hubGen, connection, activeScope)
+        recordWorkspaceUpdate { it.copy(overviewOpen = open) }
     }
 
     // ---- Demo & Pairing Lifecycle ----
@@ -1329,6 +1762,44 @@ class SpatialAppController(
             val machines = runCatching { demo.machines() }.getOrDefault(emptyList())
             val sessions = runCatching { demo.sessions() }.getOrDefault(emptyList())
             val interactions = runCatching { demo.interactions() }.getOrDefault(emptyList())
+            val demoInbox = runCatching { parseInboxItems(demo.inbox()) }.getOrDefault(emptyList())
+            val demoNow = Instant.now()
+            val demoZone = ZoneId.systemDefault()
+            val demoToday = demoNow.atZone(demoZone).toLocalDate()
+            val demoTodos = listOf(
+                Todo(
+                    id = "demo-todo-1",
+                    title = localizedContext.getString(R.string.spacepro_demo_todo_review_pr),
+                    dueDate = demoToday.toString(),
+                    priority = "high",
+                    stage = "review",
+                    createdAt = demoNow.minusSeconds(3_600L).toString(),
+                    updatedAt = demoNow.minusSeconds(1_200L).toString(),
+                ),
+                Todo(
+                    id = "demo-todo-2",
+                    title = localizedContext.getString(R.string.spacepro_demo_todo_verify_build),
+                    dueDate = demoToday.plusDays(1).toString(),
+                    stage = "verify",
+                    createdAt = demoNow.minusSeconds(7_200L).toString(),
+                    updatedAt = demoNow.minusSeconds(3_600L).toString(),
+                ),
+                Todo(
+                    id = "demo-todo-3",
+                    title = localizedContext.getString(R.string.spacepro_demo_todo_ship_notes),
+                    doneAt = demoNow.minusSeconds(86_400L).toString(),
+                    createdAt = demoNow.minusSeconds(172_800L).toString(),
+                    updatedAt = demoNow.minusSeconds(86_400L).toString(),
+                ),
+            )
+            val demoLoads = machines.filter { it.online }.mapIndexed { index, machine ->
+                machine.id to MetricSample(
+                    t = demoNow.epochSecond,
+                    cpu = if (index == 0) 34.0 else 61.0,
+                    memUsed = if (index == 0) 18L * 1024L * 1024L * 1024L else 12L * 1024L * 1024L * 1024L,
+                    memTotal = 32L * 1024L * 1024L * 1024L,
+                )
+            }.toMap()
             val initialAssistant = sessions.firstOrNull { it.assistant && it.sessionId == mainId }
                 ?: sessions.firstOrNull { it.assistant }
             val initialAgent = sessions.firstOrNull { !it.assistant }
@@ -1352,6 +1823,7 @@ class SpatialAppController(
                         spatialAppearance = current.spatialAppearance,
                         sidebarCollapsed = current.sidebarCollapsed,
                         overviewWindowOpen = current.overviewWindowOpen,
+                        savedWorkspace = current.savedWorkspace,
                         machines = machines,
                         sessions = sessions,
                         mainAssistantSessionId = mainId,
@@ -1361,6 +1833,11 @@ class SpatialAppController(
                         remoteScreenTargets = initialScreen?.let { mapOf(it.machineId to it) }.orEmpty(),
                         remoteScreenCredentials = RemoteScreenTargets.demoCredentials,
                         activeRemoteScreenMachineId = initialScreen?.machineId,
+                        hubParity = HubParitySnapshot(
+                            inboxItems = demoInbox,
+                            todos = demoTodos,
+                            machineLoads = demoLoads,
+                        ),
                     )
                 }
                 attachHubCollectorsLocked(
@@ -1404,6 +1881,7 @@ class SpatialAppController(
                     spatialAppearance = it.spatialAppearance,
                     sidebarCollapsed = it.sidebarCollapsed,
                     overviewWindowOpen = it.overviewWindowOpen,
+                    savedWorkspace = it.savedWorkspace,
                     workspaceMode = WorkspaceMode.Unpaired,
                 )
             }
@@ -1673,6 +2151,7 @@ class SpatialAppController(
                     spatialAppearance = it.spatialAppearance,
                     sidebarCollapsed = it.sidebarCollapsed,
                     overviewWindowOpen = it.overviewWindowOpen,
+                    savedWorkspace = it.savedWorkspace,
                     workspaceMode = WorkspaceMode.Unpaired,
                 )
             }
@@ -2068,19 +2547,31 @@ class SpatialAppController(
         imageLimits: ImageLimitsTable = ImageLimitsTable.Standard,
         sessions: List<Session> = emptyList(),
         chatTransport: ChatTransport? = null,
+        inboxTransport: InboxAssistantTransport? = null,
+        tasksApi: TasksApi? = null,
+        hubParity: HubParitySnapshot? = null,
     ) {
         synchronized(hubStorageLock) {
             activeHubScope = hubScope
             activeMessageTransport = transport
             activeComposerService = composer
             if (chatTransport != null) activeChatTransport = chatTransport
+            if (inboxTransport != null) activeInboxTransport = inboxTransport
+            if (tasksApi != null) activeTasksApi = tasksApi
             activeImageLimits = { imageLimits }
             itemsAutoRetryJobs.values.forEach { it.cancel() }
             itemsAutoRetryJobs.clear()
             itemsAutoRetryAttempts.clear()
             resolvingInteractionCounts.clear()
         }
-        _state.update { it.copy(workspaceMode = workspaceMode, sessions = sessions, resolvingInteractionIds = emptySet()) }
+        _state.update { current ->
+            current.copy(
+                workspaceMode = workspaceMode,
+                sessions = sessions,
+                resolvingInteractionIds = emptySet(),
+                hubParity = hubParity ?: current.hubParity,
+            )
+        }
     }
 
     fun toggleSessionReviewPicker(sessionKey: SessionKey) {
@@ -3215,6 +3706,7 @@ class SpatialAppController(
                 spatialAppearance = current.spatialAppearance,
                 sidebarCollapsed = current.sidebarCollapsed,
                 overviewWindowOpen = current.overviewWindowOpen,
+                savedWorkspace = current.savedWorkspace,
                 hubWebAccess = initialWebAccess,
                 localHubProbe = current.localHubProbe.copy(probing = false),
                 remoteScreenCredentials = RemoteScreenTargets.credentialsFor(activeAddress, token, fingerprint, systemOrigins),
@@ -3452,8 +3944,8 @@ class SpatialAppController(
         connection: OkHttpHubConnection,
         childScope: CoroutineScope,
     ) {
-        val inbox: HttpInboxAssistantTransport?
-        val tasks: HttpTasksApi?
+        val inbox: InboxAssistantTransport?
+        val tasks: TasksApi?
         val extMgmt: HttpExtensionManagement?
         val token: String?
         val baseUrl: String?

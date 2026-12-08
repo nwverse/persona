@@ -1335,6 +1335,12 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
     public var verdict: String
     public var summary: String?
     public var recommend: String?
+    /// blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+    /// anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends
+    /// the recorded answer (#25490). Absent otherwise.
+    public var delivery: String?
+    /// With delivery blocked: the answer recorded for this round (an option's label, or the owner's words).
+    public var chosen: String?
     public var link: String?
     public var links: [TodoCardLink]?
     public var askedAt: String
@@ -1371,11 +1377,13 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
     /// before #24104.
     public var card: PendingCard?
 
-    public init(outcome: String? = nil, verdict: String = "", summary: String? = nil, recommend: String? = nil, link: String? = nil, links: [TodoCardLink]? = nil, askedAt: String = "", risk: String? = nil, resumeTerminal: TodoDecisionTerminal? = nil, terminalOption: String? = nil, question: String? = nil, headline: String? = nil, detail: String? = nil, followUpPreview: String? = nil, whyOwner: String? = nil, options: [TodoDecisionOption]? = nil, costOfWaiting: String? = nil, from: TodoDecisionOrigin? = nil, outside: TodoDecisionOutside? = nil, stands: String? = nil, background: String? = nil, deadline: String? = nil, `default`: String? = nil, responses: [String]? = nil, response: String? = nil, suggestion: TodoDecisionRuleSuggestion? = nil, forBriefing: Bool? = nil, card: PendingCard? = nil) {
+    public init(outcome: String? = nil, verdict: String = "", summary: String? = nil, recommend: String? = nil, delivery: String? = nil, chosen: String? = nil, link: String? = nil, links: [TodoCardLink]? = nil, askedAt: String = "", risk: String? = nil, resumeTerminal: TodoDecisionTerminal? = nil, terminalOption: String? = nil, question: String? = nil, headline: String? = nil, detail: String? = nil, followUpPreview: String? = nil, whyOwner: String? = nil, options: [TodoDecisionOption]? = nil, costOfWaiting: String? = nil, from: TodoDecisionOrigin? = nil, outside: TodoDecisionOutside? = nil, stands: String? = nil, background: String? = nil, deadline: String? = nil, `default`: String? = nil, responses: [String]? = nil, response: String? = nil, suggestion: TodoDecisionRuleSuggestion? = nil, forBriefing: Bool? = nil, card: PendingCard? = nil) {
         self.outcome = outcome
         self.verdict = verdict
         self.summary = summary
         self.recommend = recommend
+        self.delivery = delivery
+        self.chosen = chosen
         self.link = link
         self.links = links
         self.askedAt = askedAt
@@ -1407,6 +1415,8 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
         case verdict
         case summary
         case recommend
+        case delivery
+        case chosen
         case link
         case links
         case askedAt = "asked_at"
@@ -1439,6 +1449,8 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
         self.verdict = (try? c.decodeIfPresent(String.self, forKey: .verdict)) ?? ""
         self.summary = try? c.decodeIfPresent(String.self, forKey: .summary)
         self.recommend = try? c.decodeIfPresent(String.self, forKey: .recommend)
+        self.delivery = try? c.decodeIfPresent(String.self, forKey: .delivery)
+        self.chosen = try? c.decodeIfPresent(String.self, forKey: .chosen)
         self.link = try? c.decodeIfPresent(String.self, forKey: .link)
         self.links = try? c.decodeIfPresent([TodoCardLink].self, forKey: .links)
         self.askedAt = (try? c.decodeIfPresent(String.self, forKey: .askedAt)) ?? ""
@@ -1810,18 +1822,21 @@ public nonisolated struct TodoWriteSummary: Codable, Hashable, Sendable {
 }
 
 /// The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base
-/// revision.
+/// revision. still_running is the owner-close notice (#25811), not part of the delta.
 public nonisolated struct TodoWriteDelta: Codable, Hashable, Sendable {
     public var summary: TodoWriteSummary?
     public var counts: TodoBoardCounts?
     public var baseCountRevision: String?
     public var countRevision: String?
+    /// On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811).
+    public var stillRunning: TodoStillRunning?
 
-    public init(summary: TodoWriteSummary? = nil, counts: TodoBoardCounts? = nil, baseCountRevision: String? = nil, countRevision: String? = nil) {
+    public init(summary: TodoWriteSummary? = nil, counts: TodoBoardCounts? = nil, baseCountRevision: String? = nil, countRevision: String? = nil, stillRunning: TodoStillRunning? = nil) {
         self.summary = summary
         self.counts = counts
         self.baseCountRevision = baseCountRevision
         self.countRevision = countRevision
+        self.stillRunning = stillRunning
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1829,6 +1844,7 @@ public nonisolated struct TodoWriteDelta: Codable, Hashable, Sendable {
         case counts
         case baseCountRevision = "base_count_revision"
         case countRevision = "count_revision"
+        case stillRunning = "still_running"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1837,5 +1853,6 @@ public nonisolated struct TodoWriteDelta: Codable, Hashable, Sendable {
         self.counts = try? c.decodeIfPresent(TodoBoardCounts.self, forKey: .counts)
         self.baseCountRevision = try? c.decodeIfPresent(String.self, forKey: .baseCountRevision)
         self.countRevision = try? c.decodeIfPresent(String.self, forKey: .countRevision)
+        self.stillRunning = try? c.decodeIfPresent(TodoStillRunning.self, forKey: .stillRunning)
     }
 }

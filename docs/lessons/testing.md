@@ -466,6 +466,16 @@ Gradle then called the tests up to date and skipped them. A deliberately broken 
 
 **To check the setup**, break one rule on purpose and confirm the binding tests fail before trusting them.
 
+## Linux shows a child still in exec with an empty environment (2026-12-08, #25627)
+
+`exec.Cmd.Start` returns once the child has started its `exec`, not once it has finished: on Linux, for some
+microseconds after that, `/proc/<pid>/environ` reads as empty (no error), because the new program's environment is
+not set up yet. Measured on a Linux test machine: 39–43 of 50 reads taken right after `Start` were empty, each full
+within about 20 µs. macOS does not show the window. `TestReadAgyProcEnv` (#25605) read its second child at once,
+passed on the Mac and failed every canary round on Linux. A test that reads a child's environment, arguments or
+`/proc` entries waits until they are there (`waitFor`), as one that reads its output waits for a line; code that
+reads other processes treats an empty read as "cannot tell", never as "nothing there".
+
 ## Go's test cache can repeat a pass the change broke (2026-11-22, #12724)
 
 Every Go test command the repository's scripts run passes `-count=1`
@@ -504,6 +514,22 @@ limit also cut off that log (#8962, fixed by #8968).
   `go test` while editing is fine, but its `ok (cached)` says nothing about the change.
 - A test cannot tell Go's cache about a file outside `server/` or about what a child process read, so a reader of
   `spec/`, `schema/`, `sdk/go/`, `docs/` or client sources stays correct only while it runs uncached.
+
+## A package `FAIL` with no `--- FAIL` line: a hung test hid the rest (2026-12-08, #25875, #26215)
+
+- To show that #25875 added no failure, the lane ran `go test -count=1 -v ./internal/assistant` at `main` and with the
+  patch and compared the `--- FAIL` lines. Both sides read `FAIL` for the package with no failing test named, so "only
+  with the patch" was empty. The cause was one hung test. `testkit.LimitEachTest` panicked after its five minutes and
+  ended the binary on both sides, and every test after it in file order never ran and left no line. All of `task_*`
+  and `todo_*` were among them, the very tests the PR changed. The hung test passed alone in 0.01 s: it hung only after
+  the tests before it, through a mutex its own fixture held.
+- Raising the binary's `-timeout` is not the fix either. The whole `internal/assistant` package took longer than 20
+  minutes on the test machine, so `-timeout 20m` ended in a panic too, and the side that ran fewer tests looked cleaner.
+- Run the comparison through `scripts/test/go_test_partitioned.py`. It splits the package and, after a timeout panic,
+  reruns in a fresh process the tests that left no result (#26124). Before reading "only with the patch", check that
+  both sides finished the same tests: compare the names of every `--- PASS/FAIL/SKIP` on each side, look for any
+  `panic:`, and count a test the PR renamed by its old and new names. A test that fails only with the patch and is
+  already known to be flaky counts as unrelated only when its failure rate, run alone many times on each side, matches.
 
 ## A test type that embeds the database or the Service costs every compile of its package (2026-12-06, #24085)
 

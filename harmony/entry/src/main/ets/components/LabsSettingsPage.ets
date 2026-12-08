@@ -10,15 +10,20 @@ import {
   isValidTodosV2QuietHours,
   LAB_ID_INTELLIGENT_UI_V1,
   LAB_ID_SETTINGS_V2,
+  LAB_ID_SIDEBAR_DERIVED_NAV,
   LAB_ID_TASKS_KERNEL,
   LAB_ID_TIMELINE_HIGHLIGHTS,
   LAB_ID_TODOS_V2,
   managerHeader,
   notifyVerifyDrawerChange,
+  parseSidebarDerivedNavEnabled,
   parseVerifyDrawerEnabled,
   resolveOwnerWordsTriageEnabled,
   resolveSettingsV2Enabled,
+  serializeSidebarDerivedNavEnabled,
   serializeVerifyDrawerEnabled,
+  setSidebarDerivedNavEnabled,
+  SIDEBAR_DERIVED_NAV_STORAGE_KEY,
   TODOS_V2_AUTO_SEEN_OPTIONS,
   TODOS_V2_CAN_WAIT_SLA_OPTIONS,
   TODOS_V2_DIGEST_WINDOW_OPTIONS,
@@ -32,6 +37,7 @@ import {
 import { LAB_ID_INTEGRATIONS_V2 } from '../core/IntegrationsV2';
 import { shouldShowSettingsCopyEntry } from '../core/SettingsCopy';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
@@ -67,6 +73,8 @@ export struct LabsSettingsPage {
   @Local private ownerWordsTriageError: string = '';
   @Local private verifyDrawerEnabled: boolean = false;
   @Local private verifyDrawerSaving: boolean = false;
+  @Local private sidebarDerivedNavEnabled: boolean = false;
+  @Local private sidebarDerivedNavSaving: boolean = false;
   @Local private settingsCopyOpen: boolean = false;
 
   private mounted: boolean = false;
@@ -126,6 +134,7 @@ export struct LabsSettingsPage {
     this.loading = true;
     this.loadError = '';
     this.readVerifyDrawerPref(owner, seq, generation, scope);
+    this.readSidebarDerivedNavPref(owner, seq, generation, scope);
     const work = owner.refreshAssistantSettings().then((assistant: Record<string, Object>) => {
       if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.loading = false;
@@ -178,6 +187,17 @@ export struct LabsSettingsPage {
       owner.captureView(VERIFY_DRAWER_STORAGE_KEY).read().then((raw: string) => {
         if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
         this.verifyDrawerEnabled = parseVerifyDrawerEnabled(raw);
+      }).catch(() => {});
+    }
+  }
+
+  private readSidebarDerivedNavPref(owner: ClientModel, seq: number, generation: number, scope: string): void {
+    if (owner.profile?.id && typeof owner.captureView === 'function') {
+      owner.captureView(SIDEBAR_DERIVED_NAV_STORAGE_KEY).read().then((raw: string) => {
+        if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+        const enabled = parseSidebarDerivedNavEnabled(raw);
+        this.sidebarDerivedNavEnabled = enabled;
+        setSidebarDerivedNavEnabled(enabled);
       }).catch(() => {});
     }
   }
@@ -385,6 +405,30 @@ export struct LabsSettingsPage {
     } finally {
       if (this.mounted) {
         this.verifyDrawerSaving = false;
+      }
+    }
+  }
+
+  private async toggleSidebarDerivedNav(nextValue: boolean): Promise<void> {
+    if (this.sidebarDerivedNavSaving || nextValue === this.sidebarDerivedNavEnabled) return;
+    const prev = this.sidebarDerivedNavEnabled;
+    Haptics.selection();
+    this.sidebarDerivedNavSaving = true;
+    this.sidebarDerivedNavEnabled = nextValue;
+    setSidebarDerivedNavEnabled(nextValue);
+    try {
+      if (this.model.profile?.id && typeof this.model.captureView === 'function') {
+        await this.model.captureView(SIDEBAR_DERIVED_NAV_STORAGE_KEY).write(serializeSidebarDerivedNavEnabled(nextValue));
+      }
+    } catch (_) {
+      setSidebarDerivedNavEnabled(prev);
+      if (this.mounted) {
+        this.sidebarDerivedNavEnabled = prev;
+        toastCenter.error(tr('failed'));
+      }
+    } finally {
+      if (this.mounted) {
+        this.sidebarDerivedNavSaving = false;
       }
     }
   }
@@ -1069,7 +1113,7 @@ export struct LabsSettingsPage {
                   alignContent: FlexAlign.Center,
                   space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
                 }) {
-                  Text(tr('labs_tasks_kernel_title'))
+                  Text(tr('labs_tasks_kernel_grad_title'))
                     .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('cardTitle'))
                     .maxFontScale(Tokens.typeMaxScale('cardTitle'))
@@ -1100,7 +1144,7 @@ export struct LabsSettingsPage {
                   }
                 }
                 .width('100%')
-                Text(tr('labs_tasks_kernel_hint'))
+                Text(tr('labs_tasks_kernel_grad_hint'))
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1115,7 +1159,7 @@ export struct LabsSettingsPage {
                 Toggle({ type: ToggleType.Switch, isOn: this.model.tasksKernel })
                   .selectedColor(Colors.positive)
                   .enabled(this.model.tasksKernelSupported && !this.model.tasksKernelSaving)
-                  .accessibilityText(tr('labs_tasks_kernel_title'))
+                  .accessibilityText(tr('labs_tasks_kernel_grad_title'))
                   .onChange((isOn: boolean) => {
                     void this.toggleTasksKernel(isOn);
                   })
@@ -1125,6 +1169,26 @@ export struct LabsSettingsPage {
             .width('100%')
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding(Tokens.spaceL)
+
+            if (this.model.tasksKernelSupported && !this.model.tasksKernel) {
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+              Row({ space: Tokens.spaceS }) {
+                Button(tr('labs_reset_default'), { type: ButtonType.Capsule })
+                  .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .enabled(!this.model.tasksKernelSaving)
+                  .accessibilityText(tr('labs_reset_default'))
+                  .onClick(() => {
+                    void this.toggleTasksKernel(true);
+                  })
+                  .id('settings.labs.tasks_kernel.reset')
+              }
+              .width('100%')
+              .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceS })
+            }
 
             if (!this.model.tasksKernelSupported && !this.loading) {
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
@@ -1148,8 +1212,8 @@ export struct LabsSettingsPage {
             Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
             Column({ space: Tokens.spaceS }) {
               this.detailLine(tr('labs_scope_label'), tr('labs_tasks_kernel_scope'))
-              this.detailLine(tr('labs_activation_label'), tr('labs_tasks_kernel_activation'))
-              this.detailLine(tr('labs_rollback_label'), tr('labs_tasks_kernel_rollback'))
+              this.detailLine(tr('labs_activation_label'), tr('labs_tasks_kernel_grad_activation'))
+              this.detailLine(tr('labs_rollback_label'), tr('labs_tasks_kernel_grad_rollback'))
             }
             .width('100%')
             .padding(Tokens.spaceL)
@@ -1492,12 +1556,64 @@ export struct LabsSettingsPage {
 
       ListItem() {
         Column({ space: 0 }) {
+          PersonaSectionLabel({ text: tr('labs_sidebar_derived_nav_area') })
+          Column({ space: 0 }) {
+            Row({ space: Tokens.spaceM }) {
+              Column({ space: Tokens.spaceXxs }) {
+                Text(tr('labs_sidebar_derived_nav_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(600)
+                  .fontColor(Colors.ink)
+                Text(tr('labs_sidebar_derived_nav_hint'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.sidebarDerivedNavEnabled })
+                .selectedColor(Colors.positive)
+                .enabled(!this.sidebarDerivedNavSaving)
+                .accessibilityText(tr('labs_sidebar_derived_nav_title'))
+                .onChange((isOn: boolean) => {
+                  void this.toggleSidebarDerivedNav(isOn);
+                })
+                .id('settings.labs.sidebar_derived_nav')
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding(Tokens.spaceL)
+
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+            Column({ space: Tokens.spaceS }) {
+              this.detailLine(tr('labs_scope_label'), tr('labs_scope_this_device'))
+              this.detailLine(tr('labs_activation_label'), tr('labs_sidebar_derived_nav_activation'))
+              this.detailLine(tr('labs_rollback_label'), tr('labs_sidebar_derived_nav_rollback'))
+            }
+            .width('100%')
+            .padding(Tokens.spaceL)
+          }
+          .width('100%')
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+          .shadow(PhoneStyle.cardElevation(this.env.dark))
+        }
+        .width('100%')
+      }
+
+      ListItem() {
+        Column({ space: 0 }) {
           PersonaSectionLabel({ text: tr('labs_settings_v2_title') })
           Column({ space: 0 }) {
             Row({ space: Tokens.spaceM }) {
               Column({ space: Tokens.spaceXxs }) {
                 Row({ space: Tokens.spaceS }) {
-                  Text(tr('labs_settings_v2_title'))
+                  Text(tr('labs_settings_v2_grad_title'))
                     .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('cardTitle'))
                     .maxFontScale(Tokens.typeMaxScale('cardTitle'))
@@ -1515,7 +1631,7 @@ export struct LabsSettingsPage {
                       .borderRadius(Tokens.radiusCapsule)
                   }
                 }
-                Text(tr('labs_settings_v2_hint'))
+                Text(tr('labs_settings_v2_grad_hint'))
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1530,7 +1646,7 @@ export struct LabsSettingsPage {
                 Toggle({ type: ToggleType.Switch, isOn: this.settingsV2 })
                   .selectedColor(Colors.positive)
                   .enabled(this.settingsV2Supported && !this.settingsV2Saving)
-                  .accessibilityText(tr('labs_settings_v2_title'))
+                  .accessibilityText(tr('labs_settings_v2_grad_title'))
                   .onChange((isOn: boolean) => {
                     void this.toggleSettingsV2(isOn);
                   })
@@ -1540,6 +1656,26 @@ export struct LabsSettingsPage {
             .width('100%')
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding(Tokens.spaceL)
+
+            if (this.settingsV2Supported && !this.settingsV2) {
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+              Row({ space: Tokens.spaceS }) {
+                Button(tr('labs_reset_default'), { type: ButtonType.Capsule })
+                  .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .enabled(!this.settingsV2Saving)
+                  .accessibilityText(tr('labs_reset_default'))
+                  .onClick(() => {
+                    void this.toggleSettingsV2(true);
+                  })
+                  .id('settings.labs.settings_v2.reset')
+              }
+              .width('100%')
+              .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceS })
+            }
 
             if (shouldShowSettingsCopyEntry(this.listedManagerCount(), this.settingsV2)) {
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
@@ -1606,7 +1742,7 @@ export struct LabsSettingsPage {
             Column({ space: Tokens.spaceS }) {
               this.detailLine(tr('labs_scope_label'), tr('labs_settings_v2_scope'))
               this.detailLine(tr('labs_activation_label'), tr('labs_settings_v2_activation'))
-              this.detailLine(tr('labs_rollback_label'), tr('labs_settings_v2_rollback'))
+              this.detailLine(tr('labs_rollback_label'), tr('labs_settings_v2_grad_rollback'))
             }
             .width('100%')
             .padding(Tokens.spaceL)

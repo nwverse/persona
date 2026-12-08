@@ -53,6 +53,9 @@ type MachineConfig struct {
 	// RemoteBin is the personad path on the remote machine (default ~/.persona/bin/personad).
 	RemoteBin        string   `json:"remote_bin,omitempty"`
 	ClaudeConfigDirs []string `json:"claude_config_dirs,omitempty"`
+	// CodexHomes are the Codex home directories hub.json names for the machine (hub/config.go); the Codex directory
+	// list shows them (codexdirs.go).
+	CodexHomes       []string `json:"codex_homes,omitempty"`
 	Botmux           *bool    `json:"botmux,omitempty"`
 	HerdrAutostart   *bool    `json:"herdr_autostart,omitempty"`
 	HerdrAutoinstall bool     `json:"herdr_autoinstall,omitempty"`
@@ -362,7 +365,8 @@ func (m *Machine) snapshot() proto.Machine {
 		HerdrVersion: m.info.HerdrVersion, ClaudeVersion: m.info.ClaudeVersion, LastSeen: m.lastSeen,
 		NodeVersion: m.info.Version, NodeMismatch: m.online && nodeMismatch(version, m.info),
 		NodeProtocol: m.info.Protocol, NodeIncompatible: incompatible,
-		Deploying: m.deploying, DeployError: deployErr,
+		SessionClear: proto.SessionClearSupportOf(m.online && m.peer != nil && incompatible == "" && nodeHas(m.info, nodeproto.SessionClear)),
+		Deploying:    m.deploying, DeployError: deployErr,
 		DeploySource: source, CanDeploy: &canDeploy, DeployReason: deployReason, DeployNoPackage: onlyPackage, DeployPhase: m.deployPhase,
 		UpdateManagedBy: updateManagedBy,
 		Transport:       m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
@@ -640,12 +644,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_engine_hosts")}
 	}
-	if c := compatOf(info); c.Incompatible != "" && !usableWhileIncompatible(method) {
-		key := "hub-machine.node_protocol_old"
-		if c.Incompatible == incompatibleNodeNew {
-			key = "hub-machine.node_protocol_new"
-		}
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), key)}
+	incompatible := compatOf(info).Incompatible
+	if method != nodeproto.MethodSessionClear && incompatible != "" && !usableWhileIncompatible(method) {
+		return nodeProtocolError(ctx, incompatible)
 	}
 	if method == "sessions.history" && p != nil && ready != nil {
 		// A warm snapshot is already visible while the node is still receiving its policy.
@@ -826,9 +827,6 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		// An older node answers "unknown method", or would take it as another session call (the batch switch, #6008).
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_launcher_switch_now")}
 	}
-	if method == nodeproto.MethodSessionClear && !nodeHas(info, nodeproto.SessionClear) {
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated")}
-	}
 	if method == proto.MethodModelHTTP && !nodeHas(info, nodeproto.ModelHTTP) {
 		// An older node would answer "unknown method": an API connection that sends through it says to update it.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_model_http")}
@@ -885,6 +883,15 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	if method == devicewire.ProjectionMethod && !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "sharing.node_outdated")}
+	}
+	if method == nodeproto.MethodSessionClear {
+		if incompatible == incompatibleNodeNew {
+			return nodeProtocolError(ctx, incompatible)
+		}
+		if incompatible == incompatibleNodeOld || !nodeHas(info, nodeproto.SessionClear) {
+			data, _ := json.Marshal(map[string]string{"reason": nodeproto.SessionClear, "machine_name": m.name()})
+			return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated"), Data: data}
+		}
 	}
 	if method == "node.configure" {
 		params = m.withClaudeDirs(ctx, params)

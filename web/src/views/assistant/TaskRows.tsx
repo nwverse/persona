@@ -13,7 +13,8 @@ import type { NeedsYouItem, RunningTask } from "../../lib/assistant-entries";
 import { field, startFailure, startInFlight, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { removeTask, retryKey, retryTask } from "../../lib/feed-actions";
 import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
-import { acceptedAtRest, awaitsReview, dockAgents, type DockAgent, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, type SessionLookup, stoppedReason, todoSupervisorLabel, TODO_STATUS_INFO, updateTodo, waitingLine, type Todo, type TodoStatus } from "../../lib/todos";
+import { acceptedAtRest, awaitsReview, dockAgents, type DockAgent, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, type SessionLookup, stoppedReason, todoSupervisorLabel, TODO_STATUS_INFO, updateTodo, waitingLine, type Todo, type TodoStatus, updateTodoReply } from "../../lib/todos";
+import { sayStillRunning } from "../../lib/still-running";
 import { errorText } from "../../lib/api";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import { openAgent, openTask, taskChatAgents } from "../../lib/handoff";
@@ -30,7 +31,7 @@ import { acceptanceStands, checkCount, latestReview, parkedLine, progressLine, r
 import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard } from "../chat/Interactions";
-import { sessionTitle } from "../../lib/format";
+import { safeWebURL, sessionTitle } from "../../lib/format";
 import { answeredLookup, answeredSessions } from "./answered-lookup";
 import { lazyPage } from "../../lib/lazy-page";
 import { byTime } from "../../lib/times";
@@ -84,6 +85,29 @@ export function useRetrying(todoId: string | undefined): boolean {
 // ── the trays' rows ──
 
 const EMPTY_FEED: FeedItem[] = [];
+
+function pullRequestPath(url: string): string | undefined {
+  const safe = safeWebURL(url.replace(/[.,;:!；：》」』]+$/, ""));
+  if (!safe) return undefined;
+  const { host, protocol, pathname } = new URL(safe);
+  const forge = host === "www.github.com" ? "github.com" : host;
+  const publicForge = forge === "github.com" || forge === "gitlab.com";
+  const gitLabMergeRequest = /\/-\/merge_requests\/\d+(?:\/|$)/i.test(pathname);
+  // The hub canonicalizes built-in forge addresses. Custom providers can use case-sensitive paths.
+  const path = (publicForge || gitLabMergeRequest ? pathname.toLowerCase() : pathname).replace(/\/$/, "");
+  const route = forge === "gitlab.com" ? path.replace(/(?:\/-)?\/merge_requests\/(?=\d+(?:\/|$))/, "/-/merge_requests/") : path;
+  return (publicForge ? "https:" : protocol) + "//" + forge + route;
+}
+
+function lineNamesPullRequest(line: string, pr: string, number: string): boolean {
+  if (Array.from(line.matchAll(/\bPR\s*#(\d+)\b/gi)).some(([, mentioned]) => mentioned === number)) return true;
+  const prPath = pullRequestPath(pr);
+  if (!prPath) return false;
+  return line.match(/https?:\/\/[^\s<>()[\]{}"'、，。！？（）]+/gi)?.some((link) => {
+    const path = pullRequestPath(link);
+    return path === prPath || path?.startsWith(prPath + "/");
+  }) ?? false;
+}
 
 export function AssistantReviewRow({ item: { card, todo, countsOpen }, waitingForReply }: { item: RunningTask; waitingForReply: boolean }) {
   const count = checkCount(todo.supervision);
@@ -237,8 +261,10 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   const meterLabel = shownMeter ? taskMeterLabel(shownMeter.source, shownMeter.value, shownMeter.total) : undefined;
   const lineHasCount = shownMeter?.source === "steps" && detail === progressText && !!progress?.step && !!progress?.steps;
   const line = meterLabel && !lineHasCount ? [meterLabel, detail].filter(Boolean).join(" · ") : detail;
+  const lineNamesPR = inFinished && pr && prNumber && line && lineNamesPullRequest(line, pr, prNumber);
+  const prLabel = prNumber && !lineNamesPR ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined;
   const sourceTodo = todo && taskSourceId(todo, conversation) ? todo : undefined;
-  const subtitle = !reporting && (todo?.wait == null || liveWork || activeSubtask) && <Suspense fallback={null}><TaskActivityDetail activity={liveWork} detail={line} pr={prNumber ? t("assistant-tasks.progress_pr", { number: prNumber }) : undefined} todo={todo?.wait == null && active && todo?.supervision?.parked?.waiting_on === "date" ? todo : undefined} /></Suspense>;
+  const subtitle = !reporting && (todo?.wait == null || liveWork || activeSubtask) && <Suspense fallback={null}><TaskActivityDetail activity={liveWork} detail={line} pr={prLabel} todo={todo?.wait == null && active && todo?.supervision?.parked?.waiting_on === "date" ? todo : undefined} /></Suspense>;
   const stateLabel = isNew ? stateName("just_finished") : rowIsFinished
     ? accepted ? t("assistant-tasks.review_accepted") : state === "cancelled" ? t("assistant-tasks.review_cancelled") : stateName("done")
     : reporting ? stateName("waiting") : reviewing ? t("assistant-tasks.review_supervisor") : task?.supervisorLabel ??
@@ -376,11 +402,14 @@ export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerConten
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
-    updateTodo(todo.id, { done: true }, verifyDrawerContent != null ? todo.manager : undefined).then(
-      (updated) => {
+    const manager = verifyDrawerContent != null ? todo.manager : undefined;
+    updateTodoReply(todo.id, { done: true }, manager).then(
+      ({ todo: updated, stillRunning }) => {
         putTodo({ ...updated, ask: updated.ask });
         void refreshTodos();
-        toast(t("assistant-brief.accepted"), "ok");
+        // passed while its Agent still runs something (#25811): say what, with View and Undo (reopen)
+        const undo = () => void updateTodo(todo.id, { done: false }, manager).then(() => refreshTodos(), () => {});
+        if (!sayStillRunning(stillRunning, todo.title, true, undo)) toast(t("assistant-brief.accepted"), "ok");
       },
       (e) => {
         submitting.current = false;
@@ -401,9 +430,11 @@ export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerConten
     <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
       {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
       <div className="w-full"><TaskGoal todo={todo} /><Suspense fallback={null}><TaskDeliverables todo={todo} /></Suspense></div>
-      <GoalReturn todo={todo} disabled={busy} />
-      <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
-      <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
+      <div data-verify-pass-actions className="flex w-full flex-wrap items-center gap-2 py-2">
+        <GoalReturn todo={todo} disabled={busy} />
+        <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
+        <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
+      </div>
     </div>
   );
 }

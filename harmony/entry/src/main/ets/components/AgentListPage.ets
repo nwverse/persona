@@ -50,7 +50,8 @@ import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
-import { agentFamilySummary, agentRowPreview, runningSubagents } from '../core/AgentRowPreview';
+import { agentFamilySummary, agentRowPreview, agentSortLabelKey, formatDirectoryHubErrorRow, runningSubagents } from '../core/AgentRowPreview';
+import type { DirectoryHubErrorEntry } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
 import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
 import { unavailableSessionSources } from '../models/SessionRelations';
@@ -91,6 +92,14 @@ import {
 } from '../core/CloseSpace';
 import type { OccupiedTerminalOffer } from '../core/OccupiedTerminalClose';
 import { formatOccupiedTerminalConsequence } from '../core/OccupiedTerminalClose';
+import type { JsonObject } from '../core/Domain';
+import {
+  START_DEFAULTS_ENDPOINT,
+  StartDefaultsPolicy,
+  formatStartDefaultsSummary,
+  parseStartDefaultsPolicy,
+  resolveStartDefaults
+} from '../core/StartDefaults';
 
 const QUICK_FILTERS: string[] = ['all', 'needsYou', 'unread', 'working', 'backgroundWaiting', 'feishu', 'terminal'];
 const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_done', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
@@ -271,6 +280,10 @@ export struct AgentListPage {
   @Local private pinnedReordering: boolean = false;
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
+  @Local private startDefaultsPolicy: StartDefaultsPolicy | undefined = undefined;
+  private startDefaultsScope: string = '';
+  private startDefaultsPendingScope: string = '';
+  private startDefaultsLoadSeq: number = 0;
   private searchInputFocused: boolean = false;
   private renameTitleInputFocused: boolean = false;
   private renameTabInputFocused: boolean = false;
@@ -397,7 +410,7 @@ export struct AgentListPage {
     else this.environment.leaveTextInput();
   }
 
-  aboutToDisappear(): void { this.pinnedReordering = false; this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+  aboutToDisappear(): void { this.pinnedReordering = false; this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.startDefaultsLoadSeq++; this.startDefaultsPendingScope = ''; this.startDefaultsPolicy = undefined; this.startDefaultsScope = ''; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -503,6 +516,58 @@ export struct AgentListPage {
       if (this.active && this.model === client && client.owns(generation,scope) && this.workspace.isBoundTo(client))
         this.workspace.updateGroupingSupport(this.taskGrouping.supportsTodos,this.taskGrouping.supportsDirections);
     }).catch(() => {});
+    if (this.startDefaultsScope && this.startDefaultsScope !== scope) {
+      this.startDefaultsPolicy = undefined;
+      this.startDefaultsScope = '';
+      this.startDefaultsPendingScope = '';
+      this.startDefaultsLoadSeq++;
+    }
+    if (client.connected && !client.demo && this.startDefaultsScope !== scope && this.startDefaultsPendingScope !== scope) {
+      this.startDefaultsPendingScope = scope;
+      const seq = ++this.startDefaultsLoadSeq;
+      client.repo().call(START_DEFAULTS_ENDPOINT).then((raw: Record<string, Object>) => {
+        if (this.active && this.startDefaultsLoadSeq === seq && this.model === client && client.owns(generation, scope)) {
+          this.startDefaultsPolicy = parseStartDefaultsPolicy(raw as Object as JsonObject);
+          this.startDefaultsScope = scope;
+        }
+      }).catch(() => {
+        // Keep retry available on subsequent refreshes.
+      }).finally(() => {
+        if (this.startDefaultsPendingScope === scope && this.startDefaultsLoadSeq === seq) {
+          this.startDefaultsPendingScope = '';
+        }
+      });
+    }
+  }
+
+  private activeStartDefaultsSummary(): string {
+    if (!this.startDefaultsPolicy || !this.startDefaultsPolicy.rules.length) return '';
+    const mode = this.workspace.groupingMode;
+    if (mode !== 'direction' && mode !== 'repo') return '';
+    const selectedData = this.selectedRow.key() ? this.selectedRow.data() : Wire.record(null);
+    let directionId = Wire.text(selectedData, 'direction_id', Wire.text(selectedData, 'direction'));
+    let projectSlug = Wire.text(selectedData, 'project', Wire.text(selectedData, 'project_slug'));
+    if (!directionId && mode === 'direction' && this.taskGrouping.directions.length > 0) {
+      const firstDir = this.taskGrouping.directions[0];
+      directionId = Wire.text(firstDir, 'id');
+      if (!projectSlug) projectSlug = Wire.text(firstDir, 'project');
+    }
+    if (!projectSlug && mode === 'repo' && this.workspace.unpinnedRows.length > 0) {
+      const firstData = this.workspace.unpinnedRows[0].data();
+      projectSlug = Wire.text(firstData, 'project', Wire.text(firstData, 'project_slug'));
+    }
+    if (!directionId && !projectSlug) return '';
+    const resolved = resolveStartDefaults(this.startDefaultsPolicy, {
+      supervisor: '',
+      role: 'worker',
+      readonly: false,
+      direction: directionId,
+      project: projectSlug
+    });
+    if (resolved.scope === 'none' || resolved.scope === 'global') return '';
+    const detail = formatStartDefaultsSummary(resolved);
+    if (!detail) return '';
+    return tr('start_defaults_context_summary').replace('{value}', detail);
   }
   private activateWorkspace(): void {
     if (this.externalSearchControls) { this.syncRowBindings(); return; }
@@ -2781,7 +2846,7 @@ export struct AgentListPage {
         PhoneGroupingGlyph({controlHeight:this.quickHeight()})
       }
         .width(this.quickHeight()).height(this.quickHeight()).padding(0).backgroundColor(Color.Transparent)
-        .accessibilityText(tr('agent_grouping_current').replace('{group}',tr(agentGroupingLabels[this.workspace.groupingMode])))
+        .accessibilityText(tr('agent_grouping_current').replace('{group}',tr(agentGroupingLabels[this.workspace.groupingMode])) + ' · ' + tr(agentSortLabelKey('priority')))
         .accessibilityCustomActions([{name:tr('search_sessions'),onAction:()=>this.activateSearch()}])
         .bindMenu(this.groupingMenu).id('agents.grouping.quick')
     } else {
@@ -3391,11 +3456,39 @@ export struct AgentListPage {
             if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
           }, (binding: BoundAgentGroup) => this.agentGroupKey(binding))
         if (this.workspace.groupingMode === 'repo') {
+          if (this.activeStartDefaultsSummary()) {
+            ListItem() {
+              Text(this.activeStartDefaultsSummary())
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.link)
+                .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+                .width('100%')
+                .backgroundColor(Colors.selection)
+                .borderRadius(PhoneStyle.cardRadius)
+                .id('agents.start_defaults.repo_summary')
+            }
+          }
           AgentRepositoryRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog,rows:this.workspace.unpinnedRows,
             rowActions:(row:ResourceRow,spaceName:string)=>{this.sessionMenu(row,spaceName);},
             onOpen:(row:ResourceRow)=>this.openRow(row),onRoute:(kind:string,key:string)=>this.onRepositoryOpen(kind,key),
             onChanged:(tree:ProjectWorktree,change:WorktreeChange)=>this.onRepositoryChanged(tree,change)})
         } else if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
+          if (this.activeStartDefaultsSummary()) {
+            ListItem() {
+              Text(this.activeStartDefaultsSummary())
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.link)
+                .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+                .width('100%')
+                .backgroundColor(Colors.selection)
+                .borderRadius(PhoneStyle.cardRadius)
+                .id('agents.start_defaults.summary')
+            }
+          }
           Repeat<AgentTaskSection>(this.taskSections).each((entry:RepeatItem<AgentTaskSection>) => {
             AgentTaskGroupRows({section:entry.item,workspace:this.workspace,phone:this.compactRoot && !this.rail,onOpen:(row:ResourceRow)=>this.openRow(row),
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
@@ -3478,7 +3571,20 @@ export struct AgentListPage {
     Column() {
       if (!this.externalSearchControls) this.filters()
       if (!this.externalSearchControls && this.model.showHubCompatBanner()) this.hubCompatBanner()
-      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.model.directoryUnavailableHubs.length > 0) {
+        ForEach(this.model.directoryUnavailableHubs, (hubErr: ResourceRow) => {
+          Text(formatDirectoryHubErrorRow({ profileId: hubErr.id, hubName: hubErr.title, reasonKey: hubErr.detail }, this.model.profiles.length, tr))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
+            .padding(Tokens.inset)
+            .width('100%')
+            .id('agents.hub_error.' + hubErr.id)
+        }, (hubErr: ResourceRow) => 'dir-err:' + hubErr.id)
+      } else if (!this.rail && this.model.directoryUnavailable > 0) {
+        Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      }
       if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
       if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/closedtasks"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -66,7 +65,10 @@ type doneSeenAgent struct {
 func (s *Service) taskCloseLoop(ctx context.Context) {
 	// A slow or disconnected node must not delay agent retirement.
 	cleanupDone := make(chan struct{})
-	go func() { defer close(cleanupDone); closedtasks.Run(ctx, closedTasksHost{s}, taskCloseEvery) }() // checkouts, hourly
+	go func() {
+		defer close(cleanupDone)
+		s.managedWorkspace().RunReclaim(ctx, &s.todos.reclaimWake, taskCloseEvery)
+	}()
 	defer func() { <-cleanupDone }()
 	t := time.NewTicker(taskCloseEvery)
 	defer t.Stop()
@@ -96,32 +98,12 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 	}
 }
 
-// closedTasksHost is closedtasks' Host (internal/assistant/closedtasks): the to-dos' Agents and the Service.
-type closedTasksHost struct{ *Service }
-
-func (h closedTasksHost) ManagerIdentity() string { return h.managerIdentity() }
-
-func (h closedTasksHost) EachTaskFolder(fn func(todo string, closed time.Time, machine, folder string)) {
-	if !h.todosLoaded() {
-		return
-	}
-	h.todos.mu.RLock()
-	defer h.todos.mu.RUnlock()
-	for _, t := range h.todos.todos {
-		var closed time.Time
-		if t.DoneAt != nil {
-			closed = *t.DoneAt
-		}
-		for _, a := range t.Agents {
-			fn(t.ID, closed, h.canonical(a.MachineID), a.Cwd)
-		}
-	}
-}
-
 // doneTaskAgent is an agent of a done task, with when the task was done.
 type doneTaskAgent struct {
 	todo, machine, session string
 	doneAt                 time.Time
+	// superseded: a later agent of the task took it over before the task was done (tasks_close_superseded.go).
+	superseded bool
 }
 
 // doneTaskAgents are the agents still linked to tasks that are done, except those that count for an open todo now.
@@ -204,6 +186,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 	if !s.todosLoaded() {
 		return
 	}
+	defer s.archiveSupersededTaskAgents(ctx, time.Now()) // the agents a later agent took a task over from (tasks_close_superseded.go)
 	if err := s.loadTaskCloseStops(ctx); err != nil {
 		s.logf("completed task agents: load stop evidence: %v", err)
 		return
@@ -503,7 +486,9 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	if s.sessionActivityReason(ctx, a.machine, a.session, time.Now()) != "" {
 		return
 	}
-	c.ReadOnlyReason = i18n.T(s.lang(ctx), "hub-agent_archives.task_closed")
+	if !a.superseded { // the takeover stopped it, not the task's close: its row says what it says
+		c.ReadOnlyReason = i18n.T(s.lang(ctx), "hub-agent_archives.task_closed")
+	}
 	rctx := withArchiveSource(ctx, &proto.ArchiveSource{
 		Kind:   proto.ArchiveSourceTaskRetired,
 		Action: proto.ArchiveActionTaskRetired,

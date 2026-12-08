@@ -27,13 +27,13 @@ import (
 const (
 	// infoTagTurnText bounds how much of a turn (what the user said, then the reply) is tagged.
 	infoTagTurnText = 1000
-	// Completed-turn tagging is asynchronous, so a slow model stream has time to finish without delaying the user.
-	// Interactive classification and the outbound privacy send gate keep their own deadlines.
-	infoTagTurnTimeout = time.Minute
-	infoTagCacheMax    = 4000
+	infoTagCacheMax = 4000
 	// infoCategoryStoreTimeout bounds reading or writing one object's categories.
 	infoCategoryStoreTimeout = 5 * time.Second
 )
+
+// Completed-turn tagging is asynchronous, so a slow model stream has time to finish without delaying the user.
+var infoTagTurnTimeout = time.Minute // a var so tests can compress the budget without sleeping
 
 // infoCategoryStore keeps the categories (assistant_info_categories).
 type infoCategoryStore interface {
@@ -123,8 +123,9 @@ func (s *Service) tagConversation(ctx context.Context, sid string, cats []string
 	return st.AddInfoCategories(wctx, db.InfoCategoryConversation, sid, cats, by, model)
 }
 
-// infoTagTurnSettled tags the turn of assistant conversation machine/sid that just ended and stayed still, unless a
-// send already tagged it (infoTagLatest, shared through infotagwait); a meeting's batch is no turn here (turnEnded).
+// infoTagTurnSettled tags the turn of assistant conversation machine/sid that just ended, unless a send or the run its
+// end started (infoTagTurnStart) already tagged it (infoTagLatest, shared through infotagwait); a meeting's batch is no
+// turn here (turnEnded).
 func (s *Service) infoTagTurnSettled(ctx context.Context, machine, sid string) {
 	s.infoTagWaiting.Resolve(ctx, sid, infoTagTurnTimeout+infoCategoryStoreTimeout, s.infoTagLatest(machine, sid, infoTagTurnTimeout))
 }

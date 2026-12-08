@@ -65,27 +65,32 @@ func externalRuntime(adapter string) string { return externalRuntimePrefix + ada
 // process the node does not read as a Claude conversation (no gate socket, no prompt cache). The runner keeps it alive
 // across node processes; the returned process reads its output until the child ends or the process is handed off.
 func launchHostedProcess(parent context.Context, dataDir, conv, runtime string, child runnerproto.Child) (*runnerProcess, error) {
-	if _, taken := ownedRunners.LoadOrStore(conv, struct{}{}); taken {
-		return nil, errors.New("runner still running")
+	if err := runnerPathsFit(dataDir, conv); err != nil {
+		return nil, err
 	}
-	release := func() { ownedRunners.Delete(conv) }
+	r := &runnerProcess{conv: conv, runtime: runtime}
+	if err := runnerSlots.acquireRunnerSlot(parent, conv, r); err != nil {
+		return nil, err
+	}
+	release := func() { runnerSlots.release(conv, r) }
+	r.cleanup = release
 	if _, err := noderunner.Reclaim(parent, dataDir, conv); err != nil {
-		release()
+		r.cleanup()
 		return nil, err
 	}
 	binary, err := os.Executable()
 	if err != nil {
-		release()
+		r.cleanup()
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	prepared, err := noderunner.Prepare(ctx, binary, dataDir, filepath.Join(dataDir, "logs"), conv, runnerproto.Resources{})
 	if err != nil {
-		release()
+		r.cleanup()
 		return nil, err
 	}
-	r := &runnerProcess{conv: conv, runtime: runtime, prepared: prepared, cleanup: release}
+	r.prepared = prepared
 	child.Runtime = runtime
 	if err := r.start(ctx, child); err != nil {
 		r.abort()
@@ -311,10 +316,11 @@ func (n *Node) restoreCompanion(ctx context.Context, host sessionhost.Host, e se
 // entry's cursor. It owns the runner's name until the runner ends here or is handed off again.
 func adoptRunner(e sessionhost.Hosted, s *runnerHostStream) (*runnerProcess, error) {
 	conv := string(e.Conv)
-	if _, taken := ownedRunners.LoadOrStore(conv, struct{}{}); taken {
-		return nil, errors.New("runner already owned")
+	r := &runnerProcess{conv: conv, runtime: e.Runtime}
+	if err := runnerSlots.acquireRunnerSlot(context.Background(), conv, r); err != nil {
+		return nil, err
 	}
-	r := &runnerProcess{conv: conv, runtime: e.Runtime, cleanup: func() { ownedRunners.Delete(conv) }}
+	r.cleanup = func() { runnerSlots.release(conv, r) }
 	r.attach(s.client, s.meta, e.OutSeq)
 	return r, nil
 }
@@ -354,8 +360,30 @@ func decodeAgyCompanionState(blob []byte) (agyCompanionState, error) {
 type agyCompanion struct {
 	runner   *runnerProcess
 	instance string
+	mu       sync.Mutex
 	bin      agyBinary
 	pkgHash  string // the runtime package it runs (builtinAgyPackageHash when this node launched it)
+}
+
+func (c *agyCompanion) binPath() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bin.path
+}
+
+func (c *agyCompanion) updateBin(bin agyBinary) {
+	c.mu.Lock()
+	changed := c.bin.path != bin.path
+	c.bin = bin
+	c.mu.Unlock()
+	if !changed || c.runner == nil || !runnerHandoverPossible() {
+		return
+	}
+	if v, ok := liveCompanions.Load(c.runner.conv); ok {
+		if err := recordCompanion(v.(*hostedCompanion)); err != nil {
+			log.Printf("node: companion %s: handover record: %v", c.runner.conv, err)
+		}
+	}
 }
 
 // pid is the companion process itself (the one that dials runtime.sock), not its runner.
@@ -398,7 +426,7 @@ func (c *agyCompanion) stop(dataDir string) {
 // and records it at once for a node killed before its first periodic record (recordRunners).
 func (c *agyCompanion) supervise(dataDir, socket string) {
 	hc := &hostedCompanion{runner: c.runner, dataDir: dataDir, state: func() ([]byte, error) {
-		return agyCompanionState{Instance: c.instance, Socket: socket, AgyBin: c.bin.path, PackageHash: c.pkgHash}.encode()
+		return agyCompanionState{Instance: c.instance, Socket: socket, AgyBin: c.binPath(), PackageHash: c.pkgHash}.encode()
 	}}
 	liveCompanions.Store(c.runner.conv, hc)
 	if runnerHandoverPossible() {

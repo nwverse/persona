@@ -4,9 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Another Persona on this computer (#22961): a second stack under the same OS user (a development hub, a test, another
@@ -34,6 +37,29 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
+	return ownPersonaWithHome(home, realHome(home), nil, dataDirs...)
+}
+
+// Only the list's home alias outlives a pass. Refresh it so a retargeted home link is picked up.
+const listHomeAliasTTL = time.Minute
+
+type listHomeAlias struct {
+	mu      sync.Mutex
+	home    string
+	real    string
+	expires time.Time
+}
+
+func (c *listHomeAlias) resolve(home string, now time.Time, lookup func(string) string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.home != home || !now.Before(c.expires) {
+		c.home, c.real, c.expires = home, lookup(home), now.Add(listHomeAliasTTL)
+	}
+	return c.real
+}
+
+func ownPersonaWithHome(home, homeReal string, pass *codexListPass, dataDirs ...string) ownPersona {
 	var bases []string
 	add := func(dir string) {
 		if dir == "" || !filepath.IsAbs(dir) {
@@ -53,13 +79,13 @@ func ownPersonaFor(home string, dataDirs ...string) ownPersona {
 	if home != "" {
 		add(filepath.Join(home, ".persona"))
 		add(filepath.Join(home, compat.StateDir))
-		if real := realHome(home); real != "" {
-			add(filepath.Join(real, ".persona"))
-			add(filepath.Join(real, compat.StateDir))
+		if homeReal != "" {
+			add(filepath.Join(homeReal, ".persona"))
+			add(filepath.Join(homeReal, compat.StateDir))
 		}
 	}
 	for _, dir := range append([]string(nil), bases...) {
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
+		if real, err := pass.evalSymlinks(dir); err == nil {
 			add(real)
 		}
 	}
@@ -228,4 +254,10 @@ func (n *Node) lazyOwnPersona() func() ownPersona {
 		}
 		return *built
 	}
+}
+
+// Session inventory and its pane-less native question cards share this ownership gate.
+// A rollout can be readable from disk while the session belongs to another manager.
+func (n *Node) sessionSourceVisible(s *proto.Session, own func() ownPersona) bool {
+	return !n.isRoundFork(s.SessionID) && n.sessionScopeAllows(s.Cwd) && !n.foreignAssistantRow(s.SessionID, s.PaneID, s.Cwd, own)
 }

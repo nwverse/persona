@@ -49,7 +49,8 @@ import { MarkdownDiagramView } from './MarkdownDiagramView';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, LoadedMessageImage, MessageImageGalleryEntry } from '../core/MessageImageGallery';
-import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths, collectMessageShortFileLabels, shortenedFileLinkLabel } from '../core/Markdown';
+import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, parseMarkdownEntityRoute, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths, collectMessageShortFileLabels, shortenedFileLinkLabel, outwardLinkHostSuffix, outwardImageLabel, safeHttpUrl } from '../core/Markdown';
+import type { MarkdownEntityRoute } from '../core/Markdown';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -300,7 +301,7 @@ struct MarkdownTable {
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
             }, (cell: MarkdownInline[], col: number) => String(col) + ':' + markdownTableCellKey(cell) + ':' + (row.cellSlotIds ? (row.cellSlotIds[col] || '') : ''))
           }.width(this.total)
-        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
+        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + markdownTableRowKey(row) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)
     }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal)
       .scrollBar(this.total > this.viewport + 1 ? BarState.Auto : BarState.Off).clip(true)
@@ -409,6 +410,7 @@ export struct MarkdownText {
   @Event onPreview: (request: ConversationPhotoRequest) => void = () => {};
   @Event onOpenFile: (path: string) => void = (_path: string) => {};
   @Param linksEnabled: boolean = true;
+  @Param outward: boolean = false;
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
   @Local blocks: BoundRow<MarkdownBlock>[] = [];
@@ -1390,19 +1392,47 @@ export struct MarkdownText {
     const gallery = messageImageGalleryWindow(this.replyImages, this.replyImages.findIndex(entry => entry.remotePath === path));
     if (gallery) this.onPreview({gallery, scope:model.scope(), hub:model.profile.hubId || model.profile.id});
   }
+  private entityRoute(url: string): MarkdownEntityRoute | undefined {
+    return url ? parseMarkdownEntityRoute(url) : undefined;
+  }
+  private entitySymbol(kind: string): Resource {
+    if (kind === 'task') return Symbols.calendar;
+    if (kind === 'agent') return Symbols.agents;
+    if (kind === 'conversation') return Symbols.persona;
+    return Symbols.document;
+  }
+  private linkedTextColor(isCode: boolean, isEntity: boolean): ResourceColor {
+    if (isCode) return this.effectiveLink();
+    if (this.transcript && !this.ownMessage) return isEntity ? Colors.reference : this.effectiveLink();
+    return this.emphasize;
+  }
+  private linkDecorationType(isCode: boolean, isEntity: boolean, strike: boolean): TextDecorationType {
+    if (strike) return TextDecorationType.LineThrough;
+    if (isCode || isEntity) return TextDecorationType.None;
+    return TextDecorationType.Underline;
+  }
   @Computed get linkInk(): ResourceColor {
-    return this.transcript ? Colors.reference : this.emphasize;
+    return this.transcript && !this.ownMessage ? Colors.reference : this.emphasize;
   }
   @Builder webLink(node: MarkdownInline, mark: Resource | undefined, size: number, bold: boolean, italic: boolean, code: boolean, strike: boolean = false) {
     if (mark && this.linksEnabled) {
       ImageSpan(mark).width((size - 2) + 'fp').height((size - 2) + 'fp').verticalAlign(ImageSpanAlignment.CENTER)
         .margin({right:3}).onClick(() => this.onLink(node.url))
+    } else if (this.linksEnabled && !this.outward && this.entityRoute(node.url)) {
+      SymbolSpan(this.entitySymbol(this.entityRoute(node.url)!.kind)).fontSize(Math.max(10, size - 2))
+        .fontColor([this.linkedTextColor(false, true)]).onClick(() => this.onLink(node.url))
+      Span('\u00A0').fontSize(size).onClick(() => this.onLink(node.url))
     }
     ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, italic, code, this.linksEnabled ? node.url : '', size, strike),
       (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
+    if (this.outward && outwardLinkHostSuffix(markdownInlineText(node.children), node.url)) {
+      Span(outwardLinkHostSuffix(markdownInlineText(node.children), node.url))
+        .fontSize(size)
+        .fontColor(this.secondary)
+    }
   }
   @Builder inlineText(nodes: MarkdownInline[], size: number = Tokens.body, bold: boolean = false, alignment: TextAlign = TextAlign.Start, fillCell: boolean = false) {
-    if (this.hasMediaOwner && this.replyImages.length) {
+    if (!this.outward && this.hasMediaOwner && this.replyImages.length) {
       ForEach(markdownMediaRuns(nodes, this.workspaceRoot), (run: MarkdownMediaRun) => {
         if (run.path) {
           TranscriptImage({ model:this.mediaModel!, active:this.mediaActive, remotePath:run.path, label:run.label,
@@ -1411,7 +1441,7 @@ export struct MarkdownText {
             maximumThumbnailWidth:Math.max(Tokens.touch,this.mediaWidth),maximumThumbnailHeight:260,thumbnailEdge:1024,
             onPreview:this.onPreview, onEdit:this.onEditImage }).margin({top:4,bottom:4}).id('chat.markdown.image')
         } else { this.prose(run.nodes,size,bold,alignment,fillCell) }
-      }, (run: MarkdownMediaRun, i: number) => JSON.stringify([i, run.path, run.nodes]))
+      }, (run: MarkdownMediaRun, i: number) => String(i) + ':' + run.path + ':' + run.nodes.map((n: MarkdownInline) => inlineNodeContentKey(n)).join('|'))
     } else { this.prose(nodes,size,bold,alignment,fillCell) }
   }
 
@@ -1453,9 +1483,15 @@ export struct MarkdownText {
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.readingFont(this.chatReply ? 16 : Tokens.meta) : undefined)
-        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
-        .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
-        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
+        .fontWeight(bold ? FontWeight.Bold : (node.kind !== 'code' && (this.entityRoute(url) || this.transcript)) ? FontWeight.Medium : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .fontColor(this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url)))
+        .textBackgroundStyle({ color: node.kind === 'code' ? Colors.aiWash : Color.Transparent, radius: node.kind === 'code' ? Tokens.radiusBadge : Tokens.fine })
+        .decoration({
+          type: this.linkDecorationType(node.kind === 'code', !!this.entityRoute(url), strike),
+          color: this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url))
+        })
+        .onClick(() => this.onLink(url))
     } else if (node.kind === 'math') {
       if (this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))) {
         ImageSpan(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.pixelMap)
@@ -1471,7 +1507,13 @@ export struct MarkdownText {
     } else if (node.kind === 'code') {
       this.inlineLeaf(node.text, bold, italic, true, url, size, node.gapBefore, node.gapAfter, strike)
     } else if (node.kind === 'image') {
-      this.inlineLeaf(markdownInlineText(node.children) || tr('image'), bold, italic, false, '', size, false, false, strike)
+      if (this.outward && node.url) {
+        this.inlineLeaf(outwardImageLabel(tr('outward_markdown_image'), markdownInlineText(node.children), node.url), bold, italic, false, this.linksEnabled ? node.url : '', size, false, false, strike)
+      } else if (safeHttpUrl(node.url)) {
+        this.inlineLeaf(node.source, bold, italic, false, '', size, false, false, strike)
+      } else {
+        this.inlineLeaf(markdownInlineText(node.children) || tr('image'), bold, italic, false, '', size, false, false, strike)
+      }
     } else if (node.kind === 'file' && this.linksEnabled && this.hasMediaOwner && chatImagePath(node.url, this.workspaceRoot)) {
       SymbolSpan($r('sys.symbol.picture')).fontSize(size - 2).fontColor([this.linkInk])
         .onClick(() => this.openImage(chatImagePath(node.url, this.workspaceRoot)))
@@ -1495,27 +1537,41 @@ export struct MarkdownText {
 
   @Builder inlineLeaf(value: string, bold: boolean, italic: boolean, code: boolean, url: string, size: number,
     gapBefore: boolean = false, gapAfter: boolean = false, strike: boolean = false) {
-    if (code && this.transcript) {
+    if (code && this.transcript && url) {
+      if (gapBefore) Span('\u2009').fontSize(size)
+      Span(value).fontFamily('monospace').fontSize(Math.round(size * Tokens.inlineCodeScale))
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .fontColor(this.effectiveLink())
+        .textBackgroundStyle({ color: Colors.aiWash, radius: Tokens.radiusBadge })
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.effectiveLink() })
+        .onClick(() => this.onLink(url))
+      if (gapAfter) Span('\u2009').fontSize(size)
+    } else if (code && this.transcript) {
       // No box or padding (DESIGN_SYSTEM 3.11): the monospaced face a little smaller than the body, in its own ink,
       // with a thin space outside the code where it meets a CJK letter. A tap on it in a reply copies it.
       if (gapBefore) Span('\u2009').fontSize(size)
       Span(value).fontFamily('monospace').fontSize(Math.round(size * Tokens.inlineCodeScale))
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .fontColor(url ? this.linkInk : this.codeInk(bold))
-        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: url ? this.linkInk : this.codeInk(bold) })
-        .onClick(url ? () => this.onLink(url) : this.ownMessage ? undefined : () => this.copyInlineCode(value))
+        .fontColor(this.codeInk(bold))
+        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.codeInk(bold) })
+        .onClick(this.ownMessage ? undefined : () => this.copyInlineCode(value))
       if (gapAfter) Span('\u2009').fontSize(size)
     } else if (code) {
       Span(value).fontFamily('monospace').fontSize(Tokens.meta)
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .fontColor(url ? this.linkInk : this.foreground)
-        .decoration({type: strike ? TextDecorationType.LineThrough : (url ? TextDecorationType.Underline : TextDecorationType.None), color: url ? this.linkInk : this.foreground})
-        .textBackgroundStyle({color:this.codeFill,radius:Tokens.fine})
+        .fontColor(url ? this.effectiveLink() : this.foreground)
+        .decoration({type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: url ? this.effectiveLink() : this.foreground})
+        .textBackgroundStyle({ color: url ? Colors.aiWash : this.codeFill, radius: url ? Tokens.radiusBadge : Tokens.fine })
         .onClick(url ? () => this.onLink(url) : undefined)
     } else if (url) {
-      Span(this.transcript ? markdownProseText(value) : value).fontColor(this.linkInk)
-        .fontWeight(bold ? FontWeight.Bold : this.transcript ? FontWeight.Medium : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .decoration({ type: strike ? TextDecorationType.LineThrough : (this.transcript ? TextDecorationType.None : TextDecorationType.Underline), color: this.linkInk })
+      Span(this.transcript ? markdownProseText(value) : value)
+        .fontColor(this.linkedTextColor(false, !!this.entityRoute(url)))
+        .fontWeight(bold ? FontWeight.Bold : this.transcript ? FontWeight.Medium : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({
+          type: this.linkDecorationType(false, !!this.entityRoute(url), strike),
+          color: this.linkedTextColor(false, !!this.entityRoute(url))
+        })
         .onClick(() => this.onLink(url))
     } else {
       Span(this.transcript ? markdownProseText(value) : value).fontColor(this.quoteInk ? this.quotedInk : bold && this.narration ? this.foreground : this.primaryInk).fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
@@ -1591,7 +1647,7 @@ export struct MarkdownText {
     } else if (block.kind === 'quote' && this.ownMessage) {
       UserPassage({ preview:markdownVisibleText(block.children), limit:2, overflow:this.clipped || this.overflows(markdownVisibleText(block.children),16,2),
         ink:this.quotedInk, actionInk:this.primaryInk, proseSize:16, identity:this.messageId + '.quote.' + path, hold:this.hold, onBodyTap:this.onBodyTap, onReveal:() => { void this.loadOriginal(); } }) {
-        MarkdownText({ text:block.children.map(b => b.source).join('\n\n'), documents:this.documents, transcript:true, agentTranscript:this.agentTranscript, quoteInk:true, messageInk:this.primaryInk, messageQuoteInk:this.quotedInk,
+        MarkdownText({ text:block.children.map(b => b.source).join('\n\n'), documents:this.documents, transcript:true, agentTranscript:this.agentTranscript, quoteInk:true, outward:this.outward, linksEnabled:this.linksEnabled, messageInk:this.primaryInk, messageQuoteInk:this.quotedInk,
           workspaceRoot:this.workspaceRoot, onOpenFile:this.onOpenFile, onLink:this.onLink, onBodyTap:this.onBodyTap })
       }
     } else if (block.kind === 'quote') {
@@ -1660,17 +1716,33 @@ export struct MarkdownText {
   }
   @Builder systemInlineNode(node: MarkdownInline, weight: FontWeight | number, italic: boolean, url: string, quiet: boolean, readingBody: boolean, strike: boolean = false) {
     if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough' || node.kind === 'link') {
+      if (node.kind === 'link' && this.linksEnabled && !this.outward && this.entityRoute(node.url)) {
+        SymbolSpan(this.entitySymbol(this.entityRoute(node.url)!.kind)).fontSize(Math.max(10, Tokens.meta - 1))
+          .fontColor([this.linkedTextColor(false, true)]).onClick(() => this.onLink(node.url))
+        Span('\u00A0').onClick(() => this.onLink(node.url))
+      }
       ForEach(node.children, (child: MarkdownInline) => this.systemInlineNode(child,
         node.kind === 'bold' ? (this.chatReply || this.compactHeadings ? 600 : FontWeight.Bold) : weight,
         italic || node.kind === 'italic', node.kind === 'link' && this.linksEnabled ? node.url : url,
         quiet, readingBody, strike || node.kind === 'strikethrough'),
         (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
+      if (node.kind === 'link' && this.outward && outwardLinkHostSuffix(markdownInlineText(node.children), node.url)) {
+        Span(outwardLinkHostSuffix(markdownInlineText(node.children), node.url))
+          .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk())
+          .fontWeight(weight)
+      }
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.inlineCodeFontSize() : undefined)
-        .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
-        .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
-        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
+        .fontWeight(node.kind !== 'code' && (this.entityRoute(url) || this.transcript) ? FontWeight.Medium : weight)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .fontColor(this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url)))
+        .textBackgroundStyle({ color: node.kind === 'code' ? Colors.aiWash : Color.Transparent, radius: node.kind === 'code' ? Tokens.radiusBadge : Tokens.fine })
+        .decoration({
+          type: this.linkDecorationType(node.kind === 'code', !!this.entityRoute(url), strike),
+          color: this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url))
+        })
+        .onClick(() => this.onLink(url))
     } else if (node.kind === 'math') {
       if (this.inlineMathSlot(node.text, this.inlineMathPoints())) {
         ImageSpan(this.inlineMathSlot(node.text, this.inlineMathPoints())!.pixelMap)
@@ -1697,9 +1769,22 @@ export struct MarkdownText {
           radius: Tokens.radiusBadge - 1
         })
     } else if (node.kind === 'image') {
-      Span(markdownInlineText(node.children) || tr('image')).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
-        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      if (this.outward && node.url) {
+        Span(outwardImageLabel(tr('outward_markdown_image'), markdownInlineText(node.children), node.url))
+          .fontColor(this.linksEnabled ? this.emphasize : (quiet ? this.effectiveSecondary() : this.effectiveInk()))
+          .fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : (this.linksEnabled ? TextDecorationType.Underline : TextDecorationType.None), color: this.linksEnabled ? this.emphasize : this.effectiveInk() })
+          .onClick(() => { if (this.linksEnabled) this.onLink(node.url); })
+      } else if (safeHttpUrl(node.url)) {
+        Span(node.source).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      } else {
+        Span(markdownInlineText(node.children) || tr('image')).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      }
     } else if (node.kind === 'file') {
       if (this.linksEnabled && chatFilePath(node.url, this.workspaceRoot)) {
         Span(this.displayFileLabel(node))

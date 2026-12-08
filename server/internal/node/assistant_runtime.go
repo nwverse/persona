@@ -289,6 +289,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, rawCwd); err != nil {
 			return "", err
 		}
+		guestKind = guestRuntimeKind(guestKind)
 		mode = proto.ModeDefault
 		public = true
 		policy = ""
@@ -796,6 +797,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.ttft.arm(id, sentAt, "")
 	}
 	requestedSendMode, _ := params["mode"].(string)
+	if ack := n.runtimeModeAckOf(id); requestedSendMode == "" || ack.host != h || ack.mode != requestedSendMode {
+		n.setRuntimeModeAck(id, h, "") // a turn that may change the mode confirms nothing until the runtime answers (#25843)
+	}
 	sendAutoDegraded := false
 	n.runtimeItemsFlights.invalidate(id)
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
@@ -841,6 +845,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	finishAgy(err, false)
+	if sent, _ := params["mode"].(string); err == nil && !isGuest && sent != "" {
+		n.setRuntimeModeAck(id, h, runtimeSettledMode(said, sent)) // the mode the runtime took this turn in (#25843)
+	}
 	if resumePendingOrigin != nil && (startedNew || !originChanged) {
 		n.runtimes.releaseOriginStartRecForCall(resumePendingOrigin, err == nil && runtimeAnswerFlag(said, "queued"), err)
 		resumePendingOrigin = nil
@@ -1381,6 +1388,10 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func fileExists(p string) bool {
-	st, err := os.Stat(p)
+	return transcriptFileExistsIn(p, nil)
+}
+
+func transcriptFileExistsIn(p string, pass *codexListPass) bool {
+	st, err := pass.stat(p)
 	return err == nil && !st.IsDir()
 }

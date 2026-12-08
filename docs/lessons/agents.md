@@ -1,8 +1,35 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A node that has just started has not looked yet: no live Agent is not a stopped one (#25955)
+
+A node restart (an update) leaves the host's server and the Agents in its panes running, but the new node's agent
+list is empty until that host answers it once. A claude in a pane is left to its host to list (`claudeInPane`, with
+five seconds of grace), so until then it is in no live list at all. Lists are built before that answer: a push from
+what the node holds, a `sessions.list` whose refresh failed (the error is dropped), a poll after a host that timed
+out. `markInterrupted` read "not in a live list" as "the restart stopped it", listed running Agents as interrupted
+and recorded `StopRestart`, which the supervisor may resume on. herdr can also answer with the pane and without its
+claude while the claude runs a tool, and the node that would have kept it (`claudeGraceAgents`) is the one that
+exited.
+
+Decide a stop from evidence, not from an empty list: the pane's host has answered since this node started (a
+failure or a timeout is not an answer), and no claude process has the session open. Until both hold, the row stays
+offline and nothing is recorded; a later list marks an Agent that did stop. Seeing the Agent run in its pane clears
+a cause recorded by mistake (`recordRunning`).
+
 ## Deferred notification is separate from decision visibility (#21149)
 
 A persisted owner ask can be correct while the list and badge hide it. Test the final server projection and client selector together with the no-push assertions. Keep `for_briefing` as delivery policy, not a frontend visibility filter; keep deferred urgency without putting a real owner decision into an uncounted section. Use the same original ask so answering and dismissal do not leave duplicates.
+
+## A log that ends at a prompt is not a command waiting for input (#25478)
+
+An agy background task's log keeps its last bytes after the task dies: npx's `Ok to proceed? (y)` stayed a
+command-input card long after the command was gone, because the node withdrew a card only on the two end messages it
+knew (`finished`, `was canceled`) in `messages/`. agy also ends tasks as `failed`, `was killed` or `was stopped`, records
+kills and task lists only in the transcript, and answers prompts itself with `manage_task send_input`; and an answer to
+the dead task reported "can't reach Antigravity" because no command left under the pane carried the language server's
+address. Decide such a card from every source of the task's state, the process included, and when a send finds the
+task gone, end the card and say so instead of offering a retry. When the evidence is incomplete (a process whose
+environment cannot be read), keep the card: hiding a real prompt is worse than a stale one the owner can close.
 
 ## agy keeps its own working files under the data directory it was started on (#24923)
 
@@ -32,6 +59,22 @@ result as its error and kept the launcher failing (#24079), and the PR watch scr
 `"verbose":false` overrides both. Pass it with every `--output-format json` run, and still accept the array form and
 take its last `"type":"result"` element (`claudeResult`), since a launcher alias or a configured command can add
 `--verbose` itself. `stream-json` callers already pass `--verbose` and read line by line, so they are unaffected.
+
+## A background probe that limits the setting sources must carry the directory's own sign-in keys (2026-12-08, #25907)
+
+The Claude Code usage probe polls every config directory with `--setting-sources ""` so none of the owner's setup reaches
+it (hooks, plugins, permissions, status line), and passed one constant `{"disableAllHooks":true}` as `--settings`. On a
+machine whose launcher keeps its routing in `<config dir>/settings.json`'s `env` (a gateway, a proxy,
+`NODE_EXTRA_CA_CERTS`, a placeholder credential) that probe therefore signed in on the default credential path: it
+answered no windows for a directory the person uses every day, and that fallback rewrote the credential store of a
+directory a live session was using, which then reported its login expired. Flag settings always load whatever the
+sources say, so the fix carries that vocabulary in the probe's own `--settings` — `guestSettingsKeys` of the directory's
+`settings.json` (its `env`, login keys and model) through `keepGuestSettings`, written 0600 inside the probe's own
+temporary directory and never inline in argv, since that `env` can hold a token — read from the real directory even where
+the child's `CLAUDE_CONFIG_DIR` stays unset to reach the default Keychain item. Whenever a probe limits the setting
+sources, ask which keys decide "signed in" for the directory it runs in and carry those. Its cadence followed: a
+directory that answered no windows now waits for the idle interval however active it is, because activity there cannot
+make a probe that cannot sign in succeed.
 
 ## A cache the session list sweeps must hold the whole sweep (Antigravity metadata, 2026-12-04)
 
@@ -148,6 +191,10 @@ Exercise the actual answer, its assistant attribution, origin reload and expiry,
 negative control. Bypass still permits a conservative command gate to ask about an unresolved executable expansion;
 that card's recipient is a separate decision from whether the shell command was classified.
 
+For native Codex children, test the reply at the app-server boundary too (#26078). Approval can arrive before the
+first inventory update. The same-home parent can identify the dispatch, while the original child and card occurrence
+identify the reply. An assistant-attributed resolution alone cannot prove that a routed supervisor decided it.
+
 ## A stopped Agent's row is a contract beyond the node (#17809)
 
 - `send` missing from a stopped row is what the assistant's `stoppedAgent` reads. Making stopped Codex rows sendable,
@@ -162,6 +209,13 @@ that card's recipient is a separate decision from whether the shell command was 
 Codex 0.172 shares submit/cancel hints between approvals and questions; match the active title and options, and
 ignore approval titles above a composer or a newer question. PlainScreen drops dim styling: compare complete known
 placeholders after joining wrapped rows, and preserve text that only starts with a placeholder.
+
+## Codex can draw a settled child approval on the parent's pane (#26079)
+
+Use the native request as the authority for an app-server approval. The hook's session ID identifies the requesting
+thread, while the terminal read identifies the pane that draws it. A pane can stay blocked or repaint a queued
+confirmation after the native request is gone. Carry screen ownership through capture and keep independent terminal
+dialogs available. Never send terminal keys to clear a supposed duplicate.
 
 ## A missing queue receipt leaves delivery unknown (#17444)
 
@@ -398,6 +452,13 @@ The Manager's call deadline does not travel with the Node RPC (#17773). Bound
 workspace preparation on the Node as well, so waiting for a network Git slot
 and running the command share a finite budget. Start the command timeout
 after admission to keep queue time out of that smaller budget.
+
+Task worktrees on a machine share a bare work store for each remote repository (#25963).
+Fetch into that store while holding the mirror's repository lock and pin the base per operation.
+The separate store uses the real upstream as `origin`, so deleting the mirror frees its cache
+while active worktrees keep their objects and can push. Keep the lock file during deletion
+because an existing waiter may already have opened it. Temporary pack cleanup is only safe
+in an idle, exclusively owned legacy store.
 
 ## A feature branch in a task worktree is not drift (#25383)
 

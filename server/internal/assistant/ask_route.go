@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -334,6 +335,21 @@ func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Inter
 	return s.dedicatedTaskWorkspaceTodo(ctx, ix.MachineID, cwd)
 }
 
+// cardTask uses the worker's recorded task for a native child. The existing dedicated-workspace fallback still
+// applies to an orphan, but a shared working directory never establishes custody.
+func (s *Service) cardTask(ctx context.Context, ix proto.Interaction) (Todo, bool) {
+	machine := s.canonical(ix.MachineID)
+	if t, ok := s.taskOf(ctx, machine, ix.SessionID); ok {
+		return t, true
+	}
+	if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != ix.SessionID {
+		if t, ok := s.taskOf(ctx, machine, dispatch); ok {
+			return t, true
+		}
+	}
+	return s.dedicatedTaskWorkspaceCard(ctx, ix)
+}
+
 // ownerTurnQuestion is an Agent question the owner answers on the spot. They started this turn, and no open Persona
 // task supervises the session (#18627 keeps #17771 for a turn the owner is in). A task-supervised Agent's question
 // stays with its supervisor, and an unlinked orphan session inside a Persona-allocated dedicated task workspace never
@@ -343,7 +359,7 @@ func (s *Service) ownerTurnQuestion(ctx context.Context, ix proto.Interaction) b
 	if !agentQuestionForOwner(ix) {
 		return false
 	}
-	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+	if s.openTaskSupervises(ctx, ix) {
 		return false
 	}
 	if _, ok := s.dedicatedTaskWorkspaceCard(ctx, ix); ok {
@@ -401,14 +417,14 @@ func ownerQuestionScreen(ix proto.Interaction) bool {
 
 // openTaskSupervises reports whether an open Persona task supervises machine/session. A failure to load the tasks
 // counts as supervised, so a question is not taken for the owner when its task cannot be read.
-func (s *Service) openTaskSupervises(ctx context.Context, machine, sessionID string) bool {
-	if machine == "" || sessionID == "" {
+func (s *Service) openTaskSupervises(ctx context.Context, ix proto.Interaction) bool {
+	if ix.MachineID == "" || ix.SessionID == "" {
 		return false
 	}
 	if s.ensureTodosLoaded(ctx) != nil {
 		return true
 	}
-	t, found := s.todoOfSession(ctx, s.canonical(machine), sessionID)
+	t, found := s.todoOfSession(ctx, s.canonical(ix.MachineID), cmp.Or(s.cardDispatch(ctx, ix), ix.SessionID))
 	if !found || t.Supervision == nil {
 		return false
 	}
@@ -498,7 +514,7 @@ func (s *Service) noLeaderAskRoutable(ix proto.Interaction) bool {
 // A task no leader or eligible side conversation supervises has one rung: the task's own supervisor (ownSupervisor,
 // supervise_background.go — the main conversation).
 func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder []string, todo, home string, ok bool) {
-	machine, sid := ix.MachineID, ix.SessionID
+	sid := ix.SessionID
 	cfg := s.settings(ctx)
 	if cfg.Main == "" || sid == "" || ix.Private {
 		return nil, "", "", false
@@ -530,13 +546,12 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if len(cfg.Leaders) == 0 && !s.noLeaderAskRoutable(ix) {
 		return nil, "", "", false
 	}
-	if s.devs != nil {
-		machine = s.devs.Canonical(machine) // as the task's agents are kept
+	if s.ownersOwnCard(ctx, ix) {
+		if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != sid {
+			return nil, "", "", false
+		}
 	}
-	t, found := s.taskOf(ctx, machine, sid)
-	if !found {
-		t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
-	}
+	t, found := s.cardTask(ctx, ix)
 	if !found || t.Supervision == nil {
 		return nil, "", "", false
 	}
@@ -788,8 +803,12 @@ func (s *Service) heldAsks(todo, to string) []prompts.SuperviseAsk {
 	sort.Slice(list, func(i, j int) bool { return list[i].ix.CreatedAt.Before(list[j].ix.CreatedAt) })
 	out := make([]prompts.SuperviseAsk, 0, len(list))
 	for _, h := range list {
-		out = append(out, prompts.SuperviseAsk{ID: h.ix.ID, Kind: h.ix.Kind, Machine: s.machineName(h.ix.MachineID),
-			Session: short(h.ix.SessionID), Text: noticeAsk(h.ix), Raised: h.step > 0, Reminded: h.reminded})
+		machine, session := s.machineName(h.ix.MachineID), short(h.ix.SessionID)
+		if h.ix.Agent == "codex" { // Native UUIDs may share a short prefix with their parent.
+			machine, session = h.ix.MachineID, h.ix.SessionID
+		}
+		out = append(out, prompts.SuperviseAsk{ID: h.ix.ID, Kind: h.ix.Kind, Machine: machine,
+			Session: session, Text: noticeAsk(h.ix), Raised: h.step > 0, Reminded: h.reminded})
 	}
 	return out
 }
@@ -1341,13 +1360,14 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 		return
 	}
 	at := decisionNow()
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
 	wrote := false
 	for i, q := range ix.Questions {
 		c := decisionText(answers[q.Question])
 		if c == "" {
 			continue
 		}
-		ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo,
+		ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo,
 			Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent,
 			SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
 		if err != nil {
@@ -1365,21 +1385,24 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 // and keeps that as the task's decision: the supervisor's call, made by self, never the user's. The agent gets it
 // marked as the assistant's answer (AnsweredBy), with reason.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) error {
-	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitizeSupervisorApprovalReason(reason)}
 	if ix.Kind == proto.IxPlan {
 		r.Approve = &allow
 		if allow {
 			r.Mode = "default"
 		} else {
 			r.Feedback = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPlan, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	} else {
 		r.Allow = &allow
 		if !allow {
 			r.Message = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPermission, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	}
-	if err := s.resolveRemembered(ix.ID, r, false); err != nil {
+	expected := &interactionExpectation{occurrence: &ix, supervisorDecision: true}
+	if err := s.resolveAnswerAt(context.Background(), ix.ID, r, false, nil, nil, expected); err != nil {
 		return err
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "todo": todo, "card": ix.ID, "kind": ix.Kind, "allow": allow})
@@ -1393,7 +1416,8 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 		return nil
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
@@ -1425,7 +1449,8 @@ func (s *Service) answeredScreen(ctx context.Context, todo, self string, ix prot
 		return nil
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
@@ -1477,7 +1502,8 @@ func (s *Service) escalatedResolved(ctx context.Context, ix proto.Interaction, r
 		return
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)

@@ -85,6 +85,10 @@ export interface CommentBarProps {
   shortcutHint?: string;
   /** Exact text to copy from a text selection. Omitted for line picks and existing comments. */
   selectionText?: string;
+  onQuoteSelection?: () => void;
+  onSideQuestion?: () => void;
+  /** Optional quick action to share the current text selection as an image (#26108). Omitted for line comments & pin edits. */
+  onShareImage?: () => void;
   /** An available translation of this selection. Defer the request until invoked and abandon it if the preview closes. */
   onTranslateSelection?: (active: () => boolean) => Promise<string | undefined>;
   /** Optional portal target; defaults to `document.body`. */
@@ -92,7 +96,7 @@ export interface CommentBarProps {
 }
 
 const BAR_MAX_W = 340;
-const SELECTION_BAR_MAX_W = 392;
+const SELECTION_BAR_MAX_W = 416;
 const DOCK_MAX_W = 680;
 const FALLBACK_DOCK_MAX_W = 520;
 const EDGE = 8;
@@ -212,6 +216,9 @@ export function CommentBar({
   captureEscape = false,
   shortcutHint,
   selectionText,
+  onQuoteSelection,
+  onSideQuestion,
+  onShareImage,
   onTranslateSelection,
   portal,
 }: CommentBarProps) {
@@ -496,6 +503,16 @@ export function CommentBar({
           )}
         </div>
       )}
+      {showSelectionActions && onQuoteSelection && (
+        <div className="flex items-center gap-1 border-b border-line pb-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
+          <Button tone="quiet" size="sm" onClick={onQuoteSelection}>
+            {t("chat-messageactions.quote")}{window.personaDesktop && <kbd className="ml-1 text-submeta text-ink-3">{navigator.platform.includes("Mac") ? "⌘L" : "Ctrl+L"}</kbd>}
+          </Button>
+          {onSideQuestion && <Button tone="quiet" size="sm" onClick={onSideQuestion}>
+            {t("side-question.action")}{window.personaDesktop && <kbd className="ml-1 text-submeta text-ink-3">{navigator.platform.includes("Mac") ? "⌘E" : "Ctrl+E"}</kbd>}
+          </Button>}
+        </div>
+      )}
       <div className="flex min-w-0 shrink-0 items-center gap-1.5">
         {!showContext && number !== undefined && <NumberDot n={number} className="ml-1" />}
         <div className={cx("flex min-w-0 flex-1 items-center gap-1", visibleShortcut && "border-r border-line pr-2")}>
@@ -562,6 +579,14 @@ export function CommentBar({
         {showSelectionActions && selectionText && (
           <div className="flex shrink-0 items-center gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
             <IconButton icon="copy" label={t("chat-comments.copy_selection")} className={selectionButtonClass} onClick={() => void copyText(selectionText)} />
+            {onShareImage && (
+              <IconButton
+                icon="share"
+                label={t("chat-comments.share_image")}
+                className={selectionButtonClass}
+                onClick={onShareImage}
+              />
+            )}
             {onTranslateSelection && (
               <IconButton
                 icon="translate"

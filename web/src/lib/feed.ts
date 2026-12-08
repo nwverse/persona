@@ -20,8 +20,11 @@ export type { PlanTaskPrerequisite };
 import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
 import { currentRoster, initialRosterRead, managerOf } from "./managers";
 import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } from "./turns";
+import { sameValue } from "./stable-lines";
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
+import { newerTray } from "./conversation-tray";
+import type { ConversationTray } from "./conversation-tray-wire";
 import { timeNs } from "./times";
 import { MountReferences } from "./mount-references";
 
@@ -431,6 +434,8 @@ interface FeedState {
   beforeClearFeeds: Record<string, FeedItem[]>;
   plans: Record<string, TaskPlan>;
   taskCards: Record<string, TaskCardMetadata[]>;
+  /** Each conversation's tray as the manager sorted it (#25810): from its feed answer and each assistant_tray. */
+  trays: Record<string, ConversationTray>;
   /** Conversation → the task the next message goes to ("Tell "xx""). */
   routes: Record<string, string | { todoId: string; askedAt: string }>;
   busy: Record<string, boolean>;
@@ -438,7 +443,7 @@ interface FeedState {
   later: Record<string, boolean>;
 }
 
-let st: FeedState = { feeds: {}, beforeClearFeeds: {}, plans: {}, taskCards: {}, routes: {}, busy: {}, later: {} };
+let st: FeedState = { feeds: {}, beforeClearFeeds: {}, plans: {}, taskCards: {}, trays: {}, routes: {}, busy: {}, later: {} };
 export interface FeedTail {
   manager: string;
   watermark: string;
@@ -577,7 +582,7 @@ export function getFeedState() {
  *  card sent) takes the new body. */
 export function mergeInto(list: FeedItem[], items: FeedItem[]): FeedItem[] {
   const have = new Map(list.map((i) => [i.id, i]));
-  const changed = new Map(items.filter((i) => have.has(i.id) && JSON.stringify(i.body) !== JSON.stringify(have.get(i.id)!.body)).map((i) => [i.id, i]));
+  const changed = new Map(items.filter((i) => have.has(i.id) && !sameValue(i.body, have.get(i.id)!.body)).map((i) => [i.id, i]));
   const fresh = items.filter((i) => !have.has(i.id));
   if (!fresh.length && !changed.size) return list;
   const kept = changed.size ? list.map((i) => changed.get(i.id) ?? i) : list;
@@ -633,7 +638,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
       const before = feeds[it.conversation]?.find((old) => old.id === it.id);
       const owner = draftOwners.get(it);
       if (before && owner) draftOwners.set(before, owner);
-      if (!before || JSON.stringify(before.body) !== JSON.stringify(it.body)) rememberRevision(itemRevisions, feedKey(it), ++feedRevision);
+      if (!before || !sameValue(before.body, it.body)) rememberRevision(itemRevisions, feedKey(it), ++feedRevision);
     }
     const group = byConversation.get(it.conversation) ?? new Map<string, FeedItem>();
     group.set(it.id, it); // a later copy of an id wins, as merging one by one did
@@ -695,6 +700,8 @@ export interface FeedPage {
   plans?: Record<string, TaskPlan>;
   pending_plan_ids?: string[];
   task_cards?: TaskCardMetadata[] | null;
+  /** The conversation's tray (#25810); absent from a hub or manager without it. */
+  tray?: ConversationTray | null;
   views?: Record<string, AssistantView>;
   view_actions?: Record<string, ViewAction>;
   view_blocks?: string[];
@@ -829,6 +836,13 @@ function applyFeedPage(conversation: string, res: FeedPage, readingAt: number, o
     set({ taskCards: { ...st.taskCards, [conversation]: upsertTaskCards(cards, res.task_cards) } });
   }
   if (res.views || res.view_actions || res.view_blocks) applySnapshot(conversation, res);
+  if (res.tray && !beforeClear && !history) keepTray(conversation, res.tray);
+}
+
+/** Keeps a conversation's tray unless the one kept is newer. */
+function keepTray(conversation: string, tray: ConversationTray) {
+  if (deletedConversationID(conversation) || !newerTray(st.trays[conversation], tray)) return;
+  set({ trays: { ...st.trays, [conversation]: tray } });
 }
 
 async function readFeedTail(conversation: string, manager: string, tailSize: number): Promise<boolean> {
@@ -926,6 +940,9 @@ export async function loadToday(conversation: string) {
   }
 }
 
+onHubEvent("assistant_tray", (m) => {
+  if (typeof m.conversation === "string" && m.tray && typeof m.tray === "object") keepTray(m.conversation, m.tray as ConversationTray);
+});
 onHubEvent("assistant_feed", (m) => {
   const it = m.item as FeedItem | undefined;
   if (it) {
@@ -1079,8 +1096,8 @@ export function markDraftSent(card: FeedItem, text: string) {
   if (!cardSent(latest)) received([{ ...latest, body: { ...latest.body, sent_at: new Date().toISOString(), sent: text } }]);
 }
 
-export function applyDraftReceipt(card: FeedItem, beforeBody: string | undefined, item: FeedItem, owner: string) {
-  if (JSON.stringify(currentCard(card).body) !== beforeBody) return;
+export function applyDraftReceipt(card: FeedItem, beforeBody: FeedItem["body"], item: FeedItem, owner: string) {
+  if (!sameValue(currentCard(card).body, beforeBody)) return;
   draftOwners.set(item, owner);
   received([item]);
 }
@@ -1230,9 +1247,9 @@ export function isToday(iso: string, now = new Date()): boolean {
 }
 
 onConversationDeleted((_mid, sid) => {
-  const feeds = { ...st.feeds }, taskCards = { ...st.taskCards }, routes = { ...st.routes };
+  const feeds = { ...st.feeds }, taskCards = { ...st.taskCards }, routes = { ...st.routes }, trays = { ...st.trays };
   const beforeClearFeeds = { ...st.beforeClearFeeds };
-  delete feeds[sid]; delete taskCards[sid]; delete routes[sid];
+  delete feeds[sid]; delete taskCards[sid]; delete routes[sid]; delete trays[sid];
   delete beforeClearFeeds[sid]; clearFloors.delete(sid);
   feedReads.delete(sid);
   again.delete(sid); todayAsked.delete(sid);
@@ -1242,5 +1259,5 @@ onConversationDeleted((_mid, sid) => {
     if (plan.conversation === sid) { planRevisions.delete(id); return false; }
     return true;
   }));
-  set({ feeds, beforeClearFeeds, taskCards, routes, plans });
+  set({ feeds, beforeClearFeeds, taskCards, trays, routes, plans });
 });

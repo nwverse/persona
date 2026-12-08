@@ -273,7 +273,72 @@ func TestDistBudget(t *testing.T) {
 	// 431,991 B with Go 1.27.4 on the releasecheck generation path (pristine origin/main measures 431,581 B with the
 	// same toolchain, so the hardening adds 410 packed bytes on this merged base). Raise the budget to the measured
 	// union size rather than weakening the gate.
-	const budget = 431_991
+	// PR #25402 (issue #25370, commit 2d435a8dec: reclaim closed runtime launch leases on continuation) reports
+	// `closed: true` on Antigravity session.items for irreversibly closed sessions and flushes runtime-sdk
+	// session.close list updates with schedulePush(0); the only integrations/ change between the #25258 budget raise
+	// and the v0.11.0-beta.4 source 0fec159ed0. The generated set measures 432,022 B with the module-pinned
+	// Go 1.27.1 on both the macOS CLI/Web release runner (run 47868293557, job 146805189808:
+	// "generated runtime packages are 432022 bytes, over the budget of 431991") and a Linux host at origin/main
+	// 23ecf0c892 (the five later commits do not touch integrations/). Raise the budget by the measured 31 B rather
+	// than weakening the gate (#25523).
+	// The v0.12.0 stable CLI/Web run 47951550686 (dispatched from 09376629b9, job 147090659311, step 8) failed at
+	// 433,177 B against this 432,022 ceiling. The growth is the #25622 runtime wave (commit a0b3263af1,
+	// "fix(update,nodeupdate,devices): reject node binaries built without embedded runtime packages"): it adds the
+	// new integrations/runtime-sdk/lib/powershell.js PowerShell 7 helper (+51 lines) with its test and a
+	// package.js entry, plus small Antigravity runtime.js and dsh/companion.mjs additions. The same deterministic
+	// measurement reproduces at 433,177 B on a Linux host with the module-pinned Go 1.27.1 (GOTOOLCHAIN=auto) at
+	// the budget branch base 5022dee5db (current origin/main); the macOS release runner reported the identical
+	// number. Raise the budget by the measured 1,155 B rather than weakening the gate (#25683).
+	// Skipping content-search tool (Grep/grep_search/ripgrep) regex `pattern` in the Inbox path-glob check
+	// (antigravity/lib/inbox-policy.js isContentSearchTool; #25728) adds 121 B (433,177 B -> 433,298 B).
+	// Classifying Antigravity `Verification Required` streamed/native errors, preserving owner `prompt_notice.error`
+	// across intermediate tool calls in `map.js`/`transcriptStateEvidence`, and rotating stale ACP workers on
+	// `Verification Required` in `runtime.js` (issue #25726) adds 393 B (433,298 B -> 433,691 B).
+	// Gating refreshUsageWindows and launchers.check quota refresh on isNativeOAuthChannel in
+	// antigravity/lib/runtime.js (#25755) adds 19 B (433,691 B -> 433,710 B).
+	// Enforcing Agy declaration budgets and #10756 meta-tool protection in folded mode (`mcp-proxy.mjs`), merging
+	// proxy-hidden core tools into `persona_tools_search`, and rewriting `persona_tool_call` for withheld core tools
+	// to direct upstream `tools/call` (issue #25770) adds 1,742 B (433,710 B -> 435,452 B).
+	// Pi model listing and thinking-level switching in `integrations/pi/lib/pi.js` (#25768, landed before #25788)
+	// plus cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding old-binary respawn
+	// in recycleStale (`antigravity/lib/runtime.js`, #25794, +20 B) bring the measured total to 436,988 B.
+	// Eliminating Antigravity `output.txt` sync `statSync` storms via deferred window-only async hydration and an
+	// independent bounded `extOutputSizeCache`, plus breaking multi-session >64 MiB / >256 MiB LRU cache thrashing
+	// with incremental tail-window delta cursors (`rollingTails`, `listedIncStates`, and `turn.exportCursor` in
+	// `antigravity/lib/{map,runtime,desktop}.js`) adds 16,242 B (436,988 B -> 453,230 B, measured with Go 1.27.1).
+	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
+	// `antigravity/lib/runtime.js` (#25962) adds 185 B (453,230 B -> 453,415 B).
+	// Unwrapping Antigravity lazy-loaded `call_mcp_tool` / `default_api:call_mcp_tool` and folded `persona_call` /
+	// `persona_tool_call` calls for exact `ServerName === "persona"` with fail-closed Inbox/Guest auto-allow gates,
+	// prototype/own-property guards, envelope-smuggling checks, and dual-name/dual-container conflict handling
+	// (`antigravity/lib/{map,inbox-policy}.js`, #26003) adds 1,209 B (453,415 B -> 454,624 B, measured with Go 1.27.1).
+	// Auto-allowing attested Antigravity Inbox reads/greps of a session's own `.system_generated/steps/<N>/` outputs
+	// and media via `allow_once` only (`isInboxOwnStepsReadAllowed` with fail-closed structured-name, prototype/own-prop,
+	// non-read-key, expanded path-key, absolute/trimmed path, and strict field/location checks in
+	// `antigravity/lib/{inbox-policy,runtime}.js`) adds 1,007 B (454,624 B -> 455,631 B, measured with Go 1.27.1).
+	// Clearing model-discovery backoffs, channel catalogs, and the 24h `usage --json` blacklist on
+	// `runtime.binary_update` in `antigravity/lib/runtime.js` (#26007) adds 127 B (455,631 B -> 455,758 B).
+	// Accepting `agy 1.5.26` nameless `kind:"read"` `"Read <target>"` titles, cwd-relative `"File ..."` titles,
+	// strict `rawToolCall.args` & non-empty raw-path checks, path-like `"Read <path>"` hard-deny extraction,
+	// and bidirectional symlinked `$HOME` / `policyDir` / `brain` resolution in `antigravity/lib/inbox-policy.js`
+	// adds 1,053 B (455,758 B -> 456,811 B, measured with Go 1.27.1).
+	// Auto-allowing strictly scoped `mcp/persona/*.json` and `instructions.md` schema reads for attested Inbox and
+	// Guest sessions (with `launchCwd`-relative title resolution across variable-depth symlinks, non-symlink
+	// direct-child/allowlist checks, shared strict scoped-read validation, and Inbox `settings.json` forward-hardening
+	// in `antigravity/lib/{inbox-policy,runtime}.js`) adds 3,048 B (456,811 B -> 459,859 B, measured with Go 1.27.1).
+	// Capping `page(turns > 0)` at `maxItems` and avoiding double `light()` `Buffer.from` allocations in
+	// `runtime-sdk/lib/items.js`, deduplicating identical `runtime.sessions` payloads in `runtime-sdk/lib/runtime.js`,
+	// serving automated and `before_seq > 1` tail reads from `coldTailPage`/`rollingTails` with accurate
+	// `windowBaseItems` byte accounting, protecting small-file cache quotas without count lockout or tier inversion
+	// and serializing >16 MiB parses in `antigravity/lib/map.js`, incrementally caching cold `brain/` candidate stats,
+	// coalescing `summaryStamp` stats, and stopping `summary_behind` flip-flops in
+	// `antigravity/lib/{runtime,summary-db,cold-history}.js` adds 3,637 B (459,859 B -> 463,496 B, measured with Go 1.27.1).
+	// Refreshing `invokedSubagents` on successful post-restart `send_message` (and `@children` broadcast, including
+	// partial delivery failure tails) wakes to verified direct child subagents tracked chronologically (with
+	// `pendingSends` promotion) across single/batch `invoke_subagent` receipts, `manage_subagents(list/kill/kill_all)`
+	// (including headered, spilled `output.txt` overflow preview, and truncated list outputs), and server restart
+	// notices (`antigravity/lib/{background,runtime}.js`) adds 1,068 B (463,496 B -> 464,564 B, measured with Go 1.27.1).
+	const budget = 464_564
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

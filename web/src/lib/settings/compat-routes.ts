@@ -68,7 +68,7 @@ const ANCHORED_CATEGORIES = {
   automation: [
     "proactive", "routines", "watches", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
     "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate",
-    "dispatch-tasks", "start-requested", "workspace-preference", "task-trust", "agents", "inbox-todo-forward",
+    "dispatch-tasks", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "agents", "inbox-todo-forward",
     "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage", "delivery-gate",
     "orchestration-policy", "claude-interactive", "model-led-bundle", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
@@ -83,7 +83,7 @@ const ANCHORED_CATEGORIES = {
     "main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release",
   ],
   agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details"],
-  repositories: ["repositories"],
+  repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
   skills: ["skills", "cli-skills", "saved-prompts"],
   integrations: ["integrations"],
   modules: ["optional-features"],
@@ -133,6 +133,13 @@ export function resolveSettingsV2Route(
   const child = tab === "modules" ? tabRoute(decodeURIComponentSafe(pathSubpage ?? "") || query.get("subpage")) : undefined;
   const selected = child?.category === "modules" ? child : route ?? { category: "general" };
   if (!anchor) return selected;
+  if (
+    selected.category === "modules" &&
+    selected.subpage === "task-workspace" &&
+    (anchor === "workspace-naming" || anchor === "workspace-preference")
+  ) {
+    return { category: "automation", anchor };
+  }
   if (selected.category === "modules" && selected.subpage) return { ...selected, anchor };
   if (selected.category === "integrations" && anchor === "lark") return { ...selected, anchor: "lark-display" };
   // An explicit detail page owns its fragments, including when it reuses a Settings section's name.

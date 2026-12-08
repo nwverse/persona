@@ -16,8 +16,10 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
@@ -109,8 +111,16 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if err := s.conversationAvailable(ctx, call.MachineID, call.SessionID); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+
+	if parent, aside, err := s.asideAuthority(ctx, call.MachineID, call.SessionID, ""); err != nil {
+		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
+	} else if aside {
+		ctx = asideSourceContext(ctx, call.SessionID, parent, call.Name, call.Arguments)
+		call.SessionID = parent
+		return s.Tool(ctx, call)
+	}
 	call.Name = compat.MCPToolIdentity(call.Name)
-	if err := s.toolVisibilityRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
+	if err := s.toolVisibilityRefusal(ctx, call.MachineID, call.SessionID, call.Name, true); err != nil {
 		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
 	}
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
@@ -118,9 +128,6 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	}
 	if res, refused := s.inboxModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
-	}
-	if res, refused := s.asideModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name, true); refused {
-		return res // a side chat reads only (aside_policy.go)
 	}
 	args := call.Arguments
 	if len(args) == 0 {
@@ -524,16 +531,18 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		_ = json.Unmarshal(args, &a)
 		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns, a.transcriptReadOptions)
 	case "agent_send":
-		wait, waitErr := agentWaitDuration(args)
+		wait, waitErr := agentwait.WaitDuration(args)
 		if waitErr != nil {
 			return "", waitErr
 		}
 		var a struct {
-			Machine   string          `json:"machine"`
-			SessionID string          `json:"session_id"`
-			Text      string          `json:"text"`
-			Message   json.RawMessage `json:"message"`
-			InboxItem string          `json:"inbox_item"`
+			CommunicationScope           *MessageAuthorization `json:"communication_scope"`
+			CommunicationAuthorizationID string                `json:"communication_authorization_id"`
+			Machine                      string                `json:"machine"`
+			SessionID                    string                `json:"session_id"`
+			Text                         string                `json:"text"`
+			Message                      json.RawMessage       `json:"message"`
+			InboxItem                    string                `json:"inbox_item"`
 			// DismissNotice: close a notice that Enter only closes (no options) before sending; any other dialog
 			// still refuses the send.
 			DismissNotice bool `json:"dismiss_notice"`
@@ -571,6 +580,38 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
+		if c.Assistant && a.CommunicationScope != nil {
+			return "", errors.New("communication grants bind coding Agents only")
+		}
+		if a.CommunicationScope != nil {
+			if machine != s.settings(ctx).MachineID || self != s.settings(ctx).Main || self == "" {
+				return "", errors.New("only the main conversation may request communication authorization")
+			}
+			d := a.CommunicationScope.Delegation
+			if d == nil || d.MachineID != am.ID || d.SessionID != c.SessionID {
+				return "", errors.New("communication scope must bind this exact Agent")
+			}
+			before, err := s.standingAuthorizations(ctx)
+			if err != nil {
+				return "", err
+			}
+			ix, err := s.createOutboundSettingsCard(ctx, outboundSettingsProposal{Revision: before.Revision, Scope: a.CommunicationScope})
+			if err != nil {
+				return "", err
+			}
+			s.tellApps(ix)
+			b, err := json.Marshal(map[string]string{"status": "pending_owner_approval", "approval_id": ix.ID, "next": "After owner approval, retry agent_send without communication_scope; the Agent can list its confirmed grants with agent_communication."})
+			return string(b), err
+		}
+		if a.CommunicationAuthorizationID != "" {
+			s.standingMu.Lock()
+			_, err := s.agentCommunicationGrant(ctx, am.ID, c.SessionID, a.CommunicationAuthorizationID, "", time.Now())
+			s.standingMu.Unlock()
+			if err != nil {
+				return "", err
+			}
+		}
+
 		if c.Assistant {
 			return "", fmt.Errorf("that is an assistant conversation, not a coding agent")
 		}
@@ -800,6 +841,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// pictures in the <attached_images> block a picture sent straight to the agent ends with (#2437).
 		params := sendParams(c.SessionID, text, a.DismissNotice)
 		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
+		if me, ok := s.session(ctx, machine, self); ok {
+			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941)
+			params["relay_from"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), self, models.KindName(me.Agent)
+		}
 		inputID := ""
 		if handoff != nil {
 			inputID = handoff.ID
@@ -935,7 +980,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "agent_autoname_receipt":
 		return s.toolAgentAutonameReceipt(ctx, machine, self, args) // agent_naming_receipt.go
 	case "agent_start":
-		wait, waitErr := agentWaitDuration(args)
+		wait, waitErr := agentwait.WaitDuration(args)
 		if waitErr != nil {
 			return "", waitErr
 		}
@@ -1056,13 +1101,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		ctx = context.WithValue(ctx, placementKey{}, decision)
 		var fit models.StartAgent
 		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-			Draft:           draftIn,
-			DraftFn:         launchadapt.DraftFromAgentStart,
-			Space:           callerSpace,
-			Target:          &am,
-			OutAgent:        &fit,
-			RequireLauncher: a.Pool != "",
-			Caller:          assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, Space: callerSpace, Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 		})
 		if err != nil {
 			if len(decision.candidate(am.ID).Hits) > 0 {
@@ -1157,13 +1196,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			detourDraft := draftIn
 			detourDraft.Machine, detourDraft.Workdir = alt.ID, a.Cwd
 			reResolved, _, rerr := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-				Draft:           detourDraft,
-				DraftFn:         launchadapt.DraftFromAgentStart,
-				Space:           callerSpace,
-				Target:          &alt,
-				OutAgent:        &fit,
-				RequireLauncher: a.Pool != "",
-				Caller:          assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+				Draft: detourDraft, DraftFn: launchadapt.DraftFromAgentStart, Space: callerSpace, Target: &alt, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 			})
 			if rerr != nil {
 				return "", fmt.Errorf("%w; no agent was started", rerr)
@@ -1400,6 +1433,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
+		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
 			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning), nil
 	}

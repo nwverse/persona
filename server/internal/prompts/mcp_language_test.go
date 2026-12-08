@@ -32,7 +32,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
 	newTools = append(newTools, workspaceProgressTools...)
-	newTools = append(newTools, "expand_event", "inbox_reconcile")
+	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile")
 	// ST2 MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
@@ -115,6 +115,7 @@ func TestMCPWorkspaceGovernanceGoldens(t *testing.T) {
 
 var workspaceProgressTools = []string{
 	"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
+	"workspace_sorting_items", "workspace_sorting_apply", "workspace_sorting_done",
 }
 
 func TestMCPWorkspaceProgressGoldens(t *testing.T) {
@@ -282,6 +283,10 @@ func TestMCPLocalizationPreservesAuthoredToolsAndAliases(t *testing.T) {
 	}
 }
 
+func TestMCPAgentCommunicationGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_agent_communication.json", "agent_communication")
+}
+
 func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
 		tool := Tool("task_review", lang)
@@ -336,6 +341,15 @@ func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 		}
 		if got, want := fuWake.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("schedule_followup/%s wake_on.source enum = %v, want %v", lang, got, want)
+		}
+	}
+}
+
+func TestMCPComputerRunDocumentsLCUTopLevelJS(t *testing.T) {
+	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
+		desc := Tool("computer_run", lang).Description
+		if !strings.Contains(desc, "Illegal return statement") || !strings.Contains(desc, "top-level `return`") {
+			t.Errorf("computer_run/%s description missing LCU top-level return guidance: %q", lang, desc)
 		}
 	}
 }

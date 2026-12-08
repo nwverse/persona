@@ -15,16 +15,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
 
-// ownedRunners holds the conversations whose runner this node process launched or adopted and has not finished with: from
-// prepareRunnerProcess (or a runtime's restore after a handover) until the runner's cleanup (its gate socket closed, or handed to the next
-// process). Reclaim never touches one of these.
-var ownedRunners sync.Map // conversation id -> struct{}
+// runnerSlots (runner_slot.go) is the single per-conversation launch gate: it holds the active *runnerProcess per
+// conversation id and makes every stop/reap/retire path wait for the previous runner to retire before a replacement
+// spawns. Reclaim never touches a slot whose runner this process owns.
 
 type assistantCacheProxy interface {
 	BaseURL() string
@@ -63,6 +63,9 @@ type runnerProcess struct {
 	childDone      chan struct{}
 	childOnce      sync.Once
 	handedOff      atomic.Bool
+	// retiring is set as soon as this runner is asked to stop or its cache is closed; acquireRunnerSlot waits on
+	// done for a retiring previous owner instead of rejecting the replacement.
+	retiring       atomic.Bool
 	cacheDiscarded bool
 	cacheTripped   bool
 	onCacheTrip    func()
@@ -93,7 +96,13 @@ func (r *runnerProcess) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 func (r *runnerProcess) Close() error { return r.signal(false) }
+
+// beginRetire marks the runner as stopping so a concurrent slot acquisition waits for its done signal instead of
+// treating the replacement as a live collision. It is idempotent.
+func (r *runnerProcess) beginRetire() { r.retiring.Store(true) }
+
 func (r *runnerProcess) signal(force bool) error {
+	r.beginRetire()
 	signal := "term"
 	if force {
 		signal = "kill"
@@ -293,6 +302,7 @@ func (p *runnerCache) Close() {
 	if p.process.client == nil || p.process.handedOff.Load() {
 		return
 	}
+	p.process.beginRetire()
 	p.send(runnerproto.CacheControl{Action: "close"})
 	select {
 	case <-p.process.done:
@@ -345,46 +355,66 @@ func (p *runnerCache) Tick(ctx context.Context, now time.Time, policy *assistant
 	}
 }
 
+// runnerPathsFit refuses a launch none of whose directories can hold conv's runner socket names
+// (noderunner.CheckSocketPaths), in words the user can act on: the data folder's path is too long. It runs before
+// anything binds a name, the gate socket included; that bind would only fail with "invalid argument".
+func runnerPathsFit(dataDir, conv string) error {
+	err := noderunner.CheckSocketPaths(dataDir, conv)
+	if errors.Is(err, noderunner.ErrSocketPathTooLong) {
+		return refusal("data_dir_too_long", i18n.Err("rpc-errors.data_dir_too_long", i18n.Args{"folder": dataDir}).Error(), map[string]any{"folder": dataDir})
+	}
+	return err
+}
+
 // prepareRunnerProcess launches a detached runner process and exchanges its
 // bootstrap resources before the runtime command is started. Both Claude
 // headless sessions (PR-4) and future hosted runtimes (PR-5) share this entry.
 func (n *Node) prepareRunnerProcess(parent context.Context, id string, resources runnerproto.Resources, withGate bool) (*runnerProcess, error) {
-	// One launch per conversation in this process at a time; whatever a runner of another node process left for the
-	// conversation is reclaimed first, or its names would fail this launch (noderunner/reclaim.go).
-	if _, taken := ownedRunners.LoadOrStore(id, struct{}{}); taken {
-		return nil, errors.New("runner conversation still running")
-	}
-	release := func() { ownedRunners.Delete(id) }
-	if r, err := noderunner.Reclaim(parent, n.dir, id); err != nil {
-		release()
+	if err := runnerPathsFit(n.dir, id); err != nil {
+		n.logf("runner conv=%s: %v", short(id), noderunner.CheckSocketPaths(n.dir, id))
 		return nil, err
-	} else if r != noderunner.ReclaimNone {
-		n.logf("runner conv=%s: reclaimed what an earlier node left (%s)", short(id), r)
 	}
-	cleanup := release
+	// One launch per conversation in this process at a time, unified through runnerSlots: a retiring or cache-only
+	// previous owner is waited out, a genuine live collision gets a structured coded busy refusal. Whatever a runner
+	// of another node process left for the conversation is reclaimed first, or its names would fail this launch
+	// (noderunner/reclaim.go).
+	r := &runnerProcess{conv: id}
+	if err := runnerSlots.acquireRunnerSlot(parent, id, r); err != nil {
+		return nil, err
+	}
+	releaseSlot := func() { runnerSlots.release(id, r) }
+	r.cleanup = releaseSlot
+	if rr, err := noderunner.Reclaim(parent, n.dir, id); err != nil {
+		r.cleanup()
+		return nil, err
+	} else if rr != noderunner.ReclaimNone {
+		n.logf("runner conv=%s: reclaimed what an earlier node left (%s)", short(id), rr)
+	}
 	if withGate {
 		socket, closeGate, err := n.runnerGateSocket(id)
 		if err != nil {
-			release()
+			r.cleanup()
 			return nil, err
 		}
 		resources.GateSocket = socket
-		cleanup = func() { closeGate(); release() }
+		r.cleanup = func() { closeGate(); releaseSlot() }
 	}
 	binary, err := os.Executable()
 	if err != nil {
-		cleanup()
+		r.cleanup()
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	prepared, err := noderunner.Prepare(ctx, binary, n.dir, filepath.Join(n.dir, "logs"), id, resources)
 	if err != nil {
-		cleanup()
+		r.cleanup()
 		return nil, err
 	}
-	dataDir := n.dir
-	return &runnerProcess{conv: id, prepared: prepared, cleanup: cleanup, ends: prepared.Endpoints(), retire: func() { retireRunnerRecord(dataDir, id) }}, nil
+	r.prepared = prepared
+	r.ends = prepared.Endpoints()
+	r.retire = func() { retireRunnerRecord(n.dir, id) }
+	return r, nil
 }
 
 // endpoints returns the local cache/gate addresses announced during bootstrap.
@@ -409,9 +439,8 @@ func (r *runnerProcess) exitStatus() int {
 }
 
 func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, settings, configPath string, c assistantCompaction, e modelExecution, excluded bool) (*runnerProcess, assistantCacheProxy, string, string, error) {
-	if err := n.retireHostedCache(parent, id); err != nil {
-		return nil, nil, "", "", err
-	}
+	// The unified slot acquisition inside prepareRunnerProcess waits out a cache-only or retiring previous runner
+	// (including the cache-warm sweep's Close) and returns a coded busy refusal only on a live collision.
 	resources, route, stamp, cacheOK := n.cacheWarmResources(id, launcher, cwd, settings, configPath, c, e, excluded)
 	process, err := n.prepareRunnerProcess(parent, id, resources, true)
 	if err != nil {
@@ -457,42 +486,6 @@ func (r *runnerProcess) childFinished() bool {
 }
 func (r *runnerProcess) finishChild() {
 	r.childOnce.Do(func() { r.streams.closeWrite(); close(r.childDone) })
-}
-
-func (n *Node) retireHostedCache(ctx context.Context, id string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	pool := n.cacheWarmPool()
-	pool.mu.Lock()
-	entry := pool.entries[id]
-	pool.mu.Unlock()
-	if entry == nil {
-		return nil
-	}
-	cache, ok := entry.proxy.(*runnerCache)
-	if !ok {
-		return nil
-	}
-	if !cache.process.childFinished() {
-		return errors.New("runner conversation still running")
-	}
-	cache.send(runnerproto.CacheControl{Action: "close"})
-	timer := time.NewTimer(10 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-cache.process.done:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return errors.New("runner cache retirement timed out")
-	}
-	pool.mu.Lock()
-	if pool.entries[id] == entry {
-		delete(pool.entries, id)
-	}
-	pool.mu.Unlock()
-	return nil
 }
 
 // reclaimRunnersWait bounds the resident node's startup sweep of runners (AdoptOrReclaimRunners, runner_handover.go):

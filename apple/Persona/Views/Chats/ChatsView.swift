@@ -1382,51 +1382,10 @@ private struct AgentsList: View {
             if grouping == .direction, let layout = directionLayout(unpinned.filter { $0.state.isLive }) { return layout.foldIDs }
             return projection.menuSections
         }()
-        let _ = menuActions.update(sections: sectionsForMenu,
-                                   foldAll: {
-                                       if showingHighlights {
-                                           var next = highlightsFolded
-                                           for group in highlights.displayedGroups where group.kind != .needsYou {
-                                               next[group.id] = true
-                                           }
-                                           highlightsFolded = next
-                                       } else {
-                                           setFolded(folding($0, true, in: folded)); expandedQuiet = []
-                                       }
-                                   },
-                                   unfoldAll: {
-                                       if showingHighlights {
-                                           var next = highlightsFolded
-                                           for group in highlights.displayedGroups where group.kind != .needsYou {
-                                               next[group.id] = false
-                                           }
-                                           highlightsFolded = next
-                                       } else {
-                                           setFolded(Set(Self.foldedByDefault.union(Self.foldedByChoice).map { "!" + $0 }))
-                                       }
-                                   },
-                                   onMachines: { openFromList(MachineListRoute(section: .computers)) },
-                                   onHomeTerminal: { openFromList(HomeTerminalRoute()) },
-                                   onTerminals: { openFromList(TerminalsRoute()) },
-                                   onArchived: { openFromList(ArchivedAgentsRoute()) },
-                                   showingHidden: showHiddenDirectories,
-                                   toggleHidden: { showHiddenDirectories.toggle() })
-        let _ = rowActions.update(rename: { renamingSession = $0 }, close: { closingSession = $0 }, linkTodo: { linkingSession = $0 },
-                                  delete: { deletingSession = $0 }, takeover: { session in
-                                      Task {
-                                          if let adopted = await takeoverCoordinator.takeOver(session, model: model) {
-                                              model.adopt(adopted)
-                                              openFromList(adopted.key)
-                                          }
-                                      }
-                                  }, continueInNewSession: { session in
-                                      Task {
-                                          if let adopted = await takeoverCoordinator.continueInNewSession(session, model: model) {
-                                              model.adopt(adopted)
-                                              openFromList(adopted.key)
-                                          }
-                                      }
-                                  })
+        // The ⋯ menu's and the rows' actions are made in functions of their own (#25592): unoptimized, each closure made
+        // here held a copy of this view on the stack, and the body's frame took the page past its budget.
+        let _ = updateMenuActions(sections: sectionsForMenu)
+        let _ = updateRowActions()
 
         #if os(iOS)
         let _ = bindAgentMenuActions()
@@ -1450,6 +1409,57 @@ private struct AgentsList: View {
                 model.adopt(adopted)
                 openFromList(adopted.key)
             }
+    }
+
+    @inline(never) private func updateMenuActions(sections: [String]) {
+        menuActions.update(sections: sections,
+                           foldAll: {
+                               if showingHighlights {
+                                   var next = highlightsFolded
+                                   for group in highlights.displayedGroups where group.kind != .needsYou {
+                                       next[group.id] = true
+                                           }
+                                   highlightsFolded = next
+                               } else {
+                                   setFolded(folding($0, true, in: folded)); expandedQuiet = []
+                                       }
+                           },
+                           unfoldAll: {
+                               if showingHighlights {
+                                   var next = highlightsFolded
+                                   for group in highlights.displayedGroups where group.kind != .needsYou {
+                                       next[group.id] = false
+                                           }
+                                   highlightsFolded = next
+                               } else {
+                                   setFolded(Set(Self.foldedByDefault.union(Self.foldedByChoice).map { "!" + $0 }))
+                                       }
+                           },
+                           onMachines: { openFromList(MachineListRoute(section: .computers)) },
+                           onHomeTerminal: { openFromList(HomeTerminalRoute()) },
+                           onTerminals: { openFromList(TerminalsRoute()) },
+                           onArchived: { openFromList(ArchivedAgentsRoute()) },
+                           showingHidden: showHiddenDirectories,
+                           toggleHidden: { showHiddenDirectories.toggle() })
+    }
+
+    @inline(never) private func updateRowActions() {
+        rowActions.update(rename: { renamingSession = $0 }, close: { closingSession = $0 }, linkTodo: { linkingSession = $0 },
+                          delete: { deletingSession = $0 }, takeover: { session in
+                              Task {
+                                  if let adopted = await takeoverCoordinator.takeOver(session, model: model) {
+                                      model.adopt(adopted)
+                                      openFromList(adopted.key)
+                                          }
+                                      }
+                          }, continueInNewSession: { session in
+                              Task {
+                                  if let adopted = await takeoverCoordinator.continueInNewSession(session, model: model) {
+                                      model.adopt(adopted)
+                                      openFromList(adopted.key)
+                                          }
+                                      }
+                          })
     }
 
     #if os(iOS)
@@ -1615,8 +1625,10 @@ private struct AgentsList: View {
 
                 if !model.sessionLists.errors.isEmpty {
                     Section {
-                        ForEach(model.sessionLists.errors, id: \.self) { error in
-                            Label(error, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger)
+                        ForEach(model.sessionLists.errors, id: \.group) { error in
+                            // What failed, and why: with several hubs, the row names the hub whose list did not load.
+                            Label(model.isMultiHub ? String(localized: "\(model.groupName(error.group)): \(error.message)") : error.message,
+                                  systemImage: Theme.Icon.error).foregroundStyle(Theme.danger)
                         }
                     }
                 }
@@ -2666,7 +2678,7 @@ private struct AgentsList: View {
             quietSpaceStateCard(g, namesMachine: namesMachine, repo: repo, selected: selected)
         } else {
             let open = expandedQuiet.contains(g.id) || !query.isEmpty
-            let row = DisclosureGroup(isExpanded: Binding(
+            let row = DisclosureSection(isExpanded: Binding(
                 get: { open },
                 set: { if $0 { expandedQuiet.insert(g.id) } else { expandedQuiet.remove(g.id) } }
             )) {
@@ -2678,7 +2690,7 @@ private struct AgentsList: View {
             }
             .accessibilityAddTraits(selected ? .isSelected : [])
             if open {
-                // A DisclosureGroup gives its identifier to every built child; leave the agent rows' own ids intact.
+                // A DisclosureSection gives its identifier to every built child; leave the agent rows' own ids intact.
                 row
             } else if selected {
                 row.accessibilityIdentifier("agents.quietSpace")
@@ -4836,13 +4848,14 @@ private struct FoldSpoken: ViewModifier {
 }
 
 /// A fold header's chevron in the agents list: the shared one (`DisclosureChevron`, 3.10.1: right while folded, down
-/// open) in the list's heavy label weight and tertiary color.
+/// open) in the list's heavy label weight and the accent, as every section's fold (`DisclosureSection`; the owner chose
+/// this on 2026-12-08, #23900), so a group's header never reads as a row that opens a page.
 struct FoldChevron: View {
     var folded: Bool
     var body: some View {
         DisclosureChevron(open: !folded)
             .font(Theme.Font.labelHeavy)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(Theme.accent)
     }
 }
 

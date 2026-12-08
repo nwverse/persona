@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
+  current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
+  in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
+
 - A background launcher refresh chooses its nodes from one live inventory and shares it across the external sources
   it saves (#24676). Detaching cancellation preserves context values, so remove both the display cache opt-in and the
   request memo before the refresh. A main runtime lookup also needs live ownership because the hub applies a move
@@ -1532,3 +1536,79 @@ Three more things the pictures of channel answers ran into:
   open it through `os.Root`, which keeps a link swapped in meanwhile from leading out.
 - `strings.TrimSpace` on an answer turns indented code on its first line into text, and a Markdown picture in it into
   one to send: answers are trimmed with `channel.TrimAnswer`, which keeps that indent.
+
+## An answer's shape belongs in the call's structured output, not only in the prompt (#25964)
+
+The owner-words triage asked for its answer's JSON in the prompt only. Through a Responses gateway, a reasoning model
+wrote 10 to 18 lines of each two-week replay (about 400 lines) as an attach row with no `reason` and the reason's words
+in `task`; the checks rightly made each one a "not sure" line on the owner's confirm page, and rewording the prompt had
+not stopped it. A strict JSON Schema sent with the call (`ai.Request.Schema`: Responses `text.format`, Chat Completions
+`response_format`) leaves the model no way to write such a row. What the first schema got wrong, and what to keep:
+
+- A choice that depends on the line needs the line's own list. One list of joins (`new:<line>`) shared by every line
+  let the model join a line to its own id where it meant to open a task (4 of 25 lines in the first probe); each line
+  now has its own attach with the other lines only.
+- The gateway wrote each object's properties in alphabetical order, not the schema's. With `anyOf` branches that is
+  a trap: the model's first key picks the branch, and the "new" branch's first key was `lane`, not `outcome`, so a
+  model that began with `"outcome"` could never answer "new" (none in 240 replayed lines; it left those lines not sure
+  or joined two of them to each other). Name the field that picks the branch so it sorts first in every branch
+  (`decision`) and test that it does; "the reason before the decision" cannot be had by ordering a schema either.
+- Keep checking what a schema cannot say (a join to a line that opens nothing, a title's length), and measure the
+  change with the same-window replay, not with tests alone: a schema only shows its effect on the model's real answers.
+- What it bought, measured (one fixed window, 163 labelled lines, the arms run one after another the same evening):
+  "answer did not hold" went to 0 in every run with the final schema, 1,036 lines (prompt v6 alone: 5 to 41 lines a
+  run, more the worse the gateway's day, and nearly all of them labelled attach lines the schema run then got right). Accuracy on the
+  lines that did hold did not move beyond noise: two runs of the same v6 build differed by 11 points (83.7% of lines
+  the same kind), more than v6 against the schema (83.5%). So a single replay per arm cannot show a few points either
+  way, and a per-line sign test overstates one run pair: lines of one matter flip together.
+- Three prompt rules written against the largest miss (a line attached to a task it only shares a subject with)
+  shrank that miss and "wrong task", but moved 23% of the lines and sent 17 more lines that belong on a task to "not a
+  task" (by kind 11 points under v6). They were dropped; a rule aimed at one error class needs the whole confusion
+  table, not that class alone.
+
+## A catalog that passes any name on is not evidence that it serves a model (#26169)
+
+New Agent kept its default launcher, plain Claude Code, and the start opened Codex with `-m opus`. Three things lined
+up. The form restores the model row last started, and for Opus that row is Claude Code's own alias `opus`. #22187
+rewrote the alias rows of a computer's model list to the models they stand for and kept the alias table beside the
+declarations (`ExecDecl.modelAliases`), where only `Judge` read it: the unified resolver of #23406 takes its own facts
+(`factsSnapshot`), and nothing carried the table across, so `opus` was a prefix of every Opus the list names and
+matched none of them. And for an explicit model the default pair cannot place, the resolver took the best other pair
+whose candidates "match", where a passthrough channel or a catalog nobody read matches any ID at all. The same missing
+table refused `opus` on a picked Claude Code launcher and on a Persona-managed provider with two Opus models, and
+dropped the alias Model Settings names when no model was picked.
+
+- When a second reader of the declarations gets a snapshot of its own, list what the first reader takes from fields
+  outside it (aliases, health, scope) and carry each across, with a test at the entry point that reads the computer's
+  real list first. The tests of both changes passed because no fixture read a model list before starting, and an
+  unread catalog passes the alias through.
+- Listed and passed on are different answers. Ask `modelListedBy` when a match decides where a start goes, and
+  `modelMatchesCandidates` only when it decides whether the place already chosen can take the model.
+- A longer catalog made the name fit worse: with one Opus listed the prefix was unique and everything worked. Test a
+  short name against a list with several models of its family.
+
+## Moving a client's sorting to the manager (2026-12-08, #25810)
+
+The Assistant's tray (which entry each task goes to, its group and each entry's number) moved from the web's
+`assistantEntries` to `server/internal/assistant/tray`, rule for rule, with the helpers it calls.
+
+- The shared cases are not enough to prove a port. All 55 cases of `spec/fixtures/entries` passed on the first run. A
+  temporary capture then recorded every `assistantEntries` call the web tests made (172 of them, with the web's
+  answer) and replayed them through Go; that is what showed the port covers the paths the fixtures never reach. Keep the
+  fixtures as the contract and use a capture like this once, when the rules move.
+- An unknown number is not zero. Against a hub without trays the web has no In progress number, and drawing "no number"
+  with the quiet look of an empty entry told the owner nothing was running while tasks were. The owner chose to drop
+  only the number and keep the mark while a row is at work. Decide what "unknown" looks like before a count moves to
+  the hub.
+- A live round sorts every conversation, so take the round's sessions as pointers into its own lists and decode the
+  to-do rows once per list read (`tray.SortWith`, `traytell`). With 300 to-dos the main conversation sorts in about
+  1.5 ms and another conversation in about 0.3 ms.
+- A new application or library package may not export records (`TestDomainLayers`, `app-exported-record`): hand its
+  inputs and outputs over as contract types (`assistantwire.TrayInput`, `ConversationTrayEvent`) instead of structs of
+  its own.
+- The hub's `TestBroadcastTypes` finds a manager's message by the typed literal at the `conversationEvent` call site;
+  passing a variable there fails the scan.
+- A generated wire type's name must not match a hand-written one in a language the schema only guards: Android's
+  `AssistantTray` made the Kotlin guard refuse `AssistantTray`, so the type is `ConversationTray`.
+- The assistant root package may not grow, so the wiring paid for itself by moving a self-contained file out
+  (`deploy_github_error.go` became `githubdiag`), call sites edited in place, in the same PR.

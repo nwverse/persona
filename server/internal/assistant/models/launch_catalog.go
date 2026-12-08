@@ -23,11 +23,13 @@ import (
 )
 
 func (d ExecDecl) launchFacts() (launch.LaunchFacts, bool) {
-	built, fail := kitoutcome.Unpack(launchadapt.BuildLaunchFacts(d.factsSnapshot()))
+	built, fail := kitoutcome.Unpack(launchadapt.BuildLaunchFacts(d.factsSnapshot("")))
 	return built, fail == nil
 }
 
-func (d ExecDecl) factsSnapshot() assistantwire.LaunchFactsSnapshot {
+// factsSnapshot is the declarations as the launch resolver takes them. asked is the launcher the start names ("" for
+// none, and for a catalog view): on the pair it runs, Claude Code's tier aliases mean what that launcher says.
+func (d ExecDecl) factsSnapshot(asked string) assistantwire.LaunchFactsSnapshot {
 	snap := assistantwire.LaunchFactsSnapshot{ReadonlyUnsupported: d.readonlyUnsupported}
 	for _, name := range slices.Sorted(maps.Keys(d.Runtimes)) {
 		snap.Runtimes = append(snap.Runtimes, d.Runtimes[name])
@@ -81,9 +83,11 @@ func (d ExecDecl) factsSnapshot() assistantwire.LaunchFactsSnapshot {
 				cm.Edges = []proto.ChannelEdge{edge}
 				sup.Models = append(sup.Models, cm)
 			}
+			pinned, own := d.tierAliasesOn(id, p, asked, sup.Models)
 			snap.PairCatalogs = append(snap.PairCatalogs, assistantwire.LaunchPairCatalogInput{
 				Machine: id, Runtime: p.runtime, Channel: p.channel, Supply: sup,
-				Known: len(sup.Models) > 0 || proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed,
+				Known:        len(sup.Models) > 0 || proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed,
+				ModelAliases: pinned, RuntimeAliases: own,
 			})
 		}
 	}
@@ -184,6 +188,12 @@ type LaunchResolveReq struct {
 	OutAgent      *StartAgent
 
 	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck bool
+	// FailClosedReadonly is the unified capability-closure gate for dispatch entries: a readonly intent on a
+	// runtime that cannot enforce it strongly (the prompt-only class, e.g. native/managed Antigravity) is refused
+	// with readonly_unsupported and the machine's enforceable alternatives, instead of being allowed through the
+	// soft prompt-only escape and silently started writable. Strong-enforcing runtimes (Claude plan/sandbox,
+	// Codex sandbox) are unaffected.
+	FailClosedReadonly bool
 }
 
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -654,14 +664,17 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	caller.Ceiling = cmp.Or(strings.TrimSpace(caller.Ceiling), "full")
 	caller.PromptReadonly = caller.PromptReadonly || hostRuntime
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
-	if !caller.PromptReadonly && !shellChannel && targetMachine != "" && !proto.IsEngineHost(strings.TrimSpace(draftIn.Host)) {
+	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
+	// entries; the resolver then refuses a prompt-only readonly pair with readonly_unsupported and the machine's
+	// alternatives. The hostRuntime engine-bridge allowance above is kept because that bridge enforces readonly.
+	if !req.FailClosedReadonly && !caller.PromptReadonly && !shellChannel && targetMachine != "" && !proto.IsEngineHost(strings.TrimSpace(draftIn.Host)) {
 		exp := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher, strings.TrimSpace(draftIn.Runtime))
 		managed := c.managedAgy(ctx, targetMachine, exp)
 		caller.PromptReadonly = companionRuns(nodeLaunchers, exp, managed) ||
 			(req.AllowManagedAgyReadonly && (managed || runtimeRuns(nodeLaunchers, exp)) && !shellLauncherShadows(nodeLaunchers, exp))
 	}
 
-	snap := d.factsSnapshot()
+	snap := d.factsSnapshot(cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher))
 	snap.EffectiveHost, snap.DeferNoModeExplicitEffort = cmp.Or(strings.TrimSpace(draftIn.Host), defaultHost), personStart(ctx)
 	snap.Preset, snap.SpaceDefaults, snap.ModelDefaults, snap.Caller = presetInput, spaceDefs, modelDefs, caller
 	wire, rf := kitoutcome.Unpack(launchadapt.ResolveDraft(req.DraftFn, assistantwire.LaunchResolveInput{

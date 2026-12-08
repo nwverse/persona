@@ -39,10 +39,21 @@ import SwiftUI
     var tabBar = false {
         didSet {
             guard tabBar != oldValue else { return }
+            // More is a place of the strip only in this layout (`moreSlot`): the strip holds one more slot here.
+            pager.setPageCount(slotCount)
             // The strip is ordered by the layout: the page in front keeps its place as the order changes under it.
-            pager.slide(to: slot(for: page), animated: false)
+            pager.slide(to: restingSlot, animated: false)
         }
     }
+    /// How many pages the strip holds (Assistant, Agents and optional Messages); More is not one of them.
+    private(set) var placeCount = 2
+    /// The slots the strip holds: the pages, and More after them in the Tab Bar layout.
+    var slotCount: Int { placeCount + (tabBar ? 1 : 0) }
+    /// Where More rests on the strip, after the last page; nil in the Separate layout, which has no More place
+    /// (the drawer can still show it over the strip).
+    var moreSlot: Int? { tabBar ? placeCount : nil }
+    /// The slot the strip should rest on: More's when it is in front, else the page in front (#25697).
+    private var restingSlot: Int { moreShown ? (moreSlot ?? slot(for: page)) : slot(for: page) }
     /// How deep the More tab's own stack is: 0 at its cards, where the tab bar shows (#24480).
     var moreDepth = 0
     /// The More tab is in front (the Tab Bar layout's last place): its cards, or a page opened from them.
@@ -77,15 +88,21 @@ import SwiftUI
     init(page: Int = 0, pageCount: Int = 2) {
         let page = min(max(0, page), max(1, pageCount) - 1)
         self.page = page
-        pager.setPageCount(pageCount)
+        placeCount = max(1, pageCount)
+        pager.setPageCount(slotCount)
         messagesBuilt = page == 2
         agentsBuilt = page == 1
         assistantBuilt = page == 0
         pager.slide(to: page, animated: false)
-        pager.settled = { [unowned self] slot in select(self.page(atSlot: slot)) }
+        pager.settled = { [unowned self] slot in
+            // The slot after the last page is More (`moreSlot`), which is not a page: a drag that settles there shows
+            // it instead of selecting one (#25697).
+            if slot == moreSlot { moreShown = true } else { moreShown = false; select(self.page(atSlot: slot)) }
+        }
         pager.began = { [unowned self] in
             agentsBuilt = true; assistantBuilt = true
-            if pager.pageCount > 2 { messagesBuilt = true }
+            // The pages, not the slots: in the Tab Bar layout the last slot is More, which is not a page (#25697).
+            if placeCount > 2 { messagesBuilt = true }
         }
     }
 
@@ -93,8 +110,9 @@ import SwiftUI
     var atRoot: Bool { page == 2 ? messagesAtRoot : page == 1 ? workAtRoot : chatAtRoot }
 
     func setPageCount(_ count: Int) {
-        pager.setPageCount(count)
-        if page >= pager.pageCount { select(0, animated: false) }
+        placeCount = max(1, count)
+        pager.setPageCount(slotCount)
+        if page >= placeCount { select(0, animated: false) }
     }
 
     static func tab(for page: Int) -> AppTab {
@@ -106,35 +124,40 @@ import SwiftUI
         return tab == .chats ? 1 : 0
     }
 
-    /// Where a page lies on the strip. The strip is ordered the way the navigation reads: the Separate layout's switch
-    /// reads Assistant | Agents, the Tab Bar layout's bar reads Agents · Assistant · Messages (the owner's order,
-    /// 2026-12-06), so the two leftmost places trade places with it. Everything that slides, drags or measures the
-    /// strip works in slots; `page`, `AppTab` and the routes stay as they are.
+    /// Where a page lies on the strip. The strip is ordered the way the navigation reads, so a slide goes the way the
+    /// bar or the switch it was asked from reads. Both layouts read Assistant, Agents, Messages now — the Separate
+    /// layout's switch Assistant | Agents and the Tab Bar layout's bar Assistant · Agents · Messages · More (the
+    /// owner's order, 2026-12-08, #25980) — so a page's slot is its number. Everything that slides, drags or measures
+    /// the strip still asks here and works in slots (More has one of its own, `moreSlot`); `page`, `AppTab` and the
+    /// routes stay as they are.
     ///
-    /// Without this the Tab Bar layout kept the switch's order, and a tap on Agents — the leftmost place on the bar —
-    /// brought it in from the right, against the bar it was tapped on (beta 343).
-    func slot(for page: Int) -> Int { tabBar ? Self.traded(page) : page }
+    /// The bar read Agents first from 2026-12-06 until then, and the two leftmost places traded slots in that layout:
+    /// keeping the switch's order there brought Agents, the leftmost place on the bar, in from the right (beta 343).
+    func slot(for page: Int) -> Int { page }
 
-    /// The page resting in a slot of the strip (`slot(for:)` the other way round; it is its own inverse).
-    func page(atSlot slot: Int) -> Int { tabBar ? Self.traded(slot) : slot }
-
-    private static func traded(_ i: Int) -> Int { i == 0 ? 1 : i == 1 ? 0 : i }
+    /// The page resting in a slot of the strip (`slot(for:)` the other way round).
+    func page(atSlot slot: Int) -> Int { slot }
 
     /// The More tab (#24480): its cards over the place in front. Choosing it again, while it is in front, takes its
     /// own stack back to the cards, as a tab bar does.
     func showMore() {
         if moreShown, moreDepth > 0 { moreBackToRoot += 1 } else { moreShown = true }
+        if let moreSlot { pager.slide(to: moreSlot) }
     }
 
     /// Away from More, back to the place the strip rests on.
-    func leaveMore() { moreShown = false }
+    func leaveMore() {
+        guard moreShown else { return }
+        moreShown = false
+        pager.slide(to: slot(for: page))
+    }
 
     /// Away from More and out of the stack it had open: what a space's place does as it hands its first message over
     /// (#24916). The conversation comes up on the Assistant page, and More, chosen again, is back at its cards rather
     /// than on the page that was left.
     func leaveMoreToRoot() {
         if moreDepth > 0 { moreBackToRoot += 1 }
-        moreShown = false
+        leaveMore()
     }
 
     /// Asks the More tab to go back to its cards; it watches the number (`MoreTab`).
@@ -189,7 +212,9 @@ import SwiftUI
     /// `p` in front (0 = Assistant, 1 = Agents): the switch, a drag that settled there, a route. The strip slides there and
     /// the app's tab says so. Taps that come while the strip still moves are not lost: the last one is where it ends.
     func select(_ p: Int, animated: Bool = true) {
-        let p = min(max(0, p), pager.pageCount - 1)
+        let p = min(max(0, p), placeCount - 1)
+        // Choosing a place leaves More, which rests on a slot of its own (#25697). Set before the slide, which reads it.
+        moreShown = false
         if p == 2 { messagesBuilt = true } else if p == 1 { agentsBuilt = true } else { assistantBuilt = true }
         if page != p {
             page = p
@@ -212,7 +237,7 @@ import SwiftUI
         switch t {
         case .assistant: select(0)
         case .chats: select(1)
-        case .messages: select(pager.pageCount > 2 ? 2 : 0)
+        case .messages: select(placeCount > 2 ? 2 : 0)
         case .mail:
             show(.inbox)
             select(0)

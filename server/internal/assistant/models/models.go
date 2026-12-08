@@ -58,6 +58,7 @@ type ModelProvider struct {
 	HasKey          bool                    `json:"has_key,omitempty"`
 	PermissionModes proto.PermissionModeSet `json:"permission_modes,omitempty"`
 	Models          []proto.ProviderModel   `json:"models,omitempty"`
+	ModelSync       *gatewayModelSync       `json:"model_sync,omitempty"`
 	// ModelEfforts are exact API capabilities known to the request encoder. They can be used before discovery.
 	ModelEfforts map[string][]string `json:"model_efforts,omitempty"`
 	ModelAliases map[string]string   `json:"model_aliases,omitempty"`
@@ -142,9 +143,9 @@ var ModelCategoryIDs = []string{"assistant", "agent.new", "kb", "inbox.triage", 
 // was listed keep their order; category-default assignment and model profiles must not write them.
 var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode, PurposeReviewPlan)
 
-// AgentsOverride: a use of Agents the user may set apart, the AI twin (#4232) or Lark /agent. With nothing saved it
-// follows Agents; every other use follows its category only.
-func AgentsOverride(id string) bool { return id == PurposeAgent || id == PurposeLarkAgent }
+// AgentsOverride: a use of Agents the user may set apart (the AI twin, #4232). Lark /agent keeps its own record and
+// storage namespace but follows the conversation defaults, so it is not an Agents override.
+func AgentsOverride(id string) bool { return id == PurposeAgent }
 
 const PurposeMain = "assistant.main"
 
@@ -206,8 +207,8 @@ const (
 // ModelPurposes are the uses; Name, Group and Uses hold catalog names (assistant-models), read in a language by
 // localized.
 var ModelPurposes = []ModelPurpose{
-	{ID: "assistant", Group: "group_default", Kind: "launcher", ConfigDirs: assistantConfigDirs, Uses: []modelUse{{Name: "use_chat"}, {Name: "use_schedule"}, {Name: "use_meeting_room"}}},
-	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []modelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}, {Name: "use_lark_agent"}}},
+	{ID: "assistant", Group: "group_default", Kind: "launcher", ConfigDirs: assistantConfigDirs, Uses: []modelUse{{Name: "use_chat"}, {Name: "use_schedule"}, {Name: "use_meeting_room"}, {Name: "use_lark_agent"}}},
+	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []modelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}}},
 	{ID: "kb", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_draft"}, {Name: "use_knowledge"}, {Name: "use_projects"}, {Name: "use_titles"},
 		{Name: "use_meeting_minutes"}, {Name: "use_meeting_answer"}}},
 	{ID: "inbox.triage", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_triage"}, {Name: "use_importance"}, {Name: "use_reply_or_agent"}}},
@@ -215,7 +216,10 @@ var ModelPurposes = []ModelPurpose{
 	{ID: "agent.delegate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_delegate"}}},
 	{ID: "translate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_translate"}}},
 	{ID: "inbox.agent", Group: "group_agents", Kind: "launcher", Parent: "agent.new"},
-	{ID: "lark.agent", Group: "group_agents", Kind: "launcher", Parent: "agent.new"},
+	// larkx's /agent and self-mention conversations run as ordinary assistant conversations unless this is set apart.
+	// It follows the conversation defaults, not interactive Agents: the unified channel pipeline already ran these
+	// on assistant before the purpose was connected (#25834).
+	{ID: PurposeLarkAgent, Group: "group_agents", Kind: "launcher", Parent: "assistant"},
 	{ID: "inbox.judge", Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
 	{ID: "agent.triage", Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
 	// Tagging what a conversation says with information categories (info_tag.go, #13246): short calls with no tools,
@@ -276,7 +280,7 @@ var ModelPurposes = []ModelPurpose{
 // the opt-in overrides of Agents, a scheduled task's own use, the background supervisor's, the In-meeting
 // conversation's and Meeting minutes' (#7980). With nothing saved it follows its category.
 func OwnModelRecord(id string) bool {
-	return AgentsOverride(id) || IsTaskPurpose(id) || id == PurposeMain || id == PurposeSupervise || id == kb.PurposeMeetingRoom || id == kb.PurposeMeetingMinutes || id == assistantwire.PurposeOwnerWordsProgress
+	return AgentsOverride(id) || id == PurposeLarkAgent || IsTaskPurpose(id) || id == PurposeMain || id == PurposeSupervise || id == kb.PurposeMeetingRoom || id == kb.PurposeMeetingMinutes || id == assistantwire.PurposeOwnerWordsProgress
 }
 
 // Mc is a assistant-models text in l.
@@ -343,7 +347,7 @@ func ModelKey(id string) string { return ModelKeyPrefix + id }
 // dormant records (model_config.inbox.agent, model_config.lark.agent, model_config.task.<id>) inert, including their
 // revisions. Only a new user save creates such a record.
 func ModelRecordKey(id string) string {
-	if AgentsOverride(id) || IsTaskPurpose(id) {
+	if AgentsOverride(id) || id == PurposeLarkAgent || IsTaskPurpose(id) {
 		return ModelOverrideKeyPrefix + id
 	}
 	return ModelKey(id)
@@ -366,16 +370,17 @@ type modelsState struct {
 	secret *secretkey.Box // secret.key; a key made for this run only in tests
 	quotas quotaCache     // the launchers' quota, kept a minute (models_quota.go)
 
-	CacheMu         sync.Mutex                        `json:"-"`
-	CacheAt         map[string]time.Time              `json:"-"`
-	Have            map[string]map[string]bool        `json:"-"` // machine \x00 launcher → its models (ids and what aliases resolve to)
-	declared        map[string][]string               // machine \x00 launcher → every id the launcher declared (ids, resolved, aliases)
-	aliases         map[string]map[string]string      // machine \x00 launcher → alias id → its resolved id
-	defaults        map[string]string                 // machine \x00 launcher → its default model's resolved or own id
-	RowsAt          map[string]time.Time              `json:"-"` // machine \x00 launcher (+\x00 purpose) → full row cache timestamp
-	Rows            map[string][]proto.AgentModel     `json:"-"`
-	LocalDefaultsAt map[string]time.Time              `json:"-"` // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
-	LocalDefaults   map[string]*proto.LocalCLIDefault `json:"-"`
+	CacheMu          sync.Mutex                        `json:"-"`
+	CacheAt          map[string]time.Time              `json:"-"`
+	Have             map[string]map[string]bool        `json:"-"` // machine \x00 launcher → its models (ids and what aliases resolve to)
+	declared         map[string][]string               // machine \x00 launcher → every id the launcher declared (ids, resolved, aliases)
+	aliases          map[string]map[string]string      // machine \x00 launcher → alias id → its resolved id
+	defaults         map[string]string                 // machine \x00 launcher → its default model's resolved or own id
+	RowsAt           map[string]time.Time              `json:"-"` // machine \x00 launcher (+\x00 purpose) → full row cache timestamp
+	Rows             map[string][]proto.AgentModel     `json:"-"`
+	modelRowsChanged time.Time                         // discards cache fills started before a gateway catalog change
+	LocalDefaultsAt  map[string]time.Time              `json:"-"` // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
+	LocalDefaults    map[string]*proto.LocalCLIDefault `json:"-"`
 
 	customMu     sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
 	requestedMu  sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
@@ -607,7 +612,7 @@ func (s *Component) connectionProviders(ctx context.Context, launchers []ZshrcLa
 				}
 			}
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelEfforts: ai.KnownConnectionEfforts(v.BaseURL, apiName), ModelAliases: aliases, builtinCompanion: v.builtinCompanion, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelSync: v.ModelSync, ModelEfforts: ai.KnownConnectionEfforts(v.BaseURL, apiName), ModelAliases: aliases, builtinCompanion: v.builtinCompanion, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: Mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}

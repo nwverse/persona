@@ -756,6 +756,16 @@ data class TodoDecisionAsk(
     val verdict: String = "",
     val summary: String? = null,
     val recommend: String? = null,
+    /**
+     * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+     * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends
+     * the recorded answer (#25490). Absent otherwise.
+     */
+    val delivery: String? = null,
+    /**
+     * With delivery blocked: the answer recorded for this round (an option's label, or the owner's words).
+     */
+    val chosen: String? = null,
     val link: String? = null,
     val links: List<TodoCardLink>? = null,
     @SerialName("asked_at") val askedAt: String = "",
@@ -960,7 +970,7 @@ data class TodoWriteSummary(
 
 /**
  * The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base
- * revision.
+ * revision. still_running is the owner-close notice (#25811), not part of the delta.
  */
 @Serializable
 data class TodoWriteDelta(
@@ -968,4 +978,8 @@ data class TodoWriteDelta(
     val counts: TodoBoardCounts? = null,
     @SerialName("base_count_revision") val baseCountRevision: String? = null,
     @SerialName("count_revision") val countRevision: String? = null,
+    /**
+     * On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811).
+     */
+    @SerialName("still_running") val stillRunning: TodoStillRunning? = null,
 )

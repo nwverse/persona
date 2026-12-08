@@ -66,13 +66,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			params["approvalsReviewer"] = "user"
 		}
 	}
-	if c.p.origin == originAside || n.assistantOrigin(id) == originAside {
-		// A side chat (assistant_aside.go) runs commands through the unified read-only capability mapping:
-		// file writes are kernel-denied, loopback reporting and read-only network access work, and no
-		// command asks the owner (an approval would be a card from a read-only chat).
-		spec := codexCapabilitySpecFor(codexCapReadOnly)
-		params["approvalPolicy"], params["sandbox"] = spec.approval, spec.threadSandbox
-	} else if mode != "" {
+	if mode != "" {
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
@@ -123,7 +117,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.call(ctx, method, params, &res); err != nil {
 		if resume && isCodexArchivedError(err) {
 			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
-			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": id}, nil); unarchiveErr != nil {
+			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": rawID}, nil); unarchiveErr != nil {
 				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
 			}
 			if retryErr := c.call(ctx, method, params, &res); retryErr != nil {
@@ -232,16 +226,6 @@ func codexPolicy(mode string) (approval, sandbox string) {
 	return spec.approval, spec.threadSandbox
 }
 
-// codexAsideApproval is a side chat's approval policy: never ask, so a command the read-only sandbox refuses fails
-// back to the model instead of raising a card.
-const codexAsideApproval = "never"
-
-// codexAsideSandboxPolicy is a side chat's turn sandbox: the unified read-only mapping (files read-only including the
-// memory directory, networkAccess enabled for loopback reporting and read-only web reads).
-func codexAsideSandboxPolicy() map[string]any {
-	return codexCapabilitySpecFor(codexCapReadOnly).sandboxPolicy("")
-}
-
 // codexSandboxPolicy is the turn's sandbox. Read-only uses readOnly with networkAccess enabled (for loopback reporting
 // and HTTPS reads while kernel-denying disk writes); workspace-write keeps network open under untrusted approvals and
 // closed under on-request/auto so network egress escalates; full access uses dangerFullAccess.
@@ -284,13 +268,16 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
 	}
-	_, effort := n.modesOf(c.p.id)
-	mode := n.codexPermissionMode(c.p.id)
 	c.p.mu.Lock()
-	if c.p.model.UseEffort {
-		effort = c.p.model.Effort
-	}
+	sessionID := c.p.id
+	model := c.p.model.Model
+	useEffort, modelEffort := c.p.model.UseEffort, c.p.model.Effort
 	c.p.mu.Unlock()
+	_, effort := n.modesOf(sessionID)
+	mode := n.codexPermissionMode(sessionID)
+	if useEffort {
+		effort = modelEffort
+	}
 	params := map[string]any{"threadId": thread, "input": input}
 	if c.p.agent == traexAgent {
 		mode = traexPermissionMode(c.p.origin, mode)
@@ -299,14 +286,12 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 		params["capabilities"] = map[string]any{"mcpServers": c.traexMCPNames(), "skills": nil}
 	}
-	if c.p.origin == originAside || n.assistantOrigin(c.p.id) == originAside {
-		params["approvalPolicy"], params["sandboxPolicy"] = codexAsideApproval, codexAsideSandboxPolicy()
-	} else if mode != "" {
+	if mode != "" {
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if model != "" {
+		params["model"] = model
 	}
 	if effort != "" && effort != effortAuto { // auto: the model's own default, which is no effort at all for Codex
 		params["effort"] = effort
@@ -323,7 +308,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if c.p != nil {
 		c.p.printed()
 	}
-	n.ttft.arm(c.p.id, sentAt, res.Turn.ID)
+	n.ttft.arm(sessionID, sentAt, res.Turn.ID)
 	c.mu.Lock()
 	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
 		c.turnID = res.Turn.ID

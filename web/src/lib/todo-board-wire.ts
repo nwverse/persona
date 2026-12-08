@@ -4,7 +4,7 @@
 import type { PendingCard } from "./card-actions-wire";
 import type { TodoCardLink } from "./card-links-wire";
 import type { ConversationID, MachineID, SessionID, TodoID } from "./ids-wire";
-import type { TodoSummary } from "./todo-view-wire";
+import type { TodoStillRunning, TodoSummary } from "./todo-view-wire";
 import type { TodoBlockerID, TodoPrimaryWait, TodoRepositoryID } from "./todo-wait-wire";
 
 /**
@@ -470,6 +470,14 @@ export interface TodoDecisionAsk {
   verdict: string;
   summary?: string;
   recommend?: string;
+  /**
+   * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+   * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the
+   * recorded answer (#25490). Absent otherwise.
+   */
+  delivery?: string;
+  /** With delivery blocked: the answer recorded for this round (an option's label, or the owner's words). */
+  chosen?: string;
   link?: string;
   links?: TodoCardLink[];
   asked_at: string;
@@ -637,11 +645,13 @@ export interface TodoWriteSummary {
 
 /**
  * The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base
- * revision.
+ * revision. still_running is the owner-close notice (#25811), not part of the delta.
  */
 export interface TodoWriteDelta {
   summary?: TodoWriteSummary;
   counts?: TodoBoardCounts;
   base_count_revision?: string;
   count_revision?: string;
+  /** On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811). */
+  still_running?: TodoStillRunning;
 }

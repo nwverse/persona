@@ -1137,8 +1137,9 @@ One App for iPhone and iPad (`TARGETED_DEVICE_FAMILY` 1,2). Previously only 1, g
 
 ## Tab Bar layout (#24480)
 
-The iPhone's places lie along the foot: **Agents**, **Assistant**, the pages the owner pinned there (at most two) and
-**More** (the owner's order, 2026-12-06). Settings › Appearance › Sidebar offers it beside Merged and Separate, and
+The iPhone's places lie along the foot: **Assistant**, **Agents**, the pages the owner pinned there (at most two) and
+**More** (the owner's order of 2026-12-08, #25980: the Persona conversation on the left and Agents beside it, the habit
+of the old Assistant | Agents switch; it replaced 2026-12-06's Agents first). Settings › Appearance › Sidebar offers it beside Merged and Separate, and
 with nothing picked it is what a phone gets (`NavigationLayout.effective`); regular width (the iPad, the open Duo) is
 Merged as before, and the folded Duo keeps the side rail it was given (#4231).
 
@@ -1157,17 +1158,24 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   and a height that changes while something moves lays the page's content out for the height it is heading to — which
   is what left a bare band at the foot for the length of every push (#25140). The bar does not ask for the home
   indicator a second time (`docs/lessons/ios.md` "Room for a bar drawn on the window").
-- **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room.
-  A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Every card of More
-  opens inside More's own stack and keeps the bar, **Health** included since #24916 (`ShellRoute.health`,
-  `HealthPlacePage`); it was the one exception while its home was only the Assistant page's
-  (`AssistantView.healthPage`). Tapping a place switches
-  to it, and so does a drag across the middle of the page: the places lie side by side on the strip in the bar's own
-  order (Agents, Assistant, Messages — `ShellState.slot(for:)`), so both ways go the way the bar reads, the target on
-  the left coming in from the left. The drawer is the screen's left edge there (`DrawerPan.edgeOpens`, the band the
-  system's back gesture reads), ☰ and the face as always; a drag to the right across the middle of Agents, the
-  leftmost place, has nowhere to go and does nothing. A page pushed over a place keeps the system's back edge, which
-  is refused to the drawer before the edge is read.
+- **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room. A
+  page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Every card of More opens
+  inside More's own stack and keeps the bar, **Health** included since #24916 (`ShellRoute.health`, `HealthPlacePage`);
+  it was the one exception while its home was only the Assistant page's (`AssistantView.healthPage`). Tapping a place
+  switches to it, and so does a drag across the middle of the page: the places lie side by side on the strip in the
+  bar's own order (Assistant, Agents, Messages — `ShellState.slot(for:)`, which is now the page's own number in both
+  layouts), so both ways go the way the bar reads: a drag to the left on the conversation brings Agents in from the
+  right, and one to the right on Agents takes the conversation back. **More is the far end of that strip** (#25697,
+  `ShellState.moreSlot`): a drag to the left across the middle of the last place brings its cards in from the right and
+  a drag to the right takes the place back, as the bar's own order asks (Assistant · Agents · More, with Messages or the
+  pins between when there are any). Its cards stay an overlay over the strip rather than a page in it — the Agents list
+  is UIKit, and a sibling in the same stack would hold its scrolling — and they ride the drag by the distance left to
+  their slot (`ShellView.moreOverlay`), take no taps and are hidden from VoiceOver while the strip moves. The drawer is
+  the screen's left edge there (`DrawerPan.edgeOpens`, the band the system's back gesture reads), ☰ and the face as
+  always; a drag to the right across the middle of the conversation, the leftmost place, has nowhere to go and does
+  nothing, and so does a drag to the left on More's own cards. A page opened from More pages nowhere: it is a pushed
+  page over More, with its own way back. A page pushed over a place keeps the system's back edge, which is refused to
+  the drawer before the edge is read.
 - **The top bars** lose the Assistant | Agents switch: the conversation keeps the drawer row (the face opens the
   drawer, the name holds its menu, New Chat on the right, `AssistantTopBar.drawerRow`), and the Agents page keeps the
   drawer button with its options menu and New Session.
@@ -1200,7 +1208,11 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
 - The pages pinned to the bar are the owner's, kept on the hub (`navigation`'s `tabs`,
   `docs/protocol/protocol.md` "Navigation", #24479); pinning them is #24480's own change.
 - Tests: `PersonaUITests/TabBarLayoutTests` (the order, each place opening, a page from More keeping the bar, the
-  notice switching back), `PersonaTests/SidebarLayoutRoutingTests` (which layout a width and a pick give).
+  notice switching back), `PersonaUITests/TabBarMoreSwipeTests` (the strip paging in the bar's order — the conversation
+  to Agents to More and back — More as the far end, its cards taking their own taps afterwards, a page opened from More
+  not paging),
+  `PersonaTests/ShellStateTests` (the strip's numbers: More's slot, where a drag settles),
+  `PersonaTests/SidebarLayoutRoutingTests` (which layout a width and a pick give).
   DEBUG: `-app.navigation tabs` launches in it, `-shell.tabs.noticeSeen NO` brings the notice back.
 
 ## Sidebar layout (#6332)
@@ -3299,6 +3311,7 @@ The Agents chat, the Mac and Vision Pro keep their platform-specific presentatio
   No evidence list under a report (it was not tappable); web links in the words are links (`ExchangeText.linked`).
 - **Right-edge navigator** (`ChatEdgeScrub.swift`), like the ChatGPT desktop app's: a finger held still for a moment (`Theme.Motion.edgeScrubHold`, 0.3 s) in the band along the list's right edge (`Theme.Size.edgeBand`, inside the list's side margin, below the top bar) shows one tick per message the user typed
   (not injected lines, other conversations' messages or /loop ticks), a light tap as it opens and a selection tick per message passed, with the picked message's first two lines beside it. Sliding up or down picks another message; letting go brings the picked message to the middle of the list and lights it up.
+  A pick from beyond the loaded history loads the older pages it needs first, then lands there without the long glide and corrects once after layout (#25685): an animated scroll to rows never laid out came to rest a message or two off.
   Letting go before the finger has gone past `Theme.Space.s` to another tick than the one it opened on only closes the navigator (`EdgeScrubState.moved`): a finger held still trembles, and dense ticks are a few points apart.
   It is a UIKit recognizer: it fails at once for a touch outside the band and for any move past `Theme.Space.s` during the hold. A swipe that starts in the band therefore scrolls the list, or pages and opens the drawer when it goes sideways (`DrawerPan`), as it would anywhere else (#2615).
   The list's scroll view pan waits for it to fail (`shouldBeRequiredToFailBy`), which is why the hold is needed: without it, the navigator took ordinary scrolls that started at the edge. The system's back swipe is at the other edge.
@@ -3451,6 +3464,7 @@ Files mentioned in chats, tool rows and the chat's Files page all open in `FileV
   - Tapping opens this turn's gallery (`ImageViewer(items:)`): swipe left/right, save, share, copy image; paths additionally offer copy path and "Open in Files".
   - Folded work uses `fold.images`; expanded work uses actual tool calls, with identical results.
 - **Document cards**: Word / Excel / PowerPoint / iWork / PDF files mentioned in replies (`FileThumbnails.isDocument`) become cards below reply text, not capsules: first-page thumbnail (M1 `FileThumbnailIcon`), filename and type ("Word document"). Tap for file preview, long-press to copy path. Other files keep capsules.
+- **Files a reply names** (#25541, `Views/Chat/ReplyFileRows.swift`; the web's `ReplyFileList` follows the same rule): pictures (`FilePaths.isPicture`) are not capsules but square `box56` thumbnails (`ViewedImageThumb`, `Radius.control`, hairline `cardStroke`, `FileThumbnails` from `file/thumb`) in a row that wraps (`FlowLayoutRow`), at most 8; a tap opens the file as its capsule did, a long press shows it larger with its name and Copy Path. Every other file keeps its capsule or document card, but two or more of them fold into one "N Files" capsule that opens them in place, a header that names what it holds with the shared fold's `DisclosureChevron` at its end (`DESIGN_SYSTEM.md` 3.10.1); one alone shows as it is. A picture whose thumbnail does not come (the computer cannot draw it, a hub without `file_thumb`) becomes a capsule again. Which file shows how is `ReplyFileSplit` (`ReplyFileSplitTests`).
 
 **Links inside previews**
 

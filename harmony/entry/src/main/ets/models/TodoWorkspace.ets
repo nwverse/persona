@@ -9,11 +9,20 @@ import { TODO_HUB_CHOICES, TODO_HUB_SECTIONS, TodoHubCounts, TodoHubRow, todoHub
 import { TODO_LIST_SECTIONS, type TodoListSection } from './TodoViewWire';
 import { TODO_BOARD_DUE_KEYS, type TodoBoardDue, type TodoBoardDueGroup, type TodoBoardProjection } from './TodoBoardWire';
 import {
+  formatStoredCivilDay,
+  matchesPersonalTodoSearch,
+  normalizeRememberedTodoFilter,
+  PERSONAL_TODOS_CALENDAR_DAY_STORAGE_KEY,
+  PERSONAL_TODOS_DUE_KEYS,
+  PERSONAL_TODOS_FILTER_STORAGE_KEY,
   projectDueBuckets,
   projectFallbackDueBuckets,
+  projectPersonalDueSections,
+  resolveRememberedCalendarAnchor,
   type DueBucketGroupInput,
   type DueBucketItemMeta,
-  type DueBucketProjectionOutcome
+  type DueBucketProjectionOutcome,
+  type PersonalDueSectionResult
 } from '../core/TodoDueBuckets';
 import { type TodoWait, type TodoWaitContact, type TodoWaitPRBlocker, parseTodoWaitKind, parseTodoWaitPRBlocker } from './TodoWaitWire';
 import type { TodoPhonePlacement } from './TodoPhoneSections';
@@ -31,6 +40,85 @@ import {
 } from '../core/TodoScopeFilter';
 import type { TodoScopeChoice, TodoScopeClassifiable } from '../core/TodoScopeFilter';
 import type { AutoReviewSummary, SecondOpinionDecisionOption } from '../core/CrossModelReview';
+import type {
+  ExternalEntityDisplayInfo,
+  ExternalEntityLike
+} from '../core/InboxSuggestionErrors';
+import type { CoreTasksSplitTab } from '../core/TasksKernel';
+
+function localEntityIconKey(kind: string, provider: string): 'mail' | 'merge' | 'pull_request' | 'issue' | 'chat' | 'doc' | 'repo' | 'link' {
+  const p = provider.trim().toLowerCase();
+  if (p === 'mail' || p === 'email') return 'mail';
+  const k = kind.trim().toLowerCase();
+  if (k === 'merge_request' || k === 'mr' || (p === 'gitlab' && (k === 'pull_request' || k === 'pr'))) return 'merge';
+  if (k === 'pull_request' || k === 'pr') return 'pull_request';
+  if (k === 'issue') return 'issue';
+  if (k === 'mail' || k === 'email' || k === 'mailbox' || k === 'mail_thread') return 'mail';
+  if (k === 'chat' || k === 'group' || k === 'topic' || k === 'thread' || k === 'lark_chat' || k === 'lark_thread') return 'chat';
+  if (k === 'doc' || k === 'document' || k === 'lark_doc') return 'doc';
+  if (k === 'repository' || k === 'repo') return 'repo';
+  return 'link';
+}
+
+function parseLocalExternalEntities(rawList: Object | undefined): ExternalEntityLike[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: ExternalEntityLike[] = [];
+  for (const raw of rawList as Object[]) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, Object>;
+    const refObj = Wire.object(obj, 'ref');
+    const extRef = Object.keys(refObj).length > 0 ? refObj : Wire.object(obj, 'external_ref');
+    const ref = Object.keys(extRef).length > 0 ? extRef : obj;
+    const container = Wire.object(ref, 'container');
+    const item = Wire.object(ref, 'item');
+    const meta = Wire.object(obj, 'meta');
+    const kind = Wire.text(obj, 'kind') || Wire.text(item, 'kind') || Wire.text(container, 'kind');
+    const provider = Wire.text(ref, 'provider') || Wire.text(obj, 'provider');
+    if (!kind && !provider) continue;
+    out.push({
+      kind: kind || 'entity',
+      provider,
+      name: Wire.text(obj, 'name') || Wire.text(obj, 'title') || undefined,
+      label: Wire.text(obj, 'label') || undefined,
+      detail: Wire.text(obj, 'detail') || Wire.text(meta, 'detail') || undefined,
+      channel: Wire.text(ref, 'channel') || undefined,
+      containerKind: Wire.text(container, 'kind') || undefined,
+      containerId: Wire.text(container, 'id') || undefined,
+      itemKind: Wire.text(item, 'kind') || undefined,
+      itemId: Wire.text(item, 'id') || undefined,
+      defaultBind: obj['default_bind'] === true,
+      deliveryRoute: Wire.text(obj, 'delivery_route') || undefined
+    });
+  }
+  return out;
+}
+
+function formatLocalExternalEntityDisplay(entity: ExternalEntityLike): ExternalEntityDisplayInfo {
+  const rawName = (entity.name || '').trim();
+  const rawLabel = (entity.label || '').trim();
+  const rawDetail = (entity.detail || '').trim();
+  const p = entity.provider.trim().toLowerCase();
+  const lblLower = rawLabel.toLowerCase();
+  const genericLabel = !lblLower || lblLower === p ||
+    ((p === 'lark' || p === 'feishu') && (lblLower === 'lark' || lblLower === 'feishu')) ||
+    ((p === 'mail' || p === 'email') && (lblLower === 'mail' || lblLower === 'email'));
+  const readableLabel = !genericLabel ? rawLabel : '';
+  const channelDetail = [entity.channel, entity.containerId].filter((part?: string) => !!(part && part.trim())).join(' · ');
+  const name = rawName || readableLabel || rawLabel || rawDetail || (entity.itemId || '').trim() || (entity.containerId || '').trim() || entity.kind.trim() || entity.provider;
+  const label = rawLabel && rawLabel !== name ? rawLabel : undefined;
+  const k = entity.kind.trim().toLowerCase();
+  const isMailThread = (p === 'mail' || p === 'email') && (k === 'thread' || k === 'mail_thread');
+  const candidateDetail = rawDetail || (isMailThread ? channelDetail : '');
+  const detail = candidateDetail && candidateDetail !== name ? candidateDetail : undefined;
+  return {
+    name,
+    label,
+    detail,
+    iconKey: localEntityIconKey(entity.kind, entity.provider),
+    isMailThread,
+    groupingHintKey: isMailThread ? 'inbox_mail_thread_grouping_hint' : undefined
+  };
+}
 
 export interface TodoDirectionNode {
   readonly id: string;
@@ -306,6 +394,9 @@ export class TodoWorkspaceItem {
   source: Record<string, Object> = {};
   brief: Record<string, Object> = {};
   lineage: Record<string, Object>[] = [];
+  section: string = '';
+  steps: string[] = [];
+  externalEntities: ExternalEntityLike[] = [];
   raw: string = '{}';
 
   constructor(data: Record<string, Object> = {}, manager: string = '') {
@@ -366,6 +457,31 @@ export class TodoWorkspaceItem {
     this.source = Wire.object(data, 'source');
     this.brief = Wire.object(data, 'brief');
     this.lineage = Wire.rows(data, 'lineage');
+    this.section = Wire.text(data, 'section').trim();
+    const stepList: string[] = [];
+    const rawSteps = Array.isArray(data['steps'])
+      ? (data['steps'] as Object[])
+      : Array.isArray(data['checklist'])
+        ? (data['checklist'] as Object[])
+        : [];
+    for (const rawStep of rawSteps) {
+      if (typeof rawStep === 'string') {
+        const s = (rawStep as string).trim();
+        if (s) stepList.push(s);
+      } else if (rawStep && typeof rawStep === 'object' && !Array.isArray(rawStep)) {
+        const rec = rawStep as Record<string, Object>;
+        const title = Wire.text(rec, 'title', Wire.text(rec, 'text')).trim();
+        if (title) stepList.push(title);
+      }
+    }
+    this.steps = stepList;
+    this.externalEntities = parseLocalExternalEntities(
+      Array.isArray(data['external_entities'])
+        ? (data['external_entities'] as Object[])
+        : Array.isArray(data['external_bindings'])
+          ? (data['external_bindings'] as Object[])
+          : (data['bindings'] as Object[] | undefined)
+    );
     this.raw = JSON.stringify(data);
   }
 
@@ -424,6 +540,24 @@ export class TodoWorkspaceItem {
     };
   }
   isWorkTodo(): boolean { return isWorkTodoRecord(this.toScopeClassifiable()); }
+  isAgentTaskItem(): boolean {
+    return this.itemType === 'task' || this.activeAgents().length > 0 || this.hasSupervision || this.hasBrief || this.hasExternalRun || this.isWorkTodo();
+  }
+  splitSurface(): CoreTasksSplitTab {
+    const it = this.itemType.trim().toLowerCase();
+    if (this.isAgentTaskItem() || it === 'task' || this.activeAgents().length > 0 || this.isWorkTodo()) {
+      return 'core_tasks';
+    }
+    return it === 'personal' ? 'personal_todos' : 'core_tasks';
+  }
+  externalEntityDisplays(): ExternalEntityDisplayInfo[] {
+    return this.externalEntities.map((item: ExternalEntityLike) => formatLocalExternalEntityDisplay(item));
+  }
+  progressEntryCount(): number | undefined {
+    const view = Wire.object(this.data(), 'view');
+    const count = view['entry_count'];
+    return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? Math.trunc(count) : undefined;
+  }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
 }
 
@@ -897,7 +1031,8 @@ export class TodoWorkspace {
       await this.draftWrites;
       const saved = Wire.parse(await client.loadView('todo-workspace'));
       if (this.ownerClient !== client || !this.loadCurrent(this.rootClient, revision)) return;
-      this.search = Wire.text(saved, 'search');
+      // Search is ephemeral per page open (#25601 / #25915): never restored across reopens.
+      this.search = '';
       this.scopeFilter = normalizeTodoScope(Wire.text(saved, 'scope'));
       this.statusFilter = ['all'].concat(TODO_STATES).includes(Wire.text(saved, 'status')) ? Wire.text(saved, 'status', 'all') : 'all';
       const rawGroup = Wire.text(saved, 'group');
@@ -926,6 +1061,22 @@ export class TodoWorkspace {
       const monthStyle = Wire.text(saved, 'calendarMonthStyle');
       this.calendarMonthStyle = VALID_CALENDAR_MONTH_STYLES.includes(monthStyle) ? monthStyle : 'stacked';
       this.calendarShowSystemEvents = Wire.bool(saved, 'calendarShowSystemEvents');
+      if (typeof client.captureView === 'function') {
+        try {
+          const savedDueFilter = await client.captureView(PERSONAL_TODOS_FILTER_STORAGE_KEY).read();
+          if (this.ownerClient !== client || !this.loadCurrent(this.rootClient, revision)) return;
+          if (savedDueFilter.trim()) {
+            this.dueFilter = normalizeRememberedTodoFilter(savedDueFilter, TODO_DUE_FILTERS, 'all');
+          }
+        } catch (_) {}
+        try {
+          const savedCalDay = await client.captureView(PERSONAL_TODOS_CALENDAR_DAY_STORAGE_KEY).read();
+          if (this.ownerClient !== client || !this.loadCurrent(this.rootClient, revision)) return;
+          if (savedCalDay.trim()) {
+            this.calendarAnchor = resolveRememberedCalendarAnchor(savedCalDay, Date.now());
+          }
+        } catch (_) {}
+      }
     } catch (_) { if (this.ownerClient === client && this.loadCurrent(this.rootClient, revision)) this.error = 'draft_restore_failed'; }
     finally { if (this.ownerClient===client && this.loadCurrent(this.rootClient,revision)) this.calendarReady=true; }
   }
@@ -936,8 +1087,8 @@ export class TodoWorkspace {
     const scope=this.ownerScope,rootScope=this.rootScope,group=this.groupId,manager=this.managerId;
     const current=():boolean => client.scope()===scope && root.scope()===rootScope && root.profile.id===group && client.profile.manager===manager;
     if (!current()) return;
-    const value = JSON.stringify(Wire.payload(['search','scope','status','group','due','order','hubUnfolded','viewMode','boardSubMode','calendar','calendarMode','calendarDate','calendarMonthStyle','calendarShowSystemEvents'],
-      [this.search,this.scopeFilter,this.statusFilter,this.groupBy,this.dueFilter,this.order,this.hubUnfolded,this.viewMode,this.boardSubMode,this.calendarOpen,this.calendarMode,todoDayKey(new Date(this.calendarAnchor)),this.calendarMonthStyle,this.calendarShowSystemEvents]));
+    const value = JSON.stringify(Wire.payload(['scope','status','group','due','order','hubUnfolded','viewMode','boardSubMode','calendar','calendarMode','calendarDate','calendarMonthStyle','calendarShowSystemEvents'],
+      [this.scopeFilter,this.statusFilter,this.groupBy,this.dueFilter,this.order,this.hubUnfolded,this.viewMode,this.boardSubMode,this.calendarOpen,this.calendarMode,todoDayKey(new Date(this.calendarAnchor)),this.calendarMonthStyle,this.calendarShowSystemEvents]));
     const epoch=client.viewRevision('todo-workspace');
     this.draftWrites = this.draftWrites.catch(() => {}).then(async () => {
       if (current()) await client.saveView('todo-workspace',value,epoch);
@@ -973,6 +1124,12 @@ export class TodoWorkspace {
     if (!TODO_CALENDAR_MODES.includes(mode) || !Number.isFinite(new Date(anchor).getTime())) return;
     this.calendarOpen=open; this.viewMode = open ? 'calendar' : (this.viewMode === 'board' ? 'board' : 'list');
     this.calendarMode=mode; this.calendarAnchor=anchor; this.saveViewLater();
+    if (this.ownerClient && typeof this.ownerClient.captureView === 'function') {
+      const civilDay = formatStoredCivilDay(anchor);
+      if (civilDay) {
+        void this.ownerClient.captureView(PERSONAL_TODOS_CALENDAR_DAY_STORAGE_KEY).write(civilDay).catch(() => {});
+      }
+    }
   }
   setCalendarMonthStyle(style: string): void {
     if (!VALID_CALENDAR_MONTH_STYLES.includes(style)) return;
@@ -1176,7 +1333,13 @@ export class TodoWorkspace {
     this.statusFilter = value; this.saveViewLater();
   }
   setDueFilter(value:string):void {
-    if (TODO_DUE_FILTERS.includes(value)) { this.dueFilter=value; this.saveViewLater(); }
+    if (TODO_DUE_FILTERS.includes(value)) {
+      this.dueFilter=value;
+      this.saveViewLater();
+      if (this.ownerClient && typeof this.ownerClient.captureView === 'function') {
+        void this.ownerClient.captureView(PERSONAL_TODOS_FILTER_STORAGE_KEY).write(value).catch(() => {});
+      }
+    }
   }
   setOrder(value:string):void {
     if (TODO_LIST_ORDERS.includes(value)) { this.order=value; this.saveViewLater(); }
@@ -1346,7 +1509,10 @@ export class TodoWorkspace {
         this.boardProjection = undefined;
       }
       const inlineDue = Wire.object(inlineBoard, 'due');
-      this.boardDue = Array.isArray(inlineDue['groups']) ? (inlineDue as Object as TodoBoardDue) : undefined;
+      const topDue = Wire.object(result, 'due');
+      this.boardDue = Array.isArray(inlineDue['groups'])
+        ? (inlineDue as Object as TodoBoardDue)
+        : (Array.isArray(topDue['groups']) ? (topDue as Object as TodoBoardDue) : undefined);
       this.items = items;
       this.syncSessions(owner.client);
       if (this.viewMode === 'board') {
@@ -2128,7 +2294,15 @@ export class TodoWorkspace {
   searchMatches(todo: TodoWorkspaceItem, query: string): boolean {
     const needle = query.trim().toLocaleLowerCase();
     if (!needle) return true;
-    const values: string[] = [todo.title, todo.notes, todo.project, this.projectTitle(todo),
+    if (matchesPersonalTodoSearch({
+      title: todo.title,
+      notes: todo.notes,
+      section: todo.section,
+      steps: todo.steps
+    }, query)) {
+      return true;
+    }
+    const values: string[] = [todo.project, this.projectTitle(todo),
       Wire.text(todo.thread, 'title'), Wire.text(todo.source, 'channel'),
       todo.wait?.waiting_on || '', todo.wait?.reason || '', todo.wait?.step || ''];
     todo.agents.forEach((agent: TodoWorkspaceAgent) => values.push(agent.title, agent.cwd));
@@ -2243,6 +2417,10 @@ export class TodoWorkspace {
     return items.map((item: TodoWorkspaceItem): DueBucketItemMeta => {
       const atMs = item.dueAt ? Date.parse(item.dueAt) : Number.NaN;
       const dayMs = item.dueDate ? dayFromKey(item.dueDate) : Number.NaN;
+      const atDayMs = Number.isFinite(atMs)
+        ? new Date(new Date(atMs).getFullYear(), new Date(atMs).getMonth(), new Date(atMs).getDate()).getTime()
+        : dayMs;
+      const allDay = !Number.isFinite(atMs) && Number.isFinite(dayMs);
       const endMs = Number.isFinite(atMs)
         ? atMs
         : (Number.isFinite(dayMs) ? new Date(dayMs).setHours(23, 59, 59, 999) + 1 : Number.NaN);
@@ -2263,6 +2441,8 @@ export class TodoWorkspace {
         done: item.isDone() || cancelled,
         failedStart: !!item.startError,
         someday,
+        allDay,
+        dueDayMs: atDayMs,
         dueAtMs: Number.isFinite(atMs) ? atMs : dayMs,
         dueEndMs: endMs
       };
@@ -2297,30 +2477,62 @@ export class TodoWorkspace {
     return this.projectDueOutcome(visible, now).undatedCount;
   }
 
+  personalDueSections(visible: readonly TodoWorkspaceItem[]): PersonalDueSectionResult<TodoWorkspaceItem>[] {
+    if (!this.boardDue) return [];
+    const narrowed = !!this.search.trim() || this.scopeFilter !== 'all' || this.statusFilter !== 'all' ||
+      this.dueFilter !== 'all' || this.heldDeleteKeys.length > 0;
+    const groups: DueBucketGroupInput[] = (this.boardDue.groups || []).map((group: TodoBoardDueGroup): DueBucketGroupInput => ({
+      key: String(group.key || ''),
+      totalCount: Number.isFinite(group.total_count) ? group.total_count : 0,
+      visibleCount: Number.isFinite(group.visible_count) ? group.visible_count : 0,
+      todoIds: Array.isArray(group.todo_ids) ? group.todo_ids.map((id: TodoID) => String(id)) : []
+    }));
+    return projectPersonalDueSections(groups, visible, narrowed);
+  }
+
   dueSections(visible: TodoWorkspaceItem[], now: number = Date.now()): TodoWorkspaceSection[] {
     const directory = new TodoPhoneSections(this.sessions, now);
     const placements = this.phonePlacements(now, directory);
-    const outcome = this.projectDueOutcome(visible, now);
-    const byId = new Map<string, TodoWorkspaceItem>();
-    for (const item of visible) {
-      if (item.id && !byId.has(item.id)) byId.set(item.id, item);
-    }
-
     const drawn = new Set<string>();
     const sections: TodoWorkspaceSection[] = [];
-    for (const bucket of outcome.buckets) {
-      const rows: TodoWorkspaceGroup[] = [];
-      for (const id of bucket.ids) {
-        const item = byId.get(id);
-        if (!item) continue;
-        drawn.add(id);
-        const identity = JSON.stringify([item.manager || this.managerId, item.id]);
-        const group = new TodoWorkspaceGroup(identity, '', this.state(item), [item]);
-        group.phone = directory.rowContext(item, placements.get(item));
-        rows.push(group);
+    const groups = this.boardDue ? (this.boardDue.groups || []) : [];
+    const hasOnlyPersonalKeys = groups.length > 0 && groups.every((g: TodoBoardDueGroup) =>
+      PERSONAL_TODOS_DUE_KEYS.includes(String(g.key || '')));
+    if (this.boardDue && hasOnlyPersonalKeys) {
+      for (const personal of this.personalDueSections(visible)) {
+        const rows: TodoWorkspaceGroup[] = [];
+        for (const item of personal.items) {
+          drawn.add(item.id);
+          const identity = JSON.stringify([item.manager || this.managerId, item.id]);
+          const group = new TodoWorkspaceGroup(identity, '', this.state(item), [item]);
+          group.phone = directory.rowContext(item, placements.get(item));
+          rows.push(group);
+        }
+        if (rows.length > 0) {
+          sections.push(new TodoWorkspaceSection(personal.key, personal.titleKey, rows, personal.count));
+        }
       }
-      if (rows.length > 0) {
-        sections.push(new TodoWorkspaceSection(bucket.key, bucket.titleKey, rows, bucket.displayCount));
+    } else {
+      const outcome = this.projectDueOutcome(visible, now);
+      const byId = new Map<string, TodoWorkspaceItem>();
+      for (const item of visible) {
+        if (item.id && !byId.has(item.id)) byId.set(item.id, item);
+      }
+
+      for (const bucket of outcome.buckets) {
+        const rows: TodoWorkspaceGroup[] = [];
+        for (const id of bucket.ids) {
+          const item = byId.get(id);
+          if (!item) continue;
+          drawn.add(id);
+          const identity = JSON.stringify([item.manager || this.managerId, item.id]);
+          const group = new TodoWorkspaceGroup(identity, '', this.state(item), [item]);
+          group.phone = directory.rowContext(item, placements.get(item));
+          rows.push(group);
+        }
+        if (rows.length > 0) {
+          sections.push(new TodoWorkspaceSection(bucket.key, bucket.titleKey, rows, bucket.displayCount));
+        }
       }
     }
 
@@ -2448,7 +2660,8 @@ export class TodoWorkspace {
     return row;
   }
 
-  lineageResources(todo: TodoWorkspaceItem): ResourceRow[] {
+  lineageResources(todo: TodoWorkspaceItem, includeDerivedLineage: boolean = true): ResourceRow[] {
+    if (!includeDerivedLineage) return [];
     const rows: ResourceRow[] = [];
     for (const step of todo.lineage) {
       const id = Wire.text(step, 'todo_id');

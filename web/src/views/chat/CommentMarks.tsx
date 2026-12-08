@@ -21,6 +21,8 @@ import { NumberDot } from "./CommentNumber";
 import { useChatActions } from "./chat-actions";
 import { currentLanguage, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
+import { whenComposer } from "../../lib/links";
+import type { DraftQuote } from "../../lib/drafts";
 
 interface Box {
   id: string;
@@ -142,6 +144,71 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
     draftRef.current = null;
     setDraft(null);
   }, []);
+
+  const selectedQuote = useCallback((): DraftQuote | undefined => {
+    const cur = draftRef.current;
+    if (!cur || !chat) return;
+    const source = chat.source;
+    return { text: cur.text, from: chat.title || chat.speaker,
+      source: source ? { label: chat.title || chat.speaker,
+        url: `/s/${encodeURIComponent(source.mid)}/${encodeURIComponent(source.sid)}${cur.anchor ? `?at=${encodeURIComponent(cur.anchor.item)}` : ""}` } : undefined };
+  }, [chat]);
+  const applySelection = useCallback((side: boolean) => {
+    const quote = selectedQuote();
+    if (!quote || (side && !chat?.sideQuestion)) return;
+    if (side) chat?.sideQuestion?.(quote);
+    else { addQuote(key, quote, false); whenComposer(key, (composer) => composer.focus()); }
+    document.getSelection()?.removeAllRanges();
+    closeDraft();
+  }, [selectedQuote, chat, key, closeDraft]);
+
+  const shareDraftSelection = useCallback(() => {
+    const cur = draftRef.current;
+    const shareSelection = chat?.shareSelection;
+    const el = scroller.current;
+    if (!cur || !shareSelection) return;
+    // Clone the live DOM range synchronously before clearing selection or awaiting lazy imports.
+    const liveRange =
+      (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range.cloneRange() : null) ??
+      (el && cur.anchor ? rangeFor(el, cur.anchor) : null);
+    if (!liveRange) return;
+    const startEl = liveRange.startContainer instanceof Element ? liveRange.startContainer : liveRange.startContainer.parentElement;
+    const msgEl = startEl?.closest<HTMLElement>("[data-answer], [data-user-bubble], [data-items]") ?? el;
+    const isUser = Boolean(msgEl?.matches("[data-user-bubble]"));
+    const boundary = isUser ? (msgEl?.querySelector<HTMLElement>("[data-bubble-text]") ?? msgEl) : msgEl;
+    const itemId = cur.anchor?.item || (msgEl?.dataset.items ?? "").split(/\s+/)[0] || undefined;
+    const speaker = isUser ? undefined : chat.speaker;
+    document.getSelection()?.removeAllRanges();
+    closeDraft();
+    void import("../../lib/selection-snapshot").then(({ captureSelectionSnapshot }) => {
+      if (!liveRange.startContainer.isConnected || !liveRange.endContainer.isConnected) return;
+      const snapshot = captureSelectionSnapshot(liveRange, { boundary });
+      if (!snapshot) return;
+      shareSelection({ role: isUser ? "user" : "assistant", itemId, speaker, snapshot });
+    });
+  }, [chat, scroller, closeDraft]);
+
+  useEffect(() => {
+    if (!draft) return;
+    const press = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || composing(event) || event.altKey || event.shiftKey || focusKind(event.target) !== "page") return;
+      const selection = document.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount || !scroller.current?.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      const modifier = navigator.platform.includes("Mac") ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!modifier || !["l", "e"].includes(event.key.toLowerCase())) return;
+      if (!window.personaDesktop) {
+        event.stopPropagation(); // Keep browser defaults without triggering the app's grouping shortcut.
+        return;
+      }
+      if (event.key.toLowerCase() === "e" && !chat?.sideQuestion) return;
+      event.preventDefault();
+      event.stopPropagation();
+      applySelection(event.key.toLowerCase() === "e");
+    };
+    // Selection commands take precedence over the app's Ctrl+E sidebar grouping command.
+    window.addEventListener("keydown", press, true);
+    return () => window.removeEventListener("keydown", press, true);
+  }, [draft, chat?.sideQuestion, applySelection, scroller]);
 
   const reposition = useCallback(() => {
     const el = scroller.current;
@@ -568,6 +635,9 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
           number={selectionNumber}
           context={draft.text}
           selectionText={draft.text}
+          onQuoteSelection={hasFinePointer() ? () => applySelection(false) : undefined}
+          onSideQuestion={hasFinePointer() && chat?.sideQuestion ? () => applySelection(true) : undefined}
+          onShareImage={chat?.shareSelection ? shareDraftSelection : undefined}
           onTranslateSelection={canCheckTranslation && translationAvailableFor === capabilityKey ? translateSelection : undefined}
           inputRef={barInputRef}
           autoFocus={draft.focused}

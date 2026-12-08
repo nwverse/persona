@@ -1,6 +1,7 @@
 import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
+import { heldDisplaySender, parseHeldMessage } from '../core/HeldMessage';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
@@ -11,6 +12,10 @@ import { DecisionDrafts } from '../models/QuestionWorkspace';
 import { Decision } from '../models/Wire';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 
+/**
+ * Composer-slot pending agent cards for the active conversation (`inTray = false`).
+ * Card actions follow `InteractionDecisionForm`'s non-tray contract (no task `later`/`dismiss` put-aside actions).
+ */
 @ComponentV2
 export struct AgentPendingCards {
   @Require @Param model: ClientModel;
@@ -53,6 +58,14 @@ export struct AgentPendingCards {
       }
     }
     this.previousIds = ids;
+  }
+
+  private cardAccessibilitySummary(request: Decision): string {
+    const held = request.kind === 'screen' ? parseHeldMessage(request.raw, request.prompt) : undefined;
+    if (!held) return '';
+    const title = held.from ? tr('held_title').replace('{from}', held.from) : tr('held_title_unknown');
+    const sender = heldDisplaySender(held);
+    return sender ? `${title} · ${sender}` : title;
   }
 
   private ticket(request: Decision): () => boolean {
@@ -98,6 +111,7 @@ export struct AgentPendingCards {
                     admission: this.ticket(request), onLink: this.onLink, onScopedLink: this.onScopedLink, onViewTerminal: this.onViewTerminal })
                 }.width('100%')
                   .transition(Motion.fadeScale(this.env.reduceMotion, 0.97))
+                  .accessibilityDescription(this.cardAccessibilitySummary(request))
                   .id('chat.pending.card.' + request.id)
               }, (request: Decision) => this.owner + '/' + request.id + '/' + request.raw)
             }.width('100%')

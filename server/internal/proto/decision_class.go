@@ -114,6 +114,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.machine_fallbacks",
 		key == "assistant.machine_fallback_minutes",
 		key == "assistant.meeting_transcription_default",
+		key == "execution.discovered_opt_in",
 		strings.HasPrefix(key, "model_profiles."),
 		strings.HasPrefix(key, "model_config."),
 		strings.HasPrefix(key, "models."):
@@ -142,6 +143,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.hidden_dirs",
 		key == "assistant.blocked_herdr_sessions",
 		key == "agents.blocked_claude_dirs",
+		key == "agents.blocked_codex_dirs",
 		strings.HasPrefix(key, "extension."):
 		return DecisionOwnerKnows
 	}

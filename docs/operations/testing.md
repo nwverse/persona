@@ -463,6 +463,10 @@ The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the r
   a change to what a marked test covers.
 - **What stays in every run**: tests of a never-allowed failure (leaks, lost data, double sends, approval bypass) and
   the tests listed for each everyday path. Make those fast instead (fake time, smaller inputs).
+- **A test of a real-time budget** (a deadline longer than an old one, a stream slower than a limit) need not leave
+  the per-run suite: make the budget a package variable and divide it, and the test's own times, by
+  `testkit.Scale(n)`. Every run checks the proportions in 1/n of the time; with `PERSONA_SLOW_TESTS=1` the scale is 1
+  and the test runs at full size (`TestInfoTagSettledTurnWaitsForSlowResponse`, #26136).
 
 ## Bounded server package verification
 
@@ -1989,7 +1993,7 @@ Inspect simulator logs for missing `DemoHub` APIs:
 Dedicated loopback mock: `python3 scripts/mock/assistant_views_hub.py --port 0 --port-file /tmp/view-hub.port`, system-assigned port; read/pass
 `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantLiveViewTests`.
 Fixtures `schema/extension/examples/assistant/progress.json`, `progress-updated.json`: initial version 1, `POST /mock/views/update` pushes 2,
-`POST /mock/views/stale` pushes 1 without changing latest snapshot, `POST /mock/views/pin` pushes 2 pinned to the top, with a leading status line and counts, `POST /mock/views/pin-long` the same with its steps listed five times, longer than the open card's share of the page, and `POST /mock/views/pin-new` a newer card that takes the pin (`AssistantPinnedCardTests`, #23000). Actual App checks progress updates in place, one feed row, stale cannot overwrite; light/dark with inspected shots.
+`POST /mock/views/stale` pushes 1 without changing latest snapshot, `POST /mock/views/pin` pushes 2 pinned to the top, with a leading status line, counts and `entry_count` 3, `POST /mock/views/pin-look` the same with `needs_look`, `POST /mock/views/pin-old` without `entry_count` (an older hub), `POST /mock/views/pin-long` the same with its steps listed five times, and `POST /mock/views/pin-new` a newer card that takes the pin. The card's `opened` action (`POST …/views/view_progress/actions`) is counted and clears `needs_look`, as the hub does; `GET /mock/views/opened` reads the count (`AssistantSummaryEntryTests`, #25535, #25581). Actual App checks progress updates in place, one feed row, stale cannot overwrite; light/dark with inspected shots.
 
 `AssistantViewsStoreTests` checks hub-group/chat isolation, monotonic versions, create/snapshot reorder, invalid ownership, reconnect, stale requests after switch, old hub without views.
 `AssistantViewActionStateTests` checks revision ordering of `view_actions`/`assistant_view_action`, preserving selected content/answered state, old formats/other-event action fields, reconnect send recovery.

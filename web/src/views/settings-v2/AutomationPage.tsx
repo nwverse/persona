@@ -15,6 +15,7 @@ import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { integrationHref } from "../../lib/settings-href";
 import { refreshAssistant, useStore } from "../../lib/store";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
+import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
@@ -32,6 +33,7 @@ import {
 import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib/task-trust";
 import { ModelLedBundleEntryRow } from "../settings/ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
 
 const ModelLedBundleDialog = lazyPage(() => import("../settings/ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
@@ -54,6 +56,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  workspace_cleanup_retention?: string;
   tasks_kernel?: boolean;
   agent_tasks?: boolean;
   close_ended_terminals?: boolean;
@@ -261,6 +264,31 @@ function AutomationPageInner({
     const confirmed = Object.fromEntries(fields.map((f) => [f, saved[f]]));
     setInfo((cur) => (cur ? { ...cur, ...confirmed } : cur));
     return saved;
+  };
+
+  const saveWorkspaceCleanupRetention = async (value: string) => {
+    if (readOnly || busyField || !info) return;
+    if (value === resolveWorkspaceCleanupRetention(info.workspace_cleanup_retention)) return;
+    const previous = info.workspace_cleanup_retention;
+    setBusyField("workspace_cleanup_retention");
+    setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: value } : cur));
+    try {
+      const r = await scopedApi<AutomationProfile>("/assistant", {
+        method: "PUT",
+        json: { workspace_cleanup_retention: value },
+      });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || r.workspace_cleanup_retention !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_cleanup_retention_unconfirmed"));
+      }
+      setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: r.workspace_cleanup_retention } : cur));
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: previous } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setBusyField(null);
+    }
   };
 
   const [bundlePreview, setBundlePreview] = useState<ModelLedBundlePreview | null>(null);
@@ -651,6 +679,11 @@ function AutomationPageInner({
               <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
             </select>
           </Row>
+          <WorkspaceCleanupRetentionRow
+            value={info.workspace_cleanup_retention}
+            disabled={readOnly || busyField === "workspace_cleanup_retention"}
+            onChange={(val) => void saveWorkspaceCleanupRetention(val)}
+          />
           <TaskTrust manager={manager} machineName={(id) => machines.find((m) => m.id === id)?.name || id} />
           {info.tasks_kernel === true && moduleOn("task-workspace") && (
             <Row
@@ -664,14 +697,24 @@ function AutomationPageInner({
         </Group>
       )}
 
-      {info && !(info.tasks_kernel === true && moduleOn("task-workspace")) && info.manager === manager && info.workspace_naming_version && (
-        <div data-settings-group="workspace-naming">
-          <PageBoundary page="workspace-naming">
-            <Suspense fallback={<Loading />}>
-              <WorkspaceNaming manager={manager} owner={owner} version={info.workspace_naming_version} />
-            </Suspense>
-          </PageBoundary>
-        </div>
+      {info && info.manager === manager && info.workspace_naming_version === WORKSPACE_NAMING_VERSION && (
+        <PageBoundary page="workspace-naming">
+          <Suspense
+            fallback={(
+              <Group anchor="workspace-naming" title={t("workspace-naming.title")}>
+                <div className="px-4 py-3"><Loading /></div>
+              </Group>
+            )}
+          >
+            <WorkspaceNaming
+              manager={manager}
+              owner={owner}
+              version={info.workspace_naming_version}
+              title={t("workspace-naming.title")}
+              anchor="workspace-naming"
+            />
+          </Suspense>
+        </PageBoundary>
       )}
 
       {/* 4. Agent follow-up & lifecycle */}

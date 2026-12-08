@@ -479,10 +479,16 @@ type TodoDecisionRuleSuggestion struct {
 
 // TodoDecisionAsk: the to-do's own answerable ask. Expired multi-question forms are handled separately on the to-do.
 type TodoDecisionAsk struct {
-	Outcome        string                `json:"outcome,omitempty"`
-	Verdict        string                `json:"verdict"`
-	Summary        string                `json:"summary,omitempty"`
-	Recommend      string                `json:"recommend,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+	Verdict   string `json:"verdict"`
+	Summary   string `json:"summary,omitempty"`
+	Recommend string `json:"recommend,omitempty"`
+	// blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+	// anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the
+	// recorded answer (#25490). Absent otherwise.
+	Delivery string `json:"delivery,omitempty"`
+	// With delivery blocked: the answer recorded for this round (an option's label, or the owner's words).
+	Chosen         string                `json:"chosen,omitempty"`
 	Link           string                `json:"link,omitempty"`
 	Links          []proto.TodoCardLink  `json:"links,omitempty"`
 	AskedAt        time.Time             `json:"asked_at"`
@@ -625,12 +631,14 @@ type TodoWriteSummary struct {
 }
 
 // TodoWriteDelta: the optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its
-// named base revision.
+// named base revision. still_running is the owner-close notice (#25811), not part of the delta.
 type TodoWriteDelta struct {
 	Summary           *TodoWriteSummary `json:"summary,omitempty"`
 	Counts            *TodoBoardCounts  `json:"counts,omitempty"`
 	BaseCountRevision string            `json:"base_count_revision,omitempty"`
 	CountRevision     string            `json:"count_revision,omitempty"`
+	// On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811).
+	StillRunning *TodoStillRunning `json:"still_running,omitempty"`
 }
 
 // todoBoardDefs makes a value of each definition, for tests that read examples by definition name.

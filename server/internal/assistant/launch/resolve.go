@@ -873,8 +873,16 @@ func resolveRuntimeChannel(
 		chName := unwrapChannelName(merged.channel.val)
 		rtDecl, chDecl, blockFail := validatePairOnMachine(machine, rtName, chName, merged.model.val, finalCap, facts)
 		if blockFail == nil {
+			// #24899 launcher-level read-only preflight: a launcher alias the machine marks as unable to enforce
+			// read-only blocks the pair. A default-layer choice may reroute to a capable pair with a switch notice;
+			// a caller-named launcher/channel or a tier preset is a named selection and fails closed with the
+			// structured readonly_unsupported alternatives (G19), never a silent reroute.
 			if launcherForPair(machine, rtDecl, chDecl, merged.launcher, finalCap, facts).blocksReadonly() {
-				if !isExplicitSource(merged.launcher.src) && !isExplicitSource(merged.channel.src) {
+				// The reroute below is for an implicit/derived legacy launcher alias. A launcher the caller named
+				// directly or via a tier preset (merged.launcher pinned) is the caller's selection and must fail
+				// closed (G19); a preset that only pins runtime/channel (e.g. the Codex gw-codex alias conflict in
+				// TestResolveReadonlyCodexLauncherConflicts) keeps main's reroute-to-the-runtime behavior.
+				if !isPinnedSource(merged.launcher.src) && !isExplicitSource(merged.channel.src) {
 					req := pairRequest{runtime: opt.Some(rtName), model: merged.model.val, capability: finalCap}
 					if fbRT, fbCH, fbNotice, ok := selectBestPair(machine, req, facts); ok {
 						n := ResolutionNotice{kind: NoticeKindPairSwitchedReadonly(), skippedRuntime: opt.Some(rtName), skippedChannel: opt.Some(chName)}
@@ -901,7 +909,12 @@ func resolveRuntimeChannel(
 					return fbRT, fbCH, SourceLauncherDefault(), chSrc, preferSwitchNotice(n, fbNotice), nil
 				}
 			}
-			// Skip non-pinned actively unhealthy pair when a healthy alternative exists.
+			// Skip a non-pinned actively unhealthy pair when a healthy alternative exists. A pinned
+			// runtime+channel (fully explicit, or a preset expansion) is intentionally passed through to the
+			// downstream launcher-health recovery / placement / agent-start state machines, which probe recovery
+			// or detour to another machine; hard-refusing here broke those core flows (space R2 review round 1).
+			// X6 dead-auth evidence is different: it is projected as channelNotLoggedIn and rejected earlier by
+			// validatePairOnMachine with launch.channel.not_logged_in plus healthy alternatives, even when pinned.
 			if machine.isPairUnhealthy(rtDecl.name, chDecl.name) && (!isPinnedSource(merged.runtime.src) || !isPinnedSource(merged.channel.src)) {
 				req := pairRequest{model: merged.model.val, capability: finalCap}
 				rtSrc, chSrc := SourceLauncherDefault(), SourceLauncherDefault()
@@ -924,7 +937,9 @@ func resolveRuntimeChannel(
 				}
 			}
 			// When both runtime and channel come from space/model defaults (not explicit or preset)
-			// and an explicit model does not match the default pair, route to a healthy pair that serves it.
+			// and an explicit model does not match the default pair, route to a healthy pair whose catalog lists it.
+			// A pair that only passes the ID on (a passthrough channel, a catalog nobody read) is no evidence that it
+			// serves the model: the default pair then answers for it, with its own match or refusal (#26169).
 			if !merged.model.val.IsNone() && isExplicitSource(merged.model.src) &&
 				!isPinnedSource(merged.runtime.src) && !isPinnedSource(merged.channel.src) {
 				q := unwrapModelQuery(merged.model.val)
@@ -936,7 +951,7 @@ func resolveRuntimeChannel(
 					}, facts)
 					if fbOK {
 						fbCands := buildPairCandidatesNoAlts(machine, fbRT, fbCH)
-						if modelMatchesCandidates(q, fbCands) {
+						if modelListedBy(q, fbCands) {
 							return fbRT, fbCH, SourceLauncherDefault(), SourceLauncherDefault(), fbNotice, nil
 						}
 					}
@@ -1454,10 +1469,11 @@ func buildPairCandidatesNoAlts(machine MachineFact, rt RuntimeDecl, ch ChannelDe
 			offers = ch.offers
 		}
 		return ModelCandidates{
-			state:        pairOffer.state,
-			policy:       ch.policy,
-			offers:       offers,
-			nativeFamily: rt.primaryFamily(),
+			state:          pairOffer.state,
+			policy:         ch.policy,
+			offers:         offers,
+			nativeFamily:   rt.primaryFamily(),
+			runtimeAliases: pairOffer.runtimeAliases,
 		}
 	}
 	state := CatalogStateKnown()
@@ -1725,6 +1741,12 @@ func presetOptCapability(has bool, p PresetDecl) opt.Option[Capability] {
 
 func modelMatchesCandidates(q ModelQuery, cands ModelCandidates) bool {
 	return MatchModel(q, opt.None[Effort](), cands).IsOk()
+}
+
+// modelListedBy reports whether cands' catalog lists q, as opposed to passing it on unread.
+func modelListedBy(q ModelQuery, cands ModelCandidates) bool {
+	matched, miss := outcome.Unpack(MatchModel(q, opt.None[Effort](), cands))
+	return miss == nil && matched.verification == VerificationVerified()
 }
 
 func preferSwitchNotice(switchNotice ResolutionNotice, fallback opt.Option[ResolutionNotice]) opt.Option[ResolutionNotice] {

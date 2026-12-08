@@ -24,6 +24,17 @@
   "workspace_prefer_new": "新建工作区",
   "workspace_hint": "只读任务不会新建工作区；当已有目录被占用时，系统会自动新建隔离工作区。你可以在每个计划中单独覆盖此偏好。",
   "workspace_unconfirmed": "助手未能确认工作区偏好设置，请重试。",
+  "workspace_cleanup_retention": "已关闭任务工作区自动清理",
+  "workspace_cleanup_retention_hint": "任务关闭后按保留时长自动回收干净且已交付的托管工作区；有未提交修改、未推送提交、未跟踪文件或活跃终端的工作区会自动跳过并保留，可在「机器 › 存储」查看。",
+  "workspace_cleanup_retention_off": "关闭",
+  "workspace_cleanup_retention_immediate": "任务关闭后立即清理",
+  "workspace_cleanup_retention_12h": "12 小时",
+  "workspace_cleanup_retention_24h": "24 小时（默认）",
+  "workspace_cleanup_retention_72h": "3 天",
+  "workspace_cleanup_retention_168h": "7 天",
+  "workspace_cleanup_retention_custom_hours_other": "{count} 小时（自定义）",
+  "workspace_cleanup_retention_custom_raw": "{value}（自定义）",
+  "workspace_cleanup_retention_unconfirmed": "助手未能确认工作区自动清理保留时长设置，请重新加载后再试。",
   "retry": "重试",
   "save_failed": "保存失败：{error}",
   "subtitle": "你的私人助手",
@@ -335,8 +346,8 @@
   "model_led_bundle_saved_toast": "「原则优先」配套设置已生效。",
   "cache_keepalive_warning": "默认关闭。缓存保活会沿用原请求的认证信息，在 Claude Code 以外自行补发请求；订阅代理可能因此带来账号受限或封禁风险。启用前请确认服务条款和地区支持。",
   "task_workspace_moved_title": "任务工作台",
-  "task_workspace_moved_label": "工作区命名和方向笔记",
+  "task_workspace_moved_label": "方向笔记和任务通知",
   "task_workspace_moved_hint": "已统一在「设置 › 任务工作台」中管理。",
   "task_workspace_enable_label": "在任务工作台中统一管理",
-  "task_workspace_enable_hint": "在实验室中开启任务工作台，即可集中管理工作区命名、方向和任务通知。"
+  "task_workspace_enable_hint": "在实验室中开启任务工作台，即可集中管理方向笔记、消息自动建任务和任务通知。"
 }

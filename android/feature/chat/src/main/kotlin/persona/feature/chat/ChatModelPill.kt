@@ -320,16 +320,16 @@ internal data class DrawnSwitch(val switch: PendingSwitch?, val observation: Lon
 internal fun DrawnSwitch?.over(session: Session, observed: Long): Session =
     if (this == null || observed != observation) session else session.copy(pendingSwitch = switch)
 
-/** The user's next message from the chat carries out a launcher switch waiting on [session] ([on]: where the pill shows it). */
+/** The user's next message from the chat carries out a launcher or engine switch waiting on [session] ([on]: an Agent chat). */
 internal fun switchesNext(session: Session?, on: Boolean): Boolean = on && session != null &&
     session.pendingSwitch?.launcher?.let { it.isNotEmpty() && it != AgentModelPanel.launcher(session) } == true
 
 /**
- * An Agent chat's model pill and its panel (#5055, the web's `ModelPill` and `lib/session-panel.ts`; Glass): what runs,
- * or the switch the next message carries out; a tap opens the panel. A pick on the session's own launcher switches its
- * model at once (`POST …/modes {model}` then `{effort}`); on a hub with `launcher_switch` a Claude Code Agent may pick a
- * model of another launcher of its engine, which is recorded for the user's next message ([onSwitch] draws it at once).
- * The flyout's effort of the model that runs applies at once, and ultracode is there too.
+ * An Agent chat's model pill and its panel (#5055, the web's `ModelPill` and `lib/session-panel.ts`, shared across every
+ * style): what runs, or the switch the next message carries out; a tap opens the panel. A pick on the session's own
+ * launcher switches its model at once (`POST …/modes {model}` then `{effort}`); on a hub with `launcher_switch` or
+ * `engine_switch` an Agent may pick a model of another launcher or engine, which is recorded for the user's next message
+ * ([onSwitch] draws it at once). The flyout's effort of the model that runs applies at once, and ultracode is there too.
  */
 @Composable
 internal fun AgentModelPill(
@@ -360,7 +360,7 @@ internal fun AgentModelPill(
     val context = LocalContext.current.applicationContext
     val panelSettings = remember(context) { PanelPrefsStore(context, PanelScope.Agent) }
     var skipConfirmation by remember(panelSettings) { mutableStateOf(panelSettings.skipsEngineConfirmation()) }
-    LaunchedEffect(openRequested) { if (openRequested) { open = true; onOpenHandled() } }
+    LaunchedEffect(openRequested) { if (openRequested) { open = true; onOverlay(true); onOpenHandled() } }
     LaunchedEffect(open) { onOverlay(open) }
     DisposableEffect(Unit) { onDispose { onOverlay(false) } }
     LaunchedEffect(machine, own, ownHost, creation) {
@@ -594,7 +594,7 @@ fun PersonaModelPill(
     var requestedSwitch by remember(session?.key) { mutableStateOf<ModelPick?>(null) }
     LaunchedEffect(open) { onOverlay(open); if (!open) forceClassicPanel = false }
     LaunchedEffect(openRequested) {
-        if (openRequested) { open = true; onOpenHandled() }
+        if (openRequested) { open = true; onOverlay(true); onOpenHandled() }
     }
     DisposableEffect(Unit) { onDispose { onOverlay(false) } }
     LaunchedEffect(management) {
@@ -692,7 +692,26 @@ fun PersonaModelPill(
         }
     }
     LaunchedEffect(clearRequested) {
-        if (clearRequested) { keep(null); onClearHandled() }
+        if (!clearRequested) return@LaunchedEffect
+        val s = session
+        if (s == null || !kept) {
+            onPagePick(null)
+            onClearHandled()
+            return@LaunchedEffect
+        }
+        val before = drawn
+        drawn = DrawnPick(null, s.rev)
+        try {
+            management?.clearModelPick(s.key)
+        } catch (cancelled: CancellationException) {
+            drawn = before
+            throw cancelled
+        } catch (error: Exception) {
+            drawn = before
+            onNotice(operationFeedback(error).text.resolve(res))
+        } finally {
+            onClearHandled()
+        }
     }
     val executionCatalog = rememberExecutionCatalog(execution, machineId, enabled = open && execution != null)
     val recommended = remember(executionCatalog) { ExecutionRules.recommendedPicks(executionCatalog) }

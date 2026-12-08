@@ -357,6 +357,17 @@
         "verdict": {"type": "string"},
         "summary": {"type": "string"},
         "recommend": {"type": "string"},
+        "delivery": {
+          "type": "string",
+          "enum": [
+            "blocked"
+          ],
+          "description": "blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the recorded answer (#25490). Absent otherwise."
+        },
+        "chosen": {
+          "type": "string",
+          "description": "With delivery blocked: the answer recorded for this round (an option's label, or the owner's words)."
+        },
         "link": {"type": "string"},
         "links": {"type": "array", "items": {"$ref": "card-links.schema.json#/$defs/TodoCardLink"}},
         "asked_at": {"type": "string", "format": "date-time"},
@@ -507,13 +518,14 @@
       }
     },
     "TodoWriteDelta": {
-      "description": "The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base revision.",
+      "description": "The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base revision. still_running is the owner-close notice (#25811), not part of the delta.",
       "type": "object",
       "properties": {
         "summary": {"$ref": "#/$defs/TodoWriteSummary"},
         "counts": {"$ref": "#/$defs/TodoBoardCounts"},
         "base_count_revision": {"type": "string"},
-        "count_revision": {"type": "string"}
+        "count_revision": {"type": "string"},
+        "still_running": {"$ref": "todo-view.schema.json#/$defs/TodoStillRunning", "description": "On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811)."}
       }
     }
   }
