@@ -155,6 +155,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
+	worktreeBuildCache         atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
@@ -238,7 +239,7 @@ type Node struct {
 	watches         map[string]*watch
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
-	agyMetas        *lru[string, agyMetaEntry]
+	agyMetas        *lru[string, *agyMetaEntry]
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
@@ -854,7 +855,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	go n.watchPorts(ctx)
 	go n.modelRecoveryLoop(ctx)
 	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
-	go n.keepProbesFresh(ctx)   // a message after a quiet spell finds its launcher's probe fresh (#9097)
+	go n.runWorktreeCacheSweepLoop(ctx)
+	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
 	defer n.starts.close()
 	defer n.switches().leave(n) // the records of a switch still running go to the next connection's Node
@@ -1580,8 +1582,21 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	forceAppServer := hasRoute && route.Kind == proto.SessionRouteAppServer
 	if forceAppServer || (!hasRoute && func() bool { h, _, _ := n.runtimes.belongs(p.SessionID); return h == nil }() && n.externalCodex(p.SessionID)) {
 		switch method {
-		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.queue.edit", "session.rename", "assistant.send":
+		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.rename", "assistant.send":
 			return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+		case "session.queue.edit":
+			if !forceAppServer {
+				return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+			}
+			var edit struct {
+				Keep          []int    `json:"keep"`
+				ExpectedQueue []string `json:"expected_queue"`
+			}
+			if err := json.Unmarshal(params, &edit); err != nil {
+				return nil, err
+			}
+			queue, err := n.editCodexQueue(ctx, p.SessionID, edit.Keep, edit.ExpectedQueue)
+			return map[string]any{"queue": queue}, err
 		case "session.queue.send_now":
 			// #21867 real-UI round 4: the manager leases the app_server route to a default /t pane Codex too
 			// (two live routes tie and app_server sorts first), so blacklisting this method here made the Web's
@@ -1920,6 +1935,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// PendingInteractionSessions: session IDs on this machine currently holding pending hub interaction cards
 			// (ask_user / approval), so idle auto-compaction does not compact sessions waiting on the user.
 			PendingInteractionSessions *[]string `json:"pending_interaction_sessions"`
+			// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264);
+			// nil leaves the current setting unchanged.
+			WorktreeBuildCache *bool `json:"worktree_build_cache"`
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (hostbotmux_owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
@@ -2039,6 +2057,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
+		}
+		if c.WorktreeBuildCache != nil {
+			n.worktreeBuildCache.Store(*c.WorktreeBuildCache)
+			if !*c.WorktreeBuildCache {
+				go n.sweepWorktreeCaches(context.Background(), time.Now())
+			}
 		}
 		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
 			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly

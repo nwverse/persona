@@ -515,6 +515,22 @@ limit also cut off that log (#8962, fixed by #8968).
 - A test cannot tell Go's cache about a file outside `server/` or about what a child process read, so a reader of
   `spec/`, `schema/`, `sdk/go/`, `docs/` or client sources stays correct only while it runs uncached.
 
+## A package `FAIL` with no `--- FAIL` line: a hung test hid the rest (2026-12-08, #25875, #26215)
+
+- To show that #25875 added no failure, the lane ran `go test -count=1 -v ./internal/assistant` at `main` and with the
+  patch and compared the `--- FAIL` lines. Both sides read `FAIL` for the package with no failing test named, so "only
+  with the patch" was empty. The cause was one hung test. `testkit.LimitEachTest` panicked after its five minutes and
+  ended the binary on both sides, and every test after it in file order never ran and left no line. All of `task_*`
+  and `todo_*` were among them, the very tests the PR changed. The hung test passed alone in 0.01 s: it hung only after
+  the tests before it, through a mutex its own fixture held.
+- Raising the binary's `-timeout` is not the fix either. The whole `internal/assistant` package took longer than 20
+  minutes on the test machine, so `-timeout 20m` ended in a panic too, and the side that ran fewer tests looked cleaner.
+- Run the comparison through `scripts/test/go_test_partitioned.py`. It splits the package and, after a timeout panic,
+  reruns in a fresh process the tests that left no result (#26124). Before reading "only with the patch", check that
+  both sides finished the same tests: compare the names of every `--- PASS/FAIL/SKIP` on each side, look for any
+  `panic:`, and count a test the PR renamed by its old and new names. A test that fails only with the patch and is
+  already known to be flaky counts as unrelated only when its failure rate, run alone many times on each side, matches.
+
 ## A test type that embeds the database or the Service costs every compile of its package (2026-12-06, #24085)
 
 A struct that embeds a type gets a compiler-written wrapper for each method it promotes, for the struct and for its
@@ -549,6 +565,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
 - pgx cancels a statement whose context ends: it sends Postgres a cancel request over a new connection, then closes the old one. A cleanup that must return by a deadline should stop waiting there, not cancel. A cancelled `DROP DATABASE` that was waiting on a checkpoint is lost, while Postgres finishes a statement whose client has gone (`client_connection_check_interval` 0). Until #20956, 9 of 11 run databases a hub deploy left behind were drops cancelled at the 30 s deadline (`dbtest.dropAll`).
+- In a run under `dbtest.Main`, `dbtest.Return` closes the test's sessions and renames the database before it returns, and checks and empties it after, while the next tests run (#26136). `Copy` waits for a check under way of the same template rather than hand out a database not yet checked, and `Main` waits for the checks before the run's `done` drops the databases. A test followed by tests with no database of their own no longer waits the check (about 0.1 s) in its cleanup; tests of one template back to back gain nothing, because the next `Copy` waits for it. A database refused then is reported only in `Main`'s `-v` summary, after the test ended: a fixture passes `dbtest.ForTest(ctx, t.Name())` to `Return` so that the summary names the test.
 
 ## An edit a watcher must see once is written whole (2026-11-13, #2174)
 

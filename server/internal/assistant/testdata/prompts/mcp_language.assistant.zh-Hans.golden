@@ -220,7 +220,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake later with `prompt` (`new_conversation: true` opens own chat). Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. Repeat: `every` (5m-7d, once, never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: never bare clock time.\n\nInherits Main launcher/model/effort (overrides need own chat); keeps permission mode. `fresh_each_run: true` uses new chat per run with state note.\n\nRecurring supervised work takes `todo_id` (omit keeps, \"\" clears; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` holds only while `waiting_kind=external` (quota/stock/remote build, \u003c=72h). Recurring paths (`every`/`cron`/promoting one-off/recurring edit) run directly only on explicit owner request this turn (`user_requested: true`, server-verified); otherwise phone card (75s, pending); one-offs need no card.",
+    "description": "Wake later with `prompt` (`new_conversation: true` opens own chat). Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. Repeat: `every` (5m-7d, once, never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: never bare clock time.\n\nInherits Main launcher/model/effort (overrides need own chat); keeps permission mode. `fresh_each_run: true` uses new chat per run with state note.\n\nRecurring supervised work takes `todo_id` (omit keeps, \"\" clears; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` holds only while `waiting_kind=external` (quota/stock/remote build, \u003c=72h). Recurring (`every`/`cron`/promoting one-off/recurring edit) run directly on explicit owner request this turn (`user_requested: true`, server-verified) or audited in `autonomous`; else phone card (75s, pending); one-offs: no card.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -384,7 +384,7 @@
   },
   {
     "name": "schedule_routine",
-    "description": "Create/edit (`id` from list_followups) routine. `time` (+`weekdays`) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).\n\nInherits Main launcher/model/effort (or `tier`); keeps permission mode. `fresh_each_run: true`: new chat/run + state note. `todo_id`: supervised to-do (\"\"=clear; checks progress from run 2, asks on stalls). `page_id`: dashboard page (1/page, immutable, \u003e=60m; no push/inbox/report/todo_id; draft until Keep). Create/edit runs directly only on explicit owner request this turn (`user_requested: true`, server-verified); else phone card (75s, pending); pause (`enabled: false` alone) and `delete_routine` need no card.",
+    "description": "Create/edit routine (`id`: list_followups). `time` (+`weekdays`) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).\n\nInherits Main launcher/model/effort (or `tier`); keeps permission mode. `fresh_each_run: true`: new chat/run + state note. `todo_id`: supervised to-do (\"\"=clear; checks progress from run 2, asks on stalls). `page_id`: dashboard page (1/page, immutable, \u003e=60m; no push/inbox/report/todo_id; draft until Keep). Create/edit run directly on explicit owner request this turn (`user_requested: true`, server-verified) or audited in `autonomous`; else phone card (75s, pending); pause (`enabled: false` alone)/`delete_routine`: no card.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -775,7 +775,7 @@
   },
   {
     "name": "agent_send",
-    "description": "Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.\n\nFor dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.\n\nGive task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.\n\nUse `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own open to-do with `todo_id` (never `task`).\n\n`wait_seconds` waits up to 50s. JSON: `completed` (`reply`), `question` (`interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`; it never answers, accepts tasks, resends or cancels. `task_review` applies; older nodes may time out.",
+    "description": "Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.\n\nFor dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.\n\nGive task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.\n\nUse `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own to-do with `todo_id` (never `task`); a done to-do reopens after owner confirmation.\n\n`wait_seconds` observes up to 50s after dispatch, inline JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -819,7 +819,7 @@
         },
         "todo_id": {
           "type": "string",
-          "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
+          "description": "with resume: the stopped Agent's open unassigned or done to-do to re-link (done reopens after owner confirmation); omit for task adoption"
         },
         "dismiss_notice": {
           "type": "boolean",
@@ -1131,8 +1131,7 @@
           "description": "runtime (claude, codex, agy, etc.)"
         },
         "channel": {
-          "type": "string",
-          "description": "channel on that computer"
+          "type": "string"
         },
         "capability": {
           "type": "string",
@@ -1141,24 +1140,21 @@
             "plan",
             "workspace",
             "full"
-          ],
-          "description": "capability level"
+          ]
         },
         "launcher": {
           "type": "string",
-          "description": "legacy launcher alias; omit for default"
+          "description": "legacy alias"
         },
         "secret_env": {
           "type": "object",
           "maxProperties": 8,
           "additionalProperties": {
             "type": "string"
-          },
-          "description": "NAME → secret-provider reference (op://vault/item/field), never a value; card approval first"
+          }
         },
         "ultracode": {
-          "type": "boolean",
-          "description": "multi-agent workflows; default false"
+          "type": "boolean"
         },
         "agy_mode": {
           "type": "string",
@@ -1178,7 +1174,7 @@
           "properties": {
             "branch": {
               "type": "string",
-              "description": "the branch to check out (made from the workspace's HEAD when it does not exist)"
+              "description": "branch to check out"
             }
           }
         },
@@ -1200,8 +1196,7 @@
           "description": "standard default; Codex fast/ultrafast, Claude fast"
         },
         "effort": {
-          "type": "string",
-          "description": "explicit effort; omit for default"
+          "type": "string"
         },
         "model_aliases": {
           "type": "object",
@@ -1212,7 +1207,7 @@
         },
         "model": {
           "type": "string",
-          "description": "explicit model id/alias; omit for default"
+          "description": "id or alias"
         }
       }
     },
@@ -2235,7 +2230,7 @@
   },
   {
     "name": "persona_settings",
-    "description": "读取或更改 Persona 设置。用 `list` 按 `category` 或 `query` 查找，再用 `get` 读取。只更改用户要求的设置，变更须经所有者确认，密钥在手机上填写。设备设置用 `list` 和 `scope: \"device\"` 查找，将选定的 `target` 用于 `get`、`set` 或 `reset`。遇到 `unconfirmed` 先读取当前值再重试。批量修改、模型和长期授权参见 `persona-settings` 技能。",
+    "description": "读取或更改 Persona 设置。`list` 按 `category`/`query` 查找，`get` 读取。只改用户要求的设置，变更须经所有者确认（`autonomous` 下免卡审计），密钥在手机填写。设备设置用 `list` 加 `scope: \"device\"` 查找，选定的 `target` 传给 `get`/`set`/`reset`。遇 `unconfirmed` 先读当前值再重试。批量修改、模型和长期授权参见 `persona-settings` 技能。",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2377,8 +2372,7 @@
           "enum": [
             "stdin",
             "env"
-          ],
-          "description": "stdin (default): sudo -S only; env: PERSONA_SECRET for one-off non-sudo commands"
+          ]
         },
         "timeout_seconds": {
           "type": "integer",
@@ -3143,7 +3137,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse via agent_send. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. Explicit repo URL/path wins; skip lookup for non-repo work. Retry via task_retry. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.",
+    "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse via agent_send. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Retry via task_retry. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3358,12 +3352,10 @@
                 ]
               },
               "runtime": {
-                "type": "string",
-                "description": "runtime"
+                "type": "string"
               },
               "channel": {
-                "type": "string",
-                "description": "channel"
+                "type": "string"
               },
               "capability": {
                 "type": "string",
@@ -3372,8 +3364,7 @@
                   "plan",
                   "workspace",
                   "full"
-                ],
-                "description": "capability"
+                ]
               },
               "launcher": {
                 "type": "string",
@@ -3464,8 +3455,7 @@
                   "money",
                   "outward",
                   "irreversible"
-                ],
-                "description": "needs owner Start"
+                ]
               },
               "why": {
                 "type": "string",
@@ -3558,8 +3548,7 @@
                 "description": "to-do audience"
               },
               "direction_id": {
-                "type": "string",
-                "description": "direction id"
+                "type": "string"
               },
               "part_of": {
                 "type": "string",
@@ -4869,8 +4858,7 @@
           "description": "human/autonomous."
         },
         "direction_id": {
-          "type": "string",
-          "description": "Direction ID."
+          "type": "string"
         },
         "conversation_id": {
           "type": "string",
@@ -4882,8 +4870,7 @@
             "owner_decision",
             "owner_action",
             "external"
-          ],
-          "description": "Wait kind."
+          ]
         },
         "waiting_on": {
           "type": "string",
@@ -5121,7 +5108,7 @@
   },
   {
     "name": "todo_reopen",
-    "description": "Open a done Persona to-do again, when the user says it is not done after all. The user's own to-do is reopened at once; a task's, or one agents worked on, is confirmed on the phone first.",
+    "description": "Open a done Persona to-do again, when the user says it is not done after all. The user's own to-do is reopened at once; a task's, or one agents worked on, is confirmed on the phone first. `resume` with `text` also resumes its latest stopped Agent in its session under that one confirmation (or use task_plan `continues` for a successor).",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5131,6 +5118,22 @@
         "id": {
           "type": "string",
           "description": "the to-do's id (todo_…), as todo_list gives it"
+        },
+        "resume": {
+          "type": "boolean",
+          "description": "also resume its latest stopped Agent (needs text)"
+        },
+        "resume_why": {
+          "type": "string",
+          "description": "why its own context is needed (on the card)"
+        },
+        "resume_session": {
+          "type": "string",
+          "description": "optional guard: that Agent's session_id"
+        },
+        "text": {
+          "type": "string",
+          "description": "first message to the resumed Agent"
         }
       }
     },
@@ -5725,7 +5728,7 @@
   },
   {
     "name": "task_reopen",
-    "description": "按用户要求重新打开任务。已有执行记录时可能需要确认。",
+    "description": "按用户要求重新打开任务。已有执行记录时可能需要确认。传 resume 和 text 时，确认后在原会话恢复最近停止的 Agent。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -5734,6 +5737,18 @@
       ],
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "resume": {
+          "type": "boolean"
+        },
+        "resume_why": {
+          "type": "string"
+        },
+        "resume_session": {
+          "type": "string"
+        },
+        "text": {
           "type": "string"
         }
       }
@@ -5977,22 +5992,22 @@
   },
   {
     "name": "review_shares_list",
-    "description": "List external static snapshot review shares created on this hub (read-only metadata wrapped as untrusted external data).",
+    "description": "List this hub's snapshot review shares (read-only; untrusted external data).",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "source_machine": {
           "type": "string",
-          "description": "Optional machine id filter."
+          "description": "Machine id filter."
         },
         "source_session": {
           "type": "string",
-          "description": "Optional assistant or coding session id filter."
+          "description": "Session id filter."
         },
         "include_revoked": {
           "type": "boolean",
-          "description": "Include revoked review shares (default false)."
+          "description": "Include revoked shares."
         }
       }
     },
@@ -6000,7 +6015,7 @@
   },
   {
     "name": "review_comments_get",
-    "description": "Read external reviewer comments, quote anchors, and activity events for a snapshot review share by id (read-only, wrapped as untrusted external data).",
+    "description": "Read a review share's reviewer comments, quote anchors and activity (read-only; untrusted external data).",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -6011,15 +6026,15 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "Review snapshot share id."
+          "description": "Share id."
         },
         "section_key": {
           "type": "string",
-          "description": "Optional heading section_key filter."
+          "description": "Heading section_key filter."
         },
         "include_comments": {
           "type": "boolean",
-          "description": "Include comment bodies and quotes (default true)."
+          "description": "Include bodies and quotes (default true)."
         }
       }
     },

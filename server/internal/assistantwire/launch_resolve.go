@@ -329,9 +329,12 @@ type LaunchFormattedText struct {
 
 // LaunchRefusalError carries a structured launch failure code alongside its localized user-facing message.
 type LaunchRefusalError struct {
-	Code    LaunchFailureCode `json:"code"`
-	Message string            `json:"message"`
-	Cause   error             `json:"-"`
+	Code      LaunchFailureCode `json:"code"`
+	Message   string            `json:"message"`
+	Model     string            `json:"model,omitempty"`
+	Launcher  string            `json:"launcher,omitempty"`
+	Available []string          `json:"available,omitempty"`
+	Cause     error             `json:"-"`
 }
 
 func (e *LaunchRefusalError) Error() string { return e.Message }
@@ -372,6 +375,11 @@ type LaunchPairCatalogInput struct {
 	Channel string              `json:"channel"`
 	Known   bool                `json:"known,omitempty"`
 	Supply  proto.ChannelSupply `json:"supply"`
+	// ModelAliases maps a name the runtime's own model menu resolves (Claude Code's opus, sonnet, haiku, fable) to
+	// the model of Supply it stands for on this machine. RuntimeAliases are the ones nothing here pins to a listed
+	// model: the runtime resolves them itself, so they are sent as they are where the channel passes IDs on.
+	ModelAliases   map[string]string `json:"model_aliases,omitempty"`
+	RuntimeAliases []string          `json:"runtime_aliases,omitempty"`
 }
 
 // LaunchMachineFlagInput carries a per-machine channel or pair health flag into launchadapt.

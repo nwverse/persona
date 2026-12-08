@@ -326,7 +326,27 @@ func TestDistBudget(t *testing.T) {
 	// Guest sessions (with `launchCwd`-relative title resolution across variable-depth symlinks, non-symlink
 	// direct-child/allowlist checks, shared strict scoped-read validation, and Inbox `settings.json` forward-hardening
 	// in `antigravity/lib/{inbox-policy,runtime}.js`) adds 3,048 B (456,811 B -> 459,859 B, measured with Go 1.27.1).
-	const budget = 459_859
+	// Capping `page(turns > 0)` at `maxItems` and avoiding double `light()` `Buffer.from` allocations in
+	// `runtime-sdk/lib/items.js`, deduplicating identical `runtime.sessions` payloads in `runtime-sdk/lib/runtime.js`,
+	// serving automated and `before_seq > 1` tail reads from `coldTailPage`/`rollingTails` with accurate
+	// `windowBaseItems` byte accounting, protecting small-file cache quotas without count lockout or tier inversion
+	// and serializing >16 MiB parses in `antigravity/lib/map.js`, incrementally caching cold `brain/` candidate stats,
+	// coalescing `summaryStamp` stats, and stopping `summary_behind` flip-flops in
+	// `antigravity/lib/{runtime,summary-db,cold-history}.js` adds 3,637 B (459,859 B -> 463,496 B, measured with Go 1.27.1).
+	// Refreshing `invokedSubagents` on successful post-restart `send_message` (and `@children` broadcast, including
+	// partial delivery failure tails) wakes to verified direct child subagents tracked chronologically (with
+	// `pendingSends` promotion) across single/batch `invoke_subagent` receipts, `manage_subagents(list/kill/kill_all)`
+	// (including headered, spilled `output.txt` overflow preview, and truncated list outputs), and server restart
+	// notices (`antigravity/lib/{background,runtime}.js`) adds 1,068 B (463,496 B -> 464,564 B, measured with Go 1.27.1).
+	// Keeping parked supervision intact across idle /compact and tracking delivery PRs through plain Worker replies
+	// (#26376, merge b0a04c81d7, closes #26344) extends the Antigravity session-row/report path in
+	// `antigravity/lib/runtime.js` with the standalone-compaction maintenance state and verified delivery-link
+	// fields (+6/-2 net lines; its compact.test.js change is a test file and is not packed). Measured in clean
+	// detached worktrees with Go 1.27.1: the #26376 parent 5653597612 is exactly 464,564 B (PASS), the #26376
+	// merge b0a04c81d7 is 464,643 B (over 464,564), and current main ecdaa48ac4 reproduces 464,643 B; the budget
+	// test file itself is unchanged in the interval and no other integrations/ packed file changed. Raise by the
+	// measured 79 B rather than weakening the gate (issue #26412).
+	const budget = 464_643
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
