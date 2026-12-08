@@ -32,7 +32,6 @@ import { sameManager, useShownManager } from "../lib/manager-choice";
 import type { Session } from "../lib/types";
 import { Collapse, cx, EASE, Menu } from "../ui/atoms";
 import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
-import { Tabs } from "../ui/Tabs";
 import { Icon } from "../ui/icons";
 import { ListLoading } from "../ui/ListError";
 import { StateTally } from "../ui/StatusMark";
@@ -54,6 +53,7 @@ import { useAgentListFilters } from "../lib/agent-list-filters";
 import { indexDerivedByConversation } from "../lib/conversation-derived";
 import { NoComputers, useAddComputer } from "./machines/AddComputerEntry";
 import { SectionAdd } from "./SectionAdd";
+import { SidebarFilterSegments } from "./SidebarFilterSegments";
 import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, type RowMenuFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
@@ -605,16 +605,16 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
 
             {chats && primaryTab === "chats" && (
               <div data-sidebar-chats-panel className="flex flex-col gap-1.5">
-                <Tabs
+                <SidebarFilterSegments
                   label={t("sidebar.camp_chats")}
                   value={effectiveChatSubTab}
                   onChange={setChatSubTab}
                   data-chat-sub-tabs
                   className="px-1"
-                  items={[
-                    { id: "mine", label: t("sidebar.chat_tab_mine") },
-                    ...(continuations.length > 0 ? [{ id: "continuations" as const, label: t("sidebar.chat_tab_continuations"), count: continuations.length }] : []),
-                    ...(tasks.length > 0 ? [{ id: "tasks" as const, label: t("sidebar.chat_tab_tasks"), count: tasks.length }] : []),
+                  options={[
+                    { id: "mine", label: t("sidebar.chat_tab_mine"), attrs: { "data-chat-sub-tab": "mine" } },
+                    ...(continuations.length > 0 ? [{ id: "continuations" as const, label: t("sidebar.chat_tab_continuations"), count: continuations.length, attrs: { "data-chat-sub-tab": "continuations" } }] : []),
+                    ...(tasks.length > 0 ? [{ id: "tasks" as const, label: t("sidebar.chat_tab_tasks"), count: tasks.length, attrs: { "data-chat-sub-tab": "tasks" } }] : []),
                   ]}
                 />
 

@@ -116,7 +116,7 @@ describe("DerivedChatsPopover", () => {
     expect(dialog()?.textContent).toContain("查看关联待办");
 
     const tabs = dialog()?.querySelector<HTMLElement>("[data-derived-filter-tabs]");
-    expect(tabs?.querySelector<HTMLElement>('[role="tablist"]')?.className).toContain("overflow-x-auto");
+    expect(tabs?.className).toContain("overflow-x-auto");
     expect(tabs?.className).toContain("min-w-0");
   });
 
@@ -127,7 +127,7 @@ describe("DerivedChatsPopover", () => {
 
     await render(histConv);
 
-    expect(dialog()?.querySelector('[data-derived-filter-tabs] [data-tab="active"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(dialog()?.querySelector('[data-derived-tab="active"]')?.getAttribute("aria-checked")).toBe("true");
     expect(dialog()?.textContent).toContain("暂无运行中的派生工作");
     expect(api).not.toHaveBeenCalled();
 
@@ -136,7 +136,7 @@ describe("DerivedChatsPopover", () => {
     await act(async () => {
       showAll?.click();
     });
-    expect(dialog()?.querySelector('[data-derived-filter-tabs] [data-tab="all"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(dialog()?.querySelector('[data-derived-tab="all"]')?.getAttribute("aria-checked")).toBe("true");
     expect(dialog()?.textContent).toContain("Archived worker");
     expect(dialog()?.textContent).toContain("Archived to-do");
 
@@ -165,7 +165,7 @@ describe("DerivedChatsPopover", () => {
     await render(next);
 
     expect(api.mock.calls.map(([path]) => path)).toEqual([olderPage, olderPage, "/todos?limit=50&cursor=closed-2&fields=list"]);
-    expect(dialog()?.querySelector('[data-derived-filter-tabs] [data-tab="active"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(dialog()?.querySelector('[data-derived-tab="active"]')?.getAttribute("aria-checked")).toBe("true");
     expect(dialog()?.querySelector('[role="alert"]')).toBeNull();
     await act(async () => dialog()?.querySelector<HTMLButtonElement>("[data-derived-show-all]")?.click());
     expect(dialog()?.textContent).toContain("Archived to-do");
@@ -214,7 +214,7 @@ describe("DerivedChatsPopover", () => {
 
     await render(conv);
     expect(api).not.toHaveBeenCalled();
-    await act(async () => dialog()?.querySelector<HTMLButtonElement>('[data-derived-filter-tabs] [data-tab="all"]')?.click());
+    await act(async () => dialog()?.querySelector<HTMLButtonElement>('[data-derived-tab="all"]')?.click());
     expect(dialog()?.textContent).toContain("Current to-do");
     await act(async () => historyButton()?.click());
 

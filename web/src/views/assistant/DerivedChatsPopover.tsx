@@ -23,7 +23,7 @@ import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { useChildSessions } from "../../lib/use-child-sessions";
 import { cx } from "../../ui/atoms";
-import { Tabs } from "../../ui/Tabs";
+import { SidebarFilterSegments } from "../SidebarFilterSegments";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 
@@ -367,16 +367,16 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
         </label>
       </div>
       {hasDerived && (
-        <Tabs
+        <SidebarFilterSegments
           label={t("assistant-history.derived_popover_title")}
           value={filter}
           onChange={(f) => { setFilter(f); setAt(0); }}
           data-derived-filter-tabs
           className="px-3"
-          items={[
-            { id: "active", label: t("assistant-history.derived_filter_active"), count: derivedActiveCount, leading: <StatusMark state="working" size="sm" /> },
-            ...(showTodosSection ? [{ id: "todos" as const, label: t("assistant-history.derived_filter_todos"), count: derivedTodos.length }] : []),
-            { id: "all", label: t("assistant-history.derived_filter_all"), count: summaryCount },
+          options={[
+            { id: "active", label: t("assistant-history.derived_filter_active"), count: derivedActiveCount, leading: <StatusMark state="working" size="sm" />, attrs: { "data-derived-tab": "active" } },
+            ...(showTodosSection ? [{ id: "todos" as const, label: t("assistant-history.derived_filter_todos"), count: derivedTodos.length, attrs: { "data-derived-tab": "todos" } }] : []),
+            { id: "all", label: t("assistant-history.derived_filter_all"), count: summaryCount, attrs: { "data-derived-tab": "all" } },
           ]}
         />
       )}

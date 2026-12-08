@@ -5,7 +5,7 @@ import { href, navigate, type Route } from "../../lib/router";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
-import { Tabs } from "../../ui/Tabs";
+import { SidebarFilterSegments } from "../SidebarFilterSegments";
 import { GROUP_FILL } from "../SidebarParts";
 
 interface DispatchedTasksPanelProps {
@@ -39,20 +39,23 @@ export const DispatchedTasksPanel = memo(function DispatchedTasksPanel({
 
   return (
     <div data-dispatched-panel className="mt-1.5 flex flex-col gap-1.5">
-      <Tabs
-        label={t("sidebar.camp_dispatched")}
-        value={bucket}
-        onChange={setBucket}
-        data-task-status-tabs
-        className="px-1"
-        end={trailing}
-        items={tabs.map((tab) => ({
-          id: tab.key,
-          label: tab.label,
-          count: tab.count,
-          leading: tab.key === "active" ? <StatusMark state={model.active.some((i) => i.needs > 0) ? "needs_you" : "working"} size="sm" /> : undefined,
-        }))}
-      />
+      <div className="flex min-w-0 items-center gap-1 px-1">
+        <SidebarFilterSegments
+          label={t("sidebar.camp_dispatched")}
+          value={bucket}
+          onChange={setBucket}
+          data-task-status-tabs
+          className="min-w-0 flex-1"
+          options={tabs.map((tab) => ({
+            id: tab.key,
+            label: tab.label,
+            count: tab.count,
+            attrs: { "data-task-status-tab": tab.key },
+            leading: tab.key === "active" ? <StatusMark state={model.active.some((i) => i.needs > 0) ? "needs_you" : "working"} size="sm" /> : undefined,
+          }))}
+        />
+        {trailing}
+      </div>
 
       {shown.length > 0 ? (
         <div className={GROUP_FILL}>
