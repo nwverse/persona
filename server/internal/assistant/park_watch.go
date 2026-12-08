@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -128,6 +129,9 @@ type parkWatchAsk struct {
 func parkWatchAutoApproveOn(v Settings) bool {
 	return v.ParkWatchAutoApprove != nil && *v.ParkWatchAutoApprove
 }
+
+// parkWatchAutoApproveKey is the settings catalog key used by the log messages below.
+const parkWatchAutoApproveKey = settings.ParkWatchAutoApproveKey
 
 // parkWatchAllowedBySetting applies the independent opt-in switch to both low and high risk, never to forbidden or an
 // unknown risk. Callers reclassify immediately before this so a revoked operator allowlist cannot survive a restart.
