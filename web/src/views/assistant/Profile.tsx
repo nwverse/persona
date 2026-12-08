@@ -105,12 +105,12 @@ export function Profile({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               onClick={() => navigate({ name: "review-center" })}
               className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-hover"
             >
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-3">
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-field text-ink-3">
                 <Icon name="read" size={14} />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px] font-medium text-ink">{t("review-sharing.nav_title")}</span>
-                <span className="block truncate text-[11.5px] text-ink-3">{t("review-sharing.assistant_entry_desc")}</span>
+                <span className="block text-meta font-medium text-ink">{t("review-sharing.nav_title")}</span>
+                <span className="block truncate text-submeta text-ink-3">{t("review-sharing.assistant_entry_desc")}</span>
               </span>
               {reviewsUnread > 0 && (
                 <Pill tone="accent">{t("review-sharing.unread_comments", { count: reviewsUnread })}</Pill>
@@ -128,7 +128,7 @@ export function Profile({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           <Group title={t("assistant-profile.access")} footer={t("assistant-profile.access_footer")}>
             {reach.map((r) => (
               <div key={r.text} className="flex items-center gap-3 px-4 py-2.5">
-                <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-3">
+                <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-field text-ink-3">
                   <Icon name={r.icon} size={14} />
                 </span>
                 <span className="min-w-0 flex-1 text-[13px] leading-snug text-ink">{r.text}</span>

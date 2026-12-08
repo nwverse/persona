@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -206,6 +208,9 @@ type Settings struct {
 	// ConversationTagFilters is the user's exact filter-entry order above the conversation list (#12018). Nil keeps
 	// the automatic all-in-use-tag row; a non-nil empty list is a deliberately customized empty row.
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
+	// ConversationGroups are the sidebar's groups of chats in their order, each a tag and its color (#25940). Nil is
+	// never set, and the filter entries stand in (convtags.Groups); an empty list is no group.
+	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
 	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
@@ -266,6 +271,8 @@ type Settings struct {
 	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
 	// one-step rollback. Read on every assembly, so a change applies from the next message.
 	MemoryEntityNonMain *bool `json:"memory_entity_non_main,omitempty"`
+	// MemoryApplicability enables H2 triple checks and the id-only delivery journal; nil/false is the unchanged default.
+	MemoryApplicability *bool `json:"memory_applicability,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
 	// MeetingAttendanceDefault: the role a meeting recording pre-selects on the phone (off, listener, participant;
@@ -753,6 +760,7 @@ func (s *Service) settings(ctx context.Context) Settings {
 
 func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	def := s.hello(ctx).Assistant
+	v.ConversationGroups = convtags.Groups(v.ConversationGroups, v.ConversationTagFilters)
 	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
 		v.MachineID = def.MachineID
 	}
@@ -1194,10 +1202,11 @@ func stateDirOn(home, dataDir, name string) string {
 
 type assistantView struct {
 	assistantwire.TodoReadMetadata
-	MachineHandoffs         bool                   `json:"machine_handoffs,omitempty"`
-	WorkspaceNamingVersion  string                 `json:"workspace_naming_version"`
-	EffectiveWorkspaceRules workspacenaming.Rules  `json:"effective_workspace_rules"`
-	SystemDefaults          *workspacenaming.Rules `json:"system_defaults,omitempty"`
+	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
+	WorkspaceNamingVersion    string                  `json:"workspace_naming_version"`
+	EffectiveWorkspaceRules   workspacenaming.Rules   `json:"effective_workspace_rules"`
+	WorkspaceCleanupRetention taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
+	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                    string             `json:"manager"`
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
@@ -1276,6 +1285,8 @@ type assistantView struct {
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
 	// owner's direction leaders, space/track and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
+	// MemoryApplicability is in effect (default false): H2 triple checks and id-only delivery journaling.
+	MemoryApplicability bool `json:"memory_applicability"`
 	// MeetingAttendanceDefault is in effect (off until changed).
 	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
 	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
@@ -1399,6 +1410,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
+		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
@@ -1427,6 +1439,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
+		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
@@ -1580,7 +1593,7 @@ func (s *Service) profileRoutes() {
 			out.Conversations = filterConversationsByTopics(out.Conversations, topicsFilter)
 		}
 		if tag := strings.TrimSpace(r.URL.Query().Get("tag")); tag != "" {
-			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !hasTag(c, tag) })
+			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !convtags.HasTag(c, tag) })
 		}
 		if isExt {
 			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask

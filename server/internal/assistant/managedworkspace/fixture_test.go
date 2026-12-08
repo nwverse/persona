@@ -35,8 +35,8 @@ func (h workspaceTestHost) TaskRepositories(ctx context.Context, id string, _ bo
 func (h workspaceTestHost) RepositoryCatalog(context.Context) (repositorywire.Catalog, error) {
 	return repositorywire.Catalog{}, nil // all fixture repositories are already bound
 }
-func (h workspaceTestHost) PrepareEnabledMirrors(context.Context, *taskworkspace.Record) []string {
-	return nil
+func (h workspaceTestHost) PrepareWithMirrors(ctx context.Context, req taskworkspace.Request, _ bool, prepare func(context.Context, taskworkspace.Request) (taskworkspace.Record, error)) (taskworkspace.Record, error) {
+	return prepare(ctx, req)
 }
 func (h workspaceTestHost) TaskStartOnWay(string) bool { return false }
 
@@ -58,13 +58,13 @@ func workspaceFixture(t *testing.T, call platformtest.CallFunc) (Component, *rep
 	}
 	base := platformtest.NewBase(t)
 	base.SetStore(store)
-	base.SetDevices(assistantwire.Device{ID: "box"})
+	base.SetDevices(assistantwire.Device{ID: "box", Reachable: true})
 	base.HandleCalls(func(ctx context.Context, machine, method string, params any) (any, error) {
 		switch method {
 		case "workspace.naming.resolve":
 			return workspacenaming.Resolve(params.(workspacenaming.Source), workspacenaming.NodeContext{Home: "/home/example"}), nil
 		case taskworkspace.MethodPrefix + "capabilities":
-			return taskworkspace.Capabilities{Capability: taskworkspace.Capability, Start: true, EmptyRepositories: true}, nil
+			return taskworkspace.Capabilities{Capability: taskworkspace.Capability, Start: true, EmptyRepositories: true, SafeReclaim: true}, nil
 		default:
 			return call(ctx, machine, method, params)
 		}
