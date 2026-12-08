@@ -49,7 +49,7 @@ describe("the Agent session's state words (cindy's, #5312)", () => {
     expect(agent(tool("Agent"))).toBe("Agent 运行中…");
     expect(agent(tool("Bash"))).toBe("Bash 运行中…");
     expect(agent(tool("mcp__github__create_issue"))).toBe("GitHub · Create issue 运行中…");
-    expect(agent({ kind: "after" })).toBe("正在工作…");
+    expect(agent({ kind: "after" })).toBe("进行中");
   });
 
   it("takes the status line's thinking and compacting over the steps, compacting with its own mark", () => {
@@ -104,9 +104,11 @@ describe("RunningStatusView", () => {
     expect(at(3600)).toMatch(/data-running-elapsed[^>]*>1 小时 0 分</);
   });
 
-  it("keeps its time while the chat's live work line ticks (cindy shows both; #3534's rule is gone)", () => {
-    const html = render({ live: { verb: "Frosting", elapsed_s: 975 }, working: true, clock: false });
-    expect(html).toMatch(/data-running-elapsed[^>]*>16 分 15 秒</);
+  it("yields the foreground clock to the live work line", () => {
+    const html = render({ live: { verb: "Frosting", elapsed_s: 975 }, working: true, clock: false, onStop: () => {} });
+    expect(html).not.toContain("data-running-elapsed");
+    expect(html).not.toContain("data-status-card");
+    expect(html).toContain("中断");
   });
 
   it("in the Persona conversation: plain words and the time only, no tokens or speed", () => {

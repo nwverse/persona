@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -27,6 +29,11 @@ func TestDoneAgentFollowupWithoutSemanticMatch(t *testing.T) {
 				var distinct []TaskDistinctFrom
 				if match == "declared conflict" || match == "matched done Agent" {
 					title = "Add the next chart comparison"
+				}
+				if match == "declared conflict" {
+					f.mu.Lock()
+					f.dispatchMatch = `{"candidate":1,"proposed_evidence":"chart comparison","existing_evidence":"chart comparison"}`
+					f.mu.Unlock()
 				}
 
 				distinct = []TaskDistinctFrom{{TodoID: todo.ID, Reason: "Already deployed and awaiting acceptance; this is a new requirement"}}

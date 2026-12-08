@@ -414,13 +414,12 @@ private struct WaitingBadge: View {
     }
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if AppStyle.current.usesBeautifulUI, let text = CountBadge.text(waiting) {
+        if AppStyle.current.usesBeautifulUI, let waiting = model.agentsWaiting, let text = CountBadge.text(waiting) {
             BUIPill(text, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint))
                 .offset(offset)
                 .allowsHitTesting(false)
                 .accessibilityLabel(StateName.count(.needsYou, waiting))
-        } else if waiting > 0 {
+        } else if let waiting = model.agentsWaiting, waiting > 0 {
             CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
                 .offset(offset)
                 .allowsHitTesting(false)
@@ -577,7 +576,7 @@ private struct TabBarLens: View {
 }
 
 /// The persona's face on the chosen Assistant item of iPhone Duo's tab bar (#9837): still, a `Size.well` circle.
-private struct TabBarPersonaFace: View {
+struct TabBarPersonaFace: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -595,22 +594,22 @@ private struct TabBarPersonaFace: View {
     }
 }
 
-/// A page's count on iPhone Duo's tab bar (#4231): white on red on the rim of its symbol's well, at the top trailing
+/// A page's count on a tab bar (#4231, and the phone's `ShellTabBar`, #24480): white on red on the rim of its symbol's well, at the top trailing
 /// corner, as the system's tab bar badges its items (the iPad's too). The tabs' numbers: what waits on the user among the
 /// Agents (`agentsWaiting`) and in Persona's own conversations (`TabBadges.assistant`); Messages has none, as its tab had
 /// none. Its own view, as `WaitingBadge`: only it is drawn again when the count changes. `shell-agents-count`,
 /// `shell-assistant-count` for the UI tests.
-private struct TabBarBadge: View {
+struct TabBarBadge: View {
     @Environment(AppModel.self) private var model
     let tab: AppTab
 
     var body: some View {
-        let waiting = switch tab {
+        let waiting: Int? = switch tab {
         case .chats: model.agentsWaiting
         case .assistant: model.badges.assistant
-        default: 0
+        default: nil
         }
-        if waiting > 0 {
+        if let waiting, waiting > 0 {
             TabBarCount(count: waiting, label: StateName.count(.needsYou, waiting))
                 .tabBarBadgeSpot()
                 .allowsHitTesting(false)
@@ -726,6 +725,24 @@ private struct ButtonSegmentAccess: ViewModifier {
 
 /// A round glass button of the shell's top bar (New Chat, New Session): the same size as the system toolbar's, so the Assistant
 /// page's floating bar and the Agents page's navigation bar line up.
+/// The round glass of `ShellCircleButton` around a symbol, for a control that is not a button: the Agents page's ⋯,
+/// which is a menu (#24480). The caller gives it the menu's accessible name.
+struct ShellCircleLabel: View {
+    var symbol: String
+    @Environment(\.buiTheme) private var theme
+
+    var body: some View {
+        ThemedIcon(symbol)
+            .font(Theme.Font.heading)
+            .fontWeight(.medium)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
+            .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+            .contentShape(.circle)
+            .modifier(CircleSurface())
+    }
+}
+
 struct ShellCircleButton: View {
     var symbol: String
     var label: String

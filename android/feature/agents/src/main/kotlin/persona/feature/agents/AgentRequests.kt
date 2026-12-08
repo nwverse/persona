@@ -18,6 +18,7 @@ import persona.core.contracts.*
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.answer.*
+import persona.feature.chat.AnswerDeliveryLine
 import persona.feature.chat.SecretRunActions
 import persona.feature.chat.SecretRunSummary
 import persona.feature.chat.SecretHandoffActions
@@ -39,7 +40,7 @@ internal fun RequestCard(
     approvable: Boolean = true,
 ) {
     val expired = request.expired(now)
-    val enabled = online && !readOnly && approvable && !expired && !RequestDeliveries.locks(delivery)
+    val enabled = online && !readOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     // A password card's password (#1581): only in this card, emptied once it expires or an answer's delivery is unknown.
     var password by rememberTransientSecret(request.id, clearWhen = expired || delivery == RequestDelivery.Unknown)
     val question = request.quickQuestion()
@@ -97,7 +98,10 @@ internal fun RequestCard(
                 blockedNote?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.cautionText) }
                 if (request.needsFieldValues && !request.isSecretRun && !request.isSecretHandoff && approvable && !readOnly) Text(stringResource(R.string.agents_request_fields_elsewhere),
                     style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-                delivery?.let { RequestDeliveryStatus(it) }
+                if (request.hasSenderOptions && !request.isSecretRun && !request.isSecretHandoff && approvable && !readOnly) Text(stringResource(R.string.agents_request_sender_elsewhere),
+                    style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it) }
+                AnswerDeliveryLine(request)
             }
         },
         actions = if (readOnly) null else ({
@@ -112,12 +116,17 @@ internal fun RequestCard(
                     canAllow = enabled && AnswerBuilder.build(request, AnswerAction.Allow).allowed,
                     canAlways = enabled && AnswerBuilder.build(request, AnswerAction.Always).allowed,
                     onDeny = { answer(AnswerAction.Deny) }, onAllow = { answer(AnswerAction.Allow) }, onAlways = { answer(AnswerAction.Always) })
+                else if (request.hasSenderOptions) DecisionButtons(
+                    // Cards with sender_options must open the full form to choose/confirm sender before allowing.
+                    primary = JAction(stringResource(R.string.agents_request_view), enabled = true, onClick = onOpen),
+                    secondary = JAction(stringResource(R.string.agents_request_deny), enabled = enabled, onClick = { answer(AnswerAction.Deny) }),
+                )
                 else DecisionButtons(
                     // A card with fields to fill in cannot be allowed here yet (#4987).
-                    primary = JAction(stringResource(R.string.agents_request_allow), enabled = enabled && !request.needsFieldValues, onClick = { answer(AnswerAction.Allow) }),
+                    primary = JAction(stringResource(R.string.agents_request_allow), enabled = enabled && !request.blocksQuickAllow, onClick = { answer(AnswerAction.Allow) }),
                     secondary = JAction(stringResource(R.string.agents_request_deny), enabled = enabled, onClick = { answer(AnswerAction.Deny) }),
                     more = if (request.offersAlways) listOf(JAction(request.alwaysActionLabel.text(),
-                        enabled = enabled && request.sessionId.isNotEmpty() && !request.needsFieldValues, onClick = { answer(AnswerAction.Always) })) else emptyList())
+                        enabled = enabled && request.sessionId.isNotEmpty() && !request.blocksQuickAllow, onClick = { answer(AnswerAction.Always) })) else emptyList())
                 // The full editor owns feedback, draft persistence and the plan-read gate.
                 "plan" -> DecisionButtons(JAction(stringResource(R.string.agents_request_review_plan), enabled = enabled, onClick = onOpen),
                     secondary = JAction(stringResource(R.string.agents_request_send_back), enabled = enabled, onClick = onOpen))
@@ -126,7 +135,7 @@ internal fun RequestCard(
             }
         }),
         quickActions = {
-            if (request.kind == "permission" && !readOnly && !request.needsFieldValues) {
+            if (request.kind == "permission" && !readOnly && !request.blocksQuickAllow) {
                 JButton(stringResource(R.string.agents_request_deny), { answer(AnswerAction.Deny) }, Modifier.weight(1f), kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = enabled)
                 JButton(stringResource(R.string.agents_request_allow), { answer(AnswerAction.Allow) }, Modifier.weight(1f), size = JButtonSize.Small, enabled = enabled)
             } else if (question != null && !readOnly) {
@@ -136,7 +145,7 @@ internal fun RequestCard(
                         kind = if (label.recommended) JButtonKind.Primary else JButtonKind.Secondary, size = JButtonSize.Small, enabled = enabled)
                 }
             } else JButton(stringResource(R.string.agents_request_view), onOpen, kind = JButtonKind.Secondary, size = JButtonSize.Small)
-            delivery?.let { RequestDeliveryStatus(it) }
+            if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it) }
         },
     )
 }
@@ -161,7 +170,8 @@ internal fun RequestsDialog(
                     JRow(request.cardTitle(agentResources()), subtitle = request.sessionTitle ?: stringResource(R.string.agents_request_session), leadingIcon = request.decisionKind.icon,
                         value = if (showHistory) stringResource(R.string.agents_request_handled) else countdown(request.expiresAt, now), onClick = { onOpen(request) })
                     names[request.machineId]?.let { Text(it, Modifier.padding(horizontal = 14.dp.dense, vertical = 4.dp.dense), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3) }
-                    delivery[request.id]?.let { RequestDeliveryStatus(it) }
+                    if (request.answerDeliveryState == null) delivery[request.id]?.let { RequestDeliveryStatus(it) }
+                    if (!showHistory) AnswerDeliveryLine(request)
                 }
             }
             if (shown.isEmpty()) item("empty") {
@@ -188,7 +198,7 @@ internal fun RequestDetail(
     val openForContext = stringResource(R.string.agents_request_open_for_context)
     val openForEdit = stringResource(R.string.agents_request_open_for_edit)
     JSheet(onDismiss, title = stringResource(if (readOnly) R.string.agents_request_history_title else R.string.agents_request_handle_title)) {
-        key(request) {
+        key(request.id, request.createdAt) {
             persona.feature.chat.ChatLinkHost(Modifier.weight(1f),
                 onContext = { feedback?.notice(openForContext) },
                 onEdit = { _, _ -> feedback?.notice(openForEdit) },
@@ -197,7 +207,7 @@ internal fun RequestDetail(
                     val headline = if (request.isCommandInputPermission) request.cardTitle(agentResources()) else request.headline.text()
                     JRow(headline, subtitle = request.sessionTitle, leadingIcon = request.decisionKind.icon)
                     // The editor below announces "Sending" itself; announcing it here too would say it twice.
-                    delivery?.let { RequestDeliveryStatus(it, live = false) }
+                    if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it, live = false) }
                     if (!online && !readOnly) Text(stringResource(R.string.agents_request_offline), style = PersonaTheme.type.caption, color = PersonaTheme.palette.cautionText)
                     Box(Modifier.weight(1f)) {
                         persona.feature.chat.RequestEditor(request, machine, busy = RequestDeliveries.locks(delivery), uncertain = delivery == RequestDelivery.Unknown,

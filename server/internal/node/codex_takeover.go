@@ -252,7 +252,7 @@ func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, runni
 			return nil
 		}
 		if src.path == "" {
-			t, ok := codexAppThreadOf(src)
+			t, ok := codexAppThreadOfIn(src, pass)
 			if !ok || t.Cwd == "" || n.codexAppHistoryPath(src, pass) == "" {
 				return nil
 			}
@@ -512,6 +512,12 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 	}
 	if current, err = n.takeoverWriters(src); err != nil || len(current) != 0 || n.codexWriterLockHeld(src) || desktopConflict() {
 		return nil, takeoverRefusal("writer_busy")
+	}
+	if err := n.restoreArchivedCodex(ctx, id); err != nil {
+		return nil, err
+	}
+	if moved := n.codexPath(id); moved != "" {
+		src.path = moved
 	}
 	if hostErr != nil {
 		// No terminal engine launcher is available: cold-activate directly on the shared app-server.

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -295,8 +299,7 @@ func TestDriftCheckContinueIsSilentAndReadOnlyOverHTTP(t *testing.T) {
 		t.Fatalf("action=continue must be silent with zero [Drift Check] injection, got:\n%s", sent)
 	}
 	if len(s.pendingQuestions()) != 0 || len(f.pushed()) != 0 || len(s.todoAsks(ctx)) != 0 {
-		t.Fatalf("drift check must never emit user cards/pushes: cards=%d pushes=%d asks=%d",
-			len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
+		t.Fatalf("drift check must never emit user cards/pushes: cards=%d pushes=%d asks=%d", len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
 	}
 }
 
@@ -340,8 +343,7 @@ func TestDriftCheckPivotInjectsQuietLeaderAdvisoryWithZeroUserCards(t *testing.T
 		}
 	}
 	if len(s.pendingQuestions()) != 0 || len(f.pushed()) != 0 || len(s.todoAsks(ctx)) != 0 {
-		t.Fatalf("pivot must never emit direct user cards/pushes: cards=%d pushes=%d asks=%d",
-			len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
+		t.Fatalf("pivot must never emit direct user cards/pushes: cards=%d pushes=%d asks=%d", len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
 	}
 }
 
@@ -422,8 +424,7 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 				}
 			}
 			if len(s.pendingQuestions()) != 0 || len(f.pushed()) != 0 || len(s.todoAsks(ctx)) != 0 {
-				t.Fatalf("%s: must never send direct user spam cards: cards=%d pushes=%d asks=%d",
-					tc.name, len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
+				t.Fatalf("%s: must never send direct user spam cards: cards=%d pushes=%d asks=%d", tc.name, len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
 			}
 		})
 	}
@@ -669,29 +670,29 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 		f.mu.Lock()
 		f.hello.Models = assistantwire.HubModels{}
 		f.mu.Unlock()
-		if err := s.saveModel(ctx, driftCheckPurpose, modelRecord{Binding: ModelBinding{Provider: "launcher.claude", Model: "sonnet"}}); err != nil {
+		if err := s.models().SaveModel(ctx, driftCheckPurpose, models.ModelRecord{Binding: ModelBinding{Provider: "launcher.claude", Model: "sonnet"}}); err != nil {
 			t.Fatalf("save launcher binding: %v", err)
 		}
 
 		// Force the circuit for this launcher key into open->probe-ready state.
-		key := purposeHealthKey{Purpose: driftCheckPurpose, Provider: "launcher.claude", Model: "sonnet"}
-		s.purposeHealth.mu.Lock()
-		if s.purposeHealth.entries == nil {
-			s.purposeHealth.entries = map[purposeHealthKey]*purposeHealthEntry{}
+		key := models.PurposeHealthKey{Purpose: driftCheckPurpose, Provider: "launcher.claude", Model: "sonnet"}
+		s.models().PurposeHealthState().Mu.Lock()
+		if s.models().PurposeHealthState().Entries == nil {
+			s.models().PurposeHealthState().Entries = map[models.PurposeHealthKey]*models.PurposeHealthEntry{}
 		}
-		s.purposeHealth.entries[key] = &purposeHealthEntry{
-			state:     assistantwire.PurposeCircuitOpen,
-			openUntil: time.Now().Add(-time.Minute), // expired cooldown -> acquire would grant half-open probe
+		s.models().PurposeHealthState().Entries[key] = &models.PurposeHealthEntry{
+			State:     assistantwire.PurposeCircuitOpen,
+			OpenUntil: time.Now().Add(-time.Minute), // expired cooldown -> acquire would grant half-open probe
 		}
-		s.purposeHealth.mu.Unlock()
+		s.models().PurposeHealthState().Mu.Unlock()
 
-		client, cfg, err := s.resolveDirectPurposeClient(ctx, driftCheckPurpose, driftCheckOperation)
+		client, cfg, err := s.models().ResolveDirectPurposeClient(ctx, driftCheckPurpose, driftCheckOperation)
 		if err != nil || client != nil || cfg.Configured() {
 			t.Fatalf("expected (nil, zero, nil) for CLI launcher binding, got client=%v cfg=%+v err=%v", client, cfg, err)
 		}
-		s.purposeHealth.mu.Lock()
-		probeInFlight := s.purposeHealth.entries[key].probing
-		s.purposeHealth.mu.Unlock()
+		s.models().PurposeHealthState().Mu.Lock()
+		probeInFlight := s.models().PurposeHealthState().Entries[key].Probing
+		s.models().PurposeHealthState().Mu.Unlock()
 		if probeInFlight {
 			t.Fatal("resolveDirectPurposeClient leaked a half-open probe for a CLI launcher binding")
 		}
@@ -722,7 +723,9 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 		var serverHits atomic.Int32
 		done := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			serverHits.Add(1)
+			if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "slow ") { // not a Persona node's port probe (GET /)
+				serverHits.Add(1)
+			}
 			select {
 			case <-r.Context().Done():
 			case <-done:
@@ -737,9 +740,9 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 		f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKey: "test-key", Model: "slow-model"}
 		f.mu.Unlock()
 
-		s.purposeHealth.windowSize = 4
-		s.purposeHealth.minSamples = 2
-		s.purposeHealth.cooldown = 15 * time.Minute
+		s.models().PurposeHealthState().WindowSize = 4
+		s.models().PurposeHealthState().MinSamples = 2
+		s.models().PurposeHealthState().Cooldown = 15 * time.Minute
 		// Per-call timeout is long (5s), while local digest budget expires quickly (200ms) -> context.Canceled!
 		s.driftChecks.timeout = 5 * time.Second
 		s.driftChecks.digestBudget = 200 * time.Millisecond
@@ -757,7 +760,7 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 			t.Fatalf("expected 3 HTTP calls cancelled by local budget, got %d", serverHits.Load())
 		}
 		// M4b must exempt local budget context.Canceled: 0 failures recorded, circuit NOT open!
-		snaps := s.purposeHealth.snapshots(driftCheckPurpose)
+		snaps := s.models().PurposeHealthState().Snapshots(driftCheckPurpose)
 		for _, snap := range snaps {
 			if snap.TotalFailures > 0 || snap.WindowFailures > 0 || snap.State == assistantwire.PurposeCircuitOpen {
 				t.Fatalf("local digest budget cancellation falsely tripped M4b purposeHealth: %+v", snap)
@@ -1354,7 +1357,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 		f.mu.Lock()
 		f.hello.Models = assistantwire.HubModels{}
 		f.mu.Unlock()
-		if err := s.saveModel(ctx, driftCheckPurpose, modelRecord{Binding: ModelBinding{Provider: "launcher.claude"}}); err != nil {
+		if err := s.models().SaveModel(ctx, driftCheckPurpose, models.ModelRecord{Binding: ModelBinding{Provider: "launcher.claude"}}); err != nil {
 			t.Fatalf("save launcher binding: %v", err)
 		}
 		if m, ok := s.resolveDriftCheckModel(ctx); ok || m != nil {
@@ -1745,9 +1748,9 @@ func TestDriftCheckIntegratesWithPurposeCircuitBreaker(t *testing.T) {
 	f.mu.Unlock()
 
 	// Configure a small window so the circuit breaker records genuine upstream 500 failures.
-	s.purposeHealth.windowSize = 4
-	s.purposeHealth.minSamples = 2
-	s.purposeHealth.cooldown = 15 * time.Minute
+	s.models().PurposeHealthState().WindowSize = 4
+	s.models().PurposeHealthState().MinSamples = 2
+	s.models().PurposeHealthState().Cooldown = 15 * time.Minute
 
 	curNow := now
 	s.driftCheckNow = func() time.Time { return curNow }
@@ -1763,7 +1766,7 @@ func TestDriftCheckIntegratesWithPurposeCircuitBreaker(t *testing.T) {
 		}
 	}
 
-	snaps := s.purposeHealth.snapshots(driftCheckPurpose)
+	snaps := s.models().PurposeHealthState().Snapshots(driftCheckPurpose)
 	if len(snaps) == 0 {
 		t.Fatal("expected drift check failures to be recorded in M4b purposeHealth")
 	}

@@ -199,7 +199,11 @@ func (u *updater) developmentRequestConfig() *update.DevelopmentConfig {
 func (u *updater) developmentLocked() bool { return u.settings.Source == "web-dev" }
 
 func (u *updater) adoptionUnresolved() bool {
-	_, err := os.Lstat(update.DevelopmentAdoptionPath(u.dir))
+	return adoptionUnresolved(u.dir)
+}
+
+func adoptionUnresolved(dir string) bool {
+	_, err := os.Lstat(update.DevelopmentAdoptionPath(dir))
 	return !errors.Is(err, os.ErrNotExist)
 }
 
@@ -483,10 +487,18 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 		// The first Web development build can also start from a hub with no release source.
 		releaseURL = officialReleaseUpdateURL
 	}
-	err := u.runDevelopment(ctx, operation, map[string]any{
+	input := map[string]any{
 		"candidate": r.Development, "version": r.Manifest.Version, "build": r.Manifest.Build,
 		"backup_id": r.Development.BackupID, "runtime": u.h.cfg.dir,
-		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": releaseURL}, &built, nil)
+		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": releaseURL}
+	if operation == "build" && runtime.GOOS == "darwin" {
+		target, err := u.target()
+		if err != nil {
+			return err
+		}
+		input["installed_hub_binary"] = target
+	}
+	err := u.runDevelopment(ctx, operation, input, &built, nil)
 	if err != nil {
 		return err
 	}

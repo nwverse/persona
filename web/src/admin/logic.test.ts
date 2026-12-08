@@ -12,9 +12,12 @@ import {
   canRemove,
   centerName,
   countdown,
+  deviceIneligibleReason,
+  deviceSharingState,
   groupDoctor,
   hubLabel,
   isLegacy,
+  isOrdinaryOwnerCredential,
   lines,
   linuxInstallCommand,
   machineStatus,
@@ -29,6 +32,7 @@ import {
   qrPath,
   REFUSED_TEXT,
   restartText,
+  rollbackTargetVersion,
   setupRequest,
   shellQuote,
   sortMeshHubs,
@@ -239,8 +243,8 @@ describe("computers", () => {
     expect(canRemove(machine({ kind: "service" }))).toBe(true);
     expect(canRemove(machine({ kind: "link", state: "pending_remove" }))).toBe(false);
   });
-  it("marks ssh and tailcat as legacy", () => {
-    expect(isLegacy(machine({ kind: "ssh" }))).toBe(true);
+  it("marks Tailcat as legacy", () => {
+    expect(isLegacy(machine({ kind: "ssh" }))).toBe(false);
     expect(isLegacy(machine({ kind: "tailcat" }))).toBe(true);
     expect(isLegacy(machine({ kind: "service" }))).toBe(false);
   });
@@ -409,6 +413,27 @@ describe("extensions", () => {
     expect(canRollBack({ ...base, source: "installed", previous_version: "1.0.0", origin: "remote:rpc=/s" })).toBe(false);
     expect(canRollBack({ ...base, source: "installed" })).toBe(false);
   });
+
+  it("follows the server rollback affordance, including the anchor-less built-in state (#21926)", () => {
+    const base = { id: "volc", name: "Volc", kind: "voice", status: "running", enabled: true, permissions: [] };
+    // Anchor-less built-in predecessor: the record has no previous_version, but the hub says
+    // rollback is available to the yielded built-in version. The button must show and name it.
+    const anchorless = { ...base, source: "installed", version: "1.0.0", rollback: { available: true, version: "2026.11.28", target: "builtin" } };
+    expect(canRollBack(anchorless)).toBe(true);
+    expect(rollbackTargetVersion(anchorless)).toBe("2026.11.28");
+    // A normal package-to-package rollback names the previous package version.
+    const previous = { ...base, source: "installed", version: "1.1.0", previous_version: "1.0.0", rollback: { available: true, version: "1.0.0", target: "previous" } };
+    expect(canRollBack(previous)).toBe(true);
+    expect(rollbackTargetVersion(previous)).toBe("1.0.0");
+    // The server can say no even when the legacy proxy would guess yes (e.g. a state the API refuses).
+    const refused = { ...base, source: "installed", previous_version: "1.0.0", rollback: { available: false } };
+    expect(canRollBack(refused)).toBe(false);
+    expect(rollbackTargetVersion(refused)).toBe("1.0.0"); // dialog target falls back to the record field
+    // Older hubs and fixtures without the object keep the previous_version proxy.
+    expect(canRollBack({ ...base, source: "installed", previous_version: "1.0.0" })).toBe(true);
+    expect(rollbackTargetVersion({ ...base, source: "installed", previous_version: "1.0.0" })).toBe("1.0.0");
+    expect(rollbackTargetVersion({ ...base, source: "installed" })).toBe("");
+  });
 });
 
 describe("setup code from the installer's admin URL", () => {
@@ -419,5 +444,43 @@ describe("setup code from the installer's admin URL", () => {
     expect(setupCodeFromHash("#setup=<script>")).toBe("");
     expect(withoutSetupCode("#setup=ABCD-EFGH")).toBe("");
     expect(withoutSetupCode("#x=1&setup=ABCD-EFGH")).toBe("#x=1");
+  });
+});
+
+describe("device sharing enrollment state", () => {
+  it("matches ordinary full-access credential rules", () => {
+    expect(isOrdinaryOwnerCredential("full", "phone")).toBe(true);
+    expect(isOrdinaryOwnerCredential("full", "web")).toBe(true);
+    expect(isOrdinaryOwnerCredential("full", "other")).toBe(true);
+    expect(isOrdinaryOwnerCredential("answer", "watch")).toBe(false);
+    expect(isOrdinaryOwnerCredential("link", "link")).toBe(false);
+    expect(isOrdinaryOwnerCredential("readonly", "readonly")).toBe(false);
+    for (const kind of ["link", "peer", "extension", "pair", "master", "manager"]) {
+      expect(isOrdinaryOwnerCredential("full", kind), kind).toBe(false);
+    }
+  });
+
+  it("derives enrolled, enrollable and ineligible states with server-first priority", () => {
+    const subjects = [{ owner_subject: "sub-1", label: "我", revision: 1 }];
+    expect(
+      deviceSharingState(
+        { id: "a", name: "Phone", kind: "phone", role: "full", sharing_owner: { owner_subject: "sub-1", binding_revision: 1, revoked: false, enrollable: false } },
+        subjects,
+      ),
+    ).toEqual({ kind: "enrolled", ownerSubject: "sub-1", ownerLabel: "我", revision: 1 });
+    expect(
+      deviceSharingState(
+        { id: "b", name: "Web", kind: "other", role: "full", sharing_owner: { owner_subject: null, binding_revision: 0, revoked: false, enrollable: true } },
+        subjects,
+      ),
+    ).toEqual({ kind: "enrollable", revision: 0 });
+    const otherAuthority = deviceSharingState(
+      { id: "c", name: "Old Phone", kind: "phone", role: "full", sharing_owner: { owner_subject: null, binding_revision: 0, revoked: false, enrollable: false, ineligible_reason: "other_authority" } },
+      subjects,
+    );
+    expect(otherAuthority.kind).toBe("ineligible");
+    if (otherAuthority.kind === "ineligible") expect(otherAuthority.reason).toBe("other_authority");
+    expect(deviceIneligibleReason({ role: "answer", kind: "watch" })).toBe("answer_only_credential");
+    expect(deviceIneligibleReason({ role: "link", kind: "link" })).toBe("link_credential");
   });
 });

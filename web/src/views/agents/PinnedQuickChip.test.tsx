@@ -10,7 +10,7 @@ import { sidebarScrollHeld } from "../../lib/sidebar-api";
 import type { Session } from "../../lib/types";
 
 const state = vi.hoisted(() => ({ sessions: [] as Session[], pins: { spaces: [], sessions: [] } as AgentPins, navigate: vi.fn() }));
-vi.mock("../../lib/sessions", () => ({ useAgentSessions: () => state.sessions }));
+vi.mock("../../lib/sessions", () => ({ useAgentSessions: () => state.sessions, useFullAgentSessions: vi.fn() }));
 vi.mock("../../lib/store", async (orig) => ({ ...(await orig<typeof import("../../lib/store")>()), useStore: (pick: (s: { pins: AgentPins }) => unknown) => pick({ pins: state.pins }) }));
 vi.mock("../../lib/router", async (orig) => ({ ...(await orig<typeof import("../../lib/router")>()), navigate: state.navigate }));
 const { default: PinnedQuickChip } = await import("./PinnedQuickChip");
@@ -68,6 +68,18 @@ describe("PinnedQuickChip", () => {
     expect(rows.map((r) => r.getAttribute("aria-current"))).toEqual([null, "page"]);
     expect(rows[1].className).toContain("bg-hover-2");
     history.replaceState(null, "", "/");
+  });
+
+  // #22669: the store's rows are the paged list's, newest first; a pinned Agent quiet for a while is not among them, so
+  // the block hands over the complete list, read first, and every pin is in the menu
+  it("lists a pin the paged rows lack from the complete list it is given", () => {
+    state.pins = { spaces: [], sessions: ["studio/old", "studio/b", "studio/a"] };
+    const complete = [agent("old", "Quiet since yesterday", { status: "offline", state: "idle" }), agent("a", "Fix the login page")];
+    act(() => root.render(<PinnedQuickChip sessions={complete} />));
+    expect(chip()!.getAttribute("aria-label")).toBe(`${t("sidebar.pinned_section")} 3`);
+    act(() => chip()!.click());
+    const rows = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')];
+    expect(rows.map((r) => r.textContent)).toEqual([expect.stringContaining("Quiet since yesterday"), expect.stringContaining("Write the release notes"), expect.stringContaining("Fix the login page")]);
   });
 
   it("has no attention dot when none needs you", () => {

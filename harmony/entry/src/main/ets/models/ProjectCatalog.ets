@@ -2,7 +2,9 @@ import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { SessionSpaceTab } from './SessionSpace';
 import { agentRepositoryPlace, AgentRepositoryPlace } from './AgentRepositoryPlace';
+import type { WorkingPeerOrder } from '../core/WorkingPeerOrder';
 import { herdrTabName } from '../core/SessionNaming';
+import { isCodexWaitingSession } from '../core/CodexWaiting';
 
 function leaf(path: string): string {
   const parts = path.replace(/\\/g, '/').split('/').filter((part: string) => !!part);
@@ -36,6 +38,7 @@ export class ProjectAgent {
   activity: number;
   runtime: string;
   markRuntime: string;
+  readonly sourceKind: string;
   model: string;
   preview: string;
   tab: string;
@@ -48,6 +51,7 @@ export class ProjectAgent {
   tabKey: string = '';
   tabTitle: string = '';
   readonly herdrTabName: string = '';
+  readonly isCodexWaiting: boolean = false;
   pane?: SessionSpaceTab;
   private searchText: string;
   private searchFolded: boolean = false;
@@ -75,8 +79,8 @@ export class ProjectAgent {
     this.activity = this.state === 'working' ? parsedTime(Wire.text(data,'state_since')) || this.updated : this.updated;
     const runtime = Wire.text(data,'agent_label') || Wire.text(data,'agent') || Wire.text(data,'agent_type') || Wire.text(data,'launcher');
     this.runtime = runtime === 'claude' ? 'Claude' : runtime === 'codex' ? 'Codex' : runtime;
-    const sourceKind = Wire.text(data,'source_kind');
-    this.markRuntime = sourceKind === 'codex_app_server' || sourceKind === 'codex_history' ? 'codex' : runtime.toLowerCase() || 'claude';
+    this.sourceKind = Wire.text(data,'source_kind');
+    this.markRuntime = this.sourceKind === 'codex_app_server' || this.sourceKind === 'codex_history' ? 'codex' : runtime.toLowerCase() || 'claude';
     this.model = Wire.text(data,'model');
     this.preview = (Wire.text(data,'last_text') || row.detail).trim();
     this.tab = Wire.text(data,'slot_name') || Wire.text(data,'space_name');
@@ -84,6 +88,7 @@ export class ProjectAgent {
     this.spaceId = Wire.text(data,'space_id'); this.spaceKind = Wire.text(data,'space_kind');
     this.archived = Wire.bool(data,'archived'); this.pending = Wire.number(data,'pending_interactions');
     this.herdrTabName = herdrTabName(data);
+    this.isCodexWaiting = isCodexWaitingSession(data, this.state);
     const todo = Wire.object(data,'todo');
     this.todoTitle = Wire.text(todo,'id') ? Wire.text(todo,'title') : '';
     const space = this.spaceId, slot = Wire.text(data,'slot_id');
@@ -456,7 +461,8 @@ export class ProjectCatalog {
 
   /** Rebuild from the Agents projection's actual unpinned rows; empty workspaces come only from the owning catalog. */
   agentDirectory(model: ClientModel, sessions: ResourceRow[], includeEmpty: boolean, query: string,
-    admits: (group:string,manager:string,machine:string) => boolean): PersonaProject[] {
+    admits: (group:string,manager:string,machine:string) => boolean, runningOrder?: WorkingPeerOrder,
+    workingPriority?: (row: ResourceRow) => number | undefined): PersonaProject[] {
     const rows: ResourceRow[] = [], pinned = new Set<string>();
     const known = new Set<string>(model.directoryMachines.map((row:ResourceRow) => JSON.stringify([row.group,row.manager,row.id])));
     if (model.scope() === this.ownerScope && this.projects.length) {
@@ -477,6 +483,18 @@ export class ProjectCatalog {
       return Wire.text(data,'space_kind') === 'paseo' && pinned.has(JSON.stringify([row.group,row.manager,row.machine,Wire.text(data,'workspace_id')]));
     });
     const projected = projectDirectory(rows,visible,model.directoryMachines);
+    if (runningOrder && workingPriority) {
+      for (const project of projected) {
+        for (const tree of project.trees) {
+          const ordered = runningOrder.arrange(tree.key, tree.agents, (agent: ProjectAgent): string => agent.row.key(),
+            (agent: ProjectAgent): number | undefined => workingPriority(agent.row));
+          if (ordered !== tree.agents) {
+            tree.agents = ordered;
+            tree.sessions = ordered.map((agent: ProjectAgent): ResourceRow => agent.row);
+          }
+        }
+      }
+    }
     const created = this.createdSelection, key = this.agentBrowser.selectedTree;
     return trimAgentProjects(projected,includeEmpty,query,created?.key === key && this.selectedWorktree(key) ? key : '');
   }

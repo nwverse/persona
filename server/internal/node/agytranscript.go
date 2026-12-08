@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -645,6 +645,43 @@ var (
 	agyWinDriveRe = lazyre.New(`^/([A-Za-z])(?::|%3[Aa])/(.+)$`)
 )
 
+func agyHexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// agyDecodeSafe decodes every valid %XX escape piecewise without failing open on unrelated invalid % sequences,
+// matching decodeSafe in integrations/antigravity/src/file-links.ts.
+func agyDecodeSafe(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := agyHexNibble(s[i+1]); ok1 {
+				if lo, ok2 := agyHexNibble(s[i+2]); ok2 {
+					out.WriteByte((hi << 4) | lo)
+					i += 3
+					continue
+				}
+			}
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
 func agyLocalFileURLToPath(dest string) string {
 	if len(dest) <= 8 || !strings.EqualFold(dest[:7], "file://") {
 		return ""
@@ -673,15 +710,17 @@ func agyLocalFileURLToPath(dest string) string {
 	default:
 		return ""
 	}
-	if p == "/" || strings.HasPrefix(p, "//") {
+	decoded := agyDecodeSafe(p)
+	if p == "/" || strings.HasPrefix(p, "//") || decoded == "/" || strings.HasPrefix(decoded, "//") {
 		return ""
 	}
-	decoded := p
-	if u, err := url.PathUnescape(p); err == nil {
-		decoded = u
+	for i := 0; i < len(decoded); i++ {
+		if decoded[i] < 0x20 || decoded[i] == 0x7f {
+			return ""
+		}
 	}
-	lower := strings.ToLower(decoded)
-	if lower == "/api/v1" || strings.HasPrefix(lower, "/api/v1/") {
+	norm := strings.ToLower(path.Clean(decoded))
+	if norm == "/api/v1" || strings.HasPrefix(norm, "/api/v1/") {
 		return ""
 	}
 	if m := agyWinDriveRe.FindStringSubmatch(p); m != nil {
@@ -1019,14 +1058,11 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 			}
 			it := add("0", "user", proto.KindToolResult, text)
 			it.ToolUseID, it.IsError = callID, step.Error != "" || step.Status == "ERROR"
-			for _, field := range step.TruncatedFields {
-				if field == "content" && step.Error == "" {
-					if history.outputs == nil {
-						history.outputs = make(map[string]int)
-					}
-					history.outputs[it.ID] = step.seq - 1
-					break
+			if step.Error == "" && (slices.Contains(step.TruncatedFields, "content") || transcript.IsAntigravityExternalOutputNotice(text)) {
+				if history.outputs == nil {
+					history.outputs = make(map[string]int)
 				}
+				history.outputs[it.ID] = step.seq - 1
 			}
 			addMedia("assistant", callID, "", nil)
 		case "ERROR_MESSAGE":
@@ -1207,44 +1243,69 @@ func agyToolInput(name string, raw json.RawMessage, truncated bool) (string, jso
 		preview, _ := agyNormalizeArgValue(args, true, false)
 		args = preview.(map[string]any)
 	}
-	first := func(keys ...string) any {
+	// Keep the arguments outside the alias mapping, including the model-authored toolSummary.
+	// The canonical keys and legacy description keep their existing precedence for older clients.
+	take := func(keys ...string) any {
+		var value any
 		for _, key := range keys {
-			if v := args[key]; v != nil {
-				return v
+			if value == nil {
+				value = args[key]
 			}
+			delete(args, key)
 		}
-		return ""
+		if value == nil {
+			return ""
+		}
+		return value
 	}
 	switch name {
 	case "run_command":
-		args = map[string]any{"command": first("CommandLine", "command"), "description": first("toolSummary", "Cwd")}
+		args["command"] = take("CommandLine", "command")
+		legacyDescription := args["Cwd"]
+		if args["Cwd"] != nil || args["cwd"] != nil {
+			args["cwd"] = take("Cwd", "cwd")
+		}
+		if summary := args["toolSummary"]; summary != nil {
+			args["description"] = summary
+		} else if legacyDescription != nil {
+			args["description"] = legacyDescription
+		} else if args["description"] == nil {
+			args["description"] = ""
+		}
 	case "view_file", "read_file":
-		args = map[string]any{"file_path": first("AbsolutePath", "Path", "file_path")}
+		args["file_path"] = take("AbsolutePath", "Path", "file_path")
 	case "write_to_file", "write_file":
-		args = map[string]any{"file_path": first("TargetFile", "Path", "file_path"), "content": first("CodeContent", "Content", "content")}
+		args["file_path"] = take("TargetFile", "Path", "file_path")
+		args["content"] = take("CodeContent", "Content", "content")
 	case "replace_file_content", "edit_file":
-		args = map[string]any{"file_path": first("TargetFile", "Path", "file_path"), "old_string": first("TargetContent", "Target", "old_string"),
-			"new_string": first("ReplacementContent", "Replacement", "new_string")}
+		args["file_path"] = take("TargetFile", "Path", "file_path")
+		args["old_string"] = take("TargetContent", "Target", "old_string")
+		args["new_string"] = take("ReplacementContent", "Replacement", "new_string")
 	case "grep_search":
-		args = map[string]any{"pattern": first("Query", "Pattern", "pattern"), "path": first("SearchPath", "Path", "path")}
+		args["pattern"] = take("Query", "Pattern", "pattern")
+		args["path"] = take("SearchPath", "Path", "path")
 	case "find_by_name":
-		args = map[string]any{"pattern": first("Pattern", "pattern"), "path": first("SearchDirectory", "Path", "path")}
+		args["pattern"] = take("Pattern", "pattern")
+		args["path"] = take("SearchDirectory", "Path", "path")
 	case "search_web":
-		args = map[string]any{"query": first("query", "Query")}
+		args["query"] = take("query", "Query")
 	case "read_url_content":
-		args = map[string]any{"url": first("Url", "url")}
+		args["url"] = take("Url", "url")
 	case "invoke_subagent":
 		description := args["toolSummary"]
+		if description == nil {
+			description = args["description"]
+		}
 		if description == nil {
 			description = "subagent"
 		}
 		// An absent Subagents field renders as an empty prompt. The companion JSON-encodes its empty fallback.
-		prompt := first("Subagents")
+		prompt := take("Subagents", "Prompt", "prompt")
 		if _, ok := prompt.(string); !ok {
 			encoded, _ := json.Marshal(prompt)
 			prompt = string(encoded)
 		}
-		args = map[string]any{"description": description, "prompt": prompt}
+		args["description"], args["prompt"] = description, prompt
 	}
 	encoded, _ := json.Marshal(args)
 	return appName, transcript.ClipToolInput(encoded)

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -29,7 +31,8 @@ func TestPrivatePermissionStaysAppOnlyAcrossAllSessions(t *testing.T) {
 		}
 		done := e.raise(ix)
 		waitFor(t, "private main permission shown on apps", func() bool {
-			return e.lastShown(ix.ID).ID == ix.ID
+			got, ok := e.shown(ix.ID)
+			return ok && got.ID == ix.ID
 		})
 		e.settle()
 
@@ -72,7 +75,8 @@ func TestPrivatePermissionStaysAppOnlyAcrossAllSessions(t *testing.T) {
 		}
 		done := e.raise(ix)
 		waitFor(t, "private unsupervised-todo permission shown", func() bool {
-			return e.lastShown(ix.ID).ID == ix.ID
+			got, ok := e.shown(ix.ID)
+			return ok && got.ID == ix.ID
 		})
 		e.settle()
 
@@ -107,7 +111,8 @@ func TestPrivatePermissionStaysAppOnlyAcrossAllSessions(t *testing.T) {
 		}
 		done := e.raise(ix)
 		waitFor(t, "private supervised permission shown", func() bool {
-			return e.lastShown(ix.ID).ID == ix.ID
+			got, ok := e.shown(ix.ID)
+			return ok && got.ID == ix.ID
 		})
 		e.settle()
 
@@ -170,7 +175,10 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 			CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 		}
 		done := e.raise(ix)
-		waitFor(t, "card routed to lead1", func() bool { return e.lastShown(ix.ID).Delegating })
+		waitFor(t, "card routed to lead1", func() bool {
+			got, ok := e.shown(ix.ID)
+			return ok && got.Delegating
+		})
 
 		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{
 			"todo_id":   e.todo.ID,
@@ -294,7 +302,10 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 			done <- r
 		}()
 		e.waitPendingID(ix.ID)
-		waitFor(t, "card routed to lead1", func() bool { return e.lastShown(ix.ID).Delegating })
+		waitFor(t, "card routed to lead1", func() bool {
+			got, ok := e.shown(ix.ID)
+			return ok && got.Delegating
+		})
 
 		e.s.fleet.mu.Lock()
 		p := e.s.fleet.interactions[ix.ID]
@@ -328,7 +339,8 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 		ix2.CreatedAt = now.Add(time.Second)
 		done2 := e.raise(ix2)
 		waitFor(t, "re-announced wake-fallback card shown", func() bool {
-			return e.lastShown(ix.ID).CreatedAt.Equal(ix2.CreatedAt)
+			got, ok := e.shown(ix.ID)
+			return ok && got.CreatedAt.Equal(ix2.CreatedAt)
 		})
 		e.settle()
 		if e.pushesOf(ix.ID) != 0 {
@@ -903,6 +915,80 @@ func TestInteractiveSideChatPermissionStaysInAppNoPush(t *testing.T) {
 	}
 }
 
+// Owner-started interactive turns in supervising conversations (such as Persona main chat) keep
+// non-six-class device_control approval cards immediately answerable in-app (Delegating=false,
+// 0 phone pushes, supervisor interaction_answer Allow refused), while unattended main-chat
+// device_control calls continue routing to the background supervisor.
+func TestInteractiveDeviceControlPermissionStaysInAppNoPush(t *testing.T) {
+	t.Run("owner_started_main_turn_computer_run_not_delegated", func(t *testing.T) {
+		e := selfSupervisionEnv(t, ownerInput())
+		now := time.Now().UTC()
+		ix := proto.Interaction{
+			ID: "ix_dc_owner_main", MachineID: "server", SessionID: "conv1",
+			Kind: proto.IxPermission, ToolName: "computer_run", SessionTitle: "Persona", Cwd: assistantHome,
+			Summary:   `Allow operating "com.microsoft.edgemac" on "Mac"?`,
+			ToolInput: json.RawMessage(`{"machine":"mac","script":"const app = await cua.getApp(\"com.microsoft.edgemac\"); await app.getAXState();"}`),
+			CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		}
+		done := e.raise(ix)
+		waitFor(t, "device_control card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
+		e.settle()
+
+		if shown := e.lastShown(ix.ID); shown.Delegating {
+			t.Fatalf("interactive owner-started device_control card should not be delegating: %+v", shown)
+		}
+		if hasRelayFrom(e.s, "bg1", cardDeviceControl, "interaction_id="+ix.ID) {
+			t.Fatal("interactive owner-started device_control card was relayed to bg1")
+		}
+		if n := e.pushesOf(ix.ID); n != 0 {
+			t.Fatalf("interactive owner-started device_control card pushed %d times, want 0", n)
+		}
+		if tally := todayLedgerTally(t, e.s); tally.ByKind[cardCatNone] != 0 || tally.Bugs[cardDeviceControl] != 0 {
+			t.Fatalf("interactive owner-started device_control card recorded category-0 bugs: %+v", tally.Bugs)
+		}
+		if _, err := runJSON(t, e.s, "bg1", "interaction_answer", map[string]any{
+			"machine": "server", "session_id": "conv1", "interaction_id": ix.ID, "allow": true, "reason": "try bg allow",
+		}); err == nil {
+			t.Fatal("bg1 was allowed to approve an owner-started interactive device_control card")
+		}
+
+		allow := true
+		if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		if got := answerOf(t, done); !got.UserAllowed() {
+			t.Fatalf("owner answer = %+v, want UserAllowed", got)
+		}
+	})
+
+	t.Run("unattended_main_turn_computer_run_still_routes_to_bg", func(t *testing.T) {
+		e := selfSupervisionEnv(t, supervisionInput())
+		now := time.Now().UTC()
+		ix := proto.Interaction{
+			ID: "ix_dc_bg_main", MachineID: "server", SessionID: "conv1",
+			Kind: proto.IxPermission, ToolName: "computer_run", SessionTitle: "Persona", Cwd: assistantHome,
+			Summary:   `Allow operating "Calculator" on "Mac"?`,
+			ToolInput: json.RawMessage(`{"machine":"mac","steps":[{"click":{"app":"Calculator","name":"7"}}]}`),
+			CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		}
+		done := e.raise(ix)
+		waitFor(t, "unattended main device_control relayed to bg1", func() bool {
+			return hasRelayFrom(e.s, "bg1", cardDeviceControl, "interaction_id="+ix.ID)
+		})
+		if shown := e.lastShown(ix.ID); !shown.Delegating {
+			t.Fatalf("unattended main device_control card should be delegating while bg1 holds it: %+v", shown)
+		}
+		if _, err := runJSON(t, e.s, "bg1", "interaction_answer", map[string]any{
+			"machine": "server", "session_id": "conv1", "interaction_id": ix.ID, "allow": true, "reason": "approved",
+		}); err != nil {
+			t.Fatalf("bg1 could not approve unattended main device_control card: %v", err)
+		}
+		if got := answerOf(t, done); got.Allow == nil || !*got.Allow || got.AnsweredBy != proto.AnsweredByAssistant {
+			t.Fatalf("bg1 answer = %+v, want assistant allow", got)
+		}
+	})
+}
+
 // Path 10 (#12645 / #20947): A non-six-class write permission in a non-main interactive Assistant
 // conversation with direct channel ask (larkModule().AskWanted) still posts the direct channel card
 // and stays immediately answerable in the app, with 0 phone pushes and 0 category-0 ledger bugs.
@@ -977,7 +1063,10 @@ func TestAgentCardsToOwnerRecordsSubscribedSourceAndKeepsSixClasses(t *testing.T
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}
 	heldDone := e.raise(heldPerm)
-	waitFor(t, "held permission routed to lead1", func() bool { return e.lastShown(heldPerm.ID).Delegating })
+	waitFor(t, "held permission routed to lead1", func() bool {
+		got, ok := e.shown(heldPerm.ID)
+		return ok && got.Delegating
+	})
 
 	cardsToOwner(t, e.s, true)
 	e.s.settingsChanged(context.Background())

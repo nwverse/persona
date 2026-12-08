@@ -33,6 +33,56 @@ const (
 // answer is checked (node): the revision covers what the window shows.
 const DialogLines = 40
 
+// DialogPaneLines reads the whole visible pane (more rows than a pane shows; a visible read is capped at 400): what
+// DialogRead picks a dialog's rows from (#23323).
+const DialogPaneLines = 400
+
+// DialogRead is the part of a whole visible pane (plain, as read) a dialog is read from: the bottom DialogLines rows,
+// which a dialog was always read from (whole false), unless they start inside a permission prompt's command (CommandCut) and the pane
+// shows the whole prompt above them. Then it is the pane from the prompt's top rule down (whole), so the prompt is read whole
+// and all of its command is in Rev (#23323: the start of a command above the bottom rows was neither shown nor
+// compared). That rule is the first one above the bottom rows, with no row of the conversation in between, and the rows
+// from it read as a whole command prompt (its title, the whole box) asking the same question with the same options.
+// Every other pane keeps the bottom rows, and with them its card and its revision: a prompt taller than the pane
+// (Claude Code clips it: "↑ 18 more lines"), whose top no read reaches, and every other dialog, of which rows above the
+// old read would let more of the conversation in (one with no rule over it: a rewind list, a model picker).
+func DialogRead(pane string) (read string, whole bool) {
+	starts := []int{0} // where each row of the pane begins
+	for i := 0; i < len(pane); i++ {
+		if pane[i] == '\n' && i+1 < len(pane) {
+			starts = append(starts, i+1)
+		}
+	}
+	bottom := max(0, len(starts)-DialogLines)
+	if bottom == 0 {
+		return pane, false
+	}
+	read = pane[starts[bottom]:]
+	cut := ParseDialog(read)
+	if cut == nil || !cut.CommandCut {
+		return read, false
+	}
+	for i := bottom - 1; i >= 0; i-- {
+		l := ""
+		if row := dialogLines(pane[starts[i]:starts[i+1]]); len(row) > 0 {
+			l = row[0]
+		}
+		if isHistory(l) {
+			return read, false
+		}
+		if !isRule(l) {
+			continue
+		}
+		d := ParseDialog(pane[starts[i]:])
+		if d == nil || d.CommandCut || d.Command == "" || d.Question != cut.Question ||
+			!slices.EqualFunc(d.Options, cut.Options, func(a, b Option) bool { return a.Key == b.Key && a.Label == b.Label }) {
+			return read, false
+		}
+		return pane[starts[i]:], true
+	}
+	return read, false
+}
+
 var numberedRE = lazyre.New(`^([ \t]*)(?:([❯›>])[ \t]*)?(?:(\[[ ✔✓xX]\])[ \t]*)?(\d)\.[ \t]+(\S.*)$`)
 
 // angleNumberedFooterRE is the Enter / Esc footer under an older numbered list drawn with an ASCII `>` cursor
@@ -409,6 +459,8 @@ func describe(d *Dialog, lines []string, first int) {
 			break
 		}
 	}
+	// No rule above the options: the dialog is taller than the read (or than the pane), which starts inside it.
+	cut := top == 0
 	var quoted, plain []string
 	var box command // the rows between the dashed rules around a command (╌╌╌)
 	above := -1     // how many plain rows were above that box (-1: no box)
@@ -418,6 +470,21 @@ func describe(d *Dialog, lines []string, first int) {
 		l := rows[i]
 		t := strings.TrimSpace(l)
 		if dashedRE.MatchString(t) {
+			if !box.open && above < 0 && cut && len(plain) == 0 && len(quoted) > 0 {
+				// The box's closing rule, its opening one (and the prompt's title) above the read: the │ rows over it
+				// are the command's last rows, what is asked. Taken for an opening rule, it made them the warning,
+				// which is not in Rev (another command ending in the same description and question passed for this
+				// one), and every row under it a command row: the countdown with them, which moved Rev every second
+				// (#23309). Not a Command: without the title it may be another box (a diff), and it is only the end of it.
+				above, d.CommandCut = 0, true
+				for _, row := range quoted {
+					if row != "" {
+						plain = append(plain, row)
+					}
+				}
+				quoted = nil
+				continue
+			}
 			if !box.open && above < 0 {
 				above = len(plain)
 			}
@@ -594,7 +661,7 @@ func displayWidth(s string) int {
 // refused.
 func hash(d *Dialog, asked, window string) {
 	h := sha256.New()
-	h.Write([]byte(squash(d.Header) + "\x00" + squash(asked)))
+	h.Write([]byte(squash(d.Header) + "\x00" + stoppedClocks(squash(asked))))
 	if window != "" {
 		h.Write([]byte("\x00" + window))
 	}
@@ -607,6 +674,19 @@ func hash(d *Dialog, asked, window string) {
 	}
 	d.Rev = hex.EncodeToString(h.Sum(nil))[:12]
 	legacyHash(d, window)
+}
+
+// countdownClockRE is the clock of Claude Code's countdown (deadlineRE) in what a dialog asks, white space squashed out:
+// "willautomaticallyblockthisrequestin1:58". Only a few letters may stand between the verb and "in", so a clock further on
+// in a command is not one.
+var countdownClockRE = lazyre.New(`(?i)(willautomatically(?:block|deny|allow|approve|accept|reject).{0,24}?in)\d+:\d{2}`)
+
+// stoppedClocks is asked (squashed) with the clock of every countdown in it stopped. describe keeps the countdown out of
+// what is asked; a row of it read as anything else (a layout describe does not know yet) would move Rev every second, and
+// every answer would be refused until the countdown answered for the user (#5265, #23309). Only the clock is left out:
+// the rest of the row is compared as before, and a dialog without a countdown hashes as it always has.
+func stoppedClocks(asked string) string {
+	return countdownClockRE.ReplaceAllString(asked, "${1}-:--")
 }
 
 // legacyHash sets LegacyRev: Rev as hubs and nodes before #5538 compute it, wrapped rows and all.

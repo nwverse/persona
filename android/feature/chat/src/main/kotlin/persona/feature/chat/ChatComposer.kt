@@ -106,6 +106,7 @@ fun ChatComposer(
      */
     blockedLabel: String? = null,
     onBlocked: () -> Unit = {},
+    keepToolbar: Boolean = false,
     useShellSurface: Boolean = false,
     /**
      * The model pill (#5055, Glass): at the right of the toolbar row, before the mic and Send, while the toolbar shows; it
@@ -514,8 +515,12 @@ fun ChatComposer(
     val fullToolbar = !homeAssistant || state.focused || hasContent
     // Expand once on focus, not when the first character arrives. ComposerFrame keeps the field in the same row across
     // this change, so moving the controls cannot dispose the field and cancel the tap or the IME.
-    val expanded = state.focused || hasContent
-    val composerPlaceholder = if (homeAssistant) stringResource(R.string.chat_composer_ask_persona, LocalPersonaName.current) else placeholder
+    val expanded = state.focused || hasContent || keepToolbar
+    val composerPlaceholder = if (homeAssistant && enabled && LocalAssistantChatPlaceholder.current.isNullOrBlank()) {
+        stringResource(R.string.chat_composer_ask_persona, LocalPersonaName.current)
+    } else {
+        placeholder
+    }
 
     // The composer's own width, for how much of the model pill fits (the web measures its composer card the same way).
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -542,19 +547,10 @@ fun ChatComposer(
                 leading?.invoke(this)
             }
         },
+        toolbarEnd = if (expanded && (enabled || keepToolbar) && modelPill != null) ({
+            ComposerModelPillSlot(composerDp, compactShell, content = modelPill)
+        }) else null,
         trailing = {
-            if (expanded && compactShell) {
-                if (enabled && modelPill != null) {
-                    // A model pill that cannot fit its touch target would overlap a neighbor.
-                    BoxWithConstraints(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                        when {
-                            maxWidth >= Tokens.Size.box80 -> modelPill(ModelPillWidth.AgentComposer)
-                            maxWidth >= Tokens.MinTouch.android -> modelPill(ModelPillWidth.Compact)
-                            else -> Unit
-                        }
-                    }
-                } else Spacer(Modifier.weight(1f))
-            } else if (expanded && enabled) modelPill?.invoke(ModelPillWidth.of(composerDp))
             // The mic stays (iOS ShellComposerBar): more can be dictated after what is typed. Send beside it once there is
             // something to send, else a stop while the agent works; nothing else while the box is empty. On Glass the button
             // changing grows and shrinks as iOS's does (ComposerActionSlot, #4210 T3).

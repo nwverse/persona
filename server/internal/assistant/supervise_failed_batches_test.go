@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -41,7 +43,11 @@ func newFailedBatchService(t *testing.T, st Store) (*Service, *fakeHub, map[stri
 			t.Fatal(err)
 		}
 		s.superviseTodo(context.Background(), todo.ID, item.supervisor, nil, 0)
-		todos[item.id] = todo
+		// Batch signals represent terminal failed starts, rather than still-open tasks.
+		if err := s.failTodo(context.Background(), todo.ID, "workspace was not created"); err != nil {
+			t.Fatal(err)
+		}
+		todos[item.id] = todoNow(s, todo.ID)
 	}
 	return s, f, todos
 }
@@ -95,6 +101,45 @@ func TestLeaderFailedStartGoesOnlyToThatLeader(t *testing.T) {
 	}
 }
 
+func TestFailedStartDrainsWhenAgySummaryLags(t *testing.T) {
+	for _, status := range []string{proto.StatusUnknown, proto.StatusIdle} {
+		t.Run(status, func(t *testing.T) {
+			s, f, todos := newFailedBatchService(t, nil)
+			ctx := t.Context()
+			for _, id := range []string{"todo_a", "todo_b"} {
+				if err := s.superviseTodo(ctx, id, "lead1", nil, 0, "plan"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			lead := proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusWorking,
+				Agent: "agy", SourceKind: proto.SourceRuntime, SourceInstanceID: proto.HostAgy,
+				Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}}
+			s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: lead.SessionID})
+			f.setSessions("server", main, lead)
+			s.ownerRoundsSeen([]proto.Session{lead})
+			now := time.Now()
+			s.deliverDigest(ctx, s.settings(ctx), lead.SessionID, []superviseSignal{
+				failedBatchSignal(s, todos["todo_a"], now), failedBatchSignal(s, todos["todo_b"], now),
+			}, "", now, time.Time{})
+			if n := s.queuedFor(lead.SessionID); n != 1 || f.sentTo(lead.SessionID) != 0 {
+				t.Fatalf("working leader: queue=%d sends=%d", n, f.sentTo(lead.SessionID))
+			}
+
+			lead.Status = status
+			f.setSessions("server", main, lead)
+			s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{main, lead}})
+			waitFor(t, "the failure digest to leave the leader's queue", func() bool {
+				return s.queuedFor(lead.SessionID) == 0
+			})
+			got := supervisionTo(f, lead.SessionID, sigFailed)
+			if len(got) != 1 || !strings.Contains(got[0], "todo_a") || !strings.Contains(got[0], "todo_b") || f.sentTo(main.SessionID) != 0 {
+				t.Fatalf("leader sends=%q, main sends=%d", got, f.sentTo(main.SessionID))
+			}
+		})
+	}
+}
+
 func TestMainFailedStartKeepsItsExistingRoute(t *testing.T) {
 	s, f := newQuietService(t)
 	f.known["lead1"] = true
@@ -118,8 +163,8 @@ func TestMainFailedStartKeepsItsExistingRoute(t *testing.T) {
 
 func TestFailedStartBatchesShareOneRoundAndRecoverAfterRestart(t *testing.T) {
 	st := &memStore{}
-	now := time.Now().UTC()
 	s, f, todos := newFailedBatchService(t, st)
+	now := time.Now().UTC()
 	ctx := context.Background()
 	first := failedBatchSignal(s, todos["todo_a"], now)
 	if !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{first}, "", now, time.Time{}) {
@@ -169,8 +214,8 @@ func TestFailedStartBatchesShareOneRoundAndRecoverAfterRestart(t *testing.T) {
 
 func TestFailedStartBatchesKeepDifferentKeysAndRetriesImmediate(t *testing.T) {
 	st := &memStore{}
-	now := time.Now().UTC()
 	s, f, todos := newFailedBatchService(t, st)
+	now := time.Now().UTC()
 	ctx := context.Background()
 	if !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}) {
 		t.Fatal("first delivery failed")
@@ -265,9 +310,7 @@ func TestLeaderCanRetryItsFailedStart(t *testing.T) {
 	if _, err := s.toolTaskRetry(ctx, "lead2", args); err == nil {
 		t.Fatal("another leader retried the task")
 	}
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	if out, err := s.toolTaskRetry(ctx, "lead1", args); err != nil {
 		t.Fatalf("the current leader could not retry: %v (%s)", err, out)
 	}
@@ -313,7 +356,7 @@ func TestFailedStartSettingsWordingKeepsWordBoundaries(t *testing.T) {
 
 func TestFailedStartBatchStoreFailureFailsOpen(t *testing.T) {
 	st := &memStore{}
-	st.failKey(failedStartBatchesKey, errors.New("synthetic batch store outage"))
+	st.FailKey(failedStartBatchesKey, errors.New("synthetic batch store outage"))
 	s, f, todos := newFailedBatchService(t, st)
 	now := time.Now().UTC()
 	ctx := context.Background()
@@ -683,6 +726,11 @@ func TestFailedStartBatchRecoveryAtServiceStartup(t *testing.T) {
 	s, f, todos := newFailedBatchService(t, st)
 	ctx, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
+	// The notification is old; its failure predates it and has not been retried.
+	failedAt := now.Add(-superviseDedupWindow - time.Minute)
+	s.todos.mu.Lock()
+	s.todos.todos["todo_b"].DoneAt = &failedAt
+	s.todos.mu.Unlock()
 	deferred := failedBatchSignal(s, todos["todo_b"], now.Add(-superviseDedupWindow))
 	deferred.Recipient = "lead1"
 	deferred.NotBefore = now.Add(-time.Second)
@@ -694,9 +742,6 @@ func TestFailedStartBatchRecoveryAtServiceStartup(t *testing.T) {
 		key: {Recipient: "lead1", Machine: deferred.Machine, Launcher: deferred.Launcher, Reason: deferred.Detail,
 			NotifiedAt: now.Add(-superviseDedupWindow), Due: now.Add(-time.Second), Deferred: map[string]superviseSignal{"todo_b": deferred}},
 	}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.failTodo(ctx, "todo_b", deferred.Detail); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -723,7 +768,7 @@ func TestRemediableFailedStartBatchesWithoutDelayingRetry(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, first := newManualLeaderFailureServiceOn(t, st)
 	ctx := context.Background()
-	reason := clip(oneLine(s.startFailureText(ctx, "box", keptRefusal(proto.CodeShellWaiting))), proto.CodedStartErrorMax)
+	reason := clip(oneLine(s.startFailureText(ctx, "box", "", keptRefusal(proto.CodeShellWaiting))), proto.CodedStartErrorMax)
 	if err := s.failTodo(ctx, first.ID, reason); err != nil {
 		t.Fatal(err)
 	}
@@ -750,9 +795,7 @@ func TestRemediableFailedStartBatchesWithoutDelayingRetry(t *testing.T) {
 	if got := len(supervisionTo(f, "lead1", sigFailed)); got != 1 {
 		t.Fatalf("the remediable notification bypassed its batch: %d rounds", got)
 	}
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	raw, _ := json.Marshal(map[string]any{"todo_id": second.ID, "reason": "the startup question is answered"})
 	res, err := s.runTool(ctx, "server", "lead1", "task_retry", raw)
 	if err != nil || !strings.Contains(res, "starting again") {
@@ -782,9 +825,7 @@ func TestFinalRetryTransitionIsNotRemedying(t *testing.T) {
 	todo, _ := remedyingTaskFrom(t, s, f, keptRefusal(proto.CodeShellWaiting), "conv1", "lead1", "plan_leader_final_retry")
 	waitFor(t, "the initial remediable notification", func() bool { return len(supervisionTo(f, "lead1", sigFailed)) == 1 })
 	s.superviseTimes.gather = time.Hour
-	f.mu.Lock()
-	f.failStart = errors.New("the kept tab closed before the agent started")
-	f.mu.Unlock()
+	f.setFailStart(errors.New("the kept tab closed before the agent started"))
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "try the kept tab once more"})
 	if _, err := s.runTool(context.Background(), "server", "lead1", "task_retry", raw); err != nil {
 		t.Fatal(err)

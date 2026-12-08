@@ -26,12 +26,17 @@ if [ "$lane" = all ] || [ "$lane" = build ]; then
   ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... ./internal/archguard/... || exit 1; done'
   ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_sdk_bundle.py'
   ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -count=1 -timeout=4m ./...'
-  # A feature added to Persona Core without changing Core (docs/extensions/core-only-features.md, #16244): the sample
-  # extension's own tests, then the document's steps on a persona_core_only hub with a disposable Postgres: absent,
-  # installed (flag, navigation entry, route, stored value), switched off (entry points gone, stored file unchanged),
-  # on again and uninstalled (entry points gone, data directory explicitly deleted).
-  ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && cd sdk/examples/quicknotes && go vet ./... && go test -count=1 -timeout=4m ./...'
+  # The sample extensions' own tests: gofmt over every sample, then go vet and go test in each sample module
+  # (quicknotes: a page/route/flag sample; reminders: scheduled jobs and a switchable alert category, #13402).
+  ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && for d in quicknotes reminders; do (cd "sdk/examples/$d" && go vet ./... && go test -count=1 -timeout=4m ./...) || exit 1; done'
+  # The Quick notes sample on a persona_core_only hub with a disposable Postgres: absent, installed (flag, navigation
+  # entry, route, stored value), switched off (entry points gone, stored file unchanged), on again and uninstalled.
   ci_run 'Core-only sample extension' 900 python3 scripts/ci/core-sample.py
+  # The Reminders sample's scheduled jobs and alert categories (#13402): the stretch job runs once per forced
+  # occurrence across a blue-green hub switch and a SIGKILL restart with no duplicate run, the durable check retries
+  # an interrupted mid-run occurrence at attempt 2 with the same run id, a switched-off category answers muted,
+  # uninstall deletes the schedule rows, and start delay / run time / alert handoff are measured into evidence.
+  ci_run 'Scheduled job sample' 900 python3 scripts/ci/schedule-sample.py
 fi
 if [ "$lane" = build ]; then exit 0; fi
 
@@ -121,7 +126,13 @@ if [ "$lane" = all ] || [ "$lane" = node ] || [ "$lane" = core-node ]; then
 fi
 for shard in node managers other; do
   shard_budget=600
-  if [ "$shard" = managers ]; then shard_budget=900; fi
+  # The managers shard carries the three largest partitioned packages (internal/assistant, internal/hub and
+  # internal/modules/voice) plus roughly 166 other packages. On a loaded 8-core gate runner its warm, listing and
+  # partition phases can pass the old 900s outer budget (the lane was killed by run.py --timeout 900 at about
+  # 903-917s, exit 124). 1800s is the portable/gate outer bound; the inner per-partition Go -timeout stays 10m and
+  # the hosted workflow's job-level 20-minute cap is unchanged. The warm phase itself compiles only the non-partitioned
+  # packages, so the giant packages are not compiled twice (scripts/ci/server-shards.py).
+  if [ "$shard" = managers ]; then shard_budget=1800; fi
   if [ "$lane" = all ] || [ "$lane" = "$shard" ]; then
     ci_run "Server $shard tests with Postgres" "$shard_budget" python3 scripts/ci/server-shards.py "$shard" --database-file "$fixture/database.json"
   fi

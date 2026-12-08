@@ -123,8 +123,8 @@ Truthfulness: time updates on every push (`AgentTime` lands with `show()` and is
   Sessions in the list may therefore have old `updatedAt` values: the only row displaying this, an idle space (`QuietSpaceRow`, `QuietSpaceCardHead`, `CompactQuietSpaceRow`),
   gets the latest from per-row times (`AgentsFeed.time`, accessing feed through the environment);
 - badges computed in the model: `AppModel.badges` (`TabBadges`: Persona and Agents counts) recounts when pending items, sessions, or mutes change, publishing only when the numbers change;
-  `RootView`, `MacRootView`, and the new shell's `WaitingBadge` read only these two numbers. `LiveUpdateTests.testTheAgentsBadgeIsTheHubs` checks that the badge matches the hub,
-  adds one within 2 s of a question, and subtracts one when answered.
+  `RootView`, `MacRootView`, and the new shell's `WaitingBadge` read only these two numbers. `LiveUpdateTests.testTheAgentsBadgeIsTheHubs`
+  checks the number of Agents the hub says need the user (#22027). A question for a working Agent adds one within 2 s. Answering it subtracts one.
 - `AgentListOrder` stays a separate sorter that the projection calls; it is not part of `AgentsFeed`.
   Retained shell tabs can also re-evaluate the body on selection or environment changes without a structural revision;
   the projection below (#1231) separates its lifetime from those body evaluations.
@@ -377,6 +377,9 @@ most of each frame: docs/lessons/ios.md「Animated jumps redraw every text they 
 - To a line (the edge navigator's line, a quote's message, a call): SwiftUI's animated `scrollTo(id:anchor: .center)`
   as before. Run on the list, a far one cost a longer frame than SwiftUI's own worst there, and one partly on screen
   moved where SwiftUI's did not (docs/lessons/ios.md「Animated jumps redraw every text they pass」).
+  Except the navigator's pick that only an older page just brought in (#25685): it is put there without animation,
+  looked for again 0.3 s later once the rows around it are laid out, then lit up, as a chat opening on its saved
+  place lands (docs/lessons/ios.md "A jump to a row an older page just brought in lands off it").
 - Offsets stay on whole pixels on the way; the last frame is the exact target. Reduce Motion: there at once.
 - `-showSwiftUIJumps YES` (DEBUG) keeps SwiftUI's animated scroll for these too, to measure against in one build
   (`-showJumpPerf`, `-showAutoScroll`'s sweep, which runs on the list by default; docs/operations/testing.md「Long Agent

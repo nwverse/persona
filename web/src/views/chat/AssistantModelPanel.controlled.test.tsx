@@ -534,7 +534,6 @@ describe("AssistantModelPanel with controlled props", () => {
     expect(mocks.conversationSwitchState).not.toHaveBeenCalled();
     expect(onLoadSwitchState).not.toHaveBeenCalled();
     expect(mocks.panelProps!.providers.find((p) => p.id === "hosted-claude")?.unavailable).toBe(t("chat-modelpanel.supervision_unavailable"));
-
     // Explicit startServiceTier bypasses useChosenManager even while typed falls back to useStore
     expect(mocks.useStore).toHaveBeenCalled();
     expect(mocks.useChosenManager).not.toHaveBeenCalled();
@@ -543,7 +542,103 @@ describe("AssistantModelPanel with controlled props", () => {
   });
 });
 
+describe("AssistantModelPanel supervised conversations and synthetic routes", () => {
+  const execCatalog: ExecutionCatalog = {
+    runtimes: [{ runtime: "claude" }, { runtime: "agy" }],
+    channels: [
+      { name: "native:claude", kind: "native", runtimes: ["claude"], models: [{ canonical: "opus", name: "Opus 5.5" }] },
+      { name: "gw", display_name: "Gateway", kind: "managed", runtimes: ["claude"], model_policy: { mode: "passthrough" }, models: [{ canonical: "sonnet", name: "Sonnet 5.5" }] },
+    ],
+    machines: [{ machine: "example-machine", online: true, known: true, runtimes: ["claude", "agy"], channels: ["native:claude", "gw"] }],
+    verdicts: [
+      { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, level: "allowed", tier: "native", recommended: true },
+    ],
+  };
+  const supervised = (session: Session) => {
+    mocks.getSession.mockReturnValue(session);
+    mocks.assistantLaunchers.mockReturnValue({ info: launchersInfo });
+    return mount({
+      chat: makeChat({ session }),
+      launchersInfo,
+      getModelList: controlledListOf,
+      setup: { provider: session.launcher || "claude", model: "opus", effort: "high", source: "own" },
+      canSwitch: true,
+      typed: false,
+      startServiceTier: false,
+      supervisionRequired: true,
+      quotas: {},
+      getLatestSession: () => session,
+      execution: execCatalog,
+    });
+  };
+
+  it("a supervised conversation offers claude/codex routes (the node attests them) and refuses every other runtime's route", async () => {
+    // The conversation runs on a hosted-claude launcher that does not attest the supervision policy: it is kept, the
+    // native claude launcher stays pickable, and of the synthetic routes only the claude-runtime one is offered.
+    const session = makeSession({ launcher: "hosted-claude", model: "opus" });
+    await supervised(session);
+    await flush();
+    const providers = mocks.panelProps!.providers;
+    expect(providers.find((p) => p.id === "hosted-claude")?.unavailable).toBeUndefined();
+    expect(providers.find((p) => p.id === "claude")?.unavailable).toBeUndefined(); // native claude attests the policy
+    // the passthrough `gw` route runs on the claude runtime: attests supervision, offered (not blanket-refused)
+    expect(providers.find((p) => p.id === "execution:gw:claude")?.unavailable).toBeUndefined();
+  });
+
+  it("a route of a runtime that cannot attest supervision (agy) stays off for a supervised conversation", async () => {
+    const exec: ExecutionCatalog = {
+      runtimes: [{ runtime: "claude" }, { runtime: "agy" }],
+      channels: [
+        { name: "native:claude", kind: "native", runtimes: ["claude"], models: [{ canonical: "opus", name: "Opus 5.5" }] },
+        { name: "gw", display_name: "Gateway", kind: "managed", runtimes: ["claude", "agy"], model_policy: { mode: "passthrough" }, models: [{ canonical: "sonnet", name: "Sonnet 5.5" }, { canonical: "gemini", name: "Gemini" }] },
+      ],
+      machines: [{ machine: "example-machine", online: true, known: true, runtimes: ["claude", "agy"], channels: ["native:claude", "gw"] }],
+      verdicts: [],
+    };
+    const session = makeSession({ launcher: "hosted-claude", model: "opus" });
+    mocks.getSession.mockReturnValue(session);
+    mocks.assistantLaunchers.mockReturnValue({ info: launchersInfo });
+    await mount({
+      chat: makeChat({ session }), launchersInfo, getModelList: controlledListOf,
+      setup: { provider: "hosted-claude", model: "opus", effort: "high", source: "own" },
+      canSwitch: true, typed: false, startServiceTier: false, supervisionRequired: true, quotas: {},
+      getLatestSession: () => session, execution: exec,
+    });
+    await flush();
+    const providers = mocks.panelProps!.providers;
+    expect(providers.find((p) => p.id === "execution:gw:agy")?.unavailable).toBe(t("chat-modelpanel.supervision_unavailable"));
+    expect(providers.find((p) => p.id === "execution:gw:claude")?.unavailable).toBeUndefined();
+  });
+
+  it("a supervised conversation that runs on an attested claude route keeps that route's models", async () => {
+    const session = makeSession({ launcher: "execution:gw:claude", source_kind: "runtime", model: "sonnet" });
+    await supervised(session);
+    await flush();
+    const providers = mocks.panelProps!.providers;
+    const own = providers.find((p) => p.id === "execution:gw:claude");
+    expect(own).toBeTruthy();
+    // its own route is the conversation, not a switch: no supervision refusal, its models pickable
+    expect(own!.unavailable).toBeUndefined();
+    expect(own!.models?.map((m) => m.id)).toContain("sonnet");
+  });
+});
+
 describe("AssistantModelPanel default fallback compatibility", () => {
+  it("keeps all four execution dimensions in the save body and preserves the route when editing only effort", async () => {
+    const model = "claude-opus-5-5";
+    const route = { runtime: "claude", channel: "native:claude", model };
+    const session = makeSession({ launcher: "claude", model_pick: { launcher: "claude", ...route, effort: "high" } });
+    mocks.getSession.mockReturnValue(session);
+    mocks.assistantSetup.mockReturnValue({ provider: "claude", source: "pick", ...route, effort: "high" });
+    await mount({ chat: makeChat({ session }), canSwitch: false });
+
+    expect(mocks.panelProps!.state.current).toMatchObject(route);
+    await expect(mocks.panelProps!.onPick({ provider: "claude", ...route, effort: "high" })).resolves.toBe(true);
+    await expect(mocks.panelProps!.onApplyCurrent?.({ effort: "low" })).resolves.toBe(true);
+    const writes = mocks.api.mock.calls.filter(([path, opts]) => path === "/assistant/conversations/example-conv/model" && opts?.method === "PUT");
+    expect(writes.map(([, opts]) => opts?.json)).toEqual(["high", "low"].map((effort) => ({ launcher: "", machine_id: "example-machine", ...route, effort })));
+  });
+
   it("uses default store, manager, model lists, quotas, API, rollback, and toast paths when controlled props are omitted", async () => {
     const session = makeSession({
       model_pick: { launcher: "relay", model: "sonnet" },
@@ -566,7 +661,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     await flush();
     expect(mocks.api).toHaveBeenCalledWith("/execution/catalog", { query: { machine: "example-machine", purpose: "assistant" } });
 
-    expect(mocks.panelProps?.initialView).toBe("models");
+    expect(mocks.panelProps?.initialView).toBe("routes");
 
     expect(mocks.useStore).toHaveBeenCalled();
     expect(mocks.useChosenManager).toHaveBeenCalled();
@@ -854,6 +949,72 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     );
     expect(onSubmitSwitch).toHaveBeenCalledWith(session, request);
     expect(onRefreshAssistant).toHaveBeenCalledTimes(1);
+    expectNoDefaultSingletons();
+  });
+
+  it("shows execution_machine_id as the current computer and lets a switched conversation move back to its logical machine", async () => {
+    const twoMachines: Machine[] = [
+      { id: "example-machine", name: "Main Mac", online: true },
+      { id: "second-machine", name: "Studio Mac", online: true },
+    ];
+    const switched = makeSession({ machine_id: "example-machine", execution_machine_id: "second-machine" });
+    const request: ConversationSwitchRequest = {
+      operation_id: "op-back-1",
+      expected_epoch: 2,
+      source_machine_id: "example-machine",
+      machine_id: "example-machine",
+      launcher: "claude",
+      model: "opus",
+      effort: "high",
+    };
+    const onPrepareSwitch = vi.fn(async () => request);
+    const onSubmitSwitch = vi.fn(async () => {});
+    const onRefreshAssistant = vi.fn();
+
+    await mount({
+      chat: makeChat({ session: switched }),
+      mid: "second-machine",
+      canSwitch: true,
+      typed: true,
+      startServiceTier: false,
+      launchersInfo,
+      getModelList: controlledListOf,
+      setup: { provider: "claude", model: "opus", effort: "high", source: "default" },
+      supervisionRequired: false,
+      quotas: {},
+      getLatestSession: () => switched,
+      machines: twoMachines,
+      onPrepareSwitch,
+      onSubmitSwitch,
+      onRefreshAssistant,
+      onNotice: vi.fn(),
+    });
+
+    const select = host.querySelector<HTMLSelectElement>("[data-testid=panel-computer-select]")!;
+    expect(select.value).toBe("second-machine");
+    const labels = [...select.options].map((o) => o.textContent);
+    expect(labels).toContain(t("chat-modelpanel.switch_computer_current", { name: "Studio Mac" }));
+    expect(labels).toContain("Main Mac");
+
+    // Switching back to the original logical machine must work instead of being treated as a no-op.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(select, "example-machine");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.body.querySelector("[role=dialog]")?.textContent).toContain("Main Mac");
+
+    await act(async () => {
+      dialogButton(t("chat-modelpanel.switch_confirm")).click();
+    });
+    await flush();
+
+    expect(onPrepareSwitch).toHaveBeenCalledWith(
+      switched,
+      { launcher: "claude", model: "opus", effort: "high" },
+      "example-machine",
+    );
+    expect(onSubmitSwitch).toHaveBeenCalledWith(switched, request);
     expectNoDefaultSingletons();
   });
 

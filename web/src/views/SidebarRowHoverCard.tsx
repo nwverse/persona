@@ -7,7 +7,7 @@ import { fetchMessages, mergeMessages, personalAgentDraftKey, providerLabel, typ
 import { sessionHarnessLabel } from "../lib/agent-chatlist-filter";
 import { storedPageDraft } from "../lib/drafts";
 import { backgroundWaiting, sessionCan, sessionPreview, sourceSubtitle, stateOf } from "../lib/format";
-import { machineWithHub } from "../lib/mesh";
+import { executionMachineId, machineWithHub } from "../lib/mesh";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { launcherTitle, useProviderNames } from "../lib/provider-names";
 import { exactTime, relativeTime } from "../lib/relative-time";
@@ -21,6 +21,7 @@ import { NAV_RAIL_METRICS } from "../ui/nav-rail-metrics";
 import { Icon, type IconName } from "../ui/icons";
 import { StatusMark } from "../ui/StatusMark";
 import type { RowHover, RowHoverDetail } from "./SidebarRowHover";
+import { spaceLabel } from "../lib/space-name";
 
 // The card is read at a glance (the owner, 2026-12-02: the label column read as a lump of text): the state, the tool
 // and the model as chips under the preview, then one line each with its mark, the labels kept for screen readers.
@@ -76,7 +77,8 @@ function Launcher({ session, launcher, tool }: { session: Session; launcher: str
 function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { session: Session }>; row: HTMLElement }) {
   const { session: s } = detail;
   const { machine, ix, awaiting, finished } = useStore((store) => {
-    const machine = s.machine_id ? machineWithHub(s.machine_id, store.machines) : "";
+    const runningMachineId = executionMachineId(s);
+    const machine = runningMachineId ? machineWithHub(runningMachineId, store.machines) : "";
     const { ix } = rowCards(store.interactions, s.machine_id, s.session_id);
     return { machine, ix, awaiting: awaitsReply(s, store.mutes), finished: justFinished(s, store.mutes) };
   });
@@ -94,7 +96,7 @@ function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { ses
   // The origin mark already knows whether the extension's icon and name are ready.
   const origin = row.querySelector("[data-origin-mark]")?.getAttribute("aria-label");
   const sourceDetail = s.source_kind && !sessionCan(s, "send") ? sourceSubtitle(s) : origin || (source && sourceName(source));
-  const workspace = s.workspace_cwd || s.cwd || s.worktree || s.space_name;
+  const workspace = s.workspace_cwd || s.cwd || s.worktree || spaceLabel(s);
   const chips = <>
     <span className="flex items-center gap-1.5 rounded-full bg-hover px-2 py-0.5 text-ink-2">
       <span className="sr-only">{t("sidebar-row-hover.status")}</span>

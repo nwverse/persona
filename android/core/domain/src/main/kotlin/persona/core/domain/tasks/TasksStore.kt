@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -23,6 +24,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
+import persona.core.contracts.AssistantSurfaceStreamEvent
 import persona.core.contracts.AssistantViewActionEvent
 import persona.core.contracts.AssistantViewBlockEvent
 import persona.core.contracts.AssistantViewEvent
@@ -36,9 +38,17 @@ import persona.core.contracts.RuleSuggestionMade
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.TaskPlanEvent
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoDecisionBatchItem
+import persona.core.contracts.TodoDecisionBatchResponse
+import persona.core.contracts.TodoDecisionBatchResult
+import persona.core.contracts.TODO_IMAGES_FEATURE
+import persona.core.contracts.TodoCausalTraceResponse
+import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.TodoDue
+import persona.core.contracts.TodoImageUpload
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.TodoSpace
+import persona.core.contracts.generated.TodoDecisionGroupsResponse
 import persona.core.contracts.TodosEvent
 import persona.core.contracts.draftPlaceholder
 import persona.core.contracts.api.AssistantManagerChoice
@@ -46,9 +56,18 @@ import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.LauncherRetryUnsupportedException
 import persona.core.contracts.api.PhoneQuickResults
+import persona.core.contracts.api.RepositoryCatalog
+import persona.core.contracts.api.RepositoryLinkInput
 import persona.core.contracts.api.RequestManager
+import persona.core.contracts.api.TaskRepositoryInput
+import persona.core.contracts.api.TaskRepositorySet
+import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.generated.TodoCounts
+import persona.core.contracts.generated.TodoLineKey
+import persona.core.contracts.generated.TodoReason
+import persona.core.contracts.generated.TodoSharedBlocker
 import persona.core.domain.views.AssistantCardActions
 import persona.core.domain.views.AssistantViewStore
 
@@ -94,12 +113,42 @@ interface TodoCache {
     suspend fun write(todos: List<Todo>)
 }
 
+/** The whole-list projection returned with the window. History pages never replace it. */
+data class TodoListMetadata(
+    val counts: TodoCounts? = null,
+    val sharedBlockers: List<TodoSharedBlocker> = emptyList(),
+)
+
+data class TodoHistoryState(
+    val managers: Set<String?> = emptySet(),
+    val loading: Boolean = false,
+    val failedManagers: Set<String?> = emptySet(),
+)
+
+/** A cursor walks the whole list. Only closed rows belong in the history. */
+private fun Todo.isClosedHistoryRow(): Boolean =
+    (isDone && (startError.isNullOrEmpty() || isCancelled)) ||
+        view?.reason == TodoReason.Superseded || view?.line?.key == TodoLineKey.Superseded.raw
+
+private class TodoHistoryProgress(val start: String) {
+    var next: String? = start
+    var failed = false
+    val visited = mutableSetOf<String>()
+    val rows = mutableSetOf<String>()
+}
+
 /** How long a Today card is held before an open asks the hub again whether its day has moved on (#5194). */
 private val todayRecheck = Duration.ofMinutes(10)
 private const val maximumFeedPages = 64
+private const val MAX_PLANS = 1_000
+private const val MAX_FEED_VERSIONS = 8_000
+private const val MAX_FEED_ITEMS_PER_CONVERSATION = 2_000
+private const val MAX_FEED_TEXT_CHARS = 4_000_000L
 
 /** Default settle window for coalescing bursts of hub `TodosEvent` notifications into one reload. */
 private const val defaultTodoEventDebounceMillis = 250L
+/** A page can be all open rows already in the window. Skip a few without doing a full history scan. */
+private const val todoHistoryPagesPerLoad = 3
 
 class TasksStore(
     private val api: TasksApi,
@@ -111,13 +160,25 @@ class TasksStore(
     private val quickResults: PhoneQuickResults? = null,
     /** Short settle window for coalescing `TodosEvent` bursts; direct `reloadTodos()` still runs immediately. */
     private val todoEventDebounceMillis: Long = defaultTodoEventDebounceMillis,
-) : TodoDecisionsSource {
+    private val maxPlans: Int = MAX_PLANS,
+    private val maxFeedVersions: Int = MAX_FEED_VERSIONS,
+    private val maxFeedItemsPerConversation: Int = MAX_FEED_ITEMS_PER_CONVERSATION,
+    private val maxFeedTextChars: Long = MAX_FEED_TEXT_CHARS,
+) : TodoDecisionsSource, TodoImagesSource, TodoCausalTraceSource, TodoRepositoriesSource {
     /** Created calendar event id → its Undo state, for as long as this store lives (iOS `TasksStore.undone`). */
     private val _quickResultUndos = MutableStateFlow<Map<Long, QuickResultUndo>>(emptyMap())
     val quickResultUndos: StateFlow<Map<Long, QuickResultUndo>> = _quickResultUndos.asStateFlow()
     private val quickResultLock = Any()
     private val _todos = MutableStateFlow<List<Todo>>(emptyList())
     val todos: StateFlow<List<Todo>> = _todos.asStateFlow()
+    private val _todoWindow = MutableStateFlow<List<Todo>>(emptyList())
+    val todoWindow: StateFlow<List<Todo>> = _todoWindow.asStateFlow()
+    private val _todoListMetadata = MutableStateFlow(TodoListMetadata())
+    val todoListMetadata: StateFlow<TodoListMetadata> = _todoListMetadata.asStateFlow()
+    private val _todoHistory = MutableStateFlow(TodoHistoryState())
+    val todoHistory: StateFlow<TodoHistoryState> = _todoHistory.asStateFlow()
+    private val historyByManager = mutableMapOf<String?, TodoHistoryProgress>()
+    private val exactTodoIds = mutableSetOf<String>()
     /** The connected hub's declared capabilities; seen controls are absent without `todo_seen`. */
     val features: StateFlow<Set<String>>? = api.features
     /** Guards [answered] with the list: the cached list never replaces one the hub has given. */
@@ -189,7 +250,10 @@ class TasksStore(
     val plans: StateFlow<Map<String, TaskPlan>> = _plans.asStateFlow()
     private val _feeds = MutableStateFlow<Map<String, List<FeedItem>>>(emptyMap())
     private val feedLock = Any()
-    private val feedVersions = mutableMapOf<String, Long>()
+    private val feedVersions = LinkedHashMap<String, Long>()
+    private val feedChars = mutableMapOf<String, Long>()
+    private val activeConversations = mutableMapOf<String, Int>()
+    private val fullFeedReads = mutableSetOf<String>()
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
@@ -217,8 +281,8 @@ class TasksStore(
     val cards = AssistantViewStore()
     val cardActions = AssistantCardActions(api, cards, reload = { load(it, whole = true) })
 
-    private val _lnModeEnabled = MutableStateFlow(false)
-    val lnModeEnabled: StateFlow<Boolean> = _lnModeEnabled.asStateFlow()
+    private val _lnModeEnabled = MutableStateFlow<Boolean?>(null)
+    val lnModeEnabled: StateFlow<Boolean?> = _lnModeEnabled.asStateFlow()
     private val _heldPushes = MutableStateFlow(HeldPushGroups())
     val heldPushes: StateFlow<HeldPushGroups> = _heldPushes.asStateFlow()
     private val _heldPushesLoading = MutableStateFlow(false)
@@ -227,7 +291,25 @@ class TasksStore(
     val heldPushesFailed: StateFlow<Boolean> = _heldPushesFailed.asStateFlow()
     private val heldPushesRevision = java.util.concurrent.atomic.AtomicLong(0L)
 
+    private fun putPlans(plans: Map<String, TaskPlan>) {
+        if (plans.isEmpty()) return
+        _plans.update { current ->
+            val next = LinkedHashMap(current)
+            for ((id, plan) in plans) {
+                next.remove(id)
+                next[id] = plan
+            }
+            while (next.size > maxPlans) {
+                // Open plans can still be waiting for the user to start them; unknown states are protected as well.
+                val victim = next.entries.firstOrNull { it.value.state == "started" || it.value.state == "dismissed" } ?: break
+                next.remove(victim.key)
+            }
+            next
+        }
+    }
+
     init {
+        require(maxPlans > 0 && maxFeedVersions > 0 && maxFeedItemsPerConversation > 0 && maxFeedTextChars > 0)
         if (cache != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val cached = try { cache.read() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
             if (!cached.isNullOrEmpty()) synchronized(todosLock) {
@@ -240,10 +322,11 @@ class TasksStore(
                     is TodosEvent -> requestTodosReload(immediate = false)
                     is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
                     is AssistantFeedEvent -> { api.noteFeedOwner(e.item, e.manager); received(listOf(e.item)) }
-                    is TaskPlanEvent -> _plans.update { it + (e.plan.id to e.plan) }
+                    is TaskPlanEvent -> putPlans(mapOf(e.plan.id to e.plan))
                     is AssistantViewEvent -> cards.view(e.conversation, e.view)
                     is AssistantViewActionEvent -> cards.answer(e.conversation, e.action)
                     is AssistantViewBlockEvent -> cards.block(e.conversation, e.key)
+                    is AssistantSurfaceStreamEvent -> cards.surfaceStream(e)
                     else -> Unit
                 }
             }
@@ -271,8 +354,8 @@ class TasksStore(
             try {
                 val mode = api.lnMode()
                 if (ticket != heldPushesRevision.get()) return@launch
-                _lnModeEnabled.value = mode.enabled
-                if (!mode.enabled) {
+                _lnModeEnabled.value = mode?.enabled
+                if (mode?.enabled != true) {
                     _heldPushes.value = HeldPushGroups()
                     _heldPushesFailed.value = false
                     return@launch
@@ -288,7 +371,7 @@ class TasksStore(
                 if (ticket != heldPushesRevision.get()) return@launch
                 _heldPushesFailed.value = true
                 val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
-                if (status == 404 || error.message?.contains("404") == true) {
+                if (status == 404 || status == 405 || error.message?.contains("404") == true) {
                     _lnModeEnabled.value = false
                     _heldPushes.value = HeldPushGroups()
                 }
@@ -377,11 +460,11 @@ class TasksStore(
         refreshingTodos.withLock {
             try {
                 val completionsBeforeRead = synchronized(todosLock) { finishedTasks.toMap() }
-                val list = api.todos()
+                val snapshot = api.todoList()
                 _todosSupported.value = true
                 todosLoaded = true
                 synchronized(todosLock) {
-                    val shown = list.map { todo ->
+                    val shown = snapshot.todos.map { todo ->
                         val completion = finishedTasks[todo.id]?.takeIf { it != completionsBeforeRead[todo.id] }
                         when {
                             completion != null && (todo.ask == null || todo.ask == completion.first) -> completion.second
@@ -389,11 +472,27 @@ class TasksStore(
                             else -> todo
                         }
                     }
-                    finishedTasks.keys.retainAll(shown.map { it.id }.toSet())
+                    val windowIds = shown.mapTo(HashSet()) { it.id }
+                    finishedTasks.keys.retainAll(windowIds)
+                    val starts = snapshot.closedCursors.associate { it.manager to it.cursor }
+                    historyByManager.keys.retainAll(starts.keys)
+                    for ((manager, start) in starts) {
+                        if (historyByManager[manager]?.start != start) historyByManager[manager] = TodoHistoryProgress(start)
+                    }
+                    historyByManager.values.forEach { it.rows.removeAll(windowIds) }
+                    if (_todoWindow.value != shown) exactTodoIds.clear()
+                    val historyIds = historyByManager.values.flatMapTo(HashSet()) { it.rows }
                     answered = shown
                     // The list first, then the flag, in this block: a card must not see "the list is in" while it
                     // still holds the previous one and call a just-dispatched task gone (#5110).
-                    _todos.value = shown
+                    _todos.update { current ->
+                        shown + current.filter {
+                            it.id !in windowIds && (it.id in exactTodoIds || (it.id in historyIds && it.isClosedHistoryRow()))
+                        }
+                    }
+                    _todoWindow.value = shown
+                    _todoListMetadata.value = TodoListMetadata(snapshot.counts, snapshot.sharedBlockers)
+                    publishTodoHistory()
                     todosReady.value = true
                 }
                 dropStaleRoutes()
@@ -407,6 +506,11 @@ class TasksStore(
                     synchronized(todosLock) {
                         answered = emptyList()
                         _todos.value = emptyList()
+                        _todoWindow.value = emptyList()
+                        _todoListMetadata.value = TodoListMetadata()
+                        historyByManager.clear()
+                        exactTodoIds.clear()
+                        publishTodoHistory()
                         todosReady.value = true
                     }
                     remember()
@@ -414,6 +518,80 @@ class TasksStore(
                 // Failed reads retain the last confirmed binding; a reconnect or open retries the read.
             }
         }
+    }
+
+    /** Reads one older batch for the shown assistant, or for each manager if the list is unscoped. */
+    fun loadOlderTodos(managers: Set<String?>? = null) {
+        fun matches(owner: String?): Boolean = managers == null || owner in managers
+        synchronized(todosLock) {
+            val state = _todoHistory.value
+            if (state.loading || state.managers.none(::matches)) return
+            _todoHistory.value = state.copy(loading = true)
+        }
+        scope.launch {
+            try {
+                refreshingTodos.withLock {
+                    for ((owner, progress) in historyByManager) {
+                        if (matches(owner)) loadTodoHistory(owner, progress)
+                    }
+                }
+            } finally {
+                synchronized(todosLock) { publishTodoHistory(loading = false) }
+            }
+        }
+    }
+
+    private suspend fun loadTodoHistory(manager: String?, progress: TodoHistoryProgress) {
+        repeat(todoHistoryPagesPerLoad) {
+            val cursor = progress.next ?: return
+            val known = _todos.value.mapTo(HashSet()) { it.id }
+            val page = try {
+                api.todoHistory(TodoHistoryCursor(manager, cursor))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                synchronized(todosLock) { progress.failed = true }
+                return
+            }
+            val candidates = page.todos.filter { it.id !in known && it.isClosedHistoryRow() }.distinctBy { it.id }
+            val added = synchronized(todosLock) {
+                progress.failed = false
+                progress.visited.add(cursor)
+                progress.next = page.nextCursor?.takeUnless { it.isEmpty() || it in progress.visited }
+                if (candidates.isEmpty()) return@synchronized false
+                val before = _todos.getAndUpdate { current -> current + candidates.excludingIdsIn(current) }
+                val appended = candidates.excludingIdsIn(before)
+                progress.rows.addAll(appended.map { it.id })
+                appended.isNotEmpty()
+            }
+            if (added) return
+        }
+    }
+
+    private fun List<Todo>.excludingIdsIn(other: List<Todo>): List<Todo> {
+        val ids = other.mapTo(HashSet()) { it.id }
+        return filterNot { it.id in ids }
+    }
+
+    /** Called with [todosLock] held. */
+    private fun publishTodoHistory(loading: Boolean = _todoHistory.value.loading) {
+        val available = historyByManager.filterValues { it.next != null }
+        _todoHistory.value = TodoHistoryState(
+            managers = available.keys,
+            loading = loading,
+            failedManagers = available.filterValues { it.failed }.keys,
+        )
+    }
+
+    /** A detail link can name a closed row outside the window. Fetch exactly that row when it is opened. */
+    suspend fun readTodo(id: String): Todo? = refreshingTodos.withLock {
+        _todos.value.firstOrNull { it.id == id }?.let { return@withLock it }
+        val todo = api.todo(id) ?: return@withLock null
+        synchronized(todosLock) {
+            exactTodoIds.add(todo.id)
+            _todos.update { current -> if (current.any { it.id == id }) current else current + todo }
+        }
+        todo
     }
 
     /**
@@ -435,6 +613,46 @@ class TasksStore(
         val created = api.createTodo(title, notes, due)
         reloadTodos()
         return created
+    }
+
+    override val todoImageFeatures: StateFlow<Set<String>>? get() = features
+
+    override val todoImagesSupported: Boolean
+        get() = TODO_IMAGES_FEATURE in features?.value.orEmpty()
+
+    override suspend fun createTodoWithImages(
+        title: String,
+        notes: String,
+        due: TodoDue?,
+        images: List<TodoImageUpload>,
+        operationId: String?,
+    ): Todo {
+        val created = api.createTodoWithImages(title, notes, due, images, operationId)
+        reloadTodos()
+        return created
+    }
+
+    override suspend fun todoImageBytes(todoId: String, imageId: String, manager: String?): ByteArray =
+        api.todoImageBytes(todoId, imageId, manager)
+
+    override suspend fun causalTrace(todoId: String, manager: String?): TodoCausalTraceResponse? = try {
+        api.todoCausalTrace(todoId, manager)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (isLegacySpacesRoute(e)) null else throw e
+    }
+
+    /**
+     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`).
+     * Returns null on older hubs, disabled `todos_v2`, or transient read errors so Board view degrades gracefully.
+     */
+    suspend fun readTodoBoard(manager: String? = null): TodoBoardRead? = try {
+        api.todoBoard(manager)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     suspend fun setTodoDone(todo: Todo, done: Boolean): Todo {
@@ -520,6 +738,37 @@ class TasksStore(
         }
     }
 
+    /** Clears a to-do's due date (`PATCH /api/v1/todos/{id}` `{due_at: null}`) with optimistic update and rollback. */
+    suspend fun clearTodoDue(id: String): Todo {
+        val before = _todos.value.firstOrNull { it.id == id } ?: error("no to-do $id")
+        val cleared = before.withoutDue()
+        _todos.update { list -> list.map { if (it.id == id) cleared else it } }
+        return try {
+            val updated = api.clearTodoDue(id)
+            _todos.update { list -> list.map { if (it.id == updated.id) updated else it } }
+            updated
+        } catch (t: Throwable) {
+            _todos.update { list -> list.map { if (it.id == id && it == cleared) before else it } }
+            throw t
+        }
+    }
+
+    /** Updates a to-do's priority (`"high"`, `""` normal, or `"low"`) with optimistic update and rollback. */
+    suspend fun setTodoPriority(id: String, priority: String): Todo {
+        val before = _todos.value.firstOrNull { it.id == id } ?: error("no to-do $id")
+        val normalized = priority.trim()
+        val moved = before.copy(priority = normalized.ifEmpty { null })
+        _todos.update { list -> list.map { if (it.id == id) moved else it } }
+        return try {
+            val updated = api.setTodoPriority(id, normalized)
+            _todos.update { list -> list.map { if (it.id == updated.id) updated else it } }
+            updated
+        } catch (t: Throwable) {
+            _todos.update { list -> list.map { if (it.id == id && it == moved) before else it } }
+            throw t
+        }
+    }
+
     /** The detail page's due date, reminder and priority (#4636); the list follows the hub's answer. */
     suspend fun setTodoPlan(id: String, plan: persona.core.contracts.TodoPlan): Todo {
         val updated = api.setTodoPlan(id, plan)
@@ -556,6 +805,69 @@ class TasksStore(
 
     override suspend fun addDecision(todoId: String, question: String, choice: String, reason: String, supersedesId: String) =
         api.addTodoDecision(todoId, question, choice, reason, supersedesId)
+
+    override suspend fun todoRepositories(todo: Todo): TaskRepositorySet? =
+        withContext(RequestManager(todo.manager.orEmpty())) { api.todoRepositories(todo.id) }
+
+    override suspend fun assistantRepositories(todo: Todo): RepositoryCatalog? =
+        withContext(RequestManager(todo.manager.orEmpty())) { api.assistantRepositories() }
+
+    override suspend fun setTodoRepositories(
+        todo: Todo,
+        expectedRevision: Long,
+        expectedCatalogRevision: Long,
+        repositories: List<TaskRepositoryInput>,
+    ): TaskRepositorySet = withContext(RequestManager(todo.manager.orEmpty())) {
+        api.setTodoRepositories(todo.id, expectedRevision, expectedCatalogRevision, repositories)
+    }.also { reloadTodos() }
+
+    override suspend fun setTodoRepositoryLinks(
+        todo: Todo,
+        repoId: String,
+        expectedRevision: Long,
+        links: List<RepositoryLinkInput>,
+    ): TaskRepositorySet = withContext(RequestManager(todo.manager.orEmpty())) {
+        api.setTodoRepositoryLinks(todo.id, repoId, expectedRevision, links)
+    }.also { reloadTodos() }
+
+    override suspend fun submitDecisionBatch(items: List<TodoDecisionBatchItem>): TodoDecisionBatchResponse {
+        if (items.isEmpty()) return TodoDecisionBatchResponse()
+        val managerById = _todos.value.associate { it.id to it.manager }
+        val grouped = LinkedHashMap<String?, MutableList<TodoDecisionBatchItem>>()
+        for (item in items) {
+            grouped.getOrPut(managerById[item.todoId]) { mutableListOf() }.add(item)
+        }
+        val byTodoId = HashMap<String, TodoDecisionBatchResult>(items.size)
+        var totalSucceeded = 0
+        var totalFailed = 0
+        for ((manager, groupItems) in grouped) {
+            val response = withManager(manager) { api.submitTodoDecisionsBatch(groupItems) }
+            for (result in response.results) {
+                byTodoId[result.todoId] = result
+            }
+            totalSucceeded += response.succeeded
+            totalFailed += response.failed
+        }
+        val orderedResults = items.mapNotNull { byTodoId[it.todoId] }
+        if (totalSucceeded > 0) reloadTodos()
+        return TodoDecisionBatchResponse(
+            results = orderedResults,
+            succeeded = totalSucceeded,
+            failed = totalFailed,
+        )
+    }
+
+    override suspend fun decisionGroups(): TodoDecisionGroupsResponse? = try {
+        api.todoDecisionGroups()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (isLegacySpacesRoute(e)) null else throw e
+    }
+
+    override fun refreshTodos() {
+        reloadTodos()
+    }
 
     suspend fun linkTodoAgent(todoId: String, machineId: String, sessionId: String) {
         api.linkTodoAgent(todoId, machineId, sessionId)
@@ -612,6 +924,22 @@ class TasksStore(
         }
     }
 
+    /** Chat composition ownership: an active conversation keeps its complete loaded feed and card snapshots. */
+    fun retainConversation(conversation: String) {
+        if (conversation.isBlank()) return
+        synchronized(feedLock) { activeConversations[conversation] = (activeConversations[conversation] ?: 0) + 1 }
+        cards.retainConversation(conversation)
+    }
+
+    fun releaseConversation(conversation: String) {
+        if (conversation.isBlank()) return
+        synchronized(feedLock) {
+            val count = activeConversations[conversation] ?: 0
+            if (count <= 1) activeConversations.remove(conversation) else activeConversations[conversation] = count - 1
+        }
+        cards.releaseConversation(conversation)
+    }
+
     /**
      * Pulls [conversation]'s feed: the items after the last one held (all of them with [whole] or before its first read; from the
      * oldest unsent message card on while it holds one, whose `filed_at` the hub works out on each read and sends no event for,
@@ -621,14 +949,15 @@ class TasksStore(
         scope.launch {
             val held = _feeds.value[conversation].orEmpty()
             val unsent = held.indexOfFirst { it.kind == "message" && it.sent == null && it.dismissedAt == null }
+            val needsFullRead = synchronized(feedLock) { conversation in fullFeedReads } || cards.needsFullSnapshot(conversation)
             val since = when {
-                whole || conversation !in loaded.value -> null
+                whole || conversation !in loaded.value || needsFullRead -> null
                 unsent >= 0 -> held.take(unsent).lastOrNull { it.at != held[unsent].at }?.at // reads are after `since`: skip ties
                 else -> held.lastOrNull()?.at
             }
             val versions = synchronized(feedLock) { feedVersions.toMap() }
             runCatching { readFeedPages(conversation, since) }.onSuccess { res ->
-                if (res.plans.isNotEmpty()) _plans.update { it + res.plans }
+                if (res.plans.isNotEmpty()) putPlans(res.plans)
                 res.taskCards?.takeIf { it.isNotEmpty() }?.let { cards ->
                     _taskCards.update { held ->
                         val merged = held[conversation].orEmpty().associateBy { it.id }.toMutableMap()
@@ -643,6 +972,8 @@ class TasksStore(
                     }
                 }
                 cards.snapshot(conversation, res.views, res.viewActions, res.viewBlocks)
+                synchronized(feedLock) { fullFeedReads.remove(conversation) }
+                cards.clearFullSnapshotNeeded(conversation)
                 received(res.items, conversation, versions)
                 loaded.update { it + conversation }
             }.onFailure { error ->
@@ -741,6 +1072,9 @@ class TasksStore(
         }
     }
 
+    private fun feedTextChars(item: FeedItem): Long =
+        64L + (item.ref?.length ?: 0) + (item.body?.toString()?.length ?: 0)
+
     private fun received(items: List<FeedItem>, conversation: String? = null, readVersions: Map<String, Long>? = null) = synchronized(feedLock) {
         // A response captured before a write or live update cannot resurrect a dismissed draft or undo an Undo.
         val current = items.filter { readVersions == null || readVersions[it.id] == feedVersions[it.id] }
@@ -750,13 +1084,44 @@ class TasksStore(
         }
         current.forEach { item ->
             val old = _feeds.value[item.conversation].orEmpty().firstOrNull { it.id == item.id }
-            if (old != item) feedVersions[item.id] = (feedVersions[item.id] ?: 0L) + 1L
+            if (old != item) {
+                val previousVersion = feedVersions[item.id]
+                feedVersions.remove(item.id)
+                feedVersions[item.id] = (previousVersion ?: 0L) + 1L
+                while (feedVersions.size > maxFeedVersions) {
+                    val iterator = feedVersions.entries.iterator()
+                    if (!iterator.hasNext()) break
+                    iterator.next().also { iterator.remove() }
+                }
+            }
         }
-        _feeds.update { feeds ->
-            var next = conversation?.let { if (it in feeds) feeds else feeds + (it to emptyList()) } ?: feeds
-            for ((c, list) in current.groupBy { it.conversation }) next = next + (c to AssistantLines.merge(next[c].orEmpty(), list))
-            next
+        var next = _feeds.value
+        if (conversation != null && conversation !in next) next = next + (conversation to emptyList())
+        for ((c, batch) in current.groupBy { it.conversation }) {
+            val previous = next[c].orEmpty()
+            val previousById = previous.associateBy(FeedItem::id)
+            val merged = AssistantLines.merge(previous, batch)
+            var chars = feedChars[c] ?: previous.sumOf(::feedTextChars)
+            for (item in batch) {
+                previousById[item.id]?.let { chars -= feedTextChars(it) }
+                chars += feedTextChars(item)
+            }
+            var start = 0
+            val active = (activeConversations[c] ?: 0) > 0
+            // An open chat may scroll back through every loaded card. Only inactive conversations are capped; a later
+            // reopen sees fullFeedReads and performs a full read instead of an incremental one at the retained tail.
+            if (!active) {
+                while (start < merged.size - 1 && (merged.size - start > maxFeedItemsPerConversation || chars > maxFeedTextChars)) {
+                    chars -= feedTextChars(merged[start])
+                    start++
+                }
+                if (start > 0) fullFeedReads.add(c)
+            }
+            val kept = if (start == 0) merged else merged.drop(start)
+            feedChars[c] = chars.coerceAtLeast(0L)
+            next = next + (c to kept)
         }
+        _feeds.value = next
         if (current.any { it.kind == "task" || it.kind == "receipt" }) reloadTodos()
     }
 
@@ -811,7 +1176,7 @@ class TasksStore(
     /** [edits] is "Edit": the plan's tasks as the user changed them, by index (null: as planned). */
     fun startPlan(plan: TaskPlan, remember: Boolean, onError: (Throwable) -> Unit, edits: List<PlanTask>? = null, manager: String? = null) = act(plan.id, onError) {
         val p = withContext(planOwner(plan, manager)) { if (edits == null) api.startPlan(plan.id, remember) else api.startPlan(plan.id, remember, edits) }
-        _plans.update { it + (p.id to p) }; reloadTodos()
+        putPlans(mapOf(p.id to p)); reloadTodos()
     }
 
     fun dismissPlan(plan: TaskPlan, onError: (Throwable) -> Unit, manager: String? = null) = act(plan.id, onError) {

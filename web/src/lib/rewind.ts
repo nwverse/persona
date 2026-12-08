@@ -72,12 +72,14 @@ export function promptsOf(items: Item[]): Prompt[] {
 }
 
 /** Only the actual last prompt can be recalled. Do not skip image-only, injected or incomplete inputs and rewind
- *  an earlier turn instead. Binary images cannot be restored by the text draft path. */
+ *  an earlier turn instead. Binary images cannot be restored by the text draft path. A last prompt Claude Code took
+ *  back (withdrawn, #24231) is not in its conversation or its /rewind list, and the chat does not draw it: nothing to
+ *  edit (the tab that sent it already has the words back). It still counts in promptsOf, as the node counts it. */
 export function lastEditablePrompt(items: Item[]): Prompt | null {
   const last = promptsOf(items).at(-1);
   if (!last?.raw.trim()) return null;
   const blocks = items.filter((it) => entryOf(it) === entryOf(last));
-  if (blocks.some((it) => it.kind === "image" || it.full_size || it.from || injectedOf(it) || sourceOf(it, null))) return null;
+  if (blocks.some((it) => it.withdrawn || it.kind === "image" || it.full_size || it.from || injectedOf(it) || sourceOf(it, null))) return null;
   return last;
 }
 
@@ -98,18 +100,22 @@ export function rewindTarget(items: Item[], messageId: string): RewindTarget | n
 
 /** Why "Rewind to here" is off for this session ("" when it is on). Short: it is the hint on the menu row. */
 export function rewindBlock(session: Session | undefined, busy: boolean): string {
+  const isAssistant = Boolean(session?.assistant);
   const supported = !session || session.is_subagent || session.session_id.includes("@") || session.guest
     ? false
-    : session.assistant
+    : isAssistant
       ? session.capabilities?.rewind === true
       : (session.capabilities?.rewind ?? Boolean(!session.source_kind && (!session.agent || session.agent === "claude")));
   if (!session || !supported) return t("rewind.unsupported");
   const state = activityOf(session);
-  if (state === "offline" || session.starting) return stateName("offline");
+  // Headless Assistant conversations release idle processes between turns (state === "offline"); rewind & edit still work (#22457).
+  if (!isAssistant && (state === "offline" || session.starting)) return stateName("offline");
   if (session.switching) return t("chat-rewind-edit.block_switching");
   if (state === "needs_you" || (session.pending_interactions ?? 0) > 0) return stateName("needs_you");
-  if (busy || state === "working") return stateName("working");
-  if ((session.queued?.length ?? 0) > (session.queued_relayed ?? 0) || session.pending_input) return t("chat-rewind-edit.block_queued");
+  if (busy || state === "working" || (isAssistant && session.starting) || session.compaction?.state === "running") return stateName("working");
+  if ((session.queued?.length ?? 0) > (session.queued_relayed ?? 0) || session.pending_input || session.undelivered?.some((m) => m.state === "waiting")) {
+    return t("chat-rewind-edit.block_queued");
+  }
   return "";
 }
 

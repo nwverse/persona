@@ -1,17 +1,21 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.MessagingOutboundRequest
 import persona.core.contracts.SessionKey
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
 
-/** An item of a bulk "Done": its id and the `version` it was listed at (null: as it is now). */
-data class InboxDoneTarget(val id: String, val version: String? = null)
+/** An item of a bulk action with its listed version (null: as it is now) and the manager that supplied it, when known. */
+data class InboxDoneTarget(val id: String, val version: String? = null, val manager: String? = null)
 
 /**
  * What a bulk request does (`POST /api/v1/inbox/bulk`): done (a section's Mark all as seen / Clear all), dismiss (Clean up all, recorded as
  * done_by=dismissed), reopen (Undo).
  */
 enum class InboxBulkAction(val wire: String) { Done("done"), Dismiss("dismiss"), Reopen("reopen") }
+
+/** The active Inbox list projection. Each projection has its own delta cursors. */
+enum class InboxFolded { Omit, Include }
 
 /** The suggestion acted on is no longer the current one (`409 suggestion_stale`); [item] is the item as it is now. */
 class InboxSuggestionStale(val item: JsonObject?) : IllegalStateException("suggestion_stale")
@@ -27,6 +31,8 @@ interface InboxAssistantTransport {
      * "0" names no list. A transport or hub without deltas answers the whole list with no cursor.
      */
     suspend fun inbox(since: String): JsonObject = inbox()
+    /** Read [folded] using a cursor from that same projection, or "0" to start a new list. */
+    suspend fun inbox(since: String, folded: InboxFolded): JsonObject = inbox(since)
     /**
      * The managers the merged list asks (`GET /api/v1/managers`), in its order: the default, then those online by id;
      * null when unknown. A `managers` push that leaves them as they were (a "Needs you" count moved) leaves the cursor
@@ -71,6 +77,32 @@ interface InboxAssistantTransport {
         require(mentions.isEmpty()) { "Lark mentions unavailable" }
         return reply(itemId, feedId, text, clientId)
     }
+    /** Reply with an optional explicit outbound sender (`selected_sender` on `POST /api/v1/inbox/{id}/reply`). */
+    suspend fun reply(
+        itemId: String?,
+        feedId: String?,
+        text: String,
+        clientId: String,
+        mentions: List<LarkMention>,
+        selectedSender: String?,
+    ): JsonObject = reply(itemId, feedId, text, clientId, mentions)
+    /** Selectable outbound senders for an inbox item (`GET /api/v1/inbox/{id}/senders[?version=]`). */
+    suspend fun inboxSenders(itemId: String, version: Long? = null): JsonObject =
+        throw UnsupportedOperationException("Inbox senders unavailable")
+    /** Selectable outbound senders for a messaging conversation (`GET /api/v1/messaging/{source}/conversations/{id}/senders`). */
+    suspend fun messagingSenders(
+        source: String,
+        conversationId: String,
+        account: String? = null,
+        replyTo: String? = null,
+        thread: Boolean = false,
+    ): JsonObject = throw UnsupportedOperationException("Messaging senders unavailable")
+    /** Explicit outbound send (`POST /api/v1/messaging/{source}/conversations/{id}/outbound`). */
+    suspend fun sendMessagingOutbound(
+        source: String,
+        conversationId: String,
+        request: MessagingOutboundRequest,
+    ): JsonObject = throw UnsupportedOperationException("Messaging outbound unavailable")
     /** Hands an item to its manager's main chat (`POST /api/v1/inbox/{id}/handoff`), answering `{item, session}`. */
     suspend fun handOff(itemId: String, text: String, clientId: String): JsonObject =
         throw UnsupportedOperationException("Inbox hand-off route unavailable")
@@ -87,6 +119,15 @@ interface InboxAssistantTransport {
      */
     suspend fun suggestion(itemId: String, version: Long, action: String, text: String?, clientId: String): JsonObject =
         throw UnsupportedOperationException("Inbox suggestions unavailable")
+    /** [suggestion] with an optional explicit outbound sender (`selected_sender`, sent only on `confirm`). */
+    suspend fun suggestion(
+        itemId: String,
+        version: Long,
+        action: String,
+        text: String?,
+        clientId: String,
+        selectedSender: String?,
+    ): JsonObject = suggestion(itemId, version, action, text, clientId)
     /** An item's ancestors and direct children (`GET /api/v1/inbox/tree/{kind}/{id...}`). */
     suspend fun tree(kind: String, id: String): JsonObject = throw UnsupportedOperationException("Inbox tree unavailable")
     /** Sets [itemId]'s parent, or clears it when [parent] is null (`PUT /api/v1/inbox/{id}/parent`). */
@@ -151,6 +192,9 @@ interface InboxAssistantTransport {
      */
     suspend fun createConversationOf(manager: String?, main: Boolean, pick: persona.core.contracts.ModelPick): JsonObject =
         createConversationOf(manager, main, pick.launcher)
+    /** [createConversationOf] with an explicit Codex start `service_tier` (feature `assistant_start_service_tier`). */
+    suspend fun createConversationOf(manager: String?, main: Boolean, pick: persona.core.contracts.ModelPick, serviceTier: String?): JsonObject =
+        createConversationOf(manager, main, pick)
     suspend fun pins(): JsonObject
     suspend fun mutes(): JsonObject
     suspend fun media(ref: String): ByteArray
@@ -245,6 +289,9 @@ interface AssistantConversations : AssistantRepository {
     suspend fun startConversation(launcher: String): SessionKey = throw UnsupportedOperationException("Picking a launcher unavailable")
     /** A new conversation on the setup picked for it on the new-chat page's model panel (#5055): its launcher, model and effort. */
     suspend fun startConversation(pick: persona.core.contracts.ModelPick): SessionKey = startConversation(pick.launcher)
+    /** A new conversation with an explicit Codex start `service_tier` (e.g. `"priority"`, `"ultrafast"`). */
+    suspend fun startConversation(pick: persona.core.contracts.ModelPick, serviceTier: String?): SessionKey =
+        startConversation(pick)
     /**
      * The chats of the assistant's [space] ([AssistantSpace]), read from the hub each time: they are never in [assistant]'s
      * list. Each carries [space] even from a hub that leaves it out of this list.

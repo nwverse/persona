@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -219,7 +220,7 @@ func a2aWakeSenderKey(t *a2aTask, request bool) string {
 
 // a2aAssistantWakeAllowed reports whether an offline assistant conversation sess may be woken
 // to receive an A2A event (either a new/continued request or a returning status update).
-// Space, archived, deleted, hidden, guest, subagent, read-only, and user-stopped sessions are excluded.
+// Archived, deleted, hidden, guest, subagent, read-only, and user-stopped sessions are excluded.
 func a2aAssistantWakeAllowed(sess proto.Session, t *a2aTask, to a2aRef) bool {
 	if !sess.Assistant || sess.Status != proto.StatusOffline || sess.Starting || len(sess.Queued) != 0 {
 		return false
@@ -261,8 +262,8 @@ func (s *Service) a2aTargetMachineOffline(ctx context.Context, to a2aRef) bool {
 }
 
 // a2aEndpointRefusal returns errA2AUnavailable with a truthful reason when to was explicitly
-// deleted or archived, while keeping generic errA2AUnavailable for out-of-scope, space, guest,
-// hidden, or subagent targets so those sessions' existence is never leaked.
+// deleted or archived, while keeping generic errA2AUnavailable for out-of-scope, DenyMainRead
+// space, guest, hidden, or subagent targets so those sessions' existence is never leaked.
 func (s *Service) a2aEndpointRefusal(ctx context.Context, cfg assistantwire.A2AConfig, to a2aRef) error {
 	if to.Session == "" || !s.a2aMachineAllowed(ctx, cfg, to.Machine) {
 		return errA2AUnavailable
@@ -270,7 +271,7 @@ func (s *Service) a2aEndpointRefusal(ctx context.Context, cfg assistantwire.A2AC
 	if machine := s.logicalExecutionMachine(ctx, to.Machine, to.Session); machine != to.Machine && !s.a2aMachineAllowed(ctx, cfg, machine) {
 		return errA2AUnavailable
 	}
-	if space, _ := s.selfSpace(ctx, to.Session); space != "" {
+	if space, _ := s.selfSpace(ctx, to.Session); space != "" && s.trackPolicy(ctx, space).DenyMainRead {
 		return errA2AUnavailable
 	}
 	if _, guest, err := s.guestOf(ctx, to.Machine, to.Session); err != nil || guest {
@@ -281,7 +282,7 @@ func (s *Service) a2aEndpointRefusal(ctx context.Context, cfg assistantwire.A2AC
 	}
 	row, listed := s.nodeSession(to.Machine, to.Session)
 	if listed {
-		if runSpace(row) != "" || row.IsSubagent || row.HiddenByDirectory() || s.hiddenByDirectory(to.Machine, row) {
+		if sp := runSpace(row); (sp != "" && s.trackPolicy(ctx, sp).DenyMainRead) || row.IsSubagent || row.HiddenByDirectory() || s.hiddenByDirectory(to.Machine, row) {
 			return errA2AUnavailable
 		}
 	}
@@ -486,7 +487,7 @@ func (b *relayBook) a2aTurnsLocked(from, to string, now time.Time) int {
 // a2aAssistantWakeModel applies the assistant conversation's saved model pick, background model,
 // or main-chat model when waking an idle-released assistant conversation (matching sendRelay).
 func (s *Service) a2aAssistantWakeModel(ctx context.Context, machine, sid string, params map[string]any) error {
-	pick, kept, err := s.readModelPick(ctx, machine, sid)
+	pick, kept, err := s.models().ReadModelPick(ctx, machine, sid)
 	if err != nil {
 		return err
 	}
@@ -494,12 +495,12 @@ func (s *Service) a2aAssistantWakeModel(ctx context.Context, machine, sid string
 		return i18n.Err("external-adapter.scope_required")
 	}
 	if kept {
-		return s.relayOnPick(ctx, machine, sid, params, pick)
+		return s.models().RelayOnPick(ctx, machine, sid, params, pick)
 	}
 	if s.isBackground(ctx, sid) {
 		s.backgroundModel(ctx, params)
-	} else if s.conversationModelPurpose(ctx, machine, sid) == purposeMain {
-		s.relayMainModel(ctx, machine, sid, params)
+	} else if s.conversationModelPurpose(ctx, machine, sid) == models.PurposeMain {
+		s.models().RelayMainModel(ctx, machine, sid, params)
 	}
 	return nil
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -92,7 +95,7 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					if _, err := database.Setting(ctx, approvalJournalKey, &entries); err != nil {
 						t.Fatal(err)
 					}
-					digest, err := detachedFingerprintDigest(sibling)
+					digest, err := commandgate.FingerprintDigest(sibling)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -412,7 +415,7 @@ func newWaitingRecoveryTest(t *testing.T, cards ...proto.Interaction) (*Service,
 	var entries []approvalJournalEntry
 	for _, ix := range cards {
 		ft.s.record(ix)
-		digest, err := detachedFingerprintDigest(ix)
+		digest, err := commandgate.FingerprintDigest(ix)
 		if err != nil {
 			t.Fatal(err)
 		}

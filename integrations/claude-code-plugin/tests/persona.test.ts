@@ -11,6 +11,7 @@ import {
   hasPermissionDecision,
   homeDir,
   isToolCompleted,
+  legacySocketPath,
   markToolCompleted,
   mergeOverride,
   nextBackoff,
@@ -20,6 +21,7 @@ import {
   readPoll,
   recordPreTool,
   socketPath,
+  socketPaths,
   takePreTool,
   verdict,
 } from '../hooks/bridge'
@@ -29,6 +31,7 @@ const SESSION = '11111111-2222-3333-4444-555555555555'
 
 type Answer = { status: number; body: unknown } | { fail: true }
 type PermResponder = (body: Record<string, unknown>, call: number) => Answer | Promise<Answer>
+type PollResponder = (e: { url: string; init?: { body?: unknown; socketPath?: string } }) => Answer | Promise<Answer>
 type CompactResponder = (body: Record<string, unknown>, call: number) => SessionCompactResult | Promise<SessionCompactResult>
 type StepToolUse = { tool_use_id: string; tool: string; input: Record<string, unknown> }
 
@@ -45,6 +48,8 @@ function world(
     stepToolUses?: StepToolUse[]
     onCompact?: CompactResponder
     compactionUnavailable?: boolean
+    unavailableSockets?: string[]
+    onPoll?: PollResponder
   } = {},
 ) {
   const requests: { url: string; socketPath?: string; body: Record<string, unknown> }[] = []
@@ -79,6 +84,7 @@ function world(
     aborted.push(e.turnId)
     return { value: undefined }
   })
+  on('session.end', () => ({ sessionId }))
   on('tool.call', () => ({ result: 'ok' }) as never)
   on('classic.PostToolUse', () => ({}))
   on('classic.PermissionDenied', () => ({}))
@@ -114,6 +120,9 @@ function world(
     const rawBody = typeof e.init?.body === 'string' ? e.init.body : '{}'
     const parsed = JSON.parse(rawBody) as Record<string, unknown>
     requests.push({ url: e.url, socketPath: e.init?.socketPath, body: parsed })
+    if (opts.unavailableSockets?.includes(e.init?.socketPath ?? '')) {
+      throw new Error('connection refused')
+    }
     if (e.url.endsWith('/ack') || e.url.endsWith('/permission-done')) {
       return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
     }
@@ -128,6 +137,11 @@ function world(
     }
     if (e.url.endsWith('/elicitation')) {
       const next = await opts.onElicitation?.(parsed, ++elicitationCalls) ?? { fail: true as const }
+      if ('fail' in next) throw new Error('connection refused')
+      return { value: { status: next.status, ok: next.status === 200, headers: {}, text: JSON.stringify(next.body) } }
+    }
+    if (opts.onPoll !== undefined && e.url.endsWith('/poll')) {
+      const next = await opts.onPoll(e as unknown as Parameters<PollResponder>[0])
       if ('fail' in next) throw new Error('connection refused')
       return { value: { status: next.status, ok: next.status === 200, headers: {}, text: JSON.stringify(next.body) } }
     }
@@ -333,6 +347,10 @@ describe('persona plugin', () => {
     release()
     await running
     await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.body)).toEqual([
+      { session_id: SESSION, phase: 'start', trigger: 'plugin' },
+      { session_id: SESSION, phase: 'end', trigger: 'plugin' },
+    ])
   })
 
   test('keeps compaction unchanged and quiet without a node', async ($, on) => {
@@ -374,6 +392,118 @@ describe('persona plugin', () => {
     })
     expect(ack?.url).toBe('http://persona/claude-plugin/v1/ack')
     expect(ack?.body).toEqual({ session_id: SESSION, id: 'm1', submitted: true })
+  })
+
+  test('stops the poll loop and releases the held long poll on session.end (#24253)', async ($, on) => {
+    // The one-shot `claude -p` exit hang: the 25 s held /poll must be released when the session
+    // ends instead of keeping the process alive until POLL_WAIT_MS expires. The plugin's existing
+    // wake path issues a fast wait_ms:1 poll; the node's same-session single-flight closes the
+    // older held poll (server ccPluginRegistry.polled). Here the mock node releases call 1 when
+    // the wake poll (call 2) arrives.
+    let releaseFirst: (() => void) | undefined
+    let firstEntered: (() => void) | undefined
+    const firstEnter = new Promise<void>(resolve => {
+      firstEntered = resolve
+    })
+    let wakeArrived: (() => void) | undefined
+    const wakeSeen = new Promise<void>(resolve => {
+      wakeArrived = resolve
+    })
+    const pollCalls: { waitMs: number }[] = []
+    const w = world(on, [], undefined, {
+      onPoll: async e => {
+        const rawBody = typeof e.init?.body === 'string' ? e.init.body : '{}'
+        const body = JSON.parse(rawBody) as Record<string, unknown>
+        const waitMs = Number(body.wait_ms ?? 0)
+        pollCalls.push({ waitMs })
+        if (pollCalls.length === 1) {
+          firstEntered?.()
+          await new Promise<void>(resolve => {
+            releaseFirst = resolve
+          })
+          return { status: 200, body: { messages: [] } }
+        }
+        // The session.end wake poll arrives with wait_ms=1 and, like the node, releases the old hold.
+        wakeArrived?.()
+        releaseFirst?.()
+        return { status: 200, body: { messages: [] } }
+      },
+    })
+
+    await $.session.start(start)
+    await firstEnter
+    expect(pollCalls[0]?.waitMs).toBe(25_000)
+
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    expect(typeof sessionEnd).toBe('function')
+    // The engine fires session.end with reason 'other' for a finished `claude -p` run.
+    await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+
+    // The wake poll must be issued immediately with wait_ms=1 and release the held 25 s poll.
+    await wakeSeen
+    expect(pollCalls.some(c => c.waitMs === 1)).toBe(true)
+    await w.clock.settle()
+
+    // After session.end the generation is stopped: no further regular 25 s poll may start.
+    expect(pollCalls.filter(c => c.waitMs === 25_000)).toHaveLength(1)
+    expect(w.requests.filter(r => r.url.endsWith('/poll'))).toHaveLength(pollCalls.length)
+  })
+
+  test('keeps the poll loop alive across a /clear session.end (#24299 P1)', async ($, on) => {
+    // The loop is deliberately designed to survive /clear: session.end reason 'clear' fires without
+    // a matching session.start, and each poll re-reads the current session id and re-anchors on
+    // change (register.ts header comment). Stopping the generation here would leave the session
+    // unpolled (and permission/question bridging lost) until the plugin is reloaded.
+    let releaseFirst: (() => void) | undefined
+    let firstEntered: (() => void) | undefined
+    const firstEnter = new Promise<void>(resolve => {
+      firstEntered = resolve
+    })
+    let secondLongEntered: (() => void) | undefined
+    const secondLongEnter = new Promise<void>(resolve => {
+      secondLongEntered = resolve
+    })
+    let releaseSecond: (() => void) | undefined
+    const waitMsCalls: number[] = []
+    const w = world(on, [], undefined, {
+      onPoll: async e => {
+        const rawBody = typeof e.init?.body === 'string' ? e.init.body : '{}'
+        const waitMs = Number((JSON.parse(rawBody) as Record<string, unknown>).wait_ms ?? 0)
+        waitMsCalls.push(waitMs)
+        if (waitMsCalls.length === 1) {
+          firstEntered?.()
+          await new Promise<void>(resolve => {
+            releaseFirst = resolve
+          })
+          return { status: 200, body: { messages: [] } }
+        }
+        if (waitMs === 25_000) {
+          secondLongEntered?.()
+          await new Promise<void>(resolve => {
+            releaseSecond = resolve
+          })
+        }
+        return { status: 200, body: { messages: [] } }
+      },
+    })
+
+    await $.session.start(start)
+    await firstEnter
+
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    // /clear: the handler must NOT bump the generation or issue the wait_ms:1 release wake.
+    await sessionEnd?.call($.session, { reason: 'clear', sessionId: SESSION })
+
+    // Let the held first poll settle; the surviving loop must issue another regular 25 s poll.
+    releaseFirst?.()
+    await secondLongEnter
+    expect(waitMsCalls).toEqual([25_000, 25_000])
+    expect(waitMsCalls.some(waitMs => waitMs === 1)).toBe(false)
+
+    // Tear the test's loop down through the real terminal path so the runner exits cleanly.
+    await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+    releaseSecond?.()
+    await w.clock.settle()
   })
 
   test('queues a busy message without blocking the poll loop and aborts the active main-loop turn on interrupt', async ($, on) => {
@@ -566,7 +696,72 @@ describe('persona plugin', () => {
     const w = world(on, [], { USERPROFILE: 'C:\\Users\\me', HOME: '/c/Users/me', PERSONA_HOME: 'persona-data' })
     await $.session.start(start)
     await w.clock.settle()
-    expect(w.requests[0]?.socketPath).toBe('C:\\Users\\me\\persona-data\\node.sock')
+    expect(w.requests[0]?.socketPath).toBe('C:\\Users\\me\\persona-data\\run\\sock\\node.sock')
+    expect(w.requests[1]?.socketPath).toBe('C:\\Users\\me\\persona-data\\node.sock')
+  })
+
+  test('falls back to the legacy Windows socket for poll, delivery, permissions, and compaction during rolling upgrades', async ($, on) => {
+    const primary = 'C:\\Users\\me\\persona-data\\run\\sock\\node.sock'
+    const legacy = 'C:\\Users\\me\\persona-data\\node.sock'
+    const w = world(
+      on,
+      [
+        {
+          status: 200,
+          body: {
+            messages: [{ id: 'msg-legacy-1', text: 'hello over legacy', deadline_ms: 99_999 }],
+            permissions: true,
+            retry_ms: 60_000,
+          },
+        },
+      ],
+      { USERPROFILE: 'C:\\Users\\me', HOME: '/c/Users/me', PERSONA_HOME: 'persona-data' },
+      {
+        unavailableSockets: [primary],
+        onPermission: () => ({ status: 200, body: { action: 'decide', decision: { behavior: 'allow' } } }),
+      },
+    )
+    await $.session.start(start)
+    await w.clock.settle()
+
+    const pollSocks = w.requests.filter(r => r.url.endsWith('/poll')).map(r => r.socketPath)
+    expect(pollSocks).toEqual([primary, legacy])
+    expect(w.submitted).toEqual([{ text: 'hello over legacy', origin: { kind: 'plugin', name: 'persona', asUser: true } }])
+    expect(w.requests.filter(r => r.url.endsWith('/ack')).map(r => r.socketPath)).toEqual([legacy])
+
+    const permOut = await $.classic.PermissionRequest(permEvent() as never)
+    expect(permOut).toEqual({ decision: { behavior: 'allow' } })
+    expect(w.requests.filter(r => r.url.endsWith('/permission')).map(r => r.socketPath)).toEqual([legacy])
+
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    await compact(compactInput)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.socketPath)).toEqual([
+      primary,
+      legacy,
+      primary,
+      legacy,
+    ])
+  })
+
+  test('stays on the isolated Windows socket when reachable without probing the legacy socket', async ($, on) => {
+    const primary = 'C:\\Users\\me\\persona-data\\run\\sock\\node.sock'
+    const legacy = 'C:\\Users\\me\\persona-data\\node.sock'
+    const w = world(
+      on,
+      [{ status: 200, body: { messages: [], retry_ms: 60_000 } }],
+      { USERPROFILE: 'C:\\Users\\me', HOME: '/c/Users/me', PERSONA_HOME: 'persona-data' },
+    )
+    await $.session.start(start)
+    await w.clock.settle()
+
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    await compact(compactInput)
+    await w.clock.settle()
+
+    expect(w.requests.some(r => r.socketPath === legacy)).toBe(false)
+    expect(w.requests.filter(r => r.url.endsWith('/poll')).map(r => r.socketPath)).toEqual([primary])
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.socketPath)).toEqual([primary, primary])
   })
 
   test('passes PermissionRequest straight through with zero HTTP calls when unauthorized', async ($, on) => {
@@ -1167,8 +1362,16 @@ describe('protocol helpers', () => {
     expect(socketPath('/home/me', '~')).toBe('/home/me/node.sock')
     expect(socketPath('/home/me', '~/state')).toBe('/home/me/state/node.sock')
     expect(socketPath('/home/me', '/srv/persona')).toBe('/srv/persona/node.sock')
-    expect(socketPath('C:\\Users\\me', undefined)).toBe('C:\\Users\\me\\.persona\\node.sock')
-    expect(socketPath('C:\\Users\\me', 'D:\\persona')).toBe('D:\\persona\\node.sock')
+    expect(socketPath('C:\\Users\\me', undefined)).toBe('C:\\Users\\me\\.persona\\run\\sock\\node.sock')
+    expect(socketPath('C:\\Users\\me', 'D:\\persona')).toBe('D:\\persona\\run\\sock\\node.sock')
+    expect(legacySocketPath('/home/me', undefined)).toBe(undefined)
+    expect(legacySocketPath('C:\\Users\\me', undefined)).toBe('C:\\Users\\me\\.persona\\node.sock')
+    expect(legacySocketPath('C:\\Users\\me', 'D:\\persona')).toBe('D:\\persona\\node.sock')
+    expect(socketPaths('/home/me', undefined)).toEqual(['/home/me/.persona/node.sock'])
+    expect(socketPaths('C:\\Users\\me', undefined)).toEqual([
+      'C:\\Users\\me\\.persona\\run\\sock\\node.sock',
+      'C:\\Users\\me\\.persona\\node.sock',
+    ])
     expect(socketPath(undefined, '/srv/persona')).toBe(undefined)
     expect(homeDir('C:\\Users\\me', '/c/Users/me')).toBe('C:\\Users\\me')
     expect(homeDir(undefined, '/Users/me')).toBe('/Users/me')

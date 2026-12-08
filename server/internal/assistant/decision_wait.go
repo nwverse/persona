@@ -4,6 +4,9 @@ import (
 	"context"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 )
 
 // Decisions that can wait (#4930, docs/assistant/todos.md "Decisions that can wait"): a supervisor's needs_user review
@@ -73,17 +76,17 @@ func cannotUndo(why string, deadline time.Time, reversible bool) bool {
 // questions that can wait count on (laterBriefed).
 func (s *Service) briefingDue(ctx context.Context, now time.Time) time.Time {
 	loc := s.location(ctx)
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return time.Time{}
 	}
-	defer sc.mu.Unlock()
+	defer sc.Mu.Unlock()
 	var due time.Time
-	for _, t := range sc.tasks {
-		if !t.Enabled || !t.Facts || t.Repeat != repeatDaily {
+	for _, t := range sc.Tasks {
+		if !t.Enabled || !t.Facts || t.Repeat != schedule.RepeatDaily {
 			continue
 		}
-		if at := nextRun(t, now, loc); !at.IsZero() && (due.IsZero() || at.Before(due)) {
+		if at := schedulebackoff.NextDailyRun(t.Time, t.Weekdays, now, loc); !at.IsZero() && (due.IsZero() || at.Before(due)) {
 			due = at
 		}
 	}

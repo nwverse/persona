@@ -5,6 +5,25 @@ import Foundation
 /// remembered directory -> node recent directories (primary ahead of worktrees) -> client session history
 /// -> node-reported home directory (`Machine.home` / `/dirs` `path`), skipping invalid paths and Codex scratch folders.
 nonisolated enum NewAgentStart {
+    /// Category of the first condition preventing Start Chat from running (#21356).
+    enum BlockerKind: Equatable, Sendable {
+        case machineMissing
+        case machineOffline
+        case loadingMachine
+        case presetNeedsModels
+        case directoryMissing
+        case launcherMissing
+        case codexNeedsMessage
+        case orchestratorInvalid
+        case attachmentsHold
+    }
+
+    /// Concrete user-facing reason shown next to Start Chat whenever the button is disabled (except while actively starting).
+    struct StartBlocker: Equatable, Sendable {
+        var kind: BlockerKind
+        var message: String
+    }
+
     /// Inputs for deciding whether Start Chat is enabled and, if not, the first blocking reason.
     struct ReadinessInput: Sendable {
         var hasMachine: Bool
@@ -15,6 +34,7 @@ nonisolated enum NewAgentStart {
         var defaultsLoaded: Bool
         var loading: Bool
         var starting: Bool
+        var presetNeedsModels: Bool = false
         var cwd: String
         var desktopScratch: Bool
         var launcher: String
@@ -148,52 +168,65 @@ nonisolated enum NewAgentStart {
         return ""
     }
 
-    /// Nothing missing for Start Chat, and the machine's own launchers and directories are in.
-    static func isReady(_ input: ReadinessInput) -> Bool {
-        let hasDirectory = !input.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return input.hasMachine
-            && input.machineOnline
-            && input.defaultsLoaded
-            && (hasDirectory || input.desktopScratch)
-            && (!input.launcher.isEmpty || input.unifiedModels)
-            && !input.codexNeedsMessage
-            && input.attachmentsHold == nil
-            && input.orchestratorProblem == nil
-    }
-
-    /// Why Start Chat is greyed out, the first thing missing in `isReady`'s order; nil when ready (or still loading).
-    static func notReadyReason(_ input: ReadinessInput) -> String? {
-        guard !isReady(input), !input.loading, !input.starting else { return nil }
+    /// The first condition preventing Start Chat, in priority order; nil when ready (or actively starting,
+    /// in which case the button itself displays its starting label and spinner).
+    static func startBlocker(_ input: ReadinessInput) -> StartBlocker? {
+        guard !input.starting else { return nil }
         // A space's sheet hides the machine and directory rows: say what is wrong, not what to pick.
         if !input.hasMachine {
-            if input.hasPreset { return String(localized: "Can't find the computer this space is on") }
-            return input.hasMachinesShown
-                ? String(localized: "Choose a computer first")
-                : String(localized: "No computers available yet")
+            if input.hasPreset {
+                return StartBlocker(kind: .machineMissing, message: String(localized: "Can't find the computer this space is on"))
+            }
+            return StartBlocker(
+                kind: .machineMissing,
+                message: input.hasMachinesShown
+                    ? String(localized: "Choose a computer first")
+                    : String(localized: "No computers available yet")
+            )
         }
         if !input.machineOnline {
             if input.hasPreset || !input.hasOnlineMachine {
-                return String(localized: "This computer is offline")
+                return StartBlocker(kind: .machineOffline, message: String(localized: "This computer is offline"))
             }
-            return String(localized: "This computer is offline. Choose one that's online.")
+            return StartBlocker(kind: .machineOffline, message: String(localized: "This computer is offline. Choose one that's online."))
         }
-        // Until this machine's launchers and directories are in, cwd and launcher are not its own yet.
-        guard input.defaultsLoaded else { return nil }
+        if input.loading || !input.defaultsLoaded {
+            return StartBlocker(kind: .loadingMachine, message: String(localized: "Loading this computer's folders and launchers…"))
+        }
+        if input.presetNeedsModels {
+            return StartBlocker(kind: .presetNeedsModels, message: String(localized: "Loading the preset's model options…"))
+        }
         if input.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !input.desktopScratch {
-            return String(localized: "Choose a directory first")
+            return StartBlocker(kind: .directoryMissing, message: String(localized: "Choose a directory first"))
         }
         if input.launcher.isEmpty && !input.unifiedModels {
-            return input.hasLaunchers
-                ? String(localized: "Choose a launcher first")
-                : String(localized: "This computer has no launchers")
+            return StartBlocker(
+                kind: .launcherMissing,
+                message: input.hasLaunchers
+                    ? String(localized: "Choose a launcher first")
+                    : String(localized: "This computer has no launchers")
+            )
         }
         if input.codexNeedsMessage {
-            return String(localized: "Codex needs a first message")
+            return StartBlocker(kind: .codexNeedsMessage, message: String(localized: "Codex needs a first message"))
         }
-        if let orchError = input.orchestratorProblem {
-            return orchError
+        if let orchError = input.orchestratorProblem?.trimmingCharacters(in: .whitespacesAndNewlines), !orchError.isEmpty {
+            return StartBlocker(kind: .orchestratorInvalid, message: orchError)
         }
-        return input.attachmentsHold
+        if let hold = input.attachmentsHold?.trimmingCharacters(in: .whitespacesAndNewlines), !hold.isEmpty {
+            return StartBlocker(kind: .attachmentsHold, message: hold)
+        }
+        return nil
+    }
+
+    /// Nothing missing for Start Chat, and the machine's own launchers, directories, and preset models are ready.
+    static func isReady(_ input: ReadinessInput) -> Bool {
+        !input.starting && startBlocker(input) == nil
+    }
+
+    /// Why Start Chat is greyed out, the first thing missing in `isReady`'s order; nil when ready or starting.
+    static func notReadyReason(_ input: ReadinessInput) -> String? {
+        startBlocker(input)?.message
     }
 
     private static func cleanPosix(_ path: String) -> String {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -206,7 +208,7 @@ func TestHandoffGuestAbsentWithoutLarkModule(t *testing.T) {
 }
 
 func TestHandoffCallerIgnoresABlankRef(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.handoffDecided(context.Background(), "bot:feishu", "", "Post")
 	if strings.Contains(botHandoffCaller("Lark bot").key, " ") {
 		t.Fatal("the caller key has a space")

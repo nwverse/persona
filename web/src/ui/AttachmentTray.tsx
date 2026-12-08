@@ -13,6 +13,8 @@ type AttachmentTrayProps = {
   activeId?: string;
   /** Preserve focus on the active input when clicking tiles or remove buttons with a pointer. */
   keepFocus?: boolean;
+  /** A picture that did not load: the caller draws it another way (a reply's file card). */
+  onError?: (id: string) => void;
 };
 
 export function AttachmentTray(props: AttachmentTrayProps) {
@@ -27,7 +29,7 @@ export function AttachmentTray(props: AttachmentTrayProps) {
 const prevent = (e: { preventDefault(): void }) => e.preventDefault();
 
 /** The composer places these directly beside its remote file tiles. */
-export function AttachmentTiles({ attachments, onRemove, onOpen, openLabel, activeId, keepFocus }: AttachmentTrayProps) {
+export function AttachmentTiles({ attachments, onRemove, onOpen, openLabel, activeId, keepFocus, onError }: AttachmentTrayProps) {
   return attachments.map((a) => {
     const active = Boolean(activeId && activeId === a.id);
     return (
@@ -36,7 +38,8 @@ export function AttachmentTiles({ attachments, onRemove, onOpen, openLabel, acti
         data-attachment-id={a.id}
         title={a.name}
         className={cx(
-          "group/att relative rounded-card bg-field transition-shadow duration-150",
+          // the control radius: in the composer a tile sits on the card's 6 px padding, concentric with its 14
+          "group/att relative rounded-control bg-field transition-shadow duration-150",
           active ? "ring-2 ring-accent" : "ring-1 ring-inset ring-line",
           a.url ? "size-[52px] shrink-0 p-px" : "flex h-[52px] max-w-full items-center gap-2 px-3 pr-7",
         )}
@@ -51,12 +54,12 @@ export function AttachmentTiles({ attachments, onRemove, onOpen, openLabel, acti
               aria-pressed={activeId ? active : undefined}
               onMouseDown={keepFocus ? prevent : undefined}
               onClick={() => onOpen(a.id)}
-              className="block size-full cursor-pointer rounded-card"
+              className="block size-full cursor-pointer rounded-[7px]"
             >
-              <img src={a.url} alt={a.name} className="size-full rounded-card object-cover" />
+              <img src={a.url} alt={a.name} onError={onError && (() => onError(a.id))} className="size-full rounded-[7px] object-cover" />
             </button>
           ) : (
-            <img src={a.url} alt={a.name} className="size-full rounded-card object-cover" />
+            <img src={a.url} alt={a.name} onError={onError && (() => onError(a.id))} className="size-full rounded-[7px] object-cover" />
           )
         ) : <><Icon name="read" size={16} className="shrink-0 text-ink-3" /><span className="min-w-0 truncate text-label text-ink-2">{a.name}</span></>}
         {onRemove && <AttachmentRemoveButton label={t("ui-attachmenttray.remove", { name: a.name })} onRemove={() => onRemove(a.id)} file={!a.url} keepFocus={keepFocus} />}

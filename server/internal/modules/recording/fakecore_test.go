@@ -46,6 +46,9 @@ type Settings struct {
 	OwnerName                       string
 	MeetingTranscriptionDefaultHub  bool
 	MeetingTranscriptionUnavailable bool // the chosen contribution cannot transcribe live (readiness)
+	// The reminders while a meeting records (Host.MeetingGuard): none unless a test sets them.
+	MeetingQuiet, MeetingLimit time.Duration
+	MeetingQuietAutoEnd        bool
 }
 
 // transcribers is the extensions' transcription contributions (the core's meeting_transcribe_ext.go).
@@ -71,6 +74,8 @@ type Service struct {
 	guests             map[string]*guestConv // guest conversations, by session id
 	cards              []string              // NoteCard's sources
 	todos              map[string]string     // ActionTodos' to-dos: id → title
+	channelsPushedCnt  int
+	channelPushToCnt   int
 	timings            map[string]time.Duration
 	lists              map[string][]time.Duration
 	now                func() time.Time
@@ -268,6 +273,11 @@ func (s *Service) MainSession(context.Context) (string, string) {
 	defer s.mu.Unlock()
 	return s.set.MachineID, s.set.Main
 }
+func (s *Service) MeetingGuard(context.Context) (time.Duration, time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.set.MeetingQuiet, s.set.MeetingLimit, s.set.MeetingQuietAutoEnd
+}
 func (s *Service) MeetingGlossary(context.Context) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -357,13 +367,20 @@ func (s *Service) NoteCard(_ context.Context, source string, _ assistantwire.Not
 	s.cards = append(s.cards, source)
 	s.mu.Unlock()
 }
-func (s *Service) Answered(error) bool                                 { return false }
-func (s *Service) PushRefused(error) bool                              { return false }
-func (s *Service) ChannelsPushed(machine, session, title, body string) {}
+func (s *Service) Answered(error) bool    { return false }
+func (s *Service) PushRefused(error) bool { return false }
+func (s *Service) ChannelsPushed(machine, session, title, body string) {
+	s.mu.Lock()
+	s.channelsPushedCnt++
+	s.mu.Unlock()
+}
 func (s *Service) FeishuPushKeyed(context.Context, string, string, string, string, string) error {
 	return nil
 }
 func (s *Service) ChannelPushTo(context.Context, string, string, string, string, string, func(string) bool) (map[string]error, error) {
+	s.mu.Lock()
+	s.channelPushToCnt++
+	s.mu.Unlock()
 	return nil, nil
 }
 

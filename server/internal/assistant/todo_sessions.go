@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -46,6 +47,7 @@ func (s *Service) todosSessionsChanged(ctx context.Context, d DeviceSessions) {
 		s.todosChanged(ctx)
 	}
 	s.updateTodoAgentSnapshots(ctx, d.MachineID, d.Sessions)
+	s.drainStoppedWorkspaceHolders(ctx, d.MachineID, d.Sessions)
 	s.syncTodoTokens(d.MachineID, d.Connected, tokenRows(d.Sessions))
 }
 
@@ -161,6 +163,7 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 	defer cancel()
 	if !eligible {
 		s.todos.writing.Unlock()
+		s.confirmPendingPlacement(ctx, creationID, machine, c.SessionID)
 		s.retractStartUnknown(ctx, creationID)
 		return true, false
 	}
@@ -168,6 +171,8 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 	s.todos.writing.Unlock()
 	if err != nil {
 		s.logf("todos: delayed creation-id link %s on %s/%s: %v", creationID, machine, c.SessionID, err)
+	} else {
+		s.confirmPendingPlacement(ctx, creationID, machine, c.SessionID)
 	}
 	// The exact done identity is confirmed on every handled path, not only after insertion. The provisional unknown
 	// result is stale even when membership was already present, dismissed, or guarded by a newer manual choice (#5732).
@@ -972,7 +977,7 @@ func (s *Service) startErrorsOf(machine string, list []proto.Session) sessionSta
 		if out == nil {
 			out, lang = sessionStartErrors{}, s.lang(context.Background())
 		}
-		out[c.SessionID] = startErrorText(lang, s.machineName(machine), c)
+		out[c.SessionID] = startfailure.Text(lang, s.machineName(machine), c)
 	}
 	return out
 }

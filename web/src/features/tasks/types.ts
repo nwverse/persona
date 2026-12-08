@@ -5,6 +5,7 @@
 
 import type { BriefCriterion, TaskBrief } from "../../lib/brief";
 import type { Supervision } from "../../lib/supervision";
+import type { ExternalBinding, ExternalPolicy, ExternalRef } from "../external-sources/api";
 import type {
   CoreTaskPhase,
   TaskID,
@@ -102,6 +103,7 @@ export const TASK_REVISION_HEADER = "X-Persona-Tasks-Revision";
 /** Capability identifiers advertised by Managers and the Hub. */
 export const CAPABILITY_TASKS_CONTRACTS = "tasks_contracts_v1";
 export const CAPABILITY_TASKS_WRITE_ROUTES = "tasks_write_routes_v1";
+export const CAPABILITY_TASKS_INBOX = "tasks_inbox_v1";
 
 /** Stable machine error codes returned by Core Task routes. */
 export const CODE_TASK_NOT_FOUND = "task_not_found";
@@ -174,6 +176,65 @@ export interface TaskLinkReply {
 
 export interface TaskLinksReply {
   links: TaskLinkRecord[];
+}
+
+export interface TaskInboxSelection {
+  id: string;
+  version?: string;
+}
+
+export interface TaskInboxLinkInput {
+  items: TaskInboxSelection[];
+  mark_done?: boolean;
+  forward_once?: boolean;
+}
+
+export interface TaskFromInboxInput {
+  items: TaskInboxSelection[];
+  title?: TaskTitle;
+  notes?: string;
+  direction_id?: string;
+  part_of?: string;
+  mark_done?: boolean;
+  bind_entity?: ExternalRef;
+}
+
+export interface TaskInboxBindingInput {
+  external_ref: ExternalRef;
+  policy?: ExternalPolicy;
+  label?: string;
+  detail?: string;
+}
+
+export interface TaskInboxUndo {
+  items: { id: string; version: string; archive_id: string }[];
+}
+
+export interface TaskInboxRebindInput {
+  to_task_id: string;
+}
+
+export interface TaskInboxFiling {
+  changed?: string[];
+  skipped?: string[];
+  failed?: string[];
+  undo?: TaskInboxUndo;
+}
+
+export interface TaskInboxLinkReply extends TaskInboxFiling {
+  links: TaskLinkRecord[];
+  forward_scheduled?: string[];
+}
+
+export interface TaskFromInboxReply extends TaskInboxFiling {
+  task: TaskWritten;
+  links: TaskLinkRecord[];
+  binding?: ExternalBinding;
+}
+
+export interface TaskInboxBindingReply {
+  binding: ExternalBinding;
+  link: TaskLinkRecord;
 }
 
 export type TaskEventKind = "created" | "started" | "delivered" | "closed" | "cancelled" | "reopened";
@@ -276,6 +337,15 @@ export interface TaskWaitState {
   };
 }
 
+/** Why a task's Agent did not start (`taskStartFailure`, #24265): the refusal's code and details (the plan task's
+ *  `error_code` / `error_args`), the computer's name, and whether a plain Retry can help. */
+export interface TaskStartFailure {
+  code?: string;
+  args?: Record<string, string>;
+  machine?: string;
+  retry: boolean;
+}
+
 /** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
 export interface TaskDetailRow extends TaskSummary {
   notes: string;
@@ -290,6 +360,11 @@ export interface TaskDetailRow extends TaskSummary {
   reopened_at?: string | null;
   seen_at?: string | null;
   start_error?: string;
+  /** Why its Agent did not start, by code, and whether Retry can help (#24265); present with start_error, absent from
+   *  an older hub. */
+  start_failure?: TaskStartFailure | null;
+  /** The other launchers of its computer a Retry may start it with ("Use … instead", #10365). */
+  retry_with?: string[];
   quiet: boolean;
   agents: TodoAgent[];
   images?: TodoImage[];
@@ -300,6 +375,8 @@ export interface TaskDetailRow extends TaskSummary {
   delivery?: TodoDelivery | null;
   check?: TodoCheck | null;
   result_report?: TaskResultReport | null;
+  stage?: string;
+  stage_kind?: string;
   runtime_phase?: string;
   wait_state?: TaskWaitState | null;
   external_run?: TaskExternalRun | null;

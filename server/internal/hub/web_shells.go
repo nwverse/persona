@@ -23,11 +23,16 @@ import (
 )
 
 const (
-	// webShellCookie keeps this browser's chosen Web Shell ("<extension>/<shell-id>"); absent or "builtin" uses the built-in Web UI.
+	// webShellHostCookie is the HTTPS host-only Web Shell cookie (__Host- requires Secure, Path=/, no Domain),
+	// preventing a sibling subdomain under the same registrable domain from switching the shell via a parent-domain cookie.
+	webShellHostCookie = "__Host-persona_web_shell"
+	// webShellCookie is the plain-HTTP (LAN / localhost) Web Shell cookie name and pre-hardening legacy name.
 	// Custom shells are only activated from the Hub origin (Settings / same-origin cookie), never via GET query parameters.
 	webShellCookie = "persona_web_shell"
 	// webShellQuery is the guaranteed server-side escape hatch: "?shell=builtin" clears webShellCookie and HTTP/SW caches.
 	webShellQuery = "shell"
+	// safeUIQuery also clears the shell choice and stays in the browser's URL for the built-in client's recovery mode.
+	safeUIQuery = "safe_ui"
 	// webShellHeader marks every response served from a custom Web Shell extension so the built-in Service Worker never caches it.
 	webShellHeader = "X-Persona-Web-Shell"
 	// webShellFetchTimeout bounds one on-demand HubWebShellBundle RPC fetch from the owning manager.
@@ -46,7 +51,7 @@ var extWebShells = struct {
 	items map[string]*cachedWebShell
 }{items: map[string]*cachedWebShell{}}
 
-// webHandler wraps the built-in webApp with opt-in Web Shell extension serving and a guaranteed "?shell=builtin" escape hatch (#15396).
+// webHandler wraps the built-in webApp with opt-in Web Shell serving and its recovery URLs.
 func (h *Hub) webHandler(dir string) http.Handler {
 	return webWithShells(webApp(dir), h.findWebShell)
 }
@@ -62,33 +67,26 @@ func webWithShells(builtin http.Handler, lookup func(ctx context.Context, ext, i
 		isSW := strings.EqualFold(r.Header.Get("Service-Worker"), "script")
 		q := r.URL.Query()
 		hasShellQuery := q.Has(webShellQuery)
+		safeUI := slices.Contains(q[safeUIQuery], "1")
 
-		if isSW && hasShellQuery {
+		if hasShellQuery || safeUI {
 			w.Header().Set("Cache-Control", "no-store")
-			http.NotFound(w, r)
-			return
-		}
-
-		// Handle "?shell=..." strictly as an escape hatch to return to the built-in Web UI.
-		// Non-builtin values (including empty "?shell=") are stripped without modifying cookies, preventing cross-site activation.
-		if hasShellQuery {
+			if isSW {
+				http.NotFound(w, r)
+				return
+			}
+			// Only a recovery value may change the cookie. Other shell values are stripped to prevent cross-site activation.
 			choice := strings.TrimSpace(q.Get(webShellQuery))
-			if slices.Contains(extension.BuiltinWebShellIDs, choice) {
-				cPath := webShellCookiePath(r)
-				secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-				http.SetCookie(w, &http.Cookie{
-					Name:     webShellCookie,
-					Value:    "",
-					Path:     cPath,
-					MaxAge:   -1,
-					Secure:   secure,
-					SameSite: http.SameSiteLaxMode,
-				})
+			if safeUI || slices.Contains(extension.BuiltinWebShellIDs, choice) {
+				clearWebShellCookies(w, r)
 				// Clear HTTP & CacheStorage caches without touching localStorage credentials.
 				w.Header().Set("Clear-Site-Data", `"cache"`)
 			}
-			w.Header().Set("Cache-Control", "no-store")
-			http.Redirect(w, r, cleanShellRedirect(r), http.StatusFound)
+			if hasShellQuery {
+				http.Redirect(w, r, cleanShellRedirect(r), http.StatusFound)
+			} else {
+				builtin.ServeHTTP(w, r)
+			}
 			return
 		}
 
@@ -118,11 +116,66 @@ func webWithShells(builtin http.Handler, lookup func(ctx context.Context, ext, i
 	})
 }
 
-// readWebShellCookie reads persona_web_shell, accepting both raw ("ext/id") and percent-encoded ("ext%2Fid") values.
+func webShellRequestSecure(r *http.Request) bool {
+	return r.TLS != nil || forwardedHTTPS(r)
+}
+
+func clearWebShellCookies(w http.ResponseWriter, r *http.Request) {
+	cPath := webShellCookiePath(r)
+	secure := webShellRequestSecure(r)
+	if secure || len(r.CookiesNamed(webShellHostCookie)) > 0 {
+		http.SetCookie(w, &http.Cookie{
+			Name:     webShellHostCookie,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     webShellCookie,
+		Value:    "",
+		Path:     cPath,
+		MaxAge:   -1,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+	if secure && cPath != "/" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     webShellCookie,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+}
+
+// readWebShellCookie reads the browser's Web Shell choice, accepting both raw ("ext/id") and percent-encoded ("ext%2Fid") values.
+// Over HTTPS it accepts only __Host-persona_web_shell so a sibling subdomain cannot switch a built-in-UI user's shell via an
+// unprefixed parent-domain cookie. Over plain HTTP it checks __Host-persona_web_shell first (for TLS proxies that omit forwarding
+// headers) and otherwise reads persona_web_shell. Any duplicate entry for the active cookie name fails closed to the built-in UI.
 func readWebShellCookie(r *http.Request) (ext, id string, ok bool) {
-	c, err := r.Cookie(webShellCookie)
-	if err != nil {
-		return "", "", false
+	var c *http.Cookie
+	if webShellRequestSecure(r) {
+		cookies := r.CookiesNamed(webShellHostCookie)
+		if len(cookies) != 1 {
+			return "", "", false
+		}
+		c = cookies[0]
+	} else if hostCookies := r.CookiesNamed(webShellHostCookie); len(hostCookies) > 0 {
+		if len(hostCookies) != 1 {
+			return "", "", false
+		}
+		c = hostCookies[0]
+	} else {
+		cookies := r.CookiesNamed(webShellCookie)
+		if len(cookies) != 1 {
+			return "", "", false
+		}
+		c = cookies[0]
 	}
 	raw := c.Value
 	if unescaped, err := url.PathUnescape(raw); err == nil {

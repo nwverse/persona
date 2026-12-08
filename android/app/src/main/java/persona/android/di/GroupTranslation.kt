@@ -7,12 +7,16 @@ import persona.feature.agents.AgentsDraftSource
 import persona.feature.agents.AgentsOperationsBindings
 import persona.feature.agents.AgentsWiringState
 import persona.feature.chat.ChatAppBindings
+import persona.core.inbox.InboxRecord
 import persona.core.inbox.InboxSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import java.io.File
+
+internal fun acknowledgeGroupNotify(deliveryId: String, connection: (String?) -> HubConnection?): Boolean =
+    connection(GroupKeys.namespaceOf(deliveryId))?.acknowledgeNotify(GroupKeys.raw(deliveryId)) ?: false
 
 /**
  * Moves one group's values between its own plain machine ids (what its hubs, data and repositories use) and the ids
@@ -75,7 +79,7 @@ internal class GroupNames(val namespace: String?) {
         is InteractionResolvedEvent -> value.copy(id = interactionId(value.id))
         is InteractionReansweredEvent -> value.copy(id = interactionId(value.id))
         is NotifyEvent -> value.copy(machineId = machineId(value.machineId), interactionId = value.interactionId?.let(::interactionId),
-            id = value.id?.let(::interactionId))
+            id = value.id?.let(::interactionId), deliveryId = value.deliveryId?.let(::interactionId))
         is FleetEvent -> value.copy(fleet = fleet(value.fleet))
         is DeltaEvent -> value.copy(machineId = machineId(value.machineId))
         is ScreenEvent -> value.copy(machineId = machineId(value.machineId))
@@ -145,6 +149,7 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
                 }
             }
         } },
+        review = review?.inGroup(names),
     )
 }
 
@@ -300,6 +305,7 @@ internal fun MachineManagement.inGroup(names: GroupNames): MachineManagement {
         override suspend fun reconnect(machineId: String) = source.reconnect(names.rawMachine(machineId))
         override suspend fun startLinkSwitch(machineId: String) = source.startLinkSwitch(names.rawMachine(machineId))
         override suspend fun rename(machineId: String, name: String) = source.rename(names.rawMachine(machineId), name)
+        override suspend fun remove(machineId: String) = source.remove(names.rawMachine(machineId))
         override suspend fun deploy(machineId: String) = source.deploy(names.rawMachine(machineId))
         override suspend fun herdr(machineId: String) = source.herdr(names.rawMachine(machineId))
         override suspend fun startHerdr(machineId: String) = source.startHerdr(names.rawMachine(machineId))
@@ -382,6 +388,7 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))
         override suspend fun archiveConversation(session: SessionKey) = source.archiveConversation(names.raw(session))
         override suspend fun unarchiveConversation(session: SessionKey) = source.unarchiveConversation(names.raw(session))
+        override suspend fun deleteConversation(session: SessionKey) = source.deleteConversation(names.raw(session))
         override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = source.setConversationTags(names.raw(session), tags)
         override suspend fun archivedConversations() = source.archivedConversations().map(names::session)
         override suspend fun searchChats(query: String, limit: Int) = source.searchChats(query, limit)?.let { answer ->
@@ -403,6 +410,8 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun deleteTask(id: String) = source.deleteTask(id)
         override suspend fun runTask(id: String) = names.key(source.runTask(id))
         override suspend fun freshTask(id: String) = source.freshTask(id).local()
+        override suspend fun previewCron(expression: String) = source.previewCron(expression)
+        override suspend fun revokeTaskStartGrant(id: String, kind: String?) = source.revokeTaskStartGrant(id, kind).local()
         override suspend fun runs() = source.runs().map { it.copy(machineId = it.machineId?.let(names::machineId)) }
         override suspend fun notes() = source.notes().let { it.copy(machineId = names.machineId(it.machineId)) }
         override suspend fun setNotes(text: String) = source.setNotes(text)
@@ -432,6 +441,21 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
             source.changeConversationCategories(names.raw(session), add, remove)
         override suspend fun extensionTrust() = source.extensionTrust()
         override suspend fun setExtensionTrust(id: String, trust: persona.core.contracts.api.ExtensionTrust) = source.setExtensionTrust(id, trust)
+        override suspend fun taskTrust() = source.taskTrust().map { kind ->
+            kind.copy(machine = kind.machine.takeIf { it.isNotBlank() }?.let(names::machineId).orEmpty())
+        }
+        override suspend fun revokeTaskTrust(key: String) = source.revokeTaskTrust(key)
+        override suspend fun leaders() = source.leaders()
+        override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?) =
+            source.updateDirectionNotes(id, notes, notesAt)
+        override suspend fun repositories() = source.repositories()
+        override suspend fun repositoryProviders() = source.repositoryProviders()
+        override suspend fun previewRepository(url: String, provider: String) = source.previewRepository(url, provider)
+        override suspend fun createRepository(input: persona.core.contracts.api.RepositoryInput) = source.createRepository(input)
+        override suspend fun updateRepository(id: String, input: persona.core.contracts.api.RepositoryInput) =
+            source.updateRepository(id, input)
+        override suspend fun deleteRepository(id: String) = source.deleteRepository(id)
+        override suspend fun restoreRepository(id: String, receipt: String) = source.restoreRepository(id, receipt)
     }
 }
 
@@ -465,9 +489,13 @@ internal fun AssistantConversations.inGroup(names: GroupNames, scope: CoroutineS
         override suspend fun refresh() = source.refresh()
         override suspend fun updateRecentTaskChats(value: Boolean?) = source.updateRecentTaskChats(value)
         override suspend fun recentTaskChatsUpdater() = source.recentTaskChatsUpdater()
+        override suspend fun beginConversationArchive(session: SessionKey, archived: Boolean) =
+            source.beginConversationArchive(names.raw(session), archived)
         override suspend fun startConversation() = names.key(source.startConversation())
         override suspend fun startConversation(launcher: String) = names.key(source.startConversation(launcher))
         override suspend fun startConversation(pick: persona.core.contracts.ModelPick) = names.key(source.startConversation(pick))
+        override suspend fun startConversation(pick: persona.core.contracts.ModelPick, serviceTier: String?) =
+            names.key(source.startConversation(pick, serviceTier))
         override suspend fun mainConversationOrNull(manager: String) = source.mainConversationOrNull(manager)?.let(names::key)
         // another manager's main conversation (docs/assistant/managers.md step 4), in this group's merged ids
         override suspend fun mainConversationOf(manager: String) = names.key(source.mainConversationOf(manager))
@@ -523,6 +551,8 @@ internal fun AgentCreationService.inGroup(names: GroupNames): AgentCreationServi
         override suspend fun start(request: AgentStartRequest, operationId: String) =
             result(source.start(request.copy(machineId = names.rawMachine(request.machineId)), operationId))
         override suspend fun operation(operationId: String) = result(source.operation(operationId))
+        override suspend fun operation(operationId: String, machineId: String) =
+            result(source.operation(operationId, names.rawMachine(machineId)))
         override suspend fun newAgentModel() = source.newAgentModel()
         override suspend fun newAgentModel(machineId: String) = source.newAgentModel(names.rawMachine(machineId))
         override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) =
@@ -573,6 +603,28 @@ internal fun PortOpener.inGroup(names: GroupNames): PortOpener {
     }
 }
 
+internal fun ReviewApi.inGroup(names: GroupNames): ReviewApi {
+    if (names.plain) return this
+    val source = this
+    return object : ReviewApi {
+        override suspend fun getSessionReviewState(machine: String, session: String) =
+            source.getSessionReviewState(names.rawMachine(machine), session)
+        override suspend fun startSessionReview(machine: String, session: String, request: SessionReviewRequest) =
+            source.startSessionReview(names.rawMachine(machine), session, request)
+        override suspend fun getSecondOpinionStatus(manager: String?) =
+            source.getSecondOpinionStatus(manager)
+        override suspend fun requestSecondOpinion(request: SecondOpinionRequest, manager: String?) =
+            source.requestSecondOpinion(
+                request.copy(
+                    draftTasks = request.draftTasks?.map { task ->
+                        task.copy(machine = task.machine.takeIf(String::isNotBlank)?.let(names::rawMachine).orEmpty())
+                    },
+                ),
+                manager,
+            )
+    }
+}
+
 internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
     if (names.plain) return this
     val source = this
@@ -580,6 +632,8 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun directory(machineId: String, cwd: String, path: String) = source.directory(names.rawMachine(machineId), cwd, path)
         override suspend fun file(machineId: String, cwd: String, path: String) = source.file(names.rawMachine(machineId), cwd, path)
         override suspend fun filePreview(machineId: String, cwd: String, path: String) = source.filePreview(names.rawMachine(machineId), cwd, path)
+        override suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean) =
+            source.boundedFile(names.rawMachine(machineId), cwd, path, budget, preview)
         override suspend fun status(machineId: String, cwd: String) = source.status(names.rawMachine(machineId), cwd)
         override suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean) =
             source.diff(names.rawMachine(machineId), cwd, path, staged)
@@ -589,6 +643,14 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = source.stat(names.rawMachine(machineId), cwd, paths)
         override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
             source.download(names.rawMachine(machineId), cwd, path, into)
+        override suspend fun download(
+            machineId: String, cwd: String, path: String, into: java.io.File,
+            onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.download(names.rawMachine(machineId), cwd, path, into, onProgress)
+        override suspend fun download(
+            machineId: String, cwd: String, path: String, into: java.io.OutputStream,
+            onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.download(names.rawMachine(machineId), cwd, path, into, onProgress)
         override suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?) =
             source.readLogTail(names.rawMachine(machineId), cwd, path, manager)
         override fun comparesVersions(machineId: String) = source.comparesVersions(names.rawMachine(machineId))
@@ -604,14 +666,44 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
             source.move(names.rawMachine(machineId), cwd, path, directory, conflict)
         override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = source.trash(names.rawMachine(machineId), cwd, paths)
         override suspend fun restore(machineId: String, trashIds: List<String>) = source.restore(names.rawMachine(machineId), trashIds)
+        override fun reviewsChanges(machineId: String) = source.reviewsChanges(names.rawMachine(machineId))
+        override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) =
+            source.review(names.rawMachine(machineId), cwd, target)
     }
+}
+
+/** Translates one inbox record's group-local machine IDs into the merged multi-hub namespace. */
+internal fun InboxRecord.inGroup(names: GroupNames): InboxRecord {
+    if (names.plain) return this
+    val translatedAgent = agent?.let { a ->
+        a.copy(machineId = a.machineId?.takeIf(String::isNotBlank)?.let(names::machineId))
+    }
+    val translatedHandling = event.handling?.let { h ->
+        h.copy(machineId = h.machineId?.takeIf(String::isNotBlank)?.let(names::machineId))
+    }
+    val translatedChain = event.chain.map { entry ->
+        val link = entry.link
+        if (link != null && link.type == "session" && !link.machineId.isNullOrBlank()) {
+            entry.copy(link = link.copy(machineId = names.machineId(link.machineId!!)))
+        } else entry
+    }
+    val translatedLinkedTasks = event.linkedTasks.map { task ->
+        val rawMachine = task.leaderMachineId?.takeIf(String::isNotBlank)
+        if (rawMachine != null) task.copy(leaderMachineId = names.machineId(rawMachine)) else task
+    }
+    return copy(
+        agent = translatedAgent,
+        event = event.copy(
+            handling = translatedHandling,
+            chain = translatedChain,
+            linkedTasks = translatedLinkedTasks,
+        ),
+    )
 }
 
 /** The inbox items and Persona outbox of the selected group, whose own transports speak plain ids. */
 internal fun InboxSnapshot.inGroup(names: GroupNames) = if (names.plain) this else copy(
-    records = records.map { record -> record.agent?.let { agent ->
-        record.copy(agent = agent.copy(machineId = agent.machineId?.let(names::machineId)))
-    } ?: record },
+    records = records.map { it.inGroup(names) },
 )
 
 /**

@@ -11,10 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// A conversation in a track other than the main space (a domain space, the health space) gets a short context of its
-// own with each message instead of the main chat's snapshot (#13499, docs/assistant/health.md "Tracks and kinds"):
-// the time, the track and the owner's language. What the snapshot tells (Agents, computers, unread Lark chats, tasks,
-// the knowledge base) is the main chat's work, and a track's conversation neither acts on it nor should see it.
+// A conversation in a space gets a short context of its own with each message instead of the main chat's full snapshot:
+// the time, the space, and the owner's language. Space conversations have the same tool capabilities as main and query
+// Agents, computers, tasks, and other conversations on demand, with their default list scope set to their own space.
 
 // spaceContextMax bounds a track conversation's context, in characters.
 const spaceContextMax = 600
@@ -34,13 +33,22 @@ const spaceLookupTimeout = 2 * time.Second
 // resolve an unambiguous space, and suppressMain is true when concurrent starts span different spaces so a space
 // conversation never receives the main snapshot (#17557).
 func (s *Service) contextTrack(ctx context.Context, p ContextParams, background bool) (track string, suppressMain bool) {
+	track, suppressMain, _ = s.contextSpace(ctx, p, background)
+	return track, suppressMain
+}
+
+// contextSpace is contextTrack and whether the space was told: the conversation is the main one, a leader or the
+// supervisor, or its space came from a record (noted, listed, the node's directory, an unambiguous start). known is
+// false when nothing says: the conversation then gets the main snapshot as before, minus what only the main space
+// may see (the recently notified list, notified_snapshot.go).
+func (s *Service) contextSpace(ctx context.Context, p ContextParams, background bool) (track string, suppressMain, known bool) {
 	id := p.SessionID
 	if background || (id != "" && (s.isMain(ctx, id) || s.isLeader(ctx, id))) {
-		return "", false
+		return "", false, true
 	}
 	if id != "" {
 		if space, ok := s.notedSpaces(ctx, []string{id})[id]; ok {
-			return space, false
+			return space, false, true
 		}
 	}
 	machine := cmp.Or(p.MachineID, s.settings(ctx).MachineID)
@@ -48,27 +56,25 @@ func (s *Service) contextTrack(ctx context.Context, p ContextParams, background 
 		lctx, cancel := context.WithTimeout(ctx, spaceLookupTimeout)
 		defer cancel()
 		if c, ok := s.session(lctx, machine, id); ok {
-			return runSpace(c), false
+			return runSpace(c), false, true
 		}
 	}
 	if cwd := strings.TrimSpace(p.Cwd); cwd != "" {
-		return runSpace(proto.Session{Cwd: cwd}), false
+		return runSpace(proto.Session{Cwd: cwd}), false, true
 	}
 	if machine != "" {
 		if space, known, ambiguous := s.startingSpace(machine, id); known {
-			return space, false
+			return space, false, true
 		} else if ambiguous {
-			return "", true
+			return "", true, false
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // spaceContext is the context of a conversation in track slug (prompts/assistant/space_context.md), at most
 // spaceContextMax characters; "" for a track whose kind asks for none (context "none"). A track the registry does not
-// know (an archived kind's, one from a newer manager) still gets this one, never the main chat's snapshot, named by
-// its slug. A kind asking for the engineering context gets this one too for now: the snapshot is the main
-// conversation's, and a track of the orchestration kind has no leaders of its own yet.
+// know still gets this short context named by its slug rather than the main chat's snapshot.
 func (s *Service) spaceContext(ctx context.Context, slug string) string {
 	title := slug
 	health := false

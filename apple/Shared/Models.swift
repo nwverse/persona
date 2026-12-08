@@ -1426,6 +1426,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The launcher / model / effort picked for this assistant conversation (#5033, `model_pick`); nil: it follows the
     /// Main chat default or keeps what it runs. Only the manager names it, on assistant conversations.
     var modelPick: ModelPick? = nil
+    /// Pending terminal launcher/engine switch scheduled to run on the next owner composer message (`pending_switch`).
+    var pendingSwitch: AgentPendingSwitchFields? = nil
+    /// Earlier engine legs for a terminal Agent that switched between Claude Code and Codex (`engine_history`).
+    var engineHistory: [AgentEngineLegFields]? = nil
     /// What the model saw in the agent's latest reply, and the model's window (#3289, node: `context_tokens` /
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
@@ -1448,6 +1452,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var assistant: Bool
     /// An assistant conversation moved out of the sidebar (listed under Archived; nothing is deleted).
     var archived: Bool? = nil
+    /// A permanent assistant conversation tombstone. Older hubs omit it.
+    var deleted: Bool? = nil
     /// Guest conversation flag (`guest`, #18238); guest sessions do not support rewind or in-place editing.
     var guest: Bool? = nil
     /// Runtime/model switch currently in flight (`switching`, #18238); transiently blocks rewind/edit.
@@ -1467,7 +1473,17 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var alsoOpenIn: [String]? = nil
     var spaceID: String?
     var spaceName: String?
+    /// The node-reported role of the workspace (`space_role: "home"` for My terminals); nil for ordinary workspaces.
+    var spaceRole: String? = nil
     var spaceIndex: Int?
+
+    /// Whether this Agent runs inside the computer's home space (My terminals).
+    var isHomeSpace: Bool { spaceRole == "home" }
+
+    /// The space's localized display name: My terminals for the home space, raw `spaceName` for ordinary workspaces.
+    var displaySpaceName: String? {
+        isHomeSpace ? String(localized: "My terminals", comment: "Name of the computer's space for personal shell terminals") : spaceName
+    }
     /// The space this one is nested under in its host (same machine and `spaceKind`): an Orca child worktree's parent
     /// (`parent_space_id`, #2073). Nil for a top-level space and from older nodes.
     var parentSpaceID: String? = nil
@@ -1543,6 +1559,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `background_working`, #2935): set only with `state` working. False from older hubs. A task counts it as waiting
     /// (`waitsToBeWoken`, #3274).
     var backgroundWorking: Bool = false
+    /// When the session's background commands stopped using CPU or writing output. The hub omits it when they recover.
+    var backgroundStalledSince: Date? = nil
     /// What it is doing when its latest step is a tool call no words came after (「在跑测试」「在读 tasks.go」), and since
     /// when; nil once it writes again. The hub's `activity` / `activity_at` (docs/protocol/protocol.md); older hubs send neither.
     var activity: String? = nil
@@ -1640,6 +1658,16 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var waitsInBackground: Bool {
         agentView.waitsInBackground && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
     }
+
+    /// A finished turn can still have stalled commands even when the hub has settled the session as Idle or Unread.
+    var backgroundCommandStallSince: Date? { backgroundWaiting ? nil : backgroundStalledSince }
+
+    /// As in the Web list, the hint annotates Working without changing the row's state or counts.
+    var workingRowStalledSince: Date? {
+        guard let since = backgroundCommandStallSince, backgroundWorking, agentView.phase == .working else { return nil }
+        return since
+    }
+
     /// How many subagents the row says are running: its own reported count and its working folded children, once.
     var shownRunningChildren: Int { ChildSessions.shownRunning(self) }
     /// Unified parent-row rollup for subagents: Needs you > Running > quiet.
@@ -1897,6 +1925,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case hiddenByDirectory = "hidden_by_directory"
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
+        case pendingSwitch = "pending_switch", engineHistory = "engine_history"
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
@@ -1911,10 +1940,11 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
+        case backgroundStalledSince = "background_stalled_since"
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
-             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, guest, switching, pendingInput = "pending_input", state, view,
+             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, deleted, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
-             spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
+             spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceRole = "space_role", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
              updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
@@ -1985,6 +2015,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         serviceTiers = try c.decodeIfPresent([SessionServiceTier].self, forKey: .serviceTiers)
         // The conversation's own pick (#5033): an odd one never drops the session, which then follows its default.
         modelPick = (try? c.decodeIfPresent(ModelPick.self, forKey: .modelPick)).flatMap { $0 }
+        pendingSwitch = (try? c.decodeIfPresent(AgentPendingSwitchFields.self, forKey: .pendingSwitch)).flatMap { $0 }
+        engineHistory = (try? c.decodeIfPresent([AgentEngineLegFields].self, forKey: .engineHistory)).flatMap { $0.isEmpty ? nil : $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
         promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
@@ -1998,6 +2030,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
             ?? legacy.decodeIfPresent(Bool.self, forKey: HubNaming.Field(LegacyNames.startedByField)) ?? false
         assistant = try c.decodeIfPresent(Bool.self, forKey: .assistant) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted)
         guest = try? c.decodeIfPresent(Bool.self, forKey: .guest)
         switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
         pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
@@ -2008,6 +2041,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         alsoOpenIn = (try? c.decodeIfPresent([String].self, forKey: .alsoOpenIn)).flatMap { $0.isEmpty ? nil : $0 }
         spaceID = try c.decodeIfPresent(String.self, forKey: .spaceID)
         spaceName = try c.decodeIfPresent(String.self, forKey: .spaceName)
+        spaceRole = try c.decodeIfPresent(String.self, forKey: .spaceRole)
         spaceIndex = try c.decodeIfPresent(Int.self, forKey: .spaceIndex)
         parentSpaceID = try c.decodeIfPresent(String.self, forKey: .parentSpaceID)
         slotID = try c.decodeIfPresent(String.self, forKey: .slotID)
@@ -2044,6 +2078,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         awaitsReply = (try? c.decodeIfPresent(Bool.self, forKey: .awaitsReply)).flatMap { $0 } ?? false
         backgroundWaiting = (try? c.decodeIfPresent(Bool.self, forKey: .backgroundWaiting)).flatMap { $0 } ?? false
         backgroundWorking = (try? c.decodeIfPresent(Bool.self, forKey: .backgroundWorking)).flatMap { $0 } ?? false
+        backgroundStalledSince = (try? c.decodeIfPresent(Date.self, forKey: .backgroundStalledSince)).flatMap { $0.isMeaningful ? $0 : nil }
         activity = try c.decodeIfPresent(String.self, forKey: .activity)
         activityAt = try c.decodeIfPresent(Date.self, forKey: .activityAt)
         pendingInteractions = try c.decodeIfPresent(Int.self, forKey: .pendingInteractions) ?? 0
@@ -2096,6 +2131,34 @@ nonisolated struct LenientText: Codable, Hashable, Sendable {
     }
 }
 
+/// One running background task or monitor holding a kept queued message back (`proto.BlockingBackgroundTask`, #25181).
+nonisolated struct BlockingBackgroundTask: Codable, Hashable, Sendable {
+    var description: String
+    var startedAt: Date? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case description
+        case startedAt = "started_at"
+    }
+
+    init(description: String, startedAt: Date? = nil) {
+        self.description = description
+        self.startedAt = startedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .startedAt) {
+            let parsed = JSON.parseDate(raw)
+            startedAt = parsed.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        } else {
+            let parsed = try? c.decodeIfPresent(Date.self, forKey: .startedAt)
+            startedAt = parsed.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        }
+    }
+}
+
 /// One of `Session.undelivered`: the owner's message the assistant keeps after it could not go in (#10194).
 nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable {
     /// Its client_msg_id.
@@ -2110,10 +2173,80 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
     var nextAt: Date? = nil
     var error: String? = nil
     var deleteOnly: Bool? = nil
+    /// True when waiting behind active conversation work (busy, compacting, or earlier queued messages).
+    var queued: Bool? = nil
     /// An Agent message held by its computer's manager. Its error is the complete status line.
     var computer: String? = nil
+    /// Logical delivery-queue reason (`proto.UndeliveredReason`), kept separate from `blocker`.
+    var reason: String? = nil
+    /// Specific non-turn condition holding a queued kept message back (such as `background_tasks`, #25181).
+    var blocker: String? = nil
+    /// Running background tasks or monitors holding this message back while `blocker == "background_tasks"`.
+    var backgroundTasks: [BlockingBackgroundTask]? = nil
+    /// Total count of blocking background tasks or monitors while `blocker == "background_tasks"`.
+    var backgroundTasksCount: Int? = nil
 
     static let agentHoldFeature = "agent_message_hold"
+    static let backgroundTasksBlocker = "background_tasks"
+    static let maxBackgroundTasksListed = 3
+
+    init(
+        id: String,
+        text: String,
+        images: Int? = nil,
+        at: Date,
+        state: String,
+        attempts: Int? = nil,
+        nextAt: Date? = nil,
+        error: String? = nil,
+        deleteOnly: Bool? = nil,
+        queued: Bool? = nil,
+        computer: String? = nil,
+        reason: String? = nil,
+        blocker: String? = nil,
+        backgroundTasks: [BlockingBackgroundTask]? = nil,
+        backgroundTasksCount: Int? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.images = images
+        self.at = at
+        self.state = state
+        self.attempts = attempts
+        self.nextAt = nextAt
+        self.error = error
+        self.deleteOnly = deleteOnly
+        self.queued = queued
+        self.computer = computer
+        self.reason = reason
+        self.blocker = blocker
+        self.backgroundTasks = backgroundTasks
+        self.backgroundTasksCount = backgroundTasksCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        text = try c.decode(String.self, forKey: .text)
+        images = try? c.decodeIfPresent(Int.self, forKey: .images)
+        at = try c.decode(Date.self, forKey: .at)
+        state = try c.decode(String.self, forKey: .state)
+        attempts = try? c.decodeIfPresent(Int.self, forKey: .attempts)
+        nextAt = try? c.decodeIfPresent(Date.self, forKey: .nextAt)
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+        deleteOnly = try? c.decodeIfPresent(Bool.self, forKey: .deleteOnly)
+        queued = try? c.decodeIfPresent(Bool.self, forKey: .queued)
+        computer = try? c.decodeIfPresent(String.self, forKey: .computer)
+        reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        blocker = try? c.decodeIfPresent(String.self, forKey: .blocker)
+        if let rawTasks = try? c.decodeIfPresent([Lossy<BlockingBackgroundTask>].self, forKey: .backgroundTasks) {
+            backgroundTasks = rawTasks.compactMap(\.value)
+        } else {
+            backgroundTasks = nil
+        }
+        backgroundTasksCount = try? c.decodeIfPresent(Int.self, forKey: .backgroundTasksCount)
+    }
+
     var heldForComputer: Bool { computer?.isEmpty == false }
     var heldStatus: String? {
         guard heldForComputer else { return nil }
@@ -2121,14 +2254,172 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
         return gaveUp ? String(localized: "Delivery status unknown") : String(localized: "Waiting to send")
     }
 
-    /// The hub's names (`proto.UndeliveredMessage`): one enum, #10775 (`delete_only`) and #10440 (`next_at`) each added one.
+    /// The hub's names (`proto.UndeliveredMessage`): one enum, #10775 (`delete_only`), #10440 (`next_at`), #25181 (`blocker`, `background_tasks`, `background_tasks_count`).
     private enum CodingKeys: String, CodingKey {
-        case id, text, images, at, state, attempts, error, computer
+        case id, text, images, at, state, attempts, error, queued, computer, reason, blocker
         case nextAt = "next_at", deleteOnly = "delete_only"
+        case backgroundTasks = "background_tasks", backgroundTasksCount = "background_tasks_count"
     }
 
     var gaveUp: Bool { state == "failed" }
+    var isQueued: Bool { queued == true && !gaveUp }
     var canRetry: Bool { gaveUp && deleteOnly != true }
+
+    /// True when this waiting assistant message is blocked only by running background tasks or monitors (#25101).
+    var isBackgroundBlocked: Bool {
+        state == "waiting"
+            && (reason?.isEmpty ?? true)
+            && !heldForComputer
+            && blocker == Self.backgroundTasksBlocker
+    }
+
+    /// Total number of blocking background tasks reported on this message (0 when none reported).
+    var blockingBackgroundTaskCount: Int {
+        max(backgroundTasksCount ?? 0, backgroundTasks?.count ?? 0)
+    }
+
+    /// True when at least one blocking background task carries a start time whose running duration refreshes live.
+    var hasBlockingTaskStartTimes: Bool {
+        (backgroundTasks ?? []).contains { $0.startedAt != nil }
+    }
+
+    /// One formatted blocking task row for display in the composer banner and queued bubble.
+    nonisolated struct BlockingTaskDisplay: Hashable, Sendable {
+        var title: String
+        var runningText: String?
+        var inlineText: String
+    }
+
+    /// Formats a running background task duration (`<1 min`, `N min`, `H hr`, `H hr M min`).
+    static func backgroundTaskDuration(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval))
+        if seconds < 60 { return String(localized: "<1 min [Undelivered Background]") }
+        let mins = seconds / 60
+        if mins < 60 { return String(localized: "\(mins) min [Undelivered Background]") }
+        let hours = mins / 60
+        let rem = mins % 60
+        if rem == 0 { return String(localized: "\(hours) hr [Undelivered Background]") }
+        return String(localized: "\(hours) hr \(rem) min [Undelivered Background]")
+    }
+
+    /// Localized "+N more" suffix when more than `maxBackgroundTasksListed` background tasks are running.
+    static func backgroundTasksOverflowText(_ count: Int) -> String {
+        String(localized: "+\(count) more [Undelivered Background]")
+    }
+
+    /// Structured task rows (up to `maxBackgroundTasksListed`) and remaining overflow count.
+    func backgroundTaskDisplayItems(now: Date = .now) -> (rows: [BlockingTaskDisplay], overflowCount: Int) {
+        let tasks = backgroundTasks ?? []
+        let shown = tasks.prefix(Self.maxBackgroundTasksListed)
+        let rows: [BlockingTaskDisplay] = shown.map { task in
+            let trimmed = task.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = trimmed.isEmpty ? String(localized: "background task [Undelivered Background]") : trimmed
+            if let startedAt = task.startedAt {
+                let duration = Self.backgroundTaskDuration(now.timeIntervalSince(startedAt))
+                return BlockingTaskDisplay(
+                    title: title,
+                    runningText: String(localized: "running \(duration) [Undelivered Background]"),
+                    inlineText: String(localized: "\(title), running \(duration) [Undelivered Background]")
+                )
+            }
+            return BlockingTaskDisplay(title: title, runningText: nil, inlineText: title)
+        }
+        let overflow = max(0, blockingBackgroundTaskCount - rows.count)
+        return (rows, overflow)
+    }
+
+    /// Headline shown at the top of the composer banner.
+    func backgroundBlockerHeadline() -> String {
+        let total = blockingBackgroundTaskCount
+        if total == 1 {
+            return String(localized: "Waiting for 1 background task [Undelivered Background]")
+        }
+        if total > 1 {
+            return String(localized: "Waiting for \(total) background tasks [Undelivered Background]")
+        }
+        if let error, !error.isEmpty { return error }
+        return String(localized: "Waiting for background tasks — will send when they end [Undelivered Background]")
+    }
+
+    /// Reassurance footer shown in the composer banner when a count is present.
+    func backgroundBlockerFooter() -> String? {
+        let total = blockingBackgroundTaskCount
+        guard total > 0 else { return nil }
+        if total == 1 {
+            return String(localized: "Your message will be sent automatically when it ends. [Undelivered Background]")
+        }
+        return String(localized: "Your message will be sent automatically when they end. [Undelivered Background]")
+    }
+
+    /// Complete single-line/multi-line summary shown under queued bubbles and in accessibility labels.
+    func backgroundBlockerLine(now: Date = .now) -> String {
+        let total = blockingBackgroundTaskCount
+        if total > 0 {
+            let items = backgroundTaskDisplayItems(now: now)
+            if !items.rows.isEmpty {
+                var parts = items.rows.map(\.inlineText)
+                if items.overflowCount > 0 {
+                    parts.append(Self.backgroundTasksOverflowText(items.overflowCount))
+                }
+                let sep = String(localized: "undelivered.background.separator", defaultValue: "; ", comment: "Separator between blocking background tasks")
+                let joined = parts.joined(separator: sep)
+                if total == 1 {
+                    return String(localized: "Waiting for 1 background task: \(joined) — will send when it ends [Undelivered Background]")
+                }
+                return String(localized: "Waiting for \(total) background tasks: \(joined) — will send when they end [Undelivered Background]")
+            }
+            if total == 1 {
+                return String(localized: "Waiting for 1 background task — will send when it ends [Undelivered Background]")
+            }
+            return String(localized: "Waiting for \(total) background tasks — will send when they end [Undelivered Background]")
+        }
+        if let error, !error.isEmpty { return error }
+        return String(localized: "Waiting for background tasks — will send when they end [Undelivered Background]")
+    }
+
+    /// First kept message blocked by running background tasks, for the composer banner.
+    static func backgroundBlockedMessage(in list: [UndeliveredMessage]) -> UndeliveredMessage? {
+        list.first(where: \.isBackgroundBlocked)
+    }
+
+    /// Plain-language refusal reason for `POST /api/v1/assistant/conversations/{id}/undelivered/{msg}/stop-background-and-send`.
+    static func stopBackgroundTasksRefusalMessage(for error: Error, hasPendingQuestion: Bool = false) -> String {
+        guard let api = error as? APIError else {
+            return error.localizedDescription
+        }
+        let code = api.code?.lowercased() ?? ""
+        let reason = api.fields["reason"]?.lowercased() ?? ""
+        let lowerMessage = api.message.lowercased()
+
+        if code == "dialog_open"
+            || reason == "pending_question" || reason == "pending_ask" || reason == "question" || reason == "dialog_open" {
+            return String(localized: "Answer the pending question in this conversation before stopping background tasks. [Undelivered Background]")
+        }
+        if code == "compacting" || code == "conversation_compacting"
+            || (code == "conversation_busy" && reason == "compacting")
+            || reason == "compacting" {
+            return String(localized: "This conversation is compacting its context. Wait for compaction to finish before stopping background tasks. [Undelivered Background]")
+        }
+        if code == "conversation_busy" && reason == "turn" {
+            if hasPendingQuestion {
+                return String(localized: "Answer the pending question in this conversation before stopping background tasks. [Undelivered Background]")
+            }
+            return String(localized: "This conversation is currently replying. Wait for the current reply to finish before stopping background tasks. [Undelivered Background]")
+        }
+        if code == "node_outdated" || code == "unknown_method" || code == "method_not_found" || code == "unsupported"
+            || lowerMessage.contains("unknown method")
+            || lowerMessage.contains("update persona link")
+            || api.status == 405 {
+            return String(localized: "Update Persona Link on this computer to stop background tasks from here. [Undelivered Background]")
+        }
+        if code == "conversation_busy" || code == "busy" {
+            if let userMessage = api.userMessage, !userMessage.isEmpty { return userMessage }
+            if !api.message.isEmpty { return api.message }
+            return String(localized: "This conversation is currently busy. Wait for the current work to finish before stopping background tasks. [Undelivered Background]")
+        }
+        if let desc = api.errorDescription, !desc.isEmpty { return desc }
+        return api.message
+    }
 
     /// The row's kept messages to draw: not one the transcript has (`landed`: its items' client_msg_ids) nor one this
     /// phone still draws as sending or arriving (`drawn`: those bubbles' ids), compared case-insensitively. The row can
@@ -2467,7 +2758,7 @@ nonisolated struct LoopInfo: Codable, Hashable, Sendable {
 /// A Bash command or subagent running in the background (`run_in_background`), until it reports back.
 nonisolated struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
     var id: String
-    var kind: String // "shell" | "agent"
+    var kind: String // "shell" | "monitor" | "agent" | "workflow"
     var description: String?
     var command: String?
     var outputFile: String?
@@ -2480,6 +2771,9 @@ nonisolated struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
     var isAgent: Bool { kind == "agent" }
     /// A multi-agent workflow (`kind: workflow`; its progress is in the session's `workflows`).
     var isWorkflow: Bool { kind == "workflow" }
+    /// The hub reports one stall for the session's background commands. Delegated agents and workflows keep their clocks.
+    func isStalled(since: Date?) -> Bool { since != nil && (kind == "shell" || kind == "monitor") }
+
     /// What to call it in one line: the description Claude gave, else the command.
     var title: String {
         if let d = description, !d.isEmpty { return d }
@@ -2564,7 +2858,30 @@ nonisolated extension Session {
         row.modelRestore = old.modelRestore
         row.compaction = old.compaction
         row.asks = old.asks
+        if row.pendingSwitch == nil { row.pendingSwitch = old.pendingSwitch }
+        if row.engineHistory == nil { row.engineHistory = old.engineHistory }
         return row
+    }
+
+    /// True when the row is a complete snapshot rather than a `summary=1` list summary.
+    nonisolated var isCompleteRow: Bool { listWaiting == nil }
+
+    /// Projection of this row onto the wire contract consumed by `PersonaAgentSwitch`.
+    nonisolated var agentSwitchFields: AgentSwitchSessionFields {
+        AgentSwitchSessionFields(
+            sessionId: SessionID(sessionID),
+            machineId: machineID.isEmpty ? nil : MachineID(machineID),
+            agent: agent.flatMap { $0.isEmpty ? nil : AgentSwitchEngine(rawValue: $0) },
+            launcher: launcher,
+            starting: starting,
+            pendingSwitch: pendingSwitch,
+            engineHistory: engineHistory,
+            paneId: paneID,
+            sourceKind: sourceKind,
+            assistant: assistant,
+            agentSurface: agentSurface,
+            host: host
+        )
     }
 }
 
@@ -3175,6 +3492,12 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     /// its images, a queued copy, or the notice it became (`/compact`). Nil from older hubs, or when the node could not
     /// tie it to one.
     var clientMsgID: String?
+    /// Claude Code took this message back before answering it (Esc, or the app's Interrupt, before any reply): the model
+    /// never had it and its words went back into Claude's input box. Set by the node on every item of the message (its
+    /// words, its pictures); nil from older hubs and on anything else, which reads as not withdrawn (`isWithdrawn`). Kept
+    /// in the store, never drawn as a sent message and never the start of a turn (docs/protocol/protocol.md "Withdrawn
+    /// messages", #24231).
+    var withdrawn: Bool? = nil
     /// kind == .notice: the context was compacted here (the hub's `compact`, or recognized by the app,
     /// `ChatStore.compactions`). Drawn as a divider across the chat (`CompactDivider`).
     var compact: Compaction?
@@ -3200,6 +3523,10 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var sourceFingerprint: String? = nil
     /// The model that wrote this assistant item, including tool work after the last words. Older hubs omit it.
     var model: String? = nil
+    /// The language an assistant reply is written in, "zh", "ja" or "en" (`text_lang`, #21695): set by the hub, nil when
+    /// it can't tell and from older hubs. A reply already in the interface language gets no Translate button
+    /// (`ReplyLanguage.offersTranslation`).
+    var textLang: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
@@ -3215,13 +3542,17 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
+        case withdrawn
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
-        case sourceFingerprint = "source_fingerprint"
+        case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
     }
+
+    /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
+    var isWithdrawn: Bool { withdrawn == true }
 
     /// The text without the line the hub adds where it cut it (the app offers the whole text itself).
     var cutText: String {
@@ -3294,9 +3625,19 @@ nonisolated struct Question: Codable, Hashable, Sendable, Identifiable {
     var header: String?
     var multiSelect: Bool
     var options: [QuestionOption]
+    var body: String?
+    var bodyFormat: String?
     var id: String { question }
 
-    enum CodingKeys: String, CodingKey { case question, header, options; case multiSelect = "multi_select" }
+    static func hasBody(_ body: String?) -> Bool {
+        body?.unicodeScalars.contains { !$0.properties.isWhitespace } == true
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case question, header, options, body
+        case multiSelect = "multi_select"
+        case bodyFormat = "body_format"
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -3304,13 +3645,17 @@ nonisolated struct Question: Codable, Hashable, Sendable, Identifiable {
         header = try c.decodeIfPresent(String.self, forKey: .header)
         multiSelect = try c.decodeIfPresent(Bool.self, forKey: .multiSelect) ?? false
         options = try c.decodeIfPresent([QuestionOption].self, forKey: .options) ?? []
+        body = try c.decodeIfPresent(String.self, forKey: .body)
+        bodyFormat = try c.decodeIfPresent(String.self, forKey: .bodyFormat)
     }
 
-    init(question: String, header: String?, multiSelect: Bool, options: [QuestionOption]) {
+    init(question: String, header: String?, multiSelect: Bool, options: [QuestionOption], body: String? = nil, bodyFormat: String? = nil) {
         self.question = question
         self.header = header
         self.multiSelect = multiSelect
         self.options = options
+        self.body = body
+        self.bodyFormat = bodyFormat
     }
 }
 
@@ -3391,8 +3736,14 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var toolName: String?
     var toolUseID: String?
     var questions: [Question]?
+    var hasQuestionBody: Bool {
+        kind == .question && questions?.contains { Question.hasBody($0.body) } == true
+    }
     /// Whether this question's runtime can release its waiter without an answer (`cancel` on Resolution).
     var canCancel: Bool?
+    /// Whether the hub can accept an answer before it reaches the Agent (#18270).
+    var canQueueAnswer: Bool?
+    var answerDelivery: String?
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
     var planThen: String?
@@ -3406,10 +3757,27 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// The terminal asks for a password: typed into a password field, not kept anywhere.
     var secret: Bool?
     var fields: [InteractionField]?
-    /// Something to fill in before it can be allowed: every quick Allow (lists, menus, Siri, the watch) is off. The
-    /// password card counts even without its field, so no path allows it without a password, and so does an MCP form or
-    /// link, answered only on its card, and a hand-off card, approved on its card alone.
-    var requiresInput: Bool { !(fields ?? []).isEmpty || isSecretRun || isSecretHandoff || kind == .elicitation }
+    /// Candidate outbound sender identities offered on outbound message permission cards.
+    var senderOptions: [SenderOption]? = nil
+    /// Server-chosen default sender key; empty or disabled requires an explicit user pick (Non-Auto-Promotion).
+    var defaultSender: String? = nil
+    /// Editable outbound message body offered on editable permission cards.
+    var editableText: String? = nil
+    /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
+    /// before it, and from one in a shape this build cannot read: the app's own rules then.
+    var card: PendingCard? = nil
+    /// True when the card offers explicit outbound sender identities to pick from.
+    var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
+    /// True when the card carries an editable outbound message body.
+    var hasEditableText: Bool { editableText != nil }
+    /// True when the permission card needs interactive review in the full form (sender choice and/or inline editing).
+    var requiresInteractiveApproval: Bool { kind == .permission && (hasSenderOptions || hasEditableText) }
+    /// Form fields or password-run inputs that route to `PermissionInputForm`.
+    var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
+    /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
+    /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, and interactive outbound approval cards.
+    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -3513,6 +3881,19 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var ownerApprovalPhrases: [String]?
     /// True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps hand-back.
     var noHandBack: Bool?
+    /// Display-only evidence attached to an Assistant question. Its absence does not affect the answer.
+    var contextView: InteractionContextView? = nil
+    /// An explicit independent session review (`persona_session_review`) keeps its Markdown report and provenance
+    /// beside the question-card fallback. Additive: older hubs omit them.
+    var reviewReport: String? = nil
+    var reviewCount: Int? = nil
+    var reviewBlockingCount: Int? = nil
+    var reviewerSessionID: String? = nil
+    var reviewerLauncher: String? = nil
+    var reviewerModel: String? = nil
+    var reviewKind: ReviewKind? = nil
+    var reviewContentHash: String? = nil
+    var isSessionReview: Bool { kind == .question && toolName == CrossModelReviewWire.sessionReviewToolName }
     var ownerApprovalPhrase: String? {
         guard kind == .permission, ownerProposal == true, let approvalBatchID, !approvalBatchID.isEmpty,
               !machineID.isEmpty, !sessionID.isEmpty,
@@ -3557,6 +3938,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
+        case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -3567,7 +3949,11 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedUnderMachineIDText = "folded_under_machine_id", foldedAsText = "folded_as",
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
-             noHandBack = "no_hand_back"
+             noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
+             editableText = "editable_text", card, contextView = "context_view",
+             reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
+             reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
+             reviewerModel = "reviewer_model", reviewKind = "review_kind", reviewContentHash = "review_content_hash"
     }
 }
 
@@ -3591,6 +3977,8 @@ nonisolated extension Interaction {
         toolUseID = try c.decodeIfPresent(String.self, forKey: .toolUseID)
         questions = try c.decodeIfPresent([Question].self, forKey: .questions)
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
+        canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
+        answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
         toolInput = try c.decodeIfPresent(JSONValue.self, forKey: .toolInput)
@@ -3630,6 +4018,24 @@ nonisolated extension Interaction {
         noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
         ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
         noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+        contextView = kind == .question ? try? c.decodeIfPresent(InteractionContextView.self, forKey: .contextView) : nil
+        senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
+        defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
+        editableText = try c.decodeIfPresent(String.self, forKey: .editableText)
+        // One in a shape this build does not know never takes the card with it.
+        card = (try? c.decodeIfPresent(PendingCard.self, forKey: .card)) ?? nil
+        reviewReport = try c.decodeIfPresent(String.self, forKey: .reviewReport)
+        reviewCount = try? c.decodeIfPresent(Int.self, forKey: .reviewCount)
+        reviewBlockingCount = try? c.decodeIfPresent(Int.self, forKey: .reviewBlockingCount)
+        reviewerSessionID = try c.decodeIfPresent(String.self, forKey: .reviewerSessionID)
+        reviewerLauncher = try c.decodeIfPresent(String.self, forKey: .reviewerLauncher)
+        reviewerModel = try c.decodeIfPresent(String.self, forKey: .reviewerModel)
+        if let rawKind = try? c.decodeIfPresent(String.self, forKey: .reviewKind), !rawKind.isEmpty {
+            reviewKind = ReviewKind(rawValue: rawKind)
+        } else {
+            reviewKind = nil
+        }
+        reviewContentHash = try c.decodeIfPresent(String.self, forKey: .reviewContentHash)
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -3648,6 +4054,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(toolUseID, forKey: .toolUseID)
         try c.encodeIfPresent(questions, forKey: .questions)
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
+        try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
+        try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)
         try c.encodeIfPresent(toolInput, forKey: .toolInput)
@@ -3686,12 +4094,53 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
         try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
         try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
+        try c.encodeIfPresent(contextView, forKey: .contextView)
+        try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
+        try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
+        try c.encodeIfPresent(editableText, forKey: .editableText)
+        try c.encodeIfPresent(card, forKey: .card)
+        try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
+        try c.encodeIfPresent(reviewCount, forKey: .reviewCount)
+        try c.encodeIfPresent(reviewBlockingCount, forKey: .reviewBlockingCount)
+        try c.encodeIfPresent(reviewerSessionID, forKey: .reviewerSessionID)
+        try c.encodeIfPresent(reviewerLauncher, forKey: .reviewerLauncher)
+        try c.encodeIfPresent(reviewerModel, forKey: .reviewerModel)
+        try c.encodeIfPresent(reviewKind, forKey: .reviewKind)
+        try c.encodeIfPresent(reviewContentHash, forKey: .reviewContentHash)
+    }
+}
+
+/// One outbound sender identity offered by the hub on a permission card, inbox reply/suggestion, or messaging thread
+/// (`proto.SenderOption`, `GET /api/v1/inbox/{id}/senders`, `GET /api/v1/messaging/{source}/conversations/{id}/senders`).
+nonisolated struct SenderOption: Codable, Hashable, Sendable, Identifiable {
+    var key: String
+    var label: String
+    var detail: String? = nil
+    var connector: String
+    /// `"bot"` or `"user"`.
+    var identity: String
+    /// `"group"`, `"owner_dm"`, `"bot_dm"`, or `"unknown"`.
+    var chatScope: String? = nil
+    var disabled: Bool? = nil
+    var unavailableReason: String? = nil
+    var hint: String? = nil
+
+    var id: String { key }
+    var isDisabled: Bool { disabled == true || key.isEmpty }
+    var isAvailable: Bool { !isDisabled }
+    var isUserIdentity: Bool { identity == "user" }
+
+    enum CodingKeys: String, CodingKey {
+        case key, label, detail, connector, identity, disabled, hint
+        case chatScope = "chat_scope"
+        case unavailableReason = "unavailable_reason"
     }
 }
 
 /// The context the assistant filled in when it left a question to the user (`Interaction.delegate`, the hub's
 /// proto.Delegate). Every field may be missing; an odd one never drops the card.
 nonisolated struct Delegate: Codable, Hashable, Sendable {
+    var links: [TodoCardLink]?
     var what: String?
     var whyNow: String?
     /// For a card with options, an option's exact label (several questions: their answers joined by `；`).
@@ -3701,12 +4150,13 @@ nonisolated struct Delegate: Codable, Hashable, Sendable {
     var deadline: Date?
 
     enum CodingKeys: String, CodingKey {
-        case what, recommend, cost, reason, deadline
+        case what, recommend, cost, reason, deadline, links
         case whyNow = "why_now"
     }
 
     init(what: String? = nil, whyNow: String? = nil, recommend: String? = nil, cost: String? = nil, reason: String? = nil,
-         deadline: Date? = nil) {
+         deadline: Date? = nil, links: [TodoCardLink]? = nil) {
+        self.links = links
         self.what = what
         self.whyNow = whyNow
         self.recommend = recommend
@@ -3717,6 +4167,7 @@ nonisolated struct Delegate: Codable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try? decoder.container(keyedBy: CodingKeys.self)
+        links = (try? c?.decodeIfPresent([TodoCardLink].self, forKey: .links)).flatMap { $0 }
         what = (try? c?.decodeIfPresent(String.self, forKey: .what)).flatMap { $0 }
         whyNow = (try? c?.decodeIfPresent(String.self, forKey: .whyNow)).flatMap { $0 }
         recommend = (try? c?.decodeIfPresent(String.self, forKey: .recommend)).flatMap { $0 }
@@ -3763,16 +4214,73 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
     /// An MCP form or link (`Elicitation.resolution`): accept, decline or cancel, and with a form's accept what was filled in.
     var action: String?
     var content: [String: JSONValue]?
+    /// Chosen outbound sender key when `allow == true` on a `sender_options` card; never encoded on deny or Always.
+    var selectedSender: String? = nil
+    /// Edited outbound message body when `allow == true` and modified on an `editable_text` card; never encoded on deny or Always.
+    var editedText: String? = nil
     /// Runtime-only exact proposal reply. Excluded from CodingKeys so it can never become an ordinary resolution field.
     var ownerApprovalPhrase: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case answers, approve, mode, feedback, allow, always, message, keys, text, dismiss, cancel, option, options, values, reason, action, content
         case preKeys = "pre_keys", answeredBy = "answered_by"
+        case selectedSender = "selected_sender", editedText = "edited_text"
     }
 
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
+
+    static func permissionAllow(always: Bool = false, selectedSender: String? = nil, editedText: String? = nil) -> Resolution {
+        let sender = (!always ? selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        let edited = (!always ? editedText : nil)
+        let validEdited = edited.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        return Resolution(
+            allow: true,
+            always: always ? true : nil,
+            selectedSender: sender?.isEmpty == false ? sender : nil,
+            editedText: validEdited
+        )
+    }
+
+    static func permissionDeny(message: String? = nil) -> Resolution {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Resolution(allow: false, message: trimmed?.isEmpty == false ? trimmed : nil)
+    }
+}
+
+nonisolated extension Resolution {
+    /// Enforces wire protocol invariants on outbound permission fields: `selected_sender` and `edited_text` are encoded
+    /// only for a plain allow (`allow == true`, `always != true`), and never on deny, dismiss, cancel, or Always.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(answers, forKey: .answers)
+        try c.encodeIfPresent(approve, forKey: .approve)
+        try c.encodeIfPresent(mode, forKey: .mode)
+        try c.encodeIfPresent(feedback, forKey: .feedback)
+        try c.encodeIfPresent(allow, forKey: .allow)
+        try c.encodeIfPresent(always, forKey: .always)
+        try c.encodeIfPresent(message, forKey: .message)
+        try c.encodeIfPresent(keys, forKey: .keys)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(dismiss, forKey: .dismiss)
+        try c.encodeIfPresent(cancel, forKey: .cancel)
+        try c.encodeIfPresent(preKeys, forKey: .preKeys)
+        try c.encodeIfPresent(option, forKey: .option)
+        try c.encodeIfPresent(options, forKey: .options)
+        try c.encodeIfPresent(values, forKey: .values)
+        try c.encodeIfPresent(answeredBy, forKey: .answeredBy)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(action, forKey: .action)
+        try c.encodeIfPresent(content, forKey: .content)
+        if allow == true, always != true, dismiss != true, cancel != true {
+            if let sender = selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+                try c.encode(sender, forKey: .selectedSender)
+            }
+            if let edited = editedText, !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try c.encode(edited, forKey: .editedText)
+            }
+        }
+    }
 }
 
 /// One device's push settings, kept by the hub per device (Settings › Notifications). The timings come back from the hub's

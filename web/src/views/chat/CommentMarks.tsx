@@ -4,6 +4,7 @@
 // that pin to edit or delete in place without jumping focus down to the bottom composer.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { credentialOwner, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { clearInstanceHighlights, setInstanceHighlights, supportsCustomHighlight } from "../../lib/comment-highlights";
 import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
 import { textQuote, type TextAnchor } from "../../lib/comments";
 import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
@@ -16,10 +17,12 @@ import { cx } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
 import type { CommentBarAnchor, CommentBarBounds } from "./CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "./CommentBarOverlay";
-import { NumberDot } from "./CommentCard";
+import { NumberDot } from "./CommentNumber";
 import { useChatActions } from "./chat-actions";
 import { currentLanguage, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
+import { whenComposer } from "../../lib/links";
+import type { DraftQuote } from "../../lib/drafts";
 
 interface Box {
   id: string;
@@ -43,52 +46,10 @@ interface PinEdit {
   originalImages?: readonly CommentImage[];
 }
 
-interface HighlightBucket {
-  base: Range[];
-  pulsed: Range[];
-}
-
 const DOT = 16;
 const FLASH_MS = 1400;
 const MAX_TRANSLATION_RUNES = 32_000; // POST /translate/message counts Unicode code points.
-const HIGHLIGHT_NAME = "persona-comment";
-const HIGHLIGHT_FLASH_NAME = "persona-comment-flash";
 const isCommentPin = (el: Element) => Boolean(el.closest("[data-comment-pin]"));
-
-// CSS.highlights is document-global while CommentMarks mounts per chat scroller (e.g. main chat + SidePanel).
-// Track each mounted instance's ranges separately and publish their union so panes never wipe each other.
-const highlightBuckets = new Map<symbol, HighlightBucket>();
-
-function supportsCustomHighlight(): boolean {
-  return typeof CSS !== "undefined" && Boolean(CSS.highlights) && typeof Highlight !== "undefined";
-}
-
-function publishCustomHighlights(): void {
-  if (!supportsCustomHighlight()) return;
-  const base: Range[] = [];
-  const pulsed: Range[] = [];
-  for (const bucket of highlightBuckets.values()) {
-    for (const r of bucket.base) base.push(r);
-    for (const r of bucket.pulsed) pulsed.push(r);
-  }
-  if (base.length) CSS.highlights.set(HIGHLIGHT_NAME, new Highlight(...base));
-  else CSS.highlights.delete(HIGHLIGHT_NAME);
-  if (pulsed.length) CSS.highlights.set(HIGHLIGHT_FLASH_NAME, new Highlight(...pulsed));
-  else CSS.highlights.delete(HIGHLIGHT_FLASH_NAME);
-}
-
-function setInstanceHighlights(owner: symbol, base: Range[], pulsed: Range[]): void {
-  if (base.length || pulsed.length) {
-    highlightBuckets.set(owner, { base, pulsed });
-    publishCustomHighlights();
-  } else if (highlightBuckets.delete(owner)) {
-    publishCustomHighlights();
-  }
-}
-
-function clearInstanceHighlights(owner: symbol): void {
-  if (highlightBuckets.delete(owner)) publishCustomHighlights();
-}
 
 function sameAnchor(a: CommentBarAnchor | null, b: CommentBarAnchor | null): boolean {
   if (a === b) return true;
@@ -183,6 +144,45 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
     draftRef.current = null;
     setDraft(null);
   }, []);
+
+  const selectedQuote = useCallback((): DraftQuote | undefined => {
+    const cur = draftRef.current;
+    if (!cur || !chat) return;
+    const source = chat.source;
+    return { text: cur.text, from: chat.title || chat.speaker,
+      source: source ? { label: chat.title || chat.speaker,
+        url: `/s/${encodeURIComponent(source.mid)}/${encodeURIComponent(source.sid)}${cur.anchor ? `?at=${encodeURIComponent(cur.anchor.item)}` : ""}` } : undefined };
+  }, [chat]);
+  const applySelection = useCallback((side: boolean) => {
+    const quote = selectedQuote();
+    if (!quote || (side && !chat?.sideQuestion)) return;
+    if (side) chat?.sideQuestion?.(quote);
+    else { addQuote(key, quote, false); whenComposer(key, (composer) => composer.focus()); }
+    document.getSelection()?.removeAllRanges();
+    closeDraft();
+  }, [selectedQuote, chat, key, closeDraft]);
+
+  useEffect(() => {
+    if (!draft) return;
+    const press = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || composing(event) || event.altKey || event.shiftKey || focusKind(event.target) !== "page") return;
+      const selection = document.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount || !scroller.current?.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      const modifier = navigator.platform.includes("Mac") ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!modifier || !["l", "e"].includes(event.key.toLowerCase())) return;
+      if (!window.personaDesktop) {
+        event.stopPropagation(); // Keep browser defaults without triggering the app's grouping shortcut.
+        return;
+      }
+      if (event.key.toLowerCase() === "e" && !chat?.sideQuestion) return;
+      event.preventDefault();
+      event.stopPropagation();
+      applySelection(event.key.toLowerCase() === "e");
+    };
+    // Selection commands take precedence over the app's Ctrl+E sidebar grouping command.
+    window.addEventListener("keydown", press, true);
+    return () => window.removeEventListener("keydown", press, true);
+  }, [draft, chat?.sideQuestion, applySelection, scroller]);
 
   const reposition = useCallback(() => {
     const el = scroller.current;
@@ -609,6 +609,8 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
           number={selectionNumber}
           context={draft.text}
           selectionText={draft.text}
+          onQuoteSelection={hasFinePointer() ? () => applySelection(false) : undefined}
+          onSideQuestion={hasFinePointer() && chat?.sideQuestion ? () => applySelection(true) : undefined}
           onTranslateSelection={canCheckTranslation && translationAvailableFor === capabilityKey ? translateSelection : undefined}
           inputRef={barInputRef}
           autoFocus={draft.focused}

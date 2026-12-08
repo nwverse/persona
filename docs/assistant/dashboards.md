@@ -32,7 +32,7 @@ On with no kept page, nothing on any screen changes.
 ## The flow
 
 1. **Draft.** A conversation calls `page create` with a title, an icon, a one-line `why` and the page as a View
-   (`server/internal/assistant/pages_tool.go`). The hub checks it against the page floor (`wire.ParseAgentPage`: what a
+   (`server/internal/assistant/views/pages_tool.go`). The hub checks it against the page floor (`wire.ParseAgentPage`: what a
    live card may draw, at most UI version 10, no html, scene, image, badge or danger tone, no action id starting with
    `persona.`), the title rules and the icon list, stores it as a draft (`db.CreateAssistantPage`), and puts a preview
    card in the calling conversation through `view_show`'s path: the page read-only (buttons, forms and anything else to
@@ -157,17 +157,17 @@ tap is received within its request, a thousand writes stay within the event budg
 | Storage, limits | `server/internal/db/assistant_pages.go`, `assistant_page_actions.go`, `assistant_page_stats.go` |
 | Page floor, titles, icons | `sdk/go/wire/agentpage.go` |
 | Places and pages over the extensions' routes | `server/internal/extmgr/pages_hook.go` (reserved id `-pages`, HTTP only) |
-| Drawing, owner actions | `server/internal/assistant/pages_ui.go` |
-| Taps, delivery, upkeep | `server/internal/assistant/pages_actions.go` |
-| Events | `server/internal/assistant/pages_events.go` |
-| The tool, Keep, callers | `server/internal/assistant/pages_tool.go`; prompt `server/internal/prompts/mcp/assistant/page.md` |
+| Drawing, owner actions | `server/internal/assistant/views/pages_ui.go` |
+| Taps, delivery, upkeep | `server/internal/assistant/views/pages_actions.go` |
+| Events | `server/internal/assistant/views/pages_events.go` |
+| The tool, Keep, callers | `server/internal/assistant/views/pages_tool.go`; prompt `server/internal/prompts/mcp/assistant/page.md` |
 | Feature flag | `server/internal/hub/assistant_pages.go` |
 | Phase 2: watch, readings, grants (storage) | `server/internal/db/assistant_page_watch.go`, `assistant_page_readings.go`, `assistant_page_grants.go` |
 | Phase 2: the watch, the reading, the rule's trips | `sdk/go/wire/agentpagewatch.go` |
-| Phase 2: drawing a watch, the footer, Refresh now | `server/internal/assistant/pages_watch_ui.go` |
-| Phase 2: alerts | `server/internal/assistant/pages_alert.go` |
-| Phase 2: Overview cards | `server/internal/assistant/pages_overview.go` |
-| Phase 2: `page patch` | `server/internal/assistant/pages_patch.go` |
+| Phase 2: drawing a watch, the footer, Refresh now | `server/internal/assistant/views/pages_watch_ui.go` |
+| Phase 2: alerts | `server/internal/assistant/views/pages_alert.go` |
+| Phase 2: Overview cards | `server/internal/assistant/views/pages_overview.go` |
+| Phase 2: `page patch` | `server/internal/assistant/views/pages_patch.go` |
 | Phase 2: the bound routine, its grant and run header | `server/internal/assistant/pages_routine.go`; prompt `server/internal/prompts/assistant/page_routine_run.md` |
 
 ## Phase 2: watch pages (#13020)
@@ -288,12 +288,22 @@ line is; only the push waits for the switch.
 before the first), the trend's spark, and for a status light its icon and color; a tripped watch's row has icon
 `warning` in `amber`. Never a badge or a count.
 
-**Overview (web).** A kept watch page the owner put on Overview has an `overview_card` place: id `g_` + the page id's
-16 hex digits, opening the page; it draws the watch section alone (a table's first 5 rows) with the page's title.
+**Overview (web).** A kept page the owner put on Overview has an `overview_card` place: id `g_` + the page id's
+16 hex digits, opening the page. A watch page draws the watch section alone (a table's first 5 rows) with the page's
+title, unchanged. A kept non-watch page (#24378) instead draws its validated stored root View, at UI version 10 or
+below: at most 2 sections and 12 items including the hub's localized **Updated …** caption from the server-recorded
+content time. The projection uses the existing read-only section filtering, drops detail pages, refresh timers and all
+model-owned actions, and retains the root's mandatory plain-text `fallback`. A root that no longer validates uses the
+existing broken-page fallback; a valid rich projection that does not fit the requesting client's UI version degrades
+to its text fallback and timestamp. A failed refresh leaves the web's last good snapshot in place.
+
 These places are listed only to a request that asks with `?pages_overview=1` on `GET /api/v1/extensions/-/ui`, which
 the web sends and the iPhone and Android apps do not, so they never show up in the apps' Settings, where those apps
-draw extensions' Overview cards. The web Overview arranges and hides them as any card; the page footer has a **Show on
-Overview** switch, drawn only for a request whose `context.platform` is the web or the desktop app.
+draw extensions' Overview cards. The web Overview arranges and hides them as any card; every kept page's footer has a
+**Show on Overview** switch, drawn only for a request whose `context.platform` is the web or the desktop app. Content
+writes, patches, renames, removal (including conversation deletion), restoration and version restoration invalidate
+an enabled card through the existing coalesced `extension_ui` path. No refresh timer, model call or per-card digest
+read is added.
 
 ### The footer
 

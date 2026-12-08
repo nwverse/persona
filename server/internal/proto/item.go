@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"image"
@@ -100,16 +101,18 @@ type FoldChange struct {
 // carried (ItemID, fetched from GET …/items/{item id}/image), or a picture file Read opened whose result carried none
 // (only Path; the file's thumbnail is GET /machines/{mid}/file/thumb).
 type FoldImage struct {
-	ItemID    string `json:"item_id,omitempty"`
-	ToolUseID string `json:"tool_use_id"`
-	Tool      string `json:"tool"`              // the call's tool as written (Read, mcp__persona__computer_state)
-	Source    string `json:"source"`            // read, screenshot (computer_*), browser (browser_*), mcp (another MCP tool), tool
-	Path      string `json:"path,omitempty"`    // the picture file Read opened (a Codex view_image too)
-	Machine   string `json:"machine,omitempty"` // screenshot / browser: the machine the call named (an id or a name)
-	Mime      string `json:"mime,omitempty"`
-	Size      int    `json:"size,omitempty"` // bytes, about (the base64's length × 3 / 4, like Image.Placeholder)
-	Width     int    `json:"width,omitempty"`
-	Height    int    `json:"height,omitempty"`
+	ItemID        string `json:"item_id,omitempty"`
+	ToolUseID     string `json:"tool_use_id"`
+	Tool          string `json:"tool"`              // the call's tool as written (Read, mcp__persona__computer_state)
+	Source        string `json:"source"`            // read, screenshot (computer_*), browser (browser_*), mcp (another MCP tool), tool
+	Path          string `json:"path,omitempty"`    // the picture file Read opened (a Codex view_image too)
+	Machine       string `json:"machine,omitempty"` // screenshot / browser: the machine the call named (an id or a name)
+	Mime          string `json:"mime,omitempty"`
+	Size          int    `json:"size,omitempty"` // bytes, about (the base64's length × 3 / 4, like Image.Placeholder)
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	Version       string `json:"version,omitempty"`
+	SourceMachine string `json:"source_machine,omitempty"` // transcript owner for ItemID
 }
 
 // FoldToolViewsMax bounds Fold.ToolViews.
@@ -147,10 +150,19 @@ type Image struct {
 	// Lazy: the hub left Data out (clients that asked for lazy_images); fetch it from
 	// GET /api/v1/sessions/{mid}/{sid}/items/{item id}/image when the image is shown. Size is the byte count.
 	// Width / Height (pixels) let the app reserve the image's space before the bytes arrive.
-	Lazy   bool `json:"lazy,omitempty"`
-	Size   int  `json:"size,omitempty"`
-	Width  int  `json:"width,omitempty"`
-	Height int  `json:"height,omitempty"`
+	Lazy          bool   `json:"lazy,omitempty"`
+	Size          int    `json:"size,omitempty"`
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	Version       string `json:"version,omitempty"`        // content version of the original
+	SourceMachine string `json:"source_machine,omitempty"` // physical owner in a logical conversation
+	Preview       int    `json:"preview,omitempty"`        // response-only: the long edge requested by session.image
+}
+
+// ContentVersion identifies the source bytes, before any preview processing.
+func (img *Image) ContentVersion() string {
+	sum := sha256.Sum256([]byte(img.Data))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 // Placeholder is the image without its data: what a page carries, fetched on demand when shown.
@@ -158,7 +170,7 @@ func (img *Image) Placeholder() *Image {
 	if img.Data == "" {
 		return img
 	}
-	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4}
+	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
 	// Only the header is read: the decoder stops once it knows the size.
 	if c, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(img.Data))); err == nil {
 		lazy.Width, lazy.Height = c.Width, c.Height
@@ -251,6 +263,13 @@ type Item struct {
 	// its pictures, or the notice it became (/compact). Set by the node, which ties the transcript's line to the send
 	// (node/echo.go); absent for anything else and from older nodes. docs/protocol/protocol.md "Matching pending messages".
 	ClientMsgID string `json:"client_msg_id,omitempty"`
+	// Withdrawn: Claude Code took this message back before answering it (Esc before any reply): the model never had it,
+	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
+	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
+	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
+	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
+	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
 	FullSize int `json:"full_size,omitempty"`
@@ -299,6 +318,11 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
+	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
+	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
+	// nodes and hubs: the apps then offer it.
+	TextLang string `json:"text_lang,omitempty"`
 	// Usage: the tokens of the model requests this item stands for, one entry per model and speed (TokenUsage, #5426).
 	// Claude Code: a request's usage once, on the first item its lines made. Codex: the turn's total, on its
 	// turn_duration item (on its interrupted notice when the user stopped it). A finished subagent's result or
@@ -448,6 +472,11 @@ type ModelRefusal struct {
 	RecoveryExhausted bool       `json:"recovery_exhausted,omitempty"`
 	RecoveryReturning bool       `json:"recovery_returning,omitempty"`
 	RecoveryTried     string     `json:"recovery_tried,omitempty"`
+	// FallbackAnswered: a real reply from FallbackModel followed this refusal record in the transcript (#24015), so the
+	// runtime got past the refusal instead of leaving the refused request pending. The transcript reader sets it; a
+	// newer refusal record replaces the whole value with an unanswered one. Absent from older nodes, which reads as
+	// unanswered: the hub keeps such a session blocked.
+	FallbackAnswered bool `json:"fallback_answered,omitempty"`
 }
 
 // ModelRestore is a pending "back to the configured model" (node session.restore_model, #2528): State
@@ -558,6 +587,9 @@ const (
 	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
 	// by Persona, never the owner's words.
 	SourceWeeklyReview = "weekly_review"
+	// SourceOwnerWordsProgress is a progress run's brief, the first message of the conversation it starts
+	// (docs/assistant/owner-utterances.md "Progress"): written by Persona, never the owner's words.
+	SourceOwnerWordsProgress = "owner_words_progress"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.
@@ -585,7 +617,7 @@ type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
 	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed; extension_event: info|warning|critical
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
 	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell

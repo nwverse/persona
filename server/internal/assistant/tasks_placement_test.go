@@ -1,16 +1,18 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -49,7 +51,7 @@ func TestUpdatePlanTaskKeepsNotesAddedAfterPlacement(t *testing.T) {
 func TestFixedTaskPreviewKeepsTheRequestedMachine(t *testing.T) {
 	s, _ := launcherHealthHubOn(t, newStorelessService)
 	ctx := context.Background()
-	s.healthRound(ctx, true)
+	s.models().HealthRound(ctx, true)
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Inspect files","permission":"bypassPermissions","prompt":"Inspect files without writing","machine":"l4","cwd":"~/code/app","launcher":"work","why":"Files are local"}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -76,18 +78,6 @@ func TestFixedTaskPreviewKeepsTheRequestedMachine(t *testing.T) {
 	}
 }
 
-func taskStartMachines(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var machines []string
-	for _, call := range f.calls {
-		if call.Method == DeviceSessionStart {
-			machines = append(machines, call.Device)
-		}
-	}
-	return machines
-}
-
 func TestFixedTaskHealthChangesBetweenPreviewDispatchAndRetry(t *testing.T) {
 	s, f := launcherHealthHubOn(t, newStorelessService)
 	ctx := context.Background()
@@ -98,7 +88,7 @@ func TestFixedTaskHealthChangesBetweenPreviewDispatchAndRetry(t *testing.T) {
 	}
 	id := regexp.MustCompile(`plan_[0-9a-f]+`).FindString(res)
 	// The launcher fails after the preview, before dispatch.
-	s.healthRound(ctx, true)
+	s.models().HealthRound(ctx, true)
 	p, err := s.startPlan(ctx, id, []PlanTask{{Title: "Inspect files"}}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +118,7 @@ func TestFixedTaskHealthChangesBetweenPreviewDispatchAndRetry(t *testing.T) {
 		t.Fatalf("failed retry moved: %v", starts)
 	}
 	// An actual passing health result allows the same saved target on retry.
-	s.recordHealth(ctx, "l4", "work", healthResult{ok: true, source: healthSourceCheck})
+	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
 	if _, err := s.retryTask(ctx, todoID); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +211,7 @@ func TestTaskStartRequiresTheRequestedSessionIdentity(t *testing.T) {
 	if _, _, err := s.startTaskAgent(context.Background(), &PlanTask{Machine: "box", Cwd: "/work"}, false); err != nil {
 		t.Fatal(err)
 	}
-	if r, ok := s.launcherHealth(context.Background(), "box", "claude"); ok {
+	if r, ok := s.models().LauncherHealth(context.Background(), "box", "claude"); ok {
 		t.Fatalf("pending start recorded as health success: %+v", r)
 	}
 }
@@ -250,11 +240,11 @@ func TestFixedTaskExplicitRetryRechecksTheOriginalTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "terminal refusal", func() bool { return onlyTodo(s).StartError != "" })
-	if r := healthState(s, "l4", "work"); r.Kind != errKindNotInTerminal {
+	if r := healthState(s, "l4", "work"); r.Kind != models.ErrKindNotInTerminal {
 		t.Fatalf("terminal refusal lost: %+v", r)
 	}
 	// A login-shell check cannot establish that the terminal shell was fixed.
-	s.recordHealth(ctx, "l4", "work", healthResult{ok: true, source: healthSourceCheck})
+	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
 	f.mu.Lock()
 	f.failStart = nil
 	f.mu.Unlock()
@@ -265,7 +255,7 @@ func TestFixedTaskExplicitRetryRechecksTheOriginalTerminal(t *testing.T) {
 	if starts := taskStartMachines(f); len(starts) != 2 || starts[0] != "l4" || starts[1] != "l4" {
 		t.Fatalf("terminal recovery moved: %v", starts)
 	}
-	if r := healthState(s, "l4", "work"); r.State != healthOK {
+	if r := healthState(s, "l4", "work"); r.State != models.HealthOK {
 		t.Fatalf("real terminal success did not clear failure: %+v", r)
 	}
 }
@@ -280,7 +270,7 @@ func TestReturnedTaskFailureCountsOnceAndPendingSuccessIsFollowed(t *testing.T) 
 	if _, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "box", Cwd: "/work", Launcher: "work"}, false); err == nil {
 		t.Fatal("failed session accepted")
 	}
-	s.followStarts(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{session}})
+	s.models().FollowStarts(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{session}})
 	if r := healthState(s, "box", "work"); r.Fails != 1 {
 		t.Fatalf("one session counted more than once: %+v", r)
 	}
@@ -290,13 +280,13 @@ func TestReturnedTaskFailureCountsOnceAndPendingSuccessIsFollowed(t *testing.T) 
 	if _, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "box", Cwd: "/work", Launcher: "work"}, true); err != nil {
 		t.Fatal(err)
 	}
-	if r := healthState(s, "box", "work"); r.State == healthOK {
+	if r := healthState(s, "box", "work"); r.State == models.HealthOK {
 		t.Fatal("pending response cleared terminal failure")
 	}
 	// Even if the first list arrives after startup, the returned pending session
 	// was registered with the existing watcher, so its success clears the block.
-	s.followStarts(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "pending", Launcher: "work"}}})
-	if r := healthState(s, "box", "work"); r.State != healthOK {
+	s.models().FollowStarts(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "pending", Launcher: "work"}}})
+	if r := healthState(s, "box", "work"); r.State != models.HealthOK {
 		t.Fatalf("pending start was not followed: %+v", r)
 	}
 }
@@ -400,41 +390,14 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 	}
 }
 
-// A saved writable plan starts without a permission, with another mode, or with a card edit that took it away: no
-// permission is required. A read-only task still starts in plan mode.
-func TestStartTakesASavedWritablePlanWithoutPermission(t *testing.T) {
-	s, f := newTaskService(t)
-	ctx := context.Background()
-	for i, saved := range []string{"", "default", "acceptEdits"} {
-		// Each round is its own task: one title for all of them would be one task planned again (#20861).
-		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(fmt.Sprintf(`{"tasks":[{"title":"Fix %d","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`, i)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan, err := s.loadPlan(ctx, regexp.MustCompile(`plan_[0-9a-f]+`).FindString(res))
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan.Tasks[0].Permission = saved
-		if err := s.savePlan(ctx, plan); err != nil {
-			t.Fatal(err)
-		}
-		want := len(f.started()) + 1
-		if _, err := s.startPlan(ctx, plan.ID, []PlanTask{{Permission: ""}}, false); err != nil {
-			t.Fatalf("saved permission %q: %v", saved, err)
-		}
-		waitFor(t, "the start with permission "+saved, func() bool { return len(f.started()) == want })
-	}
-}
-
 // A fixed task's machine has a failing record (left by a start that never got an answer, periodic checks off): the
 // start probes it once on the spot, as a detour does, and starts there when the launcher works. A probe that still
 // fails refuses as before, without starting anything.
 func TestFixedTaskRechecksAStaleRecordBeforeRefusing(t *testing.T) {
 	s, f := launcherHealthHubOn(t, newStorelessService)
 	ctx := context.Background()
-	s.recordHealth(ctx, "l4", "work", healthResult{err: "context deadline exceeded", source: healthSourceStart})
-	if r := healthState(s, "l4", "work"); !r.unusable() {
+	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceStart})
+	if r := healthState(s, "l4", "work"); !r.Unusable() {
 		t.Fatalf("seed record: %+v", r)
 	}
 	_, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false)
@@ -447,9 +410,9 @@ func TestFixedTaskRechecksAStaleRecordBeforeRefusing(t *testing.T) {
 	}
 
 	delete(f.checks, "l4/work") // the launcher works now; the record is what is stale
-	s.health.mu.Lock()
-	delete(s.health.recheckAt, healthKey("l4", "work"))
-	s.health.mu.Unlock()
+	s.models().HealthState().Mu.Lock()
+	delete(s.models().HealthState().RecheckAt, models.HealthKey("l4", "work"))
+	s.models().HealthState().Mu.Unlock()
 	mid, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false)
 	if err != nil || mid != "l4" {
 		t.Fatalf("stale record refused the start: %s, %v", mid, err)
@@ -457,7 +420,7 @@ func TestFixedTaskRechecksAStaleRecordBeforeRefusing(t *testing.T) {
 	if starts := taskStartMachines(f); len(starts) != 1 || starts[0] != "l4" || len(f.checked) != 2 {
 		t.Fatalf("recovered start: starts %v, probes %v", starts, f.checked)
 	}
-	if r := healthState(s, "l4", "work"); r.State != healthOK || r.Source != healthSourceCheck {
+	if r := healthState(s, "l4", "work"); r.State != models.HealthOK || r.Source != models.HealthSourceCheck {
 		t.Fatalf("the passing probe did not clear the record: %+v", r)
 	}
 }

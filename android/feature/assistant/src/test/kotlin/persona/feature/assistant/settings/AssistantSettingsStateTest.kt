@@ -87,6 +87,7 @@ class AssistantSettingsStateTest {
                 memoryExtensionStandingBytes = update.memoryExtensionStandingBytes ?: config.memoryExtensionStandingBytes,
                 memoryDreaming = update.memoryDreaming ?: config.memoryDreaming,
                 orchestrationPolicy = update.orchestrationPolicy ?: config.orchestrationPolicy,
+                interjectBackground = update.interjectBackground ?: config.interjectBackground,
             )
             return updateAnswer?.invoke(update) ?: config
         }
@@ -933,6 +934,99 @@ class AssistantSettingsStateTest {
         api.fail = true
         state.setOrchestrationPolicy(OrchestrationPolicy.Guided)
         assertEquals(OrchestrationPolicy.ModelLed, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun autonomousPolicyRequiresConfirmationAllowsOneTapDowngradeAndDegradesOnOldHub() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Guided)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+
+        // Direct setOrchestrationPolicy(Autonomous) without confirmAutonomous=true is refused locally.
+        state.setOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        assertTrue(api.updates.isEmpty())
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // chooseOrchestrationPolicy(Autonomous) opens confirmation dialog and sends zero writes.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        assertTrue(state.state.value.pendingAutonomousConfirmation)
+        assertTrue(api.updates.isEmpty())
+
+        // Cancel clears pending confirmation without writing.
+        state.cancelAutonomousConfirmation()
+        assertFalse(state.state.value.pendingAutonomousConfirmation)
+        assertTrue(api.updates.isEmpty())
+
+        // Confirm writes confirmAutonomous=true and transitions to Autonomous.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        state.confirmAutonomousPolicy()
+        assertFalse(state.state.value.pendingAutonomousConfirmation)
+        assertEquals(
+            listOf(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Autonomous, confirmAutonomous = true)),
+            api.updates,
+        )
+        assertEquals(OrchestrationPolicy.Autonomous, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // One-tap downgrade Autonomous -> ModelLed writes directly without confirmAutonomous and without bundle sheet.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.ModelLed)
+        assertNull(state.state.value.modelLedBundle.preview)
+        assertEquals(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.ModelLed), api.updates.last())
+        assertEquals(OrchestrationPolicy.ModelLed, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // One-tap downgrade ModelLed -> Guided writes directly without confirmAutonomous.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Guided), api.updates.last())
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // Older hub rejecting autonomous fails gracefully without corrupting state.
+        api.fail = true
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        state.confirmAutonomousPolicy()
+        assertFalse(state.state.value.pendingAutonomousConfirmation)
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun interjectBackgroundConfirmsEchoAndRollsBackOnRefusalOrMismatch() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setInterjectBackground(true)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", interjectBackground = false)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(false, state.state.value.config?.interjectBackground)
+
+        state.setInterjectBackground(true)
+        assertEquals(listOf(AssistantConfigUpdate(interjectBackground = true)), api.updates)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo rolls back to true and shows error notice.
+        api.updateAnswer = { api.config.copy(interjectBackground = true) }
+        state.setInterjectBackground(false)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_follow_up_behavior_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also rolls back without keeping unconfirmed state.
+        api.updateAnswer = { api.config.copy(manager = "other", interjectBackground = false) }
+        state.setInterjectBackground(false)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Refusal rolls back to true and reports error notice.
+        api.updateAnswer = null
+        api.fail = true
+        state.setInterjectBackground(false)
+        assertEquals(true, state.state.value.config?.interjectBackground)
         assertTrue(state.state.value.notice?.error == true)
     }
 }

@@ -154,6 +154,7 @@ describe("the sidebar's Recent (#4873, #5195)", () => {
       conv("old", { assistant: true, archived: true }), // the answer leaves archived ones out
       conv("gone", { assistant: true, deleted: true }),
       conv("health", { assistant: true, space: "health" }), // another space's
+      conv("aside", { assistant: true, origin: "aside", folded_as: "side", folded_under: "main" }), // a side chat: its parent's panel only
     ];
     const made = [
       conv("lark", { assistant: true, origin: "lark_agent" }), // an integration's POST /assistant/conversations
@@ -163,6 +164,29 @@ describe("the sidebar's Recent (#4873, #5195)", () => {
     expect(unlistedConversations(held, known)).toEqual([]);
     expect(unlistedConversations(held, [...known, ...made])).toEqual(["lark", "phone", "morning"]);
     expect(unlistedConversations({ conversations: [] }, [conv("first", { assistant: true })])).toEqual(["first"]);
+  });
+
+  it("checks listed conversations on the candidate's machine", () => {
+    const held = {
+      machine_id: "m1",
+      main: "main",
+      conversations: [conv("shared", { machine_id: "m4" }), conv("listed", { machine_id: "m1" })],
+    };
+    const rows = [
+      conv("shared", { machine_id: "m1", assistant: true }),
+      conv("listed", { machine_id: "m1", assistant: true }),
+      conv("remote", { machine_id: "m4", assistant: true }),
+    ];
+    expect(unlistedConversations(held, rows)).toEqual(["shared"]);
+  });
+
+  it("does not request a refresh for internal agent rows", () => {
+    const rows = [
+      conv("introduced", { assistant: true, agent_introduced: true }),
+      conv("subagent", { assistant: true, is_subagent: true }),
+      conv("ordinary", { assistant: true }),
+    ];
+    expect(unlistedConversations({ conversations: [] }, rows)).toEqual(["ordinary"]);
   });
 });
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -30,7 +31,73 @@ const (
 	cursorAgent             = "cursor"
 	agyAgent                = "agy"
 	workAgentPaneLockPrefix = "run-agent-in-pane:"
+	// agyRemoteCLILauncher runs the interactive Antigravity CLI with `--remote-agent` in a herdr pane: the
+	// conversations run in a hosted remote project (agy's own default; a wrapper or alias names another with --project).
+	// It is not the ACP companion's `agy-remote` launcher (integrations/antigravity/lib/remote-agent.js), which stays
+	// fail-closed until `agy acp` takes --remote-agent; the two never share a name, a process or a config directory.
+	agyRemoteCLILauncher    = "agy-remote-cli"
+	agyRemoteCLIDisplayName = "Antigravity CLI (remote)"
+	agyRemoteAgentFlag      = "--remote-agent"
 )
+
+// isAgyRemoteCLIRow: l is the node's own agy-remote-cli row (mergeLaunchers), not a launcher of the user's that took
+// the name. Only that row is turned into `agy --remote-agent`.
+func isAgyRemoteCLIRow(l proto.Launcher) bool {
+	return l.Name == agyRemoteCLILauncher && l.Agent == agyAgent && l.Source == "zshrc" && l.RemoteAgent &&
+		l.DisplayName == agyRemoteCLIDisplayName
+}
+
+// isAgyRemoteCLI: name runs as the built-in remote row. Never for a managed or external launcher of that name, nor
+// when the listed row of that name is the user's own. Before the first listing (a herdr resume right after the node
+// started) a pane line (discover) reads the list first, so a user's own launcher of that name keeps its words; when
+// the list cannot be read, the name is the built-in row's, the only one Persona lists by default.
+func (n *Node) isAgyRemoteCLI(name string, discover bool) bool {
+	if name != agyRemoteCLILauncher || proto.IsExternalLauncher(name) {
+		return false
+	}
+	if _, ok := n.managedLauncher(name); ok {
+		return false
+	}
+	launcherCache.Lock()
+	list := launcherCache.list
+	launcherCache.Unlock()
+	if list == nil {
+		if !discover {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		read, err := n.launchers(ctx)
+		if err != nil {
+			return true
+		}
+		list = read
+	}
+	return slices.ContainsFunc(list, isAgyRemoteCLIRow)
+}
+
+// launcherRemoteAgent: the listed launcher name runs agy on remote agents (proto.Launcher.RemoteAgent). A launcher
+// managed in Persona is listed by the hub, not this discovery, and is never one, whatever a row of its name says.
+func (n *Node) launcherRemoteAgent(name string) bool {
+	if _, ok := n.managedLauncher(name); ok {
+		return false
+	}
+	launcherCache.Lock()
+	defer launcherCache.Unlock()
+	return slices.ContainsFunc(launcherCache.list, func(l proto.Launcher) bool { return l.Name == name && l.RemoteAgent })
+}
+
+// agyPaneLauncherQ is what an agy pane's start and herdr resume line begins with: `agy --remote-agent` for the
+// built-in remote row, else the launcher's own command (launcherCommandQ). The row is no command of its own, so model
+// lists and sign-in checks run plain agy for it (launcherCommandQ); agy 1.5.22 lists the same models either way.
+func (n *Node) agyPaneLauncherQ(name string, q func(string) string) string {
+	if n.isAgyRemoteCLI(name, true) {
+		return agyAgent + " " + agyRemoteAgentFlag
+	}
+	return n.launcherCommandQ(name, q)
+}
+
+var agyRemoteProjectRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 // workAgent is one such agent: its herdr name, and the program a start types when the launcher is the agent itself.
 func workAgent(kind string) (herdrName, program string, ok bool) {
@@ -75,13 +142,13 @@ func workAgentCommandWithSettings(launcher, program, model, effort, mode, settin
 		cmd = program
 	}
 	if model != "" {
-		cmd += " --model " + shellQuote(model)
+		cmd += " --model " + localShellQuote(model)
 	}
 	if program == agyAgent && effort != "" && !proto.IsOrchestratorModelID(model) {
-		cmd += " --effort " + shellQuote(effort)
+		cmd += " --effort " + localShellQuote(effort)
 	}
 	if program == agyAgent && settingsJSON != "" {
-		cmd += " --settings " + shellQuote(settingsJSON)
+		cmd += " --settings " + localShellQuote(settingsJSON)
 	}
 	if program == agyAgent {
 		cmd += agyModeFlags(mode)
@@ -264,14 +331,17 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	shells := n.startPaneShells(ctx, launch, created)
 	command := launcher
 	if kind == agyAgent {
-		command = n.launcherCommand(launcher)
+		command = n.agyPaneLauncherQ(launcher, localShellQuote)
 	}
 	rawCmd := workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON)
 	if kind == agyAgent && uuidRe.MatchString(resumeConv) {
+		n.mu.Lock()
+		n.removeAgyClearedLocked(pane, resumeConv)
+		n.mu.Unlock()
 		rawCmd = workAgentResume(agyAgent, rawCmd, resumeConv)
 	}
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
-	cmd = n.agentStartCommand(cmd, shellQuote, shells...)
+	cmd = n.agentStartCommand(cmd, localShellQuote, shells...)
 	if cdFirst(ctx) {
 		cmd = cdThen(cwd, cmd, shells...)
 	}
@@ -291,14 +361,24 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		return n.finishPiStart(ctx, launch, created, cwd, launcher, model, prompt, done)
 	}
 	exited := &paneStartExit{file: typed.path}
-	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName, exited)
+	var welcome agyWelcomeWatch
+	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName, exited, &welcome)
 	if err != nil {
 		done()
+		if rpcCode(err) == proto.CodeAgyStartTimeout {
+			// The bound expired after the fresh tab's command was typed and no agent registered. This is a definitive
+			// post-dispatch failure with no in-tab remedy (not a shell question or a stalled screen someone answers):
+			// apply the default failed-start tab policy (startTabFailed) and close the fresh tab, releasing the backend
+			// workspace launch receipt on confirmed close. Leaving it open would let a retry open a second agy tab
+			// beside the abandoned one (#24107 review). The coded refusal with its reason and pane tail is returned
+			// unchanged; a pane the user adopted is left untouched by the close policy.
+			return nil, n.startTabFailed(ctx, launch, created, ws, "", err)
+		}
 		return nil, n.abandonStart(ctx, created, kind, err)
 	}
 	if kind == agyAgent {
 		// In a folder agy has not trusted (a new worktree), its trust dialog holds the input box (agytrust.go, #11424).
-		if err := n.agyTrustFolder(ctx, pane, exited); err != nil {
+		if err := n.agyTrustFolder(ctx, pane, exited, &welcome); err != nil {
 			done()
 			return nil, n.abandonStart(ctx, created, kind, err)
 		}
@@ -394,22 +474,54 @@ func (n *Node) sendToPi(ctx context.Context, id, text string) error {
 	return err
 }
 
+// workAgentRegisterWait bounds how long a start waits for herdr to report the work agent in its pane. A slow Windows
+// cold start still registers within it; when the agy runtime package is missing or the companion never comes up, the
+// wait must end as a failed start instead of polling forever: the hub deadline does not cancel the node handler for
+// session.start, so an unbounded loop pinned the RPC, held the reload active slot and blocked node drain, and left the
+// task dispatching with no failed start for task_retry (#24107). A variable so tests shorten the bound.
+var workAgentRegisterWait = 90 * time.Second
+
 // waitWorkAgent waits until herdr reports an agent of herdrName in pane, and answers its session id (its own when it
 // names one, else the pane's terminal row).
-func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit) (string, host.Agent, error) {
+func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit, welcome *agyWelcomeWatch) (string, host.Agent, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	var welcome agyWelcomeWatch
+	registerDeadline := time.NewTimer(workAgentRegisterWait)
+	defer registerDeadline.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			screen, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
 			return "", host.Agent{}, fmt.Errorf("wait for %s: %w\n%s", herdrName, ctx.Err(), lastLines(screen, 12))
+		case <-registerDeadline.C:
+			screen, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
+			detail := lastLines(screen, 12)
+			if herdrName == agyAgent {
+				// Post-dispatch registration timeout (#24107): the tab was opened and the start command typed, so this is
+				// not the pre-dispatch agy_companion_offline refusal ("Nothing ran", node/starthost.go). The dedicated
+				// agy_start_timeout code lets the hub word the failure accurately and render the bridge's deterministic
+				// reason as last_error; the recent pane lines stay in the node message as the detail.
+				reason := n.agyBridgeLastError()
+				msg := i18n.T(i18n.Default, "rpc-errors."+proto.CodeAgyStartTimeout)
+				if reason != "" {
+					msg += "\n" + reason
+				}
+				if detail != "" {
+					msg += "\n" + detail
+				}
+				data := map[string]any{}
+				if reason != "" {
+					data["last_error"] = reason
+				}
+				return "", host.Agent{}, refusal(proto.CodeAgyStartTimeout, msg, data)
+			}
+			return "", host.Agent{}, fmt.Errorf("wait for %s: timed out after %s waiting for the agent to register\n%s",
+				herdrName, workAgentRegisterWait, detail)
 		case <-ticker.C:
 		}
 		if herdrName == agyAgent {
 			shown, _ := n.readPane(ctx, pane, "visible", 40)
-			if err := n.agyStartupFailure(ctx, pane, shown, exited, &welcome); err != nil {
+			if err := n.checkAgyStartup(ctx, pane, shown, exited, welcome); err != nil {
 				return "", host.Agent{}, err
 			}
 		}

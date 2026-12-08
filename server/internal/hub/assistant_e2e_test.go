@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,7 +46,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(ctx, "assistant.tasks", []assistant.Task{{ID: "r1", Title: "早报", Prompt: "给我今天的早报",
+	if err := store.PutSetting(ctx, "assistant.tasks", []schedule.Task{{ID: "r1", Title: "早报", Prompt: "给我今天的早报",
 		Repeat: "once", At: now.Add(-time.Second), Enabled: true}}); err != nil {
 		t.Fatal(err)
 	}
@@ -132,8 +133,8 @@ func TestAssistantOverTheBus(t *testing.T) {
 		return false
 	})
 
-	// notify_user: a push to the app (notify.request).
-	if r := mcp("notify_user", map[string]string{"title": "提醒", "body": "早报好了"}); r.IsError {
+	// notify_user: a push to the app (notify.request); P0 qualifies under the default decision-rights gate.
+	if r := mcp("notify_user", map[string]string{"title": "提醒", "body": "早报好了", "push_level": "P0"}); r.IsError {
 		t.Fatalf("notify_user: %+v", r)
 	}
 	app.wait(t, "the push", func(m map[string]any) bool {

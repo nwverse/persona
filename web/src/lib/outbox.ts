@@ -723,12 +723,33 @@ export function startOutboxRechecks(): () => void {
   };
 }
 
+/** Shows an accepted Inbox turn until its manager confirms delivery. */
+export function notePendingHandoff(mid: string, sid: string, id: string, text: string, inboxItemId: string) {
+  const key = outboxKey(mid, sid);
+  write(key, [...list(key), { id, text, images: [], inboxItemId, at: Date.now(), state: "sending" }]);
+  return (sent: boolean) => {
+    if (sent) update(key, id, { state: "sent", acceptedAt: Date.now() });
+    else write(key, list(key).filter((entry) => entry.id !== id));
+  };
+}
+
 /** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
 export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[]; inboxItemId?: string }) {
   const key = outboxKey(mid, sid);
   write(key, [...list(key), {
     id: uuid(), wordsOnly: true, text: out.text, images: out.images ?? [], inboxItemId: out.inboxItemId, at: Date.now(), state: "sent",
   }]);
+}
+
+/** A send the conversation refused only because it was compacting its context (code compacting, nothing typed): it
+ *  waits in the bubble as queued and goes again by itself once compaction ends (#25317), never as a failed send. */
+export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt">): boolean {
+  return e.state === "failed" && !e.inDoubt && e.code === "compacting";
+}
+
+/** Sends again every message of this conversation that waits for its compaction (waitsForCompaction). */
+export function retryCompactionWaiters(mid: string, sid: string): void {
+  for (const e of list(outboxKey(mid, sid))) if (waitsForCompaction(e)) void retryOutbox(mid, sid, e.id);
 }
 
 export function retryOutbox(mid: string, sid: string, id: string, clearDraft?: string): Promise<boolean> {

@@ -174,19 +174,19 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	var backup *update.DevelopmentBackup
 	var cutover installupgrade.CutoverPlan
 	var adoption update.Pending
-	swapped := false
+	var swapped, pendingRecovery bool
 
 	fail := func(err error) {
 		u.removeDevelopmentBuild(r)
 		if !swapped {
 			update.ClearDevelopmentAdoption(u.dir, adoption)
 		}
-		recoveryRetained := swapped || u.adoptionUnresolved()
+		recoveryRetained := pendingRecovery || swapped || u.adoptionUnresolved()
 		if !recoveryRetained {
 			u.removeDownloads(staged)
 		}
 		why := i18n.Localize(err, u.h.userLang())
-		if recoveryRetained {
+		if recoveryRetained && !pendingRecovery {
 			why += "; " + su(u.h.userLang(), "err_development_recovery")
 		}
 		u.mu.Lock()
@@ -209,6 +209,10 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		u.mu.Unlock()
 		u.broadcastStatus()
 		u.h.logf("update to %s: %v", r.Manifest.Version, err)
+	}
+	if pendingRecovery = update.HasPendingRecovery(u.dir); pendingRecovery {
+		fail(errUpgradeRecovery)
+		return
 	}
 	if r.Development != nil {
 		if _, err := os.Lstat(update.DevelopmentAdoptionPath(u.dir)); !errors.Is(err, os.ErrNotExist) {
@@ -396,6 +400,10 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 		Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
 		HealthURL: u.healthURL(), Nodes: nodes, HubPreflight: m.HubPreflight, Development: r.Development, Backup: backup}
+	if pendingRecovery = update.HasPendingRecovery(u.dir); pendingRecovery {
+		fail(errUpgradeRecovery)
+		return
+	}
 	if r.Development != nil {
 		if err := u.claimDevelopmentAdoption(); err != nil {
 			fail(err)
@@ -410,11 +418,13 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		adoption = p
 	}
 	for _, name := range update.ProgramNames {
-		if _, ok := programs[name]; ok {
+		if programs[name] != "" || !cutover.Empty() {
 			p.Programs = append(p.Programs, update.Swapped{Target: filepath.Join(filepath.Dir(target), name)})
 		}
 	}
-	p.Run = runAs(u.self, p.Programs)
+	if programs["persona-hub"] != "" {
+		p.Run = runAs(u.self, p.Programs)
+	}
 	if r.Development != nil {
 		err = update.PrepareDevelopmentAdoption(u.dir, &p)
 	} else {
@@ -476,10 +486,12 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	}
 	for _, program := range p.Programs {
 		name := filepath.Base(program.Target)
-		if err := update.InstallPrepared(program.Target, programs[name]); err != nil {
-			restore()
-			fail(fmt.Errorf("%s: %w", name, err))
-			return
+		if bin := programs[name]; bin != "" {
+			if err := update.InstallPrepared(program.Target, bin); err != nil {
+				restore()
+				fail(fmt.Errorf("%s: %w", name, err))
+				return
+			}
 		}
 	}
 	if r.Development != nil {
@@ -641,7 +653,11 @@ func (h *Hub) updateBusy() []busyItem {
 		}
 		m.mu.Lock()
 		resident := m.info.NodeUpdate // advertised only by a resident supervisor
-		runner := m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.NodeRunner)
+		// Runner-hosted conversations outlive a node restart: the legacy node_runner_v1 capability marks the
+		// opt-in runner hosting of older nodes, and session_host_v1 marks the unconditional session host of
+		// current nodes. Both must keep these sessions out of the Hub self-update busy list.
+		runnerHosted := m.info.Protocol > 0 && (slices.Contains(m.info.Capabilities, nodeproto.NodeRunner) ||
+			slices.Contains(m.info.Capabilities, nodeproto.SessionHost))
 		m.mu.Unlock()
 		// Only read, and no copies of them: the manager stamp is not read here. The archived rows told apart
 		// (Machine.archived) as well, as when they were in the list.
@@ -652,7 +668,7 @@ func (h *Hub) updateBusy() []busyItem {
 				// Terminal-host sessions outlive the node transport: herdr's and the Herdr App's panes, and Orca's
 				// terminals and chats, belong to that app's own process. Unknown hosts and direct assistant
 				// processes still wait: an ephemeral SSH node may own them.
-				if h.slot != nil && resident && runner && m.cfg.Kind != "local" {
+				if h.slot != nil && resident && runnerHosted && m.cfg.Kind != "local" {
 					continue
 				}
 				if h.slot != nil && !h.upd.nodesEnabled() && m.cfg.Kind != "local" &&

@@ -11,7 +11,7 @@ import { Button, Collapse, cx, Dialog, toast, useNow } from "../../ui/atoms";
 import { Switch } from "../../views/settings/SettingsParts";
 import { AdminError, errorText, getExtensions, getMetricsOverview, installExtension, previewExtension, rollbackExtension, setExtensionEnabled, uninstallExtension, upgradeExtension, uploadExtension } from "../api";
 import { AdminIcon, type AdminIconName } from "../icons";
-import { canRollBack, canUpgrade, extensionRunNote, extensionSourceLabel, extensionStatus, pointLabel, sourceProblem, uploadProblem } from "../logic";
+import { canRollBack, canUpgrade, extensionRunNote, extensionSourceLabel, extensionStatus, pointLabel, rollbackTargetVersion, sourceProblem, uploadProblem } from "../logic";
 import { devDialog } from "../router";
 import { ExtensionMarkets } from "./ExtensionMarket";
 import { Permissions, PreviewBody } from "./ExtensionPreview";
@@ -247,7 +247,7 @@ function ExtensionRow({
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[12px]">
             {extensionRunNote(p) && <Meta label={t("admin-pages-extensions.now")}>{extensionRunNote(p)}</Meta>}
             {contributes.length > 0 && <Meta label={t("admin-pages-extensions.provides")}>{contributes.map(([point, ids]) => t("admin-pages-extensions.provides_item", { point: pointLabel(point), ids: ids.join(t("admin-pages-extensions.list_sep")) })).join(t("admin-pages-extensions.group_sep"))}</Meta>}
-            {p.previous_version && <Meta label={t("admin-pages-extensions.previous_version")} mono>{p.previous_version}</Meta>}
+            {rollbackTargetVersion(p) && <Meta label={t("admin-pages-extensions.previous_version")} mono>{rollbackTargetVersion(p)}</Meta>}
             {p.origin && <Meta label={t("admin-pages-extensions.installed_from")} mono>{p.origin}</Meta>}
             {p.publisher && <Meta label={t("admin-pages-extensions.publisher")}>{p.publisher}</Meta>}
             {(() => {
@@ -441,6 +441,9 @@ function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtens
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => setError(""), [extension]);
+  // The destination comes from the server affordance (the previous package version or the yielded
+  // built-in), with the previous_version proxy for older hubs (#21926).
+  const target = extension ? rollbackTargetVersion(extension) : "";
   const go = async () => {
     if (!extension) return;
     setBusy(true);
@@ -465,13 +468,13 @@ function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtens
             {t("admin-parts.cancel")}
           </Button>
           <Button tone="primary" busy={busy} onClick={() => void go()}>
-            {t("admin-pages-extensions.back_to", { version: extension?.previous_version ?? "" })}
+            {t("admin-pages-extensions.back_to", { version: target })}
           </Button>
         </>
       }
     >
       <p className="text-[12.5px] leading-relaxed text-ink-2">
-        {tRich("admin-pages-extensions.roll_back_detail", { from: <span className="font-mono text-ink">{extension?.version}</span>, to: <span className="font-mono text-ink">{extension?.previous_version}</span> })}
+        {tRich("admin-pages-extensions.roll_back_detail", { from: <span className="font-mono text-ink">{extension?.version}</span>, to: <span className="font-mono text-ink">{target}</span> })}
       </p>
       {error && <p className="mt-2 text-[12.5px] text-red">{error}</p>}
     </Dialog>

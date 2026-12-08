@@ -61,6 +61,7 @@ struct NewAgentDefaultFolderTests {
         defaultsLoaded: Bool = true,
         loading: Bool = false,
         starting: Bool = false,
+        presetNeedsModels: Bool = false,
         cwd: String = "/home/alice",
         desktopScratch: Bool = false,
         launcher: String = "claude",
@@ -79,6 +80,7 @@ struct NewAgentDefaultFolderTests {
             defaultsLoaded: defaultsLoaded,
             loading: loading,
             starting: starting,
+            presetNeedsModels: presetNeedsModels,
             cwd: cwd,
             desktopScratch: desktopScratch,
             launcher: launcher,
@@ -157,11 +159,12 @@ struct NewAgentDefaultFolderTests {
         let startTitle = String(localized: "Start Chat")
         var elements = windowElements(in: window)
         for _ in 0..<50 {
-            let dirsLoaded = !hub.sent("GET", "/api/v1/machines/\(machine.id)/dirs").isEmpty
-            let launchersLoaded = !hub.sent("GET", "/api/v1/machines/\(machine.id)/launchers").isEmpty
+            let loaded = !machine.online
+                || (!hub.sent("GET", "/api/v1/machines/\(machine.id)/dirs").isEmpty
+                    && !hub.sent("GET", "/api/v1/machines/\(machine.id)/launchers").isEmpty)
             let hasStart = elements.contains { $0.traits.contains(.button) && $0.label == startTitle }
             let hasDirectory = elements.contains { $0.id == "newChat.directory" }
-            if dirsLoaded && launchersLoaded && hasStart && hasDirectory {
+            if loaded && hasStart && hasDirectory {
                 // Allow SwiftUI one settle cycle after loadMachine publishes state.
                 try await Task.sleep(for: .milliseconds(150))
                 window.layoutIfNeeded()
@@ -418,7 +421,7 @@ struct NewAgentDefaultFolderTests {
 
     // MARK: - Readiness & notReadyReason coverage
 
-    @Test func readinessAndNotReadyReasonCoverEveryDisabledCondition() {
+    @Test func readinessAndNotReadyReasonCoverEveryDisabledCondition() throws {
         // Ready states have no blocking reason.
         #expect(NewAgentStart.isReady(readyInput()))
         #expect(NewAgentStart.notReadyReason(readyInput()) == nil)
@@ -426,28 +429,352 @@ struct NewAgentDefaultFolderTests {
         #expect(NewAgentStart.notReadyReason(readyInput(cwd: "", desktopScratch: true)) == nil)
         #expect(NewAgentStart.isReady(readyInput(launcher: "", unifiedModels: true)))
 
-        // Transient loading / starting suppress notReadyReason.
-        #expect(NewAgentStart.notReadyReason(readyInput(loading: true, cwd: "")) == nil)
+        // Transient starting suppresses notReadyReason because the button itself shows Starting….
+        #expect(!NewAgentStart.isReady(readyInput(starting: true)))
         #expect(NewAgentStart.notReadyReason(readyInput(starting: true, cwd: "")) == nil)
 
-        // Every non-transient disabled condition gives a concrete localized reason.
-        #expect(NewAgentStart.notReadyReason(readyInput(hasMachine: false, hasPreset: true)) == String(localized: "Can't find the computer this space is on"))
-        #expect(NewAgentStart.notReadyReason(readyInput(hasMachine: false, hasMachinesShown: false)) == String(localized: "No computers available yet"))
-        #expect(NewAgentStart.notReadyReason(readyInput(hasMachine: false, hasMachinesShown: true)) == String(localized: "Choose a computer first"))
-        #expect(NewAgentStart.notReadyReason(readyInput(machineOnline: false, hasOnlineMachine: false)) == String(localized: "This computer is offline"))
-        #expect(NewAgentStart.notReadyReason(readyInput(machineOnline: false, hasOnlineMachine: true)) == String(localized: "This computer is offline. Choose one that's online."))
+        // Loading folders/launchers or unsettled defaults disable Start with an explicit localized reason.
+        let loadingExpected = String(localized: "Loading this computer's folders and launchers…")
+        #expect(!NewAgentStart.isReady(readyInput(loading: true)))
+        #expect(NewAgentStart.startBlocker(readyInput(loading: true)) == .init(kind: .loadingMachine, message: loadingExpected))
+        #expect(!NewAgentStart.isReady(readyInput(defaultsLoaded: false)))
+        #expect(NewAgentStart.startBlocker(readyInput(defaultsLoaded: false)) == .init(kind: .loadingMachine, message: loadingExpected))
+
+        // Preset model options not ready yet.
+        let presetExpected = String(localized: "Loading the preset's model options…")
+        #expect(!NewAgentStart.isReady(readyInput(presetNeedsModels: true)))
+        #expect(NewAgentStart.startBlocker(readyInput(presetNeedsModels: true)) == .init(kind: .presetNeedsModels, message: presetExpected))
+
+        // Every non-transient disabled condition gives a concrete localized reason and kind.
+        #expect(NewAgentStart.startBlocker(readyInput(hasMachine: false, hasPreset: true)) == .init(kind: .machineMissing, message: String(localized: "Can't find the computer this space is on")))
+        #expect(NewAgentStart.startBlocker(readyInput(hasMachine: false, hasMachinesShown: false)) == .init(kind: .machineMissing, message: String(localized: "No computers available yet")))
+        #expect(NewAgentStart.startBlocker(readyInput(hasMachine: false, hasMachinesShown: true)) == .init(kind: .machineMissing, message: String(localized: "Choose a computer first")))
+        #expect(NewAgentStart.startBlocker(readyInput(machineOnline: false, hasOnlineMachine: false)) == .init(kind: .machineOffline, message: String(localized: "This computer is offline")))
+        #expect(NewAgentStart.startBlocker(readyInput(machineOnline: false, hasOnlineMachine: true)) == .init(kind: .machineOffline, message: String(localized: "This computer is offline. Choose one that's online.")))
 
         // Empty or whitespace cwd without desktopScratch -> explicit folder reason.
         #expect(!NewAgentStart.isReady(readyInput(cwd: "")))
-        #expect(NewAgentStart.notReadyReason(readyInput(cwd: "")) == String(localized: "Choose a directory first"))
+        #expect(NewAgentStart.startBlocker(readyInput(cwd: "")) == .init(kind: .directoryMissing, message: String(localized: "Choose a directory first")))
         #expect(!NewAgentStart.isReady(readyInput(cwd: "   ")))
-        #expect(NewAgentStart.notReadyReason(readyInput(cwd: "   ")) == String(localized: "Choose a directory first"))
+        #expect(NewAgentStart.startBlocker(readyInput(cwd: "   ")) == .init(kind: .directoryMissing, message: String(localized: "Choose a directory first")))
 
-        // Launcher, Codex prompt, orchestrator, and attachment blockers.
-        #expect(NewAgentStart.notReadyReason(readyInput(launcher: "", hasLaunchers: false)) == String(localized: "This computer has no launchers"))
-        #expect(NewAgentStart.notReadyReason(readyInput(launcher: "", hasLaunchers: true)) == String(localized: "Choose a launcher first"))
-        #expect(NewAgentStart.notReadyReason(readyInput(codexNeedsMessage: true)) == String(localized: "Codex needs a first message"))
-        #expect(NewAgentStart.notReadyReason(readyInput(orchestratorProblem: "Invalid role")) == "Invalid role")
-        #expect(NewAgentStart.notReadyReason(readyInput(attachmentsHold: "Still uploading")) == "Still uploading")
+        // Launcher, Codex prompt, orchestrator (real validator output), and attachment holds (real FirstMessage.hold output).
+        #expect(NewAgentStart.startBlocker(readyInput(launcher: "", hasLaunchers: false)) == .init(kind: .launcherMissing, message: String(localized: "This computer has no launchers")))
+        #expect(NewAgentStart.startBlocker(readyInput(launcher: "", hasLaunchers: true)) == .init(kind: .launcherMissing, message: String(localized: "Choose a launcher first")))
+        #expect(NewAgentStart.startBlocker(readyInput(codexNeedsMessage: true)) == .init(kind: .codexNeedsMessage, message: String(localized: "Codex needs a first message")))
+
+        let recursiveOrch = OrchestratorModelLogic.validationProblems(
+            for: OrchestratorConfig(planner: "orchestrator", executor: nil),
+            selectedModel: "orchestrator",
+            models: []
+        ).first
+        let invalidOrch = OrchestratorModelLogic.validationProblems(
+            for: OrchestratorConfig(planner: "bad model id with spaces", executor: nil),
+            selectedModel: "orchestrator",
+            models: []
+        ).first
+        #expect(recursiveOrch != nil && invalidOrch != nil)
+        #expect(NewAgentStart.startBlocker(readyInput(orchestratorProblem: recursiveOrch)) == .init(kind: .orchestratorInvalid, message: recursiveOrch!))
+        #expect(NewAgentStart.startBlocker(readyInput(orchestratorProblem: invalidOrch)) == .init(kind: .orchestratorInvalid, message: invalidOrch!))
+
+        for hold in [
+            FirstMessage.hold(codex: true, attached: true, uploading: false),
+            FirstMessage.hold(codex: false, omp: true, attached: true, uploading: false),
+            FirstMessage.hold(codex: false, attached: false, uploading: true),
+        ] {
+            let reason = try #require(hold)
+            #expect(NewAgentStart.startBlocker(readyInput(attachmentsHold: reason)) == .init(kind: .attachmentsHold, message: reason))
+        }
+
+        // Priority order: machine > offline > loading > preset models > directory > launcher > codex prompt > orchestrator > attachments.
+        #expect(NewAgentStart.startBlocker(readyInput(hasMachine: false, machineOnline: false, loading: true, presetNeedsModels: true, cwd: ""))?.kind == .machineMissing)
+        #expect(NewAgentStart.startBlocker(readyInput(machineOnline: false, loading: true, presetNeedsModels: true, cwd: ""))?.kind == .machineOffline)
+        #expect(NewAgentStart.startBlocker(readyInput(loading: true, presetNeedsModels: true, cwd: ""))?.kind == .loadingMachine)
+        #expect(NewAgentStart.startBlocker(readyInput(presetNeedsModels: true, cwd: "", launcher: ""))?.kind == .presetNeedsModels)
+        #expect(NewAgentStart.startBlocker(readyInput(cwd: "", launcher: "", codexNeedsMessage: true))?.kind == .directoryMissing)
+        #expect(NewAgentStart.startBlocker(readyInput(launcher: "", codexNeedsMessage: true, orchestratorProblem: invalidOrch))?.kind == .launcherMissing)
+        #expect(NewAgentStart.startBlocker(readyInput(codexNeedsMessage: true, orchestratorProblem: invalidOrch, attachmentsHold: "Uploading"))?.kind == .codexNeedsMessage)
+        #expect(NewAgentStart.startBlocker(readyInput(orchestratorProblem: invalidOrch, attachmentsHold: "Uploading"))?.kind == .orchestratorInvalid)
+
+        // Invariant: no non-starting disabled input can ever lack a non-empty explanation.
+        let blockedSamples: [NewAgentStart.ReadinessInput] = [
+            readyInput(hasMachine: false, hasPreset: true),
+            readyInput(hasMachine: false, hasMachinesShown: false),
+            readyInput(hasMachine: false, hasMachinesShown: true),
+            readyInput(machineOnline: false, hasOnlineMachine: false),
+            readyInput(machineOnline: false, hasOnlineMachine: true),
+            readyInput(loading: true),
+            readyInput(defaultsLoaded: false),
+            readyInput(presetNeedsModels: true),
+            readyInput(cwd: ""),
+            readyInput(cwd: "  \n "),
+            readyInput(launcher: "", hasLaunchers: false),
+            readyInput(launcher: "", hasLaunchers: true),
+            readyInput(codexNeedsMessage: true),
+            readyInput(orchestratorProblem: recursiveOrch),
+            readyInput(attachmentsHold: FirstMessage.hold(codex: true, attached: true, uploading: false)),
+        ]
+        for sample in blockedSamples {
+            #expect(!NewAgentStart.isReady(sample))
+            let blocker = try #require(NewAgentStart.startBlocker(sample))
+            #expect(!blocker.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(NewAgentStart.notReadyReason(sample) == blocker.message)
+        }
+    }
+
+    @Test func loadingMachineExplainsWhyStartIsDisabledWhileAwaitingDirs() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        let machine = try decodeMachine(id: "slow-box", name: "Slow Box", home: "/home/alice")
+        let defaults = UserDefaults.standard
+        let keys = ["newChat.machine", "cwd.slow-box", "launcher.slow-box", "mode.slow-box", "effort.slow-box"]
+        let previous = Dictionary(uniqueKeysWithValues: keys.map { ($0, defaults.object(forKey: $0)) })
+        defer {
+            for key in keys {
+                if let value = previous[key] ?? nil { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+        }
+        for key in keys { defaults.removeObject(forKey: key) }
+        defaults.set("slow-box", forKey: "newChat.machine")
+
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/machines/slow-box/launchers", json: #"{"launchers":[{"name":"claude"}]}"#)
+        hub.on("GET", "/api/v1/workspaces", json: #"{"workspaces":[]}"#)
+        var releaseDirs: CheckedContinuation<Data, Error>?
+        hub.onAsync("GET", "/api/v1/machines/slow-box/dirs") { _ in
+            try await withCheckedThrowingContinuation { cont in
+                releaseDirs = cont
+            }
+        }
+        defer {
+            releaseDirs?.resume(returning: Data(#"{"path":"/home/alice","parent":"/home","entries":[],"recent":[]}"#.utf8))
+            releaseDirs = nil
+        }
+
+        let stateDir = FileManager.default.temporaryDirectory.appending(path: "new-agent-loading-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        let model = AppModel(stateFolder: stateDir)
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        model.replaceMachines("", [machine])
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let scheme: ColorScheme = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] == "dark" ? .dark : .light
+        window.rootViewController = UIHostingController(rootView: NewChatView { _ in }
+            .environment(model)
+            .environment(\.colorScheme, scheme))
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        window.backgroundColor = .systemBackground
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        let startTitle = String(localized: "Start Chat")
+        var elements = windowElements(in: window)
+        for _ in 0..<50 {
+            let dirsInFlight = !hub.sent("GET", "/api/v1/machines/slow-box/dirs").isEmpty
+            let hasStart = elements.contains { $0.traits.contains(.button) && $0.label == startTitle }
+            if dirsInFlight && hasStart {
+                try await Task.sleep(for: .milliseconds(150))
+                window.layoutIfNeeded()
+                elements = windowElements(in: window)
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+            elements = windowElements(in: window)
+        }
+        let suffix = scheme == .dark ? "dark" : "light"
+        shot(window, "new-agent-loading-blocked-\(suffix)")
+
+        let start = try #require(elements.first { $0.traits.contains(.button) && $0.label == startTitle })
+        #expect(start.traits.contains(.notEnabled), "Start Chat must be disabled while machine folders/launchers are loading")
+        let reason = try #require(elements.first { $0.id == "newChat.notReady" },
+                                  "Start Chat must show a loading reason above the button rather than silently greying out")
+        #expect(reason.label.contains(String(localized: "Loading this computer's folders and launchers…")), "got reason: \(reason.label)")
+
+        // Once /dirs finishes, home fallback populates and Start Chat becomes enabled with no blocker card.
+        releaseDirs?.resume(returning: Data(#"{"path":"/home/alice","parent":"/home","entries":[],"recent":[]}"#.utf8))
+        releaseDirs = nil
+        for _ in 0..<30 {
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+            elements = windowElements(in: window)
+            if let settledStart = elements.first(where: { $0.traits.contains(.button) && $0.label == startTitle }),
+               !settledStart.traits.contains(.notEnabled) {
+                break
+            }
+        }
+        let settledStart = try #require(elements.first { $0.traits.contains(.button) && $0.label == startTitle })
+        #expect(!settledStart.traits.contains(.notEnabled), "Start Chat must become enabled once loading completes")
+        #expect(!elements.contains { $0.id == "newChat.notReady" })
+    }
+
+    @Test func hubLoadErrorShowsErrorWithoutDuplicateLoadingReason() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        let machine = try decodeMachine(id: "err-box", name: "Error Box", home: "/home/alice")
+        let defaults = UserDefaults.standard
+        let keys = ["newChat.machine", "cwd.err-box", "launcher.err-box", "mode.err-box", "effort.err-box"]
+        let previous = Dictionary(uniqueKeysWithValues: keys.map { ($0, defaults.object(forKey: $0)) })
+        defer {
+            for key in keys {
+                if let value = previous[key] ?? nil { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+        }
+        for key in keys { defaults.removeObject(forKey: key) }
+        defaults.set("err-box", forKey: "newChat.machine")
+
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/machines/err-box/launchers", json: #"{"launchers":[{"name":"claude"}]}"#)
+        hub.on("GET", "/api/v1/machines/err-box/dirs") { _ in
+            throw APIError(status: 502, message: "node unavailable")
+        }
+        hub.on("GET", "/api/v1/workspaces", json: #"{"workspaces":[]}"#)
+
+        let stateDir = FileManager.default.temporaryDirectory.appending(path: "new-agent-error-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        let model = AppModel(stateFolder: stateDir)
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        model.replaceMachines("", [machine])
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIHostingController(rootView: NewChatView { _ in }.environment(model))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        let startTitle = String(localized: "Start Chat")
+        var elements = windowElements(in: window)
+        for _ in 0..<50 {
+            if elements.contains(where: { $0.id == "newChat.error" }) { break }
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+            elements = windowElements(in: window)
+        }
+        let start = try #require(elements.first { $0.traits.contains(.button) && $0.label == startTitle })
+        #expect(start.traits.contains(.notEnabled))
+        #expect(elements.contains { $0.id == "newChat.error" }, "hub failure must show error card above disabled Start Chat")
+        #expect(!elements.contains { $0.id == "newChat.notReady" }, "loading card must not duplicate the hub load error")
+    }
+
+    @Test func offlineComputerComingOnlineLoadsHomeAndEnablesStart() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        let offline = try decodeMachine(id: "rejoin-box", name: "Rejoin Box", online: false, home: "/home/alice")
+        let online = try decodeMachine(id: "rejoin-box", name: "Rejoin Box", online: true, home: "/home/alice")
+        let defaults = UserDefaults.standard
+        let keys = ["newChat.machine", "cwd.rejoin-box", "launcher.rejoin-box", "mode.rejoin-box", "effort.rejoin-box"]
+        let previous = Dictionary(uniqueKeysWithValues: keys.map { ($0, defaults.object(forKey: $0)) })
+        defer {
+            for key in keys {
+                if let value = previous[key] ?? nil { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+        }
+        for key in keys { defaults.removeObject(forKey: key) }
+        defaults.set("rejoin-box", forKey: "newChat.machine")
+
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/machines/rejoin-box/launchers", json: #"{"launchers":[{"name":"claude"}]}"#)
+        hub.on("GET", "/api/v1/machines/rejoin-box/dirs", json: #"{"path":"/home/alice","parent":"/home","entries":[],"recent":[]}"#)
+        hub.on("GET", "/api/v1/workspaces", json: #"{"workspaces":[]}"#)
+
+        let stateDir = FileManager.default.temporaryDirectory.appending(path: "new-agent-rejoin-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        let model = AppModel(stateFolder: stateDir)
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        model.replaceMachines("", [offline])
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIHostingController(rootView: NewChatView { _ in }.environment(model))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        let startTitle = String(localized: "Start Chat")
+        var elements = windowElements(in: window)
+        for _ in 0..<30 {
+            if elements.contains(where: { $0.id == "newChat.notReady" }) { break }
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+            elements = windowElements(in: window)
+        }
+        let offlineReason = try #require(elements.first { $0.id == "newChat.notReady" })
+        #expect(offlineReason.label.contains(String(localized: "This computer is offline")))
+
+        // Computer comes online while the sheet is open: loadMachine re-runs, fills home, enables Start Chat.
+        model.replaceMachines("", [online])
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+            elements = windowElements(in: window)
+            if let start = elements.first(where: { $0.traits.contains(.button) && $0.label == startTitle }),
+               !start.traits.contains(.notEnabled) {
+                break
+            }
+        }
+        let start = try #require(elements.first { $0.traits.contains(.button) && $0.label == startTitle })
+        #expect(!start.traits.contains(.notEnabled), "Start Chat must enable after the computer comes online")
+        #expect(!elements.contains { $0.id == "newChat.notReady" })
+    }
+
+    @Test func offlineComputerExplainsWhyStartIsDisabled() async throws {
+        let machine = try decodeMachine(id: "offline-box", name: "Offline Box", online: false, home: "/home/alice")
+        let scheme: ColorScheme = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] == "dark" ? .dark : .light
+        let suffix = scheme == .dark ? "dark" : "light"
+        let elements = try await renderNewChat(
+            machine: machine,
+            dirsJSON: #"{"path":"/home/alice","parent":"/home","entries":[],"recent":[]}"#,
+            appearance: scheme,
+            shotName: "new-agent-offline-blocked-\(suffix)"
+        )
+        let start = try #require(elements.first { $0.button && $0.label == String(localized: "Start Chat") })
+        #expect(!start.enabled)
+        let reason = try #require(elements.first { $0.id == "newChat.notReady" })
+        #expect(reason.label.contains(String(localized: "This computer is offline")), "got reason: \(reason.label)")
+    }
+
+    @Test func computerWithNoLaunchersExplainsWhyStartIsDisabled() async throws {
+        let machine = try decodeMachine(id: "no-launchers", name: "Bare Box", home: "/home/alice")
+        let elements = try await renderNewChat(
+            machine: machine,
+            dirsJSON: #"{"path":"/home/alice","parent":"/home","entries":[],"recent":[]}"#,
+            launchersJSON: #"{"launchers":[]}"#
+        )
+        let start = try #require(elements.first { $0.button && $0.label == String(localized: "Start Chat") })
+        #expect(!start.enabled)
+        let reason = try #require(elements.first { $0.id == "newChat.notReady" })
+        #expect(reason.label.contains(String(localized: "This computer has no launchers")), "got reason: \(reason.label)")
+    }
+
+    @Test func codexWithoutRequiredFirstMessageExplainsWhyStartIsDisabled() async throws {
+        let machine = try decodeMachine(id: "codex-box", name: "Codex Box", home: "/home/alice")
+        let scheme: ColorScheme = ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] == "dark" ? .dark : .light
+        let suffix = scheme == .dark ? "dark" : "light"
+        let elements = try await renderNewChat(
+            machine: machine,
+            dirsJSON: #"{"path":"/home/alice","parent":"/home","entries":[],"recent":[]}"#,
+            launchersJSON: #"{"launchers":[{"name":"codex","agent":"codex","prompt_optional":false}]}"#,
+            appearance: scheme,
+            shotName: "new-agent-codex-prompt-blocked-\(suffix)"
+        )
+        let start = try #require(elements.first { $0.button && $0.label == String(localized: "Start Chat") })
+        #expect(!start.enabled)
+        let reason = try #require(elements.first { $0.id == "newChat.notReady" })
+        #expect(reason.label.contains(String(localized: "Codex needs a first message")), "got reason: \(reason.label)")
     }
 }

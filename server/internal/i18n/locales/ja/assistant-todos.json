@@ -18,6 +18,8 @@
   "remind_overdue": "期限切れ {when}",
   "remind_late": "{when} の予定でした",
   "delete_card": "ToDo「{title}」を削除",
+  "delete_batch_card": "{count}件のToDoを完全に削除しますか？\n{preview}",
+  "delete_batch_more": "ほか{count}件",
   "complete_card": "タスク「{title}」を完了にする（エージェントは止まったあと閉じられます）",
   "reopen_card": "タスク「{title}」を再開",
   "supervision_needs_deployment": "マージ済み。デプロイと実環境での検証がまだ必要です",
@@ -33,5 +35,6 @@
   "reorganize_requires_v2": "ToDoを整理するには、Labsで「新しい To-do とタスク」を有効にしてください。",
   "topology_changed": "ToDoが変更されました。ToDo一覧を更新してから、もう一度お試しください。",
   "workspace_parent_required": "親タスクを選択してください。",
-  "split_children_changed": "分割で作成されたToDoの一部が移動または削除されました。ToDo一覧を更新してから、もう一度お試しください。"
+  "split_children_changed": "分割で作成されたToDoの一部が移動または削除されました。ToDo一覧を更新してから、もう一度お試しください。",
+  "outside_decision_pending": "この判断に回答してから完了または削除してください。"
 }

@@ -28,13 +28,18 @@ import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { HttpFailure } from '../platform/HubTransport';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { CardLinksView } from './CardLinksView';
+import type { CardDeliverableLink } from '../core/CardLinks';
 
 @ComponentV2
 export struct TodoDecisionsSection {
   @Require @Param model: ClientModel;
   @Require @Param todo: TodoWorkspaceItem;
   @Param editable: boolean = true;
+  @Param titleKey: string = 'todo_decisions_title';
+  @Param preloaded: TodoDecision[] | undefined = undefined;
   @Event onChanged: () => void = () => {};
+  @Event onLink: (address: string) => void = (_address: string) => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private all: TodoDecision[] | undefined = undefined;
@@ -137,16 +142,20 @@ export struct TodoDecisionsSection {
     }
   }
 
+  @Computed private get sourceList(): TodoDecision[] {
+    return this.all ?? this.preloaded ?? [];
+  }
+
   @Computed private get currentList(): TodoDecision[] {
-    return currentTodoDecisions(this.all ?? []);
+    return currentTodoDecisions(this.sourceList);
   }
 
   @Computed private get revisedCount(): number {
-    return Math.max(0, (this.all?.length ?? 0) - this.currentList.length);
+    return Math.max(0, this.sourceList.length - this.currentList.length);
   }
 
   @Computed private get listed(): TodoDecision[] {
-    return listedTodoDecisions(this.all ?? [], this.showAll);
+    return listedTodoDecisions(this.sourceList, this.showAll);
   }
 
   @Computed private get shown(): TodoDecision[] {
@@ -366,6 +375,16 @@ export struct TodoDecisionsSection {
           .decoration({ type: isDecisionCurrent(d) ? TextDecorationType.None : TextDecorationType.LineThrough })
       }
 
+      if (d.links.length > 0) {
+        CardLinksView({
+          links: d.links,
+          todoId: d.todoId || this.todo.id,
+          idPrefix: 'todo.decision.link.' + d.id,
+          compact: true,
+          onLink: (address: string) => this.onLink(address)
+        })
+      }
+
       Text(this.decisionMeta(d))
         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('caption'))
@@ -500,10 +519,10 @@ export struct TodoDecisionsSection {
   }
 
   build() {
-    if (!this.unsupported) {
+    if (!this.unsupported || (this.preloaded && this.preloaded.length > 0)) {
       Column({ space: Tokens.spaceS }) {
         Row({ space: Tokens.spaceXs }) {
-          Text(tr('todo_decisions_title') + ' · ' + String(this.currentList.length))
+          Text(tr(this.titleKey) + ' · ' + String(this.currentList.length))
             .fontSize(Tokens.typeSize('sectionHeader', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('sectionHeader'))
             .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
@@ -611,7 +630,7 @@ export struct TodoDecisionsSection {
                 if (idx < this.shown.length - 1) {
                   Divider().strokeWidth(Tokens.divider).color(Colors.divider)
                 }
-              }, (d: TodoDecision) => d.id + ':' + d.supersededBy + ':' + d.supersedesId)
+              }, (d: TodoDecision) => d.id + ':' + d.supersededBy + ':' + d.supersedesId + ':' + d.links.map((l: CardDeliverableLink) => l.url + '|' + l.label + '|' + (l.knownKind || l.unknownKind)).join(','))
 
               if (this.hasMore) {
                 Button({ type: ButtonType.Normal }) {

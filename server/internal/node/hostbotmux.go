@@ -934,8 +934,34 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			at           time.Time
 		}
 		best := map[string]hit{} // botmux id → its newest rollout
+		var pass *codexListPass
+		var deadline time.Time
+		if kind == "codex" && n.codices != nil {
+			pass = newCodexListPass()
+			pass.index = &n.codices.index
+			deadline = time.Now().Add(n.codexHomeListBudget())
+		}
 		for _, home := range homes {
-			for _, r := range rollouts(home) {
+			var list []codexRollout
+			if kind == "codex" && n.codices != nil {
+				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
+				if !ok || absent {
+					if absent {
+						failure.reason = codexHomeAbsent
+					}
+					pass.markHomeUnavailable(home, failure)
+					continue
+				}
+				list, ok = rolloutsIn(home, pass)
+				// The newest matching rollout determines pane identity. A refresh
+				// may still discover a newer match for the same botmux session.
+				if !ok || pass.refreshingRollouts(home) {
+					continue
+				}
+			} else {
+				list = rollouts(home)
+			}
+			for _, r := range list {
 				if r.sub || r.cwd == "" || !cwds[filepath.Clean(r.cwd)] {
 					continue
 				}

@@ -43,6 +43,7 @@ internal fun ChatMessageActions(
     onFork: ((String) -> Unit)?,
     rewindMenu: RewindMenu?,
     onDelete: (MessageTarget) -> Unit,
+    onEditPending: ((MessageTarget) -> Unit)? = null,
     imageLimits: ImageLimits = LocalHubImageLimits.current.forAgent(session?.agent),
     eligibilityOf: ((MessageTarget) -> persona.core.domain.rewind.RewindEligibility?)? = null,
     onEditTarget: ((MessageTarget) -> Unit)? = null,
@@ -98,7 +99,7 @@ internal fun ChatMessageActions(
                         val draft = starredChat.draft(item, target) ?: return@launch
                         val loadText: (suspend () -> String)? = if (item.fullSize != null) {
                             {
-                                val raw = repository.fullText(key, item.id)
+                                val raw = repository.fullText(key, source.itemId)
                                 if (target.user) messageModel(raw, item.from, user = true).plain else raw
                             }
                         } else null
@@ -132,7 +133,7 @@ internal fun ChatMessageActions(
     MessageMenuSheet(messageMenu, menuWrites,
         onQuote = quoteTarget, onEdit = composer::edit,
         onContext = onContext, onForward = forwarding?.let { pick::open },
-        onNotice = onNotice, onFork = onFork, rewind = rewindMenu, onDelete = onDelete,
+        onNotice = onNotice, onFork = onFork, rewind = rewindMenu, onDelete = onDelete, onEditPending = onEditPending,
         share = shareCardSource(session, LocalPersonaName.current),
         star = starFlag, onStar = onStar,
         onEditTarget = onEditTarget, eligibilityOf = eligibilityOf, viewingHistory = viewingHistory)

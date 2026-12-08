@@ -9,7 +9,7 @@ Each computer's OS, current load and curves for the past 24 hours. The node coll
 | Manager storage, downsampling, cleanup, API (hub forwards `devicewire.MetricsRoutes`) | `server/internal/devices/metrics.go`, `server/internal/db/metrics.go`, migration `0051_machine_metrics.sql` |
 | Token usage: node metering, manager storage, API (see "Token usage" below) | `server/internal/tokenuse/`, `server/internal/node/usage.go`, `server/internal/node/usage_adapters.go`, `server/internal/devices/usage.go`, `server/internal/devices/usage_projects.go`, `server/internal/db/usage.go`, migration `manager/0421_machine_usage.sql` |
 | App | `apple/Persona/Views/Machines/` (`MachinesView`, `MachineDetailView`, `MetricCharts`, `OSBadge`), model `apple/Packages/PersonaWire/Sources/PersonaWire/MachineMetrics.swift` |
-| Inspect local samples / overhead | `personad sysmon [n]`: prints system info and n+1 samples (one every 10 seconds, n ≤ 8640, one day); final line gives actual sample count, collection duration and personad CPU (Ctrl-C stops immediately) |
+| Inspect local samples / overhead | `personad sysmon [n]`: prints system info and n+1 samples (one every 10 seconds, n ≤ 8640, one day); final line gives actual sample count, collection duration and personad CPU (Ctrl-C stops immediately); each sample also carries its machine problems ("Health problems" below), read every sample here, and a last line gives that read's own time |
 
 For node `session.send` and `codex.answer`, the devices manager supplies the optional `prompt_language` native
 language name from the owner locale. It replaces caller-provided variants and affects only generated Agent prompt
@@ -124,6 +124,7 @@ Computers belong to the manager, and so does everything they send: the hub's exi
 | Live Activity content (FleetState) and Dynamic Island counts | `fleet_live.go`; which agents and cards need the owner: `server/internal/assistant/fleetcount`, their rows: `server/internal/assistant/fleetcount/fleetcountadapt/render.go` |
 | Node MCP tools (`mcp.tools` / `mcp.call` dispatch) and `assistant.lark` | `fleet_tools.go` |
 | `lark.sent`: a write the node's gate proxy forwarded, kept in the sent-as-user ledger | `fleet_events.go` (`NodeRequest`), `extmgr/sent_ledger.go` |
+| `agents.owner_lines`: the user lines of the computer's Agent sessions (#22405), the manager's alone: refused, never forwarded, until the manager answers it (the next step of #22393) | `devices/machine.go` (`managerOnly`); the node's side `server/internal/node/ownerlines.go` |
 | Channel-followed chats (`session.follow`: node sends items and generating text to manager, delivered to channels with turn starts/ends in node order) | `fleet_follow.go`, `devices.Follow` |
 | Machine monitoring (samples, 24-hour history, downsampling, cleanup) and token usage | `devices/metrics.go` |
 
@@ -167,7 +168,9 @@ The first sample lacks CPU and network rates (need two readings); fields are omi
 | Metric | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | Claude processes (`claude_procs`) | The node user's running claude command lines in the cached `/proc` walk (native binary and node/bun running a claude script, every config directory); omitted off Linux, so the hub skips its process cap rather than reading zero | Omitted | Omitted |
+| Runtime pools (`runtime_pools`) | Each connected runtime's bounded worker pools as it last reported them (`runtime.pools`, #23413): runtime id, pool name, its launchers, limit, busy and waiting; the latest sample only, not kept. Read by the admission gate | Same | Same |
 | CPU | Difference of `/proc/stat` readings: busy = total − idle − iowait (I/O wait is idle, like top id + wa; guest is already in user, not counted again); same per-core calculation, latest sample only (not stored) | Resident `iostat -n 0 -w 10`, latest line's 100 − id (past 10-second average; first line is since-boot average, discarded) | Difference of `GetSystemTimes`: busy = kernel + user − idle (kernel includes idle, DPC and interrupts); per-core via `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`, latest sample only; no per-core above 64 logical processors (processor groups) |
+| GPU (`gpus`) | Current utilization and video memory for each NVIDIA GPU reported by `nvidia-smi`. The node reads its background collector without waiting for a GPU query. Utilization is the driver's busy percentage over its sampling period. Used and total video memory are in bytes. Unavailable or stale readings are omitted. | Omitted | Omitted |
 | Load | First column of `/proc/loadavg` | `sysctl vm.loadavg` (binary struct loadavg) | None (Windows has no load average), omitted |
 | Memory | Used = MemTotal − MemAvailable (page cache available, like `free` available); old kernels without MemAvailable use free + buffers + cached. In a container (the v2 `memory.max` / v1 `memory.limit_in_bytes` under `/sys/fs/cgroup` has a limit below MemTotal) the total is that limit and used = usage − inactive_file (like `docker stats` and `kubectl top`): without lxcfs, `/proc/meminfo` in a container is the host's; the system info's memory uses the same limit | Resident `vm_stat 10`: used = anonymous pages − purgeable + wired + compressor size, matching Activity Monitor **Memory Used** (App Memory + Wired Memory + Compressed); file cache available | `GlobalMemoryStatusEx`: used = total − available (standby-list file cache is available, like Linux MemAvailable) |
 | Swap | SwapTotal − SwapFree | `sysctl vm.swapusage` | Page files: sum size and used amount from `NtQuerySystemInformation(SystemPageFileInformation)` |
@@ -232,9 +235,37 @@ Measured with `personad sysmon 30` (2026-10-30):
 Five minutes after node starts, it logs average duration once (`metrics: a sample takes …`). Startup transcript scanning can inflate it
 (4.7 ms observed on the same Linux machine where standalone `personad sysmon` takes 0.76 ms).
 
+## Health problems (#20496)
+
+The disk figure above adds every local disk together, so one full disk among large empty ones shows no alert: a Linux hub machine
+whose root filesystem filled up while its data disk stayed mostly empty failed without a word. Nothing counted processes or open
+files either, and a computer at either limit fails every Agent start with an error that says nothing useful. The node therefore
+reports **machine problems**: what keeps the computer from running Agents now.
+
+| Kind | What is read (no process started) | Warning | Critical |
+| --- | --- | --- | --- |
+| `disk` | `statfs` of the disk holding each of: Persona's runtime directory (`persona`), the directories of the latest 8 Agent starts (`workspace`), the home directory (`home`, the Agents' settings and transcripts), the temporary directory (`temp`) and, on Linux, `/` (`system`: services, containers' data, a hub's database). One problem per disk (by device), naming everything it holds and its mount point. Read-only filesystems never count | under 2 GiB free, or a tenth of a disk smaller than 20 GiB | under 512 MiB, or 1/40 of a small disk |
+| `processes` | Linux: the user's tasks (threads; `/proc/<pid>/stat`, a zombie is one) against `RLIMIT_NPROC`, and `pids.current` against `pids.max` of the node's cgroup and each above it (a systemd service's or user slice's `TasksMax`, a container's pids limit), the nearest to its limit. macOS: the user's processes (one `kern.proc.uid` sysctl) against the lower of `kern.maxprocperuid` and `RLIMIT_NPROC`. Root is exempt from the user limits. The parent holding the most ended, unreaped children is named (`culprit`) when it holds 50 or more | 90% of the limit | at the limit |
+| `open_files` | The node's own descriptors (`/proc/self/fd`, `/dev/fd`) against its `RLIMIT_NOFILE` (Go raises the soft limit to the hard one at start, so this means a leak) | 90% | 98% |
+
+- **When**: inside the sample loop (`node/metrics.go`), at most every 30 seconds; the samples in between carry the same list. Nothing else
+  polls. A Linux walk of `/proc` costs about what the metrics' own does; macOS reads one sysctl. Windows reports none (no per-user process
+  limit). The node logs a problem when it appears, changes severity or goes away (`machine health: …`).
+- **Wire**: `problems` in the `metrics` sample (`proto.MachineProblem`; [protocol.md](../protocol/protocol.md) "Data types"). It is not
+  stored: only the retained latest sample has it, so the apps see it through `latest` of `GET /api/v1/metrics` and the machine's metrics.
+  Older nodes send none, older managers and apps ignore it.
+- **Refused starts**: `session.start` reads the health again with the start's directory and refuses with `machine_unhealthy`
+  (`delivered: "none"`, the problem's numbers; the hub words it in the reader's language, `rpc-errors.machine_unhealthy_*`) when a critical
+  problem would break it: processes or open files at their limit, or a full disk holding Persona's data, the home directory or the start's
+  own directory. A full disk holding only another Agent's directory or the temporary directory does not refuse. The admission gate has
+  the same line ([launcher-health.md](launcher-health.md) "Execution-agent admission gate"), so a plan task waits or moves instead.
+- **Code**: thresholds and readers `server/internal/sysmon/health*.go`; the node's reading, refusal and log `server/internal/node/machine_health.go`;
+  the words `server/internal/apierr/machine_problem.go`.
+
 ## Storage and retention
 
 On receipt, the manager retains the latest sample in memory (Dashboard **Now**, not current if older than 30 seconds) and writes it to `machine_metrics` (raw `step = 10` row).
+Per-core and per-GPU readings are available in the latest sample only.
 The nodes sample on the same wall-clock tick, so one writer stores a tick's samples of every machine in one transaction (`db.InsertMetrics`: one commit and one WAL flush, not one a machine).
 It writes once every machine that sent in the last 30 seconds has sent this tick's, at most 2 seconds after the first (a single machine's sample is written at once); one machine's bad sample does not cost the others theirs.
 Samples wait in a queue of 1024; when Postgres is that far behind, a sample is dropped with a log line. A stopping manager still writes what it has, for at most 2 seconds.
@@ -307,6 +338,9 @@ so a day's number is the same sum as today's tokens on the Machines page.
 - **Hours** (`GET /api/v1/usage/hours?days=N`, 1 to 7, default 7): each hour on the clock from the first day's midnight to the hour under way, with its day and hour on the clock
   (a day the clocks change has 23 or 25; the hour that comes twice is there twice), each machine's share of them, largest first (a machine no longer here has no name), each agent's share
   (`agents`, #9984; `''` for the rows stored before agents were kept apart: they leave the week a week after the update, and a node's first whole window after it re-sends its last 26 hours by agent), and their total.
+- **Today's pace** (`pace` on the hours, #21788; the web's Resources page): today so far (`today`) against the 7 days before it in the user's zone: their average up to this time of day
+  (`usual_by_now`), whole (`usual_day`) and in each hour on the clock (`usual_hours`, 24; an hour a clock change repeats adds to its hour), and `projected`, today's plus their average after
+  this time of day. One sum splits each of the 7 days at today's time of day; a row counts on the side its start is on. No `pace` without Postgres or with nothing used in the 7 days.
 - **Sums** (`db.UsageSpans`): Go works out the day or hour starts in the zone and Postgres sums the rows into them (`width_bucket` over the starts), every machine's together or each machine's or agent's apart,
   through the `machine_usage_ts` index. A row counts in the span its start is in: the minute and 10-minute rows of the last week fall exactly, while the hour rows split a day at the hour
   in a zone whose clock is not a whole hour from UTC.
@@ -389,6 +423,15 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   one remote in different case).
 - **Breakdown**: by computer, Agent, model, launcher and place (each working tree or folder on each computer, worktrees
   marked), the last 7 days by day and today by the hour, its share of every project's tokens, and its cache hit rate.
+- **By model** (#23284, `devices/usage_models.go`): each range also carries `models`, the same total by model, largest
+  first, with each model's tokens, requests and share of the range (`db.UsageSpans` split by model, from memory without
+  Postgres), so a range's models add up to the calendar's total for the same days. A model's ids are folded into one
+  key by the web's `bareModel` rules (a gateway's vendor path, Bedrock's prefix and version suffix, Vertex's `@date`
+  and a trailing `-YYYYMMDD` go; a context size such as `[1m]` stays); `""` is usage that named no model. The five
+  largest named models of the last 7 days get a color slot (`slot` 1 to 5) that every range and both column sets keep,
+  so switching ranges never repaints one; the others, and `""`, are slot 0 (Other). `model_days` (the last 7 days) and
+  `model_hours` (today's hours) are the columns the web stacks: each column's tokens by slot, `[0]` Other. No cost, as
+  for the day above. An older manager sends none of these, and the apps show By project alone.
 - **The week before** (`node/usage_resplit.go`, `devices/usage_resplit.go`, `db.ResplitUsage`, table `usage_resplit`, migration
   `manager/20261126162313_usage_resplit.sql`): once, a few minutes after connecting to a manager that keeps directories,
   a node asks `usage.resplit.status`; unless done, it re-reads its transcripts from a week ago to where its live window
@@ -464,6 +507,12 @@ removing the **Machine Monitoring** name and entry point.
 
 - **Entry points** (all open `MachinesView`): **Machines** in the new shell drawer; **Settings › Machines**; **Machines** at the bottom of the Agents list's top-left menu (`MachineListRoute`, opens in the right column on iPad);
   Mac sidebar **Machines** (⌘5). Top-right ⓘ on Projects / machine projects opens machine detail (`MachineDetailRoute`).
+- **Resources** (#21802, #23628; the Machines page renamed): three summary tiles side by side (today's tokens with their
+  pace against a usual day, the computers, the tightest subscription quota; `ResourcesSummaryViews.swift`, values from
+  `ResourcesSummary.swift` / `ResourcesTiles.swift` in PersonaWire), then a segmented control showing one section: **Usage**
+  (today's card, then the Token Usage cards), **Computers** (the page below) or **Quotas** (the subscription windows). A tile
+  opens its section. The sidebar opens Usage, and so does the new chat's token calendar; Settings, the Agents list's menu
+  and the readiness sheet open Computers (`MachineListRoute(section:)`, DEBUG `-openResourcesSection`).
 - **Machines page** (`MachinesView`): top line "N/M online · K with high readings · J Agents need you" (K counts machines with any alert, CPU, memory, disk or load, so it never says "load"; #12519). Under it **Today's Tokens** (`TodayTokensCard`, #4973): the total, every token per minute now,
   the cache hit rate, and each computer's share as a bar in shades of the text ink (not the kinds' colors). One card per machine (`MachineCard`): OS icon, name, OS · cores · memory (one line),
   online / offline (last online time and SSH error when offline); alert tags ("Alerts" below); Agent counts **Needs you / Working / Idle** (Idle = Unread + Seen + Unknown,
@@ -475,13 +524,21 @@ removing the **Machine Monitoring** name and entry point.
 - **Machine detail** (`MachineDetailView`): everything on one page, common actions first. Same card at top (without metrics or the name, the title has it); when offline, next comes **Hub connects through SSH …** and **Reconnect**.
   Then **Agents**: Needs you first, Working next, first 5 shown, **Show all N** for the rest; tap to open chat. Next **Engine** (which engine's sessions this machine shows; tap to choose, `EngineSelectionView`). Then **Token Usage** (`MachineUsageSection`, see "Token usage charts" below). Then **Monitoring**: current CPU / memory / network / load (the raw value, load per core under it) / disk / swap,
   1 hour / 6 hours / 24 hours selector, four charts for CPU, memory, network (download + upload), load (dashed core-count line) with what load counts under them; Linux also has per-core bars.
+  On Web, Monitoring also lists the current utilization and video memory for each NVIDIA GPU with a reading. GPU readings use the same page refresh and are omitted when unavailable.
   Hold and drag any chart to inspect a time; all four share the selected timestamp, showing its value and time in the header. Then **What This Computer Can Do** (two rows when everything works:
   the summary and **Show All Checks**; the features show when something needs attention or after **Show All Checks**), the computer and browser sections, **System** (OS, kernel, architecture, model, processor,
   cores, memory, hostname, boot time and uptime, herdr / Claude Code / node versions), **Launchers**, and, when online, connection method and **Reconnect** last.
 - **Updates**: machine online state and Agents update live through hub pushes; numbers poll only while page is visible and App foreground: Machines every 10 seconds, detail's 1-hour range every 10 seconds, other ranges every minute;
   stops in background (`task(id: scenePhase)`). Pull to refresh (Mac ⌘R, `macRefreshes`) also reloads the machine list.
 - **Alerts** (`MetricAlert`): CPU ≥ 75% caution, ≥ 90% severe; memory ≥ 80% / 90%; disk ≥ 80% / 90%; load per core ≥ 1 / 2 (the load average over the core count, "What load counts" above). Cards get a status-colored border,
-  and tags use icon (status color) + text (body color), not color alone.
+  and tags use icon (status color) + text (body color), not color alone. Every client also shows the node's machine problems ("Health
+  problems" above) with the node's severity, worst first and processes and open files before the percentages: a disk problem takes the
+  place of the disk percentage ("Disk almost full · 1.2 GB free", still opening the usage map), and **Too many processes** and **Too many
+  open files** ("· 2,666 of 2,666") open a sheet with the count against its limit, the program holding ended processes, why, and what to
+  do. A kind or severity a client does not know is skipped; older hubs send none. Apple: `MachineProblem` and `MetricAlert` in PersonaWire,
+  the sheet `MachineLimitSheet.swift` (the chip's own button inside the card's link, and a VoiceOver action of the card); Android: the card's
+  alert lines, the two limits a button with a chevron, the sheet `MachineLimitSheet.kt`. The web's Redeploy and **Hand work to another
+  computer** stay in its sheet.
 - With old hubs lacking these endpoints (404), machine cards omit metrics (Agent counts remain), and detail monitoring says **Deploy newer hub and node versions to see this**; old nodes sending no samples show **—**.
 
 ### Charts
@@ -530,7 +587,7 @@ The retired native Mac app showed this section through the shared iOS view and r
   `global-permission-hooks` (user's synchronous PermissionRequest hooks) is not a feature; displayed as an informational line below features, read-only, when not ok. Hooks of extensions installed on that computer alone are ok, so they show no line (#11973).
   `launchd-process-type` (Mac) and `path-access` (#5944) are in no feature either: when not fine they show under **Other checks** with the node's hint. Their state is empty, so **Fix** doesn't offer them: reloading the LaunchAgent from inside the node would stop it, and only `personad node doctor --fix` on that Mac does it.
   `session-routes` (#12604, `server/internal/node/session_routes.go`) appears with status `ok` (and empty `state`, never offered to **Fix**) only when at least one session on the computer has more than one Persona-side route (connected runtimes, Codex app-server instances, or terminal hosts), listing each session and its candidate routes in `items`. When `node.doctor` runs through the devices manager and a write lease is active (`server/internal/devices/route_leases.go`), the manager appends `[holder=<kind>:<id> epoch=<epoch>]` (and `pin_unavailable=<kind>:<id>` when an owner pin is unavailable) to each leased session's item; epochs are scoped to the manager's process start and fenced on nodes announcing `session_route_fencing_v1`. Computers with single-route sessions omit it.
-  `execution-channels` (`server/internal/devices/doctor.go`, `server/internal/assistant/execution_doctor.go`) is appended by the manager on `node.doctor` and `node.doctor.fix` (skipped on internal `preflight: false` readiness probes) with empty `state` (never offered as a file-regeneration fix). It compares the computer's selectable non-external picker launchers against the execution catalog: `ok` when every selectable launcher has a ready channel (shared managed gateways whose runtime CLI is not installed on that computer are allowed), and `warn` (shown under **Other checks** with the affected launcher names, blocking reasons, and an actionable hint to refresh launchers or check sync/sign-in) when any picker launcher lacks a ready execution channel. On `node.doctor.fix`, the manager refreshes that computer's launcher snapshot before running the check so stale-snapshot gaps clear automatically.
+  `execution-channels` (`server/internal/devices/doctor.go`, `server/internal/assistant/models/execution_doctor.go`) is appended by the manager on `node.doctor` and `node.doctor.fix` (skipped on internal `preflight: false` readiness probes) with empty `state` (never offered as a file-regeneration fix). It compares the computer's selectable non-external picker launchers against the execution catalog: `ok` when every selectable launcher has a ready channel (shared managed gateways whose runtime CLI is not installed on that computer are allowed), and `warn` (shown under **Other checks** with the affected launcher names, blocking reasons, and an actionable hint to refresh launchers or check sync/sign-in) when any picker launcher lacks a ready execution channel. On `node.doctor.fix`, the manager refreshes that computer's launcher snapshot before running the check so stale-snapshot gaps clear automatically.
 - **UI**: **Everything works** or **N feature(s) need attention** at top (Moshi wording), then **Not set up: …**; **View all checks (N)** expands individual state, name, finding, remedy and differing files; **Check again**;
   **Fix** appears for generated files marked `stale` / `missing`, with confirmation listing files to rewrite and stating that user Claude Code settings won't change. Check once on opening, no polling.
 - **Old node**: unsupported RPC returns `unknown method`; card says **This computer's node is too old. Update it to run checks here**, beside the existing deployment button (same `POST …/deploy`, same `can_deploy`). Old hub route 404 and non-`full` device 403 each have specific explanations. Offline computers make no request.
@@ -626,6 +683,24 @@ every write that passed the gate is audited; credentials stay in the extension. 
 bindings, start and reconnect, routes, audit, tools and what the web draws) is
 [machine-cloud-ops.md](../design/machine-cloud-ops.md).
 
+## Adding a computer over SSH
+
+Web **Machines → Add Computer → Advanced → Connect over SSH** and **Hub Admin → Computers → Advanced** are for
+users who already have key-based SSH access from the hub machine. Set up an alias in the SSH configuration of the
+account running the hub's built-in manager. The remote computer needs the node binary used by the existing SSH
+transport (`~/.persona/bin/personad` by default).
+
+The built-in manager runs `ssh -n -T -o BatchMode=yes -o ConnectTimeout=8 -o ClearAllForwardings=yes -- <alias> true`
+with a 12-second command context. It uses the SSH configuration and host key policy of that account. Only a localized,
+classified reason is sent to the client on failure. The test verifies SSH access. The machine becomes Online when the
+existing transport opens the node connection and the manager reports it.
+
+Add runs the test again and calls the normal live registration path only on success. It stores the entry in the
+manager's own list if it keeps one, or in `hub.json`, and starts connecting immediately. Test attempts record
+`ssh_test` with the outcome and successful registrations record `ssh_add` in the existing machine audit. No SSH
+diagnostics or credentials are recorded. The request shapes and roles are in
+[protocol.md](../protocol/protocol.md) "SSH computer setup".
+
 ## Renaming a computer
 
 A computer's name is its hub.json `name`; its id never changes. It can be renamed from the admin page, the web app's machine details (and, once PR 2 lands, the iOS / Mac / Android ones), the computer's
@@ -702,4 +777,8 @@ node → manager `metrics` event, `system` in `node.info` / `Machine`; hub forwa
   (Agents above charts, no **System & Monitoring** layer), switch to 24 hours, hold network chart, inspect system info, tap Agent into chat; offline detail (**Reconnect** on first screen).
   Ordering unit tests `MachineConcernTests`. **Show all** for 36 Agents in `MachinePagesTests.testMachineProjects`; **Redeploy** in `DeployButtonTests`.
 - Screenshots: `-tab dev -openMonitor all` (Machines), `-openMonitor <machine id> [-openMonitorRange 6h|24h] [-openMonitorScrub 0.55]` (detail, holding at 55% of range);
-  `-tab settings -openMachines YES [-openMachineDetail <machine id>]` enters through settings.
+  `-tab settings -openMachines YES [-openMachineDetail <machine id>]` enters through settings. Machine problems (#20496): the mock with
+  `MOCK_MACHINE_ALERTS=1 MOCK_MACHINE_PROBLEMS=1` gives Office Mini all three, and `-openMachineLimit processes|open_files` opens the first
+  computer's limit sheet of that kind on Machines. Tests: PersonaWire `MachineProblemTests` (decoding from any hub, mapping), PersonaTests
+  `MachineMetricsTests` and `MachineConcernTests`; Android `MachineProblemContractTest`, `MachineProblemAlertsTest` and the JVM captures
+  `MachineProblemsShotsTest`.

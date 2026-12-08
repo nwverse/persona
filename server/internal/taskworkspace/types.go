@@ -46,9 +46,36 @@ type Problem struct {
 	Path        string   `json:"path,omitempty"`
 	OperationID string   `json:"operation_id"`
 	Actions     []string `json:"actions"`
+	// Reason carries the underlying cause for an indeterminate code such as operation_unknown (timeout, closed
+	// connection, node rejection…), which Error() and the bare code alone lose (#21297). Diagnostics only; omitempty
+	// keeps every existing wire record byte-identical when there is no reason.
+	Reason string `json:"reason,omitempty"`
 }
 
-func (p *Problem) Error() string { return "task_workspace_" + p.Code }
+func (p *Problem) Error() string {
+	if p == nil {
+		return "task_workspace_unknown"
+	}
+	if p.Reason != "" {
+		return "task_workspace_" + p.Code + ": " + p.Reason
+	}
+	return "task_workspace_" + p.Code
+}
+
+// WithReason records the underlying cause on a failure and returns it for chaining. A nil cause leaves it unset.
+func (p *Problem) WithReason(err error) *Problem {
+	if p != nil && err != nil {
+		p.Reason = err.Error()
+	}
+	return p
+}
+
+// FailureReason is Failure with the underlying cause attached, for codes (operation_unknown…) whose meaning is
+// otherwise indeterminate.
+func FailureReason(code, stage, operation, repo, path string, cause error) *Problem {
+	return Failure(code, stage, operation, repo, path).WithReason(cause)
+}
+
 func Failure(code, stage, operation, repo, path string) *Problem {
 	actions := []string{"inspect", "retry", "cancel"}
 	if code == "operation_unknown" || code == "operation_busy" {
@@ -66,7 +93,7 @@ func Failure(code, stage, operation, repo, path string) *Problem {
 	if stage == "start" && code == "result_mismatch" {
 		actions = []string{"inspect", "stop_session"}
 	}
-	return &Problem{code, stage, repo, path, operation, actions}
+	return &Problem{Code: code, Stage: stage, RepoID: repo, Path: path, OperationID: operation, Actions: actions}
 }
 
 type Instance struct {
@@ -80,10 +107,13 @@ type Instance struct {
 	ResolvedCommit string                           `json:"resolved_commit,omitempty"`
 	State          string                           `json:"state"`
 	CurrentHead    string                           `json:"current_head,omitempty"`
-	Dirty          bool                             `json:"dirty"`
-	Removed        bool                             `json:"removed"`
-	BranchDeleted  bool                             `json:"branch_deleted"`
-	Error          *Problem                         `json:"error,omitempty"`
+	// CurrentBranch is the branch the checkout had when it was last inspected:
+	// the task branch, or a feature branch an Agent switched to inside it.
+	CurrentBranch string   `json:"current_branch,omitempty"`
+	Dirty         bool     `json:"dirty"`
+	Removed       bool     `json:"removed"`
+	BranchDeleted bool     `json:"branch_deleted"`
+	Error         *Problem `json:"error,omitempty"`
 }
 type CleanupResult struct {
 	Removed       bool     `json:"removed"`

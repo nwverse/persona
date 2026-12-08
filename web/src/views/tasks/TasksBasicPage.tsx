@@ -2,20 +2,22 @@
 // Fetches only `/api/v1/tasks` (never `board`) and renders a clean flat list alongside
 // an independent `(manager, id)` cold-read `TaskDetailView`.
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { TasksPageSlot, useHasTasksSlot } from "../../core/TasksSlots";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { TasksPageSlot, useHasTasksSlot, useTasksSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
 import { navigate } from "../../lib/router";
+import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
-import { Button, cx, IconButton, Loading, toast } from "../../ui/atoms";
+import { Button, cx, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
-import { SegmentedTrack } from "../../ui/Segmented";
+import { onSegmentKey, SegmentedTrack } from "../../ui/Segmented";
+import { TreePaneSplitter } from "../../ui/TreePaneSplitter";
 import {
   createTask,
   filterTaskSummaries,
@@ -34,12 +36,16 @@ import {
   subscribeTaskCache,
   taskCompositeKey,
   taskListApiFilter,
+  taskStatusLabel,
   taskPhaseTone,
   taskWaitKey,
   type TaskListFilter,
   type TaskSummary,
 } from "../../features/tasks";
 import { TaskDetailView } from "./TaskDetailView";
+import { TasksRailToggle } from "./TasksRailToggle";
+import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
+import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import "./tasks-core.css";
 
 export interface TasksBasicPageProps {
@@ -53,8 +59,6 @@ const LIST_PAGE_LIMIT = 50;
 // Hub filtering or misbehaving cursors cannot loop forever.
 const MAX_EMPTY_AUTO_PAGES = 8;
 const TASKS_VIEW_KEY = "persona.tasks.view";
-
-type TasksViewMode = "workspace" | "basic";
 
 function readTasksViewPref(): TasksViewMode {
   try {
@@ -71,12 +75,6 @@ function writeTasksViewPref(mode: TasksViewMode): void {
   } catch {
     // ignore storage failures in private browsing
   }
-}
-
-function phaseLabel(phase: string): string {
-  const parsed = parseCoreTaskPhase(phase);
-  if (typeof parsed === "string") return t(`tasks-core.phase_${parsed}`);
-  return t("tasks-core.phase_unknown");
 }
 
 function waitSummary(task: TaskSummary): string {
@@ -148,21 +146,37 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const [continueEmptyPaging, setContinueEmptyPaging] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const listError = scopedListError?.scope === requestScope ? scopedListError.error : null;
+  const kernelUnavailable = isTasksContractsUnavailableError(listError);
+  const managerOffline = isTaskManagerOfflineError(listError);
   const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
 
   const [query, setQuery] = useState("");
+  const [quickTitle, setQuickTitle] = useState("");
+  const [quickCreating, setQuickCreating] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newNotes, setNewNotes] = useState("");
   const [creating, setCreating] = useState(false);
   const [viewMode, setViewMode] = useState<TasksViewMode>(readTasksViewPref);
+  const quickInputRef = useRef<HTMLInputElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingMoreRef = useRef(false);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const listPaneId = useId();
 
   const hasWorkspaceSlot = useHasTasksSlot("tasks.page");
+  const workspaceActive = hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable;
+  const { fillers: activeWorkspaceFillers } = useTasksSlot("tasks.page", workspaceActive);
+  const workspaceMounted = workspaceActive && activeWorkspaceFillers.length > 0;
+  const rail = useTasksRailCollapsed({ narrow });
+  const isRailCollapsed = rail.collapsed;
+  const splitPane = useTasksSplitWidth({
+    containerRef: bodyRef,
+    observeKey: !narrow && !workspaceMounted && !isRailCollapsed,
+  });
 
   const chooseViewMode = useCallback((next: TasksViewMode) => {
     setViewMode(next);
@@ -308,6 +322,28 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
 
   const canWriteList = !listCapability.known || listCapability.canWrite;
 
+  const handleQuickCreate = async () => {
+    const title = quickTitle.trim();
+    if (!title || quickCreating || !canWriteList) return;
+    setQuickCreating(true);
+    try {
+      const reply = await createTask({ title }, listManager);
+      setQuickTitle("");
+      refreshList();
+      const createdId = reply.task.id;
+      const createdMgr = reply.task.manager || listManager;
+      toast(t("tasks-core.created_quick", { title: reply.task.title || title }), "ok", {
+        label: t("tasks-core.view_details"),
+        run: () => selectTaskById(createdId, createdMgr),
+      });
+      requestAnimationFrame(() => quickInputRef.current?.focus());
+    } catch (err) {
+      toast(t("tasks-core.create_failed", { error: errorText(err) }), "error");
+    } finally {
+      setQuickCreating(false);
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = newTitle.trim();
@@ -432,9 +468,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const selectedKey = selectedId ? taskCompositeKey(detailManager, selectedId) : undefined;
   const showListPane = !narrow || !selectedId;
   const showDetailPane = !narrow || Boolean(selectedId);
-
-  const kernelUnavailable = isTasksContractsUnavailableError(listError);
-  const managerOffline = isTaskManagerOfflineError(listError);
+  const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed;
 
   const emptyState = () => {
     if (query.trim()) {
@@ -488,6 +522,29 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     </form>
   ) : null;
 
+  const detailPlaceholderElement = (
+    <div
+      className="tasks-core-detail-pane @container"
+      data-testid="tasks-detail-placeholder"
+      data-rail-collapsed={isRailCollapsed ? "true" : "false"}
+    >
+      {!narrow && (
+        <header className="tasks-core-placeholder-bar" data-testid="tasks-placeholder-bar">
+          <TasksRailToggle
+            collapsed={isRailCollapsed}
+            onToggle={rail.toggle}
+            testId="tasks-toggle-rail"
+          />
+        </header>
+      )}
+      <div className="tasks-core-placeholder-enter flex flex-1 flex-col items-center justify-center p-8 text-center">
+        <Icon name="target" size={28} className="mb-3 text-ink-3" />
+        <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
+        <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
+      </div>
+    </div>
+  );
+
   const detailPaneElement = selectedId ? (
     <TaskDetailView
       taskId={selectedId}
@@ -497,75 +554,80 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       onMutated={refreshList}
       onDeleted={() => navigate({ name: "tasks" }, true)}
       onToggleSidebar={onToggleSidebar}
+      railCollapsed={isRailCollapsed}
+      onToggleRail={!narrow ? rail.toggle : undefined}
     />
   ) : (
-    <div className="tasks-core-detail-pane items-center justify-center p-8 text-center" data-testid="tasks-detail-placeholder">
-      <Icon name="target" size={28} className="mb-3 text-ink-3" />
-      <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
-      <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
-    </div>
+    detailPlaceholderElement
   );
 
-  const basicView = (
-    <div className="tasks-core-shell @container" data-testid="tasks-basic-page">
-      <div className="tasks-core-body">
-        {showListPane && (
-          <section className="tasks-core-list-pane" aria-label={t("tasks-core.title")}>
-            <header className="tasks-core-header">
-              <div className="flex min-w-0 items-center gap-2">
-                {onToggleSidebar && (
-                  <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-                )}
-                <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-ink">
-                  {t("tasks-core.title")}
-                </h1>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {hasWorkspaceSlot && !kernelUnavailable && (
-                  <Button
-                    tone="secondary"
-                    size="sm"
-                    icon="layers"
-                    testId="tasks-switch-workspace"
-                    onClick={() => chooseViewMode("workspace")}
-                  >
-                    {t("tasks-core.view_workspace")}
-                  </Button>
-                )}
-                <IconButton icon="retry" label={t("tasks-core.refresh")} onClick={refreshList} />
-                {!kernelUnavailable && canWriteList && (
-                  <Button
-                    tone="primary"
-                    size="sm"
-                    icon="plus"
-                    onClick={toggleComposer}
-                  >
-                    {t("tasks-core.new_task")}
-                  </Button>
-                )}
-              </div>
-            </header>
+  const basicLeftPane = showListPane ? (
+    <>
+      <section
+        id={listPaneId}
+        className="tasks-core-list-pane"
+        data-split-pane={!narrow ? "true" : "false"}
+        data-collapsed={isRailCollapsed ? "true" : "false"}
+        data-rail-animating={rail.animating ? "true" : "false"}
+        style={!narrow ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
+        aria-hidden={isRailCollapsed || undefined}
+        inert={isRailCollapsed || undefined}
+        aria-label={t("tasks-core.title")}
+      >
+        <header className="tasks-core-header">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {onToggleSidebar && (
+              <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+            )}
+            <h1 className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
+              {t("tasks-core.title")}
+            </h1>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {hasWorkspaceSlot && !kernelUnavailable && (
+              <TasksViewSwitcher mode="basic" onChange={chooseViewMode} />
+            )}
+            <IconButton icon="retry" size={26} iconSize={14} label={t("tasks-core.refresh")} onClick={refreshList} />
+            {!kernelUnavailable && canWriteList && (
+              <Button
+                tone="primary"
+                size="sm"
+                icon="plus"
+                className="tasks-header-new-btn"
+                aria-label={t("tasks-core.new_task")}
+                title={t("tasks-core.new_task")}
+                testId="tasks-new-btn"
+                onClick={toggleComposer}
+              >
+                <span className="tasks-header-new-label">{t("tasks-core.new_task_short")}</span>
+              </Button>
+            )}
+          </div>
+        </header>
 
-            {composerElement}
+      <div className="tasks-core-pane-enter">
+        {composerElement}
 
-            {!kernelUnavailable && (
+        {!kernelUnavailable && (
               <div className="tasks-core-toolbar">
                 <SegmentedTrack
-                  role="tablist"
+                  role="radiogroup"
                   label={t("tasks-core.filter_label")}
                   className="grid grid-cols-3 rounded-control bg-inset p-0.5 shadow-hairline"
                   thumbClassName="rounded-chip bg-surface shadow-btn"
                 >
-                  {filters.map((item) => {
+                  {filters.map((item, i) => {
                     const selected = filter === item.id;
                     return (
                       <button
                         key={item.id}
                         type="button"
-                        role="tab"
-                        aria-selected={selected}
+                        role="radio"
+                        aria-checked={selected}
+                        tabIndex={selected ? 0 : -1}
                         data-selected={selected ? "true" : "false"}
                         onClick={() => setFilter(item.id)}
+                        onKeyDown={(e) => onSegmentKey(e, i, filters.length, (j) => setFilter(filters[j]!.id))}
                         className={cx(
                           "relative z-[1] flex min-w-0 items-center justify-center gap-1.5 rounded-chip px-2 py-1.5 text-label font-medium transition-colors whitespace-nowrap",
                           selected ? "text-ink" : "text-ink-2 hover:text-ink",
@@ -596,6 +658,45 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                   tone="inset"
                   size="sm"
                 />
+
+                {canWriteList && (
+                  <div className="tasks-core-quick-add" data-testid="tasks-quick-add">
+                    <Icon name="plus" size={14} stroke={2.1} className="shrink-0 text-ink-3" />
+                    <input
+                      ref={quickInputRef}
+                      type="text"
+                      value={quickTitle}
+                      disabled={quickCreating}
+                      data-testid="tasks-quick-add-input"
+                      aria-label={t("tasks-core.quick_add_label")}
+                      placeholder={t("tasks-core.quick_add_placeholder")}
+                      onChange={(e) => setQuickTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (composing(e.nativeEvent)) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleQuickCreate();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setQuickTitle("");
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="tasks-core-quick-input"
+                    />
+                    {quickCreating ? (
+                      <Spinner size={12} />
+                    ) : quickTitle.trim() ? (
+                      <IconButton
+                        icon="enter"
+                        size={24}
+                        iconSize={12}
+                        label={t("tasks-core.quick_add_submit")}
+                        onClick={() => void handleQuickCreate()}
+                      />
+                    ) : null}
+                  </div>
+                )}
               </div>
             )}
 
@@ -648,7 +749,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         const isNeedsYou = parsedPhase === "needs_you";
                         const isTerminal = isTerminalTaskPhase(task.phase);
                         const statusTone = isTerminal ? "muted" : taskPhaseTone(task.phase);
-                        const statusText = phaseLabel(task.phase);
+                        const statusText = taskStatusLabel(task);
                         const rawWaitText = waitSummary(task);
                         const waitText = rawWaitText && rawWaitText !== statusText ? rawWaitText : "";
                         const cachedDetail = getCachedTaskDetail(task.manager, task.id);
@@ -755,32 +856,65 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                 </div>
               )}
             </div>
-          </section>
-        )}
+          </div>
+        </section>
+      {showBasicSplitter && (
+        <TreePaneSplitter
+          value={splitPane.width}
+          min={splitPane.min}
+          max={splitPane.max}
+          onResize={splitPane.setWidth}
+          onCommit={splitPane.commitWidth}
+          onReset={splitPane.resetWidth}
+          label={t("tasks-core.resize_label")}
+          title={t("tasks-core.resize_title")}
+          controls={listPaneId}
+          className="tasks-split-splitter"
+        />
+      )}
+    </>
+  ) : null;
 
-        {showDetailPane && detailPaneElement}
-      </div>
-    </div>
+  const basicFallback = selectedId ? (
+    basicLeftPane
+  ) : (
+    <>
+      {basicLeftPane}
+      {showDetailPane && detailPlaceholderElement}
+    </>
   );
 
   return (
-    <TasksPageSlot
-      active={hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable}
-      selectedId={selectedId}
-      manager={listManager}
-      detailManager={detailManager}
-      tasks={tasks}
-      canWrite={canWriteList}
-      narrow={narrow}
-      refreshTick={refreshTick}
-      onSelectTask={selectTaskById}
-      onSwitchToBasic={() => chooseViewMode("basic")}
-      onRefresh={refreshList}
-      onNewTask={canWriteList ? toggleComposer : undefined}
-      onToggleSidebar={onToggleSidebar}
-      composerSlot={composerElement}
-      detailPane={detailPaneElement}
-      fallback={basicView}
-    />
+    <div
+      className="tasks-core-shell @container"
+      data-testid={workspaceMounted ? undefined : "tasks-basic-page"}
+    >
+      <div ref={bodyRef} className="tasks-core-body">
+        <TasksPageSlot
+          active={workspaceActive}
+          selectedId={selectedId}
+          manager={listManager}
+          detailManager={detailManager}
+          tasks={tasks}
+          canWrite={canWriteList}
+          narrow={narrow}
+          refreshTick={refreshTick}
+          onSelectTask={selectTaskById}
+          onSwitchToBasic={() => chooseViewMode("basic")}
+          onRefresh={refreshList}
+          onNewTask={canWriteList ? toggleComposer : undefined}
+          onToggleSidebar={onToggleSidebar}
+          composerSlot={composerElement}
+          detailPane={selectedId ? null : detailPlaceholderElement}
+          fallback={basicFallback}
+        />
+
+        {showDetailPane && selectedId && (
+          <div key="tasks-shared-detail" className="tasks-core-detail-host">
+            {detailPaneElement}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

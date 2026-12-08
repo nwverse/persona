@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -10,82 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// guestExt is the extensions' tools for the guest tests: a connector's two (lark_agent_reply, lark_chats) and Cua's.
-// mail.attachment requests it is asked are kept in attachments.
-type guestExt struct {
-	called, sent []string
-	attachments  []proto.MailAttachmentRequest
-}
-
-func (e *guestExt) AgentTools(context.Context, bool) (agents, assistantOnly []proto.Tool) {
-	return nil, []proto.Tool{{Name: "computer_run"}, {Name: "lark_chats"}, {Name: "lark_agent_reply"}}
-}
-
-func (e *guestExt) CallTool(_ context.Context, _, _, name string, _ json.RawMessage, _ bool) (proto.ToolResult, bool) {
-	if name == "lark_chats" || name == "lark_agent_reply" || name == "computer_run" {
-		e.called = append(e.called, name)
-		return proto.TextResult("ok "+name, false), true
-	}
-	return proto.ToolResult{}, false
-}
-
-func (e *guestExt) ConnectorTool(name string) bool {
-	return name == "lark_chats" || name == "lark_agent_reply"
-}
-
-func (e *guestExt) ToolAccess(name string) (known, readOnly bool) {
-	switch name {
-	case "lark_chats":
-		return true, true
-	case "lark_agent_reply", "computer_run":
-		return true, false
-	}
-	return false, false
-}
-
-func (e *guestExt) AssistantSummary(context.Context, string, string) (string, bool) { return "", false }
-
-func (e *guestExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	return proto.AssistantLark{}, nil
-}
-
-func (e *guestExt) AnswerComputerElicit(context.Context, string, json.RawMessage) (map[string]any, error) {
-	return nil, nil
-}
-
-func (e *guestExt) RecordNodeSent(_ context.Context, machine string, params json.RawMessage) (any, error) {
-	e.sent = append(e.sent, machine+" "+string(params))
-	return struct{}{}, nil
-}
-
-func (e *guestExt) MailAttachment(_ context.Context, req proto.MailAttachmentRequest) (proto.MailAttachment, error) {
-	e.attachments = append(e.attachments, req)
-	return proto.MailAttachment{Filename: "statement.pdf", Mime: "application/pdf", Size: 4, Data: []byte("%PDF")}, nil
-}
-
-func guestService(t *testing.T) (*fakeHub, *Service, *guestExt) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server"}
-	s := newTestService(t, f)
-	ext := &guestExt{}
-	s.SetExtensions(ext)
-	return f, s, ext
-}
-
-func postConversation(t *testing.T, s *Service, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations", strings.NewReader(body))
-	r.Header.Set(RoleHeader, "extension")
-	r.Header.Set(ExtensionHeader, "larkext")
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
-}
 
 // A guest conversation (#5195) starts in its own directory, with only its instructions there (none of the assistant's
 // connectors, CLIs or skills prepared), and the node is asked to start it as a guest with its tools; it hands out no
@@ -127,8 +57,7 @@ func TestGuestConversationStart(t *testing.T) {
 	}
 }
 
-// A guest's first tool discovery can happen before assistant.send answers. Its registered id and declared tools must
-// already exist at that point, not after the node has started a model with an empty list.
+// A guest's first tool discovery can happen before assistant.send answers. Its registered id and declared tools must already exist at that point, not after the node has started a model with an empty list.
 func TestGuestConversationRegistersBeforeDiscovery(t *testing.T) {
 	f, s, _ := guestService(t)
 	devices := newFleetDevs()
@@ -197,11 +126,10 @@ func TestGuestConversationFailedStartForgetsRegistration(t *testing.T) {
 	}
 }
 
-// A guest keeps the purpose's launcher and model, on Claude Code's CLI: a record an older hub stored with the Agent
-// SDK runtime starts it with no runtime. Its no-built-in-tools restriction is the node's.
+// A guest keeps the purpose's launcher and model, on Claude Code's CLI: a record an older hub stored with the Agent SDK runtime starts it with no runtime. Its no-built-in-tools restriction is the node's.
 func TestGuestConversationKeepsThePurposesModel(t *testing.T) {
 	f, s, _ := guestService(t)
-	if err := s.store().PutSetting(context.Background(), modelRecordKey("lark.agent"),
+	if err := s.store().PutSetting(context.Background(), models.ModelRecordKey("lark.agent"),
 		json.RawMessage(`{"revision":1,"binding":{"provider":"launcher.claude","model":"test-guest","runtime":"agentsdk"}}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -218,8 +146,7 @@ func TestGuestConversationKeepsThePurposesModel(t *testing.T) {
 	}
 }
 
-// guest.tools are a connector's tools only, one to eight of them; a guest is not the main conversation or in a space;
-// a node without guest conversations starts none.
+// guest.tools are a connector's tools only, one to eight of them; a guest is not the main conversation or in a space; a node without guest conversations starts none.
 func TestGuestConversationRefusals(t *testing.T) {
 	f, s, _ := guestService(t)
 	for _, body := range []string{
@@ -255,12 +182,12 @@ func TestGuestConversationRefusals(t *testing.T) {
 	}
 }
 
-// A guest conversation is listed and may call only its own tools; an ordinary conversation keeps every tool, and a
-// conversation the node says is a guest the hub does not know gets none.
+// A guest conversation is listed and may call only its own tools; an ordinary conversation keeps every tool, and a conversation the node says is a guest the hub does not know gets none.
 func TestGuestConversationTools(t *testing.T) {
 	ft := newFleetTest(t) // the nodes' requests are the fleet's
 	ft.f.hello.Assistant.MachineID = "mac"
 	s := ft.s
+	setSettings(t, s, func(v *Settings) { v.ToolFolding = ptr(false) }) // legacy catalog/guest fixture (#23568)
 	ext := &guestExt{}
 	s.SetExtensions(ext)
 	ctx := context.Background()
@@ -381,15 +308,13 @@ func TestGoldenGuestClaudeMD(t *testing.T) {
 	golden(t, "guest_claude_md", f.guestPrepared[0]["claude_md"].(string))
 }
 
-// While the record of guests cannot be read, a conversation's tools are refused (the guest's could be any), but the
-// user's own conversations keep their snapshot and their picks: the node keeps those from a guest by itself.
+// While the record of guests cannot be read, a conversation's tools are refused (the guest's could be any), but the user's own conversations keep their snapshot and their picks: the node keeps those from a guest by itself.
 func TestGuestRecordUnreadable(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
 	s.SetExtensions(&guestExt{})
-	// Isolate the guest-record failure: an unreadable deletion ledger separately
-	// refuses conversation access, including an otherwise ordinary conversation.
-	ft.st.failKey(guestsKey, errors.New("database down"))
+	// Isolate the guest-record failure: an unreadable deletion ledger separately refuses conversation access, including an otherwise ordinary conversation.
+	ft.st.FailKey(guestsKey, errors.New("database down"))
 	ctx := context.Background()
 	raw, _ := json.Marshal(map[string]any{"assistant": true, "session_id": "o1", "name": "lark_chats", "args": map[string]any{}})
 	out, _, err := s.NodeRequest(ctx, "mac", "mcp.call", raw)

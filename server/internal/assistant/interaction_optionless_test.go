@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -78,7 +80,7 @@ func TestOptionlessAnswersRejectEmptyAndMultipleTexts(t *testing.T) {
 
 func TestOptionlessAnswerDoesNotExpandUnattendedDelegation(t *testing.T) {
 	ix := askOn("text-delegate", "Explain the scope", false)
-	got := delegateResult(ix, delegateOut{Decision: "answer", Answers: map[string]json.RawMessage{"Explain the scope": json.RawMessage(`"Invent a new scope"`)}}, time.Now())
+	got := delegateResult(ix, delegateOut{Decision: "answer", Answers: map[string]json.RawMessage{"Explain the scope": json.RawMessage(`"Invent a new scope"`)}}, time.Now(), "；")
 	if got.Answer || got.Ask == nil {
 		t.Fatalf("unattended delegation authored free text: %+v", got)
 	}

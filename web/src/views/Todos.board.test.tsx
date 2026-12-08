@@ -208,14 +208,16 @@ describe("the read-only To-dos board (#12713)", () => {
     expect(row("unassigned")?.textContent).toContain(t("todos.board_no_progress"));
   });
 
-  it("uses an external responsible party's stored update and note when no other progress exists", async () => {
+  it.each([{ notes_preview: "Recorded an external checkpoint" }, {
+    notes: "Recorded an external checkpoint\nImplementation detail, not the one-line summary",
+  }])("uses an external responsible party's stored update and note when no other progress exists", async (description) => {
     const updatedAt = iso(10 * HOUR);
     const external = todo("external-note", "Work tracked outside Persona", {
       project: "apollo",
       created_at: iso(100 * HOUR),
       updated_at: updatedAt,
       responsible: { kind: "session", name: "Outside supervisor" },
-      notes: "Recorded an external checkpoint\nImplementation detail, not the one-line summary",
+      ...description,
     });
     await render([external]);
     await openBoard();
@@ -243,7 +245,7 @@ describe("the read-only To-dos board (#12713)", () => {
     expect(row("waiting")?.textContent).toContain(waitName("owner"));
     const ownerTag = row("waiting")?.querySelector("[data-testid=board-owner]")?.parentElement;
     expect(ownerTag?.className).toContain("bg-field");
-    expect(ownerTag?.className).toContain("text-attention");
+    expect(ownerTag?.className).toContain("text-status-needs-ink");
     expect(row("dismissed")?.textContent).not.toContain(waitName("owner"));
     expect(row("unattended")?.textContent).not.toContain(waitName("owner"));
   });

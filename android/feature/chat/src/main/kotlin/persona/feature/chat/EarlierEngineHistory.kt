@@ -24,11 +24,9 @@ import persona.core.contracts.Item
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatRepository
 import persona.core.contracts.api.ChatSnapshot
-import persona.core.designsystem.AppStyle
 import persona.core.designsystem.JLoading
 import persona.core.designsystem.JNotice
 import persona.core.designsystem.JTextButton
-import persona.core.designsystem.PersonaTheme
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.EngineChanges
 import persona.core.domain.lines.EngineHistoryWindow
@@ -74,7 +72,8 @@ internal fun currentEngineSnapshot(snapshot: ChatSnapshot, windows: List<EngineH
     val ids = items.mapTo(hashSetOf()) { it.id }
     return snapshot.copy(items = items, hasOlder = snapshot.hasOlder && !complete,
         loadingOlder = snapshot.loadingOlder && !complete,
-        liveText = snapshot.liveText.filterKeys { it in ids }, streamingItemIds = snapshot.streamingItemIds.intersect(ids))
+        liveText = snapshot.liveText.filterKeys { it in ids }, streamingItemIds = snapshot.streamingItemIds.intersect(ids),
+        canonicalItemIds = snapshot.canonicalItemIds.filterKeys { it in ids })
 }
 
 /** Each load reads one page on demand. It neither subscribes to stopped sessions nor marks old messages seen. */
@@ -252,9 +251,8 @@ internal fun rememberEarlierEngines(
     }
     val open = store.open
     val folds = store.folds
-    val glass = PersonaTheme.style == AppStyle.Glass
-    val lines by produceState(emptyList<EarlierEngineLine>(), plan.sections, open, folds, glass) {
-        value = withContext(Dispatchers.Default) { earlierEngineLines(plan, open, folds, glass) }
+    val lines by produceState(emptyList<EarlierEngineLine>(), plan.sections, open, folds) {
+        value = withContext(Dispatchers.Default) { earlierEngineLines(plan, open, folds, showModelChanges = true) }
     }
     return EarlierEnginePresentation(lines, plan.next, store.loading, store.failed, plan.missing, {
         plan.next?.let { next -> scope.launch { store.load(next, current, live) } }

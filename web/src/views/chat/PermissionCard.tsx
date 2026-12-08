@@ -1,26 +1,31 @@
 // Tool approval is not part of the chat's first screen: load the complete card with the first permission interaction,
 // as CommandScreenCard does. Its optional question editor is a further chunk loaded only when that action opens.
-import { Suspense, useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { formatList, t } from "../../i18n";
-import { ApprovalImpactLine, useApprovalReview } from "./ApprovalReview";
+import { useApprovalReview } from "./ApprovalReview";
+import { offersHandBack } from "../../lib/card-actions";
+import { approvalAction, approvalCommand } from "../../lib/approval-action";
 import { alwaysScope, offersAlways } from "../../lib/always-scope";
 import { gatedCommandRiskLabel } from "../../lib/inbox";
 import { lazyPage } from "../../lib/lazy-page";
 import { ownerApprovalAttempt, replyOwnerApproval } from "../../lib/owner-approval";
 import { cardToolName } from "../../lib/turns";
-import type { GatedCommandSummary, Interaction } from "../../lib/types";
-import { Button, Kbd, SECRET_INPUT, toast } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
-import { Markdown } from "../../ui/Markdown";
+import type { Interaction } from "../../lib/types";
+import { Button, cx, Kbd, SECRET_INPUT, toast } from "../../ui/atoms";
+import { Disclosure } from "../../ui/Disclosure";
+import { ErrorDetailsText } from "../../ui/ErrorNotice";
 import { isCommandInput, permissionDetail, permissionReason, summaryExtra } from "../../lib/tool-detail";
 import { DIFF_TOOLS, DiffBlocks, diffStats, editDiffs, lineDiff } from "./ActionRow";
 import { useChatCardTapGuard } from "./card-tap-guard";
+import { useDecisionEditor } from "./decision-card";
 import { CommandInputCard } from "./CommandInputCard";
 import { RowConfirm } from "../settings/SettingsParts";
-import { Card, CODE_BOX, permissionFrom, resolve, useCardKeys } from "./Interactions";
+import { Card, permissionFrom, resolve, useCardKeys } from "./Interactions";
+import { CardDetails, CardFold, CardText, WholeText } from "./CardDetails";
 import { useOutboundToneAdapt } from "./outbound-sender";
 import { usePermissionSender } from "./permission-sender";
 import { usePermissionText } from "./permission-text";
+import { useApprovalExplanation } from "./approval-explanation";
 
 const ApprovalQuestion = lazyPage(() => import("./ApprovalQuestion").then((m) => m.ApprovalQuestion));
 
@@ -44,14 +49,16 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     setValues({});
     return () => { for (const input of inputs.values()) input.value = ""; };
   }, [ix.id, ix.created_at]);
-  const [questionOpen, setQuestionOpen] = useState(false);
+  const question = useDecisionEditor(ix.created_at ?? "");
+  const questionOpen = Boolean(ix.can_clarify && question.value.open);
+  const closeQuestion = () => question.change();
   const sending = useRef(false);
   const replyAttempt = useRef<{ target: string; id: string } | null>(null);
   const anyBusy = busy !== null || replyBusy;
   const sender = usePermissionSender(ix, { busy: anyBusy });
   const review = useApprovalReview(ix, sender.reviewToken);
-  // The gate's summary explains the risk. The review state still controls confirmation.
-  const impactLine = ix.gated_command && review.impact === "unknown" ? null : review.impact;
+  const action = approvalAction(ix);
+  const impactLine = action.impact;
   const confirming = review.choice !== null;
   const go = async (body: Record<string, unknown>, kind: "allow" | "always" | "deny" | "deny-inline" | "dismiss") => {
     if (sending.current) return;
@@ -148,54 +155,74 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
   });
   // Opening confirmation is deliberate. Keep the guard for the incoming request, so its first confirmation tap lands.
   const tapGuard = useChatCardTapGuard(ix);
+  const gated = ix.gated_command;
+  const title = action.verbs[0] === "unknown" && !gated && (!ix.tool_input || impactLine === "local_change")
+    ? t("chat-interactions.permission_title", { tool: cardToolName(ix) })
+    : t("approval-action.sentence", { actions: formatList(action.verbs.map(verb => t(`approval-action.action_${verb}`))) });
+  const subtitleParts = [impactLine === "local_read" || impactLine === "local_change"
+    ? t(`approval-action.${impactLine}`) : t(`approval-impact.${impactLine}`)];
+  if (gated?.risk === "unknown" && impactLine !== "unknown") subtitleParts.push(t("chat-interactions.gated_script_unknown"));
+  if (gated?.local_files) subtitleParts.push(t("chat-interactions.gated_local_files"));
+  const dotTone = impactLine === "local_read" || impactLine === "local_change" && !review.impact ? "needs" : "warm";
   return (
     <Card
+      compact
+      dotTone={dotTone}
       kicker={t("chat-interactions.permission_kicker")}
-      title={ix.gated_command?.script ? t("chat-interactions.gated_script_title") : t("chat-interactions.permission_title", { tool: cardToolName(ix) })}
-      previewWhenTitleHidden={ix.gated_command?.script}
+      title={title}
+      subtitle={subtitleParts.join(" · ")}
+      subtitleRole="status"
+      previewWhenTitleHidden={gated?.script}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={ix.no_hand_back ? undefined : () => void go({ dismiss: true }, "dismiss")}
+      onDismiss={!offersHandBack(ix) ? undefined : () => void go({ dismiss: true }, "dismiss")}
       busy={anyBusy}
       footer={
         <>
-          <span className="flex min-w-0 gap-1.5">
-            {!confirming && ix.can_clarify && (
-              <Button tone="quiet" disabled={anyBusy} aria-expanded={questionOpen} onClick={() => setQuestionOpen((v) => !v)}>
-                {t("chat-interactions.have_question")}
-              </Button>
-            )}
+          {!confirming && ix.can_clarify && (
             <Button
-              tone={editable.hasDenyNote ? (editable.denyOpen ? "secondary" : "primary") : "quiet"}
+              tone="quiet"
+              disabled={anyBusy || question.value.sending}
+              aria-expanded={questionOpen}
+              onClick={() => questionOpen ? closeQuestion() : question.change({ ...question.value, open: true })}
+              className="-ml-2 rounded-control px-2 text-ink-3 enabled:hover:text-ink"
+            >
+              {t("chat-interactions.have_question")}
+            </Button>
+          )}
+          <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            <Button
+              tone={editable.hasDenyNote ? (editable.denyOpen ? "secondary" : "primary") : "secondary"}
               busy={busy === "deny"}
               disabled={anyBusy}
               onClick={() => void go(editable.deny(), "deny")}
+              className={cx("rounded-control", !editable.hasDenyNote && "bg-transparent text-ink-2 enabled:hover:bg-danger-wash enabled:hover:text-red")}
             >
               {t("chat-interactions.deny")}
             </Button>
+            <RowConfirm open={confirming && canAllow} onCancel={review.cancel} onConfirm={confirm} alignEnd
+              confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap items-center justify-end gap-2">
+              {/* Only where an Always is kept (offersAlways): never on the manager's own cards or sender-option cards. */}
+              {!review.impact && !sender.hasOptions && offersAlways(ix) && !editable.changed && (
+                <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-control">
+                  {t("chat-interactions.always_allow")}
+                </Button>
+              )}
+              {replyPhrase && (
+                <Button tone="secondary" busy={replyBusy} disabled={anyBusy || !canReply} onClick={() => approve(true)} className="rounded-control">
+                  {t("chat-interactions.owner_reply", { phrase: replyPhrase })}
+                </Button>
+              )}
+              <Button tone={editable.hasDenyNote ? "secondary" : "primary"} busy={busy === "allow"} disabled={anyBusy || !canAllow} onClick={() => approve()} className="rounded-control">
+                {t("chat-interactions.allow")}
+                {keys.focused && !questionOpen && !editable.composing && canAllow && <Kbd>Enter</Kbd>}
+              </Button>
+            </span>} />
           </span>
-          <RowConfirm open={confirming && canAllow} onCancel={review.cancel} onConfirm={confirm}
-            confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap gap-1.5">
-            {/* Only where an Always is kept (offersAlways): never on the manager's own cards or sender-option cards. */}
-            {!review.impact && !sender.hasOptions && offersAlways(ix) && !editable.changed && (
-              <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways}>
-                {t("chat-interactions.always_allow")}
-              </Button>
-            )}
-            {replyPhrase && (
-              <Button tone="secondary" busy={replyBusy} disabled={anyBusy || !canReply} onClick={() => approve(true)}>
-                {t("chat-interactions.owner_reply", { phrase: replyPhrase })}
-              </Button>
-            )}
-            <Button tone={editable.hasDenyNote ? "secondary" : "primary"} busy={busy === "allow"} disabled={anyBusy || !canAllow} onClick={() => approve()}>
-              {t("chat-interactions.allow")}
-              {keys.focused && !questionOpen && !editable.composing && canAllow && <Kbd>Enter</Kbd>}
-            </Button>
-          </span>} />
         </>
       }
     >
-      <PermissionBody ix={ix} sourceLabel={sourceLabel} sourceHref={sourceHref} onOpenSource={onOpenSource} />
+      <PermissionBody ix={ix} complex={action.complex} sourceLabel={sourceLabel} sourceHref={sourceHref} onOpenSource={onOpenSource} />
       {sender.renderPicker(tone)}
       {ix.fields?.map((field) => (
         <label key={field.key} className="mt-2 flex flex-col gap-1 text-meta font-medium text-ink">
@@ -218,8 +245,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
         </label>
       ))}
       {editable.editor}
-      {questionOpen && <Suspense fallback={null}><ApprovalQuestion ix={ix} busy={anyBusy} onClose={() => setQuestionOpen(false)} /></Suspense>}
-      <ApprovalImpactLine impact={impactLine} />
+      {questionOpen && <Suspense fallback={null}><ApprovalQuestion ix={ix} busy={anyBusy} onClose={closeQuestion} editor={question} /></Suspense>}
       {!review.impact && !sender.hasOptions && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
     </Card>
   );
@@ -258,8 +284,8 @@ function settingsTextChange(ix: Interaction): SettingsTextChange | null {
   return { setting, before, after, note, truncated: input.truncated === true };
 }
 
-/** The card's source and details. Gated commands have their own node-derived summary and command disclosure. */
-export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
+/** The card's source and original evidence. */
+export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, complex = approvalAction(ix).complex }: { ix: Interaction; complex?: boolean } & SourceLink) {
   // a subagent's call (Claude Code sends its parent's session with agent_id and agent_type): say which one asks
   // (#4376); the main session's own cards (agent_type alone, as `claude --agent x` sets it, or "main") say nothing
   const from = sourceLabel ?? permissionFrom(ix);
@@ -286,86 +312,103 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource }: { 
         ) : (
           <p data-permission-from title={from} className="truncate text-[12px] leading-snug text-ink-3">{from}</p>
         ))}
-      {ix.gated_command ? <GatedPermissionDetails ix={ix} summary={ix.gated_command} /> : <ToolPermissionDetails ix={ix} />}
+      {ix.gated_command || (ix.tool_name !== "persona_settings" && ix.tool_input && Object.keys(ix.tool_input).length > 0)
+        ? <ApprovalDetails ix={ix} complex={complex} />
+        : <ToolPermissionDetails ix={ix} />}
     </div>
   );
 }
 
-function GatedPermissionDetails({ ix, summary }: { ix: Interaction; summary: GatedCommandSummary }) {
-  const [open, setOpen] = useState(false);
-  const detailsID = useId();
-  const disclosure = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (open) disclosure.current?.scrollIntoView?.({ block: "nearest" });
-  }, [open]);
-  const input = ix.tool_input ?? {};
-  const command = typeof input.command === "string" ? input.command : "";
-  const parameters = open && command ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== "command")) : input;
-  const hasInput = Object.keys(input).length > 0;
-  const risk = summary.risk;
-  const tone = risk === "read" ? "bg-field text-ink-2" : risk === "write" ? "bg-danger-wash text-ink" : "bg-field text-attention";
-  const lead = summary.script
-    ? risk === "write" ? t("chat-interactions.gated_script_write") : t("chat-interactions.gated_script_unknown")
-    : risk === "read" || risk === "write" ? "" : t("chat-interactions.gated_command_unknown");
+/** Raw material under its own fold inside Details (DESIGN_SYSTEM 3.10.1 "Original"): closed by default, with Copy. */
+function Original({ text, testId, label }: { text: string; testId: string; label?: string }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1">
-      <div>
-        <span className={`inline-flex rounded-full px-2 py-0.5 text-label font-semibold ${tone}`} data-gated-risk={risk}>
-          {gatedCommandRiskLabel(risk)}
-        </span>
-      </div>
-      {summary.references?.length ? (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2">
-          <span>{t("chat-interactions.gated_references")}</span>
-          {summary.references.map((ref) => <code key={ref} className="rounded-control bg-field px-1.5 py-0.5 [overflow-wrap:anywhere] text-ink">{ref}</code>)}
-        </div>
-      ) : null}
-      {lead ? (
-        <p className="text-meta leading-relaxed text-ink" data-gated-summary>{lead}</p>
-      ) : ix.summary && <pre className={CODE_BOX}>{ix.summary}</pre>}
-      {summary.script && (
-        <p className="text-label leading-relaxed text-ink-2">
-          {summary.interpreters?.length
-            ? t("chat-interactions.gated_script_with", { count: summary.line_count, interpreter: formatList(summary.interpreters) })
-            : t("chat-interactions.gated_script_lines", { count: summary.line_count })}
-          {summary.local_files && <> · {t("chat-interactions.gated_local_files")}</>}
-        </p>
-      )}
-      {hasInput && (
-        <div ref={disclosure} className="flex min-w-0 scroll-mb-12 flex-col gap-1">
-          <button type="button" aria-expanded={open} aria-controls={detailsID} onClick={() => setOpen((value) => !value)}
-            className="touch-hit flex items-center gap-1 self-start rounded-control text-label font-medium text-ink-2 hover:text-ink">
-            <Icon name="chevron" size={12} stroke={2.2} className={open ? "" : "-rotate-90"} />
-            {command
-              ? open ? t("chat-interactions.gated_hide_command") : t("chat-interactions.gated_show_command")
-              : open ? t("chat-interactions.hide_input") : t("chat-interactions.show_input")}
-          </button>
-          <div id={detailsID} hidden={!open}>
-            {open && (
-              <div className="flex min-w-0 flex-col gap-2">
-                {command && <pre className={CODE_BOX} data-gated-command>{command}</pre>}
-                {Object.keys(parameters).length > 0 && (
-                  <div>
-                    <p className="mb-1 text-label text-ink-2">{t("chat-interactions.gated_parameters")}</p>
-                    <pre className={CODE_BOX}>{JSON.stringify(parameters, null, 2)}</pre>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+    <div className="flex min-w-0 flex-col">
+      {label && <p className="mb-1 text-submeta text-ink-3">{label}</p>}
+      <Disclosure kind="raw" testId={testId}>
+        <ErrorDetailsText text={text} />
+      </Disclosure>
     </div>
   );
 }
 
-/** Regular tools keep their field-by-field preview and their raw parameter disclosure. */
+/** What the card's title says it is for, in its own words: the panel's title. */
+function detailsTitle(ix: Interaction): string {
+  return ix.session_title?.trim() || cardToolName(ix) || t("ui-disclosure.details");
+}
+
+function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean }) {
+  const explanation = useApprovalExplanation(ix, complex);
+  const gated = ix.gated_command;
+  const command = approvalCommand(ix);
+  // Array-form commands keep their argument boundaries.
+  const commandText = Array.isArray(command) ? JSON.stringify(command) : command;
+  const input = ix.tool_input ?? {};
+  const commandKey = typeof command === "string" ? (input.command === command ? "command" : "cmd") : undefined;
+  const parameters = commandKey ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== commandKey)) : input;
+  const diffs = DIFF_TOOLS.has(ix.tool_name ?? "")
+    ? editDiffs({ id: ix.id, seq: 0, role: "assistant", kind: "tool_use", tool_name: ix.tool_name, tool_input: input })
+    : null;
+  const reason = permissionReason(ix.agent, ix.reason);
+  // Extensions can supply the recipient and message in the hub's summary, while their raw arguments carry IDs.
+  const context = !gated && !command && !permissionDetail(ix.tool_name, input) ? ix.summary : undefined;
+  const look = ix.format === "markdown" ? "markdown" : "text";
+  const outward = ix.outward_write === true;
+  const trusted = ix.summary && !context && ix.summary !== command && (!gated || !gated.script && gated.risk !== "unknown") ? ix.summary : undefined;
+  const title = detailsTitle(ix);
+  const explanationLabel = explanation && t("approval-action.ai_label");
+  return (
+    <>
+      {/* the hub's sentence, a few lines of it: its whole text is in Details, with the rest */}
+      {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} details={false} data-approval-context="" />}
+      {explanation && (
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <p className="text-submeta font-medium text-ink-2">{explanationLabel}</p>
+          <CardText id={`${ix.id}:explanation`} title={title} text={explanation} lines={2} details={false} data-approval-explanation-preview="" />
+        </div>
+      )}
+      {commandText && (
+        <CardText id={`${ix.id}:command`} title={title} text={commandText} look="code" lines={4} details={false} data-approval-command-preview="" />
+      )}
+      <div className="flex flex-wrap items-center gap-x-2 text-label">
+        {gated && <span data-gated-risk={gated.risk} className="text-ink-2">{gatedCommandRiskLabel(gated.risk)}</span>}
+        <CardDetails id={`${ix.id}:details`} title={title} testId="approval-details-toggle">
+          <div aria-live="polite" data-approval-details>
+            {explanation && <div className="text-label text-ink-2" data-approval-explanation>
+              <p className="font-medium">{explanationLabel}</p>
+              <p className="break-words">{explanation}</p>
+            </div>}
+          </div>
+          {context && <WholeText text={context} look={look} outward={outward} />}
+          {ix.tool_name && <p className="break-words text-label text-ink-3">{ix.tool_name}</p>}
+          {gated?.references?.length && (gated.script || !command) ? (
+            <p className="break-words text-label text-ink-3">{gated.references.join(" · ")}</p>
+          ) : null}
+          {/* the complete command, including any trailing line breaks in shell text */}
+          {commandText !== undefined && <pre className={COMMAND_WELL} data-gated-command={gated ? "" : undefined} data-approval-command>{commandText}</pre>}
+          {diffs && diffs.length > 0 && <div className="flex flex-col gap-2"><DiffBlocks diffs={diffs} wrap /></div>}
+          {reason && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
+          {trusted && <p className="whitespace-pre-wrap text-label text-ink-2" data-gated-trusted-summary={gated ? "" : undefined}>{trusted}</p>}
+          {Object.keys(parameters).length > 0 && (
+            <div data-approval-parameters>
+              <Original text={JSON.stringify(parameters, null, 2)} testId="approval-parameters-original" label={t("chat-interactions.gated_parameters")} />
+            </div>
+          )}
+          {context && look === "markdown" && <Original text={context} testId="approval-context-original" />}
+        </CardDetails>
+      </div>
+    </>
+  );
+}
+
+/** A command in the Details panel: the code well, wrapped, never scrolling (the panel scrolls). */
+const COMMAND_WELL = "rounded-control bg-inset px-2.5 py-2 font-mono text-label leading-relaxed whitespace-pre-wrap break-words text-ink-2 shadow-hairline";
+
+/** Regular tools keep their field-by-field preview; their raw parameters are the Original under Details. */
 function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const input = ix.tool_input ?? {};
   const hasInput = Object.keys(input).length > 0;
   const detail = permissionDetail(ix.tool_name, input);
   const settingsChange = settingsTextChange(ix);
-  const diffs = detail && DIFF_TOOLS.has(ix.tool_name ?? "") ? editDiffs({ id: ix.id, seq: 0, role: "assistant", kind: "tool_use", tool_name: ix.tool_name, tool_input: input }) : null;
   const settingsDiffs = useMemo(
     () => (settingsChange ? [lineDiff(settingsChange.before, settingsChange.after)] : null),
     [settingsChange?.before, settingsChange?.after],
@@ -376,26 +419,22 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const extraShown = extra && extra !== detail?.note && extra !== reason && !detail?.fields.some((f) => f.value === extra);
   const lead = detail || settingsChange ? undefined : ix.summary?.trim();
   const hasPreview = Boolean(detail || settingsChange || lead);
-  const [showFull, setShowFull] = useState(false);
-  const [showInput, setShowInput] = useState(!hasPreview);
+  const look = ix.format === "markdown" ? "markdown" : "text";
+  const outward = ix.outward_write === true;
+  const title = detailsTitle(ix);
+  const inputText = hasInput ? JSON.stringify(input, null, 2) : "";
+  // the card's Details hold the whole lead with the raw input: the lead offers none of its own then
+  const leadInDetails = Boolean(lead) && (hasInput || look === "markdown");
   return (
     <>
-      {reason && <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink-2">{reason}</p>}
-      {detail?.note && <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink">{detail.note}</p>}
+      {reason && <p className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2">{reason}</p>}
+      {detail?.note && <p className="text-meta leading-relaxed whitespace-pre-wrap text-ink">{detail.note}</p>}
       {detail?.fields.map((f) => (
         <div key={f.label}>
-          <div className="mb-1 text-[11px] font-medium text-ink-3">{t(`chat-interactions.field_${f.label}`)}</div>
-          <pre className={CODE_BOX}>{f.value}</pre>
+          <div className="mb-1 text-submeta font-medium text-ink-3">{t(`chat-interactions.field_${f.label}`)}</div>
+          <CardText id={`${ix.id}:field:${f.label}`} title={title} text={f.value} look="code" lines={4} />
         </div>
       ))}
-      {diffs && diffs.length > 0 && (
-        <div>
-          <div className="mb-1 text-[11px] font-medium text-ink-3">{t(ix.tool_name === "Write" ? "chat-interactions.field_content" : "chat-interactions.field_changes")}</div>
-          <div className="flex max-h-48 flex-col gap-2 overflow-auto">
-            <DiffBlocks diffs={diffs} />
-          </div>
-        </div>
-      )}
       {settingsChange && settingsDiffs && (
         <div className="flex flex-col gap-2" data-settings-change>
           {(settingsChange.setting || (settingsStats && (settingsStats.add > 0 || settingsStats.del > 0))) && (
@@ -412,44 +451,41 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
           {settingsChange.note && <p className="text-xs leading-relaxed whitespace-pre-wrap text-ink-2">{settingsChange.note}</p>}
           <div>
             <div className="mb-1 text-submeta font-medium text-ink-3">{t("chat-interactions.field_changes")}</div>
-            <div className="flex max-h-56 flex-col gap-2 overflow-auto" data-settings-diff>
+            {/* what changes, as many rows as fit; the whole change and the exact before and after are in Details */}
+            <CardFold
+              id={`${ix.id}:settings`}
+              title={title}
+              always
+              data-settings-diff=""
+              whole={
+                <>
+                  <DiffBlocks diffs={settingsDiffs} wrap />
+                  <div className="flex flex-col gap-3" data-settings-full-change>
+                    <Original text={settingsChange.before || t("chat-interactions.empty_value")} testId="settings-before-original" label={t("chat-interactions.field_before")} />
+                    <Original text={settingsChange.after || t("chat-interactions.empty_value")} testId="settings-after-original" label={t("chat-interactions.field_after")} />
+                  </div>
+                  {hasInput && <Original text={inputText} testId="permission-input-original" />}
+                </>
+              }
+            >
               <DiffBlocks diffs={settingsDiffs} wrap />
-            </div>
+            </CardFold>
           </div>
           {settingsChange.truncated && <p className="text-submeta text-ink-3">{t("chat-interactions.diff_truncated")}</p>}
-          <button
-            type="button"
-            data-settings-full-toggle
-            aria-expanded={showFull}
-            onClick={() => setShowFull((v) => !v)}
-            className="touch-hit flex items-center gap-1 self-start text-xs whitespace-nowrap text-ink-3 transition-colors hover:text-ink"
-          >
-            <Icon name="chevron" size={11} stroke={2.4} style={{ transform: showFull ? "none" : "rotate(-90deg)", transition: "transform 150ms" }} />
-            {t(showFull ? "chat-interactions.hide_full_change" : "chat-interactions.show_full_change")}
-          </button>
-          {showFull && (
-            <div className="flex flex-col gap-2" data-settings-full-change>
-              <div>
-                <div className="mb-1 text-submeta font-medium text-ink-3">{t("chat-interactions.field_before")}</div>
-                <pre className={CODE_BOX} data-settings-full-before>{settingsChange.before || t("chat-interactions.empty_value")}</pre>
-              </div>
-              <div>
-                <div className="mb-1 text-submeta font-medium text-ink-3">{t("chat-interactions.field_after")}</div>
-                <pre className={CODE_BOX} data-settings-full-after>{settingsChange.after || t("chat-interactions.empty_value")}</pre>
-              </div>
-            </div>
-          )}
         </div>
       )}
-      {extraShown && <p className="text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2">{extra}</p>}
-      {lead && (ix.format === "markdown" ? <Markdown text={lead} small compact /> : <pre className={CODE_BOX}>{lead}</pre>)}
-      {hasInput && hasPreview && (
-        <button type="button" aria-expanded={showInput} onClick={() => setShowInput((v) => !v)} className="touch-hit flex items-center gap-1 self-start text-[11.5px] whitespace-nowrap text-ink-3 transition-colors hover:text-ink">
-          <Icon name="chevron" size={11} stroke={2.4} style={{ transform: showInput ? "none" : "rotate(-90deg)", transition: "transform 150ms" }} />
-          {t(showInput ? "chat-interactions.hide_input" : "chat-interactions.show_input")}
-        </button>
+      {extraShown && <p className="text-label leading-relaxed whitespace-pre-wrap text-ink-2">{extra}</p>}
+      {lead && <CardText id={`${ix.id}:lead`} title={title} text={lead} look={look} outward={outward} details={!leadInDetails} data-approval-lead="" />}
+      {/* nothing else says what it asks: its parameters, a few lines of them */}
+      {!hasPreview && hasInput && <CardText id={`${ix.id}:input`} title={title} text={inputText} look="code" lines={4} data-permission-input="" />}
+      {/* the raw parameters (and a Markdown text's source) under Details, where there is something to say beside them */}
+      {hasPreview && !settingsChange && (hasInput || (lead && look === "markdown")) && (
+        <CardDetails id={`${ix.id}:details`} title={title} testId="permission-details-toggle">
+          {lead && <WholeText text={lead} look={look} outward={outward} />}
+          {hasInput && <Original text={inputText} testId="permission-input-original" />}
+          {lead && look === "markdown" && <Original text={lead} testId="permission-lead-original" />}
+        </CardDetails>
       )}
-      {showInput && <pre className={CODE_BOX}>{JSON.stringify(input, null, 2)}</pre>}
     </>
   );
 }

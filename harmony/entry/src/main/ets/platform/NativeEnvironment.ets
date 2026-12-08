@@ -21,11 +21,18 @@ class ViewerSystemBars {
 @ObservedV2
 export class NativeEnvironment {
   @Trace foreground: boolean = true;
+  private watchingMotion: boolean = false;
+  private motionChanged: (value: boolean) => void = (value: boolean): void => { this.observedMotion = value; };
   @Trace dark: boolean = false;
   @Trace fontScale: number = 1;
   @Trace safeBottomPx: number = 0;
   @Trace safeTopPx: number = 0;
   @Trace keyboardHeightPx: number = 0;
+  @Trace activeTextInputCount: number = 0;
+  @Trace keyboardAnimDurationMs: number = 0;
+  @Trace keyboardAnimCurve: number = -1;
+  @Trace keyboardAnimParams: number[] = [];
+  @Trace keyboardTargetHeightPx: number = 0;
   @Trace windowWidthPx: number = 0;
   @Trace windowHeightPx: number = 0;
   @Trace windowWidthVp: number = 0;
@@ -43,6 +50,8 @@ export class NativeEnvironment {
   private viewerRevision: number = 0;
   private barWork: Promise<void> = Promise.resolve();
   private keyboardChanged: ((height: number) => void) | undefined;
+  private keyboardWillShowListener: ((info: window.KeyboardInfo) => void) | undefined;
+  private keyboardWillHideListener: ((info: window.KeyboardInfo) => void) | undefined;
   private sizeChanged: (size: window.Size) => void = (_size: window.Size): void => this.refreshWindow();
   private rectChanged: (event: window.RectChangeOptions) => void = (_event: window.RectChangeOptions): void => this.refreshWindow();
   private avoidChanged: (event: window.AvoidAreaOptions) => void = (_event: window.AvoidAreaOptions): void => this.refreshWindow();
@@ -75,6 +84,7 @@ export class NativeEnvironment {
     }).catch(() => {});
   }
 
+  @Trace private observedMotion: boolean | undefined = undefined;
   constructor() {
     this.initWindowWidthVp();
   }
@@ -90,33 +100,99 @@ export class NativeEnvironment {
     } catch (_) {}
   }
 
+  get hasActiveTextInput(): boolean {
+    return this.activeTextInputCount > 0 || this.keyboardHeightPx > 0;
+  }
+
+  enterTextInput(): void {
+    this.activeTextInputCount++;
+  }
+
+  leaveTextInput(): void {
+    if (this.activeTextInputCount > 0) {
+      this.activeTextInputCount--;
+    }
+  }
+
   @Computed get isCompactSlab(): boolean {
     return this.windowWidthVp > 0 && this.windowWidthVp <= 380;
   }
 
   get reduceMotion(): boolean {
+    if (this.observedMotion !== undefined) return this.observedMotion;
     try { return accessibility.isAnimationReduceEnabledSync(); } catch (_) { return false; }
   }
-
   bindWindow(value: window.Window): void {
     this.unbindWindow(); this.windowRef = value;
+    try {
+      this.observedMotion = accessibility.isAnimationReduceEnabledSync();
+      accessibility.onAnimationReduceStateChange(this.motionChanged);
+      this.watchingMotion = true;
+    } catch (_) { /* Older system versions use the native animation scale. */ }
     value.on('windowSizeChange', this.sizeChanged);
     value.on('windowRectChange', this.rectChanged);
     value.on('avoidAreaChange', this.avoidChanged);
     const changed = (height: number): void => { if (this.windowRef === value && this.keyboardChanged === changed) this.keyboardHeightPx = Number.isFinite(height) ? Math.max(0, height) : 0; };
     this.keyboardChanged = changed; value.on('keyboardHeightChange', changed);
+    const willShow = (info: window.KeyboardInfo): void => {
+      if (this.windowRef !== value || this.keyboardWillShowListener !== willShow) return;
+      this.applyKeyboardInfo(info);
+    };
+    const willHide = (info: window.KeyboardInfo): void => {
+      if (this.windowRef !== value || this.keyboardWillHideListener !== willHide) return;
+      this.applyKeyboardInfo(info);
+    };
+    try {
+      this.keyboardWillShowListener = willShow;
+      this.keyboardWillHideListener = willHide;
+      value.on('keyboardWillShow', willShow);
+      value.on('keyboardWillHide', willHide);
+    } catch (_) {
+      this.keyboardWillShowListener = undefined;
+      this.keyboardWillHideListener = undefined;
+    }
     this.bindFoldListeners();
     this.refreshWindow();
     this.refreshFoldCapability();
   }
+  private applyKeyboardInfo(info: window.KeyboardInfo): void {
+    const height = Number.isFinite(info?.endRect?.height) ? Math.max(0, info.endRect.height) : 0;
+    this.keyboardTargetHeightPx = height;
+    if (info?.animated === false) {
+      this.keyboardAnimDurationMs = 0;
+      this.keyboardAnimCurve = -1;
+      this.keyboardAnimParams = [];
+      return;
+    }
+    const config = info?.config;
+    const dur = config?.duration;
+    const curve = config?.curve;
+    const param = config?.param;
+    this.keyboardAnimDurationMs = typeof dur === 'number' && Number.isFinite(dur) ? dur : 0;
+    this.keyboardAnimCurve = typeof curve === 'number' && Number.isFinite(curve) ? curve : -1;
+    this.keyboardAnimParams = Array.isArray(param)
+      ? param.filter((n: number) => typeof n === 'number' && Number.isFinite(n))
+      : [];
+  }
   unbindWindow(): void {
+    if (this.watchingMotion) {
+      try { accessibility.offAnimationReduceStateChange(this.motionChanged); } catch (_) {}
+      this.watchingMotion = false; this.observedMotion = undefined;
+    }
     this.viewerRevision++;
     this.viewerBars = undefined;
-    const value = this.windowRef, keyboard = this.keyboardChanged; this.windowRef = undefined; this.keyboardChanged = undefined;
-    this.keyboardHeightPx = 0; this.isFullScreen = false; this.windowHeightPx = 0;
+    const value = this.windowRef, keyboard = this.keyboardChanged;
+    const willShow = this.keyboardWillShowListener, willHide = this.keyboardWillHideListener;
+    this.windowRef = undefined; this.keyboardChanged = undefined;
+    this.keyboardWillShowListener = undefined; this.keyboardWillHideListener = undefined;
+    this.keyboardHeightPx = 0; this.keyboardTargetHeightPx = 0;
+    this.keyboardAnimDurationMs = 0; this.keyboardAnimCurve = -1; this.keyboardAnimParams = [];
+    this.isFullScreen = false; this.windowHeightPx = 0;
     this.unbindFoldListeners();
     if (!value) return;
     try { value.off('windowSizeChange', this.sizeChanged); value.off('windowRectChange', this.rectChanged); value.off('avoidAreaChange', this.avoidChanged); if (keyboard) value.off('keyboardHeightChange', keyboard); } catch (_) {}
+    try { if (willShow) value.off('keyboardWillShow', willShow); } catch (_) {}
+    try { if (willHide) value.off('keyboardWillHide', willHide); } catch (_) {}
   }
   private bindFoldListeners(): void {
     try {

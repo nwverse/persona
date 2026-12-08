@@ -1,7 +1,9 @@
 // What a priced exchange cost, drawn to be read at a glance (the owner, 2026-12-02: the plain lines were "a lump of text"):
 // the value large, each model's share as a bar when there are several, the tokens as one stacked bar with its legend
 // and the cache hits as a ring, then the time, the first token's wait and the model with their marks, and the low-cache
-// suggestion. Loaded with the reply bar (TurnUsage.tsx), never on the first screen.
+// suggestion. One card for an Agent's turn and a Persona reply (the owner, 2026-12-05: "one component, the same look"):
+// a Persona reply's value says it is estimated at list prices, and what an exchange did not report has no row.
+// Loaded with the reply bar (TurnUsage.tsx), never on the first screen.
 import { t } from "../../i18n";
 import { replyModelName } from "../../lib/model-change";
 import { formatLatencyMs } from "../../lib/session-insights";
@@ -19,7 +21,26 @@ const KINDS = [
   { key: "out", label: "chat-replybar.output", color: "var(--ai)" },
 ] as const;
 
-export function TurnUsageDetails({ usage, cost, ms, ttftMs }: { usage: UsageSummary; cost: TurnCost; ms?: number; ttftMs?: number }) {
+/** Each model's share of the cost, a bar each, when there were several. */
+function ModelShares({ cost }: { cost: TurnCost }) {
+  return (
+    <ul data-usage-models className="flex flex-col gap-1.5">
+      {cost.models.map((m) => (
+        <li key={m.model} className="flex flex-col gap-1">
+          <span className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 truncate text-ink-2">{replyModelName(m.model)}</span>
+            <span className="shrink-0 text-ink tabular-nums">{formatCost(m.cost)}</span>
+          </span>
+          <span aria-hidden className="h-1 overflow-hidden rounded-full bg-hover">
+            <span className="block h-full rounded-full bg-accent" style={{ width: `${Math.max(2, (m.cost / cost.total) * 100)}%` }} />
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function TurnUsageDetails({ usage, cost, ms, ttftMs, estimate }: { usage: UsageSummary; cost: TurnCost; ms?: number; ttftMs?: number; /** A Persona reply: its value is an estimate at list prices, and says so. */ estimate?: boolean }) {
   const s = usageTotals(usage.models);
   const rate = formatPercent(s.hit);
   const names = [...new Set(usage.models.filter((m) => m.model).map((m) => replyModelName(m.model)))];
@@ -30,27 +51,13 @@ export function TurnUsageDetails({ usage, cost, ms, ttftMs }: { usage: UsageSumm
         <p className="text-submeta font-medium text-ink-3">{t("chat-replybar.details_title")}</p>
         <p className="mt-1 flex items-baseline gap-2">
           <span data-usage-value className="text-xl leading-none font-semibold text-ink tabular-nums">{formatCost(cost.total)}</span>
-          <span className="text-ink-3">{t("chat-replybar.value_label")}</span>
+          <span className="text-ink-3">{t(estimate ? "chat-replybar.persona_basis" : "chat-replybar.value_label")}</span>
         </p>
       </div>
 
-      {shares.length > 0 && (
-        <ul data-usage-models className="flex flex-col gap-1.5">
-          {shares.map((m) => (
-            <li key={m.model} className="flex flex-col gap-1">
-              <span className="flex items-baseline justify-between gap-2">
-                <span className="min-w-0 truncate text-ink-2">{replyModelName(m.model)}</span>
-                <span className="shrink-0 text-ink tabular-nums">{formatCost(m.cost)}</span>
-              </span>
-              <span aria-hidden className="h-1 overflow-hidden rounded-full bg-hover">
-                <span className="block h-full rounded-full bg-accent" style={{ width: `${Math.max(2, (m.cost / cost.total) * 100)}%` }} />
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {shares.length > 0 && <ModelShares cost={cost} />}
 
-      <div data-usage-tokens className="flex flex-col gap-2 border-t border-line pt-3">
+      {s.total > 0 && <div data-usage-tokens className="flex flex-col gap-2 border-t border-line pt-3">
         <div className="flex items-center justify-between gap-2">
           <span className="text-ink-2">{t("chat-replybar.tokens_total", { total: formatTokens(s.total) })}</span>
           {rate && (
@@ -75,7 +82,7 @@ export function TurnUsageDetails({ usage, cost, ms, ttftMs }: { usage: UsageSumm
             </div>
           ))}
         </dl>
-      </div>
+      </div>}
 
       {(Boolean(ms && ms > 0) || ttftMs !== undefined || names.length > 0) && (
         <div data-usage-facts className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-ink-2">

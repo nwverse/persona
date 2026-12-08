@@ -1,12 +1,15 @@
 package hub
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -144,6 +147,35 @@ func browserConflict(w http.ResponseWriter, code string, err error, state string
 	writeErrorBody(w, http.StatusConflict, body)
 }
 
+type ownerAutoEnrollStore interface {
+	AutoEnrollSingleOwnerBrowserDevice(ctx context.Context, issuer, newDeviceID, approverID string) (*db.OwnerBinding, error)
+}
+
+func (h *Hub) ownerAutoEnrollStore() ownerAutoEnrollStore {
+	s, _ := h.store.(ownerAutoEnrollStore)
+	return s
+}
+
+func (h *Hub) autoEnrollBrowserLogin(ctx context.Context, deviceID string, approver *db.DeviceToken) {
+	if h.isMember() || h.hubID() == "" || deviceID == "" || approver == nil || approver.ID == "" {
+		return
+	}
+	store := h.ownerAutoEnrollStore()
+	if store == nil {
+		return
+	}
+	enrollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	binding, err := store.AutoEnrollSingleOwnerBrowserDevice(enrollCtx, h.hubID(), deviceID, approver.ID)
+	if err != nil {
+		h.logf("browser sign-in auto-enroll skipped for %s: %v", deviceID, err)
+		return
+	}
+	if binding != nil {
+		h.logf("device token %s auto-enrolled to sole sharing owner via QR approval from device %s %q", deviceID, approver.ID, approver.Name)
+	}
+}
+
 // browserIssue answers an approved request with its credential, creating it the first time. The same browser can
 // retry a lost response without creating another device. Called with h.browserLogin.mu held.
 func (h *Hub) browserIssue(w http.ResponseWriter, r *http.Request, f *browserLoginFlow) {
@@ -172,6 +204,11 @@ func (h *Hub) browserIssue(w http.ResponseWriter, r *http.Request, f *browserLog
 				return
 			}
 		}
+		// Auto-enroll on single-owner hubs after 2-digit confirmation and before
+		// replacing any prior web credential (so replacing approver's own token
+		// still verifies the live approver, and unenrolled approvers never inherit
+		// enrollment from f.Replaces).
+		h.autoEnrollBrowserLogin(r.Context(), f.DeviceID, approver)
 		f.Issued = true
 		h.logf("device token %s for %q (web, full) by browser sign-in, approved by device %s %q", f.DeviceID, f.Name, approver.ID, approver.Name)
 		// Only a web credential, as in POST /auth/tokens: an id a browser kept cannot take a phone, a watch or a link off.
@@ -185,6 +222,45 @@ func (h *Hub) browserIssue(w http.ResponseWriter, r *http.Request, f *browserLog
 		resp["replaced"] = f.Replaced
 	}
 	writeJSON(w, resp)
+}
+
+// isBrowserExtensionOrigin reports whether origin is a strict browser extension origin
+// (chrome-extension://<id>, moz-extension://<id>, or safari-web-extension://<id>).
+// Web pages cannot forge these schemes in the browser-controlled Origin header.
+func isBrowserExtensionOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "chrome-extension", "moz-extension", "safari-web-extension":
+	default:
+		return false
+	}
+	for _, r := range u.Host {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// browserLoginWriteCheck keeps adminWriteCheck for web origins while allowing verified
+// browser-extension origins on the QR handshake routes (start, poll, confirm) so the
+// Persona browser extension can pair via Browser QR Sign-in (#19490).
+func browserLoginWriteCheck(r *http.Request) (string, error) {
+	p := path.Clean(r.URL.Path)
+	isHandshake := p == "/api/v1/auth/browser-login/start" ||
+		p == "/api/v1/auth/browser-login/poll" ||
+		p == "/api/v1/auth/browser-login/confirm"
+	if isHandshake && isBrowserExtensionOrigin(r.Header.Get("Origin")) {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "application/json") {
+			return "csrf", errors.New("writes must be application/json")
+		}
+		return "", nil
+	}
+	return adminWriteCheck(r)
 }
 
 func (h *Hub) browserLoginRoutes(mux *http.ServeMux) {
@@ -371,7 +447,7 @@ func (h *Hub) browserLoginRoutes(mux *http.ServeMux) {
 		if h.memberRefuses(w) {
 			return
 		}
-		if code, err := adminWriteCheck(r); err != nil {
+		if code, err := browserLoginWriteCheck(r); err != nil {
 			writeErrCode(w, http.StatusForbidden, code, err)
 			return
 		}

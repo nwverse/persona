@@ -31,7 +31,7 @@ vi.mock("../lib/api", async (orig) => ({
 }));
 
 const { t } = await import("../i18n");
-const { getState } = await import("../lib/store");
+const { getState, refreshTodos, reset } = await import("../lib/store");
 const { todoDueText } = await import("../lib/todos");
 const { localParts, safeISO, TodosView, validDay } = await import("./Todos");
 
@@ -42,15 +42,21 @@ let root: Root;
 const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
-const iso = (agoMs: number) => new Date(Date.now() - agoMs).toISOString();
-const todo = { id: "plan", title: "Renew the passport", created_at: iso(7_200_000), updated_at: iso(3_600_000), due_date: "2026-12-05", agents: [] } as unknown as Todo;
+// The page reads its due day against today: a fixed today keeps the fixture's due day and the typed dates ahead of it.
+const NOW = Date.parse("2026-12-01T12:00:00.000Z");
+const iso = (agoMs: number) => new Date(NOW - agoMs).toISOString();
+const todo ={ id: "plan", title: "Renew the passport", created_at: iso(7_200_000), updated_at: iso(3_600_000), due_date: "2026-12-05", agents: [] } as unknown as Todo;
 const seed = (patch: Record<string, unknown>) => Object.assign(getState() as unknown as Record<string, unknown>, patch);
 const before = { ...getState() };
+let current: Todo;
 
 beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+  reset();
   api.mockReset();
   // the hub keeps what it is sent
-  let current = todo;
+  current = todo;
   api.mockImplementation(async (path, init) => {
     if ((init as { method?: string })?.method === "PATCH") current = { ...current, ...(init as { json?: Partial<Todo> }).json };
     return path === "/todos" ? { todos: [current] } : { todo: current };
@@ -67,6 +73,7 @@ afterEach(async () => {
   host.remove();
   document.body.innerHTML = "";
   seed(before);
+  vi.useRealTimers();
 });
 
 const field = (id: string) => host.querySelector<HTMLInputElement>(`[data-testid=${id}]`)!;
@@ -148,7 +155,8 @@ describe("the to-do page's date fields", () => {
       if (path === "/todos") throw new Error("List unavailable");
       const patch = (init as { json?: { priority?: string } })?.json;
       if (patch?.priority === "high") await held;
-      return { todo: { ...todo, ...patch } };
+      if (patch) current = { ...current, ...patch };
+      return { todo: current };
     });
     const priority = host.querySelector<HTMLSelectElement>("[data-testid=todo-plan-priority]")!;
     const choose = (value: string) => act(async () => {
@@ -178,8 +186,8 @@ describe("the to-do page's date fields", () => {
     expect(host.querySelector<HTMLSelectElement>("[data-testid=todo-plan-project]")?.selectedOptions[0]?.textContent).toBe(t("todos.project_none"));
 
     const day = localParts(Date.now() - 3 * 86_400_000).day;
-    seed({ todos: [{ ...todo, due_date: day }] });
-    await act(async () => root.render(<TodosView selectedId="plan" />));
+    current = { ...todo, due_date: day };
+    await act(refreshTodos);
     await flush();
     expect(value("due")?.textContent).toBe(`${todoDueText({ ...todo, due_date: day })} · ${t("todos.detail_overdue_days", { count: 3 })}`);
     expect(value("due")?.className).toContain("text-red");
@@ -231,7 +239,7 @@ describe("the to-do page's date fields", () => {
     expect(safeISO("275761-01-01T00:00")).toBeUndefined();
     expect(safeISO("2026-02-30T10:00")).toBeUndefined();
     expect(safeISO("2026-12-05T25:00")).toBeUndefined();
-    expect(localParts(Date.parse("+010000-01-01T00:00:00.000Z"))).toEqual({ day: "", time: "" });
+    expect(localParts(Date.parse("+010000-01-02T00:00:00.000Z"))).toEqual({ day: "", time: "" });
     expect(localParts(NaN)).toEqual({ day: "", time: "" });
 
     // 1. Pure-date todo (no due_at / no due.time): 6-digit year typed in browser-like date field must not fire PATCH.
@@ -258,9 +266,9 @@ describe("the to-do page's date fields", () => {
     expect(remind.value).toBe("");
 
     // 3. Timed due date rejects out-of-range year and out-of-range persisted remind_at renders cleanly as "" (never "T...").
-    const timedTodo = { ...todo, due_at: "2026-12-05T09:30:00.000Z", remind_at: "+010000-01-01T00:00:00.000Z" } as unknown as Todo;
-    seed({ todos: [timedTodo], todosLoaded: true });
-    await act(async () => root.render(<TodosView selectedId="plan" />));
+    const timedTodo = { ...todo, due_at: "2026-12-05T09:30:00.000Z", remind_at: "+010000-01-02T00:00:00.000Z" } as unknown as Todo;
+    current = timedTodo;
+    await act(refreshTodos);
     await flush();
     expect(value("remind")?.textContent).toBe(t("todos.detail_info_none"));
     expect((await edit("remind")).value).toBe("");

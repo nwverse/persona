@@ -143,6 +143,25 @@ User decision 2026-11-03: **@me, my direct chats, and new replies in topics I ta
 
 One poll's search may page through a lot (tenants with many large groups): `--page-limit` caps it, the rest continues in the next round, and the volume is measured in L4.
 
+### Inbox image display
+
+For everyday Inbox readers, standalone image messages expose typed `media` on conversation messages and
+`preview_media` on the Inbox connector block. Web shows a thumbnail and reuses the full-size image viewer.
+Loading and failure remain visible; Retry requests the image again. The authenticated image download starts when
+the tile intersects the viewport, so mounted rows clipped by collapsed sections or outside the scroll view do not
+fetch images. Browsers without IntersectionObserver keep the existing immediate-load fallback. Older clients ignore these optional fields.
+The same message can gain preview media after an upgrade without increasing its unread or message count.
+Retained image placeholders are upgraded locally from their saved source projection, without replaying history or
+adding CLI reads. Completed rows also gain this metadata for the exact saved message while staying completed, including deliveries
+that already carry a read/replied completion receipt. Media enrichment happens before lifecycle early returns.
+
+The hub re-reads the exact source message and verifies its image key before invoking
+`im +messages-resources-download --as user`. The CLI owns authorization. A private temporary download is removed
+on every outcome; only passive raster images of at most 4 MiB enter the existing authenticated connector media
+cache. Web fetches bytes with authorization headers and renders a revocable blob URL, without putting credentials
+in image URLs. Images that exceed the limit, revoked resources and permission failures show a retry placeholder.
+This display path does not add image inference calls to Inbox triage or summaries.
+
 ## Gate (done in the first step)
 
 Every Bash call from the assistant goes through the PreToolUse gate in `node/larkgate.go`, which today only recognizes `ol`. Add a branch that recognizes `lark-cli`:
@@ -194,3 +213,51 @@ One PR per step; all existing tests for hubs with the Lark gateway pass.
 - **Different message content formats**: Open Platform `content` is JSON per `msg_type` (text / post / interactive …) and must be converted to the knowledge base's current text format.
 - **Duplicates when both sources coexist**: while the primary source switches, the same message may arrive from both sides; content-based dedup can misjudge (the same person sending two identical messages in the same second); verify with real data in L3 / L4.
 - **The token expires after a week**: the hub calls at least once a day to keep it refreshed; if it really expires, the settings page and the Inbox ask you to log in again, never failing silently.
+
+## Execution-time argv shim and future credential broker (#22473)
+
+Audience: Assistant users who run scripts, and Agents users diagnosing permissions. A useful script should not need
+whole-script Lark approval merely because its interpreter is opaque. A prepared Assistant process receives a PATH
+shim and a process/session-scoped node approval address. Each invocation sends actual argv and cwd to the node;
+the node selects the configured binary/profile, applies the existing ordered rules and risk/action classification,
+and returns permission before the shim executes. Reads and applicable configured `allow` rules run without a
+Lark card. Bypass mode also allows ordinary writes and supported bot sends (#24982). Sends as the user,
+deletion, high-risk and unknown operations still require approval by default. Space and remote
+write confirmations, explicit rule denials and Inbox origin restrictions remain authoritative. Native runtime
+permissions for running the surrounding script are separate. Old/unprepared processes retain static checks.
+
+### MVP limits
+
+This is a convenience gate, not a security sandbox. The Agent still runs under the user's OS identity and the real
+CLI still reads its own credentials. An absolute binary path, deliberately replaced PATH, copied binary, altered shim or approval environment,
+stolen same-user session capability, direct HTTP,
+or a remote shell may bypass it. A prepared session defers CLI-only static checks, including opaque scripts, so
+this deliberately trades that static check for execution-time checks only on invocations that resolve the shim.
+Non-CLI authenticated command gates keep their current static and proxy enforcement. Missing/revoked node leases
+fail closed through the shim; they cannot constrain an unmediated binary. Existing processes need fresh runtime
+environment preparation; installing a binary alone does not retrofit a running shell's PATH.
+
+Approval concerns argv, not immutable input bytes: `@file`, stdin, file uploads and a CLI's multi-request behavior
+remain residual risks. Approval is not a delivery receipt, and this path does not add a complete sent ledger for
+lark-cli. No automatic retry follows denial, disconnect or timeout. A same-user process can bypass local policy;
+do not represent this MVP as preventing malicious Agents or credential exfiltration.
+
+### Stronger broker design (not implemented)
+
+Move CLI execution into a credential-holding module/extension broker. Keep the shim as an argv client, but never
+let the Agent read profiles, keychain entries, tokens or the broker's private execution files. A same-UID daemon,
+a different HOME or environment scrubbing alone is not isolation: use an OS-enforced execution/credential boundary
+and verify all supported runtimes against it. Align with the existing Lark module migration rather than importing
+a module into the core.
+
+Bind trusted session/task/space/remote/origin and identity at launch; never trust argv or cwd to weaken them.
+Snapshot bounded stdin, `@file` and uploads before asking, and execute only that snapshot. Bind grants to the actual
+account, target, method/query/body and identity. A document-update grant must not authorize hidden sends/deletes in
+subsequent API calls. Recheck rules/revocation immediately before execution, consume grants atomically, and refuse
+cross-session reuse or replay. Cancellation, timeout and pending approval execute nothing. Record attempted input
+and actual outcomes without logging credentials, and distinguish success, failure and unknown delivery without
+retrying an unknown send.
+
+Only after absolute-path/PATH/copy/direct-HTTP/credential-read/context-forgery tests prove complete mediation should
+the isolated runtime claim enforcement. A later task grant can authorize one document's updates until expiry or
+task completion, without extending to sends, deletion, other documents, spaces or child tasks automatically.

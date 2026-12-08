@@ -11,7 +11,7 @@ import (
 )
 
 // instructionsDigest is a digest of the complete instructions the agent reads in dir at start: the bounded
-// CLAUDE.md / AGENTS.md entry plus every generated native-rule part, "" when there are none.
+// CLAUDE.md / AGENTS.md entry, generated native-rule parts and opt-in settings guide availability.
 func instructionsDigest(dir string) string {
 	if dir == "" {
 		return ""
@@ -26,7 +26,7 @@ func instructionsDigest(dir string) string {
 		fmt.Fprintf(h, "%s\x00%d\x00", name, len(b))
 		h.Write(b)
 	}
-	remainder, err := assistantInstructionRemainder(dir)
+	remainder, err := assistantInstructionRemainder(dir, false)
 	if err != nil {
 		fmt.Fprintf(h, "remainder error\x00%s\x00", err)
 	} else {
@@ -35,6 +35,9 @@ func instructionsDigest(dir string) string {
 	}
 	if !found {
 		return ""
+	}
+	if assistantskills.SettingsSkillReady(dir) {
+		h.Write([]byte("persona-settings\x00"))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

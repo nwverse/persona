@@ -67,14 +67,25 @@ func TestTaskWorkspaceRelayFollowsTheSelectedManager(t *testing.T) {
 			t.Errorf("module on for the selected manager for %s: %d %v", path, code, out)
 		}
 	}
-	const filters = "direction=dir_release&repository=repo_web&stale=true"
+	const filters = "direction=dir_release&repository=repo_web&stale=true&include_open_children=true"
 	path := assistantwire.TaskWorkspacePath + "/board"
 	code, out := call(t, mux, http.MethodGet, path+"?manager="+enabled+"&"+filters, h.cfg.Token, "")
 	raw, _ := out["query"].(string)
 	query, err := url.ParseQuery(raw)
 	if code != http.StatusOK || err != nil || query.Get("direction") != "dir_release" ||
-		query.Get("repository") != "repo_web" || query.Get("stale") != "true" {
+		query.Get("repository") != "repo_web" || query.Get("stale") != "true" || query.Get("include_open_children") != "true" {
 		t.Fatalf("relayed board filters = %d %v (%v)", code, out, err)
+	}
+	historyFilters := url.Values{
+		"status": {"cancelled"}, "direction": {"__uncategorized__"},
+		"repository": {"repo_web,repo_api", "repo_docs"}, "q": {"Release notes"}, "limit": {"10"}, "cursor": {"opaque"},
+	}
+	code, out = call(t, mux, http.MethodGet, assistantwire.TaskWorkspacePath+"/history?manager="+enabled+"&"+historyFilters.Encode(), h.cfg.Token, "")
+	raw, _ = out["query"].(string)
+	query, err = url.ParseQuery(raw)
+	query.Del("manager")
+	if code != http.StatusOK || err != nil || query.Encode() != historyFilters.Encode() {
+		t.Fatalf("relayed history filters = %d %v (%v)", code, out, err)
 	}
 	const edit = `{"digest_window_minutes":30}`
 	code, out = call(t, mux, http.MethodPut, assistantwire.TaskWorkspacePath+"/attention-prefs?manager="+enabled, h.cfg.Token, edit)

@@ -436,8 +436,8 @@ func (n *Node) placeCodexDesktopIn(s *proto.Session, src codexSource, group stri
 		return
 	}
 	s.Status = n.codexDesktopTurn(src.path)
-	if s.Status == proto.StatusDone && (subagent || app == nil || !app.unread[src.thread]) {
-		s.Status = proto.StatusIdle // looked at in the App
+	if s.Status == proto.StatusDone && (subagent || app == nil || !app.unread[src.thread] || n.codexSourceArchived(s.SessionID, src, pass)) {
+		s.Status = proto.StatusIdle // looked at or archived in the App
 	}
 	if s.Status == proto.StatusWorking && !subagent && s.Capabilities != nil && s.Capabilities.Send {
 		// Stopped from the phone as with the App's stop button (interruptCodexDesktop); a subagent stops with its chat.
@@ -668,14 +668,22 @@ func readCodexOrigin(path string) codexOrigin {
 }
 
 func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
+	return readCodexOriginHeader(path, pass, true)
+}
+
+func readCodexOriginHeader(path string, pass *codexListPass, useCache bool) codexOrigin {
 	if path == "" {
 		return codexOrigin{}
 	}
-	codexOrigins.Lock()
-	entry, ok := codexOrigins.m.get(path)
-	codexOrigins.Unlock()
-	if ok && entry.valid {
-		return entry.origin
+	var entry codexOriginEntry
+	var ok bool
+	if useCache {
+		codexOrigins.Lock()
+		entry, ok = codexOrigins.m.get(path)
+		codexOrigins.Unlock()
+		if ok && entry.valid {
+			return entry.origin
+		}
 	}
 	var st os.FileInfo
 	if ok {
@@ -705,7 +713,7 @@ func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
 		st = info
 	}
 	storeNegative := func() codexOrigin {
-		if st != nil {
+		if useCache && st != nil {
 			codexOrigins.Lock()
 			if cur, exists := codexOrigins.m.peek(path); !exists || !cur.valid {
 				codexOrigins.m.put(path, codexOriginEntry{size: st.Size(), mtime: st.ModTime()})
@@ -769,9 +777,11 @@ func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
 			o.started = &proto.SessionHierarchy{AgentIntroduced: true}
 		}
 	}
-	codexOrigins.Lock()
-	codexOrigins.m.put(path, codexOriginEntry{origin: o, valid: true})
-	codexOrigins.Unlock()
+	if useCache {
+		codexOrigins.Lock()
+		codexOrigins.m.put(path, codexOriginEntry{origin: o, valid: true})
+		codexOrigins.Unlock()
+	}
 	return o
 }
 
@@ -804,7 +814,7 @@ func codexThreadOrigin(src codexSource) codexOrigin {
 }
 
 func codexThreadOriginIn(src codexSource, pass *codexListPass) codexOrigin {
-	if t, ok := codexAppThreadOf(src); ok {
+	if t, ok := codexAppThreadOfIn(src, pass); ok {
 		return t.origin()
 	}
 	return readCodexOriginIn(src.path, pass)
@@ -822,7 +832,7 @@ func codexAppOriginIn(src codexSource, pass *codexListPass) bool {
 
 // A shared app-server can stamp the node's initialize name on an App-created chat (#10438).
 func (o codexOrigin) sharedAppStamp() bool {
-	return o.originator == "persona" && o.source == "vscode" && !o.sub
+	return o.originator == codexAssistantClient && o.source == "vscode" && !o.sub
 }
 
 // Use the usual desktop safeguards for a desktop origin or an ambiguous stamp
@@ -888,7 +898,7 @@ func codexDesktopChat(src codexSource) bool { return codexDesktopChatIn(src, nil
 // codexDesktopChatIn is codexDesktopChat with sidebar state read once per home in a list pass (codexListPass).
 func codexDesktopChatIn(src codexSource, pass *codexListPass) bool {
 	if src.path == "" { // its rollout is gone: one the App's sidebar lists and its database has (codex_appdb.go), not a subagent
-		t, ok := codexAppThreadOf(src)
+		t, ok := codexAppThreadOfIn(src, pass)
 		return ok && !t.origin().sub
 	}
 	o := readCodexOriginIn(src.path, pass)
@@ -905,7 +915,7 @@ func codexDesktopChatIn(src codexSource, pass *codexListPass) bool {
 	// have its rollout on disk without thread_source and without an entry in thread-project-assignments or
 	// projectless-thread-ids. Corroborate it with the active state-DB row, just as the rollout-deleted branch does.
 	if o.desktop && o.source == "vscode" {
-		t, ok := codexAppThreads(src.home)[src.thread]
+		t, ok := pass.appThreads(src.home)[src.thread]
 		return ok && !t.origin().sub && !t.origin().exec && strings.TrimSpace(t.Source) == "vscode" &&
 			(t.Originator == "" || t.Originator == "Codex Desktop" || t.Originator == "codex_work_desktop")
 	}

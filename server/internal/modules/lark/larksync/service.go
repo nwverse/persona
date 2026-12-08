@@ -188,8 +188,13 @@ type syncBinding struct {
 	// documents wait in the pending-link queue while everything else syncs, so they never set Health; the view lists
 	// them among the binding's missing scopes. A run without such a gap or a new authorization clears them.
 	SkippedScopes []string `json:"skipped_scopes,omitempty"`
+	// UnreadableChats are the chats runs pass over because the platform never hands out their messages (a group in
+	// restricted mode): like SkippedScopes they never set Health, and the view lists them. A chat leaves the list when
+	// a run reads it (the mode was turned off).
+	UnreadableChats []unreadableChat `json:"unreadable_chats,omitempty"`
 	// Failures counts the consecutive failed runs (the circuit, failBackoff).
 	Failures        int                      `json:"failures,omitempty"`
+	OutageSince     time.Time                `json:"outage_since,omitzero"`
 	FullSync        connectorwire.SyncHealth `json:"full_sync,omitzero"`
 	IncrementalSync connectorwire.SyncHealth `json:"incremental_sync,omitzero"`
 	// BackfillVersion records the highest completed one-time data repair version for this binding (backfillVersion).
@@ -474,6 +479,17 @@ func (s *Service) changeAnd(ctx context.Context, fn func(st *syncState) error, a
 	before := st.clone()
 	if err := fn(&st); err != nil {
 		return before, err
+	}
+	at := s.clock()
+	for i := range st.bindings {
+		binding := &st.bindings[i]
+		old := before.binding(binding.Key)
+		var prior []connectorwire.SyncIncident
+		if old != nil {
+			prior = before.bindingIncidents(*old, at)
+		}
+		binding.OutageSince = time.Time{}
+		binding.OutageSince = connectorwire.SyncOutageStart(prior, st.bindingIncidents(*binding, at), at)
 	}
 	if !s.host.HasSettings() {
 		s.last, s.haveLast = st.clone(), true

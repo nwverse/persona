@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -8,22 +10,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// qaKindConfig is the kind of acceptance item 23 (#13472): a space whose information carries emotion, with a daily
-// rhythm, pushes capped at P1, reviewed by its own routine and listed under a group of its own.
-func qaKindConfig() assistantwire.TrackKindConfig {
-	c := validKind()
-	c.DefaultCategories = []string{categoryEmotion}
-	c.TagFocus = []string{categoryRelationships}
-	c.Rhythms = []assistantwire.TrackRhythm{{Title: "Daily check-in", Cron: "0 21 * * *", Prompt: "Ask how the day went", TopicPolicy: "new", Enabled: true}}
-	c.Attention.PushCap = assistantwire.LevelP1
-	c.Supervision = "routine"
-	c.Sidebar = assistantwire.TrackSidebar{Group: "Testing"}
-	return c
-}
 
 // trackSettingsService is the health hub's assistant on a registry it can write, with qa-kind and a track of it
 // (qa-k) made through the API, and a conversation of that track (qa-k-chat).
@@ -46,14 +36,14 @@ func trackSettingsService(t *testing.T) (*Service, *fakeHub) {
 }
 
 // scheduledTasks are the assistant's scheduled tasks as it keeps them.
-func scheduledTasks(t *testing.T, s *Service) []Task {
+func scheduledTasks(t *testing.T, s *Service) []schedule.Task {
 	t.Helper()
-	sc, err := s.lockedSchedule(context.Background())
+	sc, err := s.schedule().LockedSchedule(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sc.mu.Unlock()
-	return slices.Clone(sc.tasks)
+	defer sc.Mu.Unlock()
+	return slices.Clone(sc.Tasks)
 }
 
 // A kind made of config alone takes effect (#13472, acceptance item 23): a new track of it gets its rhythm as a
@@ -65,13 +55,13 @@ func TestTrackKindSettingsTakeEffect(t *testing.T) {
 	s, f := trackSettingsService(t)
 
 	// The rhythm: one cron task in the track, a new conversation each run, on.
-	var made []Task
+	var made []schedule.Task
 	for _, task := range scheduledTasks(t, s) {
 		if task.Space == "qa-k" {
 			made = append(made, task)
 		}
 	}
-	if len(made) != 1 || made[0].Repeat != repeatCron || made[0].Cron != "0 21 * * *" || !made[0].Enabled || !made[0].FreshEachRun ||
+	if len(made) != 1 || made[0].Repeat != schedule.RepeatCron || made[0].Cron != "0 21 * * *" || !made[0].Enabled || !made[0].FreshEachRun ||
 		made[0].Title != "Daily check-in" || made[0].Prompt != "Ask how the day went" || made[0].CreatedBy != trackRhythmCreatedBy {
 		t.Fatalf("the rhythm's tasks: %+v", made)
 	}

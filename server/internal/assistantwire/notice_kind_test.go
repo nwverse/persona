@@ -42,3 +42,65 @@ func TestUnknownNoticeKindIsADefect(t *testing.T) {
 		})
 	}
 }
+
+func TestSelfCheckAutopullOutcomeValid(t *testing.T) {
+	valid := []SelfCheckAutopullOutcome{
+		SelfCheckAutopullWoken,
+		SelfCheckAutopullReplenishWoken,
+		SelfCheckAutopullNoReadyTodos,
+		SelfCheckAutopullAllRestOrExternal,
+		SelfCheckAutopullNoBoundRepo,
+		SelfCheckAutopullAtCap,
+		SelfCheckAutopullCooldown,
+		SelfCheckAutopullQualityBackoff,
+		SelfCheckAutopullLeaderBusy,
+		SelfCheckAutopullPendingDecision,
+		SelfCheckAutopullQuotaLimit,
+		SelfCheckAutopullNoHeadroom,
+		SelfCheckAutopullLeaderOffline,
+		SelfCheckAutopullPolicyBlocked,
+		SelfCheckAutopullTickCap,
+		SelfCheckAutopullDisabled,
+		SelfCheckAutopullNotYetSwept,
+	}
+	for _, o := range valid {
+		if !o.Valid() {
+			t.Fatalf("outcome %q should be valid", o)
+		}
+	}
+	for _, bad := range []SelfCheckAutopullOutcome{"", "unknown_reason"} {
+		if bad.Valid() {
+			t.Fatalf("outcome %q should be invalid", bad)
+		}
+	}
+}
+
+func TestResolvedLaunchWireSwappedLauncher(t *testing.T) {
+	for _, kind := range []LaunchNoticeKind{
+		LaunchNoticeLauncherSwapped,
+		LaunchNoticeNote,
+		LaunchNoticePairSwitchedReadonly,
+		LaunchNoticePairSwitchedUnhealthy,
+	} {
+		r := ResolvedLaunchWire{Notices: []LaunchNoticeWire{{Kind: kind}}}
+		if !r.SwappedLauncher() {
+			t.Errorf("SwappedLauncher(%q) = false, want true", kind)
+		}
+	}
+	for _, kind := range []LaunchNoticeKind{
+		LaunchNoticeModelUnverified,
+		LaunchNoticeDefaultModelReplaced,
+		LaunchNoticeDefaultEffortDropped,
+		LaunchNoticeDefaultSpeedDowngraded,
+		LaunchNoticeCapabilityClamped,
+		LaunchNoticeBridgedExperimental,
+	} {
+		r := ResolvedLaunchWire{Notices: []LaunchNoticeWire{{Kind: kind}}}
+		if r.SwappedLauncher() {
+			t.Errorf("SwappedLauncher(%q) = true, want false", kind)
+		}
+	}
+	if (ResolvedLaunchWire{}).SwappedLauncher() {
+		t.Error("SwappedLauncher(empty) = true, want false")
+	}
+}

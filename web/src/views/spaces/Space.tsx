@@ -27,24 +27,26 @@ import { conversationTitle } from "../assistant/conversations";
 import { Empty, SectionTitle, Tag } from "../assistant/parts";
 import { spaceEntry } from "./entry";
 import { useSpaceConversations } from "./conversations";
-import { HEALTH_TRACK, healthArchiveTrack, healthReadOnly } from "../../lib/health-archive";
+import { HEALTH_TRACK, healthReadOnly } from "../../lib/health-archive";
+import { healthReadOnlyTrack } from "../../lib/health-archive-track";
 import { HealthReadOnlyData } from "./HealthReadOnlyData";
 import { ConversationCategories } from "./ConversationCategories";
 import { categoryLabel } from "./labels";
 import { SpaceMdEditor } from "./SpaceMdEditor";
+import { SpaceEntriesSection } from "./entries/SpaceEntriesSection";
 import { t } from "../../i18n";
 
 const trackIcon = (track?: Track): IconName => track?.slug === HEALTH_TRACK ? "heart" : spaceIcon(track);
 
-export function Space({ slug, sid, fresh, onToggleSidebar }: { slug: string; sid?: string; fresh?: boolean; onToggleSidebar: () => void }) {
+export function Space({ slug, sid, fresh, at, onToggleSidebar }: { slug: string; sid?: string; fresh?: boolean; at?: string; onToggleSidebar: () => void }) {
   const readOnly = healthReadOnly(slug);
   const { tracks, supported } = useTracks();
-  const track = readOnly ? tracks?.find((x) => x.slug === slug) ?? healthArchiveTrack() : tracks?.find((x) => x.slug === slug);
+  const track = readOnly ? healthReadOnlyTrack(tracks?.find((x) => x.slug === slug)) : tracks?.find((x) => x.slug === slug);
   // known once the tracks are read: an unknown or archived space says so, with the way back. Health predates that
   // optional API and keeps its built-in archive metadata instead.
   if (!readOnly && tracks && (!track || track.archived) && !sid) return <SpaceGone slug={slug} archived={track?.archived === true} onToggleSidebar={onToggleSidebar} />;
   if (!readOnly && supported === false) return <SpaceGone slug={slug} archived={false} onToggleSidebar={onToggleSidebar} />;
-  if (sid) return <SpaceConversation slug={slug} sid={sid} track={track} readOnly={readOnly} onToggleSidebar={onToggleSidebar} />;
+  if (sid) return <SpaceConversation slug={slug} sid={sid} track={track} readOnly={readOnly} at={at} onToggleSidebar={onToggleSidebar} />;
   if (fresh) return track ? <SpaceHome track={track} readOnly={readOnly} onToggleSidebar={onToggleSidebar} /> : <Centered />;
   return <SpaceResume slug={slug} />;
 }
@@ -112,8 +114,8 @@ function SpaceChatActions({ slug, sid, list, readOnly }: { slug: string; sid: st
   );
 }
 
-/** One of the space's conversations, on the space's computer (its list says which). */
-function SpaceConversation({ slug, sid, track, readOnly, onToggleSidebar }: { slug: string; sid: string; track?: Track; readOnly: boolean; onToggleSidebar: () => void }) {
+/** One of the space's conversations, on the space's computer (its list says which). `at` lands on one message. */
+function SpaceConversation({ slug, sid, track, readOnly, at, onToggleSidebar }: { slug: string; sid: string; track?: Track; readOnly: boolean; at?: string; onToggleSidebar: () => void }) {
   const { list, mid, error, reload } = useSpaceConversations(slug);
   const [retrying, setRetrying] = useState(false);
   if (!mid && error) {
@@ -133,8 +135,8 @@ function SpaceConversation({ slug, sid, track, readOnly, onToggleSidebar }: { sl
   }
   if (!mid) return <Centered />;
   const history = <SpaceChatActions slug={slug} sid={sid} list={list} readOnly={readOnly} />;
-  if (readOnly) return <ReadOnlyChatView key={sid} mid={mid} sid={sid} onToggleSidebar={onToggleSidebar} headerActions={history} />;
-  return <ChatView key={sid} mid={mid} sid={sid} assistant placeholder={t("spaces.ask_placeholder", { name: track?.title || slug })} onToggleSidebar={onToggleSidebar} headerActions={history} />;
+  if (readOnly) return <ReadOnlyChatView key={sid} mid={mid} sid={sid} landAt={at} onToggleSidebar={onToggleSidebar} headerActions={history} />;
+  return <ChatView key={sid} mid={mid} sid={sid} assistant placeholder={t("spaces.ask_placeholder", { name: track?.title || slug })} landAt={at} onToggleSidebar={onToggleSidebar} headerActions={history} />;
 }
 
 function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnly: boolean; onToggleSidebar: () => void }) {
@@ -229,6 +231,15 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
               </p>
             </>
           )}
+
+          <SpaceEntriesSection
+            slug={slug}
+            spaceTitle={track.title || slug}
+            readOnly={readOnly}
+            // Mirrors the server's captureTarget (captures.go): never the health space or an archived track, and only
+            // a kind/config that takes captures; otherwise the panel omits space_hint to avoid a 400.
+            captureTarget={!track.archived && slug !== HEALTH_TRACK && track.config.capture_target}
+          />
 
           <section className="mt-7">
             <SectionTitle>{t("spaces.recent")}</SectionTitle>

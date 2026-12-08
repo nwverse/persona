@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Session
+import persona.core.contracts.Item
 import persona.core.contracts.AgentState
 import persona.core.contracts.SessionKey
 import persona.core.contracts.ExternalDirection
@@ -45,6 +46,8 @@ internal data class ConversationGroups(
     val background: String? = null,
     /** Presentation-only outside rows by opaque direction id; none is a real Persona conversation. */
     val externalDirections: Map<String, ExternalDirection> = emptyMap(),
+    /** Active leader session ids before query filtering on [directions], so search rows know leader state too. */
+    val leaderIds: Set<String> = directions.mapTo(HashSet()) { it.sessionId },
 )
 
 /** How many chats the drawer's Recent lists (#4922, the web's `RECENT_LIMIT`, iOS). */
@@ -90,7 +93,7 @@ internal fun AssistantConversationOrigin.accessibilityLabel(resources: android.c
 internal fun recentConversations(snapshot: AssistantSnapshot, limit: Int = RECENT_LIMIT): List<Session> {
     val leaders = snapshot.leaders.toSet()
     return snapshot.conversations.distinctBy { it.key }
-        .filter { it.key != snapshot.mainSession && it.sessionId !in leaders && !it.archived &&
+        .filter { !it.deleted && it.key != snapshot.mainSession && it.sessionId !in leaders && !it.archived &&
             (snapshot.recentTaskChats == true || (it.sessionId != snapshot.backgroundSupervisor &&
                 automaticConversationOrigin(it.origin) != AssistantConversationOrigin.Task)) }
         .map { it to it.updated }
@@ -122,7 +125,7 @@ internal fun conversationGroups(
     // by its name too, and never a direction whatever the leaders say.
     val background = filtered.backgroundSupervisor?.takeIf(String::isNotBlank)
     val matches = filtered.conversations.distinctBy { it.key }.filter {
-        !it.archived && (query.isBlank() || it.conversationTitle(words).contains(query.trim(), ignoreCase = true) ||
+        !it.deleted && !it.archived && (query.isBlank() || it.conversationTitle(words).contains(query.trim(), ignoreCase = true) ||
                 it.lastText.orEmpty().contains(query.trim(), ignoreCase = true) ||
                 (it.sessionId == background && words.background.contains(query.trim(), ignoreCase = true)))
     }.map { it to it.updated } // each time parsed once, not on every comparison
@@ -134,7 +137,7 @@ internal fun conversationGroups(
     val externalDirections = mutableMapOf<String, ExternalDirection>()
     val directions = filtered.leaders.filter { it != background }.mapNotNull { id ->
         val conversation = filtered.conversations.firstOrNull {
-            it.sessionId == id && it.key != filtered.mainSession && !it.archived
+            !it.deleted && it.sessionId == id && it.key != filtered.mainSession && !it.archived
         }
         when {
             conversation != null -> conversation
@@ -151,6 +154,7 @@ internal fun conversationGroups(
             (it.sessionId in externalDirections && it.conversationTitle(words).contains(query.trim(), ignoreCase = true))
     }
     val shownExternal = externalDirections.filterKeys { id -> directions.any { it.sessionId == id } }
+    val leaderIds = filtered.leaders.filterTo(HashSet()) { it != background }
     val listed = directions.mapTo(HashSet()) { it.key }
     val others = orderConversations(
         matches.filter { it.key != filtered.mainSession && it.key !in listed }, filtered.conversationOrder,
@@ -162,6 +166,7 @@ internal fun conversationGroups(
         recent = if (query.isBlank()) recentConversations(filtered) else emptyList(),
         background = background,
         externalDirections = shownExternal,
+        leaderIds = leaderIds,
     )
 }
 
@@ -417,6 +422,8 @@ data class AssistantChatOptions(
     val readOnlyNote: String? = null,
     /** Known before the live session row arrives: ordinary files still upload to Health storage. */
     val healthChat: Boolean = false,
+    /** The shared chat's newest item drives the host's Thinking / Working face without a second transcript subscription. */
+    val onLatestItemChanged: ((Item?) -> Unit)? = null,
 )
 
 /**

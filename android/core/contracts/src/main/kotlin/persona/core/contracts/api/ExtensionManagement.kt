@@ -1,6 +1,8 @@
 package persona.core.contracts.api
 
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.generated.ExtensionAlertCategories
+import persona.core.contracts.generated.ExtensionScheduleView
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -56,6 +58,16 @@ interface ExtensionManagement : ExtensionUi, ExtensionMarkets {
 
     /** `GET /api/v1/subscriptions/summary`: each connector's counts, for the entry rows. */
     suspend fun subscriptionSummary(): List<SubscriptionSummaryLine> = emptyList()
+
+    /**
+     * `GET /api/v1/extensions/-/notification-categories` (#13402): the alert categories every enabled extension
+     * declares with `contributes.notification_categories[]`, with localized titles, priority and switch state.
+     * Null when the hub or its manager does not answer the new route (an older hub answers 404) or the call fails:
+     * the Android per-category channel sync then creates and deletes nothing, and categorized alerts fall back to
+     * the shared alert channel until a list succeeds. The production Hilt delegation overrides this default
+     * (guarded by `ExtensionAlertCategoriesWiringTest`); the default keeps test fakes and other delegations compiling.
+     */
+    suspend fun notificationCategories(): ExtensionAlertCategories? = null
 
     /** `GET /api/v1/extensions`. */
     suspend fun extensions(): List<HubExtension>
@@ -328,6 +340,12 @@ data class ExtensionDetail(
     val secretUsers: List<ExtensionSecretUser> = emptyList(),
     /** A secret provider's remembered hand-off rules, including on read-only providers. */
     val handoffRules: List<HandoffRule> = emptyList(),
+    /**
+     * The extension's scheduled jobs as owner-facing views (#13402, generated `ExtensionScheduleView`), one per item
+     * of the full manifest including switched-off jobs, after the contributions list on the extension page. Null when
+     * the hub/manager omits the field (an older hub or manager): the Automatic runs section renders nothing.
+     */
+    val schedules: List<ExtensionScheduleView>? = null,
 ) {
     /** Installed from an extension market (`market:<market>/<extension>`): a phone may upgrade and remove it. */
     val fromMarket: Boolean get() = origin?.startsWith("market:") == true
@@ -353,6 +371,7 @@ data class ExtensionDetail(
         @SerialName("pack_off") val packOff: List<String> = emptyList(),
         @SerialName("secret_users") val secretUsers: List<ExtensionSecretUser> = emptyList(),
         @SerialName("handoff_rules") val handoffRules: List<HandoffRule> = emptyList(),
+        val schedules: List<ExtensionScheduleView>? = null,
     )
 
     @Serializable
@@ -369,7 +388,7 @@ data class ExtensionDetail(
                 extra.ui.filter { it.placement.isEmpty() || it.placement == "extension_page" || it.placement == "plugin_page" || it.placement == "nav_page" },
                 extra.contributions, extra.nodeMachines?.takeIf { it.isNotBlank() },
                 extra.depends, extra.extensionPack, extra.packMembersFollow, extra.packOn, extra.packOff,
-                extra.secretUsers, extra.handoffRules,
+                extra.secretUsers, extra.handoffRules, extra.schedules,
             )
         }
     }

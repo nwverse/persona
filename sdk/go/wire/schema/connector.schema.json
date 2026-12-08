@@ -568,11 +568,12 @@
       "required": ["data"]
     },
     "ConnectorAction": {
-      "description": "A write as the card names it: visible says who will see it.",
+      "description": "A write as the card names it: visible says who will see it, and format how the card draws its text.",
       "type": "object",
       "properties": {
         "name": {"type": "string"},
-        "visible": {"type": "string"}
+        "visible": {"type": "string"},
+        "format": {"type": "string", "description": "\"markdown\": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty or any other value: the text as written."}
       }
     },
     "ConnectorDescribeResult": {
@@ -939,12 +940,14 @@
         "label": {"type": "string"},
         "title": {"type": "string"},
         "sender": {"type": "string"},
+        "preview_media": {"type": "array", "items": {"$ref": "#/$defs/ConnectorThreadMedia"}},
         "preview": {"type": "string"},
         "context": {"type": "string", "description": "The thread as text, for triage, drafting and the AI twin."},
         "at": {"type": "string", "format": "date-time"},
         "last": {"type": "string", "description": "Marks the newest move: a different last adds to the open item."},
         "url": {"type": "string"},
         "thread_state": {"type": "string", "description": "The observed lifecycle of a GitHub pull request: open, closed or merged."},
+        "head_oid": {"$ref": "#/$defs/ConnectorCommitOID", "description": "The pull request's current head when the source already read its details; absent means unknown and must not be inferred from prose."},
         "open_url": {"type": "string", "description": "A link the system opens instead (sms:…)."},
         "reply_to": {"type": "string", "description": "Where a reply goes and who sees it."},
         "can_reply": {"type": "boolean"},
@@ -961,9 +964,39 @@
         "id": {"type": "string"},
         "meta": {"description": "An event's own state, kept and handed back by the hub as it is."},
         "parent": {"$ref": "#/$defs/ConnectorThingParent"},
-        "owner_promise": {"$ref": "#/$defs/ConnectorOwnerPromise"}
+        "release_entity": {"$ref": "#/$defs/ConnectorReleaseEntity"},
+        "release_legacy_threads": {"type": "array", "items": {"type": "string"}, "description": "Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery ledgers."},
+        "owner_promise": {"$ref": "#/$defs/ConnectorOwnerPromise"},
+        "owner_response": {"$ref": "#/$defs/ConnectorOwnerResponse"},
+        "channel": {"$ref": "#/$defs/ConnectorThingChannel"}
       },
       "required": ["thread", "kind"]
+    },
+    "ConnectorCommitOID": {
+      "type": "string",
+      "x-id": "ConnectorCommitOID",
+      "description": "An observed Git commit object ID (SHA), not an entity identifier; empty means unknown."
+    },
+    "ConnectorChannelID": {
+      "type": "string",
+      "x-id": "ConnectorChannelID",
+      "description": "A connector's own id of one of its conversations: stable for it, compared only with ids of the same connector."
+    },
+    "ConnectorChannelKind": {
+      "description": "What a channel is. A kind the hub does not know is kept as other.",
+      "type": "string",
+      "enum": ["direct", "group", "topic", "mail", "webhook", "schedule", "repo", "doc", "other"],
+      "x-enum": "closed"
+    },
+    "ConnectorThingChannel": {
+      "description": "The conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one connector fronts several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id (docs \"Channels and scopes\"). One that does not hold (an id past 128 bytes, a name past 80 characters) is left out; the thing is still taken.",
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "x-id": "ConnectorChannelID", "minLength": 1, "maxLength": 128, "description": "Stable for the conversation within this connector."},
+        "kind": {"$ref": "#/$defs/ConnectorChannelKind"},
+        "name": {"type": "string", "maxLength": 80, "description": "What people read; the apps show the id without one."}
+      },
+      "required": ["id", "kind"]
     },
     "ConnectorOwnerPromise": {
       "description": "A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of kind owner_promise (docs/assistant/inbox.md \"Owner promise reminders in selected Lark groups\"). Only the built-in lark-cli source sends it: the hub ignores it from an extension, and reminds the owner privately when no to-do covers the promise.",
@@ -975,6 +1008,25 @@
         "model": {"type": "boolean", "description": "The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the thing's context), whether it is one."}
       },
       "required": ["chat_id", "topic_id"]
+    },
+    "ConnectorOwnerResponse": {
+      "description": "What the owner did in the source after the thread's newest incoming messages, as evidence (docs/assistant/inbox.md \"Handled elsewhere\"): a reply (with done replied) or a reaction (on an ordinary thing, no done). The hub asks the Inbox triage model what it means for an open Needs you item instead of filing it on the report; a hub that does not know the field ignores it.",
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "#/$defs/ConnectorOwnerResponseKind"},
+        "text": {"type": "string", "description": "The owner's reply text, for a reply; the hub keeps the first 1000 characters."},
+        "reaction": {"type": "string", "description": "The reaction type, for a reaction (for example OK)."},
+        "on": {"type": "string", "description": "The message the reply answers or the reaction is on, when known."},
+        "at": {"type": "string", "format": "date-time", "description": "When the owner responded, when known."},
+        "position": {"type": "string", "description": "A stable mark of this response: the hub records it once it files the item, so moving the item back is never undone by the same response."}
+      },
+      "required": ["kind", "position"]
+    },
+    "ConnectorOwnerResponseKind": {
+      "description": "What the owner did: reply (wrote in the thread) or reaction (reacted to a message).",
+      "type": "string",
+      "enum": ["reply", "reaction"],
+      "x-enum": "closed"
     },
     "ConnectorLarkChatID": {
       "type": "string",
@@ -1025,6 +1077,24 @@
         "new": {"type": "array", "items": {"type": "string"}}
       },
       "required": ["batch", "new"]
+    },
+    "ConnectorReleaseID": {
+      "type": "string",
+      "x-id": "ConnectorReleaseID",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The original provider release identifier, kept as a string: leading zeroes and values larger than a JavaScript integer are preserved."
+    },
+    "ConnectorReleaseEntity": {
+      "type": "object",
+      "description": "A verified release identity. All four nonempty strings participate in identity; scope is the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.",
+      "required": ["platform", "site", "scope", "id"],
+      "properties": {
+        "platform": {"type": "string"},
+        "site": {"type": "string"},
+        "scope": {"type": "string"},
+        "id": {"$ref": "#/$defs/ConnectorReleaseID"}
+      }
     },
     "ConnectorThingParent": {
       "description": "What the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding Agent's <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).",
@@ -1208,7 +1278,8 @@
       "properties": {
         "id": {"type": "string"},
         "name": {"type": "string"},
-        "kind": {"type": "string", "description": "The selection's kind rules match dm, group, bot, official (an official or service account) and system (the service's own notices); a source may report other kinds (mail, issue, pr…), which match no kind rule."},
+        "kind": {"type": "string", "description": "The selection's kind rules match dm, group, bot, official (an official or service account) and system (the service's own notices). A chat source should report one of these five; an empty or unrecognized kind from a chat source is treated as group by the hub (fail closed). A non-chat source may report other kinds (mail, issue, pr, subscription…), which match no kind rule and keep the pre-selection full archive."},
+        "bot": {"type": "boolean", "description": "The other side is a bot, an app or an AI agent (a dm with a bot, or a group that is only bots), whatever kind says. The daily-batch counterpart of ConnectorHistoryChat.bot; a source that cannot tell leaves it out."},
         "topic": {"type": "boolean"},
         "muted": {"type": "boolean", "description": "The owner muted it (a source's automatic muting of large groups included)."},
         "collapsed": {"type": "boolean", "description": "The owner folded it away (a chat box, folded groups)."},
@@ -1228,6 +1299,7 @@
         "position": {"type": "string"},
         "sender_id": {"type": "string"},
         "sender_name": {"type": "string"},
+        "sender_type": {"type": "string", "enum": ["user", "bot", "agent"], "description": "Sender class as the source reports it: \"user\" is a person, \"bot\" is a bot/app account and \"agent\" is an AI agent. Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule ignore_bot_senders)."},
         "mine": {"type": "boolean"},
         "mentioned": {"type": "boolean", "description": "The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all."},
         "mentioned_all": {"type": "boolean", "description": "It mentions everyone in the chat (an @all / @everyone). Reported apart from mentioned: whether it counts as a mention is the knowledge base's selection (include_all)."},

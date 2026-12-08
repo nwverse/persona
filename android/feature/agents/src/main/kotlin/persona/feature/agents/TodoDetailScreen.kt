@@ -48,7 +48,11 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.sort.slotLabel
 import persona.core.domain.tasks.TasksStore
 import persona.core.domain.tasks.TaskState
+import persona.core.domain.tasks.TodoCausalTraceSource
 import persona.core.domain.tasks.TodoDecisionsSource
+import persona.core.domain.tasks.TodoImagesSource
+import persona.core.domain.tasks.TodoRepositoriesSource
+import persona.core.domain.tasks.buildTodoRequestGraphFor
 import persona.core.domain.tasks.checksAsOpen
 import persona.core.domain.tasks.planTaskOf
 import persona.core.domain.tasks.retryLauncher
@@ -80,6 +84,44 @@ internal fun agentSource(agent: TodoAgent, lookup: (SessionKey) -> Session?): St
 internal fun todoAgentPreview(session: Session?, card: Interaction?): CoreText? =
     session?.askingLine(card) ?: session?.lastText?.takeIf { it.isNotBlank() }?.let(CoreText::plain)
 
+private enum class TodoDetailLookup { Loading, Missing, Failed }
+
+@Composable
+private fun MissingTodoDetail(todoId: String, tasks: TasksStore?, onBack: () -> Unit) {
+    var attempt by remember(todoId, tasks) { mutableIntStateOf(0) }
+    val listReady = tasks?.todosReady?.collectAsState()?.value == true
+    var lookup by remember(todoId, tasks, attempt, listReady) {
+        mutableStateOf(if (tasks == null) TodoDetailLookup.Missing else TodoDetailLookup.Loading)
+    }
+    LaunchedEffect(todoId, tasks, attempt, listReady) {
+        if (tasks == null) return@LaunchedEffect
+        try {
+            // A row outside the initial history window can still be opened by its direct link.
+            if (tasks.readTodo(todoId) == null) {
+                lookup = if (listReady) TodoDetailLookup.Missing else TodoDetailLookup.Failed
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            lookup = TodoDetailLookup.Failed
+        }
+    }
+    JPage(title = stringResource(R.string.agents_todo_detail), onBack = if (LocalIsSidebarRoot.current) null else onBack) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding).padding(horizontal = Tokens.Space.l), contentAlignment = Alignment.Center) {
+            when (lookup) {
+                TodoDetailLookup.Loading -> JLoading(text = stringResource(R.string.agents_todo_detail_loading))
+                TodoDetailLookup.Missing -> JEmptyState(stringResource(R.string.agents_todo_gone), stringResource(R.string.agents_todo_gone_hint))
+                TodoDetailLookup.Failed -> JNotice(
+                    text = stringResource(R.string.agents_todo_detail_load_failed),
+                    status = Status.NeedsYou,
+                    actionLabel = stringResource(persona.core.designsystem.R.string.designsystem_retry),
+                    onAction = { attempt++ },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun TodoDetailScreen(
     todoId: String,
@@ -98,25 +140,28 @@ fun TodoDetailScreen(
     pending: List<Interaction> = emptyList(),
     /** Where the Decisions section reads and records (#1618); the hub's store unless a test passes its own. */
     decisions: TodoDecisionsSource? = tasks,
+    /** Where persisted private to-do images load from (#11084); defaults to [tasks]. */
+    imagesSource: TodoImagesSource? = tasks,
+    /** Where on-demand causal audit trace reads from (#16433); defaults to [tasks]. */
+    causalTraceSource: TodoCausalTraceSource? = tasks,
+    /** Where the Repositories & Links section reads and writes; defaults to [tasks]. */
+    repositoriesSource: TodoRepositoriesSource? = tasks,
 ) {
-    val (pendingCards, cards) = remember(pending) { indexPendingCards(pending) to pending.ownerPendingCards().firstBySession() }
     val todo = todos.firstOrNull { it.id == todoId }
+    if (todo == null) {
+        MissingTodoDetail(todoId, tasks, onBack)
+        return
+    }
+    val (pendingCards, cards) = remember(pending) { indexPendingCards(pending) to pending.ownerPendingCards().firstBySession() }
     val scope = rememberCoroutineScope()
     val res = agentResources()
     val decisionsState = remember(decisions) { TodoDecisionsState(decisions) }
+    val extrasState = rememberTodoDetailExtrasState(todo, imagesSource, causalTraceSource)
+    val repositoriesState = rememberTodoRepositoriesState(repositoriesSource, todo)
     // The hub moves the to-do's updated_at when a decision is written, here or anywhere (an answered card too).
-    LaunchedEffect(decisionsState, todoId, todo?.updatedAt) {
+    LaunchedEffect(decisionsState, todoId, todo.updatedAt) {
         decisionsState.select(todoId)
         decisionsState.load()
-    }
-
-    if (todo == null) {
-        JPage(title = stringResource(R.string.agents_todo_detail), onBack = if (LocalIsSidebarRoot.current) null else onBack) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                JEmptyState(stringResource(R.string.agents_todo_gone), stringResource(R.string.agents_todo_gone_hint))
-            }
-        }
-        return
     }
 
     var menuOpen by remember { mutableStateOf(false) }
@@ -185,6 +230,7 @@ fun TodoDetailScreen(
             }
         }
     }
+    TodoRepositoriesEditorHost(repositoriesState, todo, onError)
 
     if (menuOpen) {
         JActionSheet(
@@ -514,8 +560,20 @@ fun TodoDetailScreen(
                 val feedback = LocalAppFeedback.current
                 JCard { TodoPlanSection(todo, tasks) { feedback?.failure(it) } }
             }
+            // Persisted private images (#11084), matching Web TodoImages placement under notes/plan
+            todoImagesSection(extrasState.images, scope)
+            // Parent/child (`part_of`) and prerequisite (`after`) dependency topology graph (Web TodoRequestGraph)
+            todoRequestGraphSection(
+                model = buildTodoRequestGraphFor(todo.id, todos, sessionLookup, pendingCards, nowMs),
+                currentTodoId = todo.id,
+                onOpenTodo = onOpenTodo,
+            )
             // Decisions made on it, under the notes as on iOS and the web (#1618)
             todoDecisionsSection(decisionsState, todo, sessionLookup, now)
+            // Bound repositories and Issue/PR links, with older-hub read-only prUrl fallback
+            todoRepositoriesSection(repositoriesState, todo, { scope.launch { repositoriesState.load(todo) } }) {
+                scope.launch { repositoriesState.openEditor(todo) }
+            }
 
             // Projects (workspaces linked as a whole, iOS TodoSpacesSection)
             val spaces = todo.spaces.orEmpty().takeIf { tasks?.spacesSupported != false }.orEmpty()
@@ -627,37 +685,53 @@ fun TodoDetailScreen(
             }
 
             // Folded section of agents that took part
-            if (todo.releasedAgents.isNotEmpty()) {
-                item(key = "past-header") {
-                    Row(
-                        Modifier.fillMaxWidth().foldToggle(open = !pastFolded) { pastFolded = !pastFolded }.padding(vertical = Tokens.Space.xs),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        JSectionHeader(
-                            stringResource(R.string.agents_todo_past_agents),
-                            count = todo.releasedAgents.size,
-                            modifier = Modifier.weight(1f)
-                        )
-                        JIcon(if (pastFolded) PhIcons.CaretRight else PhIcons.CaretDown, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3)
-                    }
-                }
+            todoPastAgentsSection(todo.releasedAgents, pastFolded, { pastFolded = !pastFolded }, sessionLookup, onOpenSession)
+            // Lazy-loaded causal audit trace disclosure (#16433)
+            todoCausalTraceSection(extrasState.causalTrace, scope)
+        }
+    }
+}
 
-                if (!pastFolded) {
-                    itemsIndexed(todo.releasedAgents, key = { _, a -> "rel:${a.key.path}" }) { index, agent ->
-                        val session = sessionLookup(agent.key)
-                        val title = session?.displayTitle ?: agent.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.agents_todo_session_short, agent.sessionId.take(8))
-                        val subtitle = stringResource(R.string.agents_todo_unlinked, agent.machineId)
-                        JGroupItem(GroupPosition.of(index, todo.releasedAgents.size)) {
-                            JRow(
-                                title = title,
-                                subtitle = subtitle,
-                                leading = { JStatusDot(Status.Idle) },
-                                chevron = session != null,
-                                onClick = { onOpenSession(agent.key) }
-                            )
-                        }
-                    }
-                }
+private fun androidx.compose.foundation.lazy.LazyListScope.todoPastAgentsSection(
+    releasedAgents: List<TodoAgent>,
+    pastFolded: Boolean,
+    onToggleFold: () -> Unit,
+    sessionLookup: (SessionKey) -> Session?,
+    onOpenSession: (SessionKey) -> Unit,
+) {
+    if (releasedAgents.isEmpty()) return
+    item(key = "past-header") {
+        Row(
+            Modifier.fillMaxWidth().foldToggle(open = !pastFolded, onToggle = onToggleFold).padding(vertical = Tokens.Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            JSectionHeader(
+                stringResource(R.string.agents_todo_past_agents),
+                count = releasedAgents.size,
+                modifier = Modifier.weight(1f),
+            )
+            JIcon(
+                if (pastFolded) PersonaIcons.disclosure else PersonaIcons.expand,
+                null,
+                size = Tokens.Space.l,
+                tint = PersonaTheme.palette.ink3,
+            )
+        }
+    }
+    if (!pastFolded) {
+        itemsIndexed(releasedAgents, key = { _, a -> "rel:${a.key.path}" }) { index, agent ->
+            val session = sessionLookup(agent.key)
+            val title = session?.displayTitle ?: agent.title?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.agents_todo_session_short, agent.sessionId.take(8))
+            val subtitle = stringResource(R.string.agents_todo_unlinked, agent.machineId)
+            JGroupItem(GroupPosition.of(index, releasedAgents.size)) {
+                JRow(
+                    title = title,
+                    subtitle = subtitle,
+                    leading = { JStatusDot(Status.Idle) },
+                    chevron = session != null,
+                    onClick = { onOpenSession(agent.key) },
+                )
             }
         }
     }

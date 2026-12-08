@@ -72,8 +72,11 @@ object HubLinks {
             "open" -> openPage(link, parts, query) ?: return openFailure(link, parts, query)
             "session" -> if (parts.size == 2) agent(parts[0], parts[1], query) else null
             "task" -> if (parts.size == 1) HubPage.Screen(TodoDetailRoute(parts[0])) else null
-            "kb" -> if (parts.size >= 2 && knowledgeKind(parts[0]) != null)
-                HubPage.KnowledgeEntry(parts[0], parts.drop(1).joinToString("/")) else null
+            "kb" -> when {
+                parts.size == 1 && knowledgeKind(parts[0]) != null -> HubPage.Knowledge(parts[0])
+                parts.size >= 2 && knowledgeKind(parts[0]) != null -> HubPage.KnowledgeEntry(parts[0], parts.drop(1).joinToString("/"))
+                else -> null
+            }
             "settings" -> when (parts) {
                 listOf("sent") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
                 listOf("labs") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
@@ -159,6 +162,7 @@ object HubLinks {
                 else -> null
             }
             "agents", "a" -> if (p.size == 1) HubPage.Screen(AgentsRoute) else null
+            "compare" -> if (p.size == 2) HubPage.Screen(CompareRunsRoute(p[1])) else null
             "inbox" -> when (p.size) {
                 1 -> HubPage.Screen(InboxRoute)
                 2 -> HubPage.Screen(InboxItemRoute(p[1], manager = query.value("manager")))

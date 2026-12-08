@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ var offlineCache struct {
 	// folds: the transcripts the desktop app's sessions went on from (foldDesktopEarlier, #14394), read and replaced
 	// the same way.
 	folds desktopFolds
+	// archived: transcripts whose Claude Desktop entries are all archived, read and replaced the same way.
+	archived map[string]bool
 }
 
 // appendOffline appends to dst the recent transcripts without a live agent, straight into the caller's list (sessionList's);
@@ -45,6 +48,18 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 		desktop := readClaudeDesktopIndex(n.home) // its files were just read: unchanged ones are not parsed again
 		offlineCache.parents, offlineCache.origins = desktop.parents, desktop.origins
 		offlineCache.folds = desktopFolds{earlier: desktop.earlier, before: desktop.before}
+		archived := map[string]bool{}
+		for id, visible := range desktop.visible {
+			if !visible {
+				archived[id] = true
+			}
+		}
+		for id := range desktop.earlier {
+			if _, has := desktop.visible[id]; !has && wentOn(desktop.earlier[id], nil) {
+				archived[id] = true
+			}
+		}
+		offlineCache.archived = archived
 		offlineCache.at, offlineCache.home = time.Now(), n.offlineCacheKey()
 	}
 	for i := range offlineCache.list {
@@ -55,18 +70,48 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 	return dst
 }
 
-// setKept replaces the sessions that are always listed; the next list has them.
-func (n *Node) setKept(ids []string) {
+// maxRuntimeKeepSessions caps the kept session list forwarded to runtime companions.
+const maxRuntimeKeepSessions = 512
+
+// setKept replaces the sessions that are always listed; the next list has them. A runtime's session ("agy-<uuid>")
+// is one too: its rows are bounded by the same keep (agyassistants_bound.go, agy_idle_compact.go) and forwarded to
+// connected runtimes so their recent-session caps do not evict active conversations.
+func (n *Node) setKept(ids []string) bool {
 	m := map[string]bool{}
 	for _, id := range ids {
-		if validID(id) {
+		if validID(id) || runtimeSessionID(id) {
 			m[id] = true
 		}
 	}
 	n.mu.Lock()
+	changed := n.kept == nil || !maps.Equal(n.kept, m)
 	n.kept = m
+	rh := n.runtimeHost
 	n.mu.Unlock()
 	forgetOfflineScan()
+	if changed && rh != nil {
+		rh.setKeepSessions(n.keptSessionList())
+	}
+	return changed
+}
+
+// keptSessionList returns a deterministic, bounded slice of the node's kept session IDs.
+func (n *Node) keptSessionList() []string {
+	n.mu.Lock()
+	if len(n.kept) == 0 {
+		n.mu.Unlock()
+		return nil
+	}
+	out := make([]string, 0, len(n.kept))
+	for id := range n.kept {
+		out = append(out, id)
+	}
+	n.mu.Unlock()
+	slices.Sort(out)
+	if len(out) > maxRuntimeKeepSessions {
+		out = out[:maxRuntimeKeepSessions]
+	}
+	return out
 }
 
 // offlineDesktop is what the last offline scan of this node's home read of the desktop app's index: the side sessions'
@@ -89,6 +134,20 @@ func (n *Node) offlineFolds() desktopFolds {
 		return desktopFolds{}
 	}
 	return offlineCache.folds
+}
+
+// offlineDesktopArchived reports whether the last offline scan of this node's home found transcript id archived
+// in Claude Desktop.
+func (n *Node) offlineDesktopArchived(id string) bool {
+	if id == "" {
+		return false
+	}
+	offlineCache.Lock()
+	defer offlineCache.Unlock()
+	if offlineCache.home != n.offlineCacheKey() {
+		return false
+	}
+	return offlineCache.archived[id]
 }
 
 // alwaysListed are the sessions the offline scan lists whatever the desktop app's index says of them: the kept ones
@@ -146,7 +205,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Lock()
 	forked := maps.Clone(n.forked) // "Branch to New Chat"'s copies (fork.go)
 	n.mu.Unlock()
-	own := n.assistantProject()
+	own := n.lazyOwnPersona() // this node's assistant directories, under every spelling of its data directory (#22961)
 	persona := n.personaProjectDirs()
 	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
@@ -172,7 +231,7 @@ func (n *Node) scanOffline() []proto.Session {
 			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.ownsLaunch(id)))) {
 			continue
 		}
-		if isAssistantProject(filepath.Base(filepath.Dir(p)), own) {
+		if own().assistantProject(filepath.Base(filepath.Dir(p))) {
 			cands = append(cands, cand{p, st, assistants})
 			continue
 		}
@@ -247,6 +306,10 @@ func (n *Node) scanOffline() []proto.Session {
 		if !n.sessionScopeAllows(cwd) {
 			continue
 		}
+		// Another Persona's assistant conversation on this computer: its own node lists it to its own hub (#22961).
+		if n.foreignAssistantRow(id, "", cwd, own) {
+			continue
+		}
 		// A blocked Agent folder never takes the assistant's own conversations or the sessions the hub keeps out, at
 		// rest as in the live list (sessions.go); a blocked Claude config folder still does here.
 		if n.restBlocked(id, cwd, keep) {
@@ -263,9 +326,10 @@ func (n *Node) scanOffline() []proto.Session {
 		s := proto.Session{
 			SessionID: id, Title: title, Cwd: cwd, Status: proto.StatusOffline, Model: n.shownModel(id, m.model),
 			Agent: "claude", AgentSurface: m.surface,
-			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
+			Subagents: subagentsIn(id, filepath.Join(strings.TrimSuffix(c.path, ".jsonl"), "subagents")),
+			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 		}
-		s.Activity, s.ActivityAt = m.activityOf()
+		m.putActivity(&s)
 		n.setSessionContext(&s, m)
 		m.turnErr.set(&s) // Preserve the full gateway error and its reset after the terminal Agent exits.
 		s.ModelFallback = m.modelFallback
@@ -275,6 +339,7 @@ func (n *Node) scanOffline() []proto.Session {
 		if m.agentIntroduced {
 			s.SetAgentIntroduced(true)
 		}
+		n.orcaHeads.note(id, m.first, c.path) // a worker Orca dispatched (orcaworkers.go)
 		n.decorateClaudeDesktop(&s, desktop, desktopProjects)
 		out = append(out, s)
 		shown[id] = true
@@ -300,27 +365,36 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 	n.state.mu.Lock()
 	cwds := map[string]string{}
 	for id, st := range n.state.Sessions {
-		if !seen[id] && validID(id) && identity.IsAssistantDir(st.Cwd) {
+		if !seen[id] && validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
 			cwds[id] = st.Cwd
 		}
 	}
 	n.state.mu.Unlock()
 	keep := n.keptSessions()
 	type cand struct {
-		id, path string
-		st       os.FileInfo
+		id, path, cwd string
+		st            os.FileInfo
 	}
 	var cands []cand
-	for id := range cwds {
-		path := n.codexPathIn(id, pass)
+	for id, stored := range cwds {
+		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: stored}, pass)
+		if cwd == "" {
+			continue
+		}
+		src, ok := n.codexAssistantResumeSource(id, pass)
+		if !ok {
+			continue
+		}
+		path := rolloutPathIn(src.home, src.thread, pass)
 		if path == "" {
 			continue
 		}
-		st, err := os.Stat(path)
-		if err != nil || !keep[id] && time.Since(st.ModTime()) > offlineWindow {
+		st, err := pass.stat(path)
+		if err != nil || filepath.Base(filepath.Dir(path)) == "archived_sessions" ||
+			!keep[id] && time.Since(st.ModTime()) > offlineWindow {
 			continue
 		}
-		cands = append(cands, cand{id, path, st})
+		cands = append(cands, cand{id, path, cwd, st})
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].st.ModTime().After(cands[j].st.ModTime()) })
 	var out []proto.Session
@@ -333,15 +407,15 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 		}
 		m := n.meta(c.path, c.st)
 		s := proto.Session{
-			SessionID: c.id, Title: m.title, Cwd: cwds[c.id], Status: proto.StatusOffline, Model: m.model, Agent: "codex",
+			SessionID: c.id, Title: m.title, Cwd: c.cwd, Status: proto.StatusOffline, Model: m.model, Agent: "codex",
 			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 		}
-		s.Activity, s.ActivityAt = m.activityOf()
+		m.putActivity(&s)
 		setContext(&s, m)
 		s.ModelFallback = m.modelFallback
 		s.PermissionMode, s.Effort = n.currentModes(c.id, m)
 		untitled(&s, m)
-		n.decorate(&s)
+		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
 	return out
@@ -386,26 +460,6 @@ func (n *Node) assistantHome(id, cwd string) string {
 	return cwd
 }
 
-// isAssistantProject: base is the name of the projects directory Claude Code keeps for the assistant's directory
-// (own: this node's, assistantProject). The assistant may have run under ~/.persona or the former state directory
-// (compat.StateDir), through a symlinked home, so the name is matched by its end as well (#1423: a copy under the
-// former name is the assistant's too).
-// The health space's directory (docs/assistant/health.md) sits next to it and counts as the assistant's too.
-func isAssistantProject(base, own string) bool {
-	if base == own || base == strings.TrimSuffix(own, "-assistant")+"-health" {
-		return true
-	}
-	if isMeetingRoomProject(base) { // a meeting's room (assistant_guest.go): an assistant conversation, whatever runs it now
-		return true
-	}
-	for _, suffix := range assistantProjectSuffixes() {
-		if strings.HasSuffix(base, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
 // isMeetingRoomProject: base is the projects folder of a meeting room's directory (guest-meeting/<recording id> in the
 // node's state directory, either spelling).
 func isMeetingRoomProject(base string) bool {
@@ -417,13 +471,6 @@ func isMeetingRoomProject(base string) bool {
 	}
 	return false
 }
-
-// assistantProjectSuffixes are the ends isAssistantProject matches, built on first use (not at start: every short
-// personad command would pay for the regexp) instead of on every call, once per Codex thread and transcript per list.
-var assistantProjectSuffixes = sync.OnceValue(func() []string {
-	former := "-" + nonAlnum.ReplaceAllString(compat.StateDir, "-") // "." becomes "-" as in the project's name
-	return []string{"--persona-assistant", former + "-assistant", "--persona-health", former + "-health"}
-})
 
 // isLauncherCheckRun: the transcript at path is a launcher health check's: its directory — a temp directory the check
 // made and removed when it ended — no longer exists, and the run started there (the head's start directory, which

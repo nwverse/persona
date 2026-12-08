@@ -23,6 +23,10 @@ struct AssistantView: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     /// The ChatGPT-style shell (docs/apple/ios.md「New shell」): it owns the drawer, and pushes its pages here.
     @Environment(\.shell) private var shell
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
+    @State private var restoredFoldNav = false
     #if os(iOS)
     /// The iPad's tabs omit Inbox and Settings: the sidebar column lists them as the shell's does.
     @Environment(\.padRouter) private var padRouter
@@ -53,6 +57,8 @@ struct AssistantView: View {
     #endif
     /// The last shell request shown (`ShellState.request`'s serial).
     @State private var handledRequest = 0
+    /// The last first message a space's place handed over (`ShellState.spaceStart`'s serial, #24916).
+    @State private var handledSpaceStart = 0
     /// The leader conversation a direction's page was just opened over from the sidebar (#11516): its becoming current
     /// is not the user leaving the page, which is already over it.
     @State private var directionLanding: SessionKey?
@@ -60,13 +66,15 @@ struct AssistantView: View {
     @State private var places = ShellPlaces()
     /// A first message whose start failed (#1368): it stays on the page until it is sent again or deleted.
     @State private var failedStart = FailedStart.shared
-    @State private var starterLauncher: String?
-    /// The model picked under `starterLauncher` (#11472); nil: its default entry, or nothing picked. Set together with the
-    /// launcher by the starter's model menu (`StarterModesMenu`); the Mac's launcher-only pickers never set it.
-    @State private var starterModel: String?
-    /// Health's own pick with several managers: its conversations are the default's, whichever manager the page shows.
-    @State private var healthLauncher: String?
-    @State private var healthModel: String?
+    /// What the composer has picked for the next conversation (`AssistantStarterPicks`): the launcher, its model
+    /// (#11472; set together by the starter's model menu, `StarterModesMenu`; the Mac's launcher-only pickers never set
+    /// it), Health's own pair, and the effort. This window's, so Health's own place — pushed inside More in the Tab Bar
+    /// layout, where it is not this page's child — picks the launcher this page then starts the conversation on
+    /// (#24916).
+    @Environment(AssistantStarterPicks.self) private var windowPicks: AssistantStarterPicks?
+    /// Where the picks go for a page built outside `RootView`: a unit test, a preview, the debug hosting controller.
+    @State private var ownPicks = AssistantStarterPicks()
+    private var picks: AssistantStarterPicks { windowPicks ?? ownPicks }
     @State private var showKnowledge = false
     @State private var showRoutines = false
     @State private var showTodos = false
@@ -101,9 +109,24 @@ struct AssistantView: View {
     #if DEBUG
     @State private var showAvatars = false
     #endif
-    /// Mode / effort for new conversations ("" = the launcher's own), remembered across launches.
+    /// Permission mode for new conversations ("" = the launcher's own), remembered across launches.
     @StoredValue("assistant.newMode") private var starterMode = ""
-    @StoredValue("assistant.newEffort") private var starterEffort = ""
+    /// The effort picked for the next conversation, and the page it was picked on (`AssistantStarterPicks.effort`).
+    private var starterEffort: (space: String?, value: String)? {
+        get { picks.effort }
+        nonmutating set { picks.effort = newValue }
+    }
+    private var starterLauncher: String? {
+        get { picks.launcher }
+        nonmutating set { picks.launcher = newValue }
+    }
+    private var starterModel: String? {
+        get { picks.model }
+        nonmutating set { picks.model = newValue }
+    }
+    /// The picks as bindings, for the composers that write them.
+    private var starterLauncherBinding: Binding<String?> { picks.launcherBinding }
+    private var starterModelBinding: Binding<String?> { picks.modelBinding }
 
     private var current: SessionKey? { model.assistantCurrent }
 
@@ -195,13 +218,16 @@ struct AssistantView: View {
                                     drawer.close()
                                     showTodos = true
                                 },
+                                onOverview: places ? { show(.overview) } : nil,
                                 onMachines: places ? { show(.machines) } : nil,
+                                openTerminal: places ? { show(.terminal) } : nil,
                                 onOpenExtension: places ? { show(.extensionPage($0)) } : { r in drawer.close(); openedExtension = r },
                                 openHealth: places ? { show(.health) } : { drawer.close(); enterHealth() },
                                 openSpace: places ? { show(.space($0)) } : { slug in drawer.close(); enterSpace(slug) },
                                 openNewSpace: places ? { show(.newSpace) } : { drawer.close(); backToRoot(); present(.newSpace) },
                                 openRecordingsPage: Self.recordingsPage(places ? { show(.recordings) } : { drawer.close(); showRecordings = true }),
-                                openStarred: sidebarStars)
+                                openStarred: sidebarStars,
+                                openPublishedPages: { show(.publishedPages) })
     }
 
     private var sidebarStars: (() -> Void)? {
@@ -303,9 +329,10 @@ struct AssistantView: View {
             } else if shell != nil || drawerPage || phonePage {
                 // A phone's page at regular width too (iPhone Duo open, either layout; #3680, #3641): the iPhone's new
                 // conversation, with what needs the user over the composer. The iPad keeps `AssistantHome`.
-                ShellHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: $starterLauncher,
-                          launcherModel: $starterModel, mode: $starterMode,
-                          effort: $starterEffort, openInbox: openFromOutside,
+                ShellHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: starterLauncherBinding,
+                          launcherModel: starterModelBinding, mode: $starterMode,
+                          effort: effortBinding(in: nil), openInbox: openFromOutside,
+                          onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
                           resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
                     Task { await start(text, images) }
                 }
@@ -316,9 +343,10 @@ struct AssistantView: View {
                     #endif
                 }
             } else {
-                AssistantHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: $starterLauncher,
-                              launcherModel: $starterModel, mode: $starterMode,
-                              effort: $starterEffort,
+                AssistantHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: starterLauncherBinding,
+                              launcherModel: starterModelBinding, mode: $starterMode,
+                              effort: effortBinding(in: nil),
+                              onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
                               resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
                     Task { await start(text, images) }
                 }
@@ -396,6 +424,7 @@ struct AssistantView: View {
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories }
+        // The progress summary the hub pins is no longer drawn here (#25535): the capsule row's Summary entry opens it.
         .environment(\.assistantTopExtra, currentSpace == nil ? 0 : categoriesHeight)
         #if os(iOS)
         // A message pressed in the conversation, over the bar too: the whole page dims (#3188).
@@ -426,6 +455,10 @@ struct AssistantView: View {
                 guard let key else { return }
                 TasksStore.shared.fullAgent = nil
                 navPath.wrappedValue.append(key)
+                if !leaving {
+                    foldNav?.recordAssistantAgent(key: key, manager: nil, depth: navPath.wrappedValue.count,
+                                                  tree: builtTree, shown: shownTree)
+                }
             }
             // A task's detail asked for (a "Sent to" line, a card's task, a dispatch link): in the Sidebar layout's page a
             // value on its path, so it belongs to the root it was opened on (#13156). Pushed by view from the conversation
@@ -449,6 +482,15 @@ struct AssistantView: View {
                 handledRequest = serial
                 show(request?.page)
             }
+            // A space's own place (Health's, #24916) handed its first message over: the start, the message coming and
+            // a failure all belong here. Each ask once, as the requests above.
+            .onChange(of: shell?.spaceStart?.serial) { _, serial in
+                guard let serial, serial > handledSpaceStart, let ask = shell?.spaceStart?.ask else { return }
+                handledSpaceStart = serial
+                if let again = ask.resending { resend(again) } else { Task { await start(ask.text, ask.images, space: ask.space) } }
+            }
+            // A space's place holds its composer while a start runs, as this page holds its own.
+            .onChange(of: pending != nil, initial: true) { _, running in shell?.starting = running }
             .onChange(of: atRoot, initial: true) { _, root in
                 shell?.chatAtRoot = root
                 // Back out of a place by the user: it starts at its root next time.
@@ -479,7 +521,10 @@ struct AssistantView: View {
     private var routedNavigationChanges: AnyView {
         return AnyView(AnyView(routedRequestChanges)
             .onChange(of: model.hub?.group) { old, new in
-                if old != new { model.forgetMainClear() }
+                if old != new {
+                    starterEffort = nil
+                    model.forgetMainClear()
+                }
                 // A pushed inbox and its items belong to the old hub. Initial pairing (nil → a group) and reconnects stay.
                 if AssistantCurrentNavigation.clearsPushedPages(oldHub: old, newHub: new) { forgetPlaces() }
             }
@@ -494,6 +539,7 @@ struct AssistantView: View {
             .onChange(of: model.assistantManagerID) {
                 starterLauncher = nil // a launcher of the assistant shown before
                 starterModel = nil
+                starterEffort = nil
                 model.forgetMainClear() // the empty page belongs to the manager that was cleared
                 // A first message still spinning up is the other assistant's: its conversation is listed there when it
                 // starts (`start`), and this page shows the one switched to.
@@ -503,7 +549,14 @@ struct AssistantView: View {
             .onChange(of: model.assistantReveal) { leavePlace(); activeDrawer.close() }
             // Another assistant is current: a pushed page (the profile, scheduled tasks, memory…) read the one before and
             // would write to this one, so it closes.
-            .onChange(of: model.assistantSwitches) { forgetPlaces() })
+            .onChange(of: model.assistantSwitches) { forgetPlaces() }
+            .onChange(of: activeFoldPlace) { _, page in
+                if !leaving { foldNav?.recordPlace(page, tree: builtTree, shown: shownTree) }
+            }
+            .onChange(of: navPath.wrappedValue.count) { _, depth in
+                if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
+            }
+            .onAppear { restoreFoldNavigationIfNeeded() })
     }
 
     private var routedDebugChanges: AnyView {
@@ -564,6 +617,7 @@ struct AssistantView: View {
                 // `-openShellPage inbox|machines|routines|knowledge|profile` (the new shell): that page pushed.
                 let atRoot = (navPath.wrappedValue.count, showRecordings)
                 switch UserDefaults.standard.string(forKey: "openShellPage") {
+                case "overview": show(.overview)
                 case "inbox": show(.inbox)
                 case "todos": show(.todos)
                 case "machines": show(.machines)
@@ -572,6 +626,8 @@ struct AssistantView: View {
                 case "profile": show(.profile)
                 case "health": backToRoot(); showHealth = healthShellPage != nil // the page itself, for its screenshots
                 case "recordings": show(.recordings)
+                // the former Notifications page: the Inbox's History tab (#22964)
+                case "notifications": model.inboxHistory = InboxHistoryRequest(focus: nil); show(.inbox)
                 default: break
                 }
                 // A conversation picked after the push (a launch with `-openChatsFresh` reads it from the hub, late on a
@@ -647,6 +703,77 @@ struct AssistantView: View {
             ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
             #endif
             navPath.wrappedValue.append(route)
+            if !leaving {
+                foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: navPath.wrappedValue.count,
+                                              tree: builtTree, shown: shownTree)
+            }
+        }
+    }
+
+    /// True while this Assistant view belongs to a departing tree after a fold/unfold swap (#2836, #22225).
+    private var leaving: Bool {
+        guard let builtTree, let shown = shownTree?.tree else { return false }
+        return shown !== builtTree
+    }
+
+    /// The Place currently open in this Assistant tree, carried across `ShellView` <-> `SidebarRoot` swaps (#22225).
+    private var activeFoldPlace: ShellPage? {
+        #if os(iOS)
+        if embedded, let unified { return unified.shownPlace }
+        #endif
+        if showHealth { return .health }
+        if let openedSpace {
+            switch openedSpace {
+            case .home(let slug): return .space(slug)
+            case .new: return .newSpace
+            }
+        }
+        if let current = places.current { return current }
+        if showTodos { return .todos }
+        if showRoutines { return .routines }
+        if showKnowledge { return .knowledge }
+        if showRecordings { return .recordings }
+        if let ext = openedExtension { return .extensionPage(ext) }
+        return nil
+    }
+
+    /// Restores the active Place and/or Assistant-pushed Agent chat carried over from a previous tree after a fold/unfold
+    /// swap (`ShellView` <-> `SidebarRoot`), deferred one runloop turn so the departing tree finishes tearing down (#22225).
+    private func restoreFoldNavigationIfNeeded() {
+        guard !restoredFoldNav, let foldNav else { return }
+        restoredFoldNav = true
+        DispatchQueue.main.async {
+            guard !leaving else { return }
+            #if DEBUG
+            let defaults = UserDefaults.standard
+            if defaults.string(forKey: "openAssistantPage") != nil || defaults.string(forKey: "openShellPage") != nil {
+                foldNav.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                return
+            }
+            #endif
+            if embedded, model.selectedTab == .chats {
+                foldNav.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                return
+            }
+            guard request == nil, model.openChat == nil, model.openPersonalAgent == nil else {
+                foldNav.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                return
+            }
+            guard let restore = foldNav.consumeAssistantRestore(tree: builtTree, shown: shownTree) else { return }
+            guard atRoot, activeFoldPlace == nil, navPath.wrappedValue.isEmpty else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                if let place = restore.place, embedded || place != .messages {
+                    show(place)
+                }
+                if let agent = restore.agent {
+                    navPath.wrappedValue.append(InboxChatRoute(key: agent.key, manager: agent.manager))
+                    foldNav.recordAssistantAgent(key: agent.key, manager: agent.manager,
+                                                 depth: navPath.wrappedValue.count,
+                                                 tree: builtTree, shown: shownTree)
+                }
+            }
         }
     }
 
@@ -662,6 +789,13 @@ struct AssistantView: View {
         // A To-dos place the sidebar picked (#10465): To-dos opens on it at its root, what it kept being the place
         // before's. Its own row is All To-dos where To-dos is the place in front.
         let fresh = page == .todos && TodoWorkspace.shared.opening(inFront: todosInFront)
+        // The Tab Bar layout keeps Health inside More, where its card opens it (#24916, `HealthPlacePage`): a route to
+        // it from anywhere else (the drawer in the other layouts, `-openShellPage health`, a deep link) lands there too.
+        if let shell, shell.tabBar, page == .health, healthShellPage != nil {
+            shell.openInMore(.health)
+            if shell.drawer.isOut { shell.drawer.close() }
+            return
+        }
         #if os(iOS)
         if embedded, let unified { return showRoot(page, in: unified, fresh: fresh) }
         #endif
@@ -682,6 +816,7 @@ struct AssistantView: View {
             }
             switch page {
             case .newConversation: newConversation()
+            case .overview: navPath.wrappedValue.append(ShellRoute.overview)
             case .profile: if placesByValue { navPath.wrappedValue.append(ShellRoute.profile) } else { navPath.wrappedValue.append(AssistantProfileRootRoute()) }
             case .routines: if placesByValue { navPath.wrappedValue.append(ShellRoute.routines) } else { showRoutines = true }
             case .knowledge: if placesByValue { navPath.wrappedValue.append(ShellRoute.knowledge) } else { showKnowledge = true }
@@ -691,11 +826,13 @@ struct AssistantView: View {
             case .inbox: navPath.wrappedValue.append(ShellRoute.inbox)
             case .todos: navPath.wrappedValue.append(ShellRoute.todos)
             case .machines: navPath.wrappedValue.append(ShellRoute.machines)
+            case .terminal: navPath.wrappedValue.append(ShellRoute.terminal)
             case .extensionPage(let r): navPath.wrappedValue.append(ShellRoute.extensionPage(r))
             case .health: enterHealth()
             case .space(let slug): enterSpace(slug)
             case .newSpace: present(.newSpace)
             case .recordings: if placesByValue { navPath.wrappedValue.append(ShellRoute.recordings) } else { showRecordings = true }
+            case .publishedPages: navPath.wrappedValue.append(ShellRoute.publishedPages)
             case .conversation: break // back at the conversation (`backToRoot`), the place's path kept (`ShellPlaces`)
             case .messages: navPath.wrappedValue.append(SidebarRoute.messages)
             }
@@ -799,6 +936,7 @@ struct AssistantView: View {
     /// Another assistant or hub: the pages pushed, and every place's or root's kept path, were the one before's.
     private func forgetPlaces() {
         places.forget()
+        if !leaving { foldNav?.clearAll() }
         #if os(iOS)
         if embedded, let unified { unified.forget(path: navPath, keepingAsked: true) }
         #endif
@@ -808,6 +946,7 @@ struct AssistantView: View {
     /// Leaves the place in front for the conversation, keeping its path (`ShellPlaces`). The Sidebar layout: back at the
     /// conversation root, another conversation's starting at its root (#8359).
     private func leavePlace() {
+        if !leaving { foldNav?.clearAssistant(tree: builtTree, shown: shownTree) }
         #if os(iOS)
         if embedded, let unified {
             unified.select(.conversation, path: navPath, contentChanged: unified.atRoot)
@@ -872,7 +1011,7 @@ struct AssistantView: View {
         if let page = healthShellPage {
             let failed = spaceFailure(Session.healthSpace)
             page.page(PersonaHostApp.ShellContext(disabled: pending != nil || failed != nil, launcher: healthLauncherPick,
-                                                  launcherModel: healthModelPick, mode: $starterMode, effort: $starterEffort,
+                                                  launcherModel: healthModelPick, mode: $starterMode, effort: effortBinding(in: Session.healthSpace),
                                                   send: { text, images in Task { await start(text, images, space: Session.healthSpace) } },
                                                   failed: failed,
                                                   resend: { resend(spaceFailure(Session.healthSpace)) },
@@ -897,8 +1036,8 @@ struct AssistantView: View {
     /// The top bar's New: in a health conversation Health's new conversation page, whose list has the space's past ones
     /// (#4329); in a domain space's, that space's home (#13500); elsewhere the assistant's.
     private var newFromTopBar: () -> Void {
-        if let slug = currentSpace { return { backToRoot(); present(.space(slug)) } }
-        if currentIsHealth, healthShellPage != nil { return { backToRoot(); present(.health) } }
+        if let slug = currentSpace { return { starterEffort = nil; backToRoot(); present(.space(slug)) } }
+        if currentIsHealth, healthShellPage != nil { return { starterEffort = nil; backToRoot(); present(.health) } }
         return newConversation
     }
 
@@ -924,7 +1063,7 @@ struct AssistantView: View {
         case .home(let slug):
             let failed = spaceFailure(slug)
             SpaceHomeView(slug: slug, disabled: pending != nil || failed != nil, launcher: healthLauncherPick, launcherModel: healthModelPick,
-                          mode: $starterMode, effort: $starterEffort,
+                          mode: $starterMode, effort: effortBinding(in: slug),
                           failed: failed, resend: { resend(spaceFailure(slug)) }, delete: { deleteFailed(spaceFailure(slug)) },
                           send: { text, images in Task { await start(text, images, space: slug) } },
                           leave: { leavePlace() })
@@ -1003,6 +1142,7 @@ struct AssistantView: View {
         // when New chat is tapped from that page (nothing is open) (#5100).
         model.forgetMainClearForNewChat(from: current)
         withAnimation(Theme.Motion.standard) {
+            starterEffort = nil
             model.assistantCurrent = nil
             pending = nil
         }
@@ -1043,10 +1183,10 @@ struct AssistantView: View {
     /// held by it had nothing on the space's page saying why.
     private func spaceFailure(_ space: String) -> FailedStart.Message? { failedStart.own(space: space) }
 
-    /// Health's launcher pick: home's with one manager. A space's home shares it on purpose (#13500): every space runs
-    /// on the default manager as Health does, with Health's launcher setting as the fallback, so one pick serves them.
-    private var healthLauncherPick: Binding<String?> { model.managerRoster?.isMulti == true ? $healthLauncher : $starterLauncher }
-    private var healthModelPick: Binding<String?> { model.managerRoster?.isMulti == true ? $healthModel : $starterModel }
+    /// Health's launcher pick, and a space home's (`AssistantStarterPicks.healthLauncher`): Health's launcher setting
+    /// is the fallback behind it (`startChoice`).
+    private var healthLauncherPick: Binding<String?> { picks.healthLauncherBinding(multi: model.managerRoster?.isMulti == true) }
+    private var healthModelPick: Binding<String?> { picks.healthModelBinding(multi: model.managerRoster?.isMulti == true) }
 
     /// Resend on a failed first message (the one this page shows, `shownFailure`, or a space page's own): the op id a
     /// chat's Resend would choose (`FailedStart.resendOp`), then the start.
@@ -1062,24 +1202,41 @@ struct AssistantView: View {
         Task {
             let op = await FailedStart.resendOp(m, api: api, receipts: receipts)
             guard m.space != nil || model.showsPage(of: api) else { return } // another manager's page by now
-            await start(m.text, m.images, space: m.space, op: op)
+            await start(m.text, m.images, space: m.space, op: op, resending: m)
         }
     }
 
-    private func deleteFailed(_ m: FailedStart.Message?) {
-        model.readiness.failure = nil
-        guard let m else { return }
-        withAnimation(Theme.Motion.standard) { failedStart.clear { $0 == m } }
-        // As a chat's Delete (#4626): Undo puts it back on its page.
-        model.toast = .messageDeleted { [failedStart] in
-            withAnimation(Theme.Motion.standard) { failedStart.fail(m) }
+    /// As a chat's Delete (#4626): Undo puts it back on its page. Shared with a space's own place, which draws one too
+    /// (`deleteFailedStart`).
+    private func deleteFailed(_ m: FailedStart.Message?) { deleteFailedStart(m, in: model, store: failedStart) }
+
+    private func effortBinding(in space: String?) -> Binding<String> { picks.effortBinding(in: space) }
+
+    private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
+        let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
+                                                  model: space == nil ? starterModel : healthModelPick.wrappedValue)
+        var effort = includeEffort ? effortBinding(in: space).wrappedValue : ""
+        if !effort.isEmpty {
+            let machine = model.hubRef(space != nil ? model.healthMachineID : model.assistantConfig?.machineID ?? model.hubMachineID)
+            let fallback = space != nil ? model.healthLauncherSetting : model.starterLauncherSetting
+            let manager = space != nil ? nil : api.currentAssistantSettings().managerID
+            let source = AssistantStarterModels.source(machine, launcher: pick.launcher, model: pick.model, fallback: fallback,
+                                                       manager: manager, revision: model.assistantLauncherRequestRevision)
+            effort = model.assistantStarterCache.retained(effort, source: source)
         }
+        return .init(launcher: pick.launcher, model: pick.model, effort: effort.isEmpty ? nil : effort,
+                     permissionMode: starterMode.isEmpty ? nil : starterMode, main: main)
     }
 
     /// `space`: the space the conversation opens in (Health passes "health"; it never becomes the main conversation).
     /// `op`: its op id (`AssistantStart`); Resend passes the one it chose.
-    private func start(_ text: String, _ images: [ImagePayload], space: String? = nil, op: UUID = UUID()) async {
+    private func start(_ text: String, _ images: [ImagePayload], space: String? = nil, op: UUID = UUID(),
+                       resending: FailedStart.Message? = nil) async {
         guard let api = model.api else { return }
+        let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
+        var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
+        if resending == nil { starterEffort = nil }
+        if resending?.op != op { choice.main = makesMain }
         model.readiness.failure = nil
         // From Health: back to the root, which shows the message coming as for any new conversation.
         if space != nil {
@@ -1095,28 +1252,12 @@ struct AssistantView: View {
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
         let newChat = model.assistantNewChat
         do {
-            // The first one becomes the main conversation; with the settings not read yet, whether there is one is unknown.
-            let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
-            // Nothing picked names neither, so the hub keeps no pick over Main chat's default (#11472).
-            let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
-                                                      model: space == nil ? starterModel : healthModelPick.wrappedValue)
-            // Suggestions and Resend share the cached check. Discovery never delays sending or clears an unknown choice.
-            if !starterEffort.isEmpty {
-                // Every space is the default manager's, Health's included (#13500).
-                let machine = model.hubRef(space != nil ? model.healthMachineID : model.assistantConfig?.machineID ?? model.hubMachineID)
-                let fallback = space != nil ? model.healthLauncherSetting : model.starterLauncherSetting
-                let manager = space != nil ? nil : api.currentAssistantSettings().managerID
-                let source = AssistantStarterModels.source(machine, launcher: pick.launcher, model: pick.model, fallback: fallback,
-                                                           manager: manager, revision: model.assistantLauncherRequestRevision)
-                starterEffort = model.assistantStarterCache.retained(starterEffort, source: source)
+            let s = try await AssistantStart.run(receipts: model.hubFeatures.contains(AssistantStart.feature), op: op) { [choice] op in
+                try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
+                                                permissionMode: choice.permissionMode, effort: choice.effort,
+                                                main: choice.main, space: space, opID: op)
             }
-            let s = try await AssistantStart.run(receipts: model.hubFeatures.contains(AssistantStart.feature), op: op) { op in
-                try await api.startConversation(prompt: text, images: images, launcher: pick.launcher, model: pick.model,
-                                                permissionMode: starterMode.isEmpty ? nil : starterMode,
-                                                effort: starterEffort.isEmpty ? nil : starterEffort,
-                                                main: makesMain, space: space, opID: op)
-            }
-            if makesMain { Task { await model.refreshAssistant() } }
+            if choice.main { Task { await model.refreshAssistant() } }
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: true,
                                                   space: space, showsPage: model.showsPage(of: api))
@@ -1147,7 +1288,7 @@ struct AssistantView: View {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
                                                          mayHaveStarted: FailedStart.mayHaveStarted(error),
                                                          reason: why.reason, refusal: why.refusal, at: .now,
-                                                         manager: space == nil ? api.shownManager : nil))
+                                                         manager: space == nil ? api.shownManager : nil, choice: choice))
                 }
             }
             if decision.failure == .show, coded != nil { model.readinessChanged() }
@@ -1221,6 +1362,7 @@ struct AssistantHome: View {
     @Binding var launcherModel: String?
     @Binding var mode: String
     @Binding var effort: String
+    var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
     var send: (String, [ImagePayload]) -> Void
@@ -1258,7 +1400,7 @@ struct AssistantHome: View {
                     .accessibilityIdentifier("main-cleared")
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                    AssistantWelcome(send: sendChecked, openHelp: { route = .help($0, machine: nil) })
+                    AssistantWelcome(send: sendChecked, openHelp: { route = .help($0, machine: nil) }, onTokenUsage: onTokenUsage)
                 }
                 .padding(.horizontal, Theme.Space.xl)
                 .padding(.bottom, Theme.Space.xl)
@@ -1353,12 +1495,17 @@ struct AssistantWelcome: View {
     var send: (String, [ImagePayload]) -> Void
     /// Opens local help for a readiness example question that is `local` (never sent to the model).
     var openHelp: ((String) -> Void)? = nil
+    /// Opens Resources scrolled to the Token Usage section (#21802), pushed by value on the host stack.
+    var onTokenUsage: (() -> Void)? = nil
     /// The cards' rows at most (the shell: two, the page ends at their bottom, with no third row peeking out under the
     /// fade over Needs You, #5648); every suggestion when nil.
     var cardRows: Int? = nil
     /// The token calendar's days (#9506) and its page.
     @State private var usage = TokenUsageModel()
     @State private var showUsage = false
+    #if DEBUG
+    @State private var openedTokenUsageForShot = false
+    #endif
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     /// A thing to ask: sent as `prompt`, or (`local`) opening help on this device; `needs`: the phone data it reads.
@@ -1430,9 +1577,14 @@ struct AssistantWelcome: View {
         .tabActiveTask(id: sizeClass == .regular) {
             await usage.loadDays(sizeClass == .regular ? TokenUsageModel.yearDays : TokenUsageModel.phoneDays)
         }
-        .navigationDestination(isPresented: $showUsage) { TokenUsagePage() }
+        .navigationDestination(isPresented: $showUsage) { MachinesView(initialSection: .tokens) }
         #if DEBUG
-        .onAppear { if UserDefaults.standard.bool(forKey: "openTokenUsage") { showUsage = true } } // screenshots
+        .onAppear {
+            if !openedTokenUsageForShot, UserDefaults.standard.bool(forKey: "openTokenUsage") {
+                openedTokenUsageForShot = true
+                if let onTokenUsage { onTokenUsage() } else { showUsage = true }
+            }
+        } // screenshots
         #endif
     }
 
@@ -1503,7 +1655,9 @@ struct AssistantWelcome: View {
             // Tokens a day (#9506), where the computers' chips were: labels that did nothing (the connection is in the
             // title). Only once the hub has history with usage in it: an older hub, or one with no computers, shows none.
             if usage.hasUsage, let days = usage.days {
-                TokenCalendarCard(days: days) { showUsage = true }
+                TokenCalendarCard(days: days) {
+                    if let onTokenUsage { onTokenUsage() } else { showUsage = true }
+                }
             }
         }
     }
@@ -1815,7 +1969,6 @@ struct StarterComposer: View {
         VStack(spacing: Theme.Space.s) {
             if !files.items.isEmpty { FileAttachmentsBar(files: files) }
             if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
-            PasteImageChip(focused: focused) { add($0) }
             if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
             if let token = mentionToken {
                 ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource) { ref in
@@ -1836,7 +1989,8 @@ struct StarterComposer: View {
                                  modesTitle: StarterModesMenu.title(modes: shell, launchers: starterModels.launchers, mainDefault: starterModels.mainDefault, model: model),
                                  quotes: quotesBinding, gate: gate, openAttach: attachOpener,
                                  dictationRequest: uploadDest == nil && space == nil ? model.dictationRequest : nil,
-                                 takeDictation: { request in model.takeDictationRequest(request, uploadDest: uploadDest) }, send: submit) {
+                                 takeDictation: { request in model.takeDictationRequest(request, uploadDest: uploadDest) },
+                                 pasteImage: { add($0) }, send: submit) {
                     #if os(iOS)
                     // As a conversation's + (#3225): the iPhone's touch and hold, the iPad's tap with Photos and Files first.
                     if attachOpener == nil {
@@ -1864,7 +2018,7 @@ struct StarterComposer: View {
                 }
             } else {
                 ComposerRow(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused, canSend: canSend,
-                            send: submit, gate: gate) {
+                            send: submit, gate: gate, pasteImage: { add($0) }) {
                     attachments
                 }
             }
@@ -1876,6 +2030,7 @@ struct StarterComposer: View {
         }
         #if os(iOS)
         .modifier(attachHost)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
         // The Photos library warmed off the main thread, as a conversation's composer does (#4250).
         .task { if attachOpener != nil { AttachLibrary.prewarm() } }
         .modifier(ComposerCaptureSheets(camera: $showCamera, module: $moduleSheet, scan: $showScan, pages: { addScan($0) }) { add($0) })
@@ -1995,7 +2150,6 @@ struct BeautifulStarterComposer: View {
             if currentLauncher == nil { StarterLauncherStatus() }
             if !files.items.isEmpty { FileAttachmentsBar(files: files) }
             if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
-            PasteImageChip(focused: focused) { add($0) }
             if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
             PromptComposer(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused,
                            hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty, disabled: disabled,
@@ -2027,6 +2181,7 @@ struct BeautifulStarterComposer: View {
                            quotes: quotesBinding,
                            dictationRequest: uploadDest == nil && space == nil ? model.dictationRequest : nil,
                            takeDictation: { request in model.takeDictationRequest(request, uploadDest: uploadDest) },
+                           pasteImage: { add($0) },
                            send: {
                                let typed = text
                                let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2062,6 +2217,9 @@ struct BeautifulStarterComposer: View {
             // The assistant runs on its machine (the hub's unless set otherwise): files go to that one's temp directory.
             upload(urls)
         }
+        #if os(iOS)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
+        #endif
         .onChange(of: picks) { _, items in
             Task {
                 guard !items.isEmpty else { return }
@@ -2079,6 +2237,23 @@ struct BeautifulStarterComposer: View {
         }
     }
 }
+
+#if os(iOS)
+private extension View {
+    /// A widget may open the app before the field can become first responder. Keep the request through a tree swap.
+    func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: FocusState<Bool>.Binding) -> some View {
+        tabActiveTask(id: request) {
+            guard let request, model.assistantCurrent == nil, model.starterComposerFocus == request else { return }
+            for _ in 0..<10 {
+                focused.wrappedValue = true
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                if focused.wrappedValue { break }
+            }
+            if model.starterComposerFocus == request { model.starterComposerFocus = nil }
+        }
+    }
+}
+#endif
 
 /// Tool activity in the assistant: one quiet line ("Tools 4 · Run 3 · Read 1"), expandable to the steps.
 struct AssistantToolsRow: View {
@@ -2507,6 +2682,9 @@ private struct ClassicDestinations: ViewModifier {
                 .navigationDestination(for: AssistantProfileRootRoute.self) { _ in AssistantProfileView() }
                 .navigationDestination(for: AssistantProfileRoute.self) { $0.destination }
                 .navigationDestination(for: TodoDetailRoute.self) { r in TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) }) }
+                .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section) }
+                .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref) }
+                .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r) }
                 .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key) }
         } else {
             content

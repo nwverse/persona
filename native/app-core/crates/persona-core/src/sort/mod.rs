@@ -214,6 +214,9 @@ pub struct Settings {
     /// Include matches for each quick-filter button, independently of the active button and kept selection.
     #[serde(default)]
     pub include_filter_counts: bool,
+    /// Scoped child ID to displayed parent ID for clients that nest matching sessions.
+    #[serde(default)]
+    pub filter_families: StdHashMap<String, String>,
     /// Paged spaces whose hub totals may not have arrived yet. Missing totals are zero, not local-window counts.
     #[serde(default)]
     pub bounded_spaces: BTreeSet<String>,
@@ -269,7 +272,7 @@ pub enum Grouping {
     Machine,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize)]
 pub enum Quick {
     #[serde(rename = "all")]
     All,
@@ -1036,6 +1039,9 @@ fn project_impl(input: &Input, oldest_first: bool) -> Projection {
         (!input.settings.kept.is_empty()).then(|| input.settings.kept.iter().map(String::as_str).collect());
     let mut counts = Counts::default();
     let mut filter_totals = Counts::default();
+    // A family (a main chat and its side chats) counts once per filter, however many of its members match.
+    let families = &input.settings.filter_families;
+    let mut family_seen: HashSet<(&str, u8)> = HashSet::new();
     let mut filtered: Vec<&Row> = Vec::with_capacity(base.len());
     for row in &base {
         let cs = row.counted_state();
@@ -1065,11 +1071,15 @@ fn project_impl(input: &Input, oldest_first: bool) -> Projection {
             counts.background_waiting += usize::from(bg_match);
         }
         if want_filter_counts {
-            filter_totals.needs_you += usize::from(needs_match);
-            filter_totals.unread += usize::from(unread_match);
-            filter_totals.working += usize::from(working_match);
-            filter_totals.background_waiting += usize::from(bg_match);
-            filter_totals.agent_introduced_unread += usize::from(agent_unread);
+            let owner = families.get(&row.id).map_or(row.id.as_str(), String::as_str);
+            let mut once = |filter: u8, matched: bool| {
+                usize::from(matched && (families.is_empty() || family_seen.insert((owner, filter))))
+            };
+            filter_totals.needs_you += once(0, needs_match);
+            filter_totals.unread += once(1, unread_match);
+            filter_totals.working += once(2, working_match);
+            filter_totals.background_waiting += once(3, bg_match);
+            filter_totals.agent_introduced_unread += once(4, agent_unread);
         }
         let matched = match quick {
             Quick::All => true,

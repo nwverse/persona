@@ -873,6 +873,7 @@ func (s *Service) lineageStep(id string) (LineageStep, bool) {
 func (s *Service) withBrief(t Todo) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.taskLineage(t.ID)
 	}
 	return t
@@ -882,6 +883,7 @@ func (s *Service) withBrief(t Todo) Todo {
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.lineageOf(t.ID, links.on[links.of[t.ID]])
 	}
 	return t
@@ -1059,6 +1061,7 @@ func (s *Service) linkTaskBrief(ctx context.Context, id, todoID, continues, reas
 	b.mu.Lock()
 	if _, linked := b.links[todoID]; !linked {
 		b.links[todoID] = l
+		s.trevision.changed()
 	}
 	b.mu.Unlock()
 	return nil
@@ -1099,7 +1102,10 @@ func (s *Service) unlinkTaskBrief(ctx context.Context, todoID, eventID string) e
 		}
 	}
 	b.mu.Lock()
-	delete(b.links, todoID)
+	if _, linked := b.links[todoID]; linked {
+		delete(b.links, todoID)
+		s.trevision.changed()
+	}
 	b.mu.Unlock()
 	return nil
 }
@@ -1148,6 +1154,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	if err != nil {
 		tb.st = before
 		tb.revision++
+		s.trevision.changed()
 	}
 	if tb.pending == 0 && b.cond != nil {
 		b.cond.Broadcast()
@@ -1282,6 +1289,11 @@ func (s *Service) callerOrigin(ctx context.Context, conversation string) briefRe
 	c, ok := ctx.Value(toolCallerKey{}).(toolCaller)
 	if !ok || c.conversation != conversation {
 		return briefRecord{StartedBy: briefByHub, Conversation: conversation}
+	}
+	if aside, ok := ctx.Value(asideCallerKey{}).(asideCallerRef); ok && aside.source == conversation {
+		rec := s.briefOrigin(ctx, c.machine, aside.session)
+		rec.Conversation = conversation
+		return rec
 	}
 	return s.briefOrigin(ctx, c.machine, conversation)
 }

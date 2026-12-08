@@ -93,6 +93,25 @@ func (b *runtimeRegistry) transcriptOf(id string) string {
 	return h.transcripts[id]
 }
 
+// runsTranscript is h's session whose conversation is Claude session t, as h lists it: ok is false when none of its
+// rows names t. Of two that do, the one used last.
+func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
+	if t == "" {
+		return proto.Session{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, named := range h.transcripts {
+		if named != t {
+			continue
+		}
+		if row, listed := h.rowLocked(id); listed && (!ok || row.UpdatedAt.After(s.UpdatedAt)) {
+			s, ok = row, true
+		}
+	}
+	return s, ok
+}
+
 // runtimeTranscript is the transcript the node serves session id's content from: its runtime names one and this
 // machine has it. A subagent ("<session>@<agent>") goes with its session.
 func (n *Node) runtimeTranscript(id string) string {
@@ -241,7 +260,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if u := lastUsed(m, st); u.After(s.UpdatedAt) {
 		s.UpdatedAt = u.UTC()
 	}
-	s.Activity, s.ActivityAt = m.activityOf()
+	m.putActivity(s)
 	s.WokeByTask = m.wake
 	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 		s.Queued = m.queue

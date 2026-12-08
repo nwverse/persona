@@ -48,14 +48,15 @@ func TestOpenUsesLedgerInSecondSearchPathSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	var split, renumbered, reapplied, duplicate bool
+	var split, renumbered, reapplied, duplicate, shadowTable bool
 	err = d.QueryRow(ctx, `SELECT to_regclass('public.schema_migrations_version_part') IS NOT NULL,
 		EXISTS (SELECT FROM public.schema_migrations WHERE version = 505 AND name = '0505_client_password.sql'),
 		EXISTS (SELECT FROM public.schema_migrations WHERE version = 31 AND name = '0031_device_tokens.sql' AND part = 'hub'),
-		to_regclass('app.schema_migrations') IS NOT NULL`).Scan(&split, &renumbered, &reapplied, &duplicate)
-	if err != nil || !split || !renumbered || !reapplied || duplicate {
-		t.Fatalf("public ledger split=%t renumbered=%t reapplied=%t, duplicate in app=%t, error=%v",
-			split, renumbered, reapplied, duplicate, err)
+		to_regclass('app.schema_migrations') IS NOT NULL,
+		to_regclass('app.device_tokens') IS NOT NULL`).Scan(&split, &renumbered, &reapplied, &duplicate, &shadowTable)
+	if err != nil || !split || !renumbered || !reapplied || duplicate || shadowTable {
+		t.Fatalf("public ledger split=%t renumbered=%t reapplied=%t, duplicate ledger=%t, shadow table=%t, error=%v",
+			split, renumbered, reapplied, duplicate, shadowTable, err)
 	}
 	// A controlled transform can use a transaction-local path without changing where its receipt is written.
 	unit := ControlledMigration{
@@ -260,6 +261,9 @@ func TestClassifyMigrationLedger(t *testing.T) {
 			{CurrentCompatibility(hub), "fresh", 1, 0, true, true, nil},
 			{CompatibilityPolicy{Track: hub, Read: GenerationRange{2, 2}, Write: GenerationRange{2, 2}}, "fresh", 2, 0, true, true, nil},
 		}},
+		{"nonempty without migration history", MigrationLedger{records: schemaRecords{}, hasRelations: true}, []migrationLedgerCheck{
+			{CurrentCompatibility(hub), "untracked", 1, 0, false, false, nil},
+		}},
 		{"NULL at and after the split", MigrationLedger{records: schemaRecords{
 			419: {{name: "0419_managers.sql"}},
 			421: {{name: "0421_machine_usage.sql"}},
@@ -311,6 +315,21 @@ func TestClassifyMigrationLedger(t *testing.T) {
 			tc.ledger.normalizeRenumbered()
 			for _, want := range tc.checks {
 				assertLedgerCompatibility(t, tc.ledger, want)
+				p := want.policy
+				p.Read, p.Write = GenerationRange{2, 2}, GenerationRange{2, 2}
+				live, err := tc.ledger.ClassifyAt(p, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fromSnapshot, err := tc.ledger.CompatibilitySnapshot(p.Track).ClassifyAt(p, 2)
+				if err != nil || fromSnapshot.Status != live.Status || fromSnapshot.Writable != live.Writable ||
+					fromSnapshot.Readable != live.Readable || fromSnapshot.LatestMigration != live.LatestMigration ||
+					fromSnapshot.Generation != live.Generation || !slices.Equal(fromSnapshot.MissingMigrations, live.MissingMigrations) {
+					t.Fatalf("candidate projection %+v, %v differs from the live projection %+v", fromSnapshot, err, live)
+				}
+				if want.status == "untracked" && live.Writable {
+					t.Fatal("a projected receipt hid the absence of migration history")
+				}
 			}
 		})
 	}

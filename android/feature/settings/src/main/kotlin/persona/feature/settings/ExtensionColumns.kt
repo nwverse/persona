@@ -99,9 +99,9 @@ internal object ExtensionColumns {
     /** The section has a head beyond its plain title: an icon or a link. */
     fun head(section: ExtensionViewSection): Boolean = !section.icon.isNullOrBlank() || hasLink(section)
 
-    /** A link that can be pressed: words and an action (or a page it pushes). */
+    /** A link that can be pressed: words and an action (or a page it pushes or opens). */
     fun hasLink(section: ExtensionViewSection): Boolean =
-        section.link?.let { it.title.isNotBlank() && (it.action.id.isNotEmpty() || it.action.push != null) } == true
+        section.link?.let { it.title.isNotBlank() && it.action.hasTarget() } == true
 
     /** Its rows go side by side where there is room ([perLine]): a run of them is one block of lines. */
     fun sideBySide(section: ExtensionViewSection): Boolean = (section.columns ?: 1) > 1
@@ -258,7 +258,7 @@ private val SelfPadded = setOf("text", "markdown", "metric", "progress", "chart"
 @Composable
 internal fun ExtensionSectionCard(index: Int, section: ExtensionViewSection, state: ExtensionViewState, handle: ExtensionViewHandle,
                                   sectionHandle: ExtensionViewHandle, stream: Boolean) {
-    val items = if (stream) section.items else section.items.filter(ExtensionViewText::drawable)
+    val items = state.visibleItems(section).filter { stream || ExtensionViewText.drawable(it) }
     CompositionLocalProvider(LocalExtensionCard provides true) {
         Column(Modifier.fillMaxWidth().padding(bottom = Tokens.Space.s), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             SectionCardHead(section, state, sectionHandle, Modifier.padding(start = rowPadding, end = rowPadding, top = Tokens.Space.s), card = true)

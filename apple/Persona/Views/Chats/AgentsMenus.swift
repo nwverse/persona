@@ -43,6 +43,7 @@ struct AgentsListMenu: View {
         /// Not `openMonitor` / `openMachines`: a stored property's name is in the Release binary, and those are DEBUG
         /// launch arguments the release check looks for (TestFlight 50 stopped on one).
         @ObservationIgnored private var onMachines: () -> Void = {}
+        @ObservationIgnored private var onHomeTerminal: () -> Void = {}
         @ObservationIgnored private var onTerminals: () -> Void = {}
         @ObservationIgnored private var onArchived: () -> Void = {}
         private(set) var showingHidden = false
@@ -50,12 +51,13 @@ struct AgentsListMenu: View {
 
         /// `sections`: the fold ids of what the list shows now.
         func update(sections: [String], foldAll: @escaping ([String]) -> Void, unfoldAll: @escaping () -> Void,
-                    onMachines: @escaping () -> Void, onTerminals: @escaping () -> Void = {}, onArchived: @escaping () -> Void = {},
+                    onMachines: @escaping () -> Void, onHomeTerminal: @escaping () -> Void = {}, onTerminals: @escaping () -> Void = {}, onArchived: @escaping () -> Void = {},
                     showingHidden: Bool = false, toggleHidden: @escaping () -> Void = {}) {
             self.sections = sections
             self.foldAll = foldAll
             self.unfoldAll = unfoldAll
             self.onMachines = onMachines
+            self.onHomeTerminal = onHomeTerminal
             self.onTerminals = onTerminals
             self.onArchived = onArchived
             if self.showingHidden != showingHidden { self.showingHidden = showingHidden }
@@ -65,6 +67,7 @@ struct AgentsListMenu: View {
         func collapse() { foldAll(sections) }
         func expand() { unfoldAll() }
         func machinesPage() { onMachines() }
+        func homeTerminalPage() { onHomeTerminal() }
         func terminalsPage() { onTerminals() }
         func archivedPage() { onArchived() }
         func toggleHiddenSessions() { toggleHidden() }
@@ -78,7 +81,15 @@ struct AgentsListMenu: View {
     /// The grouping the list shows: a stored By To-do is By Project on a hub without todos (`DevGrouping.resolved`).
     private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(grouping) }
     private var groupingChoice: Binding<DevGrouping> { Binding(get: { shownGrouping }, set: { grouping = $0 }) }
-    @StoredValue("dev.sort") private var sort: AgentSort = .state
+    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    /// The hub's order where it keeps one, which a choice saves there for every device (#21953); else this device's.
+    private var sortStore: AgentsDisplayStore? { model.isDemo ? nil : model.hub?.agentsDisplay }
+    private var sortChoice: Binding<AgentSort> {
+        Binding(get: { sortStore?.sort ?? storedSort }, set: { next in
+            storedSort = next
+            if let store = sortStore, store.keepsSort { Task { await store.setSort(next) } }
+        })
+    }
     @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
     #if os(iOS)
     /// The rows' style or Compact List (#2530), as Settings › Appearance › Layout sets it.
@@ -121,7 +132,7 @@ struct AgentsListMenu: View {
             if shownGrouping != .state, shownGrouping != .recent, shownGrouping != .app, shownGrouping != .direction {
                 // By Status is sectioned by state, and the rows in a section are by time already; Recently Used is by time
                 // only, as are By App's sections; By Pinned keeps the hub's order.
-                Picker("Sort", selection: $sort) {
+                Picker("Sort", selection: sortChoice) {
                     ForEach(AgentSort.allCases) { o in Label(o.title, systemImage: o.symbol).tag(o) }
                 }
             }
@@ -194,7 +205,13 @@ struct AgentsListMenu: View {
             }
             Section {
                 Button { actions.machinesPage() } label: {
-                    Label("Machines", systemImage: Theme.Icon.machines)
+                    Label(String(localized: "Resources"), systemImage: Theme.Icon.machines)
+                }
+                if model.supportsHomeTerminal {
+                    Button { actions.homeTerminalPage() } label: {
+                        Label("Terminal", systemImage: Theme.Icon.terminal)
+                    }
+                    .accessibilityIdentifier("agents.terminal")
                 }
                 // Every terminal on the computers, plain ones too (#4754): watch, type, close.
                 Button { actions.terminalsPage() } label: {

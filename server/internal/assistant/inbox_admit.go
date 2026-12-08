@@ -37,7 +37,8 @@ type inboxBatch struct {
 	writes     map[string]*inboxWrite
 	// only is non-nil for an exact-message recovery, even when it matched no
 	// items. Global maintenance must not change anything outside this set.
-	only map[string]bool
+	only  map[string]bool
+	recon entityReconCtx
 }
 
 func newInboxBatch() *inboxBatch {
@@ -128,6 +129,7 @@ func (s *Service) admit(ctx context.Context, batch *inboxBatch, todo []*InboxIte
 	var in []*inboxWrite
 	held := map[string]inboxHeld{}
 	behind := false
+	rc := s.entityReconContext(ctx)
 	b.mu.Lock()
 	for i, it := range todo {
 		v := verdicts[i]
@@ -171,9 +173,20 @@ func (s *Service) admit(ctx context.Context, batch *inboxBatch, todo []*InboxIte
 		b.settle(w)
 		in = append(in, w)
 	}
+	in = b.reconcileAdmittedExternalEntityStateLocked(in, rc, time.Now())
 	changed := s.recordHeld(batch, held)
 	b.mu.Unlock()
 	failed := s.saveWrites(ctx, in, "its admission")
+	saved := make([]*inboxWrite, 0, len(in))
+	for _, w := range in {
+		if !failed[w.it.ID] {
+			saved = append(saved, w)
+		}
+	}
+	if len(saved) > 0 {
+		// Triage may have used a model, but this evidence projection itself starts no model, Agent turn or supervision signal.
+		s.observeCriterionInboxEvents(ctx, itemsOf(saved))
+	}
 	if changed && len(in) == 0 {
 		s.inboxChanged(ctx, nil) // nothing came in, but the triage status moved (saveInbox tells otherwise)
 	}

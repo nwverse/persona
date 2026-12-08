@@ -6,7 +6,7 @@
 import { Fragment, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NativeMediaContext } from "./native-media";
 import type { Avatar as WireAvatar } from "../../lib/extension-wire";
-import { ago } from "../../lib/format";
+import { When } from "../../ui/When";
 import { ancestors, buildTree, filterEntries, highlightLines, languageOf, statusMark, useHighlighter, type Comment, type Token, type TreeNode } from "../../lib/code-view";
 import { findIn, isGenerated, lineLink, lineTyped, overlay, type Span } from "../../lib/code-review";
 import { composing } from "../../lib/send-history";
@@ -16,9 +16,8 @@ import { useReview } from "./review-context";
 import { initials, rowIcon, toneOf, type UIAction, type UIItem, type UITone } from "../../lib/extension-ui";
 import { imageSrc } from "../../lib/extension-ui-v6";
 import { t } from "../../i18n";
-import { Button, cx, Spinner, toast } from "../../ui/atoms";
+import { Button, cx, Pill, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { Pill } from "../settings/SettingsParts";
 import { ROW_ICON, ViewMarkdown } from "./ViewBody";
 import { nativeIcon } from "../../ui/ExtensionNative";
 import { scopeLocal, useNativeState, type NativeLocal } from "./native-state";
@@ -47,7 +46,9 @@ export function whenDone(sent: void | Promise<boolean>, then: () => void) {
 export const PILL: Record<UITone, "green" | "orange" | "red" | undefined> = { neutral: undefined, positive: "green", caution: "orange", danger: "red" };
 export const MARK: Record<UITone, string> = { neutral: "text-ink-3", positive: "text-green", caution: "text-orange", danger: "text-red" };
 
-export const card = "overflow-hidden rounded-card bg-surface shadow-card";
+// #25169: overflow-clip (not hidden) keeps the rounded card's corner clip without making the card a scroll
+// container, so the title bar's sticky head sticks to the page/chat scroller instead of this card.
+export const card = "overflow-clip rounded-card bg-surface shadow-card";
 export const LH = 20; // a code line's height, px
 
 export function Avatar({ avatar, name, size = 28 }: { avatar?: WireAvatar; name: string; size?: number }) {
@@ -431,64 +432,68 @@ export function CodeView({ item, act, busy, local }: { item: UIItem } & CodeHand
         }
       }}
     >
-      <div className="flex h-10 items-center gap-1 border-b border-line pr-2 pl-3.5">
-        <Icon name="read" size={13} className="mr-1 shrink-0 text-ink-3" />
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink select-text">{item.path || t("extensions-codeviews.file")}</span>
-        <span className="mr-1 hidden shrink-0 text-[11.5px] text-ink-3 tabular-nums sm:inline">{t("extensions-codeviews.lines", { count: lines.length })}</span>
-        {link && (
-          <button type="button" onClick={() => copy(link)} title={t("extensions-review.copy_link")} className={cx(tbtn, "w-auto gap-1 px-1.5 text-[11.5px] whitespace-nowrap text-accent-ink")}>
-            <Icon name="link" size={13} />
-            <span className="hidden sm:inline">{t("extensions-review.copy_link")}</span>
-          </button>
-        )}
-        <button type="button" onClick={() => setTool((x) => (x === "find" ? "" : "find"))} aria-pressed={tool === "find"} aria-label={t("extensions-review.find")} title={`${t("extensions-review.find")} (⌘F)`} className={cx(tbtn, tool === "find" ? "text-accent-ink" : "text-ink-3")}>
-          <Icon name="search" size={13} />
-        </button>
-        <button type="button" onClick={() => setTool((x) => (x === "goto" ? "" : "goto"))} aria-pressed={tool === "goto"} aria-label={t("extensions-review.go_to_line")} title={t("extensions-review.go_to_line")} className={cx(tbtn, tool === "goto" ? "text-accent-ink" : "text-ink-3")}>
-          <Icon name="enter" size={13} />
-        </button>
-        <button type="button" onClick={toggleWrap} aria-pressed={wrap} aria-label={t("extensions-review.wrap")} title={t("extensions-review.wrap")} className={cx(tbtn, wrap ? "text-accent-ink" : "text-ink-3")}>
-          <Icon name="wrap" size={13} />
-        </button>
-        <button type="button" onClick={() => copy(text)} aria-label={t("extensions-codeviews.copy")} title={t("extensions-codeviews.copy")} className={cx(tbtn, "text-ink-3")}>
-          <Icon name="copy" size={13} />
-        </button>
-      </div>
-      {tool && (
-        <div className="flex h-10 items-center gap-2 border-b border-line px-3">
-          <input
-            autoFocus
-            key={tool}
-            type={tool === "goto" ? "number" : "search"}
-            value={q}
-            onChange={(e) => (setQ(e.target.value), setAt(0))}
-            onKeyDown={(e) => {
-              if (composing(e.nativeEvent)) return;
-              if (e.key === "Escape") (setTool(""), setQ(""));
-              if (e.key !== "Enter") return;
-              e.preventDefault();
-              if (tool === "goto") {
-                const n = lineTyped(q, start, last);
-                if (n !== null) (show(n - start), setPick({ start: n, end: n }), (anchor.current = n));
-              } else if (found.length) setAt((a) => (a + (e.shiftKey ? found.length - 1 : 1)) % found.length);
-            }}
-            placeholder={tool === "goto" ? t("extensions-review.line_of", { first: start, last }) : t("extensions-review.find_in_file")}
-            aria-label={tool === "goto" ? t("extensions-review.go_to_line") : t("extensions-review.find_in_file")}
-            className="h-7 min-w-0 flex-1 rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
-          />
-          {tool === "find" && q && (
-            <>
-              <span className="shrink-0 text-[11.5px] text-ink-3 tabular-nums">{found.length ? `${Math.min(at, found.length - 1) + 1} / ${found.length}` : t("extensions-review.none_found")}</span>
-              <button type="button" disabled={!found.length} onClick={() => setAt((a) => (a + found.length - 1) % found.length)} aria-label={t("extensions-review.prev_found")} className={cx(tbtn, "text-ink-3")}>
-                <Icon name="up" size={12} stroke={2.2} />
-              </button>
-              <button type="button" disabled={!found.length} onClick={() => setAt((a) => (a + 1) % found.length)} aria-label={t("extensions-review.next_found")} className={cx(tbtn, "text-ink-3")}>
-                <Icon name="arrowDown" size={12} stroke={2.2} />
-              </button>
-            </>
+      {/* #25169: the file bar (path, Find, Go to line, Wrap, Copy) and the transient Find/Goto row pin together at the
+          top of the scroll area while a long file passes under them, via the shared .code-sticky-head contract. */}
+      <div className="code-sticky-head bg-surface">
+        <div className="flex h-10 items-center gap-1 border-b border-line pr-2 pl-3.5">
+          <Icon name="read" size={13} className="mr-1 shrink-0 text-ink-3" />
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink select-text">{item.path || t("extensions-codeviews.file")}</span>
+          <span className="mr-1 hidden shrink-0 text-[11.5px] text-ink-3 tabular-nums sm:inline">{t("extensions-codeviews.lines", { count: lines.length })}</span>
+          {link && (
+            <button type="button" onClick={() => copy(link)} title={t("extensions-review.copy_link")} className={cx(tbtn, "w-auto gap-1 px-1.5 text-[11.5px] whitespace-nowrap text-accent-ink")}>
+              <Icon name="link" size={13} />
+              <span className="hidden sm:inline">{t("extensions-review.copy_link")}</span>
+            </button>
           )}
+          <button type="button" onClick={() => setTool((x) => (x === "find" ? "" : "find"))} aria-pressed={tool === "find"} aria-label={t("extensions-review.find")} title={`${t("extensions-review.find")} (⌘F)`} className={cx(tbtn, tool === "find" ? "text-accent-ink" : "text-ink-3")}>
+            <Icon name="search" size={13} />
+          </button>
+          <button type="button" onClick={() => setTool((x) => (x === "goto" ? "" : "goto"))} aria-pressed={tool === "goto"} aria-label={t("extensions-review.go_to_line")} title={t("extensions-review.go_to_line")} className={cx(tbtn, tool === "goto" ? "text-accent-ink" : "text-ink-3")}>
+            <Icon name="enter" size={13} />
+          </button>
+          <button type="button" onClick={toggleWrap} aria-pressed={wrap} aria-label={t("extensions-review.wrap")} title={t("extensions-review.wrap")} className={cx(tbtn, wrap ? "text-accent-ink" : "text-ink-3")}>
+            <Icon name="wrap" size={13} />
+          </button>
+          <button type="button" onClick={() => copy(text)} aria-label={t("extensions-codeviews.copy")} title={t("extensions-codeviews.copy")} className={cx(tbtn, "text-ink-3")}>
+            <Icon name="copy" size={13} />
+          </button>
         </div>
-      )}
+        {tool && (
+          <div className="flex h-10 items-center gap-2 border-b border-line px-3">
+            <input
+              autoFocus
+              key={tool}
+              type={tool === "goto" ? "number" : "search"}
+              value={q}
+              onChange={(e) => (setQ(e.target.value), setAt(0))}
+              onKeyDown={(e) => {
+                if (composing(e.nativeEvent)) return;
+                if (e.key === "Escape") (setTool(""), setQ(""));
+                if (e.key !== "Enter") return;
+                e.preventDefault();
+                if (tool === "goto") {
+                  const n = lineTyped(q, start, last);
+                  if (n !== null) (show(n - start), setPick({ start: n, end: n }), (anchor.current = n));
+                } else if (found.length) setAt((a) => (a + (e.shiftKey ? found.length - 1 : 1)) % found.length);
+              }}
+              placeholder={tool === "goto" ? t("extensions-review.line_of", { first: start, last }) : t("extensions-review.find_in_file")}
+              aria-label={tool === "goto" ? t("extensions-review.go_to_line") : t("extensions-review.find_in_file")}
+              className="h-7 min-w-0 flex-1 rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+            />
+            {tool === "find" && q && (
+              <>
+                <span className="shrink-0 text-[11.5px] text-ink-3 tabular-nums">{found.length ? `${Math.min(at, found.length - 1) + 1} / ${found.length}` : t("extensions-review.none_found")}</span>
+                <button type="button" disabled={!found.length} onClick={() => setAt((a) => (a + found.length - 1) % found.length)} aria-label={t("extensions-review.prev_found")} className={cx(tbtn, "text-ink-3")}>
+                  <Icon name="up" size={12} stroke={2.2} />
+                </button>
+                <button type="button" disabled={!found.length} onClick={() => setAt((a) => (a + 1) % found.length)} aria-label={t("extensions-review.next_found")} className={cx(tbtn, "text-ink-3")}>
+                  <Icon name="arrowDown" size={12} stroke={2.2} />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
       <div
         className={cx("code-hl bg-inset font-mono text-[12px] outline-none", !wrap && "overflow-x-auto")}
         style={{ lineHeight: `${LH}px` }}
@@ -557,7 +562,7 @@ export function CommentLine({ c }: { c: Comment }) {
         <span className="min-w-0 flex-1 break-words">
           <span className="font-medium text-ink-2">{c.author}</span> {c.body}
         </span>
-        {c.at && <time dateTime={c.at} className="shrink-0 tabular-nums">{ago(c.at)}</time>}
+        <When at={c.at} className="shrink-0" />
       </div>
     );
   return (
@@ -566,7 +571,7 @@ export function CommentLine({ c }: { c: Comment }) {
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
           <span className="truncate text-[12.5px] font-semibold text-ink">{c.author}</span>
-          {c.at && <time dateTime={c.at} title={new Date(c.at).toLocaleString()} className="shrink-0 text-[11.5px] text-ink-3 tabular-nums">{ago(c.at)}</time>}
+          <When at={c.at} className="shrink-0 text-[11.5px] text-ink-3" />
           {c.badge?.text && <Pill tone={PILL[toneOf(c.badge.tone as UITone)]}>{c.badge.text}</Pill>}
         </div>
         {c.body && (

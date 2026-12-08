@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,6 +93,9 @@ type Engine struct {
 	HandleKey []byte
 	// TopicsOn says whether the knowledge points curation runs (topics.go; assistant.kb_topics). nil: it does.
 	TopicsOn func() bool
+	// ProjectsExistingOnly enables top-down project governance: when true, automatic chat compression only classifies
+	// into existing projects and never auto-creates new standalone top-level projects.
+	ProjectsExistingOnly func() bool
 	// TranscriptionReady says whether the manager can transcribe on the hub now (meeting_transcription_ready): asked
 	// only when the first upload naming a mode names hub, so it must answer at once (a cached value). nil: never
 	// ready, and such an upload is device mode with TranscriptionUnavailable.
@@ -120,6 +124,9 @@ type Engine struct {
 	failed atomic.Int32
 
 	find findCache // what Find read last time, kept while the files are unchanged (find_cache.go)
+
+	extraDirProbeMu sync.Mutex
+	extraDirProbes  map[string]*extraDirProbe // probes still reading, keyed by directory path
 
 	// Retries are the steps' backoffs, shared by the engines a caller builds over the same store one after another (the
 	// hub's settings changed), so they carry over (#4247); nil: the engine's own.

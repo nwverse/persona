@@ -67,6 +67,7 @@ type runner struct {
 }
 
 var _ modapi.ScheduleFactsRunner = (*runner)(nil)
+var _ modapi.ScheduleFactsPreflight = (*runner)(nil)
 
 func newRunner(h modapi.Host) *runner {
 	r := &runner{
@@ -106,6 +107,10 @@ func (r *runner) FactsAt(ctx context.Context, now time.Time, self string) *modap
 		Changed:        map[string]string{},
 		Asks:           map[string]modapi.BriefAsk{},
 	}
+	if digest, err := r.tasks.OverviewDigest(ctx, "category", 10); err == nil {
+		f.Overview = &digest
+	}
+	f.OverviewCharts = r.tasks.FeishuCardChartsEnabled(ctx)
 	if r.tasks.FeishuPushesOn(ctx) {
 		f.Card = true
 	}
@@ -153,6 +158,7 @@ func (r *runner) FactsAt(ctx context.Context, now time.Time, self string) *modap
 	f.Leaders = r.tasks.Leaders(ctx, now)
 	f.Directions, f.DisabledRoutines = r.tasks.Directions(ctx, now, l, web)
 	if r.inbox != nil {
+		f.SourceSync = r.inbox.SourceSyncFacts(ctx, now, l)
 		f.InboxWaiting, f.InboxDue = r.Following(r.inbox.FollowingSignals(ctx), now, loc)
 	}
 	if self == "evening" { // the day's recap was written for it, 30 minutes before (kb_day.go)
@@ -160,6 +166,9 @@ func (r *runner) FactsAt(ctx context.Context, now time.Time, self string) *modap
 	}
 	if r.todos != nil && (self == "morning" || self == "evening") {
 		f.DeferredSupervision = r.todos.DeferredSupervision(ctx, now)
+	}
+	if topics, ok := r.tasks.(modapi.TopicProgressPort); ok {
+		f.TopicProgress = topics.TopicProgress(ctx, self)
 	}
 	f.Captures = r.tasks.Captures(ctx, l, since)
 	return f
@@ -274,6 +283,11 @@ func (r *runner) progress(ctx context.Context, skip map[string]bool) ([]modapi.B
 
 // Start works out the facts for the run of task that is starting, and returns them as the model is given them.
 func (r *runner) Start(ctx context.Context, task modapi.BriefTaskInfo, now time.Time) string {
+	text, _ := r.StartUnlessQuiet(ctx, task, now, nil)
+	return text
+}
+
+func (r *runner) StartUnlessQuiet(ctx context.Context, task modapi.BriefTaskInfo, now time.Time, skip func() bool) (string, bool) {
 	if r.tasks != nil {
 		for i := 0; i < FleetWait && !r.tasks.FleetReady(); i++ { // just after a restart the cards waiting are not read yet
 			select {
@@ -284,15 +298,22 @@ func (r *runner) Start(ctx context.Context, task modapi.BriefTaskInfo, now time.
 		}
 	}
 	run := &modapi.BriefRun{Facts: r.FactsAt(ctx, now, task.ID), Label: task.Label, FallbackLabel: task.FallbackLabel}
-	run.Facts.Contributions = task.Contributions
+	f := run.Facts
+	f.Contributions = task.Contributions
 	if r.tasks != nil {
+		// The week's block is marked told when the run ends normally (Reached).
+		f.Setup = r.tasks.SetupFor(ctx, now, f.Loc, f.Lang, f.Web)
+		if skip != nil && !hasReportableFacts(f) && ctx.Err() == nil {
+			open, done := r.tasks.TaskBriefDigest(ctx, now, f.Loc, false)
+			if len(open) == 0 && len(done) == 0 && ctx.Err() == nil && skip() {
+				return "", true
+			}
+		}
 		// What the briefs say since the last briefing, told once: only a real run moves the mark, not a look at the facts.
-		run.Facts.Briefs, run.Facts.BriefsDone = r.tasks.TaskBriefDigest(ctx, now, run.Facts.Loc, true)
-		// The week's block, on its first briefing; it is marked told when the run ends normally (Reached).
-		run.Facts.Setup = r.tasks.SetupFor(ctx, now, run.Facts.Loc, run.Facts.Lang, run.Facts.Web)
+		f.Briefs, f.BriefsDone = r.tasks.TaskBriefDigest(ctx, now, f.Loc, true)
 	}
 	r.SetTaskRun(task.ID, run)
-	return r.ModelText(run.Facts)
+	return r.ModelText(f), false
 }
 
 // Sent: the run of task id went into conversation session; its facts are said when that conversation's turn ends, and
@@ -453,6 +474,8 @@ func (r *runner) ModelText(f *modapi.BriefSnapshot) string {
 		return ""
 	}
 	b := modapi.BriefFacts{
+		Language:       f.Lang,
+		TopicProgress:  r.topicProgressLines(f.Lang, f.TopicProgress),
 		Hours:          int(Window / time.Hour),
 		WaitingTotal:   len(f.Waiting),
 		DoneTotal:      f.DoneTotal,
@@ -527,6 +550,7 @@ func (r *runner) CountsIn(f *modapi.BriefSnapshot, lang string) string {
 	add("count_done", f.DoneTotal)
 	add("count_accept", len(f.Accept))
 	add("count_later", f.LaterTotal)
+	add("count_topics", len(f.TopicProgress))
 	if len(parts) == 0 {
 		return r.prompts.Translate(lang, "assistant-briefing.count_none", nil)
 	}

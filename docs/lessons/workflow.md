@@ -6,6 +6,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   hooks return `setMode` directly with a recorded `plan_then` fallback. Preserve authenticated actor metadata outside
   client bodies, and distinguish a returned hook decision from runtime confirmation.
 
+- Keep verified owner chat provenance separate from an Agent's paraphrase (#21239). A relayed task decision needs
+  its owner-message reference and actual words through both send and record paths; cancellation must recheck the
+  current task, authorized recorder, latest decision and source freshness before abandoning received findings.
+
 - A clean ready task workspace can still hold a stopped launch receipt. Continuation recovery must release that
   exact receipt through the Node before replacing the manager's workspace head; checkout drift is not required.
   Preserve the old directory and choose a separate directory and generated branch for the replacement. A changed
@@ -43,13 +47,17 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
 
 - Synthetic Git tests must remove inherited repository-locator variables from each child process environment (#1161): `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` can redirect a command even when it uses `git -C` with a temporary fixture. Use independent test Git metadata, not the reviewed worktree's refs or index. If a test accidentally writes to that worktree, verify its branch, HEAD, index and protected files after restoring only the test's changes; report the write rather than claiming an entirely read-only review. This occurred during the Sentry source review: a local test commit changed refs/index; those changes were restored and protected source/diff hashes remained unchanged. No push occurred. Never prune the shared repository to hide test objects.
 
+- An explicitly reported delivery PR can originate from a child clone while the session keeps a non-Git cwd
+  (#21201). Resolve that URL and the authenticated author independently; automatic report discovery must still require
+  checkout/native-action proof, so deployment reports cannot adopt other tasks' PRs merely by mentioning them.
+
 - Multiple agents working in this repo at once: each uses its own simulator (`SIM=<udid> scripts/app/sim.sh`); when someone else's unfinished files do not compile, build your own changes in a `git worktree`;
   commits stage only your own files / hunks.
 - mock hub ports collide too (2026-10-31: another lane's `mock_hub.py` held 18794, your own mock with `MOCK_DRAWER=1` could not start, the tests connected to someone else's mock
   and reported "chat not loaded"): before starting a mock, check with `lsof -nP -iTCP:<port> -sTCP:LISTEN`; on failure read the mock's log, not just the test error.
   Stop your own mock by port (`kill $(lsof -t -iTCP:<port> -sTCP:LISTEN)`), not `pkill -f mock_hub.py`: it also kills mocks other lanes are using (hit on 2026-10-31).
   A remote `pkill -f <path>` over ssh also matches the `bash -c '…'` ssh itself started (its command line contains the same path), killing this ssh along with the commands after it: stop by the recorded pid / process group.
-- Scripts must run on macOS's bundled Python 3.9 (2026-11-03, #579): `def f(x: str | None = None)` written on a newer Python raises `TypeError: unsupported operand type(s) for |` on import under 3.9, so TestFlight could not be released from the Mac mini, while all tests passed on the newer Python. If annotations use `X | None`, add `from __future__ import annotations` at the top of the file; it cannot rescue uses outside annotations like `isinstance(x, int | str)` or `A = int | None`; use a tuple / `Optional` there. On 3.9, `datetime.fromisoformat` accepts only 3 or 6 fractional-second digits, while RFC 3339 times written by Go have 0–9; pad to 6 digits before parsing (`ts` in `redact_transcript.py`). `scripts/test/test_script_layout.py` scans source for `X | Y` in annotations and syntax newer than 3.9; it cannot catch `|` outside annotations.
+- Scripts must run on macOS's bundled Python 3.9 (#579: an `X | None` annotation blocked a TestFlight release). `scripts/test/test_script_layout.py` parses them as 3.9 and requires `from __future__ import annotations` for `X | Y` annotations; it cannot see `|` outside annotations (`isinstance(x, int | str)`, `A = int | None`): use a tuple / `Optional`. On 3.9 `datetime.fromisoformat` takes only 3 or 6 fractional digits; pad Go's RFC 3339 times to 6 (`ts` in `redact_transcript.py`).
 - Worktrees for deploying the site / releasing must be created on a freshly fetched `origin/main` (2026-11-04): `git worktree add --detach … origin/main` uses the locally recorded `origin/main`,
   which can be behind after a few minutes without a fetch. That time the `SITE_ONLY=1 publish.sh` worktree was 7 minutes older than #1164 (Hong Kong entry, relay trusting the IP forwarded by the entry); `wrangler deploy` replaced the live
   `worker.mjs` wholesale with the old version, and for about 30 minutes the relay again rate-limited only by the entry's egress IP; the old `wrangler.jsonc` also tried to bind the site's apex domain, already handed to DNS, back to the Worker
@@ -100,6 +108,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   Resident processes a script starts along the way (mock hub) must have the whole background group's output redirected: `( cd … && exec python3 … ) > log 2>&1 < /dev/null &`.
   Written as `(cd … && python3 … > log 2>&1 &)`, the background shell layer still holds the script's stdout, so `script | tail` never sees the end,
   and the session waiting on it is never woken even long after the script finished (2026-11-01, stalled for almost 6 hours).
+
+- A displayed overdue wait is not proof of a supervisor wake (#21220). Progress-only runtime waits need the same
+  deadline signal identity as blocked reports. Non-native external URLs require a watch or explicit recheck; use
+  registered code-host adapters for merge events and retain command-watch approval and risk controls.
 - macOS sed does not understand `\b`; for whole-word replacement use `perl -pi -e 's/\bFoo\b/Bar/g'`.
 - When the temp disk is too small for Go builds, point `GOTMPDIR` at a **short physical directory outside the repo**, and give `GOCACHE` a cache of this lane's own (#2469). `go test` passes that temp directory to tests: putting it in the worktree makes fixtures that are "not in a repo" look like a real repo to Git, which may even try a real fetch/push; a path that is too long makes Unix sockets fail with `bind: invalid argument`. Do not hide a long directory behind a short symlink: Git's canonical root and the fixture's logical path diverge, and directory-rejection tests may change their result. Keep the failure record, rerun in a suitable directory, and do not delete the shared cache or raise test baselines.
 - Server tests used to all connect to the same `persona_test` database: several lanes and deploys running at once wiped each other, migrated each other's tables, and tests randomly failed on empty or someone else's data (#545, #556, #583).

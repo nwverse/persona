@@ -23,6 +23,9 @@ func (s *Recordings) Routes(engine func(http.ResponseWriter, *http.Request) *kb.
 // AudioSocket serves GET /api/v1/recordings/{id}/audio.
 func (s *Recordings) AudioSocket(w http.ResponseWriter, r *http.Request) { s.audioSocket(w, r) }
 
+// Capture returns the server-internal meeting capture port (internal/recordinghost.Capture).
+func (s *Recordings) Capture() recordingwire.Capture { return capturePort{s: s} }
+
 // Hook gives knowledge base e the recordings' write side (recordingwire.Provider: the minutes, title, recap and summary
 // rounds, the sweep after a prune, the audio writers), which a knowledge base has only with this module, and the
 // module's callbacks: the minutes' push, the live log's and meeting.json's changes, the day recordings' names and the
@@ -34,6 +37,7 @@ func (s *Recordings) Hook(e *kb.Engine, core recordingwire.Core) {
 	w.OnWritten(s.minutesWritten, func(ctx context.Context, r recordingwire.Recording, d recordingwire.DayRecap) ([]string, error) {
 		return s.dayRecapWritten(ctx, e, r, d)
 	})
+	w.OnMinutesFailed(s.minutesFailed)
 	w.OnLive(s.meetingKick)
 	w.OnSpeakersChanged(func(string) { s.kbWake() })
 	e.SetRecordingProvider(w)

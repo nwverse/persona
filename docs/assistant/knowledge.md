@@ -9,7 +9,7 @@ Since 2026-11-04 the knowledge base belongs to the manager (the assistant proces
 
 As part of moving hub business logic into managers (`docs/assistant/assistant.md` ("Boundary with hub")), the entire knowledge base moved into the manager (currently there is just one, the assistant):
 
-- **The manager runs the knowledge base** (`server/internal/assistant/kb*.go`): the engine (`server/internal/kb`: archiving, model-based compression and organization, indexing, timezone, people / groups / projects, attaching Moments posts to projects),
+- **The manager runs the knowledge base** (the component `server/internal/assistant/knowledge`, which reaches the rest of the assistant only through its `Host`, wired in `server/internal/assistant/knowledge_wire.go`; #22547): the engine (`server/internal/kb`: archiving, model-based compression and organization, indexing, timezone, people / groups / projects, attaching Moments posts to projects),
   its loop (every 2 minutes, or 5 seconds after a source has new data; its work runs in lanes, "Pipeline" below), and its state (files in the data directory, the `kb_entities` index table, `handles.key`; same layout as before, only the manager writes).
   The assistant's `kb_*` tools, knowledge base in live snapshots, and knowledge directory in the assistant directory's CLAUDE.md are local manager calls (no longer `app.call kb.*`).
 - **Sources** (in the manager's `internal/extmgr` since 2026-11-05; the methods below are unchanged but now called directly in-process, without the bus; attachments also no longer have a 4 MB limit): data delivered by connectors and plugins (chat messages, posts…). The knowledge base asks sources (`app.call connectors.*`, data in and out):
@@ -25,7 +25,7 @@ As part of moving hub business logic into managers (`docs/assistant/assistant.md
   Events seen by the hub are one-way: new source data (connector live events, enabling "Include in knowledge base", enabling "Hand to Persona" for "Information", `kb.kick`),
   and an Agent finishing a turn (before deciding notifications, `kb.agent_turn`, the project timeline entry).
 - **Models**: the knowledge base uses the manager's model configuration (`kb.compress`, `kb.project`, `kb.items`, `kb.dedupe`, `kb.moments`, `kb.topics`, and `meeting.minutes` for meetings' minutes, defaulted by `kb.ai` in its `manager.json`),
-  resolved at every call, all in one place, `assistant/kb_model.go`.
+  resolved at every call, all in one place, `assistant/knowledge/kb_model.go`.
 - **Where data lives**: by default the manager is a hub child process on the same machine. Its knowledge base is the data directory's `~/.persona/data` (`kb_dir` in its `manager.json` can move it), and its `handles.key` is in its own directory, `~/.persona/managers/assistant/` (copied there once from `~/.persona`, [managers.md](managers.md) ("The built-in manager's own files")).
   Storage **follows the manager's `manager.json`**: its `kb` section (`enabled`, `text_days`, `attachment_days`, `extra_dirs`, and `ai` for the models; `docs/operations/config.md` ("manager.json")). Since 2026-11-06 the hub neither reads it nor hands it over in its handshake response (`docs/protocol/protocol.md` ("Handshake")), except raw, once, to a built-in manager it did not start (`legacy_config`, [managers.md](managers.md) ("Configuration"));
   a manager that runs elsewhere reads the `manager.json` on its own machine. With `enabled: false`, the manager does not open the knowledge base and its sources provide nothing
@@ -51,6 +51,22 @@ As part of moving hub business logic into managers (`docs/assistant/assistant.md
   every archive round rechecks it. If settings cannot be read (database did not respond), that round neither archives nor moves files.
 - **Visible differences**: only those under "disconnected" above. The old connector interface the hub read one chat at a time (`connector.Chats`; no connector implements it since the Lark gateway path was removed)
   is no longer read; plugin posts never used it.
+
+### Replaying the move out of the root package (#22547)
+
+The knowledge base left `server/internal/assistant` as the first component (`docs/server/architecture.md` "The
+assistant root package"). The move was made with the codemod `server/scripts/assistant_extract`, and
+`server/scripts/assistant_extract/knowledge.map` describes all of it: the mappings, and a `stay` line for each of the
+root's integration tests that did not go along. A draft written against the old paths replays it instead of merging
+file by file:
+
+1. copy `server/scripts/assistant_extract` and `server/internal/assistant/platform` from `main` onto the branch;
+2. run the command in the header of `knowledge.map` (`rewrite` mode, from `server/`);
+3. make the hand edits that header lists (the `Host` methods for the root's settings, to-dos, hub and extension
+   grants, `module.go`, `hooks.go`, and `withKnowledge` in the root's tests);
+4. rebase on `main` and drop what the replay already did.
+
+The codemod's output is sorted, so two runs of the same command give the same tree.
 
 ## Deleting a connector's saved knowledge (#1836)
 
@@ -101,7 +117,7 @@ and the recovery.
 
 Stored photos are read through the same routes with or without the module: `GET /api/v1/recordings/{id}/photos` lists
 them and `GET …/photos/{n}` serves an image. These are the knowledge base's own read-only routes
-(`assistant/kb_recording_media.go`, full credentials only), answering as the module's did before they moved. Photo
+(`assistant/knowledge/kb_recording_media.go`, full credentials only), answering as the module's did before they moved. Photo
 upload and delete are the module's. No route serves stored audio, with the module or without: the chunks of a
 recording in flight are the module's input and stay on disk untouched.
 
@@ -115,6 +131,7 @@ it is back. It is absent with the module, on a recording that is settled, and on
 `kb.extra_dirs` in the manager's `manager.json` lists user-maintained notes directories on the manager's machine (the hub machine by default), for example a git repo of facts, lessons and decisions synced by its own tools.
 After searching the knowledge base, `kb_search` also searches `.md` files in these directories (skipping dot-prefixed directories such as `.git`); matching paths are absolute. The assistant's CLAUDE.md lists these directories
 and tells it to read their AGENTS.md / CLAUDE.md before reading or writing. Persona does not write, sync or index them.
+If an extra notes directory does not answer its initial read within two seconds, `kb_search` skips it and starts its output with a `[skipped]` notice.
 
 ## Remote knowledge folders (`kb.remote_folders`)
 
@@ -150,6 +167,9 @@ Exclusions are case-insensitive. Directory paths are relative to the configured 
 - People can read and edit directly too (an edited `summary.md` is treated as existing context on the next compression).
 - Postgres holds only the index needed for sorting and filtering (`kb_entities`: type, name, importance, relevance, tags, path, updated time); it can be rebuilt from files if lost.
 - The full-text search index is files as well (`.search/` in the data directory, "Search index" below): worked out from the files, built again from them when it is lost, and gone when they go.
+- The manager keeps the decoded `meta.json` of chats and projects in memory (`kb/meta_cache.go`, #21982). An entry is
+  used while its file has the same size, modification time and inode, so a file rewritten by the manager, another process
+  or a hand edit is read again. Listing every chat or project then costs a `stat` per file instead of a read and decode.
 
 ## Directory layout
 
@@ -161,8 +181,10 @@ Exclusions are case-insensitive. Directory paths are relative to the configured 
     messages/YYYY-MM-DD.md  # Full text, one file per day, appended to (imported history merged in); deleted after 365 days
     attachments/YYYY-MM-DD/ # Images, files; deleted after 30 days (per source: kb.attachment_days_by_source)
     summary.md              # Compressed context (AI-maintained, rolling updates)
-    .receipts.json          # Live-ingestion source/chat message IDs and original times (bookkeeping, not searched)
-    retention.json          # Retention ledger: the selection rule of each line another rule than the chat's usual one decided (not searched)
+    .receipts.json          # Receipt baseline: live-ingestion source/chat message IDs and original times (not searched)
+    .receipts.log           # Optional receipt deltas (not searched)
+    retention.json          # Retention ledger baseline: rules for lines decided by a rule other than the chat's usual one (not searched)
+    .retention.log          # Optional retention ledger deltas (not searched)
     .ingest.json            # Pending live-ingestion recovery intent, removed after completion (not searched)
   people/<person id>/       # One directory per person: Lark lark-<userId>, mail mail-<address>
     meta.json               # Name, chats, linked projects, tags
@@ -223,18 +245,23 @@ Every chat, person, project, document, meeting and event has three fields, gener
 
 A value the model writes that doesn't fit is dropped on its own, not with the rest of its answer. An `importance` other than `P0`–`P3` is ignored. A `relevance` written as a numeric string (`"80"`) or a fraction counts as that number, rounded. Anything else, including a number outside 0–100, is ignored and the existing score stays (`server/internal/kb/score.go`, #1099). Before this, a quoted score failed the chat's whole summary, a project's rewrite, a recording's title and summary, or a batch of up to 40 tagged items.
 
-## Pipeline (manager background, `server/internal/kb`, loop in `assistant/kb.go`)
+## Pipeline (manager background, `server/internal/kb`, loop in `assistant/knowledge/kb.go`)
 
-The loop's work runs in **lanes** (`assistant/kb_lanes.go`, #4247), each in its own goroutine, so a slow step in one (a meeting's
+The loop's work runs in **lanes** (`assistant/knowledge/kb_lanes.go`, #4247), each in its own goroutine, so a slow step in one (a meeting's
 minutes, a slow model) no longer holds back the others. Every round (2 minutes, a wake, or 5 seconds after a kick) starts each lane
 that is not still running; a lane that became due while it ran starts again as soon as it ends. The lanes are split by what they write,
 so no two write the same files at once:
 
 - **archive**: steps 1–5 below except knowledge points and minutes, one after another in the order given (the project rewrites see
   what the same run's compression made due): sources, compression, project rewrites, recordings' summaries and retention, duplicate
-  projects and Moments links, item tagging, pruning. It writes chats, projects, people, recordings' summaries and items.
+  projects and Moments links, item tagging, pruning. It writes chats, projects, people, recordings' summaries and items. The
+  sources are read at every run. Compression, project rewrites and finishing projects look at every chat or project, so they run
+  at most once a minute (`kbScanEvery`, #21952). They run again sooner only when the last run stopped at its cap with work left.
+  A kick comes with every message a connector delivers, and on a large archive one such pass read tens of thousands of files.
+  New messages are archived at once; a chat's summary, a project's rewrite or its finished state may come up to a minute later.
 - **topics**: knowledge points (step 3b), two distill calls then two merges, two at a time (topics and their sources' marks, under
-  the store's topic lock, a merge applied only while its topic is as it was asked about).
+  the store's topic lock, a merge applied only while its topic is as it was asked about). Like the archive lane's scans, at most
+  once a minute, sooner while a step used all its calls: finding what to distill reads every chat's and project's files.
 - **minutes**: meeting minutes from recordings ([meeting-minutes.md](meeting-minutes.md)), whose calls can take many minutes.
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
@@ -325,18 +352,23 @@ assistant is not connected, the knowledge base closes once no lane runs; a lane 
 ### Connector replay and recovery (#1343)
 
 Live connector batches go through `Engine.Ingest`. A nonempty `SourceMessage.ID` is a stable identity within the exact source and chat, recorded in that chat's
-`.receipts.json`. `Position` is a pagination token, not an identity. Repeated or reordered IDs add no line and change neither `messages` nor `pending`; distinct IDs
+`.receipts.json` baseline and `.receipts.log` deltas. `Position` is a pagination token, not an identity. Repeated or reordered IDs add no line and change neither `messages` nor `pending`; distinct IDs
 with identical timestamp, sender and text remain distinct. The archive is append-only: the first durable version of an ID wins, so redelivering an edited source
 message does not update its old text or attachments. Sources that need to archive revisions must give those revisions distinct IDs.
 
-Ingestion installs `.ingest.json` before replacing any affected day file. It holds complete intended day contents (preserving all original bytes), receipts and chat
-metadata, including both counters. Each file is replaced through a temporary file, flushed and renamed. Recovery repeats those replacements and removes the intent
-only after all succeed. A writable `NewStore` finishes pending intents before returning; `Ingest`, history, compression, archive metadata updates and hand edits
+Ingestion installs `.ingest.json` before changing the archive. Version 2 holds complete intended day contents, chat metadata including both counters, and the batch's
+receipt and retention ledger assignments. It flushes the log appends and atomically replaces the day and metadata files. Recovery can repeat the same assignments and
+file replacements, and still completes version 1 intents containing full snapshots. The logs are folded into the baselines when they exceed the larger of 256 KiB and
+one tenth of their respective baselines, during daily pruning, and when the manager releases the archive. A writable `NewStore` finishes pending intents before
+returning. `Ingest`, history, compression, archive metadata updates and hand edits
 of a chat (`kb_update`, the app) also recover before reading counters. A hand edit reads the chat again under the same chat lock and changes only the fields the user
 set, so it never writes back older counters, cursor or last-message time over an ingest that ran meanwhile. Until recovery succeeds, other writes to that chat refuse to overwrite the pending snapshots, timezone conversion waits, and cleanup
 keeps the files. A read-only open refuses an unfinished intent because it cannot repair it. Remove the filesystem obstruction and retry the operation or reopen
 the writable store; retain the intent for recovery. The directory has one owning writer, with concurrent callers serialized by the Store's locks. Operations needing
 both persistence locks acquire metadata before message files, matching project commit's frozen-input check when it reads the timeline.
+
+Receipt and retention readers apply newline-terminated delta records with the baseline's `gen` in order, treating an omitted baseline `gen` as zero.
+Each delta sets the supplied entries. A full replacement advances `gen` before removing the old log. Ingestion continues to write complete snapshots.
 
 The connector checkpoint advances only after every batch on its page succeeds, using atomic replacement so a failed replacement preserves the previous cursor.
 A failed later batch, an interrupted ingestion, or failure between ingestion and checkpoint can therefore replay a page without adding any already receipted ID.
@@ -365,10 +397,10 @@ its entire chat directories, including receipts and any completed recovery state
 ### What sources report for the selection (#1523)
 
 Which chats and documents the knowledge base keeps is decided by one selection config with priority rules (the issue has the design). The rules read only what the
-connector reports (`docs/protocol/connector-protocol.md` "Chat flags and document signals"): a chat's kind (dm, group, bot, official, system; a source's other kinds such as mail match no kind rule) and the
-owner's flags `muted`, `collapsed` and `done` (`kbwire.SourceChat` on every `archive.changes` batch, `connectorwire.HistoryChat` on every `history.chats` entry); a message's
-`mine`, `mentioned` (the owner by name) and `mentioned_all` (an @all, which counts only with the mentions rule's `include_all`), daily batches and history pages alike; a document's `signals` (`mentions`, `comment_mentions`, `authored`, `viewed`; `kbwire.Item.Signals`, kept with the item as the source last reported them). A connector that does
-not report one never matches its rule.
+connector reports (`docs/protocol/connector-protocol.md` "Chat flags and document signals"): a chat's kind (dm, group, bot, official, system; a non-chat source's other kinds such as mail, issue, pr or subscription match no kind rule) and the
+owner's flags `bot` (the other side is a bot/app/agent regardless of kind), `muted`, `collapsed` and `done` (`kbwire.SourceChat` on every `archive.changes` batch, `connectorwire.HistoryChat` on every `history.chats` entry; both carry `bot`), a message's
+`mine`, `mentioned` (the owner by name) and `mentioned_all` (an @all, which counts only with the mentions rule's `include_all`), and its `sender_type` (`"user"` / `"bot"` / `"agent"`; empty when the source does not report the class, `kbwire.SourceMessage.SenderType` on archive batches and history pages), daily batches and history pages alike; a document's `signals` (`mentions`, `comment_mentions`, `authored`, `viewed`; `kbwire.Item.Signals`, kept with the item as the source last reported them). A connector that does
+not report one never matches its rule; an unreported `sender_type` is treated as a human sender (fail open) so a source that has not adopted the field can never drop a real person's mention.
 
 ### Selection (#1523)
 
@@ -376,34 +408,39 @@ not report one never matches its rule.
 (`selection_validate.go`) and its evaluator for messages and documents (`selection_messages.go`, `selection_docs.go`), pure and table-tested (`selection_test.go`
 covers every example of the issue). `kb.Defaults()` is what a missing document means; `Validate` / `ParseSelection` refuse
 unknown fields and rule names, an `order` that does not hold every rule exactly once, `days` / `attachment_days` / `back_days` outside 1…36500 (null is fine),
-`context` outside 0…200, `include_all` or `context` on another rule, and items without a source, a kind (`chat` / `doc`) or an id, twice, or stored without being read.
+`context` outside 0…200 on `mine` or `mentions` (it is refused on every other rule), `include_all` and `ignore_bot_senders` on a rule other than `mentions`, per-source overrides
+(`messages.sources`, and any `sources` nested inside a `history.<source>.messages` document) with an illegal/empty source key, an unknown rule name or a rule field out of bounds, and items without a source, a kind (`chat` / `doc`) or an id, twice, or stored without being read.
+Each `history.<source>.messages`, when present, is a complete `messages` document validated by the same shared `validateMessageRules` as the top level, including its nested per-source overrides.
 The manager hands the document to the engine (`Engine.Selection`); an engine without one keeps everything as before.
 
-- **Web settings** (#2217): Settings → Knowledge selection targets an explicit manager independently of the chat switcher. Item overrides always precede the movable priority levels. Rules can share a level, split into a separate level, or move up/down. Chat candidates carry their source and chat id; document overrides use the original source/id from the selected document metadata, never its KB filename or display name. Failed/unsupported reads enable no save. Manager and credential changes retire pending work, and observable `kb_selection` events block dirty drafts until an explicit reload. Android's Settings › Knowledge Selection uses the same optimistic fresh-read/whole-document PUT without a page Save and preserves unknown JSON losslessly; its compact rows, level menus and unsupported-document notice are in `docs/android/android.md` ("Knowledge selection"). Android reloads for an observable `kb_selection` event only while idle (neither loading nor saving) and defers one that arrives while busy; a selection GET 404 hides its Settings entry and search result, while a PUT 403 latches read-only controls with one explanation. Whole-document PUT has no revision precondition: neither the web's warning nor Android's fresh read makes the sequence compare-and-swap, so a write between GET and PUT can still be overwritten. Turning a rule off stops new writes; blank document days do not introduce default pruning.
+- **Per-source rule overrides (G1, #23939)**: `messages.sources` is `map[source]map[ruleName]MessageRule` (JSON `sources,omitempty`, e.g. `sources.<source>.<rule>`; absent in every older document). The flat map of maps adds no new exported record type to the frozen `internal/kb` domain baseline. A source key is a connector id or one of its manifest `archive_sources` (`^[a-z][a-z0-9]*$`, the same namespace as `items[].source` and `history`). Each named rule is a complete rule value for that source with the same fields and bounds as the global rule; every evaluation and retention read resolves it through the single `Selection.EffectiveMessageRule(source, name)` (override first, global otherwise), including the mentions `include_all`, the mine `context` (`Selection.MineContext(source)`), rule days and the retention ledger. The priority `order` stays global and cannot be overridden per source. An override changes only that source: the default document has no `sources`, so old `selection.json` files parse, validate and evaluate as before; the manager's tidy drops empty source/rule maps. The Web editor (Settings → Knowledge selection) has a per-source section that reuses the existing rule controls and seeds each rule from its effective value; the other clients keep editing the global document and preserve unknown `sources` JSON losslessly (Android's whole-document save and the iOS unsupported-document guard already treat unknown fields opaquely).
 
-- **Storage and API** (`server/internal/assistant/kb_selection.go`): the manager keeps the document in its settings table under `kb.selection` (as the workflow
+- **Web settings** (#2217): Settings → Knowledge selection targets an explicit manager independently of the chat switcher. Item overrides always precede the movable priority levels. Rules can share a level, split into a separate level, or move up/down. Chat candidates carry their source and chat id; document overrides use the original source/id from the selected document metadata, never its KB filename or display name. Failed/unsupported reads enable no save. Manager and credential changes retire pending work, and observable `kb_selection` events block dirty drafts until an explicit reload. Android's Settings › Knowledge Selection uses the same optimistic fresh-read/whole-document PUT without a page Save and preserves unknown JSON losslessly; its compact rows, level menus and unsupported-document notice are in `docs/android/android.md` ("Knowledge selection"). Android reloads for an observable `kb_selection` event only while idle (neither loading nor saving) and defers one that arrives while busy; a selection GET 404 hides its Settings entry and search result, while a PUT 403 latches read-only controls with one explanation. Whole-document PUT has no revision precondition: neither the web's warning nor Android's fresh read makes the sequence compare-and-swap, so a write between GET and PUT can still be overwritten. Turning a rule off stops new writes; blank document days do not introduce default pruning. The Web page also edits `messages.sources` per-source overrides (#23939): choose a chat-history source and adjust its nine rules with the same controls (each rule is seeded from the effective global value); reset one rule or the whole source to the global rules. The priority levels remain global.
+
+- **Storage and API** (`server/internal/assistant/knowledge/kb_selection.go`): the manager keeps the document in its settings table under `kb.selection` (as the workflow
   board's switch), so every client and process agrees; the Web app edits it in Settings → Knowledge selection (#2217), and `kb_history_plan` keeps its existing import controls. The Web editor preserves the whole loaded document, including history and optional rule fields. The iPhone and iPad edit it in Settings › Knowledge Selection (`docs/apple/ios.md`, "Knowledge selection"): each change is applied to the document as the hub has it at that moment and saved at once, a document with a version or field the app does not know is shown as unsupported instead of being replaced, and a per-item setting is picked from the chats and documents already in the knowledge base (their `source` and `source_id` / `id`), so a chat of a source without `history_chats` can get one too. Android edits it in Settings › Knowledge Selection (`docs/android/android.md`, "Knowledge selection"), preserving the complete raw JSON document, including unknown fields and rule names, across its immediate whole-document saves. `GET /api/v1/kb/selection` is the document (the defaults when none was saved);
   `PUT /api/v1/kb/selection` takes the whole document, validated as above (400 with what is wrong; 403 from a read-only device), stores it, puts it in force at once
   and tells the apps (`kb_selection` event); `GET /api/v1/kb/selection/candidates?source=<connector id>` lists the source's chats (`connectors.history_chats`: id,
   name, kind, flags, estimate, the `source` a per-item setting names, the setting itself, and what the selection reads of it: `whole`, `personal` or `none`). While the
   history import runs or is stopped, the candidates come from its plan's list instead (`cached: true`), so the paced import is never interleaved with another call.
+  `GET /api/v1/kb/selection/sources` (K2b of #16266) is the manager's authoritative list of the sources the picker can add: `{available, reason?, sources:[{id, history_anchors?}]}`
+  computed from the same `connectors.archives` projection the driver's chat listing checks (a source is advertised only when its archive is in the knowledge base and it declares
+  `history`), sorted by id. With the knowledge-history module compiled out or switched off the answer is `available: false`, `reason: "history_unavailable"` and an empty list, so
+  Web and Android show the no-sources state instead of listing connectors whose candidates call would 404. Both clients read the advertisement when the hub sends it and keep today's
+  `GET /api/v1/connectors` `history`-capability filter (scoped to the selected manager) when an older hub answers `404` or the read fails; the connector roster still supplies names.
   Listing refreshes the names of per-item settings by their ids, so a renamed chat keeps its setting and shows its new name. The engine reads the document through
   a cache refreshed on every PUT and every five minutes; a read that fails keeps the document read before for another minute before the database is asked again.
   A document that cannot be read and never was (no database, an outage at start) never means the defaults, which would drop what a chat sends: until it reads,
   `kb.KeepEverything` stands in (every rule on, null days, how everything was kept before the selection). It is a stopgap (`Selection.Stopgap`): nothing is
   pruned under it (a line kept longer than `text_days` must not go because the document did not read), the history import waits with its approval kept
   (`selection_unavailable`), and `kb_history_plan` / `kb_history_resume` refuse to list, change or approve until it reads.
-- **Kinds outside the selection**: a chat whose kind is none of dm, group, bot, official, system (mail, an issue, a pull request, or none) is not decided by the
-  selection: daily ingestion writes everything for `text_days` and notes no rule. The history import goes by the kind the chat is already filed with, so it
-  writes such a chat the same way, and pruning keeps every line of it no ledger entry names for `text_days`. A chat the import finds by search alone, not
-  filed yet, is judged as a group. A bot chat is one of kind `bot`: a batch's chat has no `bot` flag, so daily ingestion sees a dm with a bot as a dm, while a
-  `history.chats` entry's `bot: true` makes the import judge it by the `bot` rule; a connector should report bot chats with kind `bot` in both.
+- **Kinds and the chat-domain boundary (G2/G3, #23939)**: the five chat kinds are `dm`, `group`, `bot`, `official`, `system`. Every path resolves a reported kind through the one `kb.NormalizeChatKind(kind, chatDomain)` rule (`ChatFacts.EffectiveKind`): a known kind passes through; an empty or unrecognized kind from a **chat-domain source** — a connector declaring the `history` capability (the archives projection's `History` flag, wired to the daily `Source` via `kb.ChatDomainSource`) or a built-in chat module, and every history-plan/checkpoint fact (`ChatDomain: true`) — normalizes to `group`, fail closed exactly as the history import always did (the default `group` rule is off; the personal `mentions`/`mine` levels still apply). A kind of a **non-chat source** (`mail`, `issue`, `pr`, `subscription`, …) passes through unchanged and stays outside the selection: daily ingestion writes everything for `text_days` and notes no rule, the history write keeps a chat already filed with such a kind on that durable contract, and pruning keeps every line of it no ledger entry names for `text_days`. A chat the import finds by search alone, not filed yet (the plan's synthetic `unlisted` kind), is chat-domain and judged as a group. The `bot` fact is now reported on both paths: `kbwire.SourceChat.Bot` (every `archive.changes` batch, schema `ConnectorArchiveChat.bot`) is propagated by `ChatFactsOf`, exactly as `connectorwire.HistoryChat.Bot` already was for `history.chats`; the `bot` rule matches `kind: "bot"` or `bot: true`, and a bot-flagged dm/group is excluded from the person-dm/plain-group matches. A connector should still report bot chats with kind `bot` in both shapes.
 - **Priority** (the default `messages.order`; a per-item setting always comes first):
 
   | Priority | Rule | Matches |
   | --- | --- | --- |
   | 0 (not movable) | per-item setting | every message of that chat |
-  | 1 | `mentions` | a message that mentions the owner (an @all too with `include_all`) |
+  | 1 | `mentions` | a message that mentions the owner (an @all too with `include_all`); bot/agent senders are not mentions when `ignore_bot_senders` is on |
   | 1 | `mine` | a message the owner sent, and the `context` messages before and after it |
   | 2 | `dm` | a direct chat with a person |
   | 3 | `group` | a group that is not muted, collapsed or done |
@@ -416,25 +453,63 @@ The manager hands the document to the engine (`Engine.Selection`); an engine wit
   With the defaults (`mentions`, `mine`, `dm` on, the others off) daily ingestion keeps direct messages, the owner's own messages with 50 on each side, and
   mentions of the owner; a plain message in a group is no longer written. Documents: `mentions` and `comment_mentions`, then `authored`, then `viewed`, all on.
 
+- **History-only message rules** (`HistorySelection.Messages`): a `history.<source>` entry may carry a complete `messages` document (same `order`/`rules` shape and
+  strict validation as the top level). When it does, the history import plans the read (`Need` → `Selection.HistoryReadChat`), builds its anchor windows, runs the
+  backward filter and writes the batch (`Engine.WriteHistory` with `HistoryWrite.Selection` set to `Selection.HistoryView(source)`) all against that source's view,
+  while daily ingestion keeps using the top-level `Selection.Messages` untouched. When the field is absent the history view inherits the daily rules exactly, so older
+  documents and plans behave as before. Per-chat `items` stay shared between the two views and keep their precedence over the rules. `mentions.context` (0…200) sets
+  the messages read on each side of a mention anchor; a nil context means 0 (the mentioned message alone, the historical behavior), unlike `mine.context` whose nil
+  keeps the 50-message default (`Selection.MentionContext`). `ReadPlan.mention_context` is part of the approval fingerprint (the `historyconsent.Read` value and the
+  plan record's `mention_context`, expand-only): growing it is a widening (`ReadPlan.Wider` / `Read.Wider`) that revokes the source plan's approval and asks the owner
+  to confirm again, symmetric to growing `mine` context. `kb_history_plan`'s `back_days` edit updates only the horizon and preserves the entry's `messages`.
+
+- **Ignoring bot/agent mention senders (`ignore_bot_senders`, #24855)**: the `mentions` rule carries an optional
+  `IgnoreBotSenders *bool` (JSON `ignore_bot_senders,omitempty`; nil or false keeps every sender and every older
+  document's behavior). When true, a mention whose `sender_type` is `bot` or `agent` (matched case- and
+  surrounding-space-insensitively by `kb.SenderIsBot`; `kb.MessageFacts.SenderBot` is set from `MessageFactsOf`) is
+  not a valid mention: it neither matches `RuleMentions` (named @-mention and @all alike, the latter still subject
+  to `include_all`) nor opens a `NearMention` context window. Empty/unreported `sender_type` and `"user"` are false,
+  so the hub fails open and never drops a real person's mention. The single predicate `Selection.MentionOwns(source,
+  MessageFacts)` — resolving the effective rule through `EffectiveMessageRule`, so global rules, `messages.sources`
+  overrides and a `history.<source>.messages` view all share it — serves `matches(RuleMentions)` in daily ingestion
+  and `WriteHistory`, the backward `AnchorFilter` seed predicates, and the positional around-page re-judgement;
+  there is no parallel mention implementation. The filter changes only the mentions anchor class: bot messages inside
+  a `mine` window (or a valid human-mention window) are still kept as context through `NearMine` / `NearMention`.
+  The resolved flag is part of the read fingerprint (`ReadPlan.ignore_bot_senders` and the `historyconsent.Read`
+  field / plan record `ignore_bot_senders`, expand-only with old records restoring false): enabling the filter is a
+  narrowing and never revokes an approval or restarts a state, while turning it off again (bot/agent mentions read
+  again) is a widening under `ReadPlan.Wider` / `Read.Wider` and takes the source plan's approval back exactly like
+  a larger context. The positional search path cannot see `sender_type` on `history.anchors` hits; after an around
+  page returns the full messages, a mention-class search anchor proved to be a filtered bot/agent sender is dropped
+  before its window is built (no `NearMention`, no standalone write). When an unreadable chat falls back to the
+  search hits' thin anchor messages (`keepAnchorHits`), those anchors carry no sender class, so the same fail-open
+  behavior applies: a bot hit the search returned without a full message is kept and re-judged by `WriteHistory` with
+  an empty sender type.
+
 - **Evaluation** (`Evaluate`): a per-item setting first (`read: false` stores nothing; `read, store` everything, with the item's days or else the rule that would
   otherwise decide; `read` alone only what `mentions` and `mine` keep), then the levels of `messages.order`: the first level with a matching rule decides, stored when
   one of its matching rules is on (days: the most of theirs), not stored when all are off; no match is not stored. `Decision.Rule` names what decided (a rule,
   `a+b` for a level's union, `item`). Days null are `kb.text_days`; attachment days null are the source's (`attachment_days_by_source`, else `attachment_days`),
-  never more than the line's text days. Chat rules match `kind` and the flags; a chat of a kind no rule knows (mail, issues, pull requests) or of none is outside the
-  selection and archived as before. `ReadChat` is the read plan (not read / whole / only around the owner's messages and mentions, and how far back);
-  `ReadPlan.Wider` says a changed plan reads more. `EvaluateDoc` does the same for documents by their signals (Documents below).
+  never more than the line's text days. Chat rules match the normalized kind (`ChatFacts.EffectiveKind`) and the flags, and every rule value resolves through
+  `EffectiveMessageRule` so `messages.sources` overrides apply (the history view resolves the same way inside a `history.<source>.messages` document); a non-chat
+  source's kind no rule knows (mail, issues, pull requests, subscriptions) is outside the selection and archived as before, while an unknown/empty kind of a
+  chat-domain source normalizes to group (see "Kinds and the chat-domain boundary").
+  `ReadChat` is the read plan (not read / whole / only around the owner's messages and mention anchors, with the mine and mention context widths, the resolved
+  `ignore_bot_senders` filter and how far back); `ReadPlan.Wider` says a changed plan reads more, including a larger `mention_context` or re-enabling bot/agent
+  mention senders. `EvaluateDoc` does the same for documents by their signals (Documents below).
 - **Daily ingestion** (`Engine.Ingest`): every batch goes through the evaluator; only what it stores is written, with its rule's days (a line past them is not
   written). For `mine.context` each chat keeps the last N messages in `select/<chat id>.json` (whole while not stored, the id alone once stored; no identity hints)
   and how many of the next still follow one of the owner's, saved after the commit, so a restart or a replayed batch loses and doubles nothing. Context messages
   stored when the owner's message comes go in at their time, not at the end of the day file.
-- **History writes** (`Engine.WriteHistory`): the same evaluator, with the chat's flags (`HistoryWrite.Chat`) and the import's windows around the owner's messages
-  (`HistoryWrite.NearMine`); each message is kept its own rule's days (`Engine.CutoffFor`). Omission lines have the chat's usual rule.
+- **History writes** (`Engine.WriteHistory`): the same evaluator, with the chat's flags (`HistoryWrite.Chat`), the import's windows around the owner's messages
+  (`HistoryWrite.NearMine`) and around mention anchors (`HistoryWrite.NearMention`), and — for a source with independent history rules — `HistoryWrite.Selection`
+  (the `Selection.HistoryView` the plan used); each message is kept its own rule's days (`Engine.CutoffFor`). Omission lines have the chat's usual rule.
 - **Retention ledger** (`retention.go`): a day file holds lines of different rules, so `chats/<id>/retention.json` records the rule (by name, not days: a rule's
   days changed later apply to what is stored) of every line another rule decided than the ledger's own, the chat's usual rule when the ledger began
   (`Selection.UsualRule`, also kept as the chat's `rule`). Lines are keyed by their day and a hash of minute, sender and text (attachments folded as
   `MergeMessages` compares them); identical lines of different rules get the union; a timezone change moves the entries with their lines. Lines written before
-  the ledger, and every line of a chat without one, have the chat's rule (none: `text_days`). Live ingestion writes the ledger inside its recovery intent;
-  history writes it before the day files.
+  the ledger, and every line of a chat without one, have the chat's rule (none: `text_days`). Live ingestion appends changed entries to `.retention.log` before
+  replacing the day files. History writes its ledger baseline before the day files.
 - **Pruning** (`Store.PruneSelected`): a day file goes when every line in it is past its days, stays when none is, and is otherwise rewritten without the lines
   that are, every other row byte for byte and in its order (headers, blank rows, hand-written rows, which always stay). A property test over thousands of random
   files and a fuzz target check it, as for merging. Attachments go with the last line that links them (the most attachment days of those lines); a file no line
@@ -495,18 +570,27 @@ can pass `{"day":"2026-01-02","approval":"<token>"}` to `kb.sent_markers`. The r
 line numbers and their provenance. Pass `next_after` back as `after` for the next page. Refresh the checkpoint
 after a selection or approval change. The host applies the selection and retention window on each request.
 
-Both calls report on the knowledge-ui module's importer. In a build without it (`persona_without_knowledge_ui`,
-`persona_core_only`) or with the module switched off, nothing is importing, and both answer `permission_denied` as
-for an unselected provider. Lines an import already wrote stay in the day files and are read like any other. The
-marks themselves are the core's: they come from the sent ledger and the day files, so an extension's `kb.day` with
-`sent.read` is marked with or without the module (`docs/extensions/extensions.md`, "Messages sent as the user").
+`kb.import_checkpoint` is a core read: the owner's consent plan, its approval and widening rules, the `STOP` record
+and the checkpoint projection are the declared core slice `server/internal/kb/historyconsent` (its
+`historyconsentadapt` owns the on-disk `history/plan-<source>.json` and `history/STOP` shapes, unchanged from the
+import's own files). The checkpoint therefore answers in a build without the knowledge-history module
+(`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`, `persona_core_only`) or with the
+module switched off (as `knowledge-history`, or as `knowledge-ui`, which switches the import off too) for an import
+the host still holds on disk; with no binding, plan or approval it answers `permission_denied` as for an unselected
+provider. `kb.sent_markers` still goes through the built-in importer's seam while the driver is the in-tree module,
+so it refuses without that module until the import runs as an installed provider (K3–K5 of #16266). Lines an import
+already wrote stay in the day files and are read like any other. The marks themselves are the core's: they come from
+the sent ledger and the day files, so an extension's `kb.day` with `sent.read` is marked with or without the module
+(`docs/extensions/extensions.md`, "Messages sent as the user").
 
 ### History import
 
 A chat source that can read a conversation backwards hands its older history to the knowledge base page by page: the live archive only reads forward from each connector's cursor,
 so a chat's messages from before it began come in through this separate, read-only import (connector side: `docs/protocol/connector-protocol.md` "History"). The writing is
-`server/internal/kb/history.go`; the driver that picks chats, paces the reads and stops on errors is the knowledge-ui module's `server/internal/modules/knowledge-ui/kbhistory` (docs/architecture/core-and-modules.md "Knowledge UI"), and the assistant's
-`kb_history_*` tools control it. It is **off by default**.
+`server/internal/kb/history.go`; the owner's consent — the source plan and its listed chats, the approval fingerprint, revoke and widening checks, `STOP` and the checkpoint
+projection — is the core domain slice `server/internal/kb/historyconsent` (with `historyconsentadapt` for the JSON files); the driver that picks chats, paces the reads and stops on
+errors is the knowledge-history module's `server/internal/modules/knowledge-history/kbhistory`, which imports that slice so the consent rules have one definition, and the
+assistant's `kb_history_*` tools control it. It is **off by default**.
 
 #### Writing
 
@@ -526,13 +610,17 @@ so a chat's messages from before it began come in through this separate, read-on
   `kb.attachment_days_by_source` set first, or old images are neither downloaded nor kept. Attachment days never go past `text_days` (`Engine.AttachmentDaysFor`): an
   attachment belongs to its line, a message past the text retention is never written, and its day file is deleted, so a longer attachment retention would only keep files no
   line points to. Set `text_days` as long as the attachments you want (for example 3650 days for both on imported chats).
-- **Personal reads** (`AnchorFilter`): for a chat read backwards, keep each anchor (the owner's own message; the caller decides) with `Span` messages on either side (the
-  `mine` rule's `context`; a negative span keeps the anchor alone), and each message `Keep` picks (one that mentions the owner) on its own, splitting the gap it falls
-  in; overlapping windows merge, everything else is counted and dropped. Each gap next to a kept window becomes one line `[……此处省略 N 条]` ("N messages left out
+- **Personal reads** (`AnchorFilter`): for a chat read backwards, keep each anchor with its class's context on either side: the owner's own message with the `mine`
+  rule's `context` (`Span`; a negative span keeps the anchor alone), and a message that mentions the owner with the `mentions` rule's `context` (`MentionSpan`; zero
+  means the mentioned message alone, in which case `Keep` picks it on its own), splitting the gap it falls in; overlapping windows merge, everything else is counted
+  and dropped. The mention seed predicate is `Selection.MentionOwns` over the chat's resolved history view (the same predicate `WriteHistory` evaluates with), so
+  `include_all` and `ignore_bot_senders` apply here exactly as in daily ingestion: a bot/agent @-mention the rule ignores is neither an anchor nor a `NearMention`
+  window seed. Window-kept messages are reported to the writer as `NearMine` / `NearMention` by the anchor class that kept them; a bot message inside a `mine` window
+  is still reported `NearMine` and kept as context. Each gap next to a kept window becomes one line `[……此处省略 N 条]` ("N messages left out
   here", sender `·`). The design first said a line before and after every window; one line per gap says the same without two lines for one gap between close windows. The line
   is stamped with the oldest message it stands for, not the window's edge: that time is in the gap, so the line sorts between the two windows in the day files (written in the
-  same batch after the older window), and it lands on the right day when a gap spans days. The filter holds at most 50 messages, and its state is saved with the chat's
-  progress, so an import resumes mid-window. Sources that can search for anchors build the windows by position instead and write the gaps with `OmissionLine` ("What is read" below).
+  same batch after the older window), and it lands on the right day when a gap spans days. The filter buffers at most the largest configured span, and its state is saved with the chat's
+  progress, so an import resumes mid-window (the current window's anchor class is part of the state). Sources that can search for anchors build the windows by position instead and write the gaps with `OmissionLine` ("What is read" below).
 - **Progress** (`Store.HistoryState` / `PutHistoryState`): one `history/state/<chat id>.json` per chat (mode, cursor, read and written counts, state `running` / `done` /
   `paused` / `error` / `unreadable`, last error, the anchor filter's state, the position windows read), written atomically after every page; a crash between writing a page and
   saving its state rereads the page, which adds nothing. A temporary failure (pacing) is `paused`, a chat the source refuses `error`, and a conversation the account left or
@@ -583,26 +671,32 @@ have (often one the account left) is added as `unlisted` and judged as a group, 
 
 Approving (`kb_history_resume`) records `approved`, the read plan of every chat that is read, and `approved_unlisted`, that of a chat outside the list: a
 fingerprint of what the owner saw. Before every call the driver compares what the selection reads now: a chat read more (one that was not read, a whole chat that
-was read personally, a kind of personal message not looked for, a larger `mine` context, further back: `ReadPlan.Wider`), a new chat in a refreshed list that is read, or an unlisted chat
-added by the search takes the approval back; the run ends and the owner gets a push, and nothing more is read until the plan is approved again. A change that
-reads less needs no approval and applies from the next page.
+was read personally, a kind of personal message not looked for, a larger `mine` or `mentions` context, bot/agent mention senders the approval excluded, further back:
+`ReadPlan.Wider` and the consent `Read.Wider` on the same fields, including the expand-only `ignore_bot_senders` record field), a new chat in a refreshed list that
+is read, or an unlisted chat added by the search takes the approval back; the run ends and the owner gets a push, and nothing more is read until the plan is approved
+again. A change that reads less needs no approval and applies from the next page (enabling `ignore_bot_senders` is such a narrowing).
 
 #### What is read
 
 - **whole**: read backwards from the newest page with `connectors.history` (`before` = the cursor the last page answered), until the start of the conversation
   (`HistoryPage.AtStart`, a message at position 0, or no older cursor) or as far back as the chat's days go. A source answering the same cursor again is a chat
-  `error` (`cursor_stuck`). When the `mine` rule reads context, the filter around the owner's messages runs too, so those lines keep the `mine` rule's days.
+  `error` (`cursor_stuck`). When a personal rule reads context, the filter around that class's anchors runs too, so those lines keep the rule's days.
 - **personal**, from a source that cannot search: the same backward read through `AnchorFilter`: the owner's messages with the `mine` rule's `context` on each
-  side, and messages that mention the owner (`mentioned`, `mentioned_all`) on their own. For such chats the import pages through the whole conversation to find
+  side, and messages that mention the owner (`mentioned`, `mentioned_all`) with the `mentions` rule's `context` on each side (zero: the mentioned message alone,
+  kept by `Keep`). Both mention seed predicates are the selection's unified `MentionOwns`, so `ignore_bot_senders` filters bot/agent senders before any window opens.
+  For such chats the import pages through the whole conversation to find
   them; the plan shows the estimate so the owner can exclude big chats per item.
 - **personal**, from a source with `history_anchors`, whose positions are consecutive numbers:
   1. The owner's messages are gathered for the whole account, one calendar year at a time from this year back as far as a personal read goes
      (`connectors.history_anchors`, paged), into `history/anchors-<source>.json` (resumable; identity hints never written; a selection that goes further back
-     later adds the years before), then grouped by chat.
-  2. In each chat, the window around every anchor is read: `context` positions on each side of the owner's own message, the message alone for one that only
-     mentions the owner. Around the anchor first (`around`), then `before` or `after` until covered. Windows that overlap or touch merge, and positions already
+     later adds the years before), then grouped by chat. Search hits carry the mine/mention flags and position but no `sender_type`.
+  2. In each chat, the window around every anchor is read: the `mine` context positions on each side of the owner's own message and the `mentions` context
+     positions on each side of one that only mentions the owner (zero leaves that anchor at its own position). Around the anchor first (`around`), then `before` or `after` until covered. Windows that overlap or touch merge, and positions already
      kept are never asked for again (the state keeps the ranges covered). A message read that is the owner's or mentions the owner becomes an anchor too, since a
-     search can miss one. Covered means kept: a position a page returned outside every window is not covered, so when a later anchor widens a window over it, it
+     search can miss one. Because the around page returns the full `SourceMessage`, it is also the first place a search mention anchor's `sender_type` is known:
+     when `ignore_bot_senders` is on and the page proves a mention-class anchor is a `bot`/`agent` sender, that anchor is removed before the windows are rebuilt, so
+     it opens no `NearMention` window and is not written as a mention; a same-page human mention or owner window is unaffected, and bot messages inside a `mine`
+     window still keep their context. A page that omits `sender_type` leaves the search anchor in place (fail open). Covered means kept: a position a page returned outside every window is not covered, so when a later anchor widens a window over it, it
      is read again there (otherwise it would be missing with no omission line for it).
   3. Once every window is read, each gap between two windows gets one omission line with the number of positions it leaves out, stamped with the older window's newest
      message (its time is all that is known of the gap); the gap below the oldest window gets one stamped a minute before it. None is written above the newest window: those
@@ -766,7 +860,7 @@ Files record clock times, not timezones, so each file declares its timezone and 
   - Write first to `messages.rezone/`, then swap with `messages/`, so each chat is entirely new or entirely old.
   - Interrupted work resumes next time: before the swap, original files remain untouched; after it, only `messages.old/` needs deletion. The same data is never converted twice.
 - **Timelines:** `log.md`'s heading includes the timezone (`# 时间线 · Asia/Shanghai`, "Timeline"; bare `# 时间线` means the hub's timezone). Rewrite the whole file once.
-- **When to move:** call `Rezone` when the manager opens the knowledge base (`kbOpenLocked` in `assistant/kb.go`) and before each archive round (`kbRound`); do not move if the user timezone cannot be read. Once all data is moved, the same timezone does not trigger another traversal.
+- **When to move:** call `Rezone` when the manager opens the knowledge base (`kbOpenLocked` in `assistant/knowledge/kb.go`) and before each archive round (`kbRound`); do not move if the user timezone cannot be read. Once all data is moved, the same timezone does not trigger another traversal.
   If the phone changes timezone (travel), the next round moves everything to it.
 - **Reads and writes use the same timezone:**
   - Before reading or writing a chat, ensure it is in the current timezone;
@@ -959,7 +1053,7 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
   `kb_get` (profile + last 7 days' messages) / `kb_update` (create projects, edit profiles, tag, link, add timeline entries; manual tags lock and are not overwritten by compression);
   live snapshots include the 6 most important projects and 8 chats that have not ended ("Chat state and finished projects"). These four tools belong to the assistant (parameter defaults, limits and model-facing copy in `assistant/tools_apps.go`),
   and since 2026-11-04 so does the knowledge base, so they call the engine directly (formerly bus calls to hub `kb.search` / `kb.list` / `kb.get` / `kb.update`).
-- **What `kb_get` hands the model** (#7316, `assistant/kb_get_fit.go`): a project's people (every member of each group chat linked to it, thousands for a large one)
+- **What `kb_get` hands the model** (#7316, `assistant/knowledge/kb_get_fit.go`): a project's people (every member of each group chat linked to it, thousands for a large one)
   are folded to 20, ranked as the detail's links are (importance, relevance, last seen), with a line giving the total and the meta.json that has them all. Any result
   past 20,000 estimated tokens (a CJK character as 1.25, an ASCII one as half) is cut at a line's end (inside the line when it began over 2,000 bytes back), with a
   line saying how much was left out and where the files are: Claude Code refuses an MCP tool's output past 25,000 tokens. Only the tool's text changes; the
@@ -1149,7 +1243,7 @@ A person's `summary` and `log` used to be dropped without a word (and `summary` 
 
 ### Person profiles
 
-A person's summary.md (`WritePersonSummary`) is written from what is known: the user's confirmed facts (`pinned`), the note, the projects and chats, the direct chat's summary. What a writer has learned about the person (an extension that keeps track of the people the user deals with, or the user) goes in a **profile** of its own, in four parts kept apart (`kb/profile.go`):
+A person's summary.md (`WritePersonSummary`) is written from what is known: the user's confirmed facts (`pinned`), the note, the projects and chats, the direct chat's summary. Group-chat entries show the name and link, while the group's current one-line update lives in the chat's metadata. Project entries show only the name and link, and the current progress is on the project's own page. What a writer has learned about the person (an extension that keeps track of the people the user deals with, or the user) goes in a **profile** of its own, in four parts kept apart (`kb/profile.go`):
 
 | Part | What | Each item |
 | --- | --- | --- |
@@ -1243,7 +1337,7 @@ forgotten is sent only after source files and index deletion succeed. Notificati
 
 ## App API
 
-Since 2026-11-04 the hub forwards these APIs unchanged to the manager (`assistantwire.Routes`, `assistant/kb_routes.go`), preserving paths and fields; disconnected managers return `503 assistant_offline`,
+Since 2026-11-04 the hub forwards these APIs unchanged to the manager (`assistantwire.Routes`, `assistant/knowledge/kb_routes.go`), preserving paths and fields; disconnected managers return `503 assistant_offline`,
 and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 
 | Endpoint | Purpose |
@@ -1262,7 +1356,7 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 | `GET /api/v1/kb/moments/{id}` | One archived Moments post (`post`, `markdown`: body + all comments), opened from a project's Related Moments |
 | `GET /api/v1/kb/chats/{id}/context` | What the knowledge base knows about a chat (`chat_id`, `chat_name`, `kind`, `summary`, first three projects as `projects: [{name, summary}]`), same context the hub puts in prompts; read-only, used by plugin /agent (#1484) |
 | `GET /api/v1/kb/chats/{id}/days/{day}` | All messages for a chat day (`messages[].n` is the file line number), and neighboring days with messages (`prev` / `next`) |
-| `GET /api/v1/kb/stats` | The knowledge base at a glance, for the Overview (hub feature `kb_stats`, full credentials only, `assistant/kb_stats.go`): see "Stats" below |
+| `GET /api/v1/kb/stats` | The knowledge base at a glance, for the Overview (hub feature `kb_stats`, full credentials only, `assistant/knowledge/kb_stats.go`): see "Stats" below |
 
 ### Stats
 
@@ -1284,10 +1378,65 @@ every client shows the same numbers:
   or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index
   that is up to date with files that have not changed keeps the time of its last change.
 
+## Command line: `personad kb put-doc`
+
+Local scripts and scheduled automation on a computer write a controlled document as the owner with the official,
+credential-free CLI (the same channel family as `personad notify` / `personad ask`, [../integrations/script-cli.md](../integrations/script-cli.md)):
+
+```bash
+personad kb put-doc \
+  --id monthly-summary-2026-11 \
+  --title "Monthly Summary 2026-11" \
+  --body-file ./monthly-summary.md \
+  --category finance \
+  --tags finance,monthly,auto-sync \
+  --projects my-project \
+  --at 2026-11-30T12:00:00Z \
+  --json
+```
+
+`--body` takes the text directly; `--body-file <path>` reads a file and `--body-file -` reads the body from stdin.
+`--input-json <file|->` feeds a full `kbwire.DocWrite` object with the same fields as
+`PUT /api/v1/kb/docs/{id}/content` (`id`, `title`, `summary`, `body`, `category`, `tags`, `sensitive`, `at`,
+`projects`, `expected_revision`); explicit flags override the feed, and the feed is decoded strictly (unknown fields
+are rejected). Repeatable `--tags` / `--projects` accept comma-separated lists (and repeated flags). `--json` prints
+the `DocWriteResult` (`id`, `revision`, `created` / `unchanged`, `sensitive`, `category`, `modified_at`) as one JSON
+line on success and a JSON error on failure; without `--json` the command prints one human line such as
+`personad kb put-doc: monthly-summary-2026-11 revision 1 (created) [sensitive]`. Exit codes: `0` written or unchanged,
+`1` the write was rejected (`permission_denied` for another writer, `conflict` for a stale `--expected-revision`, …),
+`2` a bad command line / payload or a manager `invalid_params`, `3` the local node, hub link or knowledge base is
+unavailable (including an older node answering `unknown kind`), `130` interrupted.
+
+The command never reads `hub.json` or any token. It sends one request line to the local node's socket (`node.sock`,
+`0600` in the user's data directory); the resident node forwards `kb.cli_put_doc` on its authenticated Persona Link
+to the machine's manager, where the knowledge module calls `Engine.PutUserDoc` — the owner writer (`writer="user"`)
+behind the full-role HTTP route. A machine that runs the hub itself uses the same socket and entry; there is no
+separate hub-only path. The manager applies the unchanged `kb.put_doc` contract (#19192):
+
+- `id` is the same traversal-safe ASCII slug as the HTTP path id (letters, digits, `.`, `_`, `-`, alphanumeric first
+  and last, no `..`, at most 120 bytes); title ≤ 200 runes, summary ≤ 1000 runes, body ≤ 512 KiB, category ≤ 40
+  bytes as a lowercase slug, at most 32 tags of ≤ 64 runes and 20 projects.
+- A SHA-256 digest of the normalized payload makes an identical retry return `unchanged: true` with the same revision
+  and no disk rewrite; a changed payload increments `revision` (the first write is revision 1).
+- `projects` must name existing projects (a slug, or a name/alias the engine resolves); an unknown project is rejected
+  as `invalid_params` (`no project "<name>"`).
+- `category` of `health`, `finance`, `relationships`, `emotion` or `legal_id` always marks the document sensitive even
+  without `--sensitive`; extension readers then see it only when their trust is owner or their category grants cover
+  it ("Extensions organizing the knowledge base" below and [health.md](health.md) "Information categories").
+- A document already owned by another writer (a connector or an extension) is refused with
+  `permission_denied` (`kb.ErrNotDocWriter`); `--expected-revision` adds optimistic concurrency (`conflict` on
+  mismatch). The stored document is locked and tagged, so background LLM tagging neither overwrites its tags nor
+  sends its summary to a model.
+
+This channel is for the owner's own periodic summaries (for example aggregated finance or health reports): the
+calling script stays token-free and the write is attributed to the user rather than to an extension. Extension-owned
+periodic writes still use the extension RPC envelope `kb.extension_put_doc`
+([../extensions/extensions.md](../extensions/extensions.md) "Knowledge base RPC").
+
 ## A chat's Inbox items
 
 A chat's page leads to the Inbox items that came from it, and an item leads back to the chat's page (#15356,
-`assistant/kb_inbox.go`, with the Inbox's side in `assistant/inbox_kb_chat.go`). Neither side keeps a message id, so a message is matched on its time, sender and text.
+`assistant/knowledge/kb_inbox.go`, with the Inbox's side in `assistant/inbox_kb_chat.go`). Neither side keeps a message id, so a message is matched on its time, sender and text.
 
 - **Which items**: an item is a chat's when its connector and thread are the chat's `connector` (in an older file, its
   `source`) and `source_id`, whatever the connector, or when the chat is the one the AI twin reads for it (`kbChatOf` in

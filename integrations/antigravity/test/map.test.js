@@ -10,12 +10,15 @@ import {
   cleanAssistantText,
   cleanGenericOutput,
   cleanUserText,
+  hasExternalOutput,
+  lookupCachedItem,
   mapPermissionToolCall,
   mapToolCall,
   mapToolInput,
   mapToolName,
   personaModeToAgy,
   stepsToItems,
+  stepsToItemsAsync,
   toAgyId,
   toPersonaId,
   workspacePathOf,
@@ -973,5 +976,176 @@ describe('antigravity transcript and tool mapping', () => {
       workspacePathOf({ WorkspaceURIs: [undefined, 'file://attacker.example/secret', 'file:////evil.example/share', 'file:///workspace/ok'] }, '/fallback'),
       '/workspace/ok',
     )
+  })
+
+  it('recovers external output.txt without truncated_fields on full lookup and reports full_size on pages', () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'agy-ext-output-'))
+    try {
+      const output = join(brainDir, '.system_generated', 'steps', '2', 'output.txt')
+      mkdirSync(dirname(output), { recursive: true })
+      const body = 'COMPLETE_OUTPUT_' + 'z'.repeat(12000)
+      const fullContent = `Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\nCommand exited with code 0.\n\nCommand output:\n${body}`
+      writeFileSync(output, fullContent)
+      const previewNotice =
+        'Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\n' +
+        `The tool's output was truncated due to being too long. You can find the full output in a file at file://${output}.\n\nHere is a short preview.`
+      const steps = [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-03T11:39:00Z', content: 'run search' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-03T11:39:01Z', tool_calls: [{ name: 'run_command', args: { CommandLine: 'rg x' } }] },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-12-03T11:39:21Z', content: previewNotice },
+      ]
+      assert.equal(hasExternalOutput(steps[2]), true)
+      const paged = stepsToItems(steps, { brainDir, full: false, cacheKey: `k:${brainDir}`, cacheSlot: `s:${brainDir}` })
+      const toolResult = paged.items.find((it) => it.kind === 'tool_result')
+      assert.equal(toolResult.full_size, Buffer.byteLength(fullContent))
+      assert.equal(lookupCachedItem(`k:${brainDir}`, steps, toolResult.id, steps.length, true), null)
+
+      const hydrated = stepsToItems(steps, { brainDir, full: true, targetItemId: toolResult.id })
+      assert.equal(hydrated.items.length, 1)
+      assert.equal(hydrated.items[0].full_size, undefined)
+      assert.ok(hydrated.items[0].text.includes(body))
+      assert.ok(!hydrated.items[0].text.includes("You can find the full output"))
+    } finally {
+      rmSync(brainDir, { recursive: true, force: true })
+    }
+  })
+
+  it('targeted turn_duration lookup matches full mapping for media-only, mixed-media, empty, compact, and text USER_INPUT turns', async () => {
+    const at = '2026-12-03T12:00:00Z'
+    const cases = [
+      {
+        name: 'media-only user turn with includeMedia: true',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: '#media0',
+      },
+      {
+        name: 'non-image entry before image entry with includeMedia: true',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [
+            { mime_type: 'application/pdf', uri: 'file:///work/doc.pdf' },
+            { mime_type: 'image/png', uri: 'file:///work/b.png' },
+          ],
+        },
+        wantSuffix: '#media1',
+      },
+      {
+        name: 'media-only user turn with includeMedia: false omits user_item_id',
+        includeMedia: false,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'empty user turn with includeMedia: true omits user_item_id',
+        includeMedia: true,
+        userStep: { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '   ' },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'compact command omits user_item_id',
+        includeMedia: true,
+        userStep: { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '/compact' },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'text + media user turn uses #0',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Inspect this image',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: '#0',
+      },
+    ]
+
+    for (const tc of cases) {
+      const steps = [
+        tc.userStep,
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Done.' },
+      ]
+      const full = stepsToItems(steps, { turnEnded: true, includeMedia: tc.includeMedia })
+      const fullTd = full.items.find((it) => it.kind === 'turn_duration')
+      const openingUser = full.items.find((it) => it.role === 'user')
+      assert.ok(fullTd, `${tc.name}: full mapping must emit turn_duration`)
+      assert.equal(fullTd.turn_duration.user_item_id, openingUser?.id, `${tc.name}: full user_item_id matches opening user item`)
+      if (tc.wantSuffix) {
+        assert.ok(fullTd.turn_duration.user_item_id?.endsWith(tc.wantSuffix), `${tc.name}: expected suffix ${tc.wantSuffix}, got ${fullTd.turn_duration.user_item_id}`)
+      } else {
+        assert.equal(fullTd.turn_duration.user_item_id, undefined, `${tc.name}: expected no user_item_id`)
+      }
+
+      // Trailing turn_duration lookup (hit at finish())
+      const targeted = stepsToItems(steps, { turnEnded: true, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targeted.items, [fullTd], `${tc.name}: targeted sync lookup must match full`)
+      const targetedAsync = await stepsToItemsAsync(steps, { turnEnded: true, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targetedAsync.items, [fullTd], `${tc.name}: targeted async lookup must match full`)
+
+      // Mid-transcript turn_duration lookup (hit when next USER_INPUT closes the prior turn)
+      const withTurn2 = [
+        ...steps,
+        { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Next' },
+      ]
+      const targetedMid = stepsToItems(withTurn2, { turnEnded: false, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targetedMid.items, [fullTd], `${tc.name}: mid-transcript targeted lookup must match full`)
+    }
+  })
+
+  it('marks steered mid-turn USER_INPUT as queued, preserves opening turn_duration user_item_id, and leaves unsteered turns unmarked', async () => {
+    const at = '2026-12-05T14:00:00Z'
+    const steps = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Start task' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Partial answer before steer' },
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', steered: true, status: 'DONE', created_at: at, content: 'Check tests too', client_msg_id: 'cmsg-steer-1' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'All done.' },
+      // Unsteered turn 2 after an empty turn 2's reply -> turn 3 must never be marked queued.
+      { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Second turn empty' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }] },
+      { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Third turn' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Third answer.' },
+    ]
+
+    // 1. Live step.steered === true
+    const full = stepsToItems(steps, { turnEnded: true })
+    const users = full.items.filter((it) => it.role === 'user')
+    assert.deepEqual(users.map((u) => [u.text, u.queued === true]), [
+      ['Start task', false],
+      ['Check tests too', true],
+      ['Second turn empty', false],
+      ['Third turn', false],
+    ])
+    const tds = full.items.filter((it) => it.kind === 'turn_duration')
+    assert.equal(tds.length, 2, 'steered input must not split Turn 1 into a separate turn_duration')
+    assert.equal(tds[0].turn_duration.user_item_id, users[0].id, 'Turn 1 turn_duration stays anchored to opening USER_INPUT')
+    assert.equal(tds[1].turn_duration.user_item_id, users[3].id, 'Turn 3 turn_duration anchored to Turn 3 opening USER_INPUT')
+
+    // Targeted lookup on the pre-steer reply's line must NOT emit a premature turn_duration,
+    // while Turn 1's final turn_duration resolves with user_item_id = users[0].id.
+    const preSteerReply = full.items.find((it) => it.role === 'assistant' && it.text === 'Partial answer before steer')
+    const preSteerLine = preSteerReply.id.slice(0, preSteerReply.id.indexOf('#'))
+    const noPremature = stepsToItems(steps, { turnEnded: true, targetItemId: `${preSteerLine}#turn_duration` })
+    assert.deepEqual(noPremature.items, [])
+    const targetedFinal = await stepsToItemsAsync(steps, { turnEnded: true, targetItemId: tds[0].id })
+    assert.deepEqual(targetedFinal.items, [tds[0]])
+
+    // 2. Persisted trajectory steps without step.steered rely on isSteeredInput + ordinal across summaryOnly prefix chunks.
+    const persisted = steps.map(({ steered: _drop, ...rest }) => rest)
+    const isSteeredInput = (_idx, _text, ordinal, msgId) => msgId === 'cmsg-steer-1' || ordinal === 2
+    const prefixSummary = stepsToItems(persisted.slice(0, 2), { summaryOnly: true, isSteeredInput })
+    assert.equal(prefixSummary.summaryState.userOrdinal, 1)
+    const tailSummary = stepsToItems(persisted, { summaryOnly: true, startIndex: 2, summaryState: prefixSummary.summaryState, isSteeredInput })
+    assert.equal(tailSummary.summaryState.userOrdinal, 4)
+    assert.equal(tailSummary.lastText, 'Third answer.')
+
+    const fromPersisted = stepsToItems(persisted, { turnEnded: true, isSteeredInput })
+    assert.deepEqual(fromPersisted.items.filter((it) => it.role === 'user').map((u) => u.queued === true), [false, true, false, false])
+    assert.equal(fromPersisted.items.filter((it) => it.kind === 'turn_duration').length, 2)
   })
 })

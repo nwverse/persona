@@ -81,6 +81,7 @@ func webFrom(dir string, embedded fs.FS) http.Handler {
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		file := name
 		asset, hidden := strings.HasPrefix(name, "assets/"), strings.HasPrefix(path.Base(name), ".")
+		extensionZip := name == "browser-extension.zip"
 		kept := asset || name == webasset.Licenses // a file the build may keep gzipped (webasset.Precompressible)
 		// In the built-in copy an asset's .gz is how another asset is stored, never a file of its own (Vite makes none);
 		// so is the licenses' .gz, which falls back to index.html like any other path without a file. An asset's .br is
@@ -92,7 +93,7 @@ func webFrom(dir string, embedded fs.FS) http.Handler {
 			switch {
 			case builtIn && kept && !hidden && !storedForm && isFile(site, name+webasset.Suffix):
 				stored = true
-			case asset: // a missing hashed asset is a real 404, not the app
+			case asset || extensionZip: // missing downloads and hashed assets are not app routes
 				http.NotFound(w, r)
 				return
 			default:
@@ -100,16 +101,20 @@ func webFrom(dir string, embedded fs.FS) http.Handler {
 			}
 		}
 		root := rootFile(file)
-		switch {
-		// the shell, the service worker, the manifest and the icons (docs/web/web.md "Install as an app") are checked again on
-		// every load
-		case root:
-			w.Header().Set("Cache-Control", "no-cache")
-		case strings.HasPrefix(name, "assets/"):
-			// Vite names them by content hash
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		if w.Header().Get("Cache-Control") == "" {
+			switch {
+			// The shell, worker, icons and manifest are checked again on every load.
+			case root:
+				w.Header().Set("Cache-Control", "no-cache")
+			case asset:
+				// Vite names them by content hash.
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
 		}
-		if path.Ext(file) == ".webmanifest" { // not in Go's built-in table, and nosniff would leave it untyped
+		switch {
+		case extensionZip:
+			w.Header().Set("Content-Type", "application/zip")
+		case path.Ext(file) == ".webmanifest": // not in Go's built-in table, and nosniff would leave it untyped
 			w.Header().Set("Content-Type", "application/manifest+json")
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")

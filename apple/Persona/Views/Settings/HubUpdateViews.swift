@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// What the hub page needs from the app: the hub, error reporting, and where the status lives for the rest of the app
@@ -23,8 +24,14 @@ struct HubUpdateDeps {
     /// The hub predates updates in the app (no /api/v1/hub/update).
     private(set) var unsupported = false
     private(set) var checking = false
+    private(set) var savingSource = false
+    var cancelling: Bool { cancelInFlight || status?.cancelling == true }
     private(set) var error: String?
+    private var cancelInFlight = false
     @ObservationIgnored private let deps: HubUpdateDeps
+    @ObservationIgnored private var checkSeq = 0
+    /// A status applied while a request is in flight takes precedence over its reply.
+    @ObservationIgnored private var statusRevision = 0
     /// Monotonic tag for history writes: a slower, earlier GET must not overwrite a newer reload's snapshot.
     @ObservationIgnored private var historyGeneration = 0
 
@@ -45,20 +52,22 @@ struct HubUpdateDeps {
         // claim a newer one, so a delayed inline snapshot is dropped instead of covering the fresher reload.
         let gen = historyGeneration + 1
         historyGeneration = gen
+        let revision = statusRevision
         // Status and history are independent GETs: issue both at once instead of making history wait for status.
         async let respStatus = api.hubUpdate()
         // try? here (not on respStatus): only the status request's 404 may mark the hub unsupported, never history's.
         async let respHistory = (try? api.hubUpdateHistory()) ?? []
         do {
             // apply before assigning history, as before: it may spawn reloadHistory, which claims the last word.
-            apply(try await respStatus)
+            let fetched = try await respStatus
+            if revision == statusRevision { apply(fetched) }
             let h = await respHistory
             if gen == historyGeneration { history = h }
             error = nil
         } catch let e as APIError where e.status == 404 {
-            unsupported = true
+            if revision == statusRevision { unsupported = true }
         } catch {
-            if !error.isCancellation {
+            if revision == statusRevision && !error.isCancellation {
                 self.error = error.shown ?? (status == nil ? Self.unreachable : self.error)
             }
         }
@@ -67,7 +76,9 @@ struct HubUpdateDeps {
 
     /// A newer status (from a request here, or the `hub_update` event).
     func apply(_ s: HubUpdateStatus) {
-        let finished = status?.state != s.state && ["updated", "rolled_back", "failed"].contains(s.state)
+        let finished = status?.state != s.state && (["updated", "rolled_back", "failed"].contains(s.state) ||
+            (s.state == "idle" && status?.working == true))
+        statusRevision += 1
         status = s
         deps.publish(s)
         if finished { Task { await reloadHistory() } }
@@ -80,17 +91,53 @@ struct HubUpdateDeps {
         if let h = try? await api.hubUpdateHistory(), gen == historyGeneration { history = h }
     }
 
-    func check() async {
-        guard let api = deps.api() else { return }
+    func check(preview: Bool = false, expectedSource: String? = nil) async {
+        guard !savingSource, let api = deps.api() else { return }
+        let expectedSource = expectedSource ?? status.map { $0.source ?? "release" }
+        checkSeq += 1
+        let seq = checkSeq
         checking = true
-        defer { checking = false }
-        do { apply(try await api.checkHubUpdate()) } catch { deps.report(error) }
+        defer { if checkSeq == seq { checking = false } }
+        do {
+            let next = try await api.checkHubUpdate(preview: preview)
+            guard checkSeq == seq else { return }
+            if let expectedSource, (status?.source ?? "release") != expectedSource || (next.source ?? "release") != expectedSource { return }
+            if status?.working == true && !next.working { return }
+            apply(next)
+        } catch {
+            if checkSeq == seq && (expectedSource == nil || expectedSource == (status?.source ?? "release")) { deps.report(error) }
+        }
+    }
+
+    private func supersedeCheck() {
+        checkSeq += 1
+        checking = false
     }
 
     /// Starts the update; `now` is the second confirmation's Update Now (it does not wait for idle).
     func update(now: Bool) async {
-        guard let api = deps.api() else { return }
-        do { apply(try await api.startHubUpdate(now: now)) } catch { deps.report(error) }
+        guard !savingSource, let api = deps.api() else { return }
+        supersedeCheck()
+        let revision = statusRevision
+        let target = !now && status?.isWebDevSource == true && status?.supportsPreview == true ? "latest" : nil
+        do {
+            let next = try await api.startHubUpdate(now: now, target: target)
+            if revision == statusRevision { apply(next) }
+        } catch { deps.report(error) }
+    }
+
+    func cancel() async {
+        guard !cancelling, let api = deps.api() else { return }
+        cancelInFlight = true
+        defer { cancelInFlight = false }
+        let revision = statusRevision
+        do {
+            let next = try await api.cancelHubUpdate()
+            if revision == statusRevision { apply(next) }
+        } catch {
+            deps.report(error)
+            await load()
+        }
     }
 
     func setAuto(_ on: Bool) async {
@@ -98,15 +145,271 @@ struct HubUpdateDeps {
         do { apply(try await api.setHubUpdate(auto: on)) } catch { deps.report(error) }
     }
 
+    func setSource(_ next: HubUpdateSource) async {
+        guard !savingSource, let api = deps.api() else { return }
+        supersedeCheck()
+        savingSource = true
+        let updated: HubUpdateStatus
+        do {
+            defer { savingSource = false }
+            updated = try await api.setHubUpdate(source: next)
+            apply(updated)
+        } catch {
+            deps.report(error)
+            return
+        }
+        if updated.shouldAutoCheckAfterSourceSwitch {
+            await check(preview: true, expectedSource: updated.source ?? "release")
+        }
+    }
+
     func setBeta(_ on: Bool) async {
-        guard let api = deps.api() else { return }
-        do { apply(try await api.setHubUpdate(beta: on)) } catch { deps.report(error) }
+        await setSource(on ? .beta : .release)
     }
 
     /// 「自动更新已开启」 seen: not shown again.
     func noticeSeen() async {
         guard let api = deps.api() else { return }
         do { apply(try await api.setHubUpdate(noticeSeen: true)) } catch { deps.report(error) }
+    }
+}
+
+/// Pure presentation helpers for `HubSettingsPage` (source picker options/disablement, web-dev metadata,
+/// structured `development_progress` formatting, cancel state, and history badges).
+enum HubUpdatePresentation {
+    struct SourceOption: Equatable, Identifiable {
+        var source: HubUpdateSource
+        var title: String
+        var isSelected: Bool
+        var isEnabled: Bool
+        var id: HubUpdateSource { source }
+    }
+
+    struct VersionMetadata: Equatable {
+        var branch: String?
+        var commit: String?
+        var updatedText: String?
+    }
+
+    struct ProgressSummary: Equatable {
+        var phaseTitle: String
+        var stepTitle: String
+        var stepCounter: String?
+        var fraction: Double?
+        var percentText: String?
+        var detailLine: String?
+        var elapsedText: String?
+    }
+
+    struct CancelAction: Equatable {
+        var title: String
+        var isDisabled: Bool
+    }
+
+    static func showsSourcePicker(_ status: HubUpdateStatus) -> Bool {
+        status.source != nil && status.channel == "release"
+    }
+
+    static func sourceTitle(_ source: HubUpdateSource) -> String {
+        switch source {
+        case .release: String(localized: "Release")
+        case .beta: String(localized: "Beta (prereleases)")
+        case .webDev: String(localized: "Web development")
+        }
+    }
+
+    static func sourceOptions(for status: HubUpdateStatus) -> [SourceOption] {
+        var sources: [HubUpdateSource] = [.release, .beta]
+        if status.development != nil { sources.append(.webDev) }
+        let selected = status.updateSource
+        return sources.map { source in
+            let enabled = source == .webDev ? status.development?.configured == true : true
+            return SourceOption(
+                source: source,
+                title: sourceTitle(source),
+                isSelected: source == selected,
+                isEnabled: enabled
+            )
+        }
+    }
+
+    static func isSourceSwitchDisabled(_ status: HubUpdateStatus, savingSource: Bool) -> Bool {
+        status.working || savingSource
+    }
+
+    static func isCheckDisabled(_ status: HubUpdateStatus, checking: Bool, savingSource: Bool) -> Bool {
+        checking || status.working || savingSource
+    }
+
+    static func isUpdateDisabled(_ status: HubUpdateStatus, savingSource: Bool) -> Bool {
+        savingSource || status.working
+    }
+
+    static func developmentUnavailableReason(_ status: HubUpdateStatus) -> String? {
+        guard showsSourcePicker(status), let dev = status.development, !dev.configured else { return nil }
+        if let why = trimmedNonEmpty(dev.why) { return why }
+        return String(localized: "Web development updates need a Linux or macOS hub that starts the built-in assistant.")
+    }
+
+    static func autoSectionFooter(_ status: HubUpdateStatus) -> String {
+        guard showsSourcePicker(status) else {
+            return String(localized: "When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward.")
+        }
+        switch status.updateSource {
+        case .release:
+            return String(localized: "Tracks stable releases. When auto-update is on, new versions install once the assistant and all agents are idle. An update in progress must finish before switching sources.")
+        case .beta:
+            return String(localized: "Tracks prereleases from the beta channel. Choose Release to return to stable updates. An update in progress must finish before switching sources.")
+        case .webDev:
+            return String(localized: "Tracks Web development builds from the configured branch. Auto-update checks hourly, backs up before installing, and turns off if you switch sources. An update in progress must finish before switching sources.")
+        }
+    }
+
+    static func shortCommit(_ commit: String?) -> String? {
+        guard let trimmed = trimmedNonEmpty(commit) else { return nil }
+        return String(trimmed.prefix(12))
+    }
+
+    static func versionMetadata(for status: HubUpdateStatus, now: Date = AppClock.now) -> VersionMetadata? {
+        let isWebDevBuild = status.runningChannel == "web-dev"
+        let commit = shortCommit(status.development?.currentCommit)
+        guard isWebDevBuild || commit != nil else { return nil }
+        let branch = trimmedNonEmpty(status.development?.branch)
+        let updated = WhenText.text(of: status.development?.currentUpdatedAt, now: now)
+        let updatedText = updated.isEmpty ? nil : updated
+        if branch == nil && commit == nil && updatedText == nil { return nil }
+        return VersionMetadata(branch: branch, commit: commit, updatedText: updatedText)
+    }
+
+    static func latestSubtitle(for latest: HubUpdateStatus.Latest, now: Date = AppClock.now) -> String? {
+        var parts: [String] = []
+        if let branch = trimmedNonEmpty(latest.branch) { parts.append(branch) }
+        if let commit = shortCommit(latest.commit) { parts.append(commit) }
+        let updated = WhenText.text(of: latest.updatedAt, now: now)
+        if !updated.isEmpty { parts.append(updated) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func workingTitle(for status: HubUpdateStatus, cancelling: Bool) -> String {
+        let isCancelling = cancelling || status.cancelling
+        guard isCancelling else { return status.stateTitle }
+        if status.state == "backing_up", !isEarlyPreflight(status.developmentProgress) {
+            return String(localized: "Will stop after backup finishes…")
+        }
+        return String(localized: "Cancelling…")
+    }
+
+    static func progressSummary(for status: HubUpdateStatus, cancelling: Bool = false) -> ProgressSummary? {
+        guard let progress = status.developmentProgress, progress.phase == status.state else { return nil }
+        let stepCounter = progress.stepIndex > 0 && progress.stepTotal > 0 ? "\(progress.stepIndex)/\(progress.stepTotal)" : nil
+        let clampedPercent = progress.percent.map { min(100, max(0, $0)) }
+        let fraction = clampedPercent.map { Double($0) / 100.0 }
+        let percentText = clampedPercent.map { "\($0)%" }
+
+        var details: [String] = []
+        if let itemLabel = trimmedNonEmpty(progress.itemLabel) {
+            details.append(itemLabel)
+        }
+        if let bytesDone = progress.bytesDone {
+            let doneText = MetricFormat.bytes(max(0, bytesDone))
+            if let bytesTotal = progress.bytesTotal, bytesTotal > 0 {
+                details.append("\(doneText) / \(MetricFormat.bytes(bytesTotal))")
+            } else {
+                details.append(doneText)
+            }
+        }
+        if let bytesPerSecond = progress.bytesPerSecond, bytesPerSecond > 0 {
+            details.append(MetricFormat.rate(Double(bytesPerSecond)))
+        }
+        if let done = progress.itemDone, let total = progress.itemTotal, total > 0 {
+            details.append(itemCountText(step: progress.step, done: done, total: total))
+        }
+
+        let elapsedText: String? = progress.elapsedSeconds >= 0
+            ? String(localized: "Elapsed \(formatDuration(seconds: progress.elapsedSeconds))")
+            : nil
+
+        return ProgressSummary(
+            phaseTitle: workingTitle(for: status, cancelling: cancelling),
+            stepTitle: stepTitle(progress.step),
+            stepCounter: stepCounter,
+            fraction: fraction,
+            percentText: percentText,
+            detailLine: details.isEmpty ? nil : details.joined(separator: " · "),
+            elapsedText: elapsedText
+        )
+    }
+
+    static func cancelAction(for status: HubUpdateStatus, cancelling: Bool) -> CancelAction? {
+        guard status.canCancel else { return nil }
+        let isCancelling = cancelling || status.cancelling
+        return CancelAction(
+            title: isCancelling ? String(localized: "Cancelling…") : String(localized: "Cancel Update"),
+            isDisabled: isCancelling
+        )
+    }
+
+    static func historySourceBadge(for record: HubUpdateRecord) -> String? {
+        guard let raw = trimmedNonEmpty(record.source) else { return nil }
+        if let source = HubUpdateSource(rawValue: raw) {
+            return source == .release ? nil : sourceTitle(source)
+        }
+        return raw
+    }
+
+    static func historyCommit(for record: HubUpdateRecord) -> String? {
+        guard let short = shortCommit(record.commit) else { return nil }
+        if record.toVersion.localizedCaseInsensitiveContains(short) { return nil }
+        return short
+    }
+
+    static func stepTitle(_ step: String) -> String {
+        switch step {
+        case "preflight": String(localized: "Check backup settings")
+        case "fetch": String(localized: "Fetch commit")
+        case "npm_install": String(localized: "Install Web dependencies")
+        case "web_build": String(localized: "Build Web app and public sharing")
+        case "runtime_packages": String(localized: "Package runtime assets")
+        case "go_build": String(localized: "Compile programs")
+        case "manifest": String(localized: "Verify package checksums")
+        case "quiesce": String(localized: "Pause writers")
+        case "database_dump": String(localized: "Dump databases")
+        case "archive_files": String(localized: "Archive history files")
+        case "archive_programs": String(localized: "Archive programs and computer packages")
+        case "resume_writers": String(localized: "Resume writers")
+        case "verify_snapshot": String(localized: "Verify snapshot")
+        case "prepare_artifacts": String(localized: "Stage programs and computer packages")
+        default:
+            trimmedNonEmpty(step.replacingOccurrences(of: "_", with: " ")) ?? String(localized: "Current step")
+        }
+    }
+
+    static func formatDuration(seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s < 60 { return String(localized: "\(s) s") }
+        if s < 3600 {
+            return s % 60 == 0
+                ? String(localized: "\(s / 60) min [Chat View a38788]")
+                : String(localized: "\(s / 60)m \(s % 60)s")
+        }
+        return String(localized: "\(s / 3600) hr \(s % 3600 / 60) min")
+    }
+
+    private static func itemCountText(step: String, done: Int, total: Int) -> String {
+        switch step {
+        case "archive_files": String(localized: "Files \(done)/\(total)")
+        case "database_dump": String(localized: "Databases \(done)/\(total)")
+        default: String(localized: "Items \(done)/\(total)")
+        }
+    }
+
+    private static func isEarlyPreflight(_ progress: HubUpdateStatus.DevelopmentProgress?) -> Bool {
+        progress?.phase == "backing_up" && progress?.step == "preflight" && progress?.stepTotal == 1
+    }
+
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 }
 
@@ -128,7 +431,7 @@ struct HubSettingsPage: View {
             } else if let s = model.status {
                 versionSection(s)
                 updateSection(s)
-                if s.canUpdate { autoSection(s) }
+                if s.canUpdate || HubUpdatePresentation.showsSourcePicker(s) { autoSection(s) }
                 nodesSection
                 if !model.history.isEmpty { historySection }
             } else if let e = model.error {
@@ -137,6 +440,7 @@ struct HubSettingsPage: View {
                 Section { ProgressView().frame(maxWidth: .infinity) }
             }
         }
+        .accessibilityIdentifier("hub.page") // UI tests find the page by this, not by its title (#22907)
         .themedPage()
         .detailTitle("hub")
         .task { await model.load() }
@@ -155,11 +459,15 @@ struct HubSettingsPage: View {
     // MARK: Sections
 
     private func versionSection(_ s: HubUpdateStatus) -> some View {
-        Section {
+        let meta = HubUpdatePresentation.versionMetadata(for: s)
+        return Section {
             Group {
                 info(String(localized: "Version"), s.version, code: true)
                 info(String(localized: "Channels"), s.channelTitle)
-                if let at = s.lastCheck { info(String(localized: "Last Checked"), Fmt.relative(at)) }
+                if let branch = meta?.branch { info(String(localized: "Branch"), branch) }
+                if let commit = meta?.commit { info(String(localized: "Commit"), commit, code: true) }
+                if let updated = meta?.updatedText { info(String(localized: "Build Updated"), updated) }
+                if let at = s.lastCheck { info(String(localized: "Last Checked"), WhenText.text(of: at)) }
                 Button {
                     Task { await model.check() }
                 } label: {
@@ -168,7 +476,7 @@ struct HubSettingsPage: View {
                         if model.checking { Spacer(); ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(model.checking || s.working)
+                .disabled(HubUpdatePresentation.isCheckDisabled(s, checking: model.checking, savingSource: model.savingSource))
                 .accessibilityIdentifier("hub.check")
             }
             .bareListRow()
@@ -184,6 +492,13 @@ struct HubSettingsPage: View {
             } else if let l = s.latest, l.newer {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text("New Version \(l.version) [Hub Update Views cf4c45]").font(Theme.Font.bodyStrong).lineLimit(1)
+                    if let subtitle = HubUpdatePresentation.latestSubtitle(for: l) {
+                        Text(subtitle)
+                            .font(Theme.Font.code)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("hub.latestMeta")
+                    }
                     if let notes = l.notes, !notes.isEmpty { Text(notes).font(Theme.Font.secondary).foregroundStyle(.secondary) }
                     if l.bad {
                         Label("This version failed to start last time and was rolled back; auto-update won't install it again.", systemImage: Theme.Icon.error)
@@ -203,6 +518,7 @@ struct HubSettingsPage: View {
                         Text("Update Hub").lineLimit(1).frame(maxWidth: .infinity) // the version is right above
                     }
                     .themedButton(prominent: true)
+                    .disabled(HubUpdatePresentation.isUpdateDisabled(s, savingSource: model.savingSource))
                     .listRowBackground(Color.clear)
                     .accessibilityIdentifier("hub.update")
                 }
@@ -224,12 +540,72 @@ struct HubSettingsPage: View {
     }
 
     @ViewBuilder private func progressRows(_ s: HubUpdateStatus) -> some View {
-        HStack(spacing: Theme.Space.s) {
-            ProgressView().controlSize(.small)
-            Text(s.stateTitle).lineLimit(1)
-            if let p = s.progress, s.state == "downloading" { Text(p).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1) }
+        if let progress = HubUpdatePresentation.progressSummary(for: s, cancelling: model.cancelling) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.s) {
+                    if progress.fraction == nil {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(progress.phaseTitle)
+                        .font(Theme.Font.bodyStrong)
+                        .lineLimit(1)
+                    Spacer(minLength: Theme.Space.s)
+                    if let counter = progress.stepCounter {
+                        Text(counter)
+                            .font(Theme.Font.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                HStack(spacing: Theme.Space.s) {
+                    Text(progress.stepTitle)
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: Theme.Space.s)
+                    if let percentText = progress.percentText {
+                        Text(percentText)
+                            .font(Theme.Font.captionStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                        .tint(Theme.accent)
+                }
+                if progress.detailLine != nil || progress.elapsedText != nil {
+                    HStack(spacing: Theme.Space.s) {
+                        if let detail = progress.detailLine {
+                            Text(detail)
+                                .font(Theme.Font.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: Theme.Space.s)
+                        if let elapsed = progress.elapsedText {
+                            Text(elapsed)
+                                .font(Theme.Font.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, Theme.Space.xxs)
+            .accessibilityIdentifier("hub.progress")
+        } else {
+            HStack(spacing: Theme.Space.s) {
+                ProgressView().controlSize(.small)
+                Text(HubUpdatePresentation.workingTitle(for: s, cancelling: model.cancelling)).lineLimit(1)
+                if let p = s.progress, s.state == "downloading" { Text(p).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            .accessibilityIdentifier("hub.progress")
         }
-        .accessibilityIdentifier("hub.progress")
         if s.state == "waiting_idle", !s.busy.isEmpty {
             ForEach(s.busy) { b in
                 Label {
@@ -240,7 +616,23 @@ struct HubSettingsPage: View {
                 }
             }
             Button(role: .destructive) { confirmNow = true } label: { Text("Update Now…").lineLimit(1) }
+                .disabled(model.cancelling)
                 .accessibilityIdentifier("hub.updateNow")
+        }
+        if let cancel = HubUpdatePresentation.cancelAction(for: s, cancelling: model.cancelling) {
+            Button(role: .destructive) {
+                Task { await model.cancel() }
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    if cancel.isDisabled { ProgressView().controlSize(.small) }
+                    Text(cancel.title).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .themedButton()
+            .disabled(cancel.isDisabled)
+            .listRowBackground(Color.clear)
+            .accessibilityIdentifier("hub.cancel")
         }
     }
 
@@ -277,22 +669,64 @@ struct HubSettingsPage: View {
 
     private func autoSection(_ s: HubUpdateStatus) -> some View {
         Section {
-            Toggle(isOn: Binding(get: { s.auto }, set: { on in Task { await model.setAuto(on) } })) {
-                Text("Update Hub Automatically").lineLimit(1)
-            }
-            .accessibilityIdentifier("hub.auto")
-            if s.source != nil, s.channel == "release" {
-                Toggle(isOn: Binding(get: { s.betaUpdates }, set: { on in Task { await model.setBeta(on) } })) {
-                    Text("Beta Updates").lineLimit(1)
+            if s.canUpdate {
+                Toggle(isOn: Binding(get: { s.auto }, set: { on in Task { await model.setAuto(on) } })) {
+                    Text("Update Hub Automatically").lineLimit(1)
                 }
-                .accessibilityIdentifier("hub.beta")
+                .disabled(model.savingSource)
+                .accessibilityIdentifier("hub.auto")
+            }
+            if HubUpdatePresentation.showsSourcePicker(s) {
+                sourcePickerRow(s)
+                if let reason = HubUpdatePresentation.developmentUnavailableReason(s) {
+                    Text(reason)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("hub.source.why")
+                }
             }
         } footer: {
-            if s.betaUpdates {
-                Text("Beta updates install prereleases from the beta channel. Turn this off to return to stable releases. An update already in progress must finish before changing channels.")
-            } else {
-                Text("When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward.")
+            Text(HubUpdatePresentation.autoSectionFooter(s))
+        }
+    }
+
+    private func sourcePickerRow(_ s: HubUpdateStatus) -> some View {
+        let options = HubUpdatePresentation.sourceOptions(for: s)
+        let disabled = HubUpdatePresentation.isSourceSwitchDisabled(s, savingSource: model.savingSource)
+        return LabeledContent {
+            HStack(spacing: Theme.Space.xs) {
+                if model.savingSource {
+                    ProgressView().controlSize(.small)
+                }
+                Menu {
+                    ForEach(options) { option in
+                        Button {
+                            guard option.source != s.updateSource else { return }
+                            Task { await model.setSource(option.source) }
+                        } label: {
+                            if option.isSelected {
+                                Label(option.title, systemImage: Theme.Icon.done)
+                            } else {
+                                Text(option.title)
+                            }
+                        }
+                        .disabled(!option.isEnabled)
+                        .accessibilityIdentifier("hub.source.\(option.source.rawValue)")
+                    }
+                } label: {
+                    HStack(spacing: Theme.Space.xs) {
+                        Text(HubUpdatePresentation.sourceTitle(s.updateSource))
+                            .lineLimit(1)
+                        ThemedIcon(Theme.Icon.choices)
+                            .font(Theme.Font.caption)
+                    }
+                    .foregroundStyle(disabled ? .secondary : .primary)
+                }
+                .disabled(disabled)
+                .accessibilityIdentifier("hub.source")
             }
+        } label: {
+            Text("Update Source").lineLimit(1)
         }
     }
 
@@ -322,18 +756,33 @@ struct HubSettingsPage: View {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     HStack(spacing: Theme.Space.s) {
                         Text(r.resultTitle).font(Theme.Font.bodyStrong)
-                            .foregroundStyle(r.result == "updated" ? Theme.positive : ["rolled_back", "held"].contains(r.result) ? Theme.caution : Theme.danger)
+                            .foregroundStyle(historyResultColor(r.result))
                             .lineLimit(1)
                         if r.auto { Chip(text: String(localized: "Auto"), look: .outline) }
+                        if let sourceBadge = HubUpdatePresentation.historySourceBadge(for: r) {
+                            Chip(text: sourceBadge, look: .neutral, shrinks: true)
+                        }
                         Spacer(minLength: Theme.Space.s)
-                        if let at = r.ended ?? r.started { Text(Fmt.relative(at)).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1) }
+                        if let at = r.ended ?? r.started { Text(WhenText.text(of: at)).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1) }
                     }
                     Text("\(r.fromVersion) → \(r.toVersion)").font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    if let commit = HubUpdatePresentation.historyCommit(for: r) {
+                        Text(commit).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1)
+                    }
                     if let why = r.reason, !why.isEmpty { Text(why).font(Theme.Font.caption).foregroundStyle(.secondary) }
                 }
             }
         } header: {
             SettingsHeading(String(localized: "Update History"))
+        }
+    }
+
+    private func historyResultColor(_ result: String) -> Color {
+        switch result {
+        case "updated": Theme.positive
+        case "rolled_back", "held": Theme.caution
+        case "cancelled": .secondary
+        default: Theme.danger
         }
     }
 

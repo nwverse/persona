@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -113,12 +115,10 @@ func TestLeaderAcceptancePromptOnlyReplacesVerificationDivision(t *testing.T) {
 }
 
 func TestReviewFocusOnlyReachesAutomaticReview(t *testing.T) {
-	s, f, todo := newSupervisedServiceOn(t, taskRecoveryDatabase(t))
-	reviewConfigured(f)
-	withReviewNode(f, &reviewNode{change: reviewChangeOf()})
+	s, f, todo, _ := autoReviewTask(t, taskRecoveryDatabase(t))
 	saveSupervisionPromptFixture(t, s, "auto_review_focus_prompt", testReviewFocus)
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	agentTurn(s, f, proto.StatusDone, "Implemented the change.", 0)
+	reviewWorkerTurn(s, f, proto.StatusWorking, "")
+	reviewWorkerTurn(s, f, proto.StatusDone, "Implemented the change.")
 	waitFor(t, "the reviewer", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 	starts := startsOf(f)
 	prompt, _ := starts[len(starts)-1]["prompt"].(string)

@@ -40,6 +40,9 @@ const (
 // Status is how a connector is doing, for Settings › Connectors and the assistant: only an ok connector offers tools.
 type Status struct {
 	State string `json:"state"`
+	// LoginRefused is an in-process observation of explicit credential rejection.
+	// A signed-out display state may also mean the host computer is offline.
+	LoginRefused bool `json:"-"`
 	// Account is the account it reads as, for display (a GitHub login, "Messages on this Mac").
 	Account string `json:"account,omitempty"`
 	// Via says where the sign-in comes from ("gh login from <machine>").
@@ -73,11 +76,18 @@ type ReadTools interface {
 }
 
 // Action is what the user is shown before a write: Visible says who will see it ("everyone on
-// example-org/example-repo#12"), and the card always says so.
+// example-org/example-repo#12"), and the card always says so. Format says how the card draws the text Describe
+// returns: FormatMarkdown for text the other side reads as Markdown (a GitHub comment), so the card shows it as it
+// will read; empty (the default, and what a connector or extension that does not set it sends) keeps it literal.
 type Action struct {
 	Name    string `json:"name,omitempty"`
 	Visible string `json:"visible,omitempty"`
+	Format  string `json:"format,omitempty"`
 }
+
+// FormatMarkdown is the one Action.Format a card draws as Markdown (proto.Interaction.Format's "markdown"); any other
+// value is literal text.
+const FormatMarkdown = "markdown"
 
 // Actions are tools that write (comment, send). They never run without the gate letting them through (Gate): by
 // default the user allows each one on the phone.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -81,36 +82,18 @@ func cleanInvestigationFindings(in []investigationFinding) ([]investigationFindi
 	out := make([]investigationFinding, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, f := range in {
-		f.ID = strings.TrimSpace(f.ID)
-		f.Summary = clip(oneLine(f.Summary), 200)
-		f.Next = oneLine(f.Next)
-		f.Source = clip(oneLine(f.Source), 600)
-		if !validInvestigationFindingID(f.ID) {
-			return nil, errors.New("a finding id must be 1–48 ASCII letters, digits, hyphens or underscores")
+		var err error
+		if f.ID, f.Summary, f.Next, f.Source, err = taskapp.CleanInvestigationFinding(f.ID, f.Summary, f.Next, f.Source, seen); err != nil {
+			return nil, err
 		}
-		if seen[f.ID] || f.Summary == "" || f.Next == "" || clip(f.Next, 200) != f.Next || f.Source == "" {
-			return nil, fmt.Errorf("finding %q needs a unique id, summary, next action up to 200 characters, and source", f.ID)
-		}
-		seen[f.ID] = true
 		out = append(out, f)
 	}
 	return out, nil
 }
 
-func validInvestigationFindingID(id string) bool {
-	return id != "" && len(id) <= 48 && !strings.ContainsFunc(id, func(c rune) bool {
-		return !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '-' || c == '_')
-	})
-}
+func validInvestigationFindingID(id string) bool { return taskapp.ValidInvestigationFindingID(id) }
 
-func findingDropID(question string) (string, bool) {
-	rest, ok := strings.CutPrefix(strings.TrimSpace(question), findingDropQuestionPrefix)
-	if !ok || !strings.HasSuffix(rest, "?") {
-		return "", false
-	}
-	id := strings.TrimSuffix(rest, "?")
-	return id, validInvestigationFindingID(id)
-}
+func findingDropID(question string) (string, bool) { return taskapp.FindingDropID(question) }
 
 func (d findingDisposition) followUpIDs() []string {
 	if len(d.FollowUps) > 0 {
@@ -122,8 +105,8 @@ func (d findingDisposition) followUpIDs() []string {
 	return nil
 }
 
-func (r *investigationFindings) current(t Todo, v *Supervision) bool {
-	if r.Version == 0 || r.Stale || r.Round != v.Round || t.ReopenedAt != nil && r.ReportedAt.Before(*t.ReopenedAt) {
+func (r *investigationFindings) currentGeneration(t Todo, v *Supervision) bool {
+	if r.Version == 0 || r.Round != v.Round || t.ReopenedAt != nil && r.ReportedAt.Before(*t.ReopenedAt) {
 		return false
 	}
 	for _, a := range t.Agents {
@@ -133,6 +116,10 @@ func (r *investigationFindings) current(t Todo, v *Supervision) bool {
 		}
 	}
 	return true
+}
+
+func (r *investigationFindings) current(t Todo, v *Supervision) bool {
+	return !r.Stale && r.currentGeneration(t, v)
 }
 
 // Successive reports add and update findings by id; omitting an earlier finding
@@ -208,42 +195,15 @@ func (r *investigationFindings) review(t Todo, v *Supervision, in findingReview,
 			return fmt.Errorf("unknown or repeated investigation finding %q", d.ID)
 		}
 		seen[d.ID] = true
-		d.FollowUp, d.WaitTarget = strings.TrimSpace(d.FollowUp), clip(oneLine(d.WaitTarget), 200)
-		followUps := make([]string, 0, len(d.FollowUps))
-		seenFollowUps := map[string]bool{}
-		for _, id := range d.FollowUps {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				continue
-			}
-			if seenFollowUps[id] {
-				return fmt.Errorf("finding %q repeats follow_up_todo_ids entry %q", d.ID, id)
-			}
-			seenFollowUps[id] = true
-			followUps = append(followUps, id)
+		var explicit bool
+		var err error
+		d.FollowUp, d.FollowUps, d.WaitTarget, d.Done, d.Drop, d.NeedsUser, explicit, err = taskapp.CleanFindingDisposition(
+			d.ID, d.FollowUp, d.FollowUps, d.WaitTarget, d.Done, d.Drop, d.NeedsUser,
+		)
+		if err != nil {
+			return err
 		}
-		d.FollowUps = followUps
-		d.Done, d.Drop = clip(oneLine(d.Done), 600), strings.TrimSpace(d.Drop)
-		d.NeedsUser = strings.TrimSpace(d.NeedsUser)
-		if d.FollowUp != "" && len(d.FollowUps) > 0 {
-			return fmt.Errorf("finding %q must use follow_up_todo_id or follow_up_todo_ids, not both", d.ID)
-		}
-		count := 0
-		values := []string{d.WaitTarget, d.Done, d.Drop, d.NeedsUser}
-		if len(d.FollowUps) > 0 {
-			values = append(values, "follow_up_todo_ids")
-		} else if d.FollowUp != "" {
-			values = append(values, d.FollowUp)
-		}
-		for _, value := range values {
-			if value != "" {
-				count++
-			}
-		}
-		if count > 1 {
-			return fmt.Errorf("give only one disposition for finding %q", d.ID)
-		}
-		if count == 1 {
+		if explicit {
 			explicitDisposed[d.ID] = true
 		}
 		r.Items[i].Disposition = d
@@ -331,21 +291,7 @@ func (s *Service) todoAgentPositivelyStopped(ctx context.Context, a TodoAgent) b
 }
 
 func orphanCoversAgent(o TodoOrphan, a TodoAgent) bool {
-	body, ok := strings.CutPrefix(o.key, "orphaned:")
-	if !ok {
-		return false
-	}
-	idsPart, _, ok := strings.Cut(body, "@")
-	if !ok || idsPart == "" {
-		return false
-	}
-	want := a.MachineID + "/" + a.SessionID
-	for id := range strings.SplitSeq(idsPart, ",") {
-		if id == want {
-			return true
-		}
-	}
-	return false
+	return taskapp.OrphanCoversAgent(o.key, a.MachineID, a.SessionID)
 }
 
 func (s *Service) todoAgentLiveListed(ctx context.Context, a TodoAgent) bool {
@@ -364,11 +310,11 @@ func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrp
 	if !reachable {
 		return true
 	}
-	connected := s.deviceConnectedAt(a.MachineID)
+	connected := s.models().DeviceConnectedAt(a.MachineID)
 	if !connected.IsZero() && now.Sub(connected) < orphanReconnectWait {
 		return true
 	}
-	if hasOrphan && !connected.IsZero() && (o.Since.IsZero() || connected.After(o.Since)) {
+	if hasOrphan && !connected.IsZero() && (o.observed.IsZero() || connected.After(o.observed)) {
 		return true
 	}
 	list, err := s.sessions(ctx, a.MachineID)
@@ -490,39 +436,14 @@ func findingHandoffBound(parent, target Todo, next string) bool {
 		findingTextBinding(target.Title, next) || findingTextBinding(target.Notes, next)
 }
 
-// findingTextBinding accepts an explicit finding reference, not an arbitrary substring. A title must repeat the
-// next action; a note may put it after the explicit Completes: or Finding: marker.
-func findingTextBinding(text, next string) bool {
-	if sameCriterion(strings.TrimSpace(text), next) {
-		return true
-	}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		lower := strings.ToLower(line)
-		for _, prefix := range []string{"completes:", "finding:"} {
-			if strings.HasPrefix(lower, prefix) && sameCriterion(strings.TrimSpace(line[len(prefix):]), next) {
-				return true
-			}
-		}
-	}
-	return false
-}
+func findingTextBinding(text, next string) bool { return taskapp.FindingTextBinding(text, next) }
 
 func findingDoneWhenHas(doneWhen []string, next string) bool {
-	return slices.ContainsFunc(doneWhen, func(criterion string) bool { return sameCriterion(criterion, next) })
+	return taskapp.FindingDoneWhenHas(doneWhen, next)
 }
 
 func findingCriteriaSupervisorMet(v *Supervision) bool {
-	if v == nil || len(v.Criteria) == 0 {
-		return false
-	}
-	for _, criterion := range v.Criteria {
-		if criterion.State != criterionMet || strings.TrimSpace(criterion.Evidence) == "" ||
-			!strings.HasPrefix(criterion.By, "supervisor:") {
-			return false
-		}
-	}
-	return true
+	return v != nil && taskapp.FindingCriteriaSupervisorMet(v.Criteria)
 }
 
 func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) bool {
@@ -535,10 +456,7 @@ func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) 
 		return completedFollowUpActionMet(parent, target, next)
 	}
 	// After this parent would leave the handoff stranded during a park.
-	if slices.Contains(target.After, parent.ID) && parent.DoneAt == nil {
-		return false
-	}
-	return true
+	return !slices.Contains(target.After, parent.ID) || parent.DoneAt != nil
 }
 
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
@@ -569,6 +487,24 @@ func (s *Service) investigationFollowUpDone(parent Todo, f recordedFinding) bool
 	return true
 }
 
+func (s *Service) investigationFollowUpResolved(ctx context.Context, parent Todo, f recordedFinding) bool {
+	ids := f.Disposition.followUpIDs()
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		target, ok := s.todoNow(id)
+		if !ok || target.DoneAt == nil {
+			return false
+		}
+		if !completedFollowUpActionMet(parent, target, f.Next) &&
+			!(target.Cancelled() && s.ownerAbandonedFollowUp(ctx, target, f)) {
+			return false
+		}
+	}
+	return true
+}
+
 // A pending finding can open a decision on a linked piece without starting another Agent.
 func (s *Service) investigationDecisionPiece(ctx context.Context, self string, child Todo, question string) bool {
 	parent, ok := s.todoNow(child.PartOf)
@@ -579,6 +515,16 @@ func (s *Service) investigationDecisionPiece(ctx context.Context, self string, c
 
 // A separate to-do owns the card so accepting the investigation cannot retire it.
 func (s *Service) investigationDecisionCovers(ctx context.Context, parent Todo, f recordedFinding) bool {
+	return s.investigationDecisionMatches(ctx, parent, f, true)
+}
+
+// investigationDecisionResolved requires the child owner decision to be durably
+// answered (not merely still open in reviewNeedsUser).
+func (s *Service) investigationDecisionResolved(ctx context.Context, parent Todo, f recordedFinding) bool {
+	return s.investigationDecisionMatches(ctx, parent, f, false)
+}
+
+func (s *Service) investigationDecisionMatches(ctx context.Context, parent Todo, f recordedFinding, allowOpen bool) bool {
 	target, ok := s.todoNow(f.Disposition.NeedsUser)
 	if !ok || target.ID == parent.ID || target.PartOf != parent.ID || target.Cancelled() {
 		return false
@@ -588,7 +534,7 @@ func (s *Service) investigationDecisionCovers(ctx context.Context, parent Todo, 
 		(ask.Reason != f.Next && ask.Headline != f.Next) || ask.AskedAt.Before(f.ReportedAt.Truncate(time.Microsecond)) {
 		return false
 	}
-	if target.Supervision.state(target) == reviewNeedsUser && decisionOpen(&ask, target) {
+	if allowOpen && target.Supervision.state(target) == reviewNeedsUser && decisionOpen(&ask, target) {
 		return true
 	}
 	st := s.todoDB()
@@ -604,13 +550,7 @@ func (s *Service) investigationDecisionCovers(ctx context.Context, parent Todo, 
 }
 
 func findingActionMet(v *Supervision, next string) bool {
-	if v == nil {
-		return false
-	}
-	return slices.ContainsFunc(v.Criteria, func(c db.TodoCriterion) bool {
-		return sameCriterion(c.Criterion, next) && c.State == criterionMet && strings.TrimSpace(c.Evidence) != "" &&
-			strings.HasPrefix(c.By, "supervisor:")
-	})
+	return v != nil && taskapp.FindingActionMet(v.Criteria, next)
 }
 
 func (s *Service) findingDoneCovered(parent Todo, v *Supervision, next string) bool {
@@ -644,12 +584,76 @@ func (s *Service) investigationDropRecorded(ctx context.Context, id string, f re
 	})
 }
 
+// hasLaterWorkerAgent reports whether any Agent record on t (including released or
+// dismissed replacement workers) was linked after r.ReportedAt by a different session.
+func hasLaterWorkerAgent(t Todo, r *investigationFindings) bool {
+	for _, a := range t.Agents {
+		if a.LinkedAt.After(r.ReportedAt) &&
+			(a.MachineID != r.Worker.MachineID || a.SessionID != r.Worker.SessionID) {
+			return true
+		}
+	}
+	return false
+}
+
+func confirmedStaleFindingsEligible(t Todo, v *Supervision, r *investigationFindings) bool {
+	if v == nil || r == nil || !r.Stale || r.Version == 0 || r.Confirmed != r.Version {
+		return false
+	}
+	state := v.state(t)
+	if state != reviewUserCheck && state != reviewAccepted {
+		return false
+	}
+	return r.currentGeneration(t, v) && !hasLaterWorkerAgent(t, r)
+}
+
+// probeConfirmedStaleWorkers runs the network-bound worker-liveness check strictly
+// OUTSIDE s.todos.writing and s.supervise.writeMu, returning the active-agent snapshot
+// for locked verification in confirmedStaleFindingsCoveredLocked.
+func (s *Service) probeConfirmedStaleWorkers(ctx context.Context, t Todo) ([]TodoAgent, bool) {
+	if t.Supervision == nil || !confirmedStaleFindingsEligible(t, t.Supervision, t.Supervision.Investigation) {
+		return nil, false
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return s.investigationWorkerGone(checkCtx, t)
+}
+
+// confirmedStaleFindingsCoveredLocked reports whether a stale investigation report whose
+// recorded version was already confirmed by the supervisor is in user_check/accepted,
+// has no live or replacement worker left (verified against the pre-probed snapshot),
+// and every finding is already durably resolved. It performs ZERO network RPCs.
+func (s *Service) confirmedStaleFindingsCoveredLocked(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, checked []TodoAgent, workersGone bool) bool {
+	if !workersGone || !confirmedStaleFindingsEligible(t, v, r) || !sameActiveAgents(activeInvestigationAgents(t), checked) {
+		return false
+	}
+	for _, f := range r.Items {
+		d := f.Disposition
+		switch {
+		case d.Done != "" && s.findingDoneCovered(t, v, f.Next):
+		case len(d.followUpIDs()) > 0 && s.investigationFollowUpResolved(ctx, t, f):
+		case d.NeedsUser != "" && s.investigationDecisionResolved(ctx, t, f):
+		case d.Drop != "" && s.investigationDropRecorded(ctx, t.ID, f):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) investigationTransitionError(ctx context.Context, t Todo, v *Supervision, park *ParkEvidence) error {
+	return s.investigationTransitionErrorWithProbe(ctx, t, v, park, nil, false)
+}
+
+func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t Todo, v *Supervision, park *ParkEvidence, checked []TodoAgent, workersGone bool) error {
 	if v == nil || v.Investigation == nil {
 		return nil
 	}
 	r := v.Investigation
 	if !r.current(t, v) || r.Confirmed != r.Version {
+		if park == nil && s.confirmedStaleFindingsCoveredLocked(ctx, t, v, r, checked, workersGone) {
+			return nil
+		}
 		if supervisor := s.investigationSupervisorName(ctx, v); supervisor != nil {
 			return i18n.ErrEnglish("assistant-tasks.investigation_review_required_by_supervisor", i18n.Args{"supervisor": supervisor})
 		}
@@ -725,6 +729,78 @@ func (s *Service) investigationSupervisorName(ctx context.Context, v *Supervisio
 		return nil
 	}
 	return i18n.Verbatim(name)
+}
+
+// findingsTakeoverSupervisor probes (strictly outside write locks) whether main conversation self
+// may step in to review or dispose of findings on t because t's recorded supervisor is archived,
+// deleted, or confirmed unavailable. It returns the ledger supervisor ID to re-verify under lock.
+func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t Todo) (string, bool) {
+	if !s.isMain(ctx, self) || t.Origin == "" || t.Supervision == nil || t.Supervision.Supervisor == "" {
+		return "", false
+	}
+	origSup, sup := t.Supervision.Supervisor, t.Supervision.Supervisor
+	if s.isLeaderRef(sup) {
+		sup, _ = s.supervisorAboveTask(ctx, t)
+	}
+	cfg := s.settings(ctx)
+	if !taskapp.FindingsTakeoverEligible(true, true, sup, cfg.Main, s.isBackground(ctx, sup), s.isLeaderRef(sup)) {
+		return "", false
+	}
+	archived, archErr := s.archiveSnapshot(ctx)
+	d, hasDir, dirLoaded := s.directionSnapshot(ctx, sup)
+	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(archErr != nil, archErr == nil && archived[sup] != nil, dirLoaded && hasDir && d.Outside != nil, false, false, false); decided {
+		return origSup, allowed
+	}
+	machine := s.directionMachine(ctx, cfg, sup)
+	if machine == "" {
+		return "", false
+	}
+	_, deleted, delErr := s.deletedConversation(ctx, machine, sup)
+	inbox, inboxKnown := s.inboxOrigin(ctx, machine, sup)
+	aside, asideKnown := s.asideOrigin(ctx, machine, sup)
+	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(false, false, false, delErr == nil && deleted, inboxKnown && inbox, asideKnown && aside); decided {
+		return origSup, allowed
+	}
+	invMachine, invID, invRuntime := machine, sup, ""
+	if st, ok := s.store().(logicalConversationStore); ok {
+		lc, lcErr := s.physicalLogicalConversation(ctx, st, machine, sup)
+		decided, allowed, checkZeroTurn, m, id, rt := taskapp.ResolveLogicalTakeoverTarget(lc, lcErr, machine, sup)
+		if decided {
+			return origSup, allowed
+		}
+		if checkZeroTurn {
+			if seg, hasActive := lc.Active(); hasActive && s.isZeroTurnPreparedSegment(ctx, lc, seg) {
+				return origSup, false
+			}
+		}
+		invMachine, invID, invRuntime = m, id, rt
+	}
+	if c, ok := s.session(ctx, machine, sup); ok {
+		if listedSideStatus(c) != "" {
+			return origSup, true
+		}
+		ns, nsOK := s.nodeSession(machine, sup)
+		if !c.LogicalPlaceholder && (!nsOK || !ns.LogicalPlaceholder) {
+			return origSup, false
+		}
+	}
+	if arch, ok, err := s.archivedRow(ctx, machine, sup); err == nil && ok && arch.Archived {
+		return origSup, true
+	}
+	var online, readOK, listed, rowLive, ready bool
+	if physical := s.physicalDevices(); physical != nil {
+		sum, found := physical.Summary(invMachine)
+		online = found && sum.Online && sum.Reachable
+	} else if dev, ok := s.device(ctx, invMachine); ok {
+		online = dev.Online && dev.Reachable
+	}
+	if online {
+		if list, err := s.sessions(ctx, invMachine); err == nil {
+			readOK = true
+			listed, rowLive, ready = taskapp.FindingsTakeoverInventoryCheck(sup, invID, invRuntime, list)
+		}
+	}
+	return origSup, taskapp.FindingsTakeoverSessionUnavailable(false, false, false, online, readOK, listed, rowLive, s.isLeader(ctx, sup), ready)
 }
 
 const reviewFindings = "findings"
@@ -863,7 +939,7 @@ func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, c
 		}
 		if len(checks) > 0 && reviewChecksHaveEvidence(checks) &&
 			findingHandoffBound(Todo{ID: received.ParentID}, t, f.Next) &&
-			(len(t.Supervision.DoneWhen) == 0 || completeReviewCriteriaError(t.Supervision.DoneWhen, checks) == nil) {
+			(len(t.Supervision.DoneWhen) == 0 || taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, checks) == nil) {
 			continue
 		}
 		return i18n.ErrEnglish("assistant-tasks.investigation_handoff_open", i18n.Args{"finding": f.Summary, "parent_todo_id": received.ParentID, "finding_id": f.ID})
@@ -872,9 +948,7 @@ func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, c
 }
 
 func reviewChecksHaveEvidence(checks []ReviewCheck) bool {
-	return slices.ContainsFunc(checks, func(c ReviewCheck) bool {
-		return c.Met && strings.TrimSpace(c.Evidence) != ""
-	})
+	return taskapp.ReviewChecksHaveEvidence(checks)
 }
 
 func (s *Service) investigationParentDeleteError(t Todo) error {
@@ -893,8 +967,16 @@ func (s *Service) investigationParentDeleteError(t Todo) error {
 	return nil
 }
 
+// investigationCloseError probes worker liveness lock-free before checking findings.
+// Callers holding s.todos.writing or s.supervise.writeMu must pre-probe via
+// probeConfirmedStaleWorkers and call investigationCloseErrorWithProbe instead.
 func (s *Service) investigationCloseError(ctx context.Context, t Todo) error {
-	if err := s.investigationTransitionError(ctx, t, t.Supervision, nil); err != nil {
+	checked, gone := s.probeConfirmedStaleWorkers(ctx, t)
+	return s.investigationCloseErrorWithProbe(ctx, t, checked, gone)
+}
+
+func (s *Service) investigationCloseErrorWithProbe(ctx context.Context, t Todo, checked []TodoAgent, workersGone bool) error {
+	if err := s.investigationTransitionErrorWithProbe(ctx, t, t.Supervision, nil, checked, workersGone); err != nil {
 		return err
 	}
 	return s.receivedFindingsCloseError(t, nil)
@@ -903,4 +985,94 @@ func (s *Service) investigationCloseError(ctx context.Context, t Todo) error {
 func isInvestigationGuardError(err error) bool {
 	var message *i18n.Message
 	return errors.As(err, &message) && strings.HasPrefix(message.Key, "assistant-tasks.investigation_")
+}
+
+func isInvestigationReviewRequiredError(err error) bool {
+	var message *i18n.Message
+	return errors.As(err, &message) &&
+		(message.Key == "assistant-tasks.investigation_review_required_by_supervisor" ||
+			message.Key == "assistant-tasks.investigation_review_required")
+}
+
+const (
+	investigationReviewWakeCooldown = 10 * time.Minute
+	maxInvestigationWakes           = 256
+)
+
+// notifySupervisorInvestigationReviewBlocked emits a deduped supervisor handoff wake
+// when an owner Pass/close/delete is legitimately blocked by unconfirmed or stale
+// investigation findings, since only the supervisor can confirm findings via task_review.
+// Callers must NOT hold s.accept.mu, s.todos.writing, s.todos.mu, or s.supervise.mu.
+func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context, t Todo, err error) {
+	if !isInvestigationReviewRequiredError(err) || t.DoneAt != nil || t.Supervision == nil || t.Supervision.Investigation == nil {
+		return
+	}
+	v := t.Supervision
+	r := v.Investigation
+	if !s.autoSupervisionOn(ctx) || s.reporterStopped(ctx, t.Origin) {
+		return
+	}
+	stateKey := fmt.Sprintf("r%d|v%d|c%d|stale=%t", v.Round, r.Version, r.Confirmed, r.Stale)
+	now := time.Now()
+	nextSeq := uint64(1)
+	b := &s.supervise
+	b.mu.Lock()
+	if prev, ok := b.investigationWakes[t.ID]; ok && prev.key == stateKey {
+		if now.Sub(prev.at) < investigationReviewWakeCooldown {
+			b.mu.Unlock()
+			return
+		}
+		nextSeq = prev.seq + 1
+	}
+	b.mu.Unlock()
+
+	state := "unconfirmed"
+	if r.Stale {
+		state = "stale"
+	}
+	sig := superviseSignal{
+		Todo:    t.ID,
+		Kind:    sigIdle,
+		Key:     fmt.Sprintf("investigation-review|%s|n%d", stateKey, nextSeq),
+		Handoff: true,
+		Detail: fmt.Sprintf(
+			"Owner tried to accept or close this task, but closure was blocked because investigation findings (version %d, confirmed %d, %s) require supervisor review. Inspect the task and call task_review(verdict=%q, findings_review=...) to confirm or dispose of every finding so the owner can proceed.",
+			r.Version, r.Confirmed, state, reviewFindings,
+		),
+	}
+	if !s.signalReplacing(nil, sig) {
+		return
+	}
+
+	b.mu.Lock()
+	if b.investigationWakes == nil {
+		b.investigationWakes = map[string]investigationWakeRecord{}
+	}
+	cur, exists := b.investigationWakes[t.ID]
+	if exists && cur.at.After(now) {
+		b.mu.Unlock()
+		return
+	}
+	if !exists && len(b.investigationWakes) >= maxInvestigationWakes {
+		for id, rec := range b.investigationWakes {
+			if now.Sub(rec.at) >= investigationReviewWakeCooldown {
+				delete(b.investigationWakes, id)
+			}
+		}
+		for len(b.investigationWakes) >= maxInvestigationWakes {
+			var oldestID string
+			var oldestAt time.Time
+			for id, rec := range b.investigationWakes {
+				if oldestID == "" || rec.at.Before(oldestAt) {
+					oldestID, oldestAt = id, rec.at
+				}
+			}
+			delete(b.investigationWakes, oldestID)
+		}
+	}
+	if exists && cur.key == stateKey && cur.seq > nextSeq {
+		nextSeq = cur.seq
+	}
+	b.investigationWakes[t.ID] = investigationWakeRecord{key: stateKey, at: now, seq: nextSeq}
+	b.mu.Unlock()
 }

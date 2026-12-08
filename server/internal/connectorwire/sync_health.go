@@ -2,6 +2,26 @@ package connectorwire
 
 import "time"
 
+// SyncCategory is the allowlisted source name used in user-facing alerts.
+type SyncCategory string
+
+const (
+	SyncCategoryMail         SyncCategory = "mail"
+	SyncCategoryLark         SyncCategory = "lark"
+	SyncCategorySubscription SyncCategory = "subscription"
+)
+
+// SyncIncident is an in-process projection of a persisted source failure. Its
+// identity is used for delivery only. User copy uses the category and health state.
+type SyncIncident struct {
+	Source      string
+	Category    SyncCategory
+	Health      SyncHealth
+	BlocksInbox bool
+	InboxSince  time.Time
+	OutageSince time.Time
+}
+
 // SyncState describes source synchronization independently of connection and triage state.
 type SyncState string
 
@@ -80,7 +100,7 @@ func (h SyncHealth) Observe(at time.Time, interval time.Duration, code SyncReadC
 		h.State = SyncDegraded
 		h.Failures, h.FailureSince, h.Sustained = 0, time.Time{}, false
 	default:
-		if h.Failures == 0 {
+		if h.Failures == 0 || code == SyncReadLoginRefused && h.FailureSince.After(at) {
 			h.FailureSince = at
 		}
 		h.Failures = min(h.Failures+1, 3)
@@ -97,6 +117,31 @@ func (h SyncHealth) Observe(at time.Time, interval time.Duration, code SyncReadC
 // SustainedSyncFailure applies the consecutive-failure and elapsed-time thresholds.
 func SustainedSyncFailure(failures int, first, latest time.Time, interval time.Duration) bool {
 	return failures >= 3 && !first.IsZero() && latest.Sub(first) >= max(10*time.Minute, 2*interval)
+}
+
+// WithElapsed projects the polling grace against the read time. Three
+// persisted failures can become sustained while the next poll is pending.
+func (h SyncHealth) WithElapsed(at time.Time, interval time.Duration) SyncHealth {
+	if interval > 0 && h.State == SyncPartial && !h.Sustained {
+		if h.LastAttemptAt.After(at) {
+			at = h.LastAttemptAt // do not lose grace already elapsed in a stored observation
+		}
+		h.Sustained = SustainedSyncFailure(h.Failures, h.FailureSince, at, interval)
+	}
+	return h
+}
+
+// ActiveFailure reports whether the source last observed an outage.
+func (h SyncHealth) ActiveFailure() bool { return h.State == SyncPartial || h.State == SyncReconnect }
+
+// Alertable reports whether a failure is sustained or explicitly requires reconnection.
+func (h SyncHealth) Alertable() bool {
+	return h.State == SyncReconnect || h.State == SyncPartial && h.Sustained
+}
+
+// AlertableAt excludes a scheduled outage before its first expected read.
+func (h SyncHealth) AlertableAt(now time.Time) bool {
+	return h.Alertable() && (h.FailureSince.IsZero() || !now.Before(h.FailureSince))
 }
 
 // Disabled hides active failure facts for a paused stage without changing its stored history.

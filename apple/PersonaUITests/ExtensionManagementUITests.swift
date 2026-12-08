@@ -297,9 +297,7 @@ final class ExtensionManagementUITests: XCTestCase {
         theme.tap()
         value("已选择", of: theme)
         app.navigationBars.buttons.firstMatch.tap()
-        let extensions = app.buttons["settings-plugins"]
-        show(extensions, app: app)
-        extensions.tap()
+        try app.settingsLegacyIntegrationRow("extensions").tap()
         let kit = app.buttons["plugin-sample-kit"]
         XCTAssertTrue(kit.waitForExistence(timeout: 10), app.debugDescription)
         show(kit, app: app)

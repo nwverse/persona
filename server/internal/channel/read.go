@@ -105,7 +105,7 @@ func readTurnPass(ctx context.Context, src ItemSource, r *Run, startAfter int, r
 			if ok {
 				kept, found = slices.Clone(items[i:]), true
 			}
-		case named:
+		case named || r.Head:
 			kept = append(kept, items...)
 		default:
 			kept = append(kept, items...)
@@ -126,6 +126,12 @@ func readTurnPass(ctx context.Context, src ItemSource, r *Run, startAfter int, r
 			break
 		}
 	}
+	if !r.Head && len(r.MsgIDs) == 1 {
+		// A probe can match on a page before the runtime echoes the actual request on a later page.
+		if i := slices.IndexFunc(kept, func(it proto.Item) bool { return it.ClientMsgID == r.MsgIDs[0] }); i > 0 {
+			kept = kept[i:]
+		}
+	}
 	allFound := found && allMsgIDsPresent(r.MsgIDs, kept)
 	if !rescan && r.Head && named {
 		later := *r
@@ -137,25 +143,29 @@ func readTurnPass(ctx context.Context, src ItemSource, r *Run, startAfter int, r
 	if !rescan && r.Held && !named && unrelated {
 		return Reading{Found: true, Last: after, History: history, Unrelated: true}, firstTo, true, nil
 	}
-	if named && found && !slices.ContainsFunc(kept, func(it proto.Item) bool { return it.Role == "assistant" }) {
+	answer, tail, all, bounded := runAnswerTail(r, kept)
+	if !found || !all {
+		return Reading{Last: after, History: history, Rescanned: rescan}, firstTo, false, nil
+	}
+	if named && len(answer) == 0 && !slices.ContainsFunc(tail, func(it proto.Item) bool { return it.Role == "assistant" }) {
 		// Its message is in, nothing after it yet: its turn has not answered (the session's status can come before its
 		// lines, two messages one right after the other): as one still waiting. Unless the turn was stopped before it
 		// said anything (#4505): only the "Interrupted" notice follows it, and the turn is over without words. Or a turn
-		// that ended with a turn_duration only (#4895): it took its turn, said nothing, and is over.
+		// that ended with a turn_duration only (#4895) or was followed by another request: it took its turn and is over.
 		// Only once all of a folded run's messages are in (a later one's turn is still to come; one only queued behind
 		// this wordless turn does not count, #4895), and not for an API error Claude Code is still retrying (the turn
 		// goes on).
-		why := Stopped(kept)
-		if (why != "" || hasTurnDuration(kept)) && !retrying(kept) {
-			if _, all := RunAnswer(r, notQueued(kept)); all {
+		why := Stopped(tail)
+		lastTurn := tail
+		if start := lastTurnStart(tail); start > 0 {
+			lastTurn = tail[start:]
+		}
+		if (bounded || why != "" || hasTurnDuration(lastTurn)) && !retrying(lastTurn) && !tail[0].Queued {
+			if _, _, all, _ := runAnswerTail(r, notQueued(kept)); all {
 				return Reading{Found: true, Last: after, History: history, Rescanned: rescan, Stopped: why}, firstTo, true, nil
 			}
 		}
 		return Reading{Last: after, History: history, Rescanned: rescan}, firstTo, allFound, nil
-	}
-	answer, all := RunAnswer(r, kept)
-	if !found || !all {
-		return Reading{Last: after, History: history, Rescanned: rescan}, firstTo, false, nil
 	}
 	var out []string
 	for _, it := range answer {
@@ -165,9 +175,19 @@ func readTurnPass(ctx context.Context, src ItemSource, r *Run, startAfter int, r
 				text = full.Text
 			}
 		}
-		out = append(out, strings.TrimSpace(text))
+		out = append(out, TrimAnswer(text))
 	}
-	return Reading{Answer: strings.Join(out, "\n\n"), Found: true, Last: after, History: history, Rescanned: rescan, Stopped: Stopped(kept), Words: endsInWords(kept)}, firstTo, true, nil
+	words := endsInWords(tail)
+	return Reading{
+		Answer:    strings.Join(out, "\n\n"),
+		Found:     true,
+		Last:      after,
+		History:   history,
+		Rescanned: rescan,
+		Stopped:   Stopped(tail),
+		Words:     words,
+		Completed: words && lastTurnCompleted(tail),
+	}, firstTo, true, nil
 }
 
 // findRescan locates a named run's message during a full rescan from seq 0 after a history change or seq shrink.
@@ -216,17 +236,112 @@ func allMsgIDsPresent(ids []string, items []proto.Item) bool {
 	return len(need) == 0
 }
 
-// RunAnswer is the answer to r's messages in items (the transcript from the first of them on), and whether all of them
-// are there. A run that took in later messages (folded: the owner sent another before the first was answered, a
-// backlog handed over at once as the hub started) answers them together, once all are in the conversation: in the
-// order the conversation has them (not the order they were sent: a message that had to start the conversation first
-// comes later), each message's own answer — the words after it, up to the next of them. A part that ends without words
-// (the conversation took the next message in mid-turn and went on) has its answer in the next one. Without client
-// message ids on the items (an older node) they can't be told apart: one answer, the last words, as before. A Head
-// run's first part is what comes before the first of its MsgIDs (the message that started the conversation).
+func isSupervisionTurnStart(it proto.Item) bool {
+	return it.Role == "user" && it.Kind == proto.KindText && !it.Queued &&
+		it.Source != nil && it.Source.Kind == proto.SourceSupervision
+}
+
+// isContinuationTurnStart reports whether it is a hub/manager continuation or wake for the current turn
+// (transient error auto-continue, usage-limit continue, external/CI wake, or work-card answer) rather than
+// a separate user or channel request.
+func isContinuationTurnStart(it proto.Item) bool {
+	if it.Role != "user" || it.Kind != proto.KindText || it.ToolUseID != "" {
+		return false
+	}
+	if it.Source != nil && it.Source.Kind == proto.SourceAutoContinue {
+		return true
+	}
+	if it.Injected != nil && it.Injected.Kind == proto.InjectedFollowup {
+		switch it.Injected.State {
+		case "wake", "limit_continue", "limit_fallback":
+			return true
+		}
+	}
+	if strings.HasPrefix(it.ClientMsgID, "model-retry:") ||
+		strings.HasPrefix(it.ClientMsgID, "work-wake:") ||
+		strings.HasPrefix(it.ClientMsgID, "work-answer:") {
+		return true
+	}
+	return isCIWakeItem(it)
+}
+
+func isCIWakeItem(it proto.Item) bool {
+	if !isCIWakeID(it.ClientMsgID) {
+		return false
+	}
+	return strings.Contains(it.Text, "<persona-wake>") || strings.Contains(it.Text, "⏰（Persona 叫醒你") // i18n-ignore: match legacy wake marker
+}
+
+func isCIWakeID(id string) bool {
+	hexPart, ok := strings.CutPrefix(id, "ci-")
+	if !ok || len(hexPart) != 64 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// trimRunPart ends a run's transcript span before the next request. A standalone run can also be separated by an
+// untagged user input unless the run is following continuation turns. Explicit manager continuations and wakes
+// remain within the current span, while supervision turns and separate requests bound it. Folded parts retain the
+// legacy handling of untagged inputs within a known part.
+func trimRunPart(items []proto.Item, standalone bool) []proto.Item {
+	for i := 1; i < len(items); i++ {
+		it := items[i]
+		if isSupervisionTurnStart(it) {
+			return items[:i]
+		}
+		if isContinuationTurnStart(it) {
+			continue
+		}
+		if it.ClientMsgID != "" {
+			if it.ClientMsgID != items[0].ClientMsgID {
+				return items[:i]
+			}
+			continue // another block of the same input
+		}
+		if standalone && isTurnInput(it) && (it.Seq == 0 || it.Seq != items[0].Seq) {
+			return items[:i]
+		}
+	}
+	return items
+}
+
+// RunAnswer is the answer to r's messages and whether they are in the transcript. A folded run takes each of its
+// messages' answers in transcript order, with a Head run also taking the initial turn. Without echoed IDs, a folded
+// run uses the last words as before.
 func RunAnswer(r *Run, items []proto.Item) ([]proto.Item, bool) {
+	if !r.Head && len(r.MsgIDs) < 2 && (len(r.MsgIDs) == 1 || r.Probe != "") {
+		start, ok := r.Find(items, nil)
+		if !ok {
+			return nil, false
+		}
+		items = items[start:]
+	}
+	answer, _, all, _ := runAnswerTail(r, items)
+	return answer, all
+}
+
+// runAnswerTail returns the answer and its final turn's span, whether all of r's messages are present, and whether
+// a later request bounded the final span. The boundary also closes a turn that ended without words.
+func runAnswerTail(r *Run, items []proto.Item) (answer, tail []proto.Item, all, bounded bool) {
 	if len(r.MsgIDs) < 2 && !(r.Head && len(r.MsgIDs) == 1) {
-		return Answer(items), true
+		if r.Head {
+			// It started the conversation without a client message ID. Its first input is at the head.
+			if start := slices.IndexFunc(items, isTurnInput); start >= 0 {
+				items = items[start:]
+			}
+		}
+		if r.Head || len(r.MsgIDs) == 1 || r.Probe != "" {
+			tail := trimRunPart(items, !r.FollowContinuations)
+			return Answer(tail), tail, true, len(tail) < len(items)
+		}
+		return Answer(items), items, true, false
 	}
 	ours := map[string]bool{}
 	for _, id := range r.MsgIDs {
@@ -245,19 +360,21 @@ func RunAnswer(r *Run, items []proto.Item) ([]proto.Item, bool) {
 		parts[len(parts)-1] = append(parts[len(parts)-1], it)
 	}
 	if !ids {
-		return Answer(items), true
+		tail := trimRunPart(items, false)
+		return Answer(tail), tail, true, len(tail) < len(items)
 	}
 	if len(seen) < len(ours) {
-		return nil, false // one of its messages is not in the conversation yet: its answer is still to come
+		return nil, nil, false, false // one of its messages is not in the conversation yet
 	}
-	var out []proto.Item
 	for i, p := range parts {
-		if i < len(parts)-1 && !endsInWords(p) {
+		tail = trimRunPart(p, false)
+		bounded = len(tail) < len(p)
+		if i < len(parts)-1 && !endsInWords(tail) {
 			continue
 		}
-		out = append(out, Answer(p)...)
+		answer = append(answer, Answer(tail)...)
 	}
-	return out, true
+	return answer, tail, true, bounded
 }
 
 // UnrelatedHeldTurn reports whether items contain ordinary user input. A held run already answered its only channel
@@ -279,7 +396,7 @@ func endsInWords(items []proto.Item) bool {
 		it := items[i]
 		switch {
 		// The line a turn ends with (its duration) and a compaction say nothing of how it ended (as in Stopped).
-		case it.Kind == proto.KindThinking, it.TurnDuration != nil, it.Kind == proto.KindText && strings.TrimSpace(it.Text) == "",
+		case it.Kind == proto.KindThinking, isTurnDuration(it), it.Kind == proto.KindText && strings.TrimSpace(it.Text) == "",
 			it.Kind == proto.KindNotice && it.Task == nil && compaction(it):
 			continue
 		case it.Role == "assistant" && it.Kind == proto.KindText:
@@ -301,11 +418,85 @@ func retrying(items []proto.Item) bool {
 	return false
 }
 
+func isTurnDuration(it proto.Item) bool {
+	return it.TurnDuration != nil || it.Kind == "turn_duration"
+}
+
 // hasTurnDuration: items has a whole-turn duration recorded (a turn that finished, words or not).
 func hasTurnDuration(items []proto.Item) bool {
-	return slices.ContainsFunc(items, func(it proto.Item) bool {
-		return it.TurnDuration != nil || it.Kind == "turn_duration"
-	})
+	return slices.ContainsFunc(items, isTurnDuration)
+}
+
+func isTurnInput(it proto.Item) bool {
+	return it.Role == "user" && !it.Queued && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage)
+}
+
+// lastTurnStart returns the index of the last user input item starting a turn in items, or -1 when items carry none.
+func lastTurnStart(items []proto.Item) int {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if !isTurnInput(it) {
+			continue
+		}
+		if it.Kind == proto.KindImage {
+			if i > 0 && items[i-1].Seq == it.Seq && items[i-1].Role == "user" && items[i-1].Kind == proto.KindText {
+				continue
+			}
+		}
+		return i
+	}
+	return -1
+}
+
+// lastTurnCompleted reports whether the last answered turn in items has a closing turn_duration marker belonging to
+// that turn. Durations from earlier turns or injected supervision turns do not count.
+func lastTurnCompleted(items []proto.Item) bool {
+	if !endsInWords(items) {
+		return false
+	}
+	start := lastTurnStart(items)
+	turn := items
+	hasUser := false
+	userID := ""
+	if start >= 0 {
+		if isSupervisionTurnStart(items[start]) {
+			return false
+		}
+		hasUser = true
+		userID = items[start].ID
+		turn = items[start:]
+	}
+	lastText := -1
+	for i := len(turn) - 1; i >= 0; i-- {
+		if turn[i].Role == "assistant" && turn[i].Kind == proto.KindText && strings.TrimSpace(turn[i].Text) != "" {
+			lastText = i
+			break
+		}
+	}
+	if lastText < 0 {
+		return false
+	}
+	for i, it := range turn {
+		if !isTurnDuration(it) {
+			continue
+		}
+		if it.TurnDuration != nil && it.TurnDuration.UserItemID != "" {
+			if hasUser {
+				if userID != "" && it.TurnDuration.UserItemID == userID {
+					return true
+				}
+				continue
+			}
+			if i > lastText {
+				return true
+			}
+			continue
+		}
+		if i > lastText {
+			return true
+		}
+	}
+	return false
 }
 
 // notQueued is items without the messages queued mid-turn: where nothing was said, one of them may still get a turn

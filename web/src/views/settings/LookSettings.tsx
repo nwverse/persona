@@ -12,6 +12,7 @@ import {
   ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTextSize,
   SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
   type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
+  TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
 } from "../../ui/look";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
@@ -26,6 +27,7 @@ import {
   type AgentIconBackdrop,
 } from "../../lib/agent-avatar-style";
 import { PHONE_NAV_MODES, setPhoneNavMode, usePhoneNavMode, type PhoneNavMode } from "../../lib/phone-nav";
+import { NAV_RAIL_SIDES, setNavRailSide, useNavRailSide, type NavRailSide } from "../../lib/nav-rail-side";
 import {
   setTurnLoadingIcon,
   setTurnLoadingSurface,
@@ -42,7 +44,7 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { Row, Switch } from "./SettingsParts";
+import { Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
 import { refreshSharedFonts, saveFontChoice, useFontSync } from "../../ui/font-sync";
@@ -123,6 +125,16 @@ export function TextSizeRow() {
   );
 }
 
+export function TrayHeightRow() {
+  const label = t("ui-look.tray_height");
+  const height = useTrayHeight();
+  return (
+    <Row label={label} stackOnNarrow anchor="tray-height">
+      <Segmented<TrayHeight> label={label} value={height} options={TRAY_HEIGHTS.map((v) => ({ v, label: `${v}%` }))} onChange={setTrayHeight} />
+    </Row>
+  );
+}
+
 /** "Recent chats in the sidebar": how many Persona chats › Recent lists before Show more (lib/sidebar-recent.ts, #5146).
  *  On a phone its four choices go under the sentence, so the name is not cut beside them (audit item 17). */
 export function RecentChatsRow() {
@@ -135,7 +147,6 @@ export function RecentChatsRow() {
 }
 
 const fontKinds = ["sans", "mono"] as const;
-const fontField = "h-11 min-w-0 max-w-full rounded-control bg-field px-2.5 text-label text-ink shadow-inset-field";
 type LocalFontWindow = Window & { queryLocalFonts?: () => Promise<{ family: string }[]> };
 
 export function FontRows() {
@@ -193,7 +204,7 @@ function FontRow({ kind, choice, saved, disabled, onDraft, onSave }: {
   const valid = validFontFamily(family);
   return <div>
     <Row label={label} hint={kind === "mono" ? t("ui-look.font_mono_hint") : undefined} wrapHint stackOnNarrow>
-      <select aria-label={label} className={fontField} value={choice.preset} disabled={disabled} onChange={(event) => {
+      <select aria-label={label} className={settingsFieldClass} value={choice.preset} disabled={disabled} onChange={(event) => {
         const preset = event.target.value;
         if (preset === "custom") onDraft({ preset, family: saved.family ?? "" });
         else onSave({ preset });
@@ -210,7 +221,7 @@ function FontRow({ kind, choice, saved, disabled, onDraft, onSave }: {
         <label className="min-w-0 flex-1 text-label text-ink-2">{t("ui-look.font_family")}
           <input aria-label={t("ui-look.font_custom_label", { kind: label })} aria-invalid={family.length > 0 && !valid}
             value={family} maxLength={100} spellCheck={false} autoComplete="off" disabled={disabled}
-            className={cx("mt-1 w-full", fontField)} onChange={(event) => onDraft({ preset: "custom", family: event.target.value })} />
+            className={cx("mt-1 w-full", settingsFieldClass)} onChange={(event) => onDraft({ preset: "custom", family: event.target.value })} />
         </label>
         <Button type="submit" className="touch-hit whitespace-nowrap" disabled={disabled || !valid || family.trim() === saved.family}>{t("ui-look.font_apply")}</Button>
       </form>
@@ -237,7 +248,7 @@ function LocalFontPicker({ label, disabled, onSelect }: { label: string; disable
   };
   return <div className="flex flex-wrap items-center gap-2">
     <Button className="touch-hit whitespace-nowrap" disabled={disabled || pending} onClick={() => void browse()}>{t("ui-look.font_browse")}</Button>
-    {families?.length ? <select aria-label={t("ui-look.font_local_label", { kind: label })} value="" disabled={disabled} className={fontField}
+    {families?.length ? <select aria-label={t("ui-look.font_local_label", { kind: label })} value="" disabled={disabled} className={settingsFieldClass}
       onChange={(event) => onSelect(event.target.value)}>
       <option value="" disabled>{t("ui-look.font_choose_local")}</option>
       {families.map((family) => <option key={family} value={family}>{family}</option>)}
@@ -620,7 +631,7 @@ export function TurnLoadingStyleRows() {
   );
 }
 
-/** "Top conversation topics bar": browser-local switch (default on) controlling the top ConversationTopicsBar in chats. */
+/** "Top conversation topics bar": browser-local switch (default off) controlling the top ConversationTopicsBar in chats. */
 export function ConversationTopicsBarRow() {
   const shown = useConversationTopicsBarShown();
   return (
@@ -631,6 +642,21 @@ export function ConversationTopicsBarRow() {
       anchor="conversation-topics-bar"
     >
       <Switch on={shown} onChange={setConversationTopicsBarShown} label={t("ui-look.conversation_topics_bar")} />
+    </Row>
+  );
+}
+
+/** "Message navigation bar" (lib/nav-rail-side.ts): right edge by default, or mirrored to the left edge. */
+export function NavRailSideRow() {
+  const side = useNavRailSide();
+  return (
+    <Row label={t("ui-look.nav_rail_side")} hint={t("ui-look.nav_rail_side_hint")} wrapHint stackOnNarrow anchor="nav-rail-side">
+      <Segmented<NavRailSide>
+        label={t("ui-look.nav_rail_side")}
+        value={side}
+        options={NAV_RAIL_SIDES.map((v) => ({ v, label: t(`ui-look.nav_rail_side_${v}`) }))}
+        onChange={setNavRailSide}
+      />
     </Row>
   );
 }

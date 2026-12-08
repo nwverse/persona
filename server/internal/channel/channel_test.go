@@ -272,6 +272,9 @@ func TestRunDecide(t *testing.T) {
 	if res := (&Run{Started: t0, Seen: true}).Decide(Reading{Answer: "写了一半", Found: true}, Look{Now: t0.Add(time.Minute), Offline: true}); res.End != EndOffline {
 		t.Fatalf("offline with words: %+v", res)
 	}
+	if res := (&Run{Started: t0, Seen: true}).Decide(Reading{Answer: "已经写完", Found: true, Words: true, Completed: true}, Look{Now: t0.Add(time.Minute), Offline: true}); res.End != EndDone {
+		t.Fatalf("offline after completed turn: %+v", res)
+	}
 	if res := r.Decide(Reading{Found: true, Last: 21}, Look{Now: t0.Add(2 * time.Minute)}); res != nil {
 		t.Fatalf("held, quiet, soon: %+v", res)
 	}
@@ -341,6 +344,49 @@ func TestFindAndFold(t *testing.T) {
 	b.Fold(a)
 	if b.Base != 5 || !b.Started.Equal(t0) || len(b.MsgIDs) != 2 || b.Probe != "p1" || len(b.Folded) != 1 || b.Folded[0].Ext["card"] != "c1" {
 		t.Fatalf("folded %+v", b)
+	}
+}
+
+func TestPluginRunReplyDestinations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		threads bool
+		first   Message
+		second  Message
+		shared  bool
+	}{
+		{"plain IM", false, Message{Chat: "Chat", Topic: "Topic"}, Message{Chat: "Chat", Topic: "Topic"}, true},
+		{"different chats", false, Message{Chat: "First", Topic: "Topic"}, Message{Chat: "Second", Topic: "Topic"}, false},
+		{"different topics", false, Message{Chat: "Chat", Topic: "First"}, Message{Chat: "Chat", Topic: "Second"}, false},
+		{"same chat name", false, Message{Chat: "Chat", ChatID: "first"}, Message{Chat: "Chat", ChatID: "second"}, false},
+		{"top-level requests", true, Message{Chat: "Chat"}, Message{Chat: "Chat"}, false},
+		{"shared thread", true, Message{Thread: "root"}, Message{Thread: "root"}, true},
+		{"different threads", true, Message{Thread: "first"}, Message{Thread: "second"}, false},
+		{"shared structured topic", true, Message{ChatID: "chat", TopicID: "topic"}, Message{ChatID: "chat", TopicID: "topic"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := View{Kind: KindIM, Capabilities: Capabilities{Threads: tc.threads}}
+			tc.first.ID, tc.second.ID = "message-1", "message-2"
+			first := Run{Ext: tc.first.PluginRunExt(v)}
+			second := Run{Ext: tc.second.PluginRunExt(v)}
+			if first.Ext["chat"] != tc.first.Chat || first.Ext["thread"] != tc.first.Topic {
+				t.Fatalf("run lost incoming chat or topic: %v", first.Ext)
+			}
+			if first.SharesReplyDestination(&second) != tc.shared {
+				t.Fatalf("reply destinations %v and %v, want shared = %v", first.Ext, second.Ext, tc.shared)
+			}
+		})
+	}
+}
+
+func TestPlaceholder(t *testing.T) {
+	for _, s := range []string{"No response requested.", " no response requested ", "(no content)"} {
+		if !Placeholder(s) {
+			t.Fatalf("%q", s)
+		}
+	}
+	if Placeholder("No response requested, but here is the answer") {
+		t.Fatal("an answer counted as a placeholder")
 	}
 }
 
@@ -758,5 +804,46 @@ func TestRunUnfold(t *testing.T) {
 	}
 	if _, ok := (&Run{ReplyTo: "a", Folded: []Folded{{ReplyTo: "b"}}}).Unfold("z", "x-z"); ok {
 		t.Fatal("a message it does not answer")
+	}
+}
+
+// A reply is private only in a direct chat, or for a message that names no chat kind, chat, topic or thread (a personal
+// WeChat bot's); a group, a topic, a mention and an unclassified message from a named chat are not (#14462).
+func TestPrivateReply(t *testing.T) {
+	im, mention, threads := View{Kind: KindIM}, View{Kind: KindMention}, View{Kind: KindIM, Capabilities: Capabilities{Threads: true}}
+	for _, c := range []struct {
+		name string
+		v    View
+		m    Message
+		want bool
+	}{
+		{"wechat", im, Message{ID: "1", Text: "hi"}, true},
+		{"wechat with threads", threads, Message{ID: "1"}, true},
+		{"telegram direct", im, Message{ID: "1", ChatID: "42", ChatKind: ChatKindDirect}, true},
+		{"group", im, Message{ID: "1", ChatID: "oc_g", ChatKind: ChatKindGroup}, false},
+		{"topic", threads, Message{ID: "1", ChatID: "oc_g", ChatKind: ChatKindTopic, TopicID: "omt_1"}, false},
+		{"unclassified chat id", im, Message{ID: "1", ChatID: "oc_g"}, false},
+		{"unclassified named chat", im, Message{ID: "1", Chat: "Team"}, false},
+		{"unclassified thread", threads, Message{ID: "1", Thread: "t1"}, false},
+		{"mention", mention, Message{ID: "1", ChatKind: ChatKindDirect}, false},
+	} {
+		if got := PrivateReply(c.m.PluginRunExt(c.v)); got != c.want {
+			t.Errorf("%s: PrivateReply = %v", c.name, got)
+		}
+	}
+}
+
+// TrimAnswer trims as strings.TrimSpace does, except that indented code on the first line keeps its indent.
+func TestTrimAnswer(t *testing.T) {
+	for in, want := range map[string]string{
+		"  hello  \n":                      "hello",
+		"\n\n  ![a](/x.png)\n":             "![a](/x.png)",
+		"\n \n    ![a](/x.png)\n    b\n\n": "    ![a](/x.png)\n    b",
+		"\t![a](/x.png)":                   "\t![a](/x.png)",
+		" \n\t\n":                          "",
+	} {
+		if got := TrimAnswer(in); got != want {
+			t.Errorf("TrimAnswer(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

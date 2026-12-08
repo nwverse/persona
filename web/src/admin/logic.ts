@@ -4,7 +4,7 @@ import { nodeStatusNote } from "../lib/extensions";
 import { formatDate, formatLocale, t } from "../i18n";
 import type { UIItem } from "../lib/extension-ui";
 import { clock } from "../lib/format";
-import type { Access, AdminMachine, AdminExtension, Device, DoctorItem, ExtensionMetrics, LogLine, MeshHub, MeshView, MetricsWindow, Peer, PeerProbe, Restart } from "./types";
+import type { Access, AdminMachine, AdminExtension, Device, DeviceSharingIneligibleReason, DoctorItem, ExtensionMetrics, LogLine, MeshHub, MeshView, MetricsWindow, OwnerSubject, Peer, PeerProbe, Restart } from "./types";
 
 // ── access scope (docs/operations/admin.md "Access scope") ──────────────
 
@@ -195,6 +195,72 @@ export function activeDevices(list: Device[]): Device[] {
   return list.filter((d) => !d.revoked_at);
 }
 
+const NON_ORDINARY_DEVICE_KINDS = new Set(["link", "peer", "extension", "pair", "master", "manager"]);
+
+/** Mirrors db.OrdinaryOwnerCredential for older hubs that omit sharing_owner on GET /api/v1/admin/devices. */
+export function isOrdinaryOwnerCredential(role: string, kind: string): boolean {
+  return role === "full" && !NON_ORDINARY_DEVICE_KINDS.has(kind);
+}
+
+export function deviceIneligibleReason(d: Pick<Device, "role" | "kind" | "revoked_at" | "sharing_owner">): DeviceSharingIneligibleReason {
+  if (d.sharing_owner?.ineligible_reason) return d.sharing_owner.ineligible_reason;
+  if (d.revoked_at || d.sharing_owner?.revoked) return "revoked";
+  if (d.kind === "link" || d.role === "link") return "link_credential";
+  if (d.role === "answer") return "answer_only_credential";
+  if (d.kind === "peer") return "peer_credential";
+  if (d.kind === "extension") return "extension_credential";
+  if (d.kind === "pair") return "pair_credential";
+  if (d.kind === "master" || d.kind === "manager") return "master_credential";
+  return "restricted_credential";
+}
+
+export function sharingIneligibleReasonText(reason: DeviceSharingIneligibleReason): string {
+  switch (reason) {
+    case "answer_only_credential":
+      return t("admin-pages-devices.sharing_reason_answer_only");
+    case "link_credential":
+      return t("admin-pages-devices.sharing_reason_link");
+    case "peer_credential":
+      return t("admin-pages-devices.sharing_reason_peer");
+    case "extension_credential":
+      return t("admin-pages-devices.sharing_reason_extension");
+    case "pair_credential":
+      return t("admin-pages-devices.sharing_reason_pair");
+    case "master_credential":
+      return t("admin-pages-devices.sharing_reason_master");
+    case "other_authority":
+      return t("admin-pages-devices.sharing_reason_other_authority");
+    default:
+      return t("admin-pages-devices.sharing_reason_restricted");
+  }
+}
+
+export type DeviceSharingState =
+  | { kind: "enrolled"; ownerSubject: string; ownerLabel: string; revision: number; autoEnrolled?: boolean; approvedByDeviceName?: string }
+  | { kind: "enrollable"; revision: number }
+  | { kind: "ineligible"; reason: DeviceSharingIneligibleReason; reasonText: string };
+
+export function deviceSharingState(d: Device, subjects: OwnerSubject[]): DeviceSharingState {
+  const owner = d.sharing_owner;
+  if (owner && owner.owner_subject && !owner.revoked) {
+    const label = subjects.find((s) => s.owner_subject === owner.owner_subject)?.label ?? "";
+    return {
+      kind: "enrolled",
+      ownerSubject: owner.owner_subject,
+      ownerLabel: label,
+      revision: owner.binding_revision,
+      ...(owner.auto_enrolled ? { autoEnrolled: true } : {}),
+      ...(owner.approved_by_device_name ? { approvedByDeviceName: owner.approved_by_device_name } : {}),
+    };
+  }
+  const enrollable = owner ? owner.enrollable && !owner.revoked : !d.revoked_at && isOrdinaryOwnerCredential(d.role, d.kind);
+  if (enrollable) {
+    return { kind: "enrollable", revision: owner?.binding_revision ?? 0 };
+  }
+  const reason = deviceIneligibleReason(d);
+  return { kind: "ineligible", reason, reasonText: sharingIneligibleReasonText(reason) };
+}
+
 export const REFUSED_TEXT = t("admin-logic.peer_refused");
 
 // peerStatus: how a peer's link reads. A refused link shows as offline with why (its own error, else the usual cause).
@@ -268,9 +334,9 @@ export function canRemove(m: AdminMachine): boolean {
   return m.kind !== "hub" && m.state !== "pending_remove";
 }
 
-// ssh and tailcat entries keep working, but new computers come through the node service instead.
+// Existing Tailcat entries keep working without a setup flow.
 export function isLegacy(m: AdminMachine): boolean {
-  return m.kind === "ssh" || m.kind === "tailcat";
+  return m.kind === "tailcat";
 }
 
 // needsRepair: a service computer whose connector no longer takes this hub's credential (paired with another hub,
@@ -416,9 +482,24 @@ export function canUpgrade(p: AdminExtension): boolean {
   return p.source === "installed";
 }
 
-// canRollBack: an installed package with the version before its last upgrade still kept (a remote extension has none).
+// canRollBack: whether the admin UI offers Roll back. Newer hubs send the server-computed
+// `rollback` affordance, computed with the rollback endpoint's own acceptance — including the
+// anchor-less built-in predecessor state where previous_version is empty but rollback restores
+// the yielded compiled-in built-in (#21926, Observation 4 of #16263). Older hubs and fixtures
+// without the object keep the previous-version proxy: an installed package with the version before
+// its last upgrade still kept, and no `remote:` source (the API refuses those).
 export function canRollBack(p: AdminExtension): boolean {
+  if (p.rollback) {
+    return p.rollback.available === true;
+  }
   return p.source === "installed" && Boolean(p.previous_version) && !(p.origin ?? "").startsWith("remote:");
+}
+
+// rollbackTargetVersion is the version the Roll back dialog names as the destination: the
+// server affordance's target when the hub sends one (a previous package or the built-in), else
+// the record's previous_version for older hubs.
+export function rollbackTargetVersion(p: AdminExtension): string {
+  return p.rollback?.version || p.previous_version || "";
 }
 
 // sourceProblem says what is wrong with a typed source before asking the hub, "" when it may be right (the hub checks

@@ -4,11 +4,120 @@ import { HubRepository, segment } from './HubRepository';
 import { HttpFailure } from '../platform/HubTransport';
 import { todoDetailPatchAccepted } from './PhoneTodoDetailEditor';
 import { ResourceRow, Wire } from './Wire';
+import type { TodoID } from './IDsWire';
 import { TODO_HUB_CHOICES, TODO_HUB_SECTIONS, TodoHubCounts, TodoHubRow, todoHubChoiceIncludes, todoHubLabel } from './TodoHubView';
 import { TODO_LIST_SECTIONS, type TodoListSection } from './TodoViewWire';
+import { TODO_BOARD_DUE_KEYS, type TodoBoardDue, type TodoBoardDueGroup, type TodoBoardProjection } from './TodoBoardWire';
+import {
+  projectDueBuckets,
+  projectFallbackDueBuckets,
+  type DueBucketGroupInput,
+  type DueBucketItemMeta,
+  type DueBucketProjectionOutcome
+} from '../core/TodoDueBuckets';
 import { type TodoWait, type TodoWaitContact, type TodoWaitPRBlocker, parseTodoWaitKind, parseTodoWaitPRBlocker } from './TodoWaitWire';
 import type { TodoPhonePlacement } from './TodoPhoneSections';
-import { TODO_PHONE_SECTIONS, TodoPhoneRowContext, TodoPhoneSections, phoneTodoSeenCanFile, phoneTodoTitle } from './TodoPhoneSections';
+import { TODO_PHONE_SECTIONS, TodoPhoneRowContext, TodoPhoneSections, isTodoCancelled, phoneTodoSeenCanFile, phoneTodoTitle } from './TodoPhoneSections';
+import type {
+  KanbanBoardMode,
+  KanbanBoardQuery,
+  KanbanMoveRecord
+} from '../core/TodoKanban';
+import {
+  isWorkTodoRecord,
+  normalizeTodoScope,
+  preserveTodoClassificationOnWrite,
+  todoMatchesScope
+} from '../core/TodoScopeFilter';
+import type { TodoScopeChoice, TodoScopeClassifiable } from '../core/TodoScopeFilter';
+import type { AutoReviewSummary, SecondOpinionDecisionOption } from '../core/CrossModelReview';
+import type {
+  ExternalEntityDisplayInfo,
+  ExternalEntityLike
+} from '../core/InboxSuggestionErrors';
+import type { CoreTasksSplitTab } from '../core/TasksKernel';
+
+function localEntityIconKey(kind: string, provider: string): 'mail' | 'merge' | 'pull_request' | 'issue' | 'chat' | 'doc' | 'repo' | 'link' {
+  const p = provider.trim().toLowerCase();
+  if (p === 'mail' || p === 'email') return 'mail';
+  const k = kind.trim().toLowerCase();
+  if (k === 'merge_request' || k === 'mr' || (p === 'gitlab' && (k === 'pull_request' || k === 'pr'))) return 'merge';
+  if (k === 'pull_request' || k === 'pr') return 'pull_request';
+  if (k === 'issue') return 'issue';
+  if (k === 'mail' || k === 'email' || k === 'mailbox' || k === 'mail_thread') return 'mail';
+  if (k === 'chat' || k === 'group' || k === 'topic' || k === 'thread' || k === 'lark_chat' || k === 'lark_thread') return 'chat';
+  if (k === 'doc' || k === 'document' || k === 'lark_doc') return 'doc';
+  if (k === 'repository' || k === 'repo') return 'repo';
+  return 'link';
+}
+
+function parseLocalExternalEntities(rawList: Object | undefined): ExternalEntityLike[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: ExternalEntityLike[] = [];
+  for (const raw of rawList as Object[]) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, Object>;
+    const refObj = Wire.object(obj, 'ref');
+    const extRef = Object.keys(refObj).length > 0 ? refObj : Wire.object(obj, 'external_ref');
+    const ref = Object.keys(extRef).length > 0 ? extRef : obj;
+    const container = Wire.object(ref, 'container');
+    const item = Wire.object(ref, 'item');
+    const meta = Wire.object(obj, 'meta');
+    const kind = Wire.text(obj, 'kind') || Wire.text(item, 'kind') || Wire.text(container, 'kind');
+    const provider = Wire.text(ref, 'provider') || Wire.text(obj, 'provider');
+    if (!kind && !provider) continue;
+    out.push({
+      kind: kind || 'entity',
+      provider,
+      name: Wire.text(obj, 'name') || Wire.text(obj, 'title') || undefined,
+      label: Wire.text(obj, 'label') || undefined,
+      detail: Wire.text(obj, 'detail') || Wire.text(meta, 'detail') || undefined,
+      channel: Wire.text(ref, 'channel') || undefined,
+      containerKind: Wire.text(container, 'kind') || undefined,
+      containerId: Wire.text(container, 'id') || undefined,
+      itemKind: Wire.text(item, 'kind') || undefined,
+      itemId: Wire.text(item, 'id') || undefined,
+      defaultBind: obj['default_bind'] === true,
+      deliveryRoute: Wire.text(obj, 'delivery_route') || undefined
+    });
+  }
+  return out;
+}
+
+function formatLocalExternalEntityDisplay(entity: ExternalEntityLike): ExternalEntityDisplayInfo {
+  const rawName = (entity.name || '').trim();
+  const rawLabel = (entity.label || '').trim();
+  const rawDetail = (entity.detail || '').trim();
+  const p = entity.provider.trim().toLowerCase();
+  const lblLower = rawLabel.toLowerCase();
+  const genericLabel = !lblLower || lblLower === p ||
+    ((p === 'lark' || p === 'feishu') && (lblLower === 'lark' || lblLower === 'feishu')) ||
+    ((p === 'mail' || p === 'email') && (lblLower === 'mail' || lblLower === 'email'));
+  const readableLabel = !genericLabel ? rawLabel : '';
+  const channelDetail = [entity.channel, entity.containerId].filter((part?: string) => !!(part && part.trim())).join(' · ');
+  const name = rawName || readableLabel || rawLabel || rawDetail || (entity.itemId || '').trim() || (entity.containerId || '').trim() || entity.kind.trim() || entity.provider;
+  const label = rawLabel && rawLabel !== name ? rawLabel : undefined;
+  const k = entity.kind.trim().toLowerCase();
+  const isMailThread = (p === 'mail' || p === 'email') && (k === 'thread' || k === 'mail_thread');
+  const candidateDetail = rawDetail || (isMailThread ? channelDetail : '');
+  const detail = candidateDetail && candidateDetail !== name ? candidateDetail : undefined;
+  return {
+    name,
+    label,
+    detail,
+    iconKey: localEntityIconKey(entity.kind, entity.provider),
+    isMailThread,
+    groupingHintKey: isMailThread ? 'inbox_mail_thread_grouping_hint' : undefined
+  };
+}
+
+export interface TodoDirectionNode {
+  readonly id: string;
+  readonly name: string;
+  readonly secretary: boolean;
+}
+
+const VALID_CALENDAR_MONTH_STYLES: string[] = ['stacked', 'compact', 'list'];
 
 const TODO_STATES: string[] = ['needs_you', 'checking', 'working', 'followup', 'not_started', 'done'];
 const TODO_STATUS_ORDER: string[] = ['needs_you', 'checking', 'working', 'followup', 'not_started', 'done'];
@@ -84,7 +193,7 @@ function dayFromKey(key:string):number {
   return todoDayKey(d)===key ? d.getTime() : Number.NaN;
 }
 
-export interface TodoCalendarDue { at:string; day:string; }
+export interface TodoCalendarDue { at:string; day:string; clear?:boolean; }
 export interface TodoCalendarDrop { day:number; minute:number; }
 export interface TodoCalendarBand { left:number; top:number; width:number; height:number; days:number[]; hour:number; }
 
@@ -108,13 +217,23 @@ export function todoDropDue(item:TodoWorkspaceItem,target:TodoCalendarDrop):Todo
 }
 
 function sameTodoDue(a:TodoCalendarDue,b:TodoCalendarDue):boolean {
+  const aEmpty = !a.at && !a.day;
+  const bEmpty = !b.at && !b.day;
+  if (a.clear || b.clear) return aEmpty && bEmpty;
   return a.day===b.day && (a.at===b.at || !!a.at && !!b.at && Date.parse(a.at)===Date.parse(b.at));
 }
+
+export const TODO_CALENDAR_MODES: string[] = ['day', 'week', 'month', 'year'];
 
 export function todoCalendarDays(mode:string, anchor:number, weekStart:number):number[] {
   const first=new Date(anchor);
   first.setHours(0,0,0,0);
   if (mode==='day') return [first.getTime()];
+  if (mode==='year') {
+    const year=first.getFullYear(), months:number[]=[];
+    for (let m=0;m<12;m++) months.push(new Date(year,m,1,0,0,0,0).getTime());
+    return months;
+  }
   if (mode==='month') first.setDate(1);
   const month=first.getMonth();
   first.setDate(first.getDate()-(first.getDay()-weekStart+7)%7);
@@ -128,6 +247,43 @@ export function todoCalendarDays(mode:string, anchor:number, weekStart:number):n
 interface ParsedTodoWait {
   wait: TodoWait;
   unknownKind: string;
+}
+
+function optionalAutoReviewInt(obj: Record<string, Object>, key: string): number | undefined {
+  const value = obj[key];
+  return typeof value === 'number' && Number.isFinite(value as number) ? Math.trunc(value as number) : undefined;
+}
+
+function parseTodoAutoReview(raw: Record<string, Object>): AutoReviewSummary | undefined {
+  if (!Object.keys(raw).length) return undefined;
+  const id = Wire.text(raw, 'id').trim();
+  const state = Wire.text(raw, 'state').trim();
+  const outcome = Wire.text(raw, 'outcome').trim() || undefined;
+  const findingsRaw = Wire.text(raw, 'findings');
+  const findings = findingsRaw.length > 0 ? findingsRaw : undefined;
+  const errorRaw = Wire.text(raw, 'error');
+  const error = errorRaw.length > 0 ? errorRaw : undefined;
+  if (!id && !state && !outcome && !findings && !error) return undefined;
+  const dedupRaw = raw['dedup_joined'];
+  return {
+    id,
+    state,
+    count: optionalAutoReviewInt(raw, 'count'),
+    blocking: optionalAutoReviewInt(raw, 'blocking'),
+    findings,
+    started_at: Wire.text(raw, 'started_at').trim() || undefined,
+    deadline_at: Wire.text(raw, 'deadline_at').trim() || undefined,
+    ended_at: Wire.text(raw, 'ended_at').trim() || undefined,
+    launcher: Wire.text(raw, 'launcher').trim() || undefined,
+    model: Wire.text(raw, 'model').trim() || undefined,
+    effort: Wire.text(raw, 'effort').trim() || undefined,
+    outcome,
+    rework_round: optionalAutoReviewInt(raw, 'rework_round'),
+    turns: optionalAutoReviewInt(raw, 'turns'),
+    tool_calls: optionalAutoReviewInt(raw, 'tool_calls'),
+    dedup_joined: typeof dedupRaw === 'boolean' ? (dedupRaw as boolean) : undefined,
+    error
+  };
 }
 
 function parseTodoWait(raw: Record<string, Object>): ParsedTodoWait | undefined {
@@ -198,6 +354,9 @@ export class TodoWorkspaceItem {
   project: string = '';
   priority: string = '';
   partOf: string = '';
+  directionId: string = '';
+  effectiveDirectionId: string = '';
+  effectiveDirectionName: string = '';
   childSummaryWorking: number = 0;
   hubView: TodoHubRow | undefined;
   wait: TodoWait | undefined;
@@ -206,6 +365,16 @@ export class TodoWorkspaceItem {
   stageKind: string = '';
   prUrl: string = '';
   kind: string = '';
+  itemType: string = '';
+  audience: string = '';
+  sessionId: string = '';
+  worker: string = '';
+  agentField: string = '';
+  hasBrief: boolean = false;
+  hasSupervision: boolean = false;
+  hasExternalRun: boolean = false;
+  autoReviewRunning: boolean = false;
+  autoReview: AutoReviewSummary | undefined = undefined;
   agents: TodoWorkspaceAgent[] = [];
   spaces: TodoWorkspaceSpace[] = [];
   ask: Record<string, Object> = {};
@@ -216,6 +385,7 @@ export class TodoWorkspaceItem {
   source: Record<string, Object> = {};
   brief: Record<string, Object> = {};
   lineage: Record<string, Object>[] = [];
+  externalEntities: ExternalEntityLike[] = [];
   raw: string = '{}';
 
   constructor(data: Record<string, Object> = {}, manager: string = '') {
@@ -244,6 +414,9 @@ export class TodoWorkspaceItem {
     this.project = Wire.text(data, 'project');
     this.priority = Wire.text(data, 'priority');
     this.partOf = Wire.text(data, 'part_of');
+    this.directionId = Wire.text(data, 'direction_id');
+    this.effectiveDirectionId = Wire.text(data, 'effective_direction_id', this.directionId);
+    this.effectiveDirectionName = Wire.text(data, 'effective_direction_name');
     this.childSummaryWorking = Math.max(0, Wire.number(Wire.object(data, 'child_summary'), 'working'));
     this.hubView = TodoHubRow.read(data);
     const parsedWait = parseTodoWait(Wire.object(data, 'wait'));
@@ -253,20 +426,65 @@ export class TodoWorkspaceItem {
     this.stageKind = Wire.text(data, 'stage_kind');
     this.prUrl = Wire.text(data, 'pr_url');
     this.kind = Wire.text(data, 'kind');
+    this.itemType = Wire.text(data, 'item_type').trim();
+    this.audience = Wire.text(data, 'audience').trim();
+    this.sessionId = Wire.text(data, 'session_id').trim();
+    this.worker = Wire.text(data, 'worker').trim();
+    this.agentField = Wire.text(data, 'agent').trim();
+    this.hasBrief = data['brief'] !== undefined && data['brief'] !== null && typeof data['brief'] === 'object' && !Array.isArray(data['brief']);
+    this.hasSupervision = data['supervision'] !== undefined && data['supervision'] !== null && typeof data['supervision'] === 'object' && !Array.isArray(data['supervision']);
+    this.hasExternalRun = data['external_run'] !== undefined && data['external_run'] !== null && typeof data['external_run'] === 'object' && !Array.isArray(data['external_run']);
     this.agents = Wire.rows(data, 'agents').map((item: Record<string, Object>) => new TodoWorkspaceAgent(item));
     this.spaces = Wire.rows(data, 'spaces').map((item: Record<string, Object>) => new TodoWorkspaceSpace(item));
     this.ask = Wire.object(data, 'ask');
     this.supervision = Wire.object(data, 'supervision');
+    this.autoReviewRunning = Wire.bool(this.supervision, 'auto_review_running');
+    this.autoReview = parseTodoAutoReview(Wire.object(this.supervision, 'auto_review'));
     this.delivery = Wire.object(data, 'delivery');
     this.check = Wire.object(data, 'check');
     this.thread = Wire.object(data, 'thread');
     this.source = Wire.object(data, 'source');
     this.brief = Wire.object(data, 'brief');
     this.lineage = Wire.rows(data, 'lineage');
+    this.externalEntities = parseLocalExternalEntities(
+      Array.isArray(data['external_entities'])
+        ? (data['external_entities'] as Object[])
+        : Array.isArray(data['external_bindings'])
+          ? (data['external_bindings'] as Object[])
+          : (data['bindings'] as Object[] | undefined)
+    );
     this.raw = JSON.stringify(data);
   }
 
   isDone(): boolean { return !!this.doneAt; }
+  askVerdict(): string { return Wire.text(this.ask, 'verdict').trim(); }
+  askSummary(): string { return Wire.text(this.ask, 'summary').trim(); }
+  askRecommend(): string { return Wire.text(this.ask, 'recommend').trim(); }
+  askQuestion(): string { return Wire.text(this.ask, 'question').trim(); }
+  askHeadline(): string { return Wire.text(this.ask, 'headline').trim(); }
+  askDetail(): string { return Wire.text(this.ask, 'detail').trim(); }
+  askWhyOwner(): string { return Wire.text(this.ask, 'why_owner').trim(); }
+  askCostOfWaiting(): string { return Wire.text(this.ask, 'cost_of_waiting').trim(); }
+  askAskedAt(): string { return Wire.text(this.ask, 'asked_at').trim(); }
+  askOptions(): SecondOpinionDecisionOption[] {
+    return Wire.rows(this.ask, 'options').map((row: Record<string, Object>): SecondOpinionDecisionOption => ({
+      label: Wire.text(row, 'label'),
+      leads_to: Wire.text(row, 'leads_to')
+    }));
+  }
+  hasAutoReview(): boolean { return this.autoReview !== undefined; }
+  isAutoReviewRunning(): boolean {
+    return this.autoReviewRunning || (!!this.autoReview && this.autoReview.state === 'running');
+  }
+  hasOpenOwnerDecision(): boolean {
+    if (this.isDone()) return false;
+    const supState = Wire.text(this.supervision, 'state').trim();
+    const askOutcome = Wire.text(this.ask, 'outcome').trim();
+    const openAsk = !!this.askVerdict() && !!this.askAskedAt();
+    return supState === 'needs_user' ||
+      supState === 'user_check' ||
+      (openAsk && (!askOutcome || askOutcome === 'decide' || askOutcome === 'cannot'));
+  }
   hasActiveStepView(): boolean {
     if (this.isDone()) return false;
     if (this.childSummaryWorking > 0) return true;
@@ -274,6 +492,43 @@ export class TodoWorkspaceItem {
   }
   activeAgents(): TodoWorkspaceAgent[] { return this.agents.filter((agent: TodoWorkspaceAgent) => agent.isActive()); }
   previousAgents(): TodoWorkspaceAgent[] { return this.agents.filter((agent: TodoWorkspaceAgent) => !agent.isActive()); }
+  toScopeClassifiable(): TodoScopeClassifiable {
+    return {
+      item_type: this.itemType,
+      audience: this.audience,
+      agents: this.agents,
+      hasSupervision: this.hasSupervision,
+      hasBrief: this.hasBrief,
+      hasExternalRun: this.hasExternalRun,
+      origin: this.origin,
+      plan_id: this.planId,
+      part_of: this.partOf,
+      kind: this.kind,
+      start_error: this.startError,
+      session_id: this.sessionId,
+      worker: this.worker,
+      agent: this.agentField
+    };
+  }
+  isWorkTodo(): boolean { return isWorkTodoRecord(this.toScopeClassifiable()); }
+  isAgentTaskItem(): boolean {
+    return this.itemType === 'task' || this.activeAgents().length > 0 || this.hasSupervision || this.hasBrief || this.hasExternalRun || this.isWorkTodo();
+  }
+  splitSurface(): CoreTasksSplitTab {
+    const it = this.itemType.trim().toLowerCase();
+    if (this.isAgentTaskItem() || it === 'task' || this.activeAgents().length > 0 || this.isWorkTodo()) {
+      return 'core_tasks';
+    }
+    return it === 'personal' ? 'personal_todos' : 'core_tasks';
+  }
+  externalEntityDisplays(): ExternalEntityDisplayInfo[] {
+    return this.externalEntities.map((item: ExternalEntityLike) => formatLocalExternalEntityDisplay(item));
+  }
+  progressEntryCount(): number | undefined {
+    const view = Wire.object(this.data(), 'view');
+    const count = view['entry_count'];
+    return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? Math.trunc(count) : undefined;
+  }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
 }
 
@@ -319,15 +574,41 @@ export class TodoWorkspaceGroup {
   related(): TodoWorkspaceItem[] { return this.members.slice(1); }
 }
 
+export interface TodoBatchTargetRef {
+  readonly id: string;
+  readonly manager: string;
+}
+
+export interface TodoDetachedOwner {
+  readonly root: ClientModel;
+  readonly client: ClientModel;
+  readonly repo: HubRepository;
+  readonly rootGeneration: number;
+  readonly rootScope: string;
+  readonly generation: number;
+  readonly scope: string;
+  readonly groupId: string;
+  readonly managerId: string;
+}
+
+export interface BatchDeleteResult {
+  readonly deleted: number;
+  readonly failed: number;
+  readonly aborted: boolean;
+  readonly lastError: string;
+}
+
 export class TodoWorkspaceSection {
   key: string = '';
   title: string = '';
   rows: TodoWorkspaceGroup[] = [];
+  displayCount: number = -1;
 
-  constructor(key: string, title: string, rows: TodoWorkspaceGroup[]) {
+  constructor(key: string, title: string, rows: TodoWorkspaceGroup[], displayCount: number = -1) {
     this.key = key;
     this.title = title;
     this.rows = rows;
+    this.displayCount = displayCount;
   }
 }
 
@@ -404,11 +685,20 @@ export function todoWorkspaceStatus(todo: TodoWorkspaceItem, sessions: ResourceR
 }
 
 export function activeSubtaskWorkspaceStatus(parentId: string, todos: TodoWorkspaceItem[], sessions: ResourceRow[]): string {
+  let sawWaiting = false;
   for (const child of todos) {
     if (child.partOf !== parentId || child.id === parentId || child.isDone() || child.id.startsWith('todo_od_')) continue;
-    if (todoWorkspaceStatus(child, sessions) === 'working') return 'working';
+    const status = todoWorkspaceStatus(child, sessions);
+    if (status === 'working') return 'working';
+    if (child.wait !== undefined || (child.hubView && child.hubView.section === 'waiting')) sawWaiting = true;
   }
-  return '';
+  return sawWaiting ? 'waiting' : '';
+}
+
+export function normalizeTodoGroupKey(value: string): string {
+  const clean = (value || '').trim();
+  if (clean === 'directions') return 'direction';
+  return clean;
 }
 
 function normalizedTitle(value: string): string {
@@ -491,6 +781,9 @@ export class TodoWorkspace {
   @Trace machines: ResourceRow[] = [];
   @Trace conversations: ResourceRow[] = [];
   @Trace search: string = '';
+  @Trace scopeFilter: TodoScopeChoice = 'all';
+  @Trace outOfScopeTodoId: string = '';
+  @Trace outOfScopeTodoTitle: string = '';
   @Trace statusFilter: string = 'all';
   @Trace groupBy: string = 'status';
   @Trace hubCounts: TodoHubCounts | undefined = undefined;
@@ -498,9 +791,23 @@ export class TodoWorkspace {
   @Trace hubUnfolded: string[] = [];
   @Trace dueFilter:string = 'all';
   @Trace order:string = 'recent';
+  @Trace viewMode:string = 'list';
   @Trace calendarOpen:boolean = false;
   @Trace calendarMode:string = 'day';
   @Trace calendarAnchor:number = Date.now();
+  @Trace calendarMonthStyle:string = 'stacked';
+  @Trace calendarShowSystemEvents:boolean = false;
+  @Trace boardProjection: TodoBoardProjection | undefined = undefined;
+  @Trace boardDue: TodoBoardDue | undefined = undefined;
+  @Trace heldDeleteKeys: string[] = [];
+  @Trace boardSubMode: KanbanBoardMode = 'status';
+  @Trace boardStaleOnly: boolean = false;
+  @Trace boardLoading: boolean = false;
+  @Trace boardReorganizingId: string = '';
+  @Trace boardOptimisticMoves: Record<string, string> = {};
+  @Trace boardUndoMove: KanbanMoveRecord | undefined = undefined;
+  private boardRequestRevision: number = 0;
+  @Trace directions: TodoDirectionNode[] = [];
   @Trace movingItem:TodoWorkspaceItem|undefined = undefined;
   @Trace undoTodo:string = '';
   @Trace calendarReadOnly:boolean = false;
@@ -572,15 +879,30 @@ export class TodoWorkspace {
     this.groupBy = 'status';
     this.statusFilter = 'all';
     this.search = '';
+    this.scopeFilter = 'all';
+    this.outOfScopeTodoId = '';
+    this.outOfScopeTodoTitle = '';
     this.dueFilter = 'all';
     this.order = 'recent';
-    this.calendarOpen=false; this.calendarMode='day'; this.calendarAnchor=Date.now(); this.calendarReady=false;
+    this.viewMode = 'list';
+    this.calendarOpen=false; this.calendarMode='day'; this.calendarAnchor=Date.now(); this.calendarMonthStyle='stacked'; this.calendarShowSystemEvents=false; this.directions=[]; this.calendarReady=false;
+    this.boardProjection = undefined;
+    this.boardDue = undefined;
+    this.heldDeleteKeys = [];
+    this.boardSubMode = 'status';
+    this.boardStaleOnly = false;
+    this.boardLoading = false;
+    this.boardReorganizingId = '';
+    this.boardOptimisticMoves = {};
+    this.boardUndoMove = undefined;
+    this.boardRequestRevision++;
     this.resetCalendarMove();
     this.clearSeenActions();
     this.sessions = [];
     this.machines = [];
     this.conversations = [];
     this.projects = [];
+    this.directions = [];
     this.selected = new TodoWorkspaceItem();
     this.titleDraft = '';
     this.notesDraft = '';
@@ -598,6 +920,9 @@ export class TodoWorkspace {
       if (!this.loadCurrent(client, revision)) return;
       this.boundRepo = owner.repo();
       this.syncSessions(owner);
+      if (this.effectiveGroup() === 'direction' || this.viewMode === 'board') {
+        this.loadDirections().catch(() => undefined);
+      }
       const refreshRevision = this.listRequestRevision + 1;
       await this.refresh();
       if (!this.loadCurrent(client, revision)) return;
@@ -639,11 +964,21 @@ export class TodoWorkspace {
     this.boundRepo = undefined;
     this.saving = false;
     this.items = [];
+    this.outOfScopeTodoId = '';
+    this.outOfScopeTodoTitle = '';
     this.hubCounts = undefined;
+    this.boardProjection = undefined;
+    this.boardDue = undefined;
+    this.heldDeleteKeys = [];
+    this.boardOptimisticMoves = {};
+    this.boardUndoMove = undefined;
+    this.boardReorganizingId = '';
+    this.boardRequestRevision++;
     this.sessions = [];
     this.machines = [];
     this.conversations = [];
     this.projects = [];
+    this.directions = [];
     this.selected = new TodoWorkspaceItem();
     this.draftReady = false;
     this.targetGone = false;
@@ -668,15 +1003,34 @@ export class TodoWorkspace {
       const saved = Wire.parse(await client.loadView('todo-workspace'));
       if (this.ownerClient !== client || !this.loadCurrent(this.rootClient, revision)) return;
       this.search = Wire.text(saved, 'search');
+      this.scopeFilter = normalizeTodoScope(Wire.text(saved, 'scope'));
       this.statusFilter = ['all'].concat(TODO_STATES).includes(Wire.text(saved, 'status')) ? Wire.text(saved, 'status', 'all') : 'all';
-      this.groupBy = ['status', 'project', 'thread', 'hub'].includes(Wire.text(saved, 'group')) ? Wire.text(saved, 'group', 'status') : 'status';
+      const rawGroup = Wire.text(saved, 'group');
+      const savedGroup = normalizeTodoGroupKey(rawGroup);
+      if (['status', 'due', 'project', 'direction', 'thread', 'hub'].includes(savedGroup)) {
+        this.groupBy = savedGroup;
+      } else {
+        this.groupBy = client.todosV2 === true ? 'hub' : 'status';
+      }
       this.hubUnfolded = Wire.strings(saved, 'hubUnfolded').filter((key: string) => TODO_LIST_SECTIONS.includes(key as TodoListSection) && ['someday', TODO_LIST_SECTIONS[1], 'done'].includes(key));
       const due=Wire.text(saved,'due'),order=Wire.text(saved,'order');
       this.dueFilter=TODO_DUE_FILTERS.includes(due) ? due : 'all'; this.order=TODO_LIST_ORDERS.includes(order) ? order : 'recent';
-      this.calendarOpen=Wire.bool(saved,'calendar');
+      const savedView = Wire.text(saved, 'viewMode');
+      if (savedView === 'board' || savedView === 'calendar' || savedView === 'list') {
+        this.viewMode = savedView;
+        this.calendarOpen = savedView === 'calendar';
+      } else {
+        this.calendarOpen = Wire.bool(saved, 'calendar');
+        this.viewMode = this.calendarOpen ? 'calendar' : 'list';
+      }
+      const savedBoardSub = Wire.text(saved, 'boardSubMode');
+      this.boardSubMode = savedBoardSub === 'directions' ? 'directions' : 'status';
       const mode=Wire.text(saved,'calendarMode'),date=dayFromKey(Wire.text(saved,'calendarDate'));
-      this.calendarMode=['day','week','month'].includes(mode) ? mode : 'day';
+      this.calendarMode=TODO_CALENDAR_MODES.includes(mode) ? mode : 'day';
       this.calendarAnchor=Number.isFinite(date) ? date : Date.now();
+      const monthStyle = Wire.text(saved, 'calendarMonthStyle');
+      this.calendarMonthStyle = VALID_CALENDAR_MONTH_STYLES.includes(monthStyle) ? monthStyle : 'stacked';
+      this.calendarShowSystemEvents = Wire.bool(saved, 'calendarShowSystemEvents');
     } catch (_) { if (this.ownerClient === client && this.loadCurrent(this.rootClient, revision)) this.error = 'draft_restore_failed'; }
     finally { if (this.ownerClient===client && this.loadCurrent(this.rootClient,revision)) this.calendarReady=true; }
   }
@@ -687,17 +1041,52 @@ export class TodoWorkspace {
     const scope=this.ownerScope,rootScope=this.rootScope,group=this.groupId,manager=this.managerId;
     const current=():boolean => client.scope()===scope && root.scope()===rootScope && root.profile.id===group && client.profile.manager===manager;
     if (!current()) return;
-    const value = JSON.stringify(Wire.payload(['search','status','group','due','order','hubUnfolded','calendar','calendarMode','calendarDate'],
-      [this.search,this.statusFilter,this.groupBy,this.dueFilter,this.order,this.hubUnfolded,this.calendarOpen,this.calendarMode,todoDayKey(new Date(this.calendarAnchor))]));
+    const value = JSON.stringify(Wire.payload(['search','scope','status','group','due','order','hubUnfolded','viewMode','boardSubMode','calendar','calendarMode','calendarDate','calendarMonthStyle','calendarShowSystemEvents'],
+      [this.search,this.scopeFilter,this.statusFilter,this.groupBy,this.dueFilter,this.order,this.hubUnfolded,this.viewMode,this.boardSubMode,this.calendarOpen,this.calendarMode,todoDayKey(new Date(this.calendarAnchor)),this.calendarMonthStyle,this.calendarShowSystemEvents]));
     const epoch=client.viewRevision('todo-workspace');
     this.draftWrites = this.draftWrites.catch(() => {}).then(async () => {
       if (current()) await client.saveView('todo-workspace',value,epoch);
     }).catch(() => { if (current() && this.active && this.ownerClient===client) this.error='draft_save_failed'; });
   }
 
+  setViewMode(mode: string): void {
+    if (!['list', 'board', 'calendar'].includes(mode)) return;
+    this.viewMode = mode;
+    this.calendarOpen = mode === 'calendar';
+    this.saveViewLater();
+    if (mode === 'board') {
+      this.loadDirections().catch(() => undefined);
+      this.refreshBoard().catch(() => undefined);
+    }
+  }
+
+  setBoardSubMode(subMode: KanbanBoardMode): void {
+    if (subMode !== 'status' && subMode !== 'directions') return;
+    this.boardSubMode = subMode;
+    this.saveViewLater();
+    if (subMode === 'directions') {
+      this.loadDirections().catch(() => undefined);
+    }
+  }
+
+  setBoardStaleOnly(stale: boolean): void {
+    this.boardStaleOnly = stale;
+    this.refreshBoard().catch(() => undefined);
+  }
+
   setCalendar(open:boolean,mode:string=this.calendarMode,anchor:number=this.calendarAnchor):void {
-    if (!['day','week','month'].includes(mode) || !Number.isFinite(new Date(anchor).getTime())) return;
-    this.calendarOpen=open; this.calendarMode=mode; this.calendarAnchor=anchor; this.saveViewLater();
+    if (!TODO_CALENDAR_MODES.includes(mode) || !Number.isFinite(new Date(anchor).getTime())) return;
+    this.calendarOpen=open; this.viewMode = open ? 'calendar' : (this.viewMode === 'board' ? 'board' : 'list');
+    this.calendarMode=mode; this.calendarAnchor=anchor; this.saveViewLater();
+  }
+  setCalendarMonthStyle(style: string): void {
+    if (!VALID_CALENDAR_MONTH_STYLES.includes(style)) return;
+    this.calendarMonthStyle = style;
+    this.saveViewLater();
+  }
+  setCalendarShowSystemEvents(show: boolean): void {
+    this.calendarShowSystemEvents = show;
+    this.saveViewLater();
   }
 
   private resetCalendarMove():void {
@@ -710,21 +1099,92 @@ export class TodoWorkspace {
       !Wire.bool(data,'read_only',Wire.bool(data,'readonly')) && (!Wire.has(data,'can_write') || Wire.bool(data,'can_write'));
   }
 
+  ownerManagerId(): string {
+    return this.managerId;
+  }
+
+  findLiveItem(id: string, manager: string = ''): TodoWorkspaceItem | undefined {
+    const cleanId = (id || '').trim();
+    const targetManager = (manager || this.managerId || '').trim();
+    if (!cleanId) return undefined;
+    return this.items.find((item: TodoWorkspaceItem) =>
+      item.id === cleanId && (item.manager || this.managerId) === targetManager
+    );
+  }
+
+  captureBatchOwner(): TodoDetachedOwner | undefined {
+    const owner = this.capture(undefined);
+    if (!owner) return undefined;
+    return {
+      root: owner.root,
+      client: owner.client,
+      repo: owner.repo,
+      rootGeneration: owner.rootGeneration,
+      rootScope: owner.rootScope,
+      generation: owner.generation,
+      scope: owner.scope,
+      groupId: owner.groupId,
+      managerId: owner.managerId
+    };
+  }
+
+  static ownsDetachedOwner(owner: TodoDetachedOwner): boolean {
+    if (owner.root.connectionGeneration() !== owner.rootGeneration || owner.root.scope() !== owner.rootScope ||
+      owner.client.connectionGeneration() !== owner.generation || owner.client.scope() !== owner.scope ||
+      owner.root.profile.id !== owner.groupId || !owner.root.connected || !owner.client.connected) {
+      return false;
+    }
+    try { return owner.client.repo() === owner.repo; } catch (_) { return false; }
+  }
+
+  canDelete(todo: TodoWorkspaceItem): boolean {
+    const data = todo.data();
+    return !!todo.id && !todo.id.startsWith('todo_od_') && !this.saving && !!this.capture(todo) && this.items.includes(todo) &&
+      !Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')) && (!Wire.has(data, 'can_write') || Wire.bool(data, 'can_write'));
+  }
+
+  hasDueValue(todo: TodoWorkspaceItem): boolean {
+    return !!todo.dueAt || !!todo.dueDate;
+  }
+
+  private heldDeleteKey(todo: TodoWorkspaceItem): string {
+    return JSON.stringify([todo.manager || this.managerId, todo.id]);
+  }
+
+  holdBatchDelete(todos: readonly TodoWorkspaceItem[]): void {
+    const next = new Set<string>(this.heldDeleteKeys);
+    for (const todo of todos) {
+      if (todo.id) next.add(this.heldDeleteKey(todo));
+    }
+    this.heldDeleteKeys = Array.from(next);
+  }
+
+  releaseBatchDelete(todos: readonly TodoWorkspaceItem[]): void {
+    if (!this.heldDeleteKeys.length) return;
+    const release = new Set<string>(todos.map((todo: TodoWorkspaceItem) => this.heldDeleteKey(todo)));
+    this.heldDeleteKeys = this.heldDeleteKeys.filter((key: string) => !release.has(key));
+  }
+
+  clearHeldDeletes(): void {
+    if (this.heldDeleteKeys.length > 0) this.heldDeleteKeys = [];
+  }
+
   calendarRows():TodoWorkspaceItem[] {
     const pending=this.movingItem;
-    return pending ? this.items.map((row:TodoWorkspaceItem) => row.id===pending.id && row.manager===pending.manager ? pending : row) : this.items;
+    const base = this.scopedItems();
+    return pending ? base.map((row:TodoWorkspaceItem) => row.id===pending.id && row.manager===pending.manager ? pending : row) : base;
   }
 
   async reschedule(todo:TodoWorkspaceItem,due:TodoCalendarDue,undo:boolean=false):Promise<boolean> {
     const owner=this.capture(todo);
-    if (!owner || !this.canMove(todo) || (!due.at && !Number.isFinite(dayFromKey(due.day))) ||
-      (!!due.at && (!!due.day || !Number.isFinite(Date.parse(due.at))))) return false;
-    const old:TodoCalendarDue={at:todo.dueAt,day:todo.dueDate};
+    const validDue = !!due.clear || (!!due.at ? !due.day && Number.isFinite(Date.parse(due.at)) : Number.isFinite(dayFromKey(due.day)));
+    if (!owner || !this.canMove(todo) || !validDue) return false;
+    const old:TodoCalendarDue={at:todo.dueAt,day:todo.dueDate,clear:!todo.dueAt && !todo.dueDate};
     if (sameTodoDue(old,due)) return false;
     const path='/api/v1/todos/'+pathPart(todo.id)+managerQuery(owner.managerId);
     if (owner.client.operationBlocked(path)) { this.error='todo_write_pending'; return false; }
     const run=++this.moveRevision,current=():boolean=>this.moveRevision===run && this.owns(owner,false);
-    this.error=''; this.movingItem=updateRecord(todo,Wire.payload(['due_at','due_date'],[due.at,due.day]),owner.managerId);
+    this.error=''; this.movingItem=updateRecord(todo,Wire.payload(['due_at','due_date'],due.clear ? ['',''] : [due.at,due.day]),owner.managerId);
     try {
       const list=await owner.repo.call('/api/v1/todos'+managerQuery(owner.managerId));
       if (!current()) return false;
@@ -737,7 +1197,10 @@ export class TodoWorkspace {
       if (Wire.bool(live,'read_only',Wire.bool(live,'readonly')) || Wire.has(live,'can_write') && !Wire.bool(live,'can_write')) {
         this.upsert(live,owner.managerId); this.error='permission_denied'; return false;
       }
-      const result=await this.write(path,'PATCH',due.at ? Wire.payload(['due_at'],[due.at]) : Wire.payload(['due_date'],[due.day]),row,true,
+      const patchBody: Record<string, Object> = due.clear
+        ? Wire.parse('{"due_at":null}')
+        : (due.at ? Wire.payload(['due_at'], [due.at]) : Wire.payload(['due_date'], [due.day]));
+      const result=await this.write(path,'PATCH',patchBody,row,true,
         ():boolean => current() && this.items.some((a:TodoWorkspaceItem)=>a.id===todo.id && a.manager===row.manager && sameTodoDue(old,{at:a.dueAt,day:a.dueDate})));
       if (!result || !current()) {
         if (current() && this.error==='permission_denied') this.calendarReadOnly=true;
@@ -753,6 +1216,15 @@ export class TodoWorkspace {
     } finally { if (this.moveRevision===run) this.movingItem=undefined; }
   }
 
+  async rescheduleById(id: string, manager: string, due: TodoCalendarDue, undo: boolean = false): Promise<boolean> {
+    const live = this.findLiveItem(id, manager);
+    if (!live) {
+      this.error = 'todo_gone';
+      return false;
+    }
+    return this.reschedule(live, due, undo);
+  }
+
   movedItem():TodoWorkspaceItem|undefined {
     return this.items.find((row:TodoWorkspaceItem)=>row.id===this.undoTodo && (row.manager || this.managerId)===this.movedManager);
   }
@@ -764,6 +1236,46 @@ export class TodoWorkspace {
   }
 
   setSearch(value: string): void { this.search = value; this.saveViewLater(); }
+  setScopeFilter(value: string): void {
+    const next = normalizeTodoScope(value);
+    if (this.scopeFilter === next) return;
+    this.scopeFilter = next;
+    if (next === 'all') {
+      this.outOfScopeTodoId = '';
+      this.outOfScopeTodoTitle = '';
+    } else if (this.outOfScopeTodoId) {
+      const match = this.items.find((item: TodoWorkspaceItem) => item.id === this.outOfScopeTodoId);
+      if (!match || todoMatchesScope(match.toScopeClassifiable(), next)) {
+        this.outOfScopeTodoId = '';
+        this.outOfScopeTodoTitle = '';
+      }
+    }
+    this.saveViewLater();
+  }
+  dismissOutOfScopeBanner(): void {
+    this.outOfScopeTodoId = '';
+    this.outOfScopeTodoTitle = '';
+  }
+  scopedItems(): TodoWorkspaceItem[] {
+    let base = this.items;
+    if (this.heldDeleteKeys.length > 0) {
+      const held = new Set<string>(this.heldDeleteKeys);
+      base = base.filter((item: TodoWorkspaceItem) => !held.has(this.heldDeleteKey(item)));
+    }
+    if (this.scopeFilter === 'all') return base;
+    return base.filter((item: TodoWorkspaceItem) => todoMatchesScope(item.toScopeClassifiable(), this.scopeFilter));
+  }
+  scopedTodoIdSet(): Set<string> {
+    return new Set<string>(this.scopedItems().map((item: TodoWorkspaceItem) => item.id));
+  }
+  dueFilterCount(key: string, now: number = Date.now(), firstWeekday: number = 1): number {
+    return this.scopedItems().filter((item: TodoWorkspaceItem) =>
+      this.searchMatches(item, this.search) && todoMatchesDue(item, key, now, firstWeekday)
+    ).length;
+  }
+  noDueCount(): number {
+    return this.scopedItems().filter((item: TodoWorkspaceItem) => !Number.isFinite(item.due)).length;
+  }
   setStatusFilter(value: string): void {
     if (!['all'].concat(TODO_STATES).includes(value)) return;
     this.statusFilter = value; this.saveViewLater();
@@ -774,12 +1286,29 @@ export class TodoWorkspace {
   setOrder(value:string):void {
     if (TODO_LIST_ORDERS.includes(value)) { this.order=value; this.saveViewLater(); }
   }
-  setGroupBy(value: string): void {
-    if (!['status', 'project', 'thread'].includes(value) && !(value === 'hub' && this.hubCounts)) return;
-    this.groupBy = value; this.saveViewLater();
+  hasDueBuckets(): boolean {
+    return !!this.boardDue;
   }
 
-  effectiveGroup(): string { return this.groupBy === 'hub' && !this.hubCounts ? 'status' : this.groupBy; }
+  setGroupBy(value: string): void {
+    const normalized = normalizeTodoGroupKey(value);
+    const hubAllowed = normalized === 'hub' && !!this.hubCounts && this.ownerClient?.todosV2 !== false;
+    const dueAllowed = normalized === 'due' && !!this.boardDue;
+    if (!['status', 'project', 'direction', 'thread'].includes(normalized) && !hubAllowed && !dueAllowed) return;
+    this.groupBy = normalized;
+    this.saveViewLater();
+    if (normalized === 'direction') {
+      this.loadDirections().catch(() => undefined);
+    }
+  }
+
+  effectiveGroup(): string {
+    const normalized = normalizeTodoGroupKey(this.groupBy);
+    if (normalized === 'hub' && (!this.hubCounts || this.ownerClient?.todosV2 === false)) return 'status';
+    if (normalized === 'due' && !this.boardDue) return 'status';
+    if (!['status', 'due', 'project', 'direction', 'thread', 'hub'].includes(normalized)) return 'status';
+    return normalized;
+  }
 
   setHubChoice(choice: string): void {
     if (this.effectiveGroup() === 'hub' && TODO_HUB_CHOICES.includes(choice)) this.hubChoice = choice;
@@ -846,7 +1375,7 @@ export class TodoWorkspace {
     return client.connectionGeneration() === this.rootGeneration && client.scope() === this.rootScope;
   }
 
-  private errorCode(error: Error): string {
+  static errorCodeOf(error: Error): string {
     if (error instanceof HttpFailure) {
       if (error.resultPending) return 'todo_write_pending';
       if (error.resultUnknown) return 'todo_write_unknown';
@@ -855,6 +1384,10 @@ export class TodoWorkspace {
       if (error.status === 409 || error.status === 410) return 'request_updated';
     }
     return error.message === 'offline' ? 'offline' : 'failed';
+  }
+
+  private errorCode(error: Error): string {
+    return TodoWorkspace.errorCodeOf(error);
   }
 
   refresh(): Promise<void> {
@@ -888,6 +1421,9 @@ export class TodoWorkspace {
         if (revision !== this.listRequestRevision || !this.active || this.rootClient !== root ||
           rootScope !== this.rootScope || !root.owns(rootGeneration, rootScope)) return;
         this.hubCounts = undefined;
+        this.boardProjection = undefined;
+        this.boardDue = undefined;
+        this.heldDeleteKeys = [];
         this.resetCalendarMove();
         this.clearSeenActions();
         this.ownerClient = next;
@@ -908,8 +1444,19 @@ export class TodoWorkspace {
       if (!this.ownsListRequest(owner, revision)) return;
       const items = Wire.rows(result, 'todos').map((item: Record<string, Object>) => new TodoWorkspaceItem(item, owner.managerId));
       this.hubCounts = owner.client.features.includes('todo_view') ? TodoHubCounts.read(result) : undefined;
+      const inlineBoard = Wire.object(result, 'board');
+      if (Array.isArray(inlineBoard['status_groups'])) {
+        this.boardProjection = inlineBoard as Object as TodoBoardProjection;
+      } else {
+        this.boardProjection = undefined;
+      }
+      const inlineDue = Wire.object(inlineBoard, 'due');
+      this.boardDue = Array.isArray(inlineDue['groups']) ? (inlineDue as Object as TodoBoardDue) : undefined;
       this.items = items;
       this.syncSessions(owner.client);
+      if (this.viewMode === 'board') {
+        this.refreshBoard().catch(() => undefined);
+      }
       if (this.selected.id) {
         const selectedId = this.selected.id, selectedManager = this.selected.manager || owner.managerId;
         const selected = items.find((item: TodoWorkspaceItem) => item.id === selectedId && (item.manager || owner.managerId) === selectedManager);
@@ -1001,6 +1548,32 @@ export class TodoWorkspace {
 
   setTitleDraft(value: string): void { this.titleDraft = value; this.persistSelectedDraft(); }
   setNotesDraft(value: string): void { this.notesDraft = value; this.persistSelectedDraft(); }
+
+  applyNlpPrefill(dueDate: string, dueAt: string, location: string, locationPrefix: string = ''): void {
+    let changed = false;
+    if (!this.selected.id && (dueAt || dueDate)) {
+      const previous = this.selected;
+      const owner = this.capture(undefined);
+      this.selected = new TodoWorkspaceItem(
+        Wire.payload(['manager', 'due_date', 'due_at'], [this.managerId, dueDate, dueAt]),
+        this.managerId
+      );
+      if (owner) {
+        this.clearDraft(owner, previous, this.titleDraft, this.notesDraft).catch(() => undefined);
+      }
+      changed = true;
+    }
+    const loc = (location || '').trim();
+    if (loc && !this.notesDraft.includes(loc)) {
+      const prefix = this.notesDraft.trim() ? (this.notesDraft.trimEnd() + '\n') : '';
+      const label = locationPrefix.trim() ? (locationPrefix.trim() + ' ') : '';
+      this.notesDraft = prefix + label + loc;
+      changed = true;
+    }
+    if (changed) {
+      this.persistSelectedDraft();
+    }
+  }
 
   private cancelSelectedDraftTimer(): void {
     if (this.draftTimer !== -1) {
@@ -1099,9 +1672,22 @@ export class TodoWorkspace {
     } finally { if (this.owns(owner, !!todo && !listRow)) this.saving = false; }
   }
 
+  private recordOutOfScopeIfNeeded(item: TodoWorkspaceItem): void {
+    if (this.scopeFilter !== 'all' && !todoMatchesScope(item.toScopeClassifiable(), this.scopeFilter)) {
+      this.outOfScopeTodoId = item.id;
+      this.outOfScopeTodoTitle = item.title;
+    } else if (this.outOfScopeTodoId === item.id) {
+      this.outOfScopeTodoId = '';
+      this.outOfScopeTodoTitle = '';
+    }
+  }
+
   private upsert(data: Record<string, Object>, manager: string): TodoWorkspaceItem {
-    const updated = new TodoWorkspaceItem(data, manager);
-    const index = this.items.findIndex((item: TodoWorkspaceItem) => item.id === updated.id && (item.manager || manager) === (updated.manager || manager));
+    const incomingId = Wire.text(data, 'id');
+    const incomingManager = Wire.text(data, 'manager', manager);
+    const index = this.items.findIndex((item: TodoWorkspaceItem) => item.id === incomingId && (item.manager || manager) === incomingManager);
+    const mergedData = index >= 0 ? preserveTodoClassificationOnWrite(this.items[index].data(), data) : data;
+    const updated = new TodoWorkspaceItem(mergedData, manager);
     const next = this.items.slice();
     if (index >= 0) next[index] = updated; else next.unshift(updated);
     this.items = next;
@@ -1126,6 +1712,44 @@ export class TodoWorkspace {
     this.refresh().catch(() => undefined);
   }
 
+  async createQuick(title: string, dueDate: string = '', dueAt: string = ''): Promise<TodoWorkspaceItem | undefined> {
+    const trimmed = title.trim();
+    if (!trimmed) { this.error = 'todo_title_required'; return undefined; }
+    const owner = this.capture(undefined);
+    if (!owner) { this.error = 'offline'; return undefined; }
+    const path = '/api/v1/todos' + managerQuery(owner.managerId);
+    const body = Wire.payload(['title', 'notes'], [trimmed, '']);
+    if (dueAt) body['due_at'] = dueAt;
+    else if (dueDate) body['due_date'] = dueDate;
+    const result = await this.write(path, 'POST', body, undefined);
+    if (!result || !this.owns(owner, false)) return undefined;
+    const data = Wire.object(result, 'todo');
+    if (!Wire.text(data, 'id')) { this.error = 'failed'; return undefined; }
+    const created = this.upsert(data, owner.managerId);
+    this.recordOutOfScopeIfNeeded(created);
+    return created;
+  }
+
+  async loadDirections(): Promise<void> {
+    const owner = this.capture(undefined);
+    if (!owner) return;
+    try {
+      const result = await owner.repo.call('/api/v1/assistant/directions/tree' + managerQuery(owner.managerId));
+      if (!this.ownsScope(owner)) return;
+      const rows = Wire.rows(result, 'directions');
+      const parsed: TodoDirectionNode[] = [];
+      for (const row of rows) {
+        const id = Wire.text(row, 'id').trim();
+        const secretary = Wire.bool(row, 'secretary');
+        if (!id && !secretary) continue;
+        parsed.push({ id: id, name: Wire.text(row, 'name').trim(), secretary: secretary });
+      }
+      this.directions = parsed;
+    } catch (_) {
+      // Optional enrichment; rows still resolve direction metadata from todo fields.
+    }
+  }
+
   async save(): Promise<boolean> {
     if (this.selected.id && this.rejectGoneTarget(this.selected)) return false;
     const title = this.titleDraft.trim();
@@ -1145,6 +1769,7 @@ export class TodoWorkspace {
     const data = Wire.object(result, 'todo');
     if (!Wire.text(data, 'id')) { this.error = 'failed'; return false; }
     const updated = this.upsert(data, manager);
+    this.recordOutOfScopeIfNeeded(updated);
     this.selected = updated;
     this.editorOpen = false;
     this.titleDraft = updated.title;
@@ -1196,6 +1821,7 @@ export class TodoWorkspace {
     const data=Wire.object(result,'todo');
     if (Wire.text(data,'id')!==todo.id || Wire.text(data,'manager',owner.managerId)!==owner.managerId) { this.error='request_updated'; return false; }
     const updated=this.upsert(data,owner.managerId);
+    this.recordOutOfScopeIfNeeded(updated);
     if (!this.editorOpen && this.titleDraft===todo.title) this.titleDraft=updated.title;
     if (!todoDetailPatchAccepted(body,data)) { this.error='todo_detail_unsupported'; return false; }
     return true;
@@ -1297,13 +1923,104 @@ export class TodoWorkspace {
     const path = '/api/v1/todos/' + pathPart(todo.id) + managerQuery(todo.manager || this.managerId);
     const result = await this.write(path, 'DELETE', Wire.payload([], []), todo, listRow);
     if (!result || !this.owns(owner, !listRow)) return false;
-    this.items = this.items.filter((item: TodoWorkspaceItem) => item.id !== todo.id);
+    const targetManager = todo.manager || owner.managerId;
+    this.items = this.items.filter((item: TodoWorkspaceItem) =>
+      item.id !== todo.id || (item.manager || owner.managerId) !== targetManager
+    );
+    if (this.boardDue) {
+      this.boardDue = {
+        groups: (this.boardDue.groups || []).map((group: TodoBoardDueGroup): TodoBoardDueGroup => {
+          const filteredIds = (group.todo_ids || []).filter((id: TodoID) => String(id) !== todo.id);
+          const removedCount = (group.todo_ids || []).length - filteredIds.length;
+          return {
+            key: group.key,
+            total_count: Math.max(0, group.total_count - removedCount),
+            visible_count: Math.max(0, group.visible_count - removedCount),
+            todo_ids: filteredIds
+          };
+        }),
+        next_boundary: this.boardDue.next_boundary,
+        zone: this.boardDue.zone
+      };
+    }
     if (this.selected.id === todo.id) this.selected = new TodoWorkspaceItem();
     this.targetGone = false;
-    if (this.initialRow?.id === todo.id && (!this.initialRow.manager || this.initialRow.manager === (todo.manager || this.managerId)))
+    if (this.initialRow?.id === todo.id && (!this.initialRow.manager || this.initialRow.manager === targetManager))
       this.initialRow = undefined;
     this.refreshHubCountsAfterMutation();
     return true;
+  }
+
+  async commitBatchDelete(todos: readonly TodoWorkspaceItem[]): Promise<BatchDeleteResult> {
+    const owner = this.capture(undefined);
+    if (!owner) {
+      this.releaseBatchDelete(todos);
+      this.error = 'offline';
+      return { deleted: 0, failed: todos.length, aborted: false, lastError: 'offline' };
+    }
+    let deleted = 0;
+    let failed = 0;
+    let aborted = false;
+    let lastError = '';
+    for (let i = 0; i < todos.length; i++) {
+      const todo = todos[i];
+      if (!this.active || !this.ownsScope(owner)) {
+        aborted = true;
+        this.releaseBatchDelete(todos.slice(i));
+        break;
+      }
+      const stillPresent = this.items.find((item: TodoWorkspaceItem) =>
+        item.id === todo.id && (item.manager || this.managerId) === (todo.manager || this.managerId)
+      );
+      if (!stillPresent) {
+        this.releaseBatchDelete([todo]);
+        deleted++;
+        continue;
+      }
+      const ok = await this.remove(stillPresent, true);
+      this.releaseBatchDelete([stillPresent]);
+      if (ok) {
+        deleted++;
+      } else {
+        failed++;
+        if (this.error) lastError = this.error;
+      }
+    }
+    return { deleted, failed, aborted, lastError };
+  }
+
+  static async commitDetachedBatchDelete(
+    owner: TodoDetachedOwner,
+    targets: readonly TodoBatchTargetRef[]
+  ): Promise<BatchDeleteResult> {
+    let deleted = 0;
+    let failed = 0;
+    let aborted = false;
+    let lastError = '';
+    for (const target of targets) {
+      if (!TodoWorkspace.ownsDetachedOwner(owner)) {
+        aborted = true;
+        break;
+      }
+      const path = '/api/v1/todos/' + pathPart(target.id) + managerQuery(target.manager || owner.managerId);
+      if (owner.client.operationBlocked(path)) {
+        failed++;
+        lastError = 'todo_write_pending';
+        continue;
+      }
+      try {
+        await owner.repo.call(path, 'DELETE', Wire.payload([], []), '', (): boolean => TodoWorkspace.ownsDetachedOwner(owner));
+        deleted++;
+      } catch (failure) {
+        if (!TodoWorkspace.ownsDetachedOwner(owner)) {
+          aborted = true;
+          break;
+        }
+        failed++;
+        lastError = TodoWorkspace.errorCodeOf(failure as Error);
+      }
+    }
+    return { deleted, failed, aborted, lastError };
   }
 
   async linkAgent(todo: TodoWorkspaceItem, session: ResourceRow): Promise<boolean> {
@@ -1323,6 +2040,7 @@ export class TodoWorkspace {
     const next = updateRecord(todo, Wire.payload(['agents'], [todo.agents.filter((item: TodoWorkspaceAgent) =>
       !(item.machineId === machine && item.sessionId === sessionId)).concat([agent]).map((item: TodoWorkspaceAgent) => Wire.parse(item.raw))]), todo.manager || this.managerId);
     this.replace(next);
+    this.recordOutOfScopeIfNeeded(next);
     return true;
   }
 
@@ -1437,12 +2155,69 @@ export class TodoWorkspace {
 
   state(todo: TodoWorkspaceItem): string {
     const own = todoWorkspaceStatus(todo, this.sessions);
-    if (own === 'not_started' && !todo.isDone() && activeSubtaskWorkspaceStatus(todo.id, this.items, this.sessions)) return 'working';
+    if (own === 'not_started' && !todo.isDone()) {
+      const rolled = activeSubtaskWorkspaceStatus(todo.id, this.items, this.sessions);
+      if (rolled) return rolled;
+    }
     return own;
   }
 
   hasActiveSubtasks(todo: TodoWorkspaceItem): boolean {
     return !todo.isDone() && (todo.hasActiveStepView() || !!activeSubtaskWorkspaceStatus(todo.id, this.items, this.sessions));
+  }
+
+  subtasksFor(todo: TodoWorkspaceItem = this.selected): TodoWorkspaceItem[] {
+    if (!todo.id) return [];
+    const manager = todo.manager || this.managerId;
+    const out: TodoWorkspaceItem[] = [];
+    for (const item of this.items) {
+      if (!item.id || item.id === todo.id || item.id.startsWith('todo_od_')) continue;
+      if (item.partOf.trim() !== todo.id) continue;
+      if (manager && item.manager && item.manager !== manager) continue;
+      out.push(item);
+    }
+    const rankOf = (child: TodoWorkspaceItem): number => {
+      if (child.isDone()) return 4;
+      const st = todoWorkspaceStatus(child, this.sessions);
+      if (st === 'working') return 0;
+      if (this.subtaskWaiting(child)) return 1;
+      if (child.startError) return 2;
+      return 3;
+    };
+    out.sort((a: TodoWorkspaceItem, b: TodoWorkspaceItem) => {
+      const d = Number(a.isDone()) - Number(b.isDone());
+      if (d !== 0) return d;
+      const r = rankOf(a) - rankOf(b);
+      if (r !== 0) return r;
+      return compareTodoRecent(a, b);
+    });
+    return out;
+  }
+
+  subtaskWaiting(todo: TodoWorkspaceItem): boolean {
+    if (todo.isDone()) return false;
+    const st = todoWorkspaceStatus(todo, this.sessions);
+    if (st === 'working' || st === 'needs_you') return false;
+    return todo.wait !== undefined || (todo.hubView !== undefined && todo.hubView.section === 'waiting');
+  }
+
+  directionKey(todo: TodoWorkspaceItem): string {
+    const id = (todo.effectiveDirectionId || todo.directionId || '').trim();
+    if (!id) return 'uncategorized';
+    const match = this.directions.find((d: TodoDirectionNode) => d.id === id);
+    if (match && match.secretary) return 'secretary';
+    return 'dir:' + id;
+  }
+
+  directionTitle(todo: TodoWorkspaceItem): string {
+    const id = (todo.effectiveDirectionId || todo.directionId || '').trim();
+    if (!id) return 'todo_direction_uncategorized';
+    const treeNode = this.directions.find((d: TodoDirectionNode) => d.id === id);
+    if (treeNode && treeNode.name) return treeNode.name;
+    if (todo.effectiveDirectionName.trim()) return todo.effectiveDirectionName.trim();
+    const conv = this.conversations.find((row: ResourceRow) => row.id === id);
+    if (conv && conv.title) return conv.title;
+    return id;
   }
 
   stateLabelKey(todo: TodoWorkspaceItem): string { return 'todo_state_' + this.state(todo); }
@@ -1500,7 +2275,7 @@ export class TodoWorkspace {
   hubSection(item: TodoWorkspaceItem, now: number): string {
     if (item.hubView) return item.hubView.section;
     const local = this.state(item);
-    if (local === 'needs_you' || local === 'working') return local;
+    if (local === 'needs_you' || local === 'working' || local === 'waiting') return local;
     if (local === 'checking') return 'just_finished';
     if (local === 'done') {
       const closed = Date.parse(item.doneAt), seen = Date.parse(Wire.text(item.data(), 'seen_at'));
@@ -1562,19 +2337,130 @@ export class TodoWorkspace {
     if (this.dueFilter === 'all') return 0;
     const phone=this.effectiveGroup()==='hub' ? undefined : this.phonePlacements(now);
     const hidden = new Set<string>();
-    this.items.forEach((item: TodoWorkspaceItem) => {
+    this.scopedItems().forEach((item: TodoWorkspaceItem) => {
       if (this.searchMatches(item,this.search) && !todoMatchesDue(item,this.dueFilter,now,firstWeekday) &&
         (phone ? phone.get(item)!.section : this.hubSection(item,now))==='needs_you') hidden.add(JSON.stringify([item.manager,item.id]));
     });
     return hidden.size;
   }
 
+  private toDueBucketMeta(items: readonly TodoWorkspaceItem[], now: number): DueBucketItemMeta[] {
+    return items.map((item: TodoWorkspaceItem): DueBucketItemMeta => {
+      const atMs = item.dueAt ? Date.parse(item.dueAt) : Number.NaN;
+      const dayMs = item.dueDate ? dayFromKey(item.dueDate) : Number.NaN;
+      const endMs = Number.isFinite(atMs)
+        ? atMs
+        : (Number.isFinite(dayMs) ? new Date(dayMs).setHours(23, 59, 59, 999) + 1 : Number.NaN);
+      const raw = item.data();
+      const cancelled = isTodoCancelled(item);
+      const somedayUntilRaw = Wire.text(raw, 'someday_until').trim();
+      const somedayUntilMs = somedayUntilRaw ? Date.parse(somedayUntilRaw) : Number.NaN;
+      const activeSomedayUntil = Number.isFinite(somedayUntilMs) && somedayUntilMs > now;
+      const someday = cancelled ||
+        item.hubView?.section === 'someday' ||
+        item.hubView?.phase === 'someday' ||
+        item.hubView?.phase === 'done' ||
+        Wire.bool(raw, 'someday') ||
+        activeSomedayUntil;
+      return {
+        id: item.id,
+        hasDue: !!item.dueAt || !!item.dueDate,
+        done: item.isDone() || cancelled,
+        failedStart: !!item.startError,
+        someday,
+        dueAtMs: Number.isFinite(atMs) ? atMs : dayMs,
+        dueEndMs: endMs
+      };
+    });
+  }
+
+  private visibleForList(now: number, firstWeekday: number): TodoWorkspaceItem[] {
+    const searching = !!this.search.trim();
+    return this.scopedItems().filter((item: TodoWorkspaceItem) => this.searchMatches(item, this.search) &&
+      (todoMatchesDue(item, this.dueFilter, now, firstWeekday) || (searching && item.isDone() && !item.startError)));
+  }
+
+  private projectDueOutcome(visible: readonly TodoWorkspaceItem[], now: number): DueBucketProjectionOutcome {
+    const narrowed = !!this.search.trim() || this.scopeFilter !== 'all' || this.statusFilter !== 'all' ||
+      this.dueFilter !== 'all' || this.heldDeleteKeys.length > 0;
+    const meta = this.toDueBucketMeta(visible, now);
+    if (this.boardDue) {
+      const groups: DueBucketGroupInput[] = (this.boardDue.groups || []).map((group: TodoBoardDueGroup): DueBucketGroupInput => ({
+        key: String(group.key || ''),
+        totalCount: Number.isFinite(group.total_count) ? group.total_count : 0,
+        visibleCount: Number.isFinite(group.visible_count) ? group.visible_count : 0,
+        todoIds: Array.isArray(group.todo_ids) ? group.todo_ids.map((id: TodoID) => String(id)) : []
+      }));
+      return projectDueBuckets(groups, TODO_BOARD_DUE_KEYS, meta, narrowed);
+    }
+    return projectFallbackDueBuckets(meta, now);
+  }
+
+  dueUndatedCount(now: number = Date.now(), firstWeekday: number = 1): number {
+    let visible = this.visibleForList(now, firstWeekday);
+    if (this.statusFilter !== 'all') visible = visible.filter((item: TodoWorkspaceItem) => this.state(item) === this.statusFilter);
+    return this.projectDueOutcome(visible, now).undatedCount;
+  }
+
+  dueSections(visible: TodoWorkspaceItem[], now: number = Date.now()): TodoWorkspaceSection[] {
+    const directory = new TodoPhoneSections(this.sessions, now);
+    const placements = this.phonePlacements(now, directory);
+    const outcome = this.projectDueOutcome(visible, now);
+    const byId = new Map<string, TodoWorkspaceItem>();
+    for (const item of visible) {
+      if (item.id && !byId.has(item.id)) byId.set(item.id, item);
+    }
+
+    const drawn = new Set<string>();
+    const sections: TodoWorkspaceSection[] = [];
+    for (const bucket of outcome.buckets) {
+      const rows: TodoWorkspaceGroup[] = [];
+      for (const id of bucket.ids) {
+        const item = byId.get(id);
+        if (!item) continue;
+        drawn.add(id);
+        const identity = JSON.stringify([item.manager || this.managerId, item.id]);
+        const group = new TodoWorkspaceGroup(identity, '', this.state(item), [item]);
+        group.phone = directory.rowContext(item, placements.get(item));
+        rows.push(group);
+      }
+      if (rows.length > 0) {
+        sections.push(new TodoWorkspaceSection(bucket.key, bucket.titleKey, rows, bucket.displayCount));
+      }
+    }
+
+    const shelvedRows: TodoWorkspaceGroup[] = [];
+    const doneRows: TodoWorkspaceGroup[] = [];
+    for (const item of visible) {
+      if (drawn.has(item.id)) continue;
+      if ((item.isDone() || isTodoCancelled(item)) && !item.startError) {
+        const identity = JSON.stringify([item.manager || this.managerId, item.id]);
+        const group = new TodoWorkspaceGroup(identity, '', this.state(item), [item]);
+        group.phone = directory.rowContext(item, placements.get(item));
+        doneRows.push(group);
+      } else if (placements.get(item)?.section === 'shelved') {
+        const identity = JSON.stringify([item.manager || this.managerId, item.id]);
+        const group = new TodoWorkspaceGroup(identity, '', this.state(item), [item]);
+        group.phone = directory.rowContext(item, placements.get(item));
+        shelvedRows.push(group);
+      }
+    }
+    if (shelvedRows.length > 0) {
+      sections.push(new TodoWorkspaceSection('shelved', phoneTodoTitle('shelved'), shelvedRows));
+    }
+    if (doneRows.length > 0) {
+      doneRows.sort((left: TodoWorkspaceGroup, right: TodoWorkspaceGroup) => compareTodoRecent(left.lead, right.lead));
+      sections.push(new TodoWorkspaceSection('done', phoneTodoTitle('done'), doneRows));
+    }
+    return sections;
+  }
+
   sections(now:number=Date.now(),firstWeekday:number=1): TodoWorkspaceSection[] {
     const searching = !!this.search.trim();
-    let visible = this.items.filter((item: TodoWorkspaceItem) => this.searchMatches(item,this.search) &&
-      (todoMatchesDue(item,this.dueFilter,now,firstWeekday) || (searching && item.isDone() && !item.startError)));
+    let visible = this.visibleForList(now, firstWeekday);
     if (this.effectiveGroup() === 'hub') return this.hubSections(visible, now);
     if (this.statusFilter !== 'all') visible = visible.filter((item: TodoWorkspaceItem) => this.state(item) === this.statusFilter);
+    if (this.effectiveGroup() === 'due') return this.dueSections(visible, now);
     const directory = new TodoPhoneSections(this.sessions,now);
     const phone=this.effectiveGroup()==='status' ? this.phonePlacements(now,directory) : undefined;
     const groups = this.groupsFor(visible,directory,phone);
@@ -1585,9 +2471,12 @@ export class TodoWorkspace {
       if (phone) { key=phone.get(group.lead)!.section; title=phoneTodoTitle(key); }
       else if (searching && group.lead.isDone() && !group.lead.startError) {
         key = 'done'; title = phoneTodoTitle('done');
-      } else if (this.groupBy === 'project') {
+      } else if (this.effectiveGroup() === 'project') {
         key = group.lead.project || 'unsorted'; title = group.lead.project ? this.projectTitle(group.lead) : 'todo_unsorted';
-      } else if (this.groupBy === 'thread') {
+      } else if (this.effectiveGroup() === 'direction') {
+        key = this.directionKey(group.lead);
+        title = this.directionTitle(group.lead);
+      } else if (this.effectiveGroup() === 'thread') {
         const chatId = Wire.text(group.lead.thread, 'chat_id'), threadId = Wire.text(group.lead.thread, 'thread_id');
         key = chatId && threadId ? JSON.stringify([Wire.text(group.lead.thread, 'channel'), chatId, threadId]) : 'unthreaded';
         title = this.threadTitle(group.lead) || 'todo_no_thread';
@@ -1601,6 +2490,10 @@ export class TodoWorkspace {
     else order.sort((left: string, right: string) => {
       if (left === 'done' && right !== 'done') return 1;
       if (right === 'done' && left !== 'done') return -1;
+      if (left === 'uncategorized' && right !== 'uncategorized') return 1;
+      if (right === 'uncategorized' && left !== 'uncategorized') return -1;
+      if (left === 'secretary' && right !== 'secretary') return -1;
+      if (right === 'secretary' && left !== 'secretary') return 1;
       return (titles.get(left) || left).localeCompare(titles.get(right) || right);
     });
     return order.map((key: string) => {
@@ -1673,5 +2566,143 @@ export class TodoWorkspace {
       rows.push(row);
     }
     return rows;
+  }
+
+  /** Fetches the authoritative Task Workspace v2 board projection, returning true only when a fresh projection was stored. */
+  async refreshBoard(query?: KanbanBoardQuery): Promise<boolean> {
+    const owner = this.capture(undefined);
+    if (!owner) return false;
+    const rev = ++this.boardRequestRevision;
+    this.boardLoading = true;
+    try {
+      const effectiveQuery: KanbanBoardQuery = query || {
+        includeOpenChildren: true,
+        stale: this.boardStaleOnly ? true : undefined
+      };
+      const params: string[] = [];
+      if (effectiveQuery.direction && effectiveQuery.direction.trim()) {
+        params.push('direction=' + encodeURIComponent(effectiveQuery.direction.trim()));
+      }
+      if (effectiveQuery.repository && effectiveQuery.repository.trim()) {
+        params.push('repository=' + encodeURIComponent(effectiveQuery.repository.trim()));
+      }
+      if (effectiveQuery.includeOpenChildren === true) params.push('include_open_children=true');
+      else if (effectiveQuery.includeOpenChildren === false) params.push('include_open_children=false');
+      if (effectiveQuery.stale === true) params.push('stale=true');
+      else if (effectiveQuery.stale === false) params.push('stale=false');
+      if (effectiveQuery.staleHours !== undefined && Number.isFinite(effectiveQuery.staleHours) && effectiveQuery.staleHours > 0) {
+        params.push('stale_hours=' + encodeURIComponent(String(effectiveQuery.staleHours)));
+      }
+      const hasFilter = !!(effectiveQuery.direction && effectiveQuery.direction.trim()) ||
+        !!(effectiveQuery.repository && effectiveQuery.repository.trim()) ||
+        effectiveQuery.stale === true;
+      const path = '/api/v1/modules/task-workspace/board' + (params.length > 0 ? '?' + params.join('&') : '');
+      const res = await owner.repo.call(path);
+      if (rev !== this.boardRequestRevision || !this.ownsScope(owner)) return false;
+      if (Array.isArray(res['status_groups'])) {
+        this.boardProjection = res as Object as TodoBoardProjection;
+        if (!hasFilter) {
+          const boardDueObj = Wire.object(res, 'due');
+          if (Array.isArray(boardDueObj['groups'])) {
+            this.boardDue = boardDueObj as Object as TodoBoardDue;
+          } else {
+            this.boardDue = undefined;
+          }
+        }
+        return true;
+      }
+      return false;
+    } catch (_) {
+      // Older hubs without task-workspace module still render from GET /api/v1/todos board or local items.
+      return false;
+    } finally {
+      if (rev === this.boardRequestRevision) {
+        this.boardLoading = false;
+      }
+    }
+  }
+
+  private setOptimisticBoardMove(todoId: string, directionId: string | undefined): void {
+    const next: Record<string, string> = {};
+    for (const k of Object.keys(this.boardOptimisticMoves)) {
+      if (k !== todoId) next[k] = this.boardOptimisticMoves[k];
+    }
+    if (directionId !== undefined) next[todoId] = directionId;
+    this.boardOptimisticMoves = next;
+  }
+
+  /** Moves a task across Direction columns via POST /api/v1/modules/task-workspace/reorganize with optimistic rollback + Undo. */
+  async reorganizeTodoDirection(
+    todoId: string,
+    targetDirectionId: string,
+    targetDirectionLabel: string,
+    recordUndo: boolean = true
+  ): Promise<boolean> {
+    const owner = this.capture(undefined);
+    const cleanId = (todoId || '').trim();
+    const cleanTarget = (targetDirectionId || '').trim();
+    if (!owner || !cleanId || this.boardReorganizingId) return false;
+    const item = this.items.find((t: TodoWorkspaceItem) => t.id === cleanId);
+    const previousDirection = this.boardOptimisticMoves[cleanId] !== undefined
+      ? this.boardOptimisticMoves[cleanId]
+      : (item ? (item.effectiveDirectionId || item.directionId || '') : '');
+    if (previousDirection === cleanTarget) return true;
+
+    const todoTitle = item ? item.title : cleanId;
+    this.boardReorganizingId = cleanId;
+    this.setOptimisticBoardMove(cleanId, cleanTarget);
+    const body = Wire.payload(['ids', 'direction_id'], [[cleanId] as Object, cleanTarget]);
+    try {
+      await owner.repo.call(
+        '/api/v1/modules/task-workspace/reorganize',
+        'POST',
+        body,
+        '',
+        (): boolean => this.ownsScope(owner)
+      );
+      if (!this.ownsScope(owner)) return false;
+      if (item) {
+        item.directionId = cleanTarget;
+        item.effectiveDirectionId = cleanTarget;
+        item.effectiveDirectionName = targetDirectionLabel;
+      }
+      if (recordUndo) {
+        this.boardUndoMove = {
+          todoId: cleanId,
+          todoTitle,
+          fromDirectionId: previousDirection,
+          toDirectionId: cleanTarget,
+          toDirectionLabel: targetDirectionLabel
+        };
+      } else {
+        this.boardUndoMove = undefined;
+      }
+      const refreshed = await this.refreshBoard();
+      if (refreshed && this.ownsScope(owner)) {
+        this.setOptimisticBoardMove(cleanId, undefined);
+      }
+      return true;
+    } catch (_) {
+      if (this.ownsScope(owner)) {
+        this.setOptimisticBoardMove(cleanId, undefined);
+      }
+      return false;
+    } finally {
+      if (this.boardReorganizingId === cleanId) {
+        this.boardReorganizingId = '';
+      }
+    }
+  }
+
+  async undoReorganizeDirection(unassignedLabel: string): Promise<boolean> {
+    const move = this.boardUndoMove;
+    if (!move) return false;
+    const dirNode = this.directions.find((d: TodoDirectionNode) => d.id === move.fromDirectionId);
+    const targetLabel = move.fromDirectionId ? (dirNode?.name || move.fromDirectionId) : unassignedLabel;
+    return this.reorganizeTodoDirection(move.todoId, move.fromDirectionId, targetLabel, false);
+  }
+
+  clearBoardUndo(): void {
+    this.boardUndoMove = undefined;
   }
 }

@@ -18,7 +18,14 @@ export function directUserInteraction(ix: Interaction): boolean {
   return !ix.delegating && (
     ix.kind === "question" ||
     ix.kind === "elicitation" ||
-    (ix.kind === "permission" && (ix.owner_proposal === true || ix.detachable === true)) ||
+    (ix.kind === "permission" && (
+      ix.owner_proposal === true ||
+      ix.detachable === true ||
+      Boolean(ix.decision_class?.trim()) ||
+      ix.outward_write === true ||
+      ix.secret === true ||
+      Boolean(ix.fields?.length)
+    )) ||
     hasEscalationContext(ix)
   );
 }
@@ -113,4 +120,10 @@ export function takeDirectWaitingRequest(conversation: string): boolean {
   if (requested !== conversation) return false;
   requested = "";
   return true;
+}
+
+/** Opens the In progress tray over this conversation's composer (the Today card's "N tasks in progress", S16): the one
+ *  way to the list of running work. */
+export function requestRunningTray(conversation: string): void {
+  window.dispatchEvent(new CustomEvent("persona:task-running", { detail: conversation }));
 }

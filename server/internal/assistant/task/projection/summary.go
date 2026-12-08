@@ -1,33 +1,91 @@
-// Package projection adapts the canonical to-do view to the flat Core Task read model.
+// Package projection adapts shared task facts and execution views to the flat Core Task read model.
 //
 //persona:layer library
 package projection
 
 import (
+	"cmp"
+	"slices"
 	"time"
 
+	todoview "github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Summary maps the shared execution and supervision projection to the Core wire vocabulary.
-func Summary(manager assistantwire.TaskManagerID, id assistantwire.TaskID, title assistantwire.TaskTitle, updated time.Time,
-	view assistantwire.TodoSummary, section string, wait *assistantwire.TodoWait, gate bool, coreGateWait *assistantwire.CoreTaskWait,
+// Summary projects a task from its own ledger facts and execution view.
+func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool,
 ) assistantwire.TaskSummary {
-	phase := phaseOf(view, section)
-	if coreGateWait != nil {
-		phase = assistantwire.CoreTaskPhaseWaiting
-	} else {
-		coreGateWait = waitOf(wait, gate)
+	task := assistantwire.TaskSummary{
+		ID: assistantwire.TaskID(facts.ID), Manager: manager, Title: assistantwire.TaskTitle(facts.Title),
+		UpdatedAt: facts.UpdatedAt.UTC(), Phase: phaseOf(facts, view),
 	}
-	return assistantwire.TaskSummary{
-		ID: id, Manager: manager, Title: title, UpdatedAt: updated.UTC(),
-		Phase: phase, Wait: coreGateWait,
+	switch task.Phase {
+	case assistantwire.CoreTaskPhaseWaiting:
+		task.Wait = waitOf(wait, gate)
+	case assistantwire.CoreTaskPhaseIdle:
+		task.Idle = idleOf(facts, view)
 	}
+	return task
 }
 
-func phaseOf(view assistantwire.TodoSummary, section string) assistantwire.CoreTaskPhase {
-	if section == string(assistantwire.TodoBoardSectionKeyPendingReview) {
-		return assistantwire.CoreTaskPhasePendingReview
+// idleOf says why an idle task is idle, so a client does not call work an Agent already did "not started" (#24266):
+// the first that holds of a failed start, a queued start, a computer that is away, Agents gone (the orphan watch),
+// a finished turn nobody closed, Agents that worked and stopped, and no Agent yet. Since is from stored facts only;
+// nil for a to-do put off to Someday, which says so itself.
+func idleOf(f *todoview.Facts, view assistantwire.TodoSummary) *assistantwire.CoreTaskIdle {
+	orphan := func(reason string) bool { return f.OrphanReason == reason }
+	orphanSince := f.OrphanSince
+	idle := func(reason assistantwire.CoreTaskIdleReason, at time.Time) *assistantwire.CoreTaskIdle {
+		if at.IsZero() {
+			return &assistantwire.CoreTaskIdle{Reason: reason}
+		}
+		return &assistantwire.CoreTaskIdle{Reason: reason, Since: at.UTC()}
+	}
+	switch {
+	case view.Phase == assistantwire.TodoPhaseSomeday:
+		return nil
+	case f.StartError != "":
+		// past its 48 hours a failed start files in To do with the Inactive mark (todos-redesign 6.3, row 1)
+		failed := f.UpdatedAt
+		if f.DoneAt != nil {
+			failed = *f.DoneAt
+		}
+		return idle(assistantwire.CoreTaskIdleReasonStartFailed, failed)
+	case view.Reason == assistantwire.TodoReasonQueued || orphan("queued"):
+		return idle(assistantwire.CoreTaskIdleReasonQueued, cmp.Or(orphanSince, f.StartQueuedAt, view.Since))
+	case orphan("offline") || view.Reason == assistantwire.TodoReasonComputerOffline:
+		return idle(assistantwire.CoreTaskIdleReasonComputerOffline, orphanSince)
+	case f.OrphanReason != "":
+		return idle(assistantwire.CoreTaskIdleReasonStopped, orphanSince)
+	case view.Phase == assistantwire.TodoPhaseReady || view.Reason == assistantwire.TodoReasonFinishedSeen:
+		return idle(assistantwire.CoreTaskIdleReasonFinished, view.Since)
+	case slices.ContainsFunc(f.Agents, func(a todoview.Agent) bool { return a.DismissedAt == nil }):
+		var last time.Time
+		for _, c := range f.Sessions {
+			if c.UpdatedAt.After(last) {
+				last = c.UpdatedAt
+			}
+		}
+		return idle(assistantwire.CoreTaskIdleReasonStopped, last)
+	}
+	return idle(assistantwire.CoreTaskIdleReasonNotStarted, time.Time{})
+}
+
+func phaseOf(facts *todoview.Facts, view assistantwire.TodoSummary) assistantwire.CoreTaskPhase {
+	if (facts.DoneAt != nil && facts.StartError == "") || view.Phase == assistantwire.TodoPhaseDone {
+		if facts.CancelledAt != nil || view.Reason == assistantwire.TodoReasonCanceled {
+			return assistantwire.CoreTaskPhaseCancelled
+		}
+		return assistantwire.CoreTaskPhaseDone
+	}
+	if facts.Supervision != nil {
+		switch facts.Supervision.State {
+		case "pending_review":
+			return assistantwire.CoreTaskPhaseWorking
+		case "user_check":
+			return assistantwire.CoreTaskPhasePendingReview
+		}
 	}
 	switch view.Phase {
 	case assistantwire.TodoPhaseNeedsYou:
@@ -36,13 +94,6 @@ func phaseOf(view assistantwire.TodoSummary, section string) assistantwire.CoreT
 		return assistantwire.CoreTaskPhaseWorking
 	case assistantwire.TodoPhaseWaiting:
 		return assistantwire.CoreTaskPhaseWaiting
-	case assistantwire.TodoPhaseReady:
-		return assistantwire.CoreTaskPhasePendingReview
-	case assistantwire.TodoPhaseDone:
-		if view.Reason == assistantwire.TodoReasonCanceled {
-			return assistantwire.CoreTaskPhaseCancelled
-		}
-		return assistantwire.CoreTaskPhaseDone
 	default:
 		return assistantwire.CoreTaskPhaseIdle
 	}
@@ -67,15 +118,15 @@ func waitOf(wait *assistantwire.TodoWait, gate bool) *assistantwire.CoreTaskWait
 	}
 }
 
-// Count adds one visible, flat row. Only terminal phases are closed. Quiet work
-// and decisions that can wait use the same attention rule as the existing view.
-func Count(c *assistantwire.TaskListCounts, phase assistantwire.CoreTaskPhase, view assistantwire.TodoSummary, quiet bool) {
-	if phase == assistantwire.CoreTaskPhaseDone || phase == assistantwire.CoreTaskPhaseCancelled {
+// Count adds one visible row to the flat Core list's filter totals.
+// TaskListCounts.NeedsYou counts every row that belongs to the Core needs_you filter.
+func Count(c *assistantwire.TaskListCounts, phase assistantwire.CoreTaskPhase) {
+	if assistantwire.TaskListFilterClosed.Matches(phase) {
 		c.Closed++
 		return
 	}
 	c.Open++
-	if view.Section == assistantwire.TodoListSectionNeedsYou && !quiet {
+	if assistantwire.TaskListFilterNeedsYou.Matches(phase) {
 		c.NeedsYou++
 	}
 }

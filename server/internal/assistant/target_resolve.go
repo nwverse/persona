@@ -41,6 +41,9 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 	case targetAgent:
 		d, sess, err := s.findAgent(ctx, t.MachineID, t.SessionID)
 		if err != nil {
+			if errors.Is(err, errAgentStateUnknown) {
+				return resolvedTarget{}, errors.New(i18n.Localize(err, l))
+			}
 			return resolvedTarget{}, errors.New(i18n.T(l, "assistant-feishu.agent_not_found", i18n.Args{"id": short(t.SessionID)}))
 		}
 		if sess.SourceKind != "" && (sess.Capabilities == nil || !sess.Capabilities.Send) {
@@ -70,7 +73,7 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 		}
 		r := resolvedTarget{machine: d.ID, machineName: d.Name, main: sid != "" && sid == cfg.Main}
 		if sid == "" {
-			if t.Kind == targetPersona && t.Space != "" && !s.taskSpaceAllowed(ctx, t.Space) {
+			if t.Kind == targetPersona && t.Space != "" && !s.schedule().TaskSpaceAllowed(ctx, t.Space) {
 				return resolvedTarget{}, errors.New(i18n.T(l, "assistant-schedule.unknown_space"))
 			}
 			r.isNew, r.main, r.label = true, t.Kind == targetMain, i18n.T(l, "assistant-feishu.new_chat")

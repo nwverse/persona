@@ -3,8 +3,10 @@ package briefing
 import (
 	"cmp"
 	"context"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -12,12 +14,14 @@ import (
 // run with facts on, written when the run is sent whether or not the Lark bot is on, so the apps show the same fixed
 // part as the Lark card.
 
-// Body is the facts as a `brief` item's JSON body (byte-identical to historical briefBody).
+// Body is the facts as a `brief` item's JSON body. Existing fields retain their historical encoding; topic_progress is
+// additive and omitted when empty.
 func (r *runner) Body(f *modapi.BriefSnapshot, title string) modapi.BriefBody {
 	if f == nil {
 		return modapi.BriefBody{}
 	}
 	b := modapi.BriefBody{
+		TopicProgress:    f.TopicProgress,
 		Contributions:    f.Contributions,
 		Confirmations:    f.Confirmations,
 		Title:            title,
@@ -85,6 +89,7 @@ func (r *runner) Body(f *modapi.BriefSnapshot, title string) modapi.BriefBody {
 		out.Title, out.Detail, out.AskedAt = x.ID, cmp.Or(x.Detail, f.Changed[x.ID]), x.Asked
 		out.EvidenceLink = x.EvidenceLink
 		if a, ok := f.Asks[x.ID]; ok {
+			out.Links = a.Links
 			out.Verdict, out.Outcome = a.Verdict, a.Outcome
 			if a.Decide {
 				out.Recommend = a.Recommend
@@ -141,9 +146,29 @@ func (r *runner) writeFeed(run modapi.BriefScheduleRun, title string, f *modapi.
 	id := "feed_brief_run_" + FallbackID(run.RefID, run.Due)
 	if err := r.feed.AppendOnce(ctx, id, run.SessionID, modapi.FeedKindBrief, run.RefID, r.Body(f, title)); err != nil {
 		r.logf("brief: the feed item of %s: %v", run.RefID, err)
+	} else {
+		r.supervisionBriefed(ctx, f)
+	}
+	r.writeSourceSync(ctx, run, f)
+}
+
+func sourceSyncText(f *modapi.BriefSnapshot) string {
+	return i18n.T(i18n.Lang(f.Lang), "source-sync.heading") + "\n" + strings.Join(f.SourceSync, "\n")
+}
+
+// Both the normal and fallback brief keep the same adjacent notice. The chat's
+// existing notice renderer also displays it on clients that predate this section.
+func (r *runner) writeSourceSync(ctx context.Context, run modapi.BriefScheduleRun, f *modapi.BriefSnapshot) {
+	if len(f.SourceSync) == 0 {
 		return
 	}
-	r.supervisionBriefed(ctx, f)
+	id := "feed_brief_source_sync_" + FallbackID(run.RefID, run.Due)
+	body := struct {
+		Text string `json:"text"`
+	}{Text: sourceSyncText(f)}
+	if err := r.feed.AppendOnce(ctx, id, run.SessionID, "notice", "", body); err != nil {
+		r.logf("brief: could not write source sync facts: %v", err)
+	}
 }
 
 func (r *runner) supervisionBriefed(ctx context.Context, f *modapi.BriefSnapshot) {

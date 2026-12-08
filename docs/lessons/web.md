@@ -1,5 +1,61 @@
 # Lessons: web UI and interactions
 
+## Keep a scroll position while scrolling, not on the way out (#25359)
+
+A view that saves where it was scrolled in an effect's cleanup reads a detached element: React runs passive cleanups
+after the DOM is gone, so `scrollTop` is 0 and the saved place is the top. Record the position as the user scrolls
+(rAF-throttled, `useKeepScroll` in `views/session/files/FileView.tsx`) and only write the last one on the way out. Rendered
+Markdown with `content-visibility: auto` changes its block heights as they come into view, so keep its place as a block
+and an offset into it, never as a pixel `scrollTop`.
+
+State moved from React into the panel descriptor (`lib/panel.ts`) so it comes back with the panel: an outside open
+(the chat opening the same edit again) replaces the descriptor without it. Keep it in React too and mirror it into the
+descriptor (the Changes panel's scope), or the outside open silently resets what the user chose.
+
+## Clamp Markdown to whole lines, never to a height in `lh` (#23466)
+
+A relayed message folded its Markdown body with `max-height: 3lh`. A paragraph's margin pushed the third line across
+that height, so the folded card showed the top half of a line, with a bare "Expand" word under it. Clamp rendered
+Markdown with `-webkit-line-clamp` on the block that holds it (it counts lines across the paragraphs inside), measure the
+cut with `useClamped`, and fold with the shared `DisclosureButton kind="full"`. A height cut is only safe for one plain
+paragraph at one line height.
+
+## Queue acceptance must not drop pre-echo handoff continuity (#22388)
+
+Deleting local `pending`, outbox, and `message_send` tracking when `QueuePanel.onAccepted` sees a queued send leaves a
+5–10s blackout window once the server shifts that entry out of `Session.queued` and before the next turn echoes
+`client_msg_id`. Keep the entry tracked as `queueAccepted` in the queue slice, partition render ownership
+synchronously (assigning remaining `ownQueued` slots from the newest tail so FIFO dequeue releases the oldest head), and
+promote dequeued entries to `handoff` bubbles with `Processing` feedback until `items` echoes. Keep explicit user
+`Delete`, `Pull back`, and `Interrupt` separate (`removing`) so cancelled entries never resurrect on queue clear, only
+mark `removing` once an authoritative queue edit actually starts (never blocking deferred in-flight POST deletion), keep
+`flight.accepted()` so late HTTP failures after `Session.queued` admission never invent failed bubbles, and check
+`backgroundEndedRef` before putting background-round sends into silent queue mode.
+
+## A terminal already opened owns its connection state (#19589)
+
+A pane inventory read can fail while keeping its cached layout, and a session refresh can briefly project a live
+Agent as history. Recomputing the active view from either answer unmounted xterm, exposed Chat, then rebuilt the
+terminal when the metadata recovered. Keep the opened terminal mounted until the user leaves it; let its feed show
+a disconnect. Test the real ChatView across inventory loss, capability loss, recovery and an explicit switch to Chat,
+asserting the same terminal element survives. An explicit `view=term` cold visit stays on Terminal unavailable until
+capabilities arrive, rather than silently showing Chat. This preserves presentation, never grants input authority.
+
+## Repository evidence has one identity across sources (#21008)
+
+A registered link and a PR snapshot can describe the same repository item even when their kind, computer or path
+metadata differs. Deduplicate that identity before rendering products; choose the latest dated observation and preserve
+terminal merge facts. Keep report query strings distinct. A failed image thumbnail keeps its file-preview action and
+one caption, following the existing document-card fallback, rather than exposing broken-image alternate text.
+
+A manager handler is not reachable through the hub until its pattern is in `assistantwire.Routes`. Register evidence
+refresh beside criterion review, keep its route-scope snapshot full-device-only, and test the real hub-to-manager
+relay as well as the manager handler. A component refresh test alone cannot catch a missing relay registration.
+
+Evidence IDs and observed states belong to the wire schema: use shared `x-id` definitions and a named closed state
+set, then regenerate the Go and TypeScript contracts. Check legacy JSON bytes, omitted fields and unknown future
+observation round trips before updating callers; adding a weak-type exception does not repair the contract.
+
 ## Worktree creation must not require a secure context (#21315)
 
 LAN HTTP pages have `crypto.getRandomValues` but may not have `crypto.subtle`.
@@ -244,6 +300,13 @@ with Vite's `normalizePath` before comparing allowlisted module IDs or removing 
 Keep the isolation rules strict: verify the actual public viewer build on Windows, its relative graph paths, and
 the rejection of an injected module outside the allowed graph.
 
+The Vite 8 chunk plan repeated it (#25293): `vite.config.ts` `src()` gave `web/src/chunk-groups.ts` backslash roots,
+so on Windows App's group matched nothing and the idle pages' groups took App's code. Only the Windows desktop build
+saw it: the palette, the extension chart and Files find on the first screen (en 534 KB against 446 KB elsewhere), which
+startup-preload reported as unlisted first-screen keys. Listing those namespaces (#25235) hid the symptom. A plan root
+the graph does not hold now stops the build. When a Windows-only build reports first-screen keys that macOS and Linux
+builds do not, compare the module ids before adding keys: simulate by making `src()` return backslashes.
+
 ## Translate the full item, not the page's preview (#8650)
 
 A hub-paged answer's `text` is only a prefix until `useFullText` loads its full item. Passing that prefix to a
@@ -305,6 +368,18 @@ list said "loaded" while the complete list was still on its way or had failed (`
 the first pages (`sessionSummaries`) is not a computer's count either while the list has more pages. Check with
 `MOCK_SESSIONS_LIST=1` and without it, with the default roster (several assistants) and `MOCK_MANAGERS=1`, and with
 `GET /api/v1/sessions` answering 500 in the browser.
+
+## A name the web gives a session row does not reach the paged list's groups (#24421)
+
+The web names a computer's home space My terminals from `space_role: "home"` on a session row (`lib/space-name.ts`),
+and every list built from rows followed it. The paged Agents list's By space is not built from rows: its groups are the
+hub's catalog, which the hub names from the first row's `space_name` and which carries no role, so on every current hub
+that group read the node's label (`Persona ~/`) while the tests, all on the complete list, passed. Wherever the web
+derives a name or a rule from a row's fields, check the paged path's groups too (`catalogGroups`, `countGroups`,
+`heldGroupForSession`) and test it with a hello that has `sessions_list`, `sessions_agents_only` and
+`sessions_catalog` (in the browser: the mock with `MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1` and
+its pins cleared, or the sidebar stays on the complete list). Where the catalog lacks the fact, learn it from the rows
+and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which group can still show the hub's name.
 
 ## A date field's change fires per typed segment; a list hidden under a narrow detail drops the focus (web audit, 2026-11-14)
 
@@ -751,7 +826,8 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 ## Cards in a scrolling flex box: `shrink-0`, and `overflow-clip` for sticky (#2017)
 
 - A flex child with `overflow-hidden` has a `min-height:auto` of 0, so flex squeezes it below its content when the box above the input is full. The card's footer (the answer buttons) then sits below the fold, and a receipt can be squeezed to a fraction of its content. Give every card in that box `shrink-0`, not only the one that was reported (`Card`, `AnsweredCard`, `DelegatedCard`).
-- An `overflow-hidden` ancestor makes itself the scroll container that `position: sticky` refers to, so a sticky footer inside it never sticks to the outer scroller. Use `overflow-clip`: it clips to the rounded corners the same way but is not a scroll container. The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
+- An `overflow-hidden` ancestor is the scroll container a sticky footer sticks to; clip with `overflow-clip` instead (`scripts/ci/web_token_ratchet.py` refuses both in one class list). The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
+- The same holds for a box's own child: a code block that hid its overflow for its rounded corners (`.prose-j .code-block` in `styles.css`) was the scroll container of its sticky title bar, so the bar never left the block's top while a long block scrolled (#25133). `overflow: clip` keeps the corners; a sticky child with an opaque fill (`background: inherit` from the block) keeps the code from showing through it.
 - jsdom has no layout; check it in a browser with `scripts/test/web_card_actions_e2e.py`, which asserts the button row's box is inside the viewport and the dock's visible area.
 - The assistant's Pending tray is itself the scroller, so cards inside it must not open a second scroll box (`PendingCards narrow`): the sticky answer row then sticks to the inner box and sits below the tray's fold. The action bar holding the tray also has to `shrink` with the dock (`min-h-0`), or on a short window it stands taller than the dock and the card's answer row ends up under the composer (#3083). Check with `web/e2e/ask-card-dock.mjs`.
 
@@ -789,6 +865,25 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 ## A cancelled frame must clear its pending marker (#2060)
 
 - An animation-frame ref used as a coalescing guard must be reset to zero whenever cleanup cancels it, including the final unmount cleanup. React StrictMode replays initial effects: a cancelled nonzero marker can then prevent every later scroll, resize and transcript change from scheduling another measurement. Test the empty-to-loaded transition under StrictMode, and exercise the actual browser; non-StrictMode component tests can miss a navigator that never appears.
+
+## A "still mounted" ref is set on mount, not only cleared (#24423)
+
+- `const alive = useRef(true)` with `useEffect(() => () => { alive.current = false }, [])` breaks under StrictMode in
+  development: React mounts, runs the cleanup, and mounts again, so the ref stays false and every `if (!alive.current)
+  return` after an `await` drops the work. Put in terminal's button spun forever in the dev server (and so in every
+  Playwright run against vite) while its component tests, rendered without StrictMode, passed. Set the ref in the same
+  effect (`alive.current = true; return () => { alive.current = false }`), and render the component under `<StrictMode>`
+  in at least one test that awaits something before it acts.
+
+## A hand-over to another page keeps its own deadline (#24423)
+
+- Put in terminal leaves a command in memory for the Terminal page and navigates there. Its first fallback ("copy it
+  after 15 s") ran in the receiving page and started only once that page showed the command's terminal; a page that
+  never got there (the shell closed on another device, so the page showed another; the computer offline; the user
+  leaving) dropped the command after a minute without a word. The sender now starts the deadline when it hands over
+  (`lib/pending-paste.ts`), so it fires wherever the user is, and the receiver gives up at once when what it shows for
+  the address is final and is not that terminal (`missedBecause`). Test the hand-over with the receiver never mounted and
+  with the address's target gone.
 
 ## Hover ownership is not an idle-fade timer (#2168)
 
@@ -1025,8 +1120,7 @@ A successful new sign-in is a new generation even when the token is identical. A
 ### Dependencies and development environment
 
 - `npm ci` rebuilds `node_modules`; stop only your own Vite port first, then restart and capture screenshots after installation, avoiding stale modules or screenshots covered by the Vite error overlay. Screenshot scripts must check not only page exceptions but also absence of `vite-error-overlay`: an existing visible title does not prove the screen is unobscured (2026-11-06, #3595).
-- This development machine defaults to an internal npm mirror: `npm i` writes its internal domain into `resolved` in `package-lock.json` (which privacy checks must reject). Always add dependencies with
-  `--registry=https://registry.npmjs.org/`; afterwards, `grep -o '"resolved": "https://[^/]*' web/package-lock.json | sort | uniq -c` must show only registry.npmjs.org.
+- Add dependencies with `--registry=https://registry.npmjs.org/`: a mirror's host in `package-lock.json` `resolved` fails `scripts/privacy_check.py` (`npm_lock_problems`).
 - Running production preview outside the repository with `npm --prefix <web> exec -- vite preview` does not change cwd to the web root (2026-11-05, #2196): the port starts, but `/settings` returns 404. Pass Vite's root explicitly (`node <web>/node_modules/vite/bin/vite.js preview <web> …`) and check the actual page over HTTP, not just a listening port.
 - xterm is dynamically imported only when Terminal opens. On first encounter, Vite dev prebundles dependencies and reloads the page, leaving that panel at "Connecting to terminal." Prebundle it with `optimizeDeps.include` in `vite.config.ts` (dev only; production bundles are fine).
 
@@ -1398,8 +1492,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 
 ## Service workers and pages must not share modules with runtime values (2026-11-06, #4464)
 
-- `sw.js` is a `vite.config.ts` entry registered as a classic script. If a page imports runtime values (constants, functions) from a module also used by `sw.ts`, Rollup extracts a shared chunk, and `sw.js` starts with `import … from "./assets/…"`. The classic worker fails with a syntax error, preventing the whole service worker from installing (offline shell and notification clicks stop working); `tsc` and unit tests do not catch this.
-  Duplicate page-needed constants locally (unit-test that both copies agree), with only `import type` shared. `npm run build` checks this (`classic-worker` in `vite.config.ts`, #5070): an import in `sw.js` fails the build with an explanation.
+- `sw.js` is a classic-script entry: a runtime value shared between a page and `sw.ts` becomes a Rollup chunk that `sw.js` imports, and the worker never installs. `npm run build` fails on it and says how to fix it (`classic-worker` in `vite.config.ts`, `web/src/sw-entry-check.ts`, #5070).
 
 ## Catalog keys must not end in plural suffixes (2026-11-05)
 
@@ -1449,7 +1542,7 @@ A narrow shell can unmount its sidebar list and mount the same list in the Agent
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
 - Keep the cached main reference outside the authoritative assistant store. The hub can change or remove it; apply `/assistant` independently of slow sidebar reads, discard superseded references, and remount the chat when its machine changes even if its session id stays the same.
 - Persist a separate latest-page snapshot. Saving the entire displayed transcript after pagination or fold expansion silently turns a first-screen cache into a history archive. Keep retries from resetting the visible cached items; reconcile matching ids, transcript rewrites, and pushes that arrived while HTTP was pending explicitly. Deleting a superseded cache alone does not fence a pending writer: check the current main conversation and manager immediately before every write, and invalidate rewritten transcript requests before React cleanup.
-- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. Let the mock socket hello through so the app still initiates its startup requests.
+- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. The `/assistant` and `/todos` startup reads begin while the socket connects (#24675). Let the mock socket deliver `hello` to trigger the remaining startup reads (`/sessions`, `/interactions`, and `/machines`) and allow the `loaded` gate to open.
 
 ## Third-party license list in the web build (#5840)
 
@@ -1784,6 +1877,14 @@ requires checking that assistant again before choosing legacy reads. Authenticat
 connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
 response cannot set the connection status after the refresh.
 
+Keep a successful projection for the same assistant during a transient 503. A 403 or 404 invalidates the snapshot and
+its edit controls. Legacy catalog rows describe installed resources. Use the device's verified access and the
+domain detail's permissions before offering edits (#22476).
+
+Validate the URL's assistant claims together with the one supplied by the Settings action before probing any assistant.
+Apply the remembered-page allowlist before writing a canonical route. The legacy Sources query key is also used by OAuth,
+so verify that the saved source state describes a source even when an earlier navigation already rewrote its URL (#22476).
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The
@@ -1836,6 +1937,29 @@ In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`
 - A non-resumable prepared card whose caller has stopped must retire before validating an obsolete answer (#21204),
   so a queued Allow receives Gone and the UI removes it. Keep resumable reconnect grace and clarified operations.
 
+## Reconcile queue ownership when dispatch metadata arrives (#20181)
+
+A queue push can arrive before a local send learns the queue that preceded its POST. Revisit unmatched server rows
+when the local candidates change, even if the queue snapshot is unchanged. Compare occurrence counts with the queue
+at dispatch so an older equal message never settles a new send. Transcript reconciliation must also inspect every
+loaded user segment: background supervision can push a real message beyond an arbitrary tail window before React
+observes its echo. Preserve exact `client_msg_id` matches and one-copy-per-send matching for untagged transcripts.
+
+Optimistic reconciliation does not reconcile two transcript records for the same send. When an accepted input is
+replayed under a different record ID, render its latest `client_msg_id`-owned record once, keeping its full set of
+blocks and the earlier work. Keep the transport items unchanged for history coverage. Never deduplicate historical
+inputs by their visible text: two deliberate sends can contain the same quote and comment. A browser sample that
+only observes a pending bubble becoming one history row does not exercise transcript-to-transcript replay; record
+both transcript IDs and their client message IDs before attributing a reported duplicate to that path.
+
+### Quote headings are not send identities
+
+A comment starts with a shared heading and selected passage. Matching only the first twelve normalized characters
+can bind a later comment to an older unmatched send, leaving the actual send as a second optimistic bubble. Compare
+every available normalized character while preserving prefix compatibility for clipped records and pages. Exercise
+the node receipt binding as well as the Web projection: client-side reconciliation correctly rejects an authoritative
+tag naming a different send, so removing that identity check would hide independent messages.
+
 ## Targeted quota checks must not fan out to other collectors (#19387)
 
 After a native launcher query has collected its windows, read back the hub's stored windows with GET. Do not follow it
@@ -1859,3 +1983,60 @@ A quick snapshot read is not a refresh-after-write barrier. Keep ordinary pollin
 fresh discovery after a workspace mutation or a user's refresh. An already-running poll can have captured the host
 before the mutation: finish it, then read again within the same deadline. Mark timeout fallback stale, and never
 mutate a shared flight's response map to annotate one caller.
+
+## Assistant background rounds need their own composer presentation (#21177)
+
+Runtime background flags describe commands, workflows and subagents after a foreground turn ends. An Assistant
+supervision round is itself a model turn, so those flags can remain absent while the transcript correctly folds it
+as background activity. Reuse its supervision source and `backgroundSource` for the latest input-bearing segment
+when presenting Send/Stop, including streamed background output. A new owner input must restore foreground controls. Test both empty and
+typed drafts, sending, and the transition back to an interruptible owner turn. Include generic session routes:
+the session's Assistant identity is authoritative even when the page does not pass the `assistant` prop.
+
+
+## A sent record's row number belongs to one assistant (#22476)
+
+Bind the ledger, pagination, recall and chat rules to the same assistant as the page title. A linked Settings page
+can name another assistant while the sidebar still shows the current one. Key the dialog and scoped requests by
+the visit as well as the assistant. After a switch away and back, an earlier write can finish and otherwise cancel
+the new visit's reads for the same resource.
+
+## Measure a fading-in block by layout, not by its box on screen (#23000)
+
+The open pinned card (`views/chat/PinnedCard.tsx`, removed in #25535 when the summary moved into the capsule row) ended its height at the bottom of one of its blocks, so no row is cut in
+half. Measured with `getBoundingClientRect`, the blocks read about 5 px off while the sections' 280 ms fade-up transform
+ran, and the card stopped through the wrong row. Sum `offsetTop` up the `offsetParent` chain to the scroller (make it
+`relative`) instead: layout alone, which neither a transform nor the scroller's own scrolling moves. Colored words on
+the card's gray are another trap: the named `--hue-*` colors are for marks (3:1) and read at about 3:1 as text there, so
+the card mixes them 70% toward `--ink` (`pinnedInk`, 4.5:1 or more in every theme, a test holds it).
+
+Mandatory scroll snapping (`scroll-snap-type: y mandatory`) on the same card moved its first page by about 12 px as it
+opened: the browser re-snaps whenever layout changes, and the sections were still fading up, so it settled on a moved
+target and the card's lower edge then cut the next row. Turn snapping on only once a hand scrolls the card (wheel,
+touch, pointer, key), and leave its opening position alone. An open card that pushes the conversation down must also
+leave the conversation room for its newest turn: at phone width 60vh of card left 83 px of conversation, less than one
+turn, and its first line sat cut under the card. A fade at the conversation's top edge only dims what crosses it, and at
+a card's contrast a half bell icon still reads as cut: once the conversation rests, mask it out down to the bottom of
+the lowest box crossing the edge (its text's line boxes from `Range.getClientRects`, elements with a ground, a border
+or a picture), so the mask's hard edge falls in the gap under it; keep the fade only while it scrolls.
+
+## Keep the selected history version through a page change (#24098)
+
+A transcript page can drop both the version group and its anchor while a historical version is loading. Keep the
+selected group and the visible prefix at the time of the click. Commit the new snapshot when it arrives, and suppress
+live reply previews from the moment history opens. Version counts come from hub metadata even when the active
+message is outside the loaded page.
+
+## A Playwright click on a touch page turns it into a mouse page (#24422)
+
+`locator.click()` in a context with `hasTouch` still sends mouse pointer events (`pointerType: "mouse"`). The page takes
+the first one as a mouse plugged in (`lib/viewport.ts` `useFinePointer`, its one-time mouse promotion) and switches to
+its fine-pointer layout halfway through the test: on the Terminal page the bar under the terminal moved into the header,
+the key bar stopped being the way to saved commands, and a tap on the open tab no longer opened its menu, so the phone
+run tested the desktop. A touch run uses `locator.tap()` for every press, and a long press goes through CDP
+(`Input.dispatchTouchEvent` `touchStart`, wait for the menu, `touchEnd`), since Playwright has no touch hold
+(`web/e2e/shell-tabs.mjs`). A failed hub request whose code is `internal` is shown with the hub's generic words, not the
+node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rename"), not the node's text. A touch
+target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
+box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
+`reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.

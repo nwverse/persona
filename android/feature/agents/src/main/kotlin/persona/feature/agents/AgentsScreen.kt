@@ -57,6 +57,7 @@ import persona.feature.chat.CodexTakeoverDialogs
 import persona.feature.chat.codexTakeoverMenuActions
 import persona.feature.chat.rememberCodexTakeoverCoordinator
 import kotlinx.coroutines.delay
+import java.time.Clock
 import java.time.Instant
 
 private const val AGENTS_PREFETCH_ROWS = 6
@@ -136,6 +137,7 @@ internal fun AgentsScreen(
     cardRequests: CardOpenRequests = AgentsCardOpen,
     sidebar: AgentsSidebarLayout? = null,
     providedListState: androidx.compose.foundation.lazy.LazyListState? = null,
+    clock: Clock = Clock.systemUTC(),
 ) {
     val latestPage by model.page.collectAsStateWithLifecycle()
     val listState = providedListState ?: rememberLazyListState()
@@ -225,7 +227,7 @@ internal fun AgentsScreen(
     val homeChrome = sidebar != null || LocalHomeChrome.current != null
     val isGlass = PersonaTheme.style == AppStyle.Glass
     val layout = LocalWindowLayout.current
-    val optionsInSelectedTab = homeChrome && isGlass && !layout.expanded && !layout.tabletop &&
+    val optionsInSelectedTab = homeChrome && !layout.expanded && !layout.tabletop &&
         connection == ConnectionState.Online
     val firstPageIncomplete = !page.loaded && page.list.groups.isEmpty()
     val newAgentState = rememberSaveable { mutableStateOf(false) }
@@ -237,16 +239,15 @@ internal fun AgentsScreen(
     val creation = creationModel?.state?.collectAsStateWithLifecycle()?.value
     val allRequestsState = rememberSaveable { mutableStateOf(false) }
     var allRequests by allRequestsState
-    // On Glass the requests and their history are a page in ⋯, after Machines and Terminals where iOS keeps its pages
-    // (#4338 A1), not a row in the list; Brief and Board keep the row (decision 8).
-    val requestsInMenu = PersonaTheme.style == AppStyle.Glass
+    // Requests history lives in ⋯ across every style, after Machines and Terminals (#4338 A1).
+    val requestsInMenu = true
     val requestDetailState = remember(model) { mutableStateOf<Interaction?>(null) }
     var requestDetail by requestDetailState
-    val nowState = remember { mutableStateOf(Instant.now()) }
+    val nowState = remember(clock) { mutableStateOf(clock.instant()) }
     val now by nowState
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
-        archives, archiveState, showArchives, notice)
+        archives, archiveState, showArchives, notice, clock)
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
     val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {
@@ -396,19 +397,20 @@ internal fun AgentsScreen(
     }
     // In the list the space menu also opens the space page; the space page itself puts it in its bar.
     val spaceMenu: @Composable (AgentSpace, Boolean) -> Unit = { space, inList ->
-        val session = space.members.first().session
+        val terminal = space.terminalSession
+        val session = terminal ?: space.members.first().session.copy(spaceName = space.name)
         // Mark all as read: the finished ones nobody has seen, Just finished ones too (#9786)
         val markAll = markAllSeenBatch(space.members)
         // A whole project on a to-do (#1616, iOS SpaceTodoMenu): only a herdr space the hub can name, on a hub that knows projects.
-        val todoSpace = session.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
+        val todoSpace = terminal?.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
         val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
         // An Orca space is its worktree: New worktree… from it, as the web's space menu (#17054).
-        val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session })?.let { w.newWorktreeAction(it) } }
+        val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session }.filter { it.projectGroupId() != null })?.let { w.newWorktreeAction(it) } }
         AgentSpaceMenu(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
             operations.busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
             onRename = { operationDialog = AgentOperationDialog.RenameSpace(session) },
             onMarkRead = markAll.takeIf { it.unread.isNotEmpty() }?.let { batch -> { confirmRead = batch } },
-            onOpen = if (inList) ({ navigator.navigate(SpaceRoute(space.id, space.name)) }) else null, compact = inList,
+            onOpen = if (inList && terminal != null) ({ navigator.navigate(SpaceRoute(space.id, space.name)) }) else null, compact = inList,
             todo = todoSpace?.let { name ->
                 SpaceTodoActions(linked != null, onLink = { pickingTodoForSpace = session.machineId to name },
                     onUnlink = linked?.let { todo -> { model.unlinkSpace(todo.id, session.machineId, name) } })
@@ -428,14 +430,13 @@ internal fun AgentsScreen(
     // "By machine" shows a herdr tab's agents as a group (#2320), as the web's sidebar; the other groupings list one agent a row
     val tabs = page.preferences.grouping == AgentGrouping.MachineSpace
     var expandedTasks by remember { mutableStateOf(emptySet<String>()) }
-    // By Repository on Glass draws iOS's tree (#4338 A7, A8): each repository a card, its header and working trees' lines in
-    // it, the agents' rows under their line and the idle ones behind one quiet line; each computer's idle repositories a row
-    // each in its Idle Repositories. Brief and Board keep their headings and "N more idle" (decision 8).
-    val repoTree = PersonaTheme.style == AppStyle.Glass && page.preferences.grouping == AgentGrouping.Repo
-    // By project on Glass, and By Machine always: fold opened idle agents again with "Hide N Idle" (iOS `collapseRow` /
-    // `machineSections`, #4338 A8 / #9319). Brief and Board keep one-way "N more idle" under By project (decision 8).
+    // By Repository draws the repository tree across every style (#4338 A7, A8): each repository a card, its header
+    // and working trees' lines in it, the agents' rows under their line and the idle ones behind one quiet line;
+    // each computer's idle repositories a row each in its Idle Repositories.
+    val repoTree = page.preferences.grouping == AgentGrouping.Repo
+    // By project and By Machine fold opened idle agents again with "Hide N Idle" across every style (#4338 A8 / #9319).
     val hideIdle = page.preferences.grouping == AgentGrouping.Machine ||
-        (PersonaTheme.style == AppStyle.Glass && page.preferences.grouping == AgentGrouping.MachineSpace)
+        page.preferences.grouping == AgentGrouping.MachineSpace
     val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle) {
         agentTreeEntries(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks,
             showAll = page.settings.expandedAll.takeIf {
@@ -749,7 +750,7 @@ internal fun AgentsScreen(
                     }
                     is TreeGroupEntry -> item(entry.key, contentType = if (entry.space) "space" else "section") {
                         val group = entry.group
-                        LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick, page.settings.grouping) {
+                        LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick, page.settings.grouping, group.projectCountGroupId) {
                             model.countGroup(group)
                         }
                         val space = spacesById[group.id]
@@ -807,7 +808,7 @@ internal fun AgentsScreen(
                                 if (space != null && space.preferenceKey in page.preferences.pins.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_pinned), PhIcons.PushPin))
                                 if (space != null && space.preferenceKey in page.preferences.mutes.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_muted), PhIcons.Prohibit))
                                 // iOS TodoSpaceTag: the project is on a to-do.
-                                space?.members?.first()?.session?.let { s -> s.todoSpaceName?.let { name -> todos.forSpace(s.machineId, name) } }
+                                space?.terminalSession?.let { s -> s.todoSpaceName?.let { name -> todos.forSpace(s.machineId, name) } }
                                     ?.let { todo -> add(RowFlag(stringResource(R.string.agents_flag_space_todo, todo.title), PhIcons.ListChecks)) }
                             }, menu = {
                                 if (project != null && creationModel != null && connection == ConnectionState.Online &&
@@ -833,7 +834,7 @@ internal fun AgentsScreen(
                                 }
                                 if (space != null) spaceMenu(space, true)
                             }, icon = group.repo?.icon, kind = group.repo?.kind ?: stringResource(R.string.agents_kind_space),
-                            qualifier = project?.qualifier)
+                            qualifier = group.projectFolder?.qualifier)
                         else if (group.id.startsWith("todo/") && group.id != TodoNoneGroup && group.id != TodoManualGroup) {
                             // "By to-do" as iOS (#4338 A5): the to-do's title, its agents' count in the to-do's state, and
                             // the arrow to the to-do.
@@ -871,8 +872,8 @@ internal fun AgentsScreen(
                                 onToggle = { model.fold(group) },
                                 other = group.id.endsWith("/project/other#"),
                                 machine = machineName,
-                                // iOS `compact ? CompactList…`; Board uses the denser type too.
-                                compact = page.preferences.compact || PersonaTheme.style == AppStyle.Board,
+                                // Follow the user's compact / detailed preference across every style.
+                                compact = page.preferences.compact,
                             )
                         } else if (group.id.startsWith("machine/")) {
                             // By Machine (#9319, iOS `MachineSectionHeader`): the computer's mark, online tint, state counts
@@ -1220,9 +1221,14 @@ internal fun AgentsListSettingsMenu(
     var showArchives by showArchivesState
     var searchVisible by searchVisibleState
     var allRequests by allRequestsState
-    val glassRows = PersonaTheme.style == AppStyle.Glass
+    val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
+    val compareGroups = compareHost?.store?.groups?.collectAsStateWithLifecycle()?.value.orEmpty()
     AgentsListSettingsSheet {
         JActionSheet(buildList {
+        if (compareGroups.isNotEmpty()) {
+            add(JAction(stringResource(R.string.agents_compare_menu_action), PersonaIcons.pullRequest,
+                onClick = { navigator.navigate(CompareRunsRoute(compareGroups.first().id)) }))
+        }
         if (homeChrome) {
             add(JAction(stringResource(R.string.agents_action_search), PhIcons.MagnifyingGlass, onClick = sidebar?.onSearch ?: { searchVisible = true }))
             add(JAction(stringResource(R.string.agents_chip_all_machines), PhIcons.Desktop,
@@ -1241,27 +1247,22 @@ internal fun AgentsListSettingsMenu(
         if (!hideSort) AgentSort.entries.forEachIndexed { index, sort ->
             add(JAction(stringResource(R.string.agents_menu_sort, sort.label), icon = sort.icon,
                 checked = page.preferences.sort == sort, separatorBefore = index == 0, onClick = { model.sort(sort) })) }
-        if (glassRows) {
-            // iOS's ⋯ › Display: the three row styles and Compact List, one choice (#4338 A9).
-            val display = stringResource(R.string.agents_menu_display)
-            AgentListDisplay.entries.forEachIndexed { index, choice ->
-                add(JAction(choice.label, checked = page.preferences.display == choice, section = display.takeIf { index == 0 },
-                    onClick = { model.display(choice) }))
-            }
-        } else {
-            add(JAction(stringResource(R.string.agents_menu_compact), checked = page.preferences.compact, onClick = { if (!page.preferences.compact) model.compact() }))
-            add(JAction(stringResource(R.string.agents_menu_detailed), checked = !page.preferences.compact, onClick = { if (page.preferences.compact) model.compact() }))
+        // iOS's ⋯ › Display: the three row styles and Compact List, one choice across every style (#4338 A9).
+        val display = stringResource(R.string.agents_menu_display)
+        AgentListDisplay.entries.forEachIndexed { index, choice ->
+            add(JAction(choice.label, checked = page.preferences.display == choice, section = display.takeIf { index == 0 },
+                onClick = { model.display(choice) }))
         }
         // Recently Used is a flat list: Collapse / Expand All have nothing to fold (iOS AgentsMenus).
         val recentFlat = page.preferences.grouping == AgentGrouping.Recent
         if (!recentFlat) {
-            add(JAction(stringResource(R.string.agents_menu_collapse_all), checked = page.list.allCollapsed, separatorBefore = glassRows, onClick = { model.foldAll(true) }))
+            add(JAction(stringResource(R.string.agents_menu_collapse_all), checked = page.list.allCollapsed, separatorBefore = true, onClick = { model.foldAll(true) }))
             add(JAction(stringResource(R.string.agents_menu_expand_all), checked = page.list.groups.isNotEmpty() && page.list.groups.none { it.folded } && page.list.machines.none { it.folded } &&
                 // under "By machine" a tab group folded by hand is not expanded either (#2792)
                 (page.preferences.grouping != AgentGrouping.MachineSpace || page.preferences.foldedTabs.isEmpty()), onClick = { model.foldAll(false) }))
         }
         add(JAction(stringResource(R.string.agents_menu_machines), icon = PhIcons.Gauge,
-            separatorBefore = recentFlat && glassRows, onClick = { navigator.navigate(MachinesRoute) }))
+            separatorBefore = recentFlat, onClick = { navigator.navigate(MachinesRoute) }))
         if (terminalPanes) add(JAction(stringResource(R.string.agents_menu_terminals), icon = PhIcons.TerminalWindow,
             onClick = { navigator.navigate(persona.core.navigation.TerminalPanesRoute) }))
         if (requestsInMenu) add(JAction(stringResource(R.string.agents_requests_history), icon = PersonaIcons.waitsForYou,
@@ -1392,12 +1393,12 @@ internal fun SlotRow(
     val rowTitle = session.displayTitle(preferHerdrTabName)
     val titleDetail = session.displayTitleDetail(preferHerdrTabName)
     val source = session.source
-    val glass = PersonaTheme.style == AppStyle.Glass
+    val usesPlaceLine = agentRowUsesPlaceLine(style, compact)
     val content = row.rowContent(AgentRowContext(located = located, machine = machine.takeIf { mixesComputers }, host = showHost,
         // Under its tab's row the agent is named by its agent and whether it started the tab; the tab's row names the tab.
         pane = if (launcher || branch) AgentPane(session.agentLabel, launcher) else null, slot = slotLabel, stateSection = hideState,
         preferHerdrTabName = preferHerdrTabName), muted,
-        display = AgentListDisplay.of(if (glass) style else AgentRowStyle.Avatar, compact))
+        display = AgentListDisplay.of(style, compact))
     val links = androidx.compose.ui.platform.LocalUriHandler.current
     // "Lark groups" / "In a tab" / "Desktop app" under the time (#3132, #3043, #17054); a botmux session's tag opens its Feishu
     // topic when it has one.
@@ -1428,9 +1429,9 @@ internal fun SlotRow(
         facts = buildList {
             // Where its closeout stands on merged and deployed (#3612), first: the facts' line is cut at its end.
             session.closeoutFacts.forEach { add(RowFact(it.text.text(), caution = it.contradicted)) }
-            // Glass says where it runs, its source, model and to-do on its third line ([place]); view only stays a fact.
-            if (glass && source?.readOnly == true) add(RowFact(stringResource(R.string.agents_row_view_only), caution = true))
-            if (!glass) {
+            // Place-line layouts say where it runs, its source, model and to-do on the third line ([place]); view only stays a fact.
+            if (usesPlaceLine && source?.readOnly == true) add(RowFact(stringResource(R.string.agents_row_view_only), caution = true))
+            if (!usesPlaceLine) {
                 titleDetail?.let { add(RowFact(it)) }
                 // Where a Codex thread or a runtime's session comes from, and when the phone can only read it.
                 source?.let { add(RowFact(listOfNotNull(it.label, it.agentName).joinToString(" / "))) }
@@ -1466,8 +1467,8 @@ internal fun SlotRow(
             // Claude Code's ultracode on (#582, iOS UltracodeMark): the workflow mark right after the title.
             if (ultracodeMark(session)) add(RowFlag(stringResource(R.string.agents_row_ultracode), PersonaIcons.workflow, ai = true))
             if (pinned) add(RowFlag(stringResource(R.string.agents_row_pinned), PhIcons.PushPin))
-            // Glass rings the bell at the third line's end instead.
-            if (muted && !glass) add(RowFlag(stringResource(R.string.agents_row_muted), PhIcons.Prohibit))
+            // Place-line layouts ring the bell at the third line's end instead.
+            if (muted && !usesPlaceLine) add(RowFlag(stringResource(R.string.agents_row_muted), PhIcons.Prohibit))
             // Its closeout (#3612): the hub found a claim untrue (the line says which), or the turn is not finished.
             when (session.closeoutMark) {
                 CloseoutMark.Contradicted -> add(RowFlag(stringResource(R.string.agents_row_closeout_contradicted), PhIcons.Warning, caution = true))
@@ -1475,11 +1476,11 @@ internal fun SlotRow(
                 null -> Unit
             }
         },
-        // Glass says "Started it" on the third line instead of the tag after the title.
-        launcher = launcher && !glass, branch = branch, source = origin,
+        // Place-line layouts say "Started it" on the third line instead of the tag after the title.
+        launcher = launcher && !usesPlaceLine, branch = branch, source = origin,
         // Which agent runs there and in which client (#6390): its mark before the state mark (Glass: in its well).
         agentMark = session.agentMark,
-        place = if (glass && content.hasPlaceLine)
+        place = if (usesPlaceLine && content.hasPlaceLine)
             RowPlace(CoreText.joined(" · ", content.place).text(), content.model, content.todo, content.muted) else null,
         waiting = row.waitsInBackground && !muted,
         style = style,
@@ -1594,6 +1595,12 @@ internal fun AgentSessionMenuItems(
 ): List<JAction> {
     val copy = rememberCopy()
     val session = row.session
+    val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
+    val compareGroups = compareHost?.store?.groups?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val compareGroup = remember(compareGroups, session) {
+        persona.core.domain.compareruns.groupOfSession(compareGroups, session)
+    }
+    val openCompare = persona.feature.agents.compareruns.LocalCompareRunsOpen.current
     return buildList {
         if (pinned || !nested) add(JAction(stringResource(if (pinned) R.string.agents_action_unpin else R.string.agents_action_pin), PhIcons.PushPin, enabled = !busy, onClick = onPin))
         if (onInterrupt != null && (row.state == AgentState.Working || row.state == AgentState.NeedsYou) && session.canInterrupt)
@@ -1627,6 +1634,10 @@ internal fun AgentSessionMenuItems(
         session.resumeCommand()?.let { command -> add(JAction(stringResource(R.string.agents_action_copy_resume), onClick = { copy(command, null) })) }
         if (takeoverActions.isNotEmpty()) addAll(takeoverActions)
         add(JAction(stringResource(R.string.agents_action_copy_directory), enabled = session.cwd.isNotBlank(), onClick = { copy(session.cwd, null) }))
+        if (compareGroup != null && openCompare != null) {
+            add(JAction(stringResource(R.string.agents_compare_menu_action), PersonaIcons.pullRequest,
+                onClick = { openCompare(compareGroup.id) }))
+        }
         add(JAction(stringResource(R.string.agents_action_open_session), onClick = onOpen))
         // Its pane quits, or a runtime's session ends where its node says it can (#6294).
         if (session.isLive && session.canClose) add(JAction(stringResource(R.string.agents_action_close_agent), destructive = true, enabled = !busy, onClick = onClose))
@@ -1740,10 +1751,22 @@ internal fun StateDot(state: AgentState, breathe: Boolean = false) {
     JStatusMark(state.designStatus, animated = breathe)
 }
 
-/** The space shown for each group heading: the herdr space itself, or the one space a repository's sessions are all in. */
+/** The space menu for each heading: the By Project group, or the one terminal space a repository's sessions share. */
 internal fun spacesByGroup(list: AgentListResult, grouping: AgentGrouping, spaces: List<AgentSpace>): Map<String, AgentSpace> =
     when (grouping) {
-        AgentGrouping.MachineSpace -> spaces.associateBy { it.id }
+        AgentGrouping.MachineSpace -> {
+            val terminals = spaces.filter { it.terminalSession != null }.associateBy { it.id }
+            list.groups.filter { it.id != "pinned" }.mapNotNull { group ->
+                val loose = group.rows.filter { it.session.projectGroupId() == null }
+                val terminal = terminals[group.id]
+                val space = when {
+                    terminal != null -> if (loose.isEmpty()) terminal else terminal.copy(members = terminal.members + loose)
+                    loose.isNotEmpty() && loose.size == group.rows.size -> AgentSpace(group.id, group.title.shown, loose)
+                    else -> return@mapNotNull null
+                }
+                group.id to space
+            }.toMap()
+        }
         // A repository whose sessions are all in one herdr space (the usual case) takes that space's marks and ⋯ (iOS).
         AgentGrouping.Repo -> {
             val byId = spaces.associateBy { it.id }

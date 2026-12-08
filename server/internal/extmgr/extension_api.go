@@ -84,6 +84,12 @@ func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Hand
 // features includes manager-owned transports and the running extensions' API features.
 func (h *Manager) features() []string {
 	var out []string
+	if h.larkDocsOn() {
+		out = append(out, larkDocsFeature) // the native document reader through lark-cli (lark_docs.go)
+	}
+	if h.collabOnNow() {
+		out = append(out, messagingFeature) // the first-party collab source (collab_host.go)
+	}
 	if h.extensions == nil {
 		return out
 	}

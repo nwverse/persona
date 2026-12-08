@@ -6,6 +6,7 @@ import {
   exportTranscriptText,
   filterTranscriptBookmarks,
   findTranscriptMatches,
+  formatOffsetClock,
   splitTranscriptMatchParts,
   stepTranscriptMatch,
   TranscriptMatchPart,
@@ -13,6 +14,35 @@ import {
   transcriptRowDisplayText,
   TranscriptViewData
 } from '../core/TranscriptSearch';
+import {
+  artifactAnchorId,
+  demoSampleArtifactsForRecording,
+  evaluateMeetingLiveArtifactsEvent,
+  evictMissingArtifactImageKeys,
+  parseKBRecordingMeta,
+  parseMinutesReferences,
+  parsePositiveArtifactRef,
+  parseRecordingArtifacts,
+  parseRecordingMinutesCitations,
+  recordingArtifactDisplayTitle,
+  recordingArtifactIconSymbol,
+  recordingArtifactSourceKey,
+  safeArtifactHttpUrl,
+  splitMinutesBoldParts
+} from '../core/RecordingArtifacts';
+import type {
+  KBRecordingMeta,
+  MinutesBoldPart,
+  MinutesCitationLine,
+  MinutesOverview,
+  MinutesReference,
+  MinutesStructuredItem,
+  MinutesTopic,
+  MinutesTopicGroup,
+  ParsedMinutesCitations,
+  RecordingArtifact
+} from '../core/RecordingArtifacts';
+import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { toastCenter } from '../models/ToastCenter';
 import { KBChatInboxPage, KBChatInboxPiece, KBInboxItem, kbInboxLine, kbInboxTier, parseChatInboxPage } from '../core/KBChatInbox';
@@ -38,7 +68,8 @@ import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
+import { KBConfirmedFactsCard, KBCorrectionsSection, KBTrashSheet } from './KBCorrectionsViews';
 import { common } from '@kit.AbilityKit';
 import { nativeMeetingServices } from '../platform/NativeMeetingServices';
 import { MeetingOccurrence } from '../models/MeetingCalendarReminders';
@@ -51,8 +82,12 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeReadAloud';
 import { PhoneMeetingOptions, meetingCaptureHeight, meetingDefaultTitle, meetingPlaceholderVp } from '../models/PhoneMeetingOptions';
 import { PhoneMeetingTranscription } from '../models/PhoneMeetingTranscription';
+import { SpeechSetupSheet } from './SpeechSetupSheet';
 import { MeetingHubChoice } from '../models/MeetingHubAudio';
 import { meetingAudioNetwork } from '../platform/MeetingAudioNetwork';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import type { ActiveHubRecording } from '../core/SupervisionFleet';
+import { formatElapsedRecordingClock, recordingDeviceLabelKey } from '../core/SupervisionFleet';
 import type { Binding } from '@kit.ArkUI';
 
 const KB_KINDS: string[] = ['projects', 'topics', 'chats', 'people', 'docs', 'meetings', 'events'];
@@ -218,9 +253,11 @@ export struct KnowledgeWorkspacePage {
   @Param initialKind: string = '';
   @Param landingMenu:KnowledgeLandingMenu|undefined=undefined;
   @Event onOpenMap:()=>void=()=>{};
+  @Event onOpenMemory:()=>void=()=>{};
   @Param editRevision: number = 0;
   @Param phoneRecordingDetail: boolean = false;
   @Local metadataSheet: boolean = false;
+  @Local trashSheetOpen: boolean = false;
   @Local localMeetings: boolean = false;
   @Param meetingMenu:PhoneMeetingOptions|undefined=undefined;
   @Local fallbackMeetingMenu:PhoneMeetingOptions=new PhoneMeetingOptions();
@@ -258,6 +295,7 @@ export struct KnowledgeWorkspacePage {
   @Local meetingSpeech:PhoneMeetingTranscription = new PhoneMeetingTranscription();
   @Local meetingNetworkReady:boolean=false;
   @Local selectedAudioOwner:string='';
+  @Local private speechSetupOpen:boolean=false;
   private confirmVersion:number=0;
   private stopMeetingEvents:(()=>void)|undefined;
   @Local invitationOverride:string='';
@@ -302,6 +340,9 @@ export struct KnowledgeWorkspacePage {
   private pickedHub():boolean { return this.readyForHub() && this.selectedAudioOwner===this.modeOwner(); }
   private chooseMode(hub:boolean):void { this.confirmVersion++; this.selectedAudioOwner=hub && this.readyForHub() ? this.modeOwner() : ''; }
   private hubService():string { return this.meetingSpeech.serviceName() || tr('persona'); }
+  private hasMeetingSpeechSetupOffer():boolean {
+    return this.meetingKind==='meeting' && !this.readyForHub() && !!this.meetingSpeech.setupOffer && this.model.connected && !this.model.demo;
+  }
   private hubUnavailable():boolean {
     return this.meetingKind==='meeting' && this.meetingSpeech.offered && this.meetingSpeech.mode==='hub' && !this.readyForHub();
   }
@@ -355,6 +396,30 @@ export struct KnowledgeWorkspacePage {
   @Local chatInboxDoneShown: boolean = false;
   @Local recordingOpen: boolean = false;
   @Local recording: KnowledgeRecording = new KnowledgeRecording(new NativeRecording());
+  @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
+  @Local private recordingClockNow: number = Date.now();
+  private recordingClockTimer: number = -1;
+  private recordingScroller: Scroller = new Scroller();
+  private detailScroller: Scroller = new Scroller();
+  @Local private litArtifact: number = -1;
+  private litArtifactToken: number = 0;
+  @Local private expandedArtifactExcerpts: number[] = [];
+  @Local private artifactImageRevision: number = 0;
+  @Local private artifactPreviewOpen: boolean = false;
+  @Local private previewArtifact: RecordingArtifact | undefined = undefined;
+  @Local private previewArtifactPixels: image.PixelMap | undefined = undefined;
+  @Local private previewArtifactFailed: boolean = false;
+  private artifactImageGeneration: number = 0;
+  private artifactThumbMap: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  private artifactThumbOrder: string[] = [];
+  private artifactBytesMap: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+  private artifactBytesOrder: string[] = [];
+  private artifactBytesTotal: number = 0;
+  private artifactThumbFailed: Set<string> = new Set<string>();
+  private artifactThumbInflight: Set<string> = new Set<string>();
+  private lastArtifactList: RecordingArtifact[] = [];
+  private stopRecordingArtifactEvents: (() => void) | undefined;
+  private knownArtifactsRev: number | undefined = undefined;
   private lastVisible: boolean = true;
   private workspaceOpening: boolean = false;
   private queuedRefresh: boolean = false;
@@ -371,11 +436,24 @@ export struct KnowledgeWorkspacePage {
   }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
-    if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
+    this.syncRecordingArtifactObserver();
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
+    this.syncRecordingClockTimer();
+    if (this.initialKind === 'recordings' && !this.row) {
+      this.loadRecordings().catch(() => undefined);
+      this.activeRecordings.refresh(this.model).catch(() => undefined);
+    }
   }
   aboutToDisappear(): void {
+    if (this.recordingClockTimer !== -1) { clearInterval(this.recordingClockTimer); this.recordingClockTimer = -1; }
     this.landingMenu?.clear(this.workspace);
-    this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); this.meetingSpeech.close(); this.meetingPreferences.close(); this.calendarRequest++; this.localOwner=''; this.localOpening=undefined; this.openSerial++; this.workspaceOpening=false; this.queuedRefresh=false;
+    this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
+    this.stopRecordingArtifactEvents?.(); this.stopRecordingArtifactEvents = undefined;
+    this.litArtifactToken++; this.litArtifact = -1;
+    this.releaseAllArtifactImages();
+    this.resetMeetingMode(); this.meetingSpeech.close(); this.meetingPreferences.close(); this.calendarRequest++; this.localOwner=''; this.localOpening=undefined; this.openSerial++; this.workspaceOpening=false; this.queuedRefresh=false;
     this.workspace.hide(); this.recording.dispose().catch(() => undefined);
   }
 
@@ -386,26 +464,65 @@ export struct KnowledgeWorkspacePage {
     this.metadataSheet=this.workspace.editOpen;
   }
   @Monitor('workspace.editOpen') metadataChanged():void { if (!this.workspace.editOpen) this.metadataSheet=false; }
-  @Monitor('row') rowChanged(): void { this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.syncRowBindings(); this.openWorkspace(); }
+  @Monitor('row') rowChanged(): void {
+    this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false;
+    this.resetRecordingArtifactUiState();
+    this.syncRecordingArtifactObserver();
+    this.syncRowBindings(); this.openWorkspace();
+  }
 
   @Monitor('model.profile') profileChanged(): void {
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
     this.options().clear(this.recording);
     this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.showIgnored=false; this.recordingOpen = false;
+    this.resetRecordingArtifactUiState();
     this.selectedCalendarEvent=''; this.calendarRequest++; this.calendarEvents=[]; this.calendarState=''; this.meetingTitle=''; this.meetingKind='meeting';
     this.privateMeeting=false; this.invitationOverride='';this.syncMeetingOptions();this.meetingFeaturesChanged(); this.localMeetings = false; this.localOwner = ''; this.localOpening = undefined;
-    this.recording.stopForBackground().catch(() => undefined); this.syncRowBindings(); this.openWorkspace();
+    this.recording.stopForBackground().catch(() => undefined); this.syncRecordingArtifactObserver(); this.syncRowBindings(); this.openWorkspace();
     if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
   }
   @Monitor('model.connected') connectionChanged(): void {
     this.meetingFeaturesChanged();
-    if (this.model.connected) { this.refreshWhenReady(); if (this.recordingOpen || this.initialKind === 'recordings') this.loadRecordings().catch(() => undefined); }
+    this.syncRecordingArtifactObserver();
+    if (this.model.connected) {
+      this.refreshWhenReady();
+      if (this.recordingOpen || this.initialKind === 'recordings') {
+        this.loadRecordings().catch(() => undefined);
+      }
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
     this.lastVisible = this.visible;
-    if (!this.visible) { this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); }
-    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') this.meetingFeaturesChanged();
+    if (!this.visible) {
+      this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
+      this.stopRecordingArtifactEvents?.(); this.stopRecordingArtifactEvents = undefined;
+      this.resetMeetingMode();
+    } else if (becameVisible && this.pageAvailable) {
+      this.syncRecordingArtifactObserver();
+      if (this.initialKind === 'recordings') {
+        this.meetingFeaturesChanged();
+        if (!this.row || this.initialKind === 'recordings') {
+          this.activeRecordings.refresh(this.model).catch(() => undefined);
+        }
+      }
+    }
+    this.syncRecordingClockTimer();
     if (becameVisible && this.pageAvailable && !this.row) this.refreshWhenReady();
+  }
+  @Monitor('workspace.artifactsRaw') recordingArtifactsChanged(): void {
+    const next = this.activeRecordingArtifacts();
+    const evicted = evictMissingArtifactImageKeys(this.lastArtifactList, next);
+    const recId = this.activeRecordingId();
+    for (const n of evicted) {
+      this.forgetArtifactImage(recId, n);
+    }
+    this.lastArtifactList = next;
   }
   @Monitor('workspace.entries', 'workspace.results', 'workspace.agents') rowSourcesChanged(): void { this.syncRowBindings(); }
 
@@ -453,11 +570,63 @@ export struct KnowledgeWorkspacePage {
     }
     return this.pageAvailable && this.visible && key === this.localOwner && this.recordingScope() === key;
   }
+  @Monitor('activeRecordings.recordings', 'visible', 'initialKind')
+  syncRecordingClockTimer(): void {
+    const needsTick = this.pageAvailable && this.visible && this.initialKind === 'recordings' && this.otherActiveRecordings().length > 0;
+    if (needsTick && this.recordingClockTimer === -1) {
+      this.recordingClockNow = Date.now();
+      this.recordingClockTimer = setInterval(() => { this.recordingClockNow = Date.now(); }, 1000);
+    } else if (!needsTick && this.recordingClockTimer !== -1) {
+      clearInterval(this.recordingClockTimer);
+      this.recordingClockTimer = -1;
+    }
+  }
+  private confirmStopActiveRecording(item: ActiveHubRecording): void {
+    const owner = this.model;
+    const scope = owner.scope(), generation = owner.connectionGeneration();
+    this.getUIContext().showAlertDialog({
+      title: tr('supervision_meeting_stop_title'),
+      message: tr('supervision_meeting_stop_body'),
+      primaryButton: { value: tr('supervision_meeting_keep_recording'), action: () => {} },
+      secondaryButton: {
+        value: tr('supervision_meeting_stop'),
+        fontColor: Colors.danger,
+        action: () => {
+          if (!owner.owns(generation, scope)) return;
+          Haptics.attention();
+          void this.activeRecordings.stopRecording(owner, item.id).then((state) => {
+            if (!owner.owns(generation, scope)) return;
+            if (!state && this.activeRecordings.lastError) {
+              toastCenter.error(tr(this.activeRecordings.lastError));
+            }
+          });
+        }
+      }
+    });
+  }
   private requestRecordingStart():void {
     if (!this.model.isRecordingModuleAllowed()) {
       this.getUIContext().getPromptAction().showToast({ message: tr('xiaoyi_recording_module_off') });
       return;
     }
+    if (!this.pageAvailable || !this.visible || !this.recording.canStart()) return;
+    const other = this.otherActiveRecordings()[0];
+    if (other && this.meetingKind === 'meeting') {
+      const device = tr(recordingDeviceLabelKey(other.device));
+      this.getUIContext().showAlertDialog({
+        title: tr('supervision_meeting_already_title').replace('{device}', device),
+        message: tr('supervision_meeting_already_body').replace('{device}', device).replace('{name}', other.name || tr('knowledge_kind_meetings')),
+        primaryButton: { value: tr('cancel'), action: () => {} },
+        secondaryButton: {
+          value: tr('supervision_meeting_start_anyway'),
+          action: () => { this.proceedRecordingStart(); }
+        }
+      });
+      return;
+    }
+    this.proceedRecordingStart();
+  }
+  private proceedRecordingStart(): void {
     if (!this.pageAvailable || !this.visible || !this.recording.canStart()) return;
     if (!this.pickedHub()) {
       this.openRecording('',true).catch(() => undefined);
@@ -493,6 +662,11 @@ export struct KnowledgeWorkspacePage {
     }
   }
 
+  private otherActiveRecordings(): ActiveHubRecording[] {
+    const ownId = this.recording?.captureState === 'recording' ? (this.recording.entry?.id || '') : '';
+    return this.activeRecordings ? this.activeRecordings.otherThan(ownId) : [];
+  }
+
   // Calendar lookup only fills the local draft. Starting an attended or cloud-transcribed meeting uses the selected title.
   private async readMeetingCalendar(): Promise<void> {
     const context=this.getUIContext().getHostContext() as common.UIAbilityContext, owner=this.recordingScope();
@@ -520,7 +694,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingSheet() {
-    Scroll() { KnowledgeRecordingView({ model:this.recording,recordingAllowed:this.model.isRecordingModuleAllowed(),onStart:():void => this.requestRecordingStart(),onDeleteLocal: (): void => this.deleteRecording() }) }
+    Scroll() { KnowledgeRecordingView({ model:this.recording,clientModel:this.model,recordingAllowed:this.model.isRecordingModuleAllowed(),onStart:():void => this.requestRecordingStart(),onDeleteLocal: (): void => this.deleteRecording() }) }
       .width('100%').height('100%').align(Alignment.TopStart).backgroundColor(Colors.grouped)
   }
 
@@ -795,6 +969,38 @@ export struct KnowledgeWorkspacePage {
             .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('knowledge_filter_tag')+' · '+(this.workspace.tag || tr('knowledge_all_tags')))
             .responseRegion(ButtonStyles.touchRegion(38))
             .bindMenu(this.knowledgeFilters).id('knowledge.filters')
+        if (this.initialKind !== 'recordings') {
+          if (this.workspace.kind === 'projects') {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.link])
+            }
+            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
+            .responseRegion(ButtonStyles.touchRegion(38))
+            .accessibilityText(tr('kb_trash_title'))
+            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
+            .id('knowledge.trash.open')
+          }
+          Button({type:ButtonType.Capsule}) {
+            Row({space:4}) {
+              SymbolGlyph($r('sys.symbol.book')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
+              Text(tr('memory_open_button'))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .maxLines(1)
+            }
+          }
+          .constraintSize({minHeight:36})
+          .padding({left:12,right:12,top:6,bottom:6})
+          .backgroundColor(Colors.surface)
+          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusCapsule})
+          .responseRegion(ButtonStyles.touchRegion(36))
+          .accessibilityText(tr('admin_memory'))
+          .onClick(() => { Haptics.tap(); this.onOpenMemory(); })
+          .id('knowledge.open_memory')
+        }
       }.width('100%').onAreaChange((_:Area,area:Area)=>{this.filterWidth=Number(area.width);})
       if (!this.workspace.query.trim()) {
         Column() { this.kindBar() }.width('100%').margin({
@@ -861,6 +1067,13 @@ export struct KnowledgeWorkspacePage {
       }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.trashSheetOpen, this.trashSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
     }.width('100%').height('100%').padding({left:this.knowledgeSidePadding(),right:this.knowledgeSidePadding(),top:this.landingMenu ? 4 : 6,bottom:8}).backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.rootWidth)>0.5) this.rootWidth=w; })
   }
@@ -868,13 +1081,13 @@ export struct KnowledgeWorkspacePage {
     Row({space:8}) {
       if (this.pickedHub()) SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)).fontColor([Colors.secondary])
       else Image($r('sys.media.ohos_ic_public_device_phone')).width(this.recordingMetric(15,21.3)).height(this.recordingMetric(17,23))
-        .fillColor(this.hubUnavailable() ? Colors.working : Colors.secondary).accessibilityLevel('no')
+        .fillColor(this.hubUnavailable() && !this.hasMeetingSpeechSetupOffer() ? Colors.working : Colors.secondary).accessibilityLevel('no')
       Text(tr('meeting_transcription_label'))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(this.readyForHub() ? Colors.link : Colors.secondary).opacity(this.readyForHub() ? 0.5 : 1)
-      Text(this.hubUnavailable() ? tr('meeting_hub_unavailable') : this.sourceName(this.pickedHub()))
+      Text(this.hubUnavailable() && !this.hasMeetingSpeechSetupOffer() ? tr('meeting_hub_unavailable') : this.sourceName(this.pickedHub()))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium)
-        .fontColor(this.hubUnavailable() ? Colors.working : Colors.ink).layoutWeight(1).textAlign(TextAlign.Start)
+        .fontColor(this.hubUnavailable() && !this.hasMeetingSpeechSetupOffer() ? Colors.working : Colors.ink).layoutWeight(1).textAlign(TextAlign.Start)
       if (this.readyForHub()) Row() {
         PhoneOutlineIcon({name:'choices',iconScale:this.recordingMetric(1,1.33),color:Colors.link})
       }.opacity(0.25)
@@ -1009,6 +1222,39 @@ export struct KnowledgeWorkspacePage {
                   .width('100%').padding(0).backgroundColor(Color.Transparent)
                   .accessibilityText(tr('meeting_transcription_label')+' · '+this.sourceName(this.pickedHub()))
                   .bindMenu(this.transcriptionMenu).id('recordings.transcription')
+              } else if (this.hasMeetingSpeechSetupOffer()) {
+                Row({ space: Tokens.spaceXs }) {
+                  Column() { this.transcriptionLine() }.layoutWeight(1)
+                    .accessibilityGroup(true)
+                    .accessibilityText(tr('meeting_transcription_label')+' · '+this.sourceName(false))
+                    .id('recordings.transcription')
+                  Button({ type: ButtonType.Normal }) {
+                    Row({ space: 3 }) {
+                      Text(tr('speech_setup_use_service').replace('{service}', this.meetingSpeech.setupOffer?.name || ''))
+                        .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Colors.link)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      SymbolGlyph($r('sys.symbol.chevron_right'))
+                        .fontSize('12vp')
+                        .fontColor([Colors.link])
+                    }
+                  }
+                  .buttonStyle(ButtonStyleMode.TEXTUAL)
+                  .backgroundColor(Color.Transparent)
+                  .constraintSize({ minWidth: 44, minHeight: Math.max(44, PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)) })
+                  .responseRegion(ButtonStyles.barTouchRegion(Math.max(44, PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale))))
+                  .padding({ left: 4, right: 20 })
+                  .accessibilityText(tr('speech_setup_use_service').replace('{service}', this.meetingSpeech.setupOffer?.name || ''))
+                  .onClick(() => {
+                    Haptics.tap();
+                    this.speechSetupOpen = true;
+                  })
+                  .id('recordings.speech_setup.open')
+                }.width('100%').alignItems(VerticalAlign.Center)
               } else Column() { this.transcriptionLine() }.width('100%').accessibilityGroup(true)
                 .accessibilityText(tr('meeting_transcription_label')+' · '+(this.hubUnavailable() ? tr('meeting_hub_unavailable') : this.sourceName(false)))
                 .id('recordings.transcription')
@@ -1021,6 +1267,52 @@ export struct KnowledgeWorkspacePage {
             .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .lineHeight(String(this.recordingMetric(15.7,22.5))+'vp').fontColor(Colors.secondary).padding({left:20,right:20,top:7,bottom:7})
         }
+        ForEach(this.otherActiveRecordings(), (activeItem: ActiveHubRecording) => {
+          ListItem() {
+            Row({ space: 10 }) {
+              NeedsYouPulseDot({ dotSize: 8, tint: Colors.danger, surface: Colors.surface, bordered: false })
+              Column({ space: 2 }) {
+                Text(tr('supervision_meeting_now_on').replace('{device}', tr(recordingDeviceLabelKey(activeItem.device))))
+                  .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text([activeItem.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(activeItem.startedAtMs, this.recordingClockNow)].filter((s: string) => !!s).join(' · '))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              if (this.activeRecordings.isStopping(activeItem.id)) {
+                Text(tr('supervision_meeting_stopping'))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .id('recordings.active.stopping.' + activeItem.id)
+              } else {
+                Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlCompact })
+                  .padding({ left: 12, right: 12 })
+                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontColor(Colors.danger)
+                  .backgroundColor(Colors.dangerWash)
+                  .onClick(() => {
+                    Haptics.attention();
+                    this.confirmStopActiveRecording(activeItem);
+                  })
+                  .id('recordings.active.stop.' + activeItem.id)
+              }
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(PhoneStyle.cardRadius)
+            .backgroundColor(Colors.surface)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            .id('recordings.active.' + activeItem.id)
+          }.margin({ top: 10 })
+        }, (activeItem: ActiveHubRecording) => activeItem.id + ':' + activeItem.name + ':' + (this.activeRecordings.isStopping(activeItem.id) ? '1' : '0'))
         if (this.visibleLocal().length) ListItem() { PhoneSectionTitle({text:tr('phone_record_local'),trailing:String(this.visibleLocal().length)}) }.margin({top:18})
         ForEach(this.visibleLocal(), (entry:KnowledgeRecordingEntry) => {
           ListItem() {
@@ -1104,6 +1396,29 @@ export struct KnowledgeWorkspacePage {
       })
       .bindSheet($$this.recordingOpen,this.recordingSheet(),{title:{title:tr('knowledge_recording_open')},height:SheetSize.LARGE,showClose:true,
         onDisappear:() => { this.recording.stopForBackground().catch(() => undefined); }})
+      Column().width(0).height(0).bindSheet($$this.speechSetupOpen, this.speechSetupSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => { this.speechSetupOpen = false; }
+      })
+  }
+  @Builder speechSetupSheetBuilder() {
+    if (this.meetingSpeech.setupOffer) {
+      SpeechSetupSheet({
+        offer: this.meetingSpeech.setupOffer,
+        onSubmit: async (key: string): Promise<void> => {
+          await this.meetingSpeech.setupMeetings(key);
+          this.resetMeetingMode();
+        },
+        onDone: () => {
+          this.speechSetupOpen = false;
+        },
+        onClose: () => {
+          this.speechSetupOpen = false;
+        }
+      })
+    }
   }
   @Builder listContent() {
     if (this.initialKind === 'recordings' && !this.localMeetings) this.recordingHome()
@@ -1114,6 +1429,45 @@ export struct KnowledgeWorkspacePage {
 
   private askPersona(): void {
     this.workspace.askPersona().then((row: ResourceRow | undefined) => { if (row) this.onChat(row); }).catch(() => undefined);
+  }
+
+  @Builder trashSheetBuilder() {
+    KBTrashSheet({
+      workspace: this.workspace,
+      onRestored: () => { void this.workspace.refresh(); },
+      onClose: () => { this.trashSheetOpen = false; }
+    })
+  }
+
+  private confirmDeleteProject(): void {
+    if (!this.workspace.canDeleteProject()) return;
+    const title = this.workspace.selected.title || this.workspace.selected.id;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.workspace.selected.key();
+    this.getUIContext().showAlertDialog({
+      title: tr('kb_project_delete'),
+      message: tr('kb_project_delete_confirm') + '\n' + title,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('delete'),
+        action: () => {
+          if (!this.model.owns(generation, scope) || this.workspace.selected.key() !== target) return;
+          void this.runDeleteProject();
+        }
+      }
+    });
+  }
+
+  private async runDeleteProject(): Promise<void> {
+    const trashed = await this.workspace.deleteProject();
+    if (!trashed) {
+      if (this.workspace.error) toastCenter.error(trError(this.workspace.error));
+      return;
+    }
+    Haptics.success();
+    const id = trashed.id;
+    toastCenter.success(tr('kb_project_deleted_toast').replace('{name}', trashed.name || trashed.slug), tr('undo'), () => {
+      void this.workspace.restoreTrashedProject(id);
+    });
   }
 
   private confirmDeleteRecording(): void {
@@ -1436,11 +1790,18 @@ export struct KnowledgeWorkspacePage {
     Stack({alignContent:Alignment.Top}) {
       this.recordingDetailScroll()
       this.recordingUndoNotice()
+      Column().width(0).height(0).bindContentCover($$this.artifactPreviewOpen, this.artifactImagePreviewCover(), {
+        onDisappear: () => {
+          if (!this.artifactPreviewOpen) {
+            this.closeArtifactImagePreview();
+          }
+        }
+      })
     }.width('100%').height('100%')
   }
 
   @Builder recordingDetailScroll() {
-    Scroll() {
+    Scroll(this.recordingScroller) {
       Column() {
         Column() {
           Row({space:12}) {
@@ -1466,6 +1827,7 @@ export struct KnowledgeWorkspacePage {
             .onClick(() => this.askPersona()).id('knowledge.ask')
         }.width('100%').alignItems(HorizontalAlign.Start).padding({left:4,right:4,bottom:25.7})
         this.entryEvidence()
+        this.recordingMetaSection()
         if (this.phoneRecordingDetail && this.importedRecordingNotes) {
           Button({type:ButtonType.Normal}) {
             Row({space:12}) {
@@ -1538,6 +1900,11 @@ export struct KnowledgeWorkspacePage {
           }.width('100%').margin({ top: 17.3 })
         }
         if (!this.phoneRecordingDetail) {
+          Column() {
+            this.recordingArtifactsSection()
+          }.width('100%').margin({ bottom: 17.3 })
+        }
+        if (!this.phoneRecordingDetail) {
           this.recordingToolsButton()
           if (this.recordingTools) this.recordingToolContents()
         }
@@ -1552,7 +1919,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder detailContent() {
-    Scroll() {
+    Scroll(this.detailScroller) {
       Column({ space: Tokens.section }) {
         Column({ space: Tokens.gap }) {
           if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'importance')) Text(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'importance') + ' · ' + tr('knowledge_relevance') + ' ' + String(Wire.number(Wire.object(this.workspace.detail, 'meta'), 'relevance')))
@@ -1639,6 +2006,7 @@ export struct KnowledgeWorkspacePage {
         }.alignItems(HorizontalAlign.Start).width('100%')
         if (this.workspace.editOpen) this.editForm()
         this.entryEvidence()
+        if (this.workspace.selected.path === 'recordings') this.recordingMetaSection()
         if (this.workspace.selected.path === 'recordings') this.recordingSection(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
         this.chatInboxSection()
         if (this.workspace.selected.path !== 'recordings' && Wire.text(this.workspace.detail, 'recent')) {
@@ -1691,13 +2059,28 @@ export struct KnowledgeWorkspacePage {
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
         this.relatedEntries(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
+        if (this.workspace.selected.path !== 'recordings') {
+          KBConfirmedFactsCard({ workspace: this.workspace, compact: this.listCompact() })
+        }
+        KBCorrectionsSection({
+          workspace: this.workspace,
+          compact: this.listCompact(),
+          onOpenLink: (item: Record<string, Object>) => this.openRelated(item)
+        })
         if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_open_link')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_open_link', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_open_link')).bindTips(tr('knowledge_open_link')).onClick(() => this.openSafeLink(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')))
         if (Wire.text(this.workspace.detail, 'path')) Text(Wire.text(this.workspace.detail, 'path'))
           .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('sys.color.font_secondary')).width('100%')
+        if (this.workspace.selected.path === 'projects') {
+          Button(tr('kb_project_delete')).attributeModifier(ButtonStyles.quiet)
+            .fontColor(Colors.danger)
+            .enabled(this.workspace.canDeleteProject())
+            .onClick(() => this.confirmDeleteProject())
+            .id('knowledge.project.delete')
+        }
         if (this.workspace.selected.path === 'recordings') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_forget_recording')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_forget_recording', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_forget_recording')).bindTips(tr('knowledge_forget_recording')).enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
-    }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%')
+    }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%').id('knowledge.detail.scroll')
   }
 
   @Builder navigationLabel(label: string) {
@@ -2013,6 +2396,1320 @@ export struct KnowledgeWorkspacePage {
     return '';
   }
 
+  private resetRecordingArtifactUiState(): void {
+    this.litArtifactToken++;
+    this.litArtifact = -1;
+    this.expandedArtifactExcerpts = [];
+    this.knownArtifactsRev = undefined;
+    this.lastArtifactList = [];
+    this.closeArtifactImagePreview();
+    this.releaseAllArtifactImages();
+  }
+
+  private activeRecordingId(): string {
+    if (this.workspace.selected.path === 'recordings' && this.workspace.selected.id) {
+      return this.workspace.selected.id;
+    }
+    if (this.row?.path === 'recordings' && this.row.id) {
+      return this.row.id;
+    }
+    return '';
+  }
+
+  private syncRecordingArtifactObserver(): void {
+    this.stopRecordingArtifactEvents?.();
+    this.stopRecordingArtifactEvents = undefined;
+    const model = this.model;
+    const recId = this.row?.path === 'recordings' ? this.row.id : '';
+    if (!this.pageAvailable || !this.visible || !recId || !model.connected || model.demo) return;
+    this.stopRecordingArtifactEvents = model.observeEvents((raw: string): void => {
+      if (!this.pageAvailable || !this.visible || this.model !== model) return;
+      const activeId = this.activeRecordingId();
+      if (!activeId) return;
+      const signal = evaluateMeetingLiveArtifactsEvent(raw, activeId, this.knownArtifactsRev);
+      if (!signal.shouldRefresh) return;
+      void this.refreshLiveRecordingArtifacts(activeId, signal.rev);
+    });
+  }
+
+  private async refreshLiveRecordingArtifacts(recordingId: string, rev?: number): Promise<void> {
+    const ok = await this.workspace.refreshRecordingArtifacts(recordingId, rev);
+    if (!ok || !this.pageAvailable) return;
+    if (typeof rev === 'number' && Number.isFinite(rev) && rev >= 0) {
+      this.knownArtifactsRev = this.knownArtifactsRev === undefined ? rev : Math.max(this.knownArtifactsRev, rev);
+    }
+  }
+
+  private activeRecordingMeta(): KBRecordingMeta | undefined {
+    const meta = parseKBRecordingMeta(this.workspace.detail);
+    if (!meta) return undefined;
+    if (!meta.deviceLabelKey && !meta.startedAt && !(meta.duration !== undefined && meta.duration > 0)) {
+      return undefined;
+    }
+    return meta;
+  }
+
+  private activeRecordingArtifacts(): RecordingArtifact[] {
+    const parsed = parseRecordingArtifacts(this.workspace.artifactsRaw);
+    if (parsed.length > 0) return parsed;
+    if (this.model.demo && this.workspace.artifactsLoaded) {
+      return demoSampleArtifactsForRecording(this.activeRecordingId());
+    }
+    return [];
+  }
+
+  private minutesParsed(detail: Record<string, Object>): ParsedMinutesCitations {
+    return parseRecordingMinutesCitations(Wire.object(detail, 'minutes'));
+  }
+
+  private hasStructuredMinutesCards(parsed: ParsedMinutesCitations): boolean {
+    return !!parsed.overview || parsed.points.length > 0 || parsed.decisions.length > 0 || parsed.open.length > 0;
+  }
+
+  private minutesFactsLine(parsed: ParsedMinutesCitations): string {
+    const parts: string[] = [];
+    if (parsed.when) parts.push(parsed.when);
+    if (parsed.where) parts.push(parsed.where);
+    if (parsed.attendees.length > 0) parts.push(parsed.attendees.join(' · '));
+    return parts.join(' · ');
+  }
+
+  private minutesRefByNumber(parsed: ParsedMinutesCitations, n: number): MinutesReference | undefined {
+    return parsed.references.find((ref: MinutesReference) => ref.n === n);
+  }
+
+  private listedArtifactByNumber(n: number): RecordingArtifact | undefined {
+    return this.activeRecordingArtifacts().find((a: RecordingArtifact) => a.n === n);
+  }
+
+  private citationBadgeTitle(n: number, ref?: MinutesReference): string {
+    const listed = this.listedArtifactByNumber(n);
+    if (listed) {
+      return recordingArtifactDisplayTitle(listed.n, listed.title, listed.url, tr('recording_artifact_label'));
+    }
+    if (ref) {
+      return recordingArtifactDisplayTitle(ref.n, ref.title, ref.url, tr('recording_artifact_label'));
+    }
+    return tr('recording_artifact_label').replace('{n}', String(n));
+  }
+
+  private citationBadgeKind(n: number, ref?: MinutesReference): string {
+    const listed = this.listedArtifactByNumber(n);
+    if (listed) return listed.kind;
+    return ref ? ref.kind : 'doc';
+  }
+
+  private citationBadgeUrl(n: number, ref?: MinutesReference): string | undefined {
+    const listed = this.listedArtifactByNumber(n);
+    if (listed) return safeArtifactHttpUrl(listed.url);
+    return ref ? safeArtifactHttpUrl(ref.url) : undefined;
+  }
+
+  private artifactKindGlyph(kind: string): Resource {
+    const token = recordingArtifactIconSymbol(kind);
+    if (token === 'picture') return $r('sys.symbol.picture');
+    if (token === 'paperclip') return $r('sys.symbol.paperclip');
+    if (token === 'link') return $r('sys.symbol.link');
+    return Symbols.document;
+  }
+
+  private artifactTitle(artifact: RecordingArtifact): string {
+    return recordingArtifactDisplayTitle(artifact.n, artifact.title, artifact.url, tr('recording_artifact_label'));
+  }
+
+  private referenceTitle(ref: MinutesReference): string {
+    return recordingArtifactDisplayTitle(ref.n, ref.title, ref.url, tr('recording_artifact_label'));
+  }
+
+  private previewArtifactTitle(): string {
+    return this.previewArtifact ? this.artifactTitle(this.previewArtifact) : '';
+  }
+
+  private artifactRowKey(artifact: RecordingArtifact): string {
+    const body = artifact.content || '';
+    const head = body.slice(0, 24);
+    const tail = body.length > 24 ? body.slice(-24) : '';
+    return [
+      String(artifact.n),
+      artifact.id,
+      artifact.kind,
+      artifact.source,
+      String(Math.round(artifact.at * 10)),
+      artifact.sharer || '',
+      artifact.title || '',
+      artifact.url || '',
+      artifact.caption || '',
+      artifact.note || '',
+      artifact.unreadableReason || '',
+      artifact.cited ? '1' : '0',
+      artifact.hasImage ? '1' : '0',
+      String(body.length) + ':' + head + ':' + tail
+    ].join('|');
+  }
+
+  private topicRowKey(gIdx: number, tIdx: number, topic: MinutesTopic): string {
+    const bulletSig = topic.bullets
+      .map((b: MinutesCitationLine) => String(b.artifact || 0) + ':' + String(b.strong.length) + ':' + b.text.slice(0, 24))
+      .join('|');
+    return 't:' + String(gIdx) + ':' + String(tIdx) + ':' + topic.title + ':' + String(topic.bullets.length) + ':' + bulletSig;
+  }
+
+  private artifactCacheKey(recordingId: string, n: number): string {
+    return recordingId.trim().toLowerCase() + ':' + String(n);
+  }
+
+  private resolvedArtifactThumb(recordingId: string, artifact: RecordingArtifact): image.PixelMap | undefined {
+    if (this.artifactImageRevision < 0 || !artifact.hasImage || !recordingId) return undefined;
+    return this.artifactThumbMap.get(this.artifactCacheKey(recordingId, artifact.n));
+  }
+
+  private isArtifactThumbFailed(recordingId: string, artifact: RecordingArtifact): boolean {
+    if (this.artifactImageRevision < 0 || !recordingId) return false;
+    return this.artifactThumbFailed.has(this.artifactCacheKey(recordingId, artifact.n));
+  }
+
+  private storeArtifactBytes(key: string, bytes: ArrayBuffer): void {
+    const maxItems = 24;
+    const maxTotal = 24 * 1024 * 1024;
+    const existing = this.artifactBytesMap.get(key);
+    if (existing) {
+      this.artifactBytesTotal = Math.max(0, this.artifactBytesTotal - existing.byteLength);
+      this.artifactBytesMap.delete(key);
+      this.artifactBytesOrder = this.artifactBytesOrder.filter((k: string) => k !== key);
+    }
+    while (this.artifactBytesOrder.length >= maxItems || (this.artifactBytesOrder.length > 0 && this.artifactBytesTotal + bytes.byteLength > maxTotal)) {
+      const oldest = this.artifactBytesOrder.shift();
+      if (oldest) {
+        const oldBuf = this.artifactBytesMap.get(oldest);
+        if (oldBuf) this.artifactBytesTotal = Math.max(0, this.artifactBytesTotal - oldBuf.byteLength);
+        this.artifactBytesMap.delete(oldest);
+      }
+    }
+    this.artifactBytesMap.set(key, bytes);
+    this.artifactBytesOrder.push(key);
+    this.artifactBytesTotal += bytes.byteLength;
+  }
+
+  private storeArtifactThumb(key: string, pm: image.PixelMap): void {
+    const maxThumbs = 24;
+    const prev = this.artifactThumbMap.get(key);
+    if (prev) {
+      try { prev.release(); } catch (_) {}
+      this.artifactThumbMap.delete(key);
+      this.artifactThumbOrder = this.artifactThumbOrder.filter((k: string) => k !== key);
+    }
+    while (this.artifactThumbOrder.length >= maxThumbs) {
+      const oldest = this.artifactThumbOrder.shift();
+      if (oldest) {
+        const oldPm = this.artifactThumbMap.get(oldest);
+        if (oldPm) {
+          try { oldPm.release(); } catch (_) {}
+        }
+        this.artifactThumbMap.delete(oldest);
+      }
+    }
+    this.artifactThumbMap.set(key, pm);
+    this.artifactThumbOrder.push(key);
+  }
+
+  private forgetArtifactImage(recordingId: string, n: number): void {
+    const key = this.artifactCacheKey(recordingId, n);
+    const pm = this.artifactThumbMap.get(key);
+    if (pm) {
+      try { pm.release(); } catch (_) {}
+      this.artifactThumbMap.delete(key);
+    }
+    this.artifactThumbOrder = this.artifactThumbOrder.filter((k: string) => k !== key);
+    const buf = this.artifactBytesMap.get(key);
+    if (buf) {
+      this.artifactBytesTotal = Math.max(0, this.artifactBytesTotal - buf.byteLength);
+      this.artifactBytesMap.delete(key);
+    }
+    this.artifactBytesOrder = this.artifactBytesOrder.filter((k: string) => k !== key);
+    this.artifactThumbFailed.delete(key);
+    this.artifactImageRevision++;
+  }
+
+  private releaseAllArtifactImages(): void {
+    this.artifactImageGeneration++;
+    if (this.previewArtifactPixels) {
+      try { this.previewArtifactPixels.release(); } catch (_) {}
+      this.previewArtifactPixels = undefined;
+    }
+    this.artifactThumbMap.forEach((pm: image.PixelMap) => {
+      try { pm.release(); } catch (_) {}
+    });
+    this.artifactThumbMap.clear();
+    this.artifactThumbOrder = [];
+    this.artifactBytesMap.clear();
+    this.artifactBytesOrder = [];
+    this.artifactBytesTotal = 0;
+    this.artifactThumbFailed.clear();
+    this.artifactThumbInflight.clear();
+    this.artifactImageRevision++;
+  }
+
+  private async decodeArtifactPixelMap(bytes: ArrayBuffer, maxSide: number): Promise<image.PixelMap | undefined> {
+    let source: image.ImageSource | undefined;
+    try {
+      source = image.createImageSource(bytes);
+      const info = await source.getImageInfo();
+      if (info.size.width <= 0 || info.size.height <= 0 || info.size.width * info.size.height > 40000000) {
+        return undefined;
+      }
+      const scale = Math.min(1, maxSide / Math.max(info.size.width, info.size.height));
+      return await source.createPixelMap({
+        desiredSize: {
+          width: Math.max(1, Math.round(info.size.width * scale)),
+          height: Math.max(1, Math.round(info.size.height * scale))
+        }
+      });
+    } catch (_) {
+      return undefined;
+    } finally {
+      try { await source?.release(); } catch (_) {}
+    }
+  }
+
+  private async ensureArtifactThumb(recordingId: string, artifact: RecordingArtifact): Promise<void> {
+    if (!this.pageAvailable || !artifact.hasImage || !recordingId) return;
+    const key = this.artifactCacheKey(recordingId, artifact.n);
+    if (this.artifactThumbMap.has(key) || this.artifactThumbInflight.has(key) || this.artifactThumbFailed.has(key)) return;
+    const gen = this.artifactImageGeneration;
+    this.artifactThumbInflight.add(key);
+    try {
+      let bytes = this.artifactBytesMap.get(key);
+      if (!bytes) {
+        bytes = await this.workspace.fetchRecordingArtifactImageBytes(recordingId, artifact.n);
+        if (!this.pageAvailable || gen !== this.artifactImageGeneration) return;
+        if (bytes) this.storeArtifactBytes(key, bytes);
+      }
+      if (!bytes) {
+        this.artifactThumbFailed.add(key);
+        this.artifactImageRevision++;
+        return;
+      }
+      const pm = await this.decodeArtifactPixelMap(bytes, 256);
+      if (!this.pageAvailable || gen !== this.artifactImageGeneration) {
+        if (pm) {
+          try { await pm.release(); } catch (_) {}
+        }
+        return;
+      }
+      if (!pm) {
+        this.artifactThumbFailed.add(key);
+        this.artifactImageRevision++;
+        return;
+      }
+      this.storeArtifactThumb(key, pm);
+      this.artifactThumbFailed.delete(key);
+      this.artifactImageRevision++;
+    } finally {
+      this.artifactThumbInflight.delete(key);
+    }
+  }
+
+  private async openArtifactImagePreview(recordingId: string, artifact: RecordingArtifact): Promise<void> {
+    Haptics.tap();
+    const gen = this.artifactImageGeneration;
+    if (this.previewArtifactPixels) {
+      try { this.previewArtifactPixels.release(); } catch (_) {}
+      this.previewArtifactPixels = undefined;
+    }
+    this.previewArtifact = artifact;
+    this.previewArtifactFailed = false;
+    this.artifactPreviewOpen = true;
+    this.artifactImageRevision++;
+
+    const key = this.artifactCacheKey(recordingId, artifact.n);
+    let bytes = this.artifactBytesMap.get(key);
+    if (!bytes) {
+      bytes = await this.workspace.fetchRecordingArtifactImageBytes(recordingId, artifact.n);
+      if (!this.pageAvailable || gen !== this.artifactImageGeneration || !this.artifactPreviewOpen || this.previewArtifact?.n !== artifact.n) return;
+      if (bytes) this.storeArtifactBytes(key, bytes);
+    }
+    if (!bytes) {
+      this.previewArtifactFailed = true;
+      return;
+    }
+    const pm = await this.decodeArtifactPixelMap(bytes, 1600);
+    if (!this.pageAvailable || gen !== this.artifactImageGeneration || !this.artifactPreviewOpen || this.previewArtifact?.n !== artifact.n) {
+      if (pm) {
+        try { await pm.release(); } catch (_) {}
+      }
+      return;
+    }
+    if (!pm) {
+      this.previewArtifactFailed = true;
+      return;
+    }
+    this.previewArtifactPixels = pm;
+    this.artifactImageRevision++;
+  }
+
+  private closeArtifactImagePreview(): void {
+    this.artifactPreviewOpen = false;
+    this.previewArtifactFailed = false;
+    this.previewArtifact = undefined;
+    if (this.previewArtifactPixels) {
+      try { this.previewArtifactPixels.release(); } catch (_) {}
+      this.previewArtifactPixels = undefined;
+    }
+    this.artifactImageRevision++;
+  }
+
+  private toggleArtifactExcerpt(n: number): void {
+    Haptics.tap();
+    Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+      if (this.expandedArtifactExcerpts.includes(n)) {
+        this.expandedArtifactExcerpts = this.expandedArtifactExcerpts.filter((x: number) => x !== n);
+      } else {
+        this.expandedArtifactExcerpts = this.expandedArtifactExcerpts.concat([n]);
+      }
+    });
+  }
+
+  private jumpToArtifact(n: number): void {
+    Haptics.tap();
+    this.litArtifact = n;
+    const token = ++this.litArtifactToken;
+    setTimeout(() => {
+      if (this.pageAvailable && this.litArtifactToken === token && this.litArtifact === n) {
+        this.litArtifact = -1;
+      }
+    }, 2000);
+    try {
+      const ctx = this.getUIContext();
+      const utils = ctx.getComponentUtils();
+      const targetId = 'knowledge.recording.artifact.' + String(n);
+      const scrollId = this.workspace.selected.path === 'recordings' ? 'knowledge.recording.detail' : 'knowledge.detail.scroll';
+      const scroller = this.workspace.selected.path === 'recordings' ? this.recordingScroller : this.detailScroller;
+      const rowRect = utils.getRectangleById(targetId);
+      const scrollRect = utils.getRectangleById(scrollId);
+      if (rowRect.size.height > 0 && scrollRect.size.height > 0) {
+        const currentOffset = scroller.currentOffset()?.yOffset || 0;
+        const deltaVp = ctx.px2vp(rowRect.windowOffset.y - scrollRect.windowOffset.y);
+        const targetY = Math.max(0, currentOffset + deltaVp - 80);
+        scroller.scrollTo({ xOffset: 0, yOffset: targetY, animation: !this.environment.reduceMotion });
+      }
+    } catch (_) {}
+  }
+
+  @Builder artifactImagePreviewCover() {
+    Column({ space: 0 }) {
+      Row({ space: Tokens.spaceS }) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize('16vp')
+            .fontColor([Colors.onAction])
+        }
+        .attributeModifier(ButtonStyles.icon)
+        .backgroundColor(Colors.photoViewerControl)
+        .accessibilityText(tr('close'))
+        .onClick(() => this.closeArtifactImagePreview())
+        .id('knowledge.recording.artifact.viewer.close')
+
+        Column({ space: Tokens.spaceXxs }) {
+          Text(this.previewArtifactTitle())
+            .fontSize(Tokens.typeSize('navTitle', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('navTitle'))
+            .maxFontScale(Tokens.typeMaxScale('navTitle'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.onAction)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.previewArtifact) {
+            Text(formatOffsetClock(this.previewArtifact.at))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.onAction)
+              .opacity(0.8)
+              .maxLines(1)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: Tokens.controlTouch })
+      .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
+      .alignItems(VerticalAlign.Center)
+
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.previewArtifactPixels && this.artifactImageRevision >= 0) {
+          Image(this.previewArtifactPixels)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+            .id('knowledge.recording.artifact.viewer.image')
+        } else if (this.previewArtifactFailed) {
+          Column({ space: Tokens.spaceM }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+              .fontSize('28vp')
+              .fontColor([Colors.needs])
+              .accessibilityLevel('no')
+            Text(tr('recording_artifact_image_failed'))
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.onAction)
+            Button({ type: ButtonType.Capsule }) {
+              Text(tr('retry'))
+                .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .fontColor(Colors.ink)
+            }
+              .attributeModifier(ButtonStyles.secondaryFor(this.listCompact()))
+              .accessibilityText(tr('retry'))
+              .onClick(() => {
+                if (this.previewArtifact) {
+                  void this.openArtifactImagePreview(this.activeRecordingId(), this.previewArtifact);
+                }
+              })
+              .id('knowledge.recording.artifact.viewer.retry')
+          }
+          .alignItems(HorizontalAlign.Center)
+          .padding(Tokens.spaceXl)
+        } else {
+          LoadingProgress()
+            .width(Tokens.touch)
+            .height(Tokens.touch)
+            .color(Colors.onAction)
+        }
+      }
+      .layoutWeight(1)
+      .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.photoViewerBackdrop)
+    .id('knowledge.recording.artifact.viewer')
+  }
+
+  @Builder recordingMetaSection() {
+    if (this.activeRecordingMeta()) {
+      Column({ space: Tokens.spaceS }) {
+        PersonaSectionLabel({ text: tr('recording_meta_section') })
+        Column({ space: Tokens.spaceS }) {
+          if (this.activeRecordingMeta()!.deviceLabelKey) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('recording_meta_device'))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .layoutWeight(1)
+              Text(tr(this.activeRecordingMeta()!.deviceLabelKey!))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .maxLines(1)
+                .id('knowledge.recording.meta.device')
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          if (this.activeRecordingMeta()!.startedAt && this.localDate(this.activeRecordingMeta()!.startedAt!)) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('recording_meta_started'))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .layoutWeight(1)
+              Text(this.localDate(this.activeRecordingMeta()!.startedAt!))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.ink)
+                .maxLines(1)
+                .id('knowledge.recording.meta.started')
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          if (this.activeRecordingMeta()!.duration !== undefined && this.activeRecordingMeta()!.duration! > 0) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('recording_meta_duration'))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .layoutWeight(1)
+              Text(formatOffsetClock(this.activeRecordingMeta()!.duration!))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.ink)
+                .maxLines(1)
+                .id('knowledge.recording.meta.duration')
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+        }
+        .width('100%')
+        .padding(Tokens.spaceL)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .margin({ bottom: Tokens.spaceL })
+      .id('knowledge.recording.meta')
+    }
+  }
+
+  @Builder minutesArtifactBadge(n: number, ref?: MinutesReference) {
+    if (this.listedArtifactByNumber(n)) {
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Tokens.spaceXs }) {
+          SymbolGlyph(this.artifactKindGlyph(this.citationBadgeKind(n, ref)))
+            .fontSize('12vp')
+            .fontColor([Colors.link])
+            .accessibilityLevel('no')
+          Text('[M' + String(n) + '] ' + this.citationBadgeTitle(n, ref))
+            .fontSize(Tokens.typeSize('label', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .constraintSize({ minHeight: Tokens.controlCompact })
+      .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+      .backgroundColor(Colors.accentWell)
+      .accessibilityText(tr('recording_artifact_jump').replace('{title}', this.citationBadgeTitle(n, ref)))
+      .onClick(() => this.jumpToArtifact(n))
+      .id('knowledge.minutes.artifact.' + String(n))
+    } else if (this.citationBadgeUrl(n, ref)) {
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Tokens.spaceXs }) {
+          SymbolGlyph(this.artifactKindGlyph(this.citationBadgeKind(n, ref)))
+            .fontSize('12vp')
+            .fontColor([Colors.link])
+            .accessibilityLevel('no')
+          Text('[M' + String(n) + '] ' + this.citationBadgeTitle(n, ref))
+            .fontSize(Tokens.typeSize('label', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          SymbolGlyph($r('sys.symbol.arrow_up_right'))
+            .fontSize('11vp')
+            .fontColor([Colors.link])
+            .accessibilityLevel('no')
+        }
+      }
+      .constraintSize({ minHeight: Tokens.controlCompact })
+      .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+      .backgroundColor(Colors.accentWell)
+      .accessibilityText(tr('recording_artifact_jump').replace('{title}', this.citationBadgeTitle(n, ref)))
+      .onClick(() => {
+        const safe = this.citationBadgeUrl(n, ref);
+        if (safe) {
+          Haptics.tap();
+          this.openSafeLink(safe);
+        }
+      })
+      .id('knowledge.minutes.artifact.' + String(n))
+    } else {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.artifactKindGlyph(this.citationBadgeKind(n, ref)))
+          .fontSize('12vp')
+          .fontColor([Colors.secondary])
+          .accessibilityLevel('no')
+        Text('[M' + String(n) + '] ' + this.citationBadgeTitle(n, ref))
+          .fontSize(Tokens.typeSize('label', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      .backgroundColor(Colors.control)
+      .borderRadius(Tokens.radiusCapsule)
+      .alignItems(VerticalAlign.Center)
+      .id('knowledge.minutes.artifact.' + String(n))
+    }
+  }
+
+  @Builder minutesBoldLine(text: string, strong: string[]) {
+    Text() {
+      ForEach(
+        splitMinutesBoldParts(text, strong),
+        (part: MinutesBoldPart, _idx: number) => {
+          Span(part.text)
+            .fontWeight(part.bold ? FontWeight.Bold : FontWeight.Normal)
+        },
+        (part: MinutesBoldPart, idx: number) => String(idx) + ':' + (part.bold ? '1' : '0') + ':' + part.text
+      )
+    }
+    .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+    .minFontScale(Tokens.typeMinScale('secondary'))
+    .maxFontScale(Tokens.typeMaxScale('secondary'))
+    .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+    .fontColor(Colors.ink)
+    .copyOption(CopyOptions.LocalDevice)
+    .width('100%')
+  }
+
+  @Builder minutesStructuredItemList(heading: string, items: MinutesStructuredItem[], parsed: ParsedMinutesCitations, prefix: string) {
+    if (items.length > 0) {
+      Column({ space: Tokens.spaceS }) {
+        PersonaSectionLabel({ text: heading, trailing: String(items.length) })
+        Column({ space: Tokens.spaceM }) {
+          ForEach(items, (item: MinutesStructuredItem, idx: number) => {
+            if (idx > 0) {
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+            }
+            Column({ space: Tokens.spaceXs }) {
+              Text(item.text)
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+                .fontColor(Colors.ink)
+                .copyOption(CopyOptions.LocalDevice)
+                .width('100%')
+              if (item.who || item.at !== undefined || item.artifact) {
+                Flex({
+                  wrap: FlexWrap.Wrap,
+                  alignItems: ItemAlign.Center,
+                  alignContent: FlexAlign.Center,
+                  space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+                }) {
+                  if (item.who) {
+                    PersonaStatusPill({ tone: 'neutral', label: item.who })
+                  }
+                  if (item.at !== undefined) {
+                    Text(formatOffsetClock(item.at))
+                      .fontSize(Tokens.typeSize('label', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontFeature(Tokens.tabularNumerals)
+                      .fontColor(Colors.secondary)
+                  }
+                  if (item.artifact) {
+                    this.minutesArtifactBadge(item.artifact, this.minutesRefByNumber(parsed, item.artifact))
+                  }
+                }
+                .width('100%')
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .id('knowledge.minutes.' + prefix + '.' + String(idx))
+          }, (item: MinutesStructuredItem, idx: number) => prefix + ':' + String(idx) + ':' + item.text + ':' + String(item.artifact || 0))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(Tokens.spaceL)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .id('knowledge.minutes.' + prefix)
+    }
+  }
+
+  @Builder minutesOverviewCard(parsed: ParsedMinutesCitations) {
+    if (parsed.overview) {
+      Column({ space: Tokens.spaceM }) {
+        Column({ space: Tokens.spaceS }) {
+          if (parsed.overview.headline || parsed.title) {
+            Text(parsed.overview.headline || parsed.title || '')
+              .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.environment.fontScale, this.listCompact()))
+              .fontWeight(600)
+              .fontColor(Colors.ink)
+              .width('100%')
+          }
+          if (this.minutesFactsLine(parsed)) {
+            Text(this.minutesFactsLine(parsed))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+          if (parsed.overview.conclusions.length > 0) {
+            Column({ space: Tokens.spaceS }) {
+              Row({ space: Tokens.spaceXs }) {
+                SymbolGlyph($r('sys.symbol.lightbulb'))
+                  .fontSize('15vp')
+                  .fontColor([Colors.ai])
+                  .accessibilityLevel('no')
+                Text(tr('recording_minutes_conclusions'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(600)
+                  .fontColor(Colors.ink)
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              ForEach(parsed.overview.conclusions, (line: MinutesCitationLine, cIdx: number) => {
+                Column({ space: Tokens.spaceXs }) {
+                  this.minutesBoldLine(line.text, line.strong)
+                  if (line.at !== undefined || line.artifact) {
+                    Flex({
+                      wrap: FlexWrap.Wrap,
+                      alignItems: ItemAlign.Center,
+                      alignContent: FlexAlign.Center,
+                      space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+                    }) {
+                      if (line.at !== undefined) {
+                        Text(formatOffsetClock(line.at))
+                          .fontSize(Tokens.typeSize('label', this.listCompact()))
+                          .minFontScale(Tokens.typeMinScale('label'))
+                          .maxFontScale(Tokens.typeMaxScale('label'))
+                          .fontFeature(Tokens.tabularNumerals)
+                          .fontColor(Colors.secondary)
+                      }
+                      if (line.artifact) {
+                        this.minutesArtifactBadge(line.artifact, this.minutesRefByNumber(parsed, line.artifact))
+                      }
+                    }
+                    .width('100%')
+                  }
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+                .id('knowledge.minutes.conclusion.' + String(cIdx))
+              }, (line: MinutesCitationLine, cIdx: number) => 'conc:' + String(cIdx) + ':' + line.text + ':' + String(line.artifact || 0))
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(Tokens.spaceM)
+            .backgroundColor(Colors.aiWash)
+            .borderRadius(Tokens.radiusCard)
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(Tokens.spaceL)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
+
+        ForEach(parsed.overview.groups, (group: MinutesTopicGroup, gIdx: number) => {
+          Column({ space: Tokens.spaceS }) {
+            if (group.title) {
+              PersonaSectionLabel({ text: group.title })
+            }
+            ForEach(group.topics, (topic: MinutesTopic, tIdx: number) => {
+              Column({ space: Tokens.spaceS }) {
+                Text(topic.title)
+                  .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(600)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                ForEach(topic.bullets, (bullet: MinutesCitationLine, bIdx: number) => {
+                  if (bIdx > 0) {
+                    Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+                  }
+                  Column({ space: Tokens.spaceXs }) {
+                    this.minutesBoldLine(bullet.text, bullet.strong)
+                    if (bullet.decision || bullet.who || bullet.at !== undefined || bullet.artifact) {
+                      Flex({
+                        wrap: FlexWrap.Wrap,
+                        alignItems: ItemAlign.Center,
+                        alignContent: FlexAlign.Center,
+                        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+                      }) {
+                        if (bullet.decision) {
+                          PersonaStatusPill({ tone: 'unread', label: tr('recording_minutes_decision_badge') })
+                        } else if (bullet.who) {
+                          PersonaStatusPill({ tone: 'neutral', label: bullet.who })
+                        }
+                        if (bullet.at !== undefined) {
+                          Text(formatOffsetClock(bullet.at))
+                            .fontSize(Tokens.typeSize('label', this.listCompact()))
+                            .minFontScale(Tokens.typeMinScale('label'))
+                            .maxFontScale(Tokens.typeMaxScale('label'))
+                            .fontFeature(Tokens.tabularNumerals)
+                            .fontColor(Colors.secondary)
+                        }
+                        if (bullet.artifact) {
+                          this.minutesArtifactBadge(bullet.artifact, this.minutesRefByNumber(parsed, bullet.artifact))
+                        }
+                      }
+                      .width('100%')
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .id('knowledge.minutes.bullet.' + String(gIdx) + '.' + String(tIdx) + '.' + String(bIdx))
+                }, (bullet: MinutesCitationLine, bIdx: number) => 'b:' + String(gIdx) + ':' + String(tIdx) + ':' + String(bIdx) + ':' + bullet.text + ':' + String(bullet.artifact || 0))
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding(Tokens.spaceL)
+              .backgroundColor(Colors.surface)
+              .borderRadius(PhoneStyle.cardRadius)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+              .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            }, (topic: MinutesTopic, tIdx: number) => this.topicRowKey(gIdx, tIdx, topic))
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }, (group: MinutesTopicGroup, gIdx: number) => 'g:' + String(gIdx) + ':' + group.title + ':' + String(group.topics.length))
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .id('knowledge.minutes.overview')
+    }
+  }
+
+  @Builder minutesReferencesSection(references: MinutesReference[]) {
+    if (references.length > 0) {
+      Column({ space: Tokens.spaceS }) {
+        Row({ space: Tokens.spaceS }) {
+          SymbolGlyph(Symbols.document)
+            .fontSize('15vp')
+            .fontColor([Colors.link])
+            .accessibilityLevel('no')
+          Text(tr('recording_minutes_references'))
+            .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+            .layoutWeight(1)
+          PersonaStatusPill({ tone: 'neutral', label: String(references.length) })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Column({ space: Tokens.spaceM }) {
+          ForEach(references, (ref: MinutesReference, idx: number) => {
+            if (idx > 0) {
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+            }
+            Row({ space: Tokens.spaceS }) {
+              if (this.listedArtifactByNumber(ref.n)) {
+                Button({ type: ButtonType.Normal }) {
+                  Text('[M' + String(ref.n) + ']')
+                    .fontSize(Tokens.typeSize('label', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.link)
+                }
+                .buttonStyle(ButtonStyleMode.TEXTUAL)
+                .backgroundColor(Color.Transparent)
+                .padding(0)
+                .constraintSize({ minHeight: Tokens.controlCompact })
+                .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                .accessibilityText(tr('recording_artifact_jump').replace('{title}', this.referenceTitle(ref)))
+                .onClick(() => this.jumpToArtifact(ref.n))
+              } else {
+                Text('[M' + String(ref.n) + ']')
+                  .fontSize(Tokens.typeSize('label', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.secondary)
+              }
+
+              Column({ space: Tokens.spaceXxs }) {
+                if (safeArtifactHttpUrl(ref.url)) {
+                  Button({ type: ButtonType.Normal }) {
+                    Row({ space: Tokens.spaceXs }) {
+                      Text(this.referenceTitle(ref))
+                        .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+                        .fontColor(Colors.link)
+                        .layoutWeight(1)
+                      SymbolGlyph($r('sys.symbol.arrow_up_right'))
+                        .fontSize('12vp')
+                        .fontColor([Colors.link])
+                        .accessibilityLevel('no')
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+                  }
+                  .buttonStyle(ButtonStyleMode.TEXTUAL)
+                  .backgroundColor(Color.Transparent)
+                  .padding(0)
+                  .width('100%')
+                  .constraintSize({ minHeight: Tokens.controlCompact })
+                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                  .accessibilityText(this.referenceTitle(ref))
+                  .onClick(() => {
+                    const safe = safeArtifactHttpUrl(ref.url);
+                    if (safe) {
+                      Haptics.tap();
+                      this.openSafeLink(safe);
+                    }
+                  })
+                } else if (this.listedArtifactByNumber(ref.n)) {
+                  Button({ type: ButtonType.Normal }) {
+                    Text(this.referenceTitle(ref))
+                      .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+                      .fontColor(Colors.link)
+                      .width('100%')
+                  }
+                  .buttonStyle(ButtonStyleMode.TEXTUAL)
+                  .backgroundColor(Color.Transparent)
+                  .padding(0)
+                  .width('100%')
+                  .constraintSize({ minHeight: Tokens.controlCompact })
+                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                  .accessibilityText(tr('recording_artifact_jump').replace('{title}', this.referenceTitle(ref)))
+                  .onClick(() => this.jumpToArtifact(ref.n))
+                } else {
+                  Text(this.referenceTitle(ref))
+                    .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+                    .fontColor(Colors.ink)
+                    .width('100%')
+                }
+                if (ref.sharer) {
+                  Text(ref.sharer)
+                    .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                }
+                if (ref.unreadableReason) {
+                  Text(tr('recording_artifact_unreadable').replace('{reason}', ref.unreadableReason))
+                    .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.needs)
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
+            .id('knowledge.minutes.reference.' + String(ref.n))
+          }, (ref: MinutesReference) => String(ref.n) + ':' + (ref.title || '') + ':' + (ref.url || '') + ':' + (ref.sharer || '') + ':' + (ref.unreadableReason || ''))
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding(Tokens.spaceL)
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .id('knowledge.minutes.references')
+    }
+  }
+
+  @Builder recordingArtifactRow(artifact: RecordingArtifact) {
+    Row({ space: Tokens.spaceM }) {
+      if (artifact.hasImage) {
+        if (this.resolvedArtifactThumb(this.activeRecordingId(), artifact)) {
+          Button({ type: ButtonType.Normal }) {
+            Image(this.resolvedArtifactThumb(this.activeRecordingId(), artifact)!)
+              .width(64)
+              .height(64)
+              .objectFit(ImageFit.Cover)
+              .borderRadius(Tokens.radiusControl)
+          }
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .backgroundColor(Colors.control)
+          .borderRadius(Tokens.radiusControl)
+          .padding(0)
+          .constraintSize({ minWidth: 64, minHeight: 64 })
+          .accessibilityText(tr('recording_artifact_open_image').replace('{n}', String(artifact.n)))
+          .onClick(() => {
+            void this.openArtifactImagePreview(this.activeRecordingId(), artifact);
+          })
+          .id('knowledge.recording.artifact.image.' + String(artifact.n))
+        } else {
+          Stack({ alignContent: Alignment.Center }) {
+            if (this.isArtifactThumbFailed(this.activeRecordingId(), artifact)) {
+              SymbolGlyph($r('sys.symbol.picture'))
+                .fontSize('20vp')
+                .fontColor([Colors.secondary])
+                .accessibilityLevel('no')
+            } else {
+              LoadingProgress()
+                .width(20)
+                .height(20)
+                .color(Colors.link)
+            }
+          }
+          .width(64)
+          .height(64)
+          .backgroundColor(Colors.control)
+          .borderRadius(Tokens.radiusControl)
+          .onAppear(() => {
+            void this.ensureArtifactThumb(this.activeRecordingId(), artifact);
+          })
+        }
+      } else {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph(this.artifactKindGlyph(artifact.kind))
+            .fontSize('18vp')
+            .fontColor([Colors.link])
+            .accessibilityLevel('no')
+        }
+        .width(40)
+        .height(40)
+        .backgroundColor(Colors.control)
+        .borderRadius(Tokens.radiusControl)
+        .flexShrink(0)
+      }
+
+      Column({ space: Tokens.spaceXs }) {
+        if (safeArtifactHttpUrl(artifact.url)) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.spaceXs }) {
+              Text(this.artifactTitle(artifact))
+                .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.environment.fontScale, this.listCompact()))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .layoutWeight(1)
+              SymbolGlyph($r('sys.symbol.arrow_up_right'))
+                .fontSize('13vp')
+                .fontColor([Colors.link])
+                .accessibilityLevel('no')
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.controlCompact })
+          .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+          .accessibilityText(this.artifactTitle(artifact))
+          .onClick(() => {
+            const safe = safeArtifactHttpUrl(artifact.url);
+            if (safe) {
+              Haptics.tap();
+              this.openSafeLink(safe);
+            }
+          })
+          .id('knowledge.recording.artifact.link.' + String(artifact.n))
+        } else {
+          Text(this.artifactTitle(artifact))
+            .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.environment.fontScale, this.listCompact()))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .width('100%')
+        }
+
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          alignContent: FlexAlign.Center,
+          space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+        }) {
+          Text(formatOffsetClock(artifact.at))
+            .fontSize(Tokens.typeSize('label', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary)
+          if (artifact.sharer) {
+            Text(artifact.sharer)
+              .fontSize(Tokens.typeSize('label', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+          }
+          PersonaStatusPill({ tone: 'neutral', label: tr(recordingArtifactSourceKey(artifact.source)) })
+          if (artifact.cited) {
+            PersonaStatusPill({
+              tone: 'ai',
+              label: tr('recording_artifact_cited'),
+              identity: 'knowledge.recording.artifact.cited.' + String(artifact.n)
+            })
+          }
+        }
+        .width('100%')
+
+        if (artifact.caption) {
+          Text(artifact.caption)
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+            .fontColor(Colors.ink)
+            .copyOption(CopyOptions.LocalDevice)
+            .width('100%')
+        }
+        if (artifact.note) {
+          Row({ space: Tokens.spaceXs }) {
+            PhoneOutlineIcon({ name: 'sparkles', iconScale: 0.9, color: Colors.ai })
+            Text(artifact.note)
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+              .fontColor(Colors.secondary)
+              .copyOption(CopyOptions.LocalDevice)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+        }
+        if (!artifact.content && !artifact.hasImage && artifact.unreadableReason) {
+          Row({ space: Tokens.spaceXs }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+              .fontSize('13vp')
+              .fontColor([Colors.needs])
+              .accessibilityLevel('no')
+            Text(tr('recording_artifact_unreadable').replace('{reason}', artifact.unreadableReason))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.listCompact()))
+              .fontColor(Colors.needs)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+          .id('knowledge.recording.artifact.unreadable.' + String(artifact.n))
+        }
+        if (artifact.content) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.spaceXs }) {
+              Text(tr('recording_artifact_excerpt'))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+              SymbolGlyph(this.expandedArtifactExcerpts.includes(artifact.n) ? Symbols.up : Symbols.down)
+                .fontSize('12vp')
+                .fontColor([Colors.link])
+                .accessibilityLevel('no')
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .constraintSize({ minHeight: Tokens.controlCompact })
+          .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+          .accessibilityText(tr('recording_artifact_excerpt'))
+          .accessibilityDescription(tr(this.expandedArtifactExcerpts.includes(artifact.n) ? 'control_expanded' : 'control_collapsed'))
+          .onClick(() => this.toggleArtifactExcerpt(artifact.n))
+          .id('knowledge.recording.artifact.excerpt.toggle.' + String(artifact.n))
+
+          if (this.expandedArtifactExcerpts.includes(artifact.n)) {
+            Text(artifact.content)
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+              .fontColor(Colors.ink)
+              .copyOption(CopyOptions.LocalDevice)
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusControl)
+              .id('knowledge.recording.artifact.excerpt.' + String(artifact.n))
+          }
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding(Tokens.spaceL)
+    .alignItems(VerticalAlign.Top)
+    .backgroundColor(this.litArtifact === artifact.n ? Colors.accentWell : Color.Transparent)
+    .animation(Motion.state(this.environment.reduceMotion))
+    .id('knowledge.recording.artifact.' + String(artifact.n))
+  }
+
+  @Builder recordingArtifactsSection() {
+    if (this.activeRecordingArtifacts().length > 0) {
+      Column({ space: Tokens.spaceS }) {
+        PersonaSectionLabel({
+          text: tr('recording_artifacts_title'),
+          trailing: String(this.activeRecordingArtifacts().length)
+        })
+        Column({ space: 0 }) {
+          ForEach(
+            this.activeRecordingArtifacts(),
+            (artifact: RecordingArtifact, idx: number) => {
+              if (idx > 0) {
+                Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+              }
+              this.recordingArtifactRow(artifact)
+            },
+            (artifact: RecordingArtifact) => this.artifactRowKey(artifact)
+          )
+        }
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
+        .clip(true)
+
+        if (this.activeRecordingMeta()?.isTrimmed) {
+          Text(tr('recording_artifacts_trimmed'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.listCompact()))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+        }
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .id('knowledge.recording.artifacts')
+    }
+  }
+
   @Builder recordingSection(detail: Binding<Record<string, Object>>) {
     Column({ space: Tokens.spaceM }) {
       if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
@@ -2056,19 +3753,28 @@ export struct KnowledgeWorkspacePage {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
-          Column() {
-            MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+        if (this.minutesParsed(detail.value).overview) {
+          this.minutesOverviewCard(this.minutesParsed(detail.value))
+          this.minutesDebatesSection(detail.value)
+        } else if (this.hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
+          this.minutesStructuredItemList(tr('recording_minutes_points'), this.minutesParsed(detail.value).points, this.minutesParsed(detail.value), 'points')
+          this.minutesStructuredItemList(tr('recording_minutes_decisions'), this.minutesParsed(detail.value).decisions, this.minutesParsed(detail.value), 'decisions')
+          this.minutesDebatesSection(detail.value)
+        } else {
+          if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
+            Column() {
+              MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(Tokens.spaceL)
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
           }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-          .padding(Tokens.spaceL)
-          .backgroundColor(Colors.surface)
-          .borderRadius(PhoneStyle.cardRadius)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
-          .shadow(PhoneStyle.cardElevation(this.environment.dark))
+          this.minutesDebatesSection(detail.value)
         }
-        this.minutesDebatesSection(detail.value)
         if (Wire.rows(Wire.object(detail.value, 'minutes'), 'actions').length > 0) {
           Column({ space: Tokens.spaceS }) {
             PersonaSectionLabel({
@@ -2077,14 +3783,22 @@ export struct KnowledgeWorkspacePage {
             })
             Column({ space: Tokens.spaceS }) {
               ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {
-                Row({ space: Tokens.gap }) {
-                  Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
-                  Text(Wire.text(action, 'what')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
-                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-                    .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
-                    .layoutWeight(1)
-                }.width('100%').id('knowledge.minutes.action.' + Wire.text(action, 'id'))
-              }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what'))
+                Column({ space: Tokens.spaceXs }) {
+                  Row({ space: Tokens.gap }) {
+                    Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
+                    Text(Wire.text(action, 'what') || Wire.text(action, 'text')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+                      .layoutWeight(1)
+                  }.width('100%')
+                  if (parsePositiveArtifactRef(action)) {
+                    this.minutesArtifactBadge(parsePositiveArtifactRef(action)!, this.minutesRefByNumber(this.minutesParsed(detail.value), parsePositiveArtifactRef(action)!))
+                  }
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+                .id('knowledge.minutes.action.' + Wire.text(action, 'id'))
+              }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what') + ':' + Wire.text(action, 'text') + ':' + String(parsePositiveArtifactRef(action) || 0))
               if (this.selectedActions.length) {
                 Button({ type: ButtonType.Capsule }) {
                   Row({ space: Tokens.spaceXs }) {
@@ -2121,6 +3835,10 @@ export struct KnowledgeWorkspacePage {
           .width('100%')
           .alignItems(HorizontalAlign.Start)
         }
+        if (this.minutesParsed(detail.value).open.length > 0) {
+          this.minutesStructuredItemList(tr('recording_minutes_open'), this.minutesParsed(detail.value).open, this.minutesParsed(detail.value), 'open')
+        }
+        this.minutesReferencesSection(this.minutesParsed(detail.value).references)
       } else if (this.minutesWaitLine(detail.value).line !== 'none') {
         PersonaSectionLabel({ text: tr('knowledge_minutes') })
         Row({ space: Tokens.gap }) {
@@ -2158,6 +3876,9 @@ export struct KnowledgeWorkspacePage {
       .enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown')
       .onClick(() => this.workspace.makeMinutes())
       .id('knowledge.minutes.make')
+      if (this.phoneRecordingDetail) {
+        this.recordingArtifactsSection()
+      }
       if (this.transcriptView(detail.value).rows.length > 0 || this.transcriptView(detail.value).trimmedAt || Wire.rows(detail.value, 'segments').length) {
         Column({ space: Tokens.spaceS }) {
           Row({ space: Tokens.spaceS }) {

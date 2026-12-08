@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import type { LauncherModels } from "./launcher-models";
-import { currentModelRow, defaultRunsName, forgetModel, modelLabel, modelList, pillView, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, forgetModel, mainDefault, modelLabel, modelList, pillView, readAssistantLaunchers, readMainDefault, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
 import { pickPlan, sessionPanel, speedStep } from "./session-panel";
 import type { Launcher, Session } from "./types";
 
@@ -208,6 +208,11 @@ describe("what a pick sends", () => {
       efforts: ["low", "medium", "high"],
     });
     expect(sessionModelHost(agyTerm)).toBeUndefined();
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "agy" }))).toBe("agy");
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "agy-work" }))).toBe("agy");
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "agy-remote" }))).toBe("agy");
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "orca", host: "orca" }))).toBeUndefined();
+    expect(sessionModelHost(session({ agent: "antigravity-desktop", source_kind: "runtime", source_instance_id: "antigravity-desktop" }))).toBeUndefined();
     expect(sessionSwitches(agyTerm)).toEqual({ model: true, effort: true });
     expect(pickPlan(agyTerm, { provider: "agy", model: "future-high" }, () => list)).toEqual([{ model: "future-high" }]);
     expect(pickPlan(agyTerm, { provider: "agy", model: "future-high", effort: "low" }, () => list)).toEqual([{ model: "future-high" }, { effort: "low" }]);
@@ -333,7 +338,8 @@ describe("what the pill says", () => {
 
 // ── the lists kept for the page's life ──
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+// One macrotask, not a fixed number of microtasks: api() resolves through a few promise steps of its own (#23003).
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe("reading the lists", () => {
   let waiting: { url: string; answer: (r: Response) => void }[];
@@ -353,6 +359,82 @@ describe("reading the lists", () => {
     waiting.splice(at, 1)[0].answer(r);
     await flush();
   };
+
+  describe("reading the main chat's default", () => {
+    const assistantRequest = /\/launchers\?purpose=assistant$/;
+    const mainRequest = "/launchers?purpose=assistant.main";
+    const purposes = () => calls.map(({ url }) => new URL(url, location.href).searchParams.get("purpose"));
+    const main = { provider: "claude", model: "opus" };
+
+    it("shares the assistant launcher request when it includes the main default", async () => {
+      const mid = "m-main-merged";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await flush();
+      expect(purposes()).toEqual(["assistant"]);
+      await answer(assistantRequest, json({ launchers, main_default: main }));
+      await Promise.all(reads);
+      expect(purposes()).toEqual(["assistant"]);
+      expect(mainDefault(mid)).toEqual(main);
+    });
+
+    it("reads the main purpose after an older manager omits the field", async () => {
+      const mid = "m-main-legacy";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await flush();
+      expect(purposes()).toEqual(["assistant"]);
+      await answer(assistantRequest, json({ launchers }));
+      expect(purposes()).toEqual(["assistant", "assistant.main"]);
+      await answer(mainRequest, json({ default: main }));
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toEqual(main);
+    });
+
+    it("treats an explicit null main default as a complete answer", async () => {
+      const mid = "m-main-null";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await answer(assistantRequest, json({ launchers, default: main, main_default: null }));
+      expect(purposes()).toEqual(["assistant"]);
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toBeUndefined();
+    });
+
+    it("refreshes the main default with one launcher request when the panel asks for it first", async () => {
+      const mid = "m-main-refresh";
+      const initial = readAssistantLaunchers(mid);
+      await answer(assistantRequest, json({ launchers, main_default: main }));
+      await initial;
+      expect(mainDefault(mid)).toEqual(main);
+
+      const reads = [readMainDefault(mid, { again: true }), readAssistantLaunchers(mid, { again: true })];
+      const updated = { ...main, model: "sonnet" };
+      await answer(assistantRequest, json({ launchers, main_default: updated }));
+      expect(purposes()).toEqual(["assistant", "assistant"]);
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toEqual(updated);
+    });
+
+    it("falls back to the main purpose after a failed launcher read", async () => {
+      const mid = "m-main-failed";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await flush();
+      expect(purposes()).toEqual(["assistant"]);
+      await answer(assistantRequest, json({ error: "offline" }, 500));
+      expect(purposes()).toEqual(["assistant", "assistant.main"]);
+      await answer(mainRequest, json({ default: main }));
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toEqual(main);
+    });
+
+    it("reads the main purpose directly without a pending or merged launcher read", async () => {
+      const mid = "m-main-only";
+      const read = readMainDefault(mid);
+      await flush();
+      expect(purposes()).toEqual(["assistant.main"]);
+      await answer(mainRequest, json({ default: main }));
+      await read;
+      expect(mainDefault(mid)).toEqual(main);
+    });
+  });
 
   it("reads once, then shows the last list at once and reads it again behind it", async () => {
     void readModels("m-once", "gateway");

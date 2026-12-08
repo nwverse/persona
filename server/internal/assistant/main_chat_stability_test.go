@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,30 +28,6 @@ func (m *durableLogicalMemStore) Setting(ctx context.Context, key string, dst an
 }
 func (m *durableLogicalMemStore) PutSetting(ctx context.Context, key string, v any) error {
 	return m.memHistoryStore.PutSetting(ctx, key, v)
-}
-
-type switchGateMemStore struct {
-	Store
-	logicalSwitchStore
-	conv *db.LogicalConversation
-}
-
-var _ logicalSwitchStore = (*switchGateMemStore)(nil)
-
-func (m *switchGateMemStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if m.conv != nil && m.conv.MachineID == machine && m.conv.SessionID == session {
-		return m.conv, nil
-	}
-	return nil, nil
-}
-func (m *switchGateMemStore) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
-	if m.conv != nil {
-		return []db.LogicalConversation{*m.conv}, nil
-	}
-	return nil, nil
-}
-func (m *switchGateMemStore) ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error) {
-	return nil, nil
 }
 
 type errObserveLogicalStore struct {
@@ -278,27 +257,27 @@ func TestBeginLogicalSwitchRefusesUnhealthyTargetLauncher(t *testing.T) {
 	})
 
 	now := time.Now().UTC()
-	s.health.mu.Lock()
-	s.health.loaded = true
-	s.health.recs = map[string]*LauncherHealth{
-		healthKey("server", "broken-codex"): {
+	s.models().HealthState().Mu.Lock()
+	s.models().HealthState().Loaded = true
+	s.models().HealthState().Recs = map[string]*models.LauncherHealth{
+		models.HealthKey("server", "broken-codex"): {
 			Machine:   "server",
 			Launcher:  "broken-codex",
 			Agent:     "codex",
-			State:     healthFailing,
+			State:     models.HealthFailing,
 			Error:     "upstream 503 service unavailable",
 			CheckedAt: now,
 			Fails:     2,
 		},
-		healthKey("server", "healthy-claude"): {
+		models.HealthKey("server", "healthy-claude"): {
 			Machine:   "server",
 			Launcher:  "healthy-claude",
 			Agent:     "claude",
-			State:     healthOK,
+			State:     models.HealthOK,
 			CheckedAt: now,
 		},
 	}
-	s.health.mu.Unlock()
+	s.models().HealthState().Mu.Unlock()
 
 	_, err := s.beginLogicalSwitch(t.Context(), "server", "switch-chat", logicalSwitchRequest{
 		MachineID:     "server",

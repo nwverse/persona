@@ -229,7 +229,7 @@ describe("server-backed runtime search in the palette", () => {
 
   it("loads page aliases with search intent and keeps them separate from Agent results", async () => {
     await search("cpu");
-    expect(options().some((option) => option.textContent?.includes("机器"))).toBe(true);
+    expect(options().some((option) => option.textContent?.includes("资源"))).toBe(true);
     await search("todo");
     expect(options().some((option) => option.textContent?.includes("待办"))).toBe(true);
   });

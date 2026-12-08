@@ -4,11 +4,13 @@ import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setPairedToken } from "../../lib/api";
+import { clearConversationDeletions, rememberConversationDeleted } from "../../lib/conversation-deleted";
 import { applyAssistantDictationConfig } from "../../lib/dictation-config";
 import { loadPages } from "../../lib/lazy-page";
 import { addQuote, getQuotes, parseQuotes, sendDraft, setQuotes, splitQuotes, storedQuotes } from "../../lib/drafts";
 import { toast } from "../../ui/atoms";
 import { Composer, type Outgoing } from "./Composer";
+import { CollapsibleComposer } from "./CollapsibleComposer";
 import { onPermissionPicker } from "../../lib/permissions-command";
 import { t } from "../../i18n";
 import { setPublishedImageLimits } from "../../lib/image-limits";
@@ -74,6 +76,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   setPairedToken("");
+  clearConversationDeletions();
   host.remove();
 });
 
@@ -94,6 +97,21 @@ const pickFile = (file: File) =>
   });
 
 const trayImages = () => host.querySelectorAll("img").length;
+
+it("puts the queue on a matching surface above the input without an inset or overlap", () => {
+  act(() => root.render(
+    <CollapsibleComposer draftKey="queue-frame" isEmptyWelcome={false} top={<span>Queued messages</span>}>
+      {({ top }) => <Composer draftKey="queue-frame" placeholder="" top={top} />}
+    </CollapsibleComposer>,
+  ));
+  const queue = host.querySelector<HTMLElement>("[data-composer-top]")!;
+  const surface = host.querySelector('[data-composer-surface="true"]');
+  expect(queue.nextElementSibling).toBe(surface);
+  expect(queue.style.marginInline).toBe("");
+  expect(queue.classList.contains("mb-2")).toBe(true);
+  expect(queue.classList.contains("rounded-card")).toBe(true);
+  expect(surface?.classList.contains("rounded-card")).toBe(true);
+});
 
 describe("inline selection comment images", () => {
   const key = "selection-comment";
@@ -514,25 +532,61 @@ describe("Composer image object URLs", () => {
     expect(trayImages()).toBe(1);
   });
 
-  it("are freed for a picked file whose read finishes after the switch", async () => {
+  it("are kept under their original conversation when a picked read finishes after switching chats", async () => {
     render("a");
     await pickFile(new File(["png"], "b.png", { type: "image/png" }));
     await until(() => expect(reads).toHaveLength(1));
     render("b");
     await settle(0);
     expect(create).toHaveBeenCalledTimes(1);
-    expect(revoke).toHaveBeenCalledWith("blob:test/1");
+    expect(revoke).not.toHaveBeenCalled();
     expect(trayImages()).toBe(0);
+    render("a");
+    expect(trayImages()).toBe(1);
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
   });
 
-  it("are freed for a picked file whose read finishes after the box unmounted", async () => {
+  it("are kept under their original conversation when a picked read finishes after unmount", async () => {
     render("a");
     await pickFile(new File(["png"], "b.png", { type: "image/png" }));
     await until(() => expect(reads).toHaveLength(1));
     act(() => root.unmount());
     await settle(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(revoke).not.toHaveBeenCalled();
+    root = createRoot(host);
+    render("a");
+    expect(trayImages()).toBe(1);
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+  });
+
+  it("are freed for an in-flight picked read when the conversation is deleted before it settles", async () => {
+    render("m1/s1");
+    await pickFile(new File(["png"], "b.png", { type: "image/png" }));
+    await until(() => expect(reads).toHaveLength(1));
+    act(() => root.unmount());
+    rememberConversationDeleted("m1", "s1");
+    await settle(0);
+    expect(create).toHaveBeenCalledTimes(1);
     expect(revoke).toHaveBeenCalledWith("blob:test/1");
     root = createRoot(host);
+    render("m1/s1");
+    expect(trayImages()).toBe(0);
+  });
+
+  it("are freed for an in-flight picked read when credentials change before it settles", async () => {
+    setPairedToken("tok-a");
+    render("a");
+    await pickFile(new File(["png"], "b.png", { type: "image/png" }));
+    await until(() => expect(reads).toHaveLength(1));
+    act(() => root.unmount());
+    setPairedToken("tok-b");
+    await settle(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(revoke).toHaveBeenCalledWith("blob:test/1");
+    root = createRoot(host);
+    render("a");
+    expect(trayImages()).toBe(0);
   });
 });
 
@@ -577,6 +631,45 @@ describe("Composer files", () => {
     expect(strip()?.firstElementChild).toBe(tiles()[0]);
     forget();
     expect(strip()).toBeNull();
+  });
+
+  it("stages comments with pictures and files and gives a message quote its own row", async () => {
+    const draftKey = "a";
+    const strip = () => host.querySelector("[data-composer-attachments]")!;
+    const comments = () => host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
+    const comment = { id: "note", text: "Selected words", comment: { body: "Add this detail" } };
+    renderOn(draftKey);
+    try {
+      act(() => setQuotes(draftKey, [comment]));
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      await until(() => expect(comments()).not.toBeNull());
+
+      const quoteSlot = comments().closest("[data-quotes]")?.parentElement;
+      expect(quoteSlot?.parentElement).toBe(strip());
+      expect(quoteSlot?.classList.contains("w-full")).toBe(false);
+      expect(strip().classList.contains("flex-wrap")).toBe(true);
+      expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
+      expect(tiles()[0].parentElement).toBe(strip());
+
+      act(() => comments().click());
+      expect(comments().getAttribute("aria-expanded")).toBe("true");
+      act(() => void addQuote(draftKey, { text: "A message quote that needs its own row" }));
+      expect(quoteSlot?.classList.contains("w-full")).toBe(true);
+      expect(comments().getAttribute("aria-expanded")).toBe("true");
+      act(() => strip().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-quote.remove")}"]`)!.click());
+      expect(quoteSlot?.classList.contains("w-full")).toBe(false);
+      expect(document.activeElement).toBe(box());
+      expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
+
+      act(() => strip().querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-attachmenttray.remove", { name: "a.png" })}"]`)!.click());
+      forget();
+      expect(host.querySelector("[data-composer-attachments]")).toBeNull();
+      expect(comments().closest("[data-quotes]")).not.toBeNull();
+    } finally {
+      act(() => setQuotes(draftKey, []));
+    }
   });
 
   it("puts nothing in the words and sends the file as a tag after them", async () => {
@@ -777,6 +870,34 @@ describe("Composer suggestion", () => {
     act(() => pill()!.querySelector("button")!.click());
     expect(host.querySelector("textarea")!.value).toBe("push to main");
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("is not offered while a card waits, and sending still goes at once (#23226)", async () => {
+    const onSend = vi.fn(async () => true);
+    const render = (hidden: boolean) =>
+      act(() => root.render(<Composer draftKey="s" placeholder="" suggestion="跑一下测试" suggestionHidden={hidden} onSend={onSend} />));
+    render(true);
+    expect(pill()).toBeNull();
+    const box = host.querySelector("textarea")!;
+    act(() => void box.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })));
+    expect(box.value).toBe(""); // Tab does not fill in a suggestion that is not shown
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, "也改一下文档");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
+    expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "也改一下文档" }));
+    render(false); // the card is answered: the suggestion is spent by that message until the agent has worked
+    expect(pill()).toBeNull();
+  });
+
+  it("comes back once the card is answered", () => {
+    const render = (hidden: boolean) =>
+      act(() => root.render(<Composer draftKey="s" placeholder="" suggestion="跑一下测试" suggestionHidden={hidden} onSend={async () => true} />));
+    render(true);
+    expect(pill()).toBeNull();
+    render(false);
+    expect(pill()).not.toBeNull();
   });
 
   it("is not there while the agent works or something is in the box", () => {
@@ -1296,10 +1417,15 @@ describe("Composer suggestion chunk", () => {
 });
 
 async function waitForDictation(ready: () => boolean) {
-  for (let attempt = 0; attempt < 100 && !ready(); attempt++) {
+  // A fixed count of macrotask flushes has no wall-clock budget: on a loaded CI
+  // runner the dictation start chain can need more than 100 queued setTimeout(0)
+  // flushes, which made the dictation cases fail with "expected false to be true"
+  // at this helper across several full chains (issue #22227). Poll inside act and
+  // bound the wait by real time instead.
+  await vi.waitFor(async () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-  }
-  expect(ready()).toBe(true);
+    expect(ready()).toBe(true);
+  }, { timeout: 10_000, interval: 50 });
 }
 
 it("reveals the microphone when hub dictation becomes ready without browser speech", () => {
@@ -1346,7 +1472,7 @@ it("keeps dictation in the draft until the edited text is sent", async () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
     expect(send.mock.calls[0]).toEqual([expect.objectContaining({ text: "Edited words" })]);
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("streams at the selection and Escape restores the original draft", async () => {
   let recognition!: MockRecognition;
@@ -1376,7 +1502,7 @@ it("streams at the selection and Escape restores the original draft", async () =
     expect([input.selectionStart, input.selectionEnd]).toEqual([6, 11]);
     expect(vi.mocked(toast).mock.calls.length).toBe(calls);
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("keeps recognized words in the original draft when the conversation changes", async () => {
   let recognition!: MockRecognition;
@@ -1398,7 +1524,7 @@ it("keeps recognized words in the original draft when the conversation changes",
     render("dictate-before-switch");
     expect(host.querySelector("textarea")!.value).toBe("kept words");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("appends to an unfocused draft and shows a working cancel icon", async () => {
   let recognition!: MockRecognition;
@@ -1427,7 +1553,7 @@ it("appends to an unfocused draft and shows a working cancel icon", async () => 
     expect(input.value).toBe("existing");
     expect(vi.mocked(toast).mock.calls.length).toBe(calls);
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it.each([
   ["not-allowed", "permission"],
@@ -1452,7 +1578,7 @@ it.each([
     });
     expect(toast).toHaveBeenLastCalledWith(t(`chat-dictation.${key}`), "error");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("shows the browser speech-service message for a network error", async () => {
   let recognition!: MockRecognition;
@@ -1471,7 +1597,7 @@ it("shows the browser speech-service message for a network error", async () => {
     await act(async () => { recognition.onerror({ error: "network" }); await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(toast).toHaveBeenLastCalledWith(t("chat-dictation.network"), "error");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("inserts at a focused caret inside the draft", async () => {
   let recognition!: MockRecognition;
@@ -1494,7 +1620,7 @@ it("inserts at a focused caret inside the draft", async () => {
     act(() => recognition.onresult({ results: [{ 0: { transcript: "there" }, isFinal: false }] }));
     expect(input.value).toBe("hello there world");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 describe("Backspace in an empty box takes the last comment off (2026-12-02)", () => {
   const key = "backspace-comments";
