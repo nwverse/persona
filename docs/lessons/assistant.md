@@ -1467,6 +1467,12 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
 - Package-level promise patterns use `lazyre.New`, including later additions: eager `regexp.MustCompile` also runs
   in short-lived hook commands. Run the lazyre package guard alongside promise semantics when adding a pattern.
 
+- A promise reminder must not treat every mutation of an existing to-do as recording the new promise. Changing a due
+  date or title can concern unrelated work; only a non-empty `remind` among `todo_update` fields is explicit future
+  follow-up. Replay a missed live turn with its full tool sequence: action suppression runs before matching, and an
+  unrelated successful update can hide a matcher gap entirely. Match colloquial delayed checks after Markdown or a
+  short prefix, while retaining attribution, question, conditional and negation tests.
+
 ## Worker follow-up after owner verification
 
 Owner verification freezes acceptance, not new supervisor instructions. Use the persisted assignment ledger to identify fresh work, preserve the existing owner check, and keep its stopped-worker wake separate from routine reminders. A transport receipt must only acknowledge a worker report after durable admission; retry the same report identity across reconnects. The node-local transport spool is not authoritative task state and must be excluded from Hub rollback.

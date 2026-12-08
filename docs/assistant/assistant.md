@@ -321,9 +321,12 @@ The default-on `assistant.promise_check` setting (through `persona_settings`, wi
 checks settled main and direction-lead replies for narrow explicit first-person follow-up promises in English and Chinese.
 Chinese deferred promises also cover daytime, tomorrow-morning and later prefixes followed by an explicit owner update
 (send/tell you) or a concrete later arrangement. Quoted titles may describe the work; quoted user statements remain excluded.
-Promises to review tomorrow or at a stated time today are also recognized; open-ended result updates are not.
-A successful to-do create/update, task plan/dispatch, follow-up schedule or question card in that same turn suppresses it.
-A successful `task_review` with verdict `parked` and a non-empty `until` also counts as a recorded follow-up; undated or failed parking does not.
+Promises to review at a stated time today, tomorrow or in casual later phrasing are also recognized, including after
+Markdown/list or short narration prefixes; open-ended result updates are not. A successful to-do create, task plan/dispatch,
+follow-up/routine schedule or question card in that same turn suppresses it. A `todo_update` counts only when it carries a
+non-empty `remind`: changing only another to-do's due date, title, notes or priority does not record the new promise.
+A successful `task_review` with verdict `needs_user`, or `parked` with a non-empty `until`, also counts as a recorded
+decision/follow-up; undated or failed parking does not. Plain `agent_send` without a task does not count.
 Otherwise it queues an advisory asking the assistant to record the work or explicitly decline follow-up; it does not block
 or rewrite the original reply and grants no scheduling or execution permission. Quoted examples, code, questions and
 conditional offers are excluded. Per-conversation promise fingerprints in Postgres suppress repeats across turns,

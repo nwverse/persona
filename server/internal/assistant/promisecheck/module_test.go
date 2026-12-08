@@ -2,6 +2,7 @@ package promisecheck
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -117,6 +118,57 @@ func TestPromiseCheckSettledLifecycle(t *testing.T) {
 				t.Fatalf("duplicate across turns: %d", got)
 			}
 		})
+	}
+}
+
+func TestPromiseCheckLive1406Regression(t *testing.T) {
+	// Exact observed reply text, with only the public PR link reduced to its number; addresses stay out of fixtures.
+	reply := "「主对话里只口头答应、没建待办时自动提醒」（#22510）已经部署到本机，但还没在正在运行的 Persona 里实际试过。我就在这条回复里试一次：\n\n" +
+		"**测试用的一句口头承诺：等会儿我会再回来看一下这个提醒有没有出来。**\n\n" +
+		"这句我故意没建待办，也没安排提醒自己回来看。如果这项改动在起作用，这一轮结束后对话里会多出一条提醒，指出我答应了却没落实。\n\n" +
+		"- **已经测过的**：负责的 Agent 用本机部署的这版代码，在隔离的测试环境里过了四种情况：只口头答应会提醒一次；答应了并建了待办不会提醒；同一句话重复也只提醒一次；关掉开关就不提醒。\n" +
+		"- **还没测的**：在你真正用的 Persona 里，提醒能不能送到对话里。\n" +
+		"- **结果谁来核对**：负责的 Agent 会在 3 分钟后只读检查这一轮结束后有没有出现提醒，再看同一句承诺会不会被重复提醒。它不会往任何对话里发消息。\n\n" +
+		"这个任务原定的完成时间已经过了两天多，我先把它推到今天 17:00。#22510 还是草稿，测完我再问你要不要转 Ready。"
+	if got := untrackedPromises(reply); len(got) == 0 {
+		t.Fatal("the observed 14:06 reply did not match")
+	}
+	type call struct{ id, name, input string }
+	calls := []call{
+		{"agent-read-1406", "mcp__persona__agent_read", `{"machine":"box","session":"worker","turns":1}`},
+		{"tool-search-1406", "mcp__persona__persona_tools_search", `{"names":["todo_update"]}`},
+		{"todo-update-1406", "mcp__persona__todo_update", `{"id":"todo-other","due":"2026-12-08T17:00:00+08:00"}`},
+		{"bash-1406", "Bash", `{"command":"read-only deployment log check"}`},
+		{"agent-send-1406", "mcp__persona__agent_send", `{"machine":"box","session":"worker","text":"read-only check"}`},
+	}
+	var items []proto.Item
+	for _, c := range calls {
+		items = append(items,
+			proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolName: c.name, ToolUseID: c.id, ToolInput: json.RawMessage(c.input)},
+			proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: c.id},
+		)
+	}
+	items = append(items, proto.Item{Role: "assistant", Kind: proto.KindText, Text: reply})
+	if promiseActionInTurn(items) {
+		t.Fatal("due-only todo_update and taskless agent_send suppressed the observed turn")
+	}
+	m, _, host := testModule(t, reply, items, true)
+	m.Check(context.Background(), "box", "main")
+	if got := host.count(); got != 1 {
+		t.Fatalf("observed turn queued %d reminders, want 1", got)
+	}
+
+	// The same promise with a real reminder update is recorded work and stays silent.
+	withRemind := append([]proto.Item(nil), items...)
+	for i := range withRemind {
+		if withRemind[i].ToolUseID == "todo-update-1406" && withRemind[i].Kind == proto.KindToolUse {
+			withRemind[i].ToolInput = json.RawMessage(`{"id":"todo-other","remind":"2026-12-08T17:00:00+08:00"}`)
+		}
+	}
+	m2, _, host2 := testModule(t, reply, withRemind, true)
+	m2.Check(context.Background(), "box", "main")
+	if got := host2.count(); got != 0 {
+		t.Fatalf("reminder update queued %d, want 0", got)
 	}
 }
 

@@ -14,14 +14,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Narrow authored follow-up only: questions, examples and conditional offers are not promises.
-var promisePattern = lazyre.New(`(?i)^(?:我会(?:跟进|继续跟进|盯|安排|处理)|我来(?:跟进|盯|安排|处理)|下一步我(?:去|会)|之后我会|i(?: will|'ll|’ll) (?:follow up|keep (?:watching|tracking)|monitor|take care of|schedule|create a (?:task|to-do)|implement)\b)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+// Matching may follow Markdown/list/narration text, but still names a concrete follow-up action.
+var promisePattern = lazyre.New(`(?i)(?:我会(?:继续)?(?:跟进|盯|安排|处理|(?:再)?(?:回来)?(?:看(?:一下|看)?|查看|检查|确认))|我来(?:跟进|盯|安排|处理|看一下|查看|复查|检查|确认)|下一步我(?:去|会)|之后我会|i(?: will|'ll|’ll) (?:follow up|keep (?:watching|tracking)|monitor|take care of|schedule|create a (?:task|to-do)|implement|check|review)\b)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+
+var casualPromisePattern = lazyre.New(`(?:等会儿|稍后|回头|晚点|一会儿|待会|过会儿)[，, ]*我(?:会|再)(?:再)?(?:回来)?(?:再)?(?:看(?:一下|看)?|复查|查(?:一下|一次)?|检查|确认|跟进)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+
+// “我15点再看一下” and “15点我再看一下”; a day may precede the clock.
+var clockReviewPromisePattern = lazyre.New(`(?:我(?:会|再)?(?:今天|明天|今晚|后天)?(?:在)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?(?:左右)?[，, ]*再?|[0-9零一二三四五六七八九十两]{1,3}点(?:半)?(?:左右)?[，, ]*我(?:会|再))(?:看(?:一下|看)?|复查|查一次|检查|确认)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+
+var reportedSpeechPattern = lazyre.New(`^[\s*#\-•]*(?:[0-9]+[.、][\s]*)?(?:用户|对方|别人|他人|他|她|他们|她们|原话|引用|示例|例子)[^。！？!?\n]{0,24}?(?:[：:]|说|表示|提到|问)`) // i18n-ignore: attribution markers in source prose
 
 // Time-prefixed owner updates and concrete later arrangements also commit to future work.
-var deferredPromisePattern = lazyre.New(`^(?:白天|明早|之后)[，, ]*(?:(?:我把|我来)[^。！？.!?\n]{0,120}(?:发给你|告诉你)[^。！？.!?\n]*|(?:我)?再安排[^。！？.!?\n]{1,120})`) // i18n-ignore: matching source prose
+var deferredPromisePattern = lazyre.New(`(?:白天|明早|之后)[，, ]*(?:(?:我把|我来)[^。！？.!?\n]{0,120}(?:发给你|告诉你)[^。！？.!?\n]*|(?:我)?再安排[^。！？.!?\n]{1,120})`) // i18n-ignore: matching source prose
 
-// A specific day/deadline plus a review verb is narrower than an open-ended promise to report results.
-var timedReviewPromisePattern = lazyre.New(`^(?:最晚)?(?:明天(?:早上|上午|中午|下午|晚上)?(?:[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)?|今天(?:早上|上午|中午|下午|晚上)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)[，, ]*我(?:会|再)(?:复查|查一次|看一下)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+// A specific day/deadline plus a review verb. Today still needs a clock time.
+var timedReviewPromisePattern = lazyre.New(`(?:最晚)?(?:明天(?:早上|上午|中午|下午|晚上)?(?:[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)?|今天(?:早上|上午|中午|下午|晚上)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)[，, ]*我(?:会|再)(?:复查|查一次|看一下)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+
+var conditionalPromisePattern = lazyre.New(`(?i)如果|假如|要是|倘若|万一|只要|除非|前提|若|\b(?:if|unless|provided)\b`) // i18n-ignore: conditional source prose
 
 func untrackedPromises(reply string) []string {
 	var found []string
@@ -36,31 +45,36 @@ func untrackedPromises(reply string) []string {
 			continue
 		}
 		line = promiseUnquoted(line)
+		if reportedSpeechPattern.MatchString(line) {
+			continue
+		}
 		for _, sentence := range strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune("。！!", r) }) { // i18n-ignore: sentence punctuation in source prose
 			sentence = strings.TrimSpace(sentence)
 			lower := strings.ToLower(sentence)
-			conditional := false
-			for _, word := range []string{"如果", "前提", "若", " if ", " unless ", " provided "} { // i18n-ignore: conditional source prose
-				conditional = conditional || strings.Contains(lower, word)
-			}
-			if conditional {
-				continue
-			}
-			if strings.ContainsAny(sentence, "?？") { // i18n-ignore: question punctuation in source prose
+			if conditionalPromisePattern.MatchString(lower) || strings.ContainsAny(sentence, "?？") || promiseNegated(lower) { // i18n-ignore: conditional/question punctuation in source prose
 				continue
 			}
 			match := promisePattern.FindString(sentence)
 			if match == "" {
+				match = casualPromisePattern.FindString(sentence)
+			}
+			if match == "" {
+				match = clockReviewPromisePattern.FindString(sentence)
+			}
+			if match == "" {
+				match = timedReviewPromisePattern.FindString(sentence)
+			}
+			if match == "" {
 				match = deferredPromisePattern.FindString(sentence)
+			}
+			if match != "" {
+				// Preserve the deferred-promise negation/result-state guard for any pattern on the sentence.
 				for _, word := range []string{"不会发给你", "不发给你", "未发给你", "不会告诉你", "不告诉你", "未告诉你", "发给你了", "告诉你了", "安排好了"} { // i18n-ignore: source prose indicating no future commitment
 					if strings.Contains(sentence, word) {
 						match = ""
 						break
 					}
 				}
-			}
-			if match == "" {
-				match = timedReviewPromisePattern.FindString(sentence)
 			}
 			if match != "" {
 				key := strings.ToLower(strings.Join(strings.Fields(match), " "))
@@ -71,6 +85,17 @@ func untrackedPromises(reply string) []string {
 		}
 	}
 	return found
+}
+
+// promiseNegated rejects an explicit refusal of the follow-up itself without treating a later “but I won't merge”
+// clause as a refusal to follow up. The Chinese patterns cover the auxiliaries this matcher accepts.
+func promiseNegated(lower string) bool {
+	for _, marker := range []string{"我不会", "我不跟进", "我不再", "我会不", "我再不", "i will not", "i won't", "i’ll not", "i'll not", "i never"} { // i18n-ignore: negated source prose
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // Quoted examples are source data, not the assistant's own commitment.
@@ -108,8 +133,17 @@ func promiseActionInTurn(items []proto.Item) bool {
 			name = name[i+2:]
 		}
 		switch name {
-		case "todo_create", "todo_update", "task_plan", "schedule_followup", "task_spawn", "agent_start", "ask_user":
+		case "todo_create", "task_plan", "schedule_followup", "schedule_routine", "task_spawn", "agent_start", "ask_user":
 			if it.ToolUseID != "" {
+				calls[it.ToolUseID] = true
+			}
+		case "todo_update":
+			var a struct {
+				Remind *string `json:"remind"`
+			}
+			// Due/title/notes changes do not record this new promise. A non-empty remind is an explicit future
+			// follow-up; an empty string clears an existing reminder and therefore does not count.
+			if json.Unmarshal(it.ToolInput, &a) == nil && a.Remind != nil && strings.TrimSpace(*a.Remind) != "" && it.ToolUseID != "" {
 				calls[it.ToolUseID] = true
 			}
 		case "task_review":
@@ -117,7 +151,8 @@ func promiseActionInTurn(items []proto.Item) bool {
 				Verdict string `json:"verdict"`
 				Until   string `json:"until"`
 			}
-			if json.Unmarshal(it.ToolInput, &a) == nil && a.Verdict == "parked" && strings.TrimSpace(a.Until) != "" && it.ToolUseID != "" {
+			if json.Unmarshal(it.ToolInput, &a) == nil && it.ToolUseID != "" &&
+				(a.Verdict == "needs_user" || a.Verdict == "parked" && strings.TrimSpace(a.Until) != "") {
 				calls[it.ToolUseID] = true
 			}
 		case "agent_send":

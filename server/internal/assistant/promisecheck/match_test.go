@@ -58,6 +58,24 @@ func TestPromiseCheckDeferredMatching(t *testing.T) {
 		{"already sent", "白天我把报告发给你了。", false},
 		{"already told", "白天我来告诉你了。", false},
 		{"already arranged", "之后再安排好了。", false},
+		{"casual return", "等会儿我会再回来看一下这个提醒有没有出来。", true},
+		{"later check", "稍后我会再看一下结果。", true},
+		{"turn back", "回头我再检查一次。", true},
+		{"late check", "晚点我会确认。", true},
+		{"clock before", "15点我再看一下。", true},
+		{"clock after", "我15点再看一下。", true},
+		{"bold prefixed", "**测试承诺：等会儿我会再回来看一下。**", true},
+		{"list prefixed", "- 后续：我会跟进这份报告。", true},
+		{"colon prefixed", "测试用的一句口头承诺：我会跟进这份报告。", true},
+		{"quoted someone", "用户原话：等会儿我会再回来看一下。", false},
+		{"reported someone", "他说我会跟进这份报告。", false},
+		{"quoted example", "示例：我会跟进这份报告。", false},
+		{"conditional casual", "如果有空，等会儿我会再看一下。", false},
+		{"negated casual", "等会儿我不会再看了。", false},
+		{"question casual", "等会儿我会再来看吗？", false},
+		{"past check", "我已经看过了。", false},
+		{"other person", "你15点再看一下。", false},
+		{"generic result update", "有结果我会告诉你。", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := len(untrackedPromises(tc.text)) > 0; got != tc.want {
@@ -123,6 +141,8 @@ func TestPromiseCheckParkedActions(t *testing.T) {
 		{"null until", "task_review", `{"verdict":"parked","until":null}`, false, false},
 		{"wrong until type", "task_review", `{"verdict":"parked","until":true}`, false, false},
 		{"another verdict", "task_review", `{"verdict":"accepted","until":"2026-12-06T12:00:00+08:00"}`, false, false},
+		{"needs user", "task_review", `{"verdict":"needs_user"}`, false, true},
+		{"failed needs user", "task_review", `{"verdict":"needs_user"}`, true, false},
 		{"malformed input", "task_review", `{`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,7 +158,7 @@ func TestPromiseCheckParkedActions(t *testing.T) {
 }
 
 func TestPromiseCheckActions(t *testing.T) {
-	for _, name := range []string{"todo_create", "todo_update", "task_plan", "schedule_followup", "ask_user", "task_spawn", "agent_start", "mcp__persona__todo_create", "agent_send"} {
+	for _, name := range []string{"todo_create", "task_plan", "schedule_followup", "schedule_routine", "ask_user", "task_spawn", "agent_start", "mcp__persona__todo_create", "agent_send"} {
 		input := `{}`
 		if name == "agent_send" {
 			input = `{"task":{"title":"Follow up"}}`
@@ -154,5 +174,30 @@ func TestPromiseCheckActions(t *testing.T) {
 	}
 	if promiseActionInTurn(promiseTestItems("agent_send", `{"text":"hello"}`, false)) {
 		t.Fatal("plain reply counted as task")
+	}
+}
+
+func TestPromiseCheckTodoUpdateOnlyRecordsAReminder(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		failed      bool
+		want        bool
+	}{
+		{"due only", `{"id":"todo-1","due":"2026-12-08T17:00:00+08:00"}`, false, false},
+		{"title only", `{"id":"todo-1","title":"renamed"}`, false, false},
+		{"empty input", `{}`, false, false},
+		{"empty remind clears", `{"id":"todo-1","remind":""}`, false, false},
+		{"null remind", `{"id":"todo-1","remind":null}`, false, false},
+		{"remind set", `{"id":"todo-1","remind":"2026-12-08T17:00:00+08:00"}`, false, true},
+		{"wrapped remind set", `{"id":"todo-1","remind":"2h"}`, false, true},
+		{"failed remind set", `{"id":"todo-1","remind":"2h"}`, true, false},
+		{"malformed", `{`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := promiseTestItems("mcp__persona__todo_update", tc.input, tc.failed)
+			if got := promiseActionInTurn(items); got != tc.want {
+				t.Fatalf("action=%v want=%v", got, tc.want)
+			}
+		})
 	}
 }
