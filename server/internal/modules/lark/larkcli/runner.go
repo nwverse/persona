@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1960,6 +1961,15 @@ func (r *Runner) binary(ctx context.Context) (string, error) {
 		lookupCtx, cancel := context.WithTimeout(ctx, minDuration(r.cfg.Timeout, 5*time.Second))
 		defer cancel()
 		cmd := exec.CommandContext(lookupCtx, loginShell(), "-lc", "command -v -- "+shellQuote(bin))
+		if runtime.GOOS == "windows" {
+			ps, psErr := osproc.PersonaPowerShell()
+			if psErr != nil {
+				return "", cliError(KindNotInstalled, psErr)
+			}
+			literal := "'" + strings.ReplaceAll(bin, "'", "''") + "'"
+			cmd = exec.CommandContext(lookupCtx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "(Get-Command -Name "+literal+" -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source")
+			cmd.Env = osproc.PowerShellEnvironment(ps, os.Environ())
+		}
 		cmd.SysProcAttr = osproc.SessionGroupAttr()
 		var procID atomic.Pointer[osproc.ProcIdentity]
 		cmd.Cancel = func() error {
