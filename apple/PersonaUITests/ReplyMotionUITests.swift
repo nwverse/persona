@@ -35,9 +35,10 @@ final class ReplyMotionUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 20), "no Appearance row:\n\(app.debugDescription)")
         row.tap()
         let toggle = app.descendants(matching: .any).matching(identifier: "settings-reply-motion").firstMatch
-        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "no Reply Animation switch:\n\(app.debugDescription)")
+        let found = toggle.waitForExistence(timeout: 10)
         sleep(1)
-        shot("settings")
+        shot("settings") // also without the switch: the same page of an app from before it
+        XCTAssertTrue(found, "no Reply Animation switch:\n\(app.debugDescription)")
     }
 
     @MainActor func testStreamingShots() {
@@ -67,9 +68,8 @@ final class ReplyMotionUITests: XCTestCase {
         app = XCUIApplication()
         app.launchArguments = ["-pairURL", pair, "-ui.scheme", appearance, "-ui.replyMotion", motion] + route
         app.launchPinned()
-        // The notification prompt of a fresh install would sit over the pictures.
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
-        if allow.waitForExistence(timeout: 4) { allow.tap() }
+        // The notification prompt of a fresh install and the icon's alert after a change of look would sit over the pictures.
+        for _ in 0..<2 { acceptIconAlert(timeout: 3) }
     }
 
     @MainActor private func shot(_ name: String) {
