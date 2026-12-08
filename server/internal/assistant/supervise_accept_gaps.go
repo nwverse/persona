@@ -16,16 +16,34 @@ import (
 
 // Evidence must explicitly name unfinished verification; ordinary negative research findings
 // and quoted historical prose are not completion signals.
-var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收|执行)|未(?:完成|验证|测试|执行)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+(?:(?:is|are|was|were)[[:space:]]+)?(?:still[[:space:]]+)?)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收|执行)|未(?:完成|验证|测试|执行)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+
+// Any explicit "<noun> pending" / "<noun> is still pending" report is an
+// unfinished signal, beyond the ci/checks/verification nouns above. It is
+// evaluated separately so a directly negated tail ("it is not pending") can be
+// excluded; RE2 has no negative lookahead to put that in one expression.
+var genericPendingEvidence = lazyre.New(`(?i)[a-z][a-z-]*(?:[[:space:]]+[a-z][a-z-]*){0,2}[[:space:]]+(?:(?:is|are|was|were|been)[[:space:]]+)?(?:still[[:space:]]+)?pending[[:space:]]*$`)
+var negatedPendingTail = lazyre.New(`(?i)\bnot\b(?:[[:space:]]+(?:is|are|was|were|been|still|yet|actually|currently|now))*[[:space:]]+pending[[:space:]]*$`)
 
 // A pending-item description can report completion rather than an unfinished status.
 // Match the complete statement, so later unfinished work cannot be exempted with it.
-var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|tests?|work|items?|verification|validation|acceptance)[[:space:]]+(?:are|is|were|was)[[:space:]]+(?:complete|completed|done|finished|resolved)$`)
+// The be verb is optional: "Pending checks complete" is as completed as "are complete".
+var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|tests?|work|items?|verification|validation|acceptance)[[:space:]]+(?:(?:are|is|were|was)[[:space:]]+)?\b(?:complete|completed|done|finished|resolved)$`)
+
+// A conjunction can join a negated clause to a later, un-negated gap claim with
+// no punctuation. Split it first so the negation exempts only its own clause and
+// the joined clause is still evaluated (ARK reviews #21629). "yet" is not split:
+// it would break the "not yet" gap phrase; a comma before "yet" already splits.
+var contrastClauseBoundary = lazyre.New(`(?i)[[:space:]]+(?:but|however|and|while)\b[,:]?[[:space:]]+`)
 
 // Evaluate each statement separately: an explicit negation such as "No tests pending"
 // must not hide a real pending status in the next statement.
 func acceptanceEvidenceHasGap(text string) bool {
-	for _, statement := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(";；\n.,，。!?！？", r) }) {
+	text = contrastClauseBoundary.ReplaceAllString(text, "; ")
+	// i18n-ignore: CJK punctuation are statement separators, not user copy.
+	for _, statement := range strings.FieldsFunc(text, func(r rune) bool {
+		return strings.ContainsRune(";；\n.,，。!?！？", r) // i18n-ignore: statement separators
+	}) {
 		statement = strings.TrimSpace(statement)
 		lower := strings.ToLower(statement)
 		if strings.HasPrefix(lower, "no ") || strings.HasPrefix(lower, "nothing ") || strings.HasPrefix(lower, "there is no ") || strings.HasPrefix(lower, "there are no ") {
@@ -35,6 +53,9 @@ func acceptanceEvidenceHasGap(text string) bool {
 			continue
 		}
 		if acceptanceGapEvidence.MatchString(statement) {
+			return true
+		}
+		if genericPendingEvidence.MatchString(statement) && !negatedPendingTail.MatchString(statement) {
 			return true
 		}
 	}
@@ -61,16 +82,31 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 			continue
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		answer := s.lastTurnAnswer(readCtx, agent.MachineID, agent.SessionID)
+		// Apply the same task attribution as reportedTaskPR: a latest turn that
+		// answers another request, a peer/side/injected exchange, or a reply older
+		// than the link is not this task's report and cannot gate it. Unlike the PR
+		// reader, re-fetch a clipped final report in full so a Missing/Waiting line
+		// past the preview limit is still seen (ARK review #21629).
+		items, _, _, attributed := s.attributedTaskTurn(readCtx, t, agent)
+		var answer string
+		if attributed {
+			_, preview := turnExchange(items)
+			answer = s.taskAnswer(readCtx, agent.MachineID, agent.SessionID, items, preview)
+		}
 		cancel()
-		if answer == "" {
-			if session, ok := s.nodeSession(agent.MachineID, agent.SessionID); ok {
-				answer = session.LastText
-			}
+		if !attributed {
+			continue
 		}
 		if report := deliveryCloseout(acceptanceReportLabels.Replace(answer)); report != "" {
-			if c, _, ok := closeout.Parse(report); ok && c.Missing != "" {
-				gaps = append(gaps, c.Missing)
+			if c, _, ok := closeout.Parse(report); ok {
+				// An outstanding Closeout Waiting line is the same hand-off signal as
+				// Missing: bare acceptance must name a disposition for it too (#21629).
+				if c.Missing != "" {
+					gaps = append(gaps, c.Missing)
+				}
+				if c.Waiting != "" {
+					gaps = append(gaps, c.Waiting)
+				}
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
 		checks      []ReviewCheck
 	}{
 		{"report Missing", gapReport("Missing", "Production validation"), metChecks()},
+		{"report Waiting only", gapReport("Waiting", "Platform approval for the launch gate"), metChecks()},
 		{"report legacy missing", gapReport("还缺", "Production validation"), metChecks()}, // i18n-ignore: legacy field label
 		{"unmet check", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}},
 		{"pending Chinese verification", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}}, // i18n-ignore: agent evidence
@@ -89,6 +91,193 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 	}
 }
 
+func TestAcceptanceGapsReadFullClippedReport(t *testing.T) {
+	// ARK review on b9122559: task attribution must not drop a paged turn whose
+	// final report is clipped (FullSize). The guard still has to re-fetch the
+	// whole item via session.item, or a Missing line past the preview limit lets
+	// a bare acceptance close outstanding work.
+	s, f, todo := acceptanceGapTask(t, "The available work is complete.")
+	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+	gap := "Long report production sign-off"
+	full := gapReport("Missing", gap)
+	// The page preview is truncated before the Missing field, so the preview
+	// alone yields no closeout gap; only the re-fetched full item does.
+	preview := "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Miss"
+	const itemID = "clipped-final"
+	f.setItems(
+		proto.Item{Role: "user", Kind: proto.KindText, Text: todo.Notes, TS: time.Now()},
+		proto.Item{ID: itemID, Role: "assistant", Kind: proto.KindText, Text: preview, FullSize: len(full), TS: time.Now()},
+	)
+	f.answerNode("session.item", func(_ string, params json.RawMessage) (any, error) {
+		var q struct {
+			ItemID string `json:"item_id"`
+		}
+		_ = json.Unmarshal(params, &q)
+		if q.ItemID != itemID {
+			return nil, nil
+		}
+		return proto.Item{ID: itemID, Role: "assistant", Kind: proto.KindText, Text: full}, nil
+	})
+	before := len(todoNow(s, todo.ID).Supervision.Reviews)
+	_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+		"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
+	}))
+	if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+		t.Fatalf("a Missing line only in the re-fetched full report must gate acceptance: %v", err)
+	}
+	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
+		t.Fatal("refusal mutated task or audit")
+	}
+}
+
+func TestAcceptanceGapsIgnoreTurnsFromOtherRequests(t *testing.T) {
+	// ARK review on b522b7a: the closeout read must apply the same task
+	// attribution as reportedTaskPR. A latest turn answering an unrelated ask
+	// (or a spawned side exchange) must not block this task's acceptance, while
+	// a turn carrying this task's own prompt still gates it.
+	cases := []struct {
+		name    string
+		ask     func(notes string) string
+		wantGap bool
+	}{
+		{"unrelated request", func(string) string { return "Help me refactor the billing parser in another repo" }, false},
+		{"this task request", func(notes string) string { return notes }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			gap := "Platform release sign-off"
+			f.setItems(
+				proto.Item{Role: "user", Kind: proto.KindText, Text: tc.ask(todo.Notes), TS: time.Now()},
+				proto.Item{Role: "assistant", Kind: proto.KindText, Text: gapReport("Missing", gap), TS: time.Now()},
+			)
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
+			}))
+			current := todoNow(s, todo.ID)
+			if tc.wantGap {
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("this task's own Missing report must still gate acceptance: %v", err)
+				}
+				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+					t.Fatal("refusal mutated task or audit")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("an unrelated turn's Missing report blocked acceptance: %v", err)
+				}
+				if current.DoneAt == nil {
+					t.Fatal("acceptance did not close despite the gap belonging to another request")
+				}
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapsARKGenericPendingAndJoins(t *testing.T) {
+	// ARK review on 536e6b8: plain "<noun> pending" / "still pending" evidence and
+	// negation joined through and/while must also gate at the real task_review entry.
+	for _, tc := range []struct {
+		name, evidence string
+		gap            bool
+	}{
+		{"generic noun pending", "deployment pending", true},
+		{"still pending with be verb", "checks are still pending", true},
+		{"negation and-join", "Nothing failed and verification is pending", true},
+		{"negation while-join", "No blockers while CI pending", true},
+		{"directly negated pending", "It is not pending", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			checks := metChecks()
+			checks[0].Evidence = tc.evidence
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "All work is finished", "checks": checks,
+			}))
+			current := todoNow(s, todo.ID)
+			if tc.gap {
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("gap evidence was accepted: %v", err)
+				}
+				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+					t.Fatal("refusal mutated task or audit")
+				}
+			} else if err != nil || current.DoneAt == nil {
+				t.Fatalf("negated pending should accept and close: err=%v done=%v", err, current.DoneAt != nil)
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapsARKNegationClauseAndCopulaLessCompletion(t *testing.T) {
+	// ARK review on 69da60a: a leading negation must not exempt a later contrast
+	// clause carrying a real gap, while copula-less pending-completion wording
+	// must still be accepted.
+	for _, tc := range []struct {
+		name, evidence string
+		gap            bool
+	}{
+		{"negation then but-gap", "Nothing failed but verification is pending", true},
+		{"negation then however-gap", "No tests failed however CI pending", true},
+		{"copula-less complete", "Pending checks complete", false},
+		{"copula-less resolved", "Pending items resolved", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			checks := metChecks()
+			checks[0].Evidence = tc.evidence
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "All work is finished", "checks": checks,
+			}))
+			current := todoNow(s, todo.ID)
+			if tc.gap {
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("contrast-clause gap was accepted: %v", err)
+				}
+				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+					t.Fatal("refusal mutated task or audit")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("copula-less completion refused: %v", err)
+				}
+				if current.DoneAt == nil {
+					t.Fatal("completion evidence did not close the task")
+				}
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapsWaitingLineDispositions(t *testing.T) {
+	const waiting = "Platform approval for the launch gate"
+	for _, disposition := range []string{"linked follow-up", "no follow-up"} {
+		t.Run(disposition, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, gapReport("Waiting", waiting))
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			fields := map[string]any{"verdict": reviewAccepted, "checks": metChecks(), "note": "The report is complete"}
+			if disposition == "linked follow-up" {
+				next := createRequestAndPiece(t, s, "conv1", waiting, "", todo.ID, nil)
+				fields["deferred_scope"], fields["follow_up_todo_id"] = waiting, next.ID
+			} else {
+				fields["note"] = "No follow-up: " + waiting + ". Reason: The launch gate was cancelled."
+			}
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields)); err != nil {
+				t.Fatalf("valid %s disposition for a Waiting line refused: %v", disposition, err)
+			}
+			if todoNow(s, todo.ID).DoneAt == nil {
+				t.Fatalf("%s disposition did not close the task", disposition)
+			}
+		})
+	}
+}
+
 func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		text string
@@ -104,6 +293,31 @@ func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
 		{"Local checks passed; pending verification on device", true}, {"未验证线上效果", true}, // i18n-ignore: agent evidence
 		{"The hypothesis does not hold", false}, {"The experiment was inconclusive", false},
 		{"Verified the missing-field regression", false}, {"No missing evidence", false},
+		// A leading negation covers only its own clause; a contrasting clause after
+		// "but"/"however" can still carry an explicit gap (ARK review on 69da60a).
+		{"Nothing failed but verification is pending", true},
+		{"No blockers yet but CI pending", true},
+		{"No tests failed however CI pending", true},
+		// Copula-less completions are still completions, not pending gaps.
+		{"Pending checks complete", false}, {"Pending items resolved", false}, {"Pending tests finished", false},
+		// ARK review on 536e6b8: any explicit "<noun> pending" / "still pending",
+		// not only the ci/checks/verification nouns.
+		{"deployment pending", true}, {"screenshots pending", true},
+		{"CI is still pending", true}, {"checks are still pending", true}, {"The build is still pending", true},
+		// ...but negated or completed pending wording stays safe.
+		{"No deployment pending", false}, {"Nothing is pending", false}, {"All reviews are complete", false},
+		// Mid-sentence direct negation of the pending tail must not be generic gaps.
+		{"It is not pending", false}, {"Deployment is not still pending", false},
+		// The negation scope hole also applies to and/yet/while joins (ARK on 536e6b8).
+		{"Nothing failed and verification is pending", true},
+		{"Nothing failed while verification is pending", true},
+		{"No blockers, yet CI pending", true},
+		// "not yet" must keep matching after teaching the splitter about "yet".
+		{"Tests are not yet complete", true}, {"not yet done", true},
+		// Splitting on and/while must not turn a completed second clause into a gap.
+		{"No errors and all checks pass", false},
+		{"Nothing failed and deployment is complete", false},
+		{"No blockers while the release is live", false},
 	} {
 		if got := acceptanceEvidenceHasGap(tc.text); got != tc.gap {
 			t.Errorf("%q: gap=%v want %v", tc.text, got, tc.gap)
