@@ -379,6 +379,7 @@ func TestDueForDistillCachesProjectTimelineLineCounts(t *testing.T) {
 	}
 }
 
+// Reloading the same named zone lets the scan reuse the cached timeline count.
 func TestDueForDistillReusesTimelineCountAfterZoneReload(t *testing.T) {
 	e := distillTestEngine(t)
 	s := e.Store
@@ -452,6 +453,41 @@ func TestDueForDistillResettlesTimelineAfterZoneChange(t *testing.T) {
 	}
 }
 
+// Switching from Local to a fixed zone of the same name must still add the zone name to the timeline header.
+func TestDueForDistillResettlesTimelineAfterSameNameZoneChange(t *testing.T) {
+	e := distillTestEngine(t)
+	s := e.Store
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-time.Hour)
+	p := &Project{Slug: "project", Name: "Project"}
+	size := seedDistillProject(t, s, p, 1, old)
+	mark := topicMark{Lines: 1, Size: size - 1, At: old}
+	if err := writeJSON(s.path(KindProject, p.Slug, topicMarkFile), mark); err != nil {
+		t.Fatal(err)
+	}
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 1 {
+		t.Fatalf("cold scan read %d timelines, want 1", got)
+	}
+
+	zone := time.FixedZone(time.Local.String(), 60*60)
+	s.mu.Lock()
+	s.zone = zone
+	s.mu.Unlock()
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 2 {
+		t.Errorf("scan after switching zones brought timeline reads to %d, want 2", got)
+	}
+	raw, err := os.ReadFile(s.path(KindProject, p.Slug, "log.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := logHeader(zone); !strings.HasPrefix(string(raw), want) {
+		t.Errorf("timeline = %q, want header %q", raw, want)
+	}
+}
+
+// The settling scan uses the original mtime, and the next scan uses the rewritten file's mtime.
 func TestDueForDistillUsesTimelineMtimeBeforeSettlement(t *testing.T) {
 	e := distillTestEngine(t)
 	s := e.Store
