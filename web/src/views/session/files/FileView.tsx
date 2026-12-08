@@ -303,10 +303,13 @@ export function FileView({
     if (doc.missing) onMissing?.();
   }, [doc.missing, onMissing]);
   const fileScope = `${mid}\0${cwd ?? ""}\0${path}`;
-  const [savingScope, setSavingScope] = useState<string | null>(null);
-  const saving = savingScope === fileScope;
+  const [savingState, setSavingState] = useState<{ scope: string; gen: number } | null>(null);
+  const saving = savingState?.scope === fileScope;
   const downloadGen = useRef(0);
-  useEffect(() => () => { downloadGen.current += 1; }, [fileScope]);
+  useEffect(() => () => {
+    downloadGen.current += 1;
+    setSavingState(null);
+  }, [fileScope]);
   const features = useStore((s) => s.features);
   // Edit (#5829): text files up to 1 MB read whole, where the hub writes files
   const canWrite = !readOnly && hubHas(features, FILE_WRITE_FEATURE);
@@ -370,8 +373,7 @@ export function FileView({
       return;
     }
     const gen = ++downloadGen.current;
-    const scope = fileScope;
-    setSavingScope(scope);
+    setSavingState({ scope: fileScope, gen });
     try {
       const blob =
         typeof f.data === "string"
@@ -389,7 +391,7 @@ export function FileView({
     } catch (e) {
       if (downloadGen.current === gen && !isAbort(e)) toast(t("session-files-fileview.download_failed", { error: errorText(e) }), "error");
     } finally {
-      if (downloadGen.current === gen) setSavingScope((cur) => (cur === scope ? null : cur));
+      setSavingState((cur) => (cur && cur.gen === gen ? null : cur));
     }
   };
 

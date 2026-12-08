@@ -267,5 +267,27 @@ describe("FileView prop scoping without remount", () => {
     });
     await flush();
     expect(byLabel(t("session-files-fileview.download"))?.disabled).toBe(false);
+
+    // Returning to first.log must NOT leave its download button permanently disabled.
+    await act(async () => {
+      root.render(<FileView mid="m1" path="/w/first.log" cwd="/w" onClose={() => {}} onOpenPath={() => {}} />);
+    });
+    expect(pendingRequests).toHaveLength(4);
+    await act(async () => {
+      pendingRequests[3].resolve({
+        path: "/w/first.log",
+        name: "first.log",
+        size: 12,
+        mime: "text/plain",
+        text: "first-again\n",
+        next: 0,
+        truncated: false,
+        is_dir: false,
+      });
+    });
+    await flush();
+    const dl1Again = byLabel(t("session-files-fileview.download"));
+    expect(dl1Again).toBeTruthy();
+    expect(dl1Again!.disabled).toBe(false);
   });
 });
