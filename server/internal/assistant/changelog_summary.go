@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/changelogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -15,11 +16,10 @@ func (s *Service) summarizeChangelog(ctx context.Context, input assistantwire.Ch
 		setting := &input.Settings[i]
 		switch setting.Key {
 		case orchestrationPolicyKey:
-			enabled := s.settings(ctx).autonomousOn()
-			setting.Enabled = &enabled
+			setting.Enabled = changelogwire.SettingStateFor(s.settings(ctx).autonomousOn())
 		case agentCommunicationKey:
 			if enabled, err := s.agentCommunicationEnabled(ctx); err == nil {
-				setting.Enabled = &enabled
+				setting.Enabled = changelogwire.SettingStateFor(enabled)
 			}
 		}
 	}

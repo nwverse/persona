@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/changelogwire"
 )
 
 func TestChangelogSummaryModelLanguages(t *testing.T) {
@@ -22,7 +23,7 @@ func TestChangelogSummaryModelLanguages(t *testing.T) {
 			}
 			draft, err := s.summarizeChangelog(t.Context(), assistantwire.ChangelogSummaryInput{
 				Locale:  locale,
-				Changes: []assistantwire.ChangelogSummaryChange{{Kind: "feature", Title: "Find settings faster", PRNumber: 12}},
+				Changes: []assistantwire.ChangelogSummaryChange{{Kind: changelogwire.Feature, Title: "Find settings faster", PRNumber: 12}},
 				Settings: []assistantwire.ChangelogSummarySetting{
 					{Key: assistantwire.OrchestrationPolicySettingKey, Description: "Choose how independently the assistant works", SettingsPath: "/settings/automation#orchestration-policy"},
 					{Key: assistantwire.AgentCommunicationSettingKey, Description: "Allow confirmed communication grants", SettingsPath: "/settings/safety#outbound-messages"},
@@ -39,7 +40,10 @@ func TestChangelogSummaryModelLanguages(t *testing.T) {
 			if err := json.Unmarshal([]byte(calls[0].User), &input); err != nil || input.Locale != locale || len(input.Settings) != 2 {
 				t.Fatalf("model input = %+v, err = %v", input, err)
 			}
-			if a, b := input.Settings[0].Enabled, input.Settings[1].Enabled; a == nil || *a || b == nil || !*b {
+			if len(input.Changes) != 1 || input.Changes[0].Kind != changelogwire.Feature {
+				t.Fatalf("model input lost its change kind: %s", calls[0].User)
+			}
+			if a, b := input.Settings[0].Enabled, input.Settings[1].Enabled; a != changelogwire.SettingStateDisabled || b != changelogwire.SettingStateEnabled {
 				t.Fatalf("current setting values are missing: %s", calls[0].User)
 			}
 			golden(t, "changelog_summary.system."+locale, calls[0].System)

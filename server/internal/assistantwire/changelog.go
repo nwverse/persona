@@ -1,6 +1,9 @@
 package assistantwire
 
-import "github.com/nwverse/persona/server/internal/buswire"
+import (
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/changelogwire"
+)
 
 const MethodChangelogSummary = "assistant.changelog_summary"
 
@@ -20,16 +23,16 @@ type ChangelogSummaryInput struct {
 }
 
 type ChangelogSummaryChange struct {
-	Kind     string `json:"kind"`
-	Title    string `json:"title"`
-	PRNumber int    `json:"pr_number,omitempty"`
+	Kind     changelogwire.ChangeKind `json:"kind"`
+	Title    string                   `json:"title"`
+	PRNumber int                      `json:"pr_number,omitempty"`
 }
 
 type ChangelogSummarySetting struct {
-	Key          string `json:"key"`
-	Description  string `json:"description"`
-	SettingsPath string `json:"settings_path"`
-	Enabled      *bool  `json:"enabled,omitempty"`
+	Key          string                     `json:"key"`
+	Description  string                     `json:"description"`
+	SettingsPath string                     `json:"settings_path"`
+	Enabled      changelogwire.SettingState `json:"enabled,omitzero"`
 }
 
 type ChangelogSummaryDraft struct {

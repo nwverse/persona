@@ -70,7 +70,7 @@ func (h *Hub) changelogCatalog(ctx context.Context) []assistantwire.ChangelogSum
 		item := assistantwire.ChangelogSummarySetting{Key: setting.key, Description: setting.description, SettingsPath: setting.path}
 		if setting.readLocal != nil && h.store != nil {
 			if enabled, err := setting.readLocal(h, ctx); err == nil {
-				item.Enabled = &enabled
+				item.Enabled = changelogwire.SettingStateFor(enabled)
 			}
 		}
 		items = append(items, item)
@@ -78,7 +78,7 @@ func (h *Hub) changelogCatalog(ctx context.Context) []assistantwire.ChangelogSum
 	return items
 }
 
-func (h *Hub) changelogSettingAction(ctx context.Context, key string, popup *bool) *changelogwire.TryIt {
+func (h *Hub) changelogSettingAction(ctx context.Context, key string, popup changelogwire.SettingState) *changelogwire.TryIt {
 	for _, setting := range changelogSettingsCatalog {
 		if setting.key != key {
 			continue
@@ -89,7 +89,7 @@ func (h *Hub) changelogSettingAction(ctx context.Context, key string, popup *boo
 			return out
 		case changelogwire.Toggle:
 			if key == changelogAutoPopupKey {
-				if popup == nil {
+				if popup == changelogwire.SettingStateUnset {
 					return nil
 				}
 				out.Enabled = popup
@@ -97,7 +97,7 @@ func (h *Hub) changelogSettingAction(ctx context.Context, key string, popup *boo
 			}
 			if setting.readLocal != nil && h.store != nil {
 				if enabled, err := setting.readLocal(h, ctx); err == nil {
-					out.Enabled = &enabled
+					out.Enabled = changelogwire.SettingStateFor(enabled)
 					return out
 				}
 			}

@@ -43,9 +43,9 @@ func (h *Hub) getChangelog(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
 	defer cancel()
 	auto, err := h.changelogAutoPopup(ctx)
-	var popup *bool
+	var popup changelogwire.SettingState
 	if err == nil {
-		popup = &auto
+		popup = changelogwire.SettingStateFor(auto)
 	}
 	locale := i18n.Resolve(q.Get("lang")).Or(h.requestLang(r))
 	out := changelogwire.Response{
@@ -80,13 +80,13 @@ func (h *Hub) summarizeChangelog(ctx context.Context, lang i18n.Lang, changes []
 	for _, c := range changes {
 		title := []rune(c.Title)
 		input.Changes = append(input.Changes, assistantwire.ChangelogSummaryChange{
-			Kind: string(c.Kind), Title: string(title[:min(len(title), 240)]), PRNumber: c.PRNumber,
+			Kind: c.Kind, Title: string(title[:min(len(title), 240)]), PRNumber: c.PRNumber,
 		})
 	}
 	return buswire.Call(ctx, h.managerCaller(h.defaultOwner(ctx)), assistantwire.ChangelogSummaryMethod, input)
 }
 
-func (h *Hub) changelogHighlights(ctx context.Context, draft assistantwire.ChangelogSummaryDraft, changes []changelogwire.Change, popup *bool) []changelogwire.Highlight {
+func (h *Hub) changelogHighlights(ctx context.Context, draft assistantwire.ChangelogSummaryDraft, changes []changelogwire.Change, popup changelogwire.SettingState) []changelogwire.Highlight {
 	prs := make(map[int]string)
 	for _, c := range changes {
 		if c.PRNumber > 0 {

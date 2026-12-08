@@ -122,18 +122,18 @@ func TestHubChangelogCachedSettingsAndPRsAreValidated(t *testing.T) {
 		t.Fatalf("model invented metadata was returned: %+v", item)
 	}
 	if item := got.Highlights[1]; item.PRNumber != 23 || item.PRURL != "https://github.com/nwverse/persona/pull/23" ||
-		item.TryIt == nil || item.TryIt.Action != changelogwire.Toggle || item.TryIt.SettingKey != readSettingsKey || item.TryIt.Enabled == nil || *item.TryIt.Enabled {
+		item.TryIt == nil || item.TryIt.Action != changelogwire.Toggle || item.TryIt.SettingKey != readSettingsKey || item.TryIt.Enabled != changelogwire.SettingStateDisabled {
 		t.Fatalf("safe action = %+v", item)
 	}
 	for i, path := range []string{"/settings/automation#orchestration-policy", "/settings/safety#outbound-messages"} {
-		if action := got.Highlights[i+2].TryIt; action == nil || action.Action != changelogwire.OpenSettings || action.SettingsPath != path || action.Enabled != nil {
+		if action := got.Highlights[i+2].TryIt; action == nil || action.Action != changelogwire.OpenSettings || action.SettingsPath != path || action.Enabled != changelogwire.SettingStateUnset {
 			t.Fatalf("high-impact action = %+v", action)
 		}
 	}
 	if err := h.store.PutSetting(t.Context(), readSettingsKey, readSettings{Manual: true}); err != nil {
 		t.Fatal(err)
 	}
-	if action := get().Highlights[1].TryIt; action.Enabled == nil || !*action.Enabled {
+	if action := get().Highlights[1].TryIt; action == nil || action.Enabled != changelogwire.SettingStateEnabled {
 		t.Fatalf("cache returned a stale setting value: %+v", action)
 	}
 }

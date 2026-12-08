@@ -3,6 +3,8 @@
 //persona:layer contract
 package changelogwire
 
+import "encoding/json"
+
 type SummaryStatus string
 
 const (
@@ -14,11 +16,36 @@ const (
 type ChangeKind string
 
 const (
+	UnknownKind ChangeKind = ""
 	Feature     ChangeKind = "feature"
 	Fix         ChangeKind = "fix"
 	Performance ChangeKind = "performance"
 	Improvement ChangeKind = "improvement"
 )
+
+// Valid reports whether the kind is one the Hub can produce.
+func (k ChangeKind) Valid() bool {
+	switch k {
+	case Feature, Fix, Performance, Improvement:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalJSON maps a newer peer's kind to UnknownKind.
+func (k *ChangeKind) UnmarshalJSON(raw []byte) error {
+	var name string
+	if err := json.Unmarshal(raw, &name); err != nil {
+		return err
+	}
+	value := ChangeKind(name)
+	if !value.Valid() {
+		value = UnknownKind
+	}
+	*k = value
+	return nil
+}
 
 type Action string
 
@@ -56,10 +83,10 @@ type Change struct {
 }
 
 type TryIt struct {
-	Action       Action `json:"action"`
-	SettingKey   string `json:"setting_key"`
-	SettingsPath string `json:"settings_path"`
-	Enabled      *bool  `json:"enabled,omitempty"`
+	Action       Action       `json:"action"`
+	SettingKey   string       `json:"setting_key"`
+	SettingsPath string       `json:"settings_path"`
+	Enabled      SettingState `json:"enabled,omitzero"`
 }
 
 type Preference struct {

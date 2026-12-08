@@ -59,7 +59,7 @@ func (l *DeploymentHistory) ChangesSince(since string) (resolved string, changes
 	seenPRs := map[int]bool{}
 	for _, commit := range history[:end] {
 		kind, title := changelogSubject(commit.subject)
-		if kind == "" {
+		if !kind.Valid() {
 			continue
 		}
 		number := commit.pr
