@@ -629,9 +629,11 @@ body {
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
 :root { --sidebar-inline-menu-size: --spacing(5); }
 @media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
-/* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present. */
-.sidebar-direction:has(> [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
-.sidebar-direction:has(> [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
+/* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present.
+   Both unpinned/single headers (direct child) and drag-wrapped pinned headers (inside [data-direction-drag-handle])
+   share the header edge without matching nested rows inside <Collapse>. */
+.sidebar-direction:has(> [data-sidebar-trailing="plain"], > [data-direction-drag-handle] > [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
+.sidebar-direction:has(> [data-sidebar-trailing="menu"], > [data-direction-drag-handle] > [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
 @utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
@@ -675,6 +677,7 @@ body {
 [data-answer][data-search-hit]:not(:has(pre, table, .card-ui)) { width: fit-content; max-width: 100%; }
 /* Active working/thinking text shimmer (inspired by Orca tw-shimmer).
  * Keep currentColor available to paint the gradient when the glyph fill is transparent. */
+.attachment-progress-fill { width: 45%; }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .chat-shimmer {
     background-image: linear-gradient(90deg, currentColor 0%, color-mix(in srgb, currentColor 42%, var(--ink)) 50%, currentColor 100%);
@@ -683,6 +686,18 @@ body {
     background-clip: text;
     -webkit-text-fill-color: transparent;
     animation: shimmer-text 2.2s linear infinite;
+  }
+  .attachment-shimmer {
+    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 78%);
+    background-size: 220% 100%;
+    animation: shimmer-text 1.5s linear infinite;
+  }
+  .dark .attachment-shimmer {
+    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 78%);
+  }
+  .attachment-progress-fill {
+    width: 34%;
+    animation: indeterminate 1.4s ease-in-out infinite;
   }
 }
 html, body, #root { height: 100%; }
@@ -1142,14 +1157,26 @@ select:not([multiple], [size], .appearance-none) {
 :root[data-surface-style="liquid-glass"]:not(.dark) {
   --canvas: color-mix(in srgb, var(--tone-canvas, #f1f1f4) calc(max(var(--glass-floor, 0), 1 - var(--glass-t) * 0.62) * 100%), transparent);
   --page: color-mix(in srgb, var(--tone-page, #f7f7f9) calc(100% - var(--glass-t) * 6%), transparent);
+  /* Light ambient glows: soft washes of the active light tone's page/canvas (#25991). */
+  --glass-glow-a: radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--tone-page, #f7f7f9) 55%, transparent), transparent 50%);
+  --glass-glow-b: radial-gradient(circle at 86% 14%, color-mix(in srgb, var(--tone-canvas, #f1f1f4) 70%, transparent), transparent 52%);
 }
 :root.dark[data-surface-style="liquid-glass"] {
   --canvas: color-mix(in srgb, var(--tone-canvas, #0b0b0c) calc(max(var(--glass-floor, 0), 1 - var(--glass-t) * 0.62) * 100%), transparent);
   --page: color-mix(in srgb, var(--tone-page, #111113) calc(100% - var(--glass-t) * 6%), transparent);
-  --glass-backdrop-base: linear-gradient(135deg, #0b1120 0%, #141c2f 55%, #0e1526 100%);
+  /* Tone-derived dark base: a subtle diagonal lift/deepen of the active dark tone's canvas/page, never a fixed navy tint (#25991). */
+  --glass-backdrop-base: linear-gradient(135deg,
+    color-mix(in srgb, var(--tone-canvas, #0b0b0c) 88%, #ffffff) 0%,
+    var(--tone-page, #111113) 55%,
+    color-mix(in srgb, var(--tone-canvas, #0b0b0c) 92%, #000000) 100%);
   --glass-main-border: rgba(255, 255, 255, 0.065);
   --glass-main-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
   --glass-sidebar-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--glass-t) * 0.48));
+  /* Dark ambient glows use dark tone fallbacks so the default dark tone (no
+     data-dark-theme) never gets the light scheme's near-white washes (#25991
+     follow-up to the ARK blocking review on #25999). */
+  --glass-glow-a: radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--tone-page, #111113) 72%, transparent), transparent 50%);
+  --glass-glow-b: radial-gradient(circle at 86% 14%, color-mix(in srgb, var(--tone-canvas, #0b0b0c) 80%, transparent), transparent 52%);
 }
 :root[data-surface-style="liquid-glass"][data-desktop-glass="1"] {
   background: transparent;
@@ -1164,12 +1191,16 @@ select:not([multiple], [size], .appearance-none) {
   backdrop-filter: none;
 }
 /* Browser and PWA panes tint this softly graded, static backdrop via --canvas and --page. Full-pane filters would
-   resample it while the app animates (#24677). */
+   resample it while the app animates (#24677). The ambient glows and base stops are derived from the active tone's
+   --tone-canvas / --tone-page so the glass keeps the tone's hue in every theme instead of a fixed cool blue (#25991). */
 :root[data-surface-style="liquid-glass"]:where(:not([data-desktop-glass="1"])) {
   --glass-backdrop:
-    radial-gradient(circle at 16% 18%, rgba(56, 189, 248, 0.23), transparent 50%),
-    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.20), transparent 52%),
-    var(--glass-backdrop-base, linear-gradient(135deg, #e5eaf4 0%, #edf1f8 55%, #e2e8f4 100%));
+    var(--glass-glow-a, radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--tone-page, #f7f7f9) 55%, transparent), transparent 50%)),
+    var(--glass-glow-b, radial-gradient(circle at 86% 14%, color-mix(in srgb, var(--tone-canvas, #f1f1f4) 70%, transparent), transparent 52%)),
+    var(--glass-backdrop-base, linear-gradient(135deg,
+      color-mix(in srgb, var(--tone-canvas, #f1f1f4) 94%, #ffffff) 0%,
+      var(--tone-page, #f7f7f9) 55%,
+      color-mix(in srgb, var(--tone-canvas, #f1f1f4) 96%, #000000) 100%));
 }
 :root[data-surface-style="liquid-glass"] [data-app-shell] :is([data-sidebar-root], [data-sidebar-rail], [data-sidebar-sticky]) {
   background: transparent;

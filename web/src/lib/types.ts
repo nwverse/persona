@@ -189,6 +189,8 @@ export interface SessionCapabilities {
   queue_edit?: boolean;
   queue_send_now?: boolean;
   approve?: boolean;
+  /** This session can receive replies to its native Codex async questions. */
+  answer_questions?: boolean;
   terminal?: boolean;
   attach?: boolean;
   /** Whether the runtime explicitly supports session model changes. */
@@ -563,6 +565,8 @@ export interface Session {
   origin?: string;
   /** What it was opened for: the inbox item, the task, the conversation, the channel, the extension. */
   origin_ref?: string;
+  /** The former conversation when the hub identifies this chat as a continuation. */
+  continued_from?: string;
   /** The extension whose token opened it, by id (docs/protocol/protocol.md "Origin of assistant chats"): noted when it
    *  opened, never backfilled; absent for any other and on older hubs. */
   opened_by?: string;
@@ -1187,6 +1191,9 @@ export interface GatedCommandSummary {
 }
 
 export interface Interaction {
+  native_question_indices?: number[];
+  question_source_unavailable?: boolean;
+  terminal_only?: boolean;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
