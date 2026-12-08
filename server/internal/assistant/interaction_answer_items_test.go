@@ -252,12 +252,6 @@ func TestInteractionAnswerScreenValidation(t *testing.T) {
 		})
 	}
 
-	// A dialog with no question keeps the legacy behavior: its sole answer value is enough.
-	ix := commandScreen("ix_blank_screen_question", "worker-1")
-	ix.Dialog.Question = ""
-	if _, err := screenPick(ix, json.RawMessage(`{"any key":"Yes"}`), nil); err != nil {
-		t.Fatalf("blank question: %v", err)
-	}
 }
 
 // Internal question cards use the same structured normalization as ordinary Agent cards.

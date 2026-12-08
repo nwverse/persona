@@ -77,14 +77,7 @@ func (s *Service) cardInSupervisionScope(ctx context.Context, cfg Settings, scop
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
-	machine := ix.MachineID
-	if s.devs != nil {
-		machine = s.devs.Canonical(machine)
-	}
-	t, found := s.taskOf(ctx, machine, ix.SessionID)
-	if !found {
-		t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
-	}
+	t, found := s.cardTask(ctx, ix)
 	if !found || t.Supervision == nil {
 		return false, nil
 	}
@@ -136,7 +129,7 @@ func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction)
 	}
 	// A dispatched agent's card climbs its custody chain (its to-do's ladder first, card_route.go) in every scope but
 	// "off", the owner's own switch: the scope governs only agents no party started.
-	if scope != agentCardSupervisionOff && s.dispatchedAgent(ctx, ix.MachineID, ix.SessionID) {
+	if scope != agentCardSupervisionOff && s.cardDispatch(ctx, ix) != "" {
 		return false
 	}
 	// A scheduled or hub-opened assistant conversation is known from what the manager persisted, so it keeps its

@@ -447,6 +447,8 @@ const ReasonDetachedApproved = "detached_approved"
 type ApprovalID string
 
 type Resolution struct {
+	// SupervisorDecision is in-process provenance. The node RPC exposes it only for a native Codex child approval.
+	SupervisorDecision bool `json:"-"`
 	// ModeActor is manager-authenticated display provenance for a plan mode change; callers cannot set it.
 	ModeActor *ModeActor `json:"mode_actor,omitempty"`
 	// Cancel discards only this question, without supplying answers or interrupting the task.
