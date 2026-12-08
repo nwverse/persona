@@ -338,7 +338,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
                 {blocker?.dialog && <span className="block">{t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog })}</span>}
               </p>
               <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <Button tone="primary" busy={busy && answering.key === "resend"} disabled={disabled} onClick={() => answer("resend", { option: kept }, t("assistant-decisionrow.chosen", { option: kept }))}>
+                <Button tone="primary" icon="send" busy={busy && answering.key === "resend"} disabled={disabled} onClick={() => answer("resend", { option: kept }, t("assistant-decisionrow.chosen", { option: kept }))}>
                   {t("todos.ask_resend")}
                 </Button>
                 {blocker?.mid && blocker.sid ? (
