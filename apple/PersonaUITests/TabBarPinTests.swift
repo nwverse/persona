@@ -121,8 +121,15 @@ final class TabBarPinTests: XCTestCase {
         // 4. A third asks which one it replaces; the rest stays where it was.
         hold("more-card-routines")
         item("more-pin", Self.pinNames).tap()
-        let replaceInbox = element("pins-replace-inbox")
-        XCTAssertTrue(replaceInbox.waitForExistence(timeout: 10), "no replace sheet:\n\(app.debugDescription)")
+        // An alert with its own Cancel, never a popover that hides it (DESIGN_SYSTEM.md 7).
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 10), "no replace alert:\n\(app.debugDescription)")
+        XCTAssertTrue(alert.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消", "キャンセル"])).firstMatch.exists,
+                      "the replace prompt has no visible Cancel:\n\(app.debugDescription)")
+        let byID = alert.buttons["pins-replace-inbox"]
+        let replaceInbox = byID.exists ? byID
+            : alert.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "收件箱", "Inbox")).firstMatch
+        XCTAssertTrue(replaceInbox.exists, "no Replace for the Inbox pin:\n\(app.debugDescription)")
         shot("5-replace")
         replaceInbox.tap()
         settle()

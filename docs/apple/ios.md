@@ -1207,8 +1207,11 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   (`app.navigation`), so no other device changes.
 - **Pinning** (#24480's third batch, `TabPins`): touch and hold a card of More for **Pin to Tab Bar** (or **Unpin
   from Tab Bar** on a pinned one) and **Reorder**. The iPhone shows two pins, between Agents and More (Assistant ·
-  Agents · pins · More); a third asks which of the two it replaces, and the new one takes that one's place. Touch and
-  hold a pinned tab to take it off. Reorder opens Settings › Sidebar Pages in a sheet, which drags the pages in an edit
+  Agents · pins · More); a third asks which of the two it replaces — an alert with its own Cancel, never a popover
+  that hides it (`DESIGN_SYSTEM.md` 7) — and the new one takes that one's place. Touch and hold a pinned tab to take
+  it off. **The pins keep the order they were pinned in** (the list's own order, every device's), not `pages.order`:
+  reordering the pages, here or on the web's sidebar, never moves the bar (decided 2026-12-08; swapping two pins is
+  not offered yet). Reorder opens Settings › Sidebar Pages in a sheet, which drags the pages in an edit
   mode and writes `pages.order`, the order More's cards and the web's sidebar read. A pin is a place of the strip
   (`ShellState.pins`, each a slot between the last page and More), drawn over the strip like More
   (`ShellView.pinOverlays`, `PinnedPlace`: the card's page as a place's root, ☰ and no Back, with a stack of its own),

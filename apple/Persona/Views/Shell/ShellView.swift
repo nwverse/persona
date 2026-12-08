@@ -124,9 +124,10 @@ struct ShellView: View {
             // The pins (#24480's third batch) the same way, each on its slot between the last page and More.
             .overlay { pinOverlays(width: g.size.width) }
             .overlay { moreOverlay(width: g.size.width) }
-            // Which pins this phone shows, from the list and More's cards, in a view of its own so the cards' counts
-            // do not lay the shell out again (`TabPinsFollower`).
-            .background { TabPinsFollower(shell: shell) }
+            // Which pins this phone shows, from the list and More's cards. A modifier, not a view: a view in this
+            // chain — even an empty background — stood in front of the pages for accessibility, so VoiceOver and
+            // XCUI could no longer reach the Agents rows or More's cards (#24480's third batch).
+            .onChange(of: TabPins.shownKeys(model: model), initial: true) { _, keys in shell.setPins(keys) }
             // Nothing stands in for the pages' own bars in the Tab Bar layout: each one slides with its page
             // (`ShellBarAtRest`). Drawn there, this is the old Assistant | Agents switch over a page that already has
             // the bar along its foot — two navigations at once, which is what a real phone showed (beta 343).
@@ -175,18 +176,22 @@ struct ShellView: View {
 
     /// The pinned pages over the strip (#24480's third batch): each rides the drag by the distance left to its slot, as
     /// More does, and only the one in front takes taps.
+    /// Nothing at all unless a pin is on screen — in front, or sliding through — as More's overlay: an overlay that is
+    /// there with nothing in it still stood in front of the pages for accessibility.
     @ViewBuilder private func pinOverlays(width: CGFloat) -> some View {
         let pager = shell.pager
-        ForEach(shell.pins, id: \.self) { key in
-            if let slot = shell.pinSlot(of: key) {
-                let delta = CGFloat(slot) - pager.position
-                let front = shell.pinShown == key
-                if front || (pager.moving && abs(delta) < 1) {
-                    PinnedPlaceHost(key: key)
-                        .offset(x: pager.moving ? delta * width : 0)
-                        .allowsHitTesting(!pager.moving && front)
-                        .accessibilityHidden(pager.moving || !front)
-                }
+        let drawn = shell.pins.compactMap { key -> (key: String, delta: CGFloat)? in
+            guard let slot = shell.pinSlot(of: key) else { return nil }
+            let delta = CGFloat(slot) - pager.position
+            return shell.pinShown == key || (pager.moving && abs(delta) < 1) ? (key, delta) : nil
+        }
+        if !drawn.isEmpty {
+            ForEach(drawn, id: \.key) { pin in
+                let front = shell.pinShown == pin.key
+                PinnedPlaceHost(key: pin.key)
+                    .offset(x: pager.moving ? pin.delta * width : 0)
+                    .allowsHitTesting(!pager.moving && front)
+                    .accessibilityHidden(pager.moving || !front)
             }
         }
     }
@@ -459,20 +464,6 @@ private struct TabBarHost: View {
             case .more: shell.showMore()
             }
         }
-    }
-}
-
-/// Tells the shell which pins this phone shows (`ShellState.setPins`), whenever the list or the cards change. Draws
-/// nothing; a view of its own so what it reads does not lay `ShellView` out again.
-private struct TabPinsFollower: View {
-    let shell: ShellState
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        let keys = TabPins.shown(model: model).map(\.id)
-        Color.clear
-            .onChange(of: keys, initial: true) { _, now in shell.setPins(now) }
-            .accessibilityHidden(true)
     }
 }
 

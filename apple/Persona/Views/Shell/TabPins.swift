@@ -20,6 +20,9 @@ import PersonaNavigationSchedules
         return nav.tabs.shown(room: room) { byID[$0.rawValue] != nil }.compactMap { byID[$0.rawValue] }
     }
 
+    /// The keys of the pins this phone shows: what the strip makes slots for (`ShellState.setPins`).
+    static func shownKeys(model: AppModel) -> [String] { shown(model: model).map(\.id) }
+
     /// The pinned cards this phone shows, from More's own list.
     static func shown(model: AppModel) -> [MorePage.Card] {
         let cards = MorePage.cards(model: model)
@@ -49,6 +52,7 @@ import PersonaNavigationSchedules
     #else
     static func shown(in cards: [MorePage.Card]) -> [MorePage.Card] { [] }
     static func shown(model: AppModel) -> [MorePage.Card] { [] }
+    static func shownKeys(model: AppModel) -> [String] { [] }
     @discardableResult static func pin(_ id: String, model: AppModel) -> Bool { false }
     static func unpin(_ id: String, model: AppModel) {}
     static func replace(_ old: String, with new: String, model: AppModel) {}

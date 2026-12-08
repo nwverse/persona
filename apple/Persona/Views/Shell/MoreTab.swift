@@ -69,25 +69,27 @@ struct MorePage: View {
         // button of the top bar
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("more-page")
-        // Both pins taken (#24480's third batch): which one the new page replaces. The rest of the list, pages this
-        // phone cannot show included, stays as it was (`NavigationTabs.replacing`).
+        // Both pins taken (#24480's third batch): which one the new page replaces. An alert with its own Cancel
+        // (DESIGN_SYSTEM.md 7): a popover hid Cancel behind a tap outside. The rest of the list, pages this phone
+        // cannot show included, stays as it was (`NavigationTabs.replacing`).
         .accessibleConfirmationDialog(
-            String(localized: "shell.pins.replace.title", defaultValue: "Replace a Pinned Page?",
-                   comment: "Title of the sheet asking which of the two pages pinned to the tab bar a new pin replaces"),
+            Text(String(localized: "shell.pins.replace.title", defaultValue: "Replace a Pinned Page?",
+                        comment: "Title of the sheet asking which of the two pages pinned to the tab bar a new pin replaces")),
             isPresented: Binding(get: { replacing != nil }, set: { if !$0 { replacing = nil } }),
-            titleVisibility: .visible, hasCancel: true
-        ) {
-            if let new = replacing {
-                ForEach(pins) { old in
-                    Button(String(localized: "shell.pins.replace.one", defaultValue: "Replace \(old.title)",
-                                  comment: "In the replace sheet: put the new pin where this pinned page (its name) is")) {
-                        TabPins.replace(old.id, with: new.id, model: model)
-                        replacing = nil
-                    }
-                    .accessibilityIdentifier("pins-replace-" + old.id)
+            titleVisibility: .visible, hasCancel: true, requiresVisibleCancel: true, presenting: replacing
+        ) { new in
+            ForEach(pins) { old in
+                Button(String(localized: "shell.pins.replace.one", defaultValue: "Replace \(old.title)",
+                              comment: "In the replace sheet: put the new pin where this pinned page (its name) is")) {
+                    TabPins.replace(old.id, with: new.id, model: model)
+                    replacing = nil
                 }
+                .accessibilityIdentifier("pins-replace-" + old.id)
             }
             Button(String(localized: "Cancel"), role: .cancel) { replacing = nil }
+        } message: { new in
+            Text(String(localized: "shell.pins.replace.message", defaultValue: "The tab bar holds two pinned pages. \(new.title) takes the place of the one you choose.",
+                        comment: "Under the replace sheet's title: the bar holds two pins; the new page (its name) takes the chosen one's place"))
         }
         // Reorder: the pages' order is navigation's `pages.order`, the one the web's sidebar and these cards read, so it
         // is arranged where it always is (Settings › Sidebar Pages), which drags in an edit mode and writes it.

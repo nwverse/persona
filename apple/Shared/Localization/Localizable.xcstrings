@@ -195517,6 +195517,30 @@
         }
       }
     },
+    "shell.pins.replace.message": {
+      "comment": "Under the replace sheet's title: the bar holds two pins; the new page (its name) takes the chosen one's place",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The tab bar holds two pinned pages. %@ takes the place of the one you choose."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タブバーに置けるピン留めページは 2 つです。選んだページの場所に「%@」が入ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签栏只放得下两个置顶页面，「%@」会放到你选的那个的位置。"
+          }
+        }
+      }
+    },
     "shell.pins.replace.one": {
       "comment": "In the replace sheet: put the new pin where this pinned page (its name) is",
       "extractionState": "manual",
