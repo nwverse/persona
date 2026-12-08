@@ -194,6 +194,7 @@ export function pointerAllowsFocusRestore(
 }
 
 export interface SideQuestionQuote {
+  readonly id?: string;
   readonly text: string;
   readonly from: string;
   readonly sourceUrl?: string;
@@ -312,7 +313,16 @@ export class SideQuestionTabBook {
     quote?: SideQuestionQuote,
     initialQuestion: string = ''
   ): string {
-    const quotes: SideQuestionQuote[] = quote && quote.text.trim() ? [quote] : [];
+    const quotes: SideQuestionQuote[] = quote && quote.text.trim()
+      ? [{
+          id: quote.id || ('q:' + draftId + ':0'),
+          text: quote.text,
+          from: quote.from,
+          sourceUrl: quote.sourceUrl,
+          sourceLabel: quote.sourceLabel,
+          messageId: quote.messageId
+        }]
+      : [];
     this.draftStates.set(draftId, { id: draftId, question: initialQuestion, quotes });
     this.rememberTab(ownerKey, machineId, parentId, draftId, true, sourceSessionId);
     return draftId;

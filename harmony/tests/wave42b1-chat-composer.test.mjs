@@ -114,7 +114,8 @@ test('#25896 Markdown parses entity links and resolves bare cached to-do titles 
     kind: 'task',
     id: 'todo_42',
     manager: 'mgr1',
-    openAddress: 'persona://task/todo_42'
+    itemId: undefined,
+    openAddress: 'persona://task/todo_42?manager=mgr1'
   });
 
   assert.equal(markdownMod.parseMarkdownEntityRoute('/s/box1/sess9')?.kind, 'agent');
@@ -262,7 +263,8 @@ test('#25990 ChatAttachments, AttachmentStrip, and Conversation wire preparing p
   assert.match(stripSrc, /attachment_cancel/);
   assert.match(stripSrc, /attachment_preparing/);
 
-  assert.match(convSrc, /!this\.attachments\.hasPreparing\(\)/);
+  assert.match(convSrc, /this\.attachments\.hasPreparing\(\)/);
+  assert.match(convSrc, /!preparing/);
   assert.match(convSrc, /chat_preparing_images/);
 });
 
@@ -421,4 +423,134 @@ test('Wave 42B1 honors Conversation.ets line budget, zero hex literals, no JSON.
       assert.ok(typeof entry.value === 'string' && entry.value.trim().length > 0, `Empty translation ${entry.name} in ${locale}`);
     }
   }
+});
+
+// ============================================================================
+// 8. Wave 42B1 adversarial review regressions (Fixes 1-6 + Minor notes)
+// ============================================================================
+
+test('Fix 1 & 2: parseMarkdownEntityRoute preserves ?manager= / ?at= and raw extractReplyEntityLinks preserves todo hoverId', () => {
+  const todosWithManager = [
+    { id: 'todo_42', title: 'Ship Wave 42B1', manager: 'mgr_b' },
+    { id: 'todo_42', title: 'Wrong manager task', manager: 'mgr_a' }
+  ];
+
+  // ?manager= and ?at= preserved on relative & persona:// routes
+  const scopedTodo = markdownMod.parseMarkdownEntityRoute('/todos/todo_42?manager=mgr_b');
+  assert.equal(scopedTodo?.kind, 'task');
+  assert.equal(scopedTodo?.id, 'todo_42');
+  assert.equal(scopedTodo?.manager, 'mgr_b');
+  assert.equal(scopedTodo?.openAddress, 'persona://task/todo_42?manager=mgr_b');
+
+  const queryTodo = markdownMod.parseMarkdownEntityRoute('/todos?id=todo_42&manager=mgr_b');
+  assert.equal(queryTodo?.kind, 'task');
+  assert.equal(queryTodo?.id, 'todo_42');
+  assert.equal(queryTodo?.manager, 'mgr_b');
+
+  const quoteConv = markdownMod.parseMarkdownEntityRoute('/persona/conv_9?at=msg_3&manager=mgr_b');
+  assert.equal(quoteConv?.kind, 'conversation');
+  assert.equal(quoteConv?.id, 'conv_9');
+  assert.equal(quoteConv?.itemId, 'msg_3');
+  assert.equal(quoteConv?.manager, 'mgr_b');
+
+  const quoteAgent = markdownMod.parseMarkdownEntityRoute('/s/box/sess_7?at=item_8&manager=mgr_b');
+  assert.equal(quoteAgent?.kind, 'agent');
+  assert.equal(quoteAgent?.machineId, 'box');
+  assert.equal(quoteAgent?.id, 'sess_7');
+  assert.equal(quoteAgent?.itemId, 'item_8');
+  assert.equal(quoteAgent?.manager, 'mgr_b');
+
+  const docRoute = markdownMod.parseMarkdownEntityRoute('/docs/roadmap-q4?manager=mgr_b');
+  assert.equal(docRoute?.kind, 'doc');
+  assert.equal(docRoute?.docKind, 'docs');
+  assert.equal(docRoute?.id, 'roadmap-q4');
+  assert.equal(docRoute?.manager, 'mgr_b');
+
+  assert.equal(markdownMod.stripPersonaUriQuery('persona://session/m1/s1?manager=other#frag'), 'persona://session/m1/s1');
+
+  // Extracting from pre-substitution raw markdown keeps hoverId alongside resolved title!
+  const raw = 'Check [todo_42](/todos/todo_42?manager=mgr_b) and [`my_func`](/docs/api).';
+  const links = markdownMod.extractReplyEntityLinks(raw, todosWithManager, 'mgr_a');
+  assert.equal(links.length, 2);
+  assert.equal(links[0].label, 'Ship Wave 42B1');
+  assert.equal(links[0].hoverId, 'todo_42');
+  assert.equal(links[0].manager, 'mgr_b');
+  assert.equal(links[0].isCodeLabel, false);
+  assert.equal(links[1].label, 'my_func');
+  assert.equal(links[1].isCodeLabel, true);
+
+  // AssistantMessage extracts entityLinks from pre-substitution raw text, computes full todosStamp,
+  // supports agent transcripts, and uses resolveChatEntityNavigation.
+  const assistantMsg = readEts('components/AssistantMessage.ets');
+  assert.ok(assistantMsg.includes('extractReplyEntityLinks(raw, todos, manager)'));
+  assert.ok(assistantMsg.includes("todos.map((e: TodoTitleEntry) => e.id + '=' + e.title"));
+  assert.ok(assistantMsg.includes('@Param agentTranscript: boolean = false'));
+  assert.ok(assistantMsg.includes('resolveChatEntityNavigation('));
+  assert.ok(!assistantMsg.includes('(link: ReplyEntityLinkItem, index: number) => String(index)'));
+
+  // MarkdownText renders linked code pills without underline & entity glyphs with semantic Colors.*
+  const mdText = readEts('components/MarkdownText.ets');
+  assert.ok(mdText.includes('Colors.aiWash'));
+  assert.ok(mdText.includes('Tokens.radiusBadge'));
+  assert.ok(mdText.includes('Colors.reference'));
+  assert.ok(mdText.includes('entityRoute('));
+});
+
+test('Fix 3-7: Attachment batch/paste queue, collapsed field hold, supervision pick/pre-transcript, tabs sync & offline cache', () => {
+  // Fix 3: ChatAttachments preserves remaining preparing items inside changeDraft & queues concurrent pastes
+  const chatAtt = readEts('models/ChatAttachments.ets');
+  assert.ok(chatAtt.includes('instance.mergeWithRemainingPreparing('));
+  assert.ok(chatAtt.includes('private pasteQueue:'));
+  assert.ok(!chatAtt.includes('if (!pm || this.busy) return false;'));
+
+  // Fix 4 & Minor 7b: Bounded hold_catcher height, expand button zIndex, unfocused draft hold, Pen sourceTool
+  const conv = readEts('components/Conversation.ets');
+  assert.ok(conv.includes("private collapsedFieldHoldEnabled(): boolean {\n    return !this.fieldFocused && !this.voiceHost.talkMode"));
+  assert.equal(conv.includes("Stack().width('100%').height('100%')"), false);
+  assert.ok(conv.includes("id('chat.composer.hold_catcher')"));
+  assert.ok(conv.includes(".zIndex(1)"));
+  assert.ok(conv.includes(".zIndex(2).onClick(() => this.expandDraftEditor()).id('chat.expand')"));
+  assert.ok(conv.includes('SourceTool.Pen'));
+  assert.ok(conv.includes('if (entry.item.message!.role === \'assistant\') AssistantMessage('));
+  assert.ok(conv.includes('handleChatLink('));
+  assert.ok(conv.includes('this.shouldAutoRestoreFocus()'));
+
+  // Fix 5: Supervision launcher gating + pre-transcript model display & duplicate skip
+  const modelSwitch = readEts('models/AssistantModelSwitch.ets');
+  assert.ok(modelSwitch.includes('executionRouteParts('));
+  assert.ok(modelSwitch.includes('!this.launcherEligibleForRule(option)'));
+
+  const modelSheet = readEts('components/AssistantModelSheet.ets');
+  assert.ok(modelSheet.includes('this.controller.launcherEligibleForRule(opt)'));
+  assert.ok(modelSheet.includes('activeLauncherEligible()'));
+
+  const composerModes = readEts('models/SessionComposerModes.ets');
+  assert.ok(composerModes.includes('resolvePreTranscriptDisplayModel('));
+  assert.ok(composerModes.includes('shouldSkipPreTranscriptPick('));
+  assert.ok(composerModes.includes('isAssistantRow('));
+
+  // Fix 6: Quote ID key, touch target >=44vp, tab/side sync, loading state & side_question_insert
+  const tabs = readEts('components/SideQuestionTabs.ets');
+  assert.ok(tabs.includes('.constraintSize({ minHeight: Tokens.touch })'));
+  assert.ok(tabs.includes('syncUnresolvedLiveTab()'));
+  assert.ok(tabs.includes("id('chat.side.loading')"));
+  assert.ok(!tabs.includes("draft.id + ':quote:' + String(index)"));
+
+  const sideViews = readEts('components/SideSessionsViews.ets');
+  assert.ok(sideViews.includes("@Event onInsertToMain"));
+  assert.ok(sideViews.includes("tr('side_question_insert')"));
+  assert.ok(sideViews.includes("'chat.side.insert_to_main.' + msg.id"));
+
+  const qBook = new sideChatMod.SideQuestionTabBook();
+  qBook.openNewDraftTab('acct', 'm1', 'p1', 'p1', 'draft:id_check', {
+    text: 'hello quote',
+    from: 'Assistant',
+    sourceUrl: '/persona/p1?at=m_1'
+  });
+  assert.equal(qBook.draftState('draft:id_check')?.quotes[0]?.id, 'q:draft:id_check:0');
+
+  // Minor 7a: ReplyFileRows tries thumbnail cache even when offline
+  const replyRows = readEts('components/ReplyFileRows.ets');
+  assert.ok(replyRows.includes('canUseThumbCache()'));
+  assert.ok(replyRows.includes('if (!this.thumbSupported()) {'));
 });

@@ -198,6 +198,7 @@ export class ChatAttachments {
   private storageOpening: Promise<LocalStore> | undefined;
   private pendingStorageWrites: Map<string, Promise<void>> = new Map();
   private cancelledPreparingIds: Set<string> = new Set();
+  private pasteQueue: Promise<boolean> = Promise.resolve(true);
 
   hasPreparing(): boolean {
     return this.attachments.some((item: ChatAttachment) => item.status === ATTACHMENT_STATUS_PREPARING);
@@ -266,6 +267,11 @@ export class ChatAttachments {
     await this.detachCurrent();
     if (requestRevision !== this.openRequestRevision) return;
     const openRevision = ++this.openRevision;
+    for (let i = 0; i < this.attachments.length; i++) {
+      if (this.attachments[i].status === ATTACHMENT_STATUS_PREPARING) {
+        this.cancelledPreparingIds.add(this.attachments[i].id);
+      }
+    }
     this.attachments = [];
     this.selectionRevision = 0;
     this.target = '';
@@ -325,7 +331,7 @@ export class ChatAttachments {
         const saved = await this.changeDraft(operation.target, storage, (latest: AttachmentDraft): void => {
           latest.attachments.forEach((item: ChatAttachment) => { if (item.status === 'uploading' || item.kind === 'file' && item.status === 'ready' && !item.remotePath) item.status = 'unknown'; });
         });
-        if (this.current(operation)) this.attachments = saved.attachments;
+        if (this.current(operation)) this.attachments = this.mergeWithRemainingPreparing(saved.attachments);
       }
       if (!this.current(operation)) return;
       this.restoring = false;
@@ -685,7 +691,7 @@ export class ChatAttachments {
         });
         stagedPath = '';
         if (!this.current(operation)) return;
-        this.selectionRevision = saved.selectionRevision; this.attachments = saved.attachments;
+        this.selectionRevision = saved.selectionRevision; this.attachments = this.mergeWithRemainingPreparing(saved.attachments);
       }
     } catch (error) {
       if (stagedPath) this.removeOwnedCopy(stagedPath);
@@ -797,7 +803,7 @@ export class ChatAttachments {
       const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
         draft.attachments = draft.attachments.filter((item: ChatAttachment) => item.id !== removed.id || item.revision !== removed.revision);
       });
-      if (this.current(operation)) this.attachments = saved.attachments;
+      if (this.current(operation)) this.attachments = this.mergeWithRemainingPreparing(saved.attachments);
       this.removeOwnedCopy(removed.localPath);
       if (this.current(operation)) this.errorKey = '';
     } catch (_) { if (this.current(operation)) this.errorKey = 'chat_attachment_storage_unavailable'; }
@@ -1479,7 +1485,9 @@ export class ChatAttachments {
           const owner = instance.capture();
           if (instance.target === target && owner && instance.current(owner)) {
             instance.selectionRevision = result.selectionRevision;
-            instance.attachments = result.attachments.map((item: ChatAttachment) => instance.copyAttachment(item));
+            instance.attachments = instance.mergeWithRemainingPreparing(
+              result.attachments.map((item: ChatAttachment) => instance.copyAttachment(item))
+            );
           }
         }
       }
@@ -1508,21 +1516,45 @@ export class ChatAttachments {
   /** Pack a pasted PixelMap from the system pasteboard as PNG and attach it cleanly inside sandbox storage. */
   async attachPastedPixelMap(pixelMap: Object): Promise<boolean> {
     const pm = pixelMap as image.PixelMap;
-    if (!pm || this.busy) return false;
+    if (!pm) return false;
     const placeholder = this.registerPreparingPlaceholder('pasted.png');
-    const packer = image.createImagePacker();
-    try {
-      const pngBytes = await packer.packToData(pm, { format: 'image/png', quality: 92 });
-      if (this.consumePreparingCancelled(placeholder.id)) return false;
-      const attached = await this.attachAnnotatedImageBytes(pngBytes, 'image/png', 'pasted.png', undefined, placeholder.id);
-      return !!attached;
-    } catch (error) {
-      this.dropPreparingPlaceholder(placeholder.id);
-      this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
-      return false;
-    } finally {
-      try { await packer.release(); } catch (_) {}
-    }
+    const capturedTarget = this.target;
+    const task = this.pasteQueue.catch(() => false).then(async (): Promise<boolean> => {
+      if (this.target !== capturedTarget || this.consumePreparingCancelled(placeholder.id)) {
+        this.dropPreparingPlaceholder(placeholder.id);
+        return false;
+      }
+      const packer = image.createImagePacker();
+      try {
+        const pngBytes = await packer.packToData(pm, { format: 'image/png', quality: 92 });
+        if (this.target !== capturedTarget || this.consumePreparingCancelled(placeholder.id)) {
+          this.dropPreparingPlaceholder(placeholder.id);
+          return false;
+        }
+        const deadline = Date.now() + 10000;
+        while (this.busy && Date.now() < deadline) {
+          if (this.target !== capturedTarget || this.consumePreparingCancelled(placeholder.id)) {
+            this.dropPreparingPlaceholder(placeholder.id);
+            return false;
+          }
+          await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 25); });
+        }
+        if (this.target !== capturedTarget || this.consumePreparingCancelled(placeholder.id)) {
+          this.dropPreparingPlaceholder(placeholder.id);
+          return false;
+        }
+        const attached = await this.attachAnnotatedImageBytes(pngBytes, 'image/png', 'pasted.png', undefined, placeholder.id);
+        return !!attached;
+      } catch (error) {
+        this.dropPreparingPlaceholder(placeholder.id);
+        this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
+        return false;
+      } finally {
+        try { await packer.release(); } catch (_) {}
+      }
+    });
+    this.pasteQueue = task.catch(() => false);
+    return task;
   }
 
   private decodeDraft(raw: string, target: string): AttachmentDraft {

@@ -54,13 +54,17 @@ export struct ReplyFileRows {
     return this.model.profile.hubId + '|' + this.model.profile.id + '|' + this.machineId + '|' + this.messageId;
   }
 
+  private canUseThumbCache(): boolean {
+    return hasFileThumbFeature(this.model.features) && !!this.machineId.trim();
+  }
+
   private thumbSupported(): boolean {
-    return hasFileThumbFeature(this.model.features) && !!this.machineId.trim() && this.model.connected;
+    return this.canUseThumbCache() && this.model.connected;
   }
 
   private currentSplit(): ReplyFileSplitResult {
     const failedSet: Set<string> = new Set(this.failedPaths);
-    return splitReplyFiles(this.filePaths, failedSet, this.thumbSupported());
+    return splitReplyFiles(this.filePaths, failedSet, this.canUseThumbCache());
   }
 
   aboutToAppear(): void {
@@ -83,6 +87,8 @@ export struct ReplyFileRows {
       this.failedPaths = [];
       this.loadingPaths.clear();
       this.releaseAllThumbnails();
+    } else if (this.model.connected && this.failedPaths.length > 0) {
+      this.failedPaths = [];
     }
     this.ensureThumbnails();
   }
@@ -96,7 +102,7 @@ export struct ReplyFileRows {
   }
 
   private ensureThumbnails(): void {
-    if (!this.thumbSupported()) return;
+    if (!this.canUseThumbCache()) return;
     const split = this.currentSplit();
     for (let i = 0; i < split.pictures.length; i++) {
       const path = split.pictures[i];
@@ -158,6 +164,11 @@ export struct ReplyFileRows {
             return;
           }
         }
+      }
+
+      if (!this.thumbSupported()) {
+        this.markFailed(path);
+        return;
       }
 
       const route = replyFileThumbPath(this.machineId, path, this.cwd || '~', REPLY_THUMB_SIZE_PX);

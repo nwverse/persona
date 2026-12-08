@@ -430,8 +430,10 @@ export type MarkdownEntityKind = 'task' | 'agent' | 'conversation' | 'doc';
 export interface MarkdownEntityRoute {
   readonly kind: MarkdownEntityKind;
   readonly id: string;
+  readonly docKind?: string;
   readonly machineId?: string;
   readonly manager?: string;
+  readonly itemId?: string;
   readonly openAddress: string;
 }
 
@@ -442,13 +444,17 @@ export interface TodoTitleEntry {
 }
 
 export interface ReplyEntityLinkItem {
+  readonly key: string;
   readonly kind: MarkdownEntityKind;
   readonly id: string;
+  readonly docKind?: string;
   readonly label: string;
   readonly hoverId: string;
   readonly url: string;
   readonly openAddress: string;
+  readonly machineId?: string;
   readonly manager?: string;
+  readonly itemId?: string;
   readonly isCodeLabel: boolean;
 }
 
@@ -478,6 +484,23 @@ function safeDecodeSegment(raw: string): string {
   }
 }
 
+function appendEntityQuery(base: string, manager?: string, itemId?: string): string {
+  const params: string[] = [];
+  if (manager) params.push('manager=' + encodeURIComponent(manager));
+  if (itemId) params.push('at=' + encodeURIComponent(itemId));
+  if (params.length === 0) return base;
+  return base + (base.includes('?') ? '&' : '?') + params.join('&');
+}
+
+export function stripPersonaUriQuery(address: string): string {
+  const clean = (address || '').trim();
+  if (!clean.startsWith('persona://')) return clean;
+  const hashIdx = clean.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
+  const qIdx = withoutHash.indexOf('?');
+  return qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+}
+
 export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRoute | undefined {
   const clean = (destination || '').trim();
   if (!clean || /[\u0000-\u0020\u007f<>"'\\]/.test(clean)) return undefined;
@@ -486,6 +509,7 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
   const pathOnly = qIndex >= 0 ? hashSplit.slice(0, qIndex) : hashSplit;
   const query = qIndex >= 0 ? hashSplit.slice(qIndex + 1) : '';
   const manager = queryParamValue(query, 'manager') || undefined;
+  const itemId = queryParamValue(query, 'at') || undefined;
 
   if (pathOnly.startsWith('persona://')) {
     const rest = pathOnly.slice('persona://'.length);
@@ -495,7 +519,13 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
     const tail = rest.slice(slash + 1);
     const parts = tail.split('/').filter((p: string) => p.length > 0).map(safeDecodeSegment);
     if (host === 'task' && parts.length === 1) {
-      return { kind: 'task', id: parts[0], manager, openAddress: 'persona://task/' + encodeURIComponent(parts[0]) };
+      return {
+        kind: 'task',
+        id: parts[0],
+        manager,
+        itemId,
+        openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(parts[0]), manager, itemId)
+      };
     }
     if (host === 'session' && parts.length === 2) {
       return {
@@ -503,11 +533,19 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
         id: parts[1],
         machineId: parts[0],
         manager,
-        openAddress: 'persona://session/' + encodeURIComponent(parts[0]) + '/' + encodeURIComponent(parts[1])
+        itemId,
+        openAddress: appendEntityQuery('persona://session/' + encodeURIComponent(parts[0]) + '/' + encodeURIComponent(parts[1]), manager, itemId)
       };
     }
     if (host === 'kb' && parts.length >= 2) {
-      return { kind: 'doc', id: parts.slice(1).join('/'), manager, openAddress: pathOnly };
+      return {
+        kind: 'doc',
+        docKind: parts[0],
+        id: parts.slice(1).join('/'),
+        manager,
+        itemId,
+        openAddress: appendEntityQuery(pathOnly, manager, itemId)
+      };
     }
     return undefined;
   }
@@ -516,7 +554,13 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
   const parts = pathOnly.slice(1).split('/').filter((p: string) => p.length > 0).map(safeDecodeSegment);
   if (parts.length === 2 && parts[0] === 'todos') {
     const id = parts[1];
-    return { kind: 'task', id, manager, openAddress: 'persona://task/' + encodeURIComponent(id) };
+    return { kind: 'task', id, manager, itemId, openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(id), manager, itemId) };
+  }
+  if (parts.length === 1 && parts[0] === 'todos') {
+    const todoId = queryParamValue(query, 'id');
+    if (todoId) {
+      return { kind: 'task', id: todoId, manager, itemId, openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(todoId), manager, itemId) };
+    }
   }
   if (parts.length === 3 && parts[0] === 's') {
     return {
@@ -524,21 +568,28 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
       id: parts[2],
       machineId: parts[1],
       manager,
-      openAddress: 'persona://session/' + encodeURIComponent(parts[1]) + '/' + encodeURIComponent(parts[2])
+      itemId,
+      openAddress: appendEntityQuery('persona://session/' + encodeURIComponent(parts[1]) + '/' + encodeURIComponent(parts[2]), manager, itemId)
     };
   }
   if (parts.length === 2 && parts[0] === 'persona') {
     const id = parts[1];
     const machine = queryParamValue(query, 'machine') || queryParamValue(query, 'machine_id');
-    return { kind: 'conversation', id, machineId: machine || undefined, manager, openAddress: clean };
+    return { kind: 'conversation', id, machineId: machine || undefined, manager, itemId, openAddress: clean };
   }
   if (parts.length >= 2 && (parts[0] === 'docs' || parts[0] === 'kb') && !markdownFilePath(pathOnly)) {
-    const id = parts.slice(1).join('/');
+    const isDocs = parts[0] === 'docs';
+    const docKind = isDocs ? 'docs' : (parts.length >= 3 ? parts[1] : 'docs');
+    const id = isDocs ? parts.slice(1).join('/') : (parts.length >= 3 ? parts.slice(2).join('/') : parts[1]);
     return {
       kind: 'doc',
+      docKind,
       id,
       manager,
-      openAddress: parts[0] === 'kb' ? 'persona://kb/' + parts.slice(1).map((p: string) => encodeURIComponent(p)).join('/') : clean
+      itemId,
+      openAddress: isDocs
+        ? clean
+        : appendEntityQuery('persona://kb/' + encodeURIComponent(docKind) + '/' + id.split('/').map((p: string) => encodeURIComponent(p)).join('/'), manager, itemId)
     };
   }
   return undefined;
@@ -555,7 +606,7 @@ export function resolveCachedTodoTitle(
   if (!route || route.kind !== 'task' || !route.id.startsWith('todo_')) {
     return { text: cleanLabel || url, hoverId: '', matched: false };
   }
-  const bare = cleanLabel === route.id || cleanLabel === url || cleanLabel === '/todos/' + route.id;
+  const bare = cleanLabel === route.id || cleanLabel === url || cleanLabel === '/todos/' + route.id || cleanLabel === '/todos?id=' + route.id;
   if (!bare) return { text: cleanLabel, hoverId: '', matched: false };
   const targetManager = (route.manager || defaultManager || '').trim();
   for (let i = 0; i < todos.length; i++) {
@@ -578,7 +629,7 @@ export function resolveReplyMarkdownLinks(
   todos: readonly TodoTitleEntry[],
   defaultManager: string = ''
 ): string {
-  if (!source || todos.length === 0 || (!source.includes('todo_') && !source.includes('/todos/') && !source.includes('persona://task/'))) {
+  if (!source || todos.length === 0 || (!source.includes('todo_') && !source.includes('/todos') && !source.includes('persona://task/'))) {
     return source;
   }
   const lines = source.split('\n');
@@ -631,17 +682,21 @@ export function extractReplyEntityLinks(
         if (route || isCode) {
           const rawLabel = markdownInlineText(node.children).trim() || node.url;
           const resolved = resolveCachedTodoTitle(rawLabel, node.url, todos, defaultManager);
-          const key = node.url + '|' + resolved.text;
+          const key = node.url + '|' + resolved.text + '|' + (route?.manager || '');
           if (!seen.has(key)) {
             seen.add(key);
             items.push({
+              key,
               kind: route ? route.kind : 'doc',
               id: route ? route.id : rawLabel,
+              docKind: route?.docKind,
               label: isCode ? rawLabel : resolved.text,
               hoverId: isCode ? '' : resolved.hoverId,
               url: node.url,
               openAddress: route ? route.openAddress : node.url,
+              machineId: route?.machineId,
               manager: route?.manager,
+              itemId: route?.itemId,
               isCodeLabel: isCode
             });
           }

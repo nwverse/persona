@@ -37,6 +37,7 @@ export struct SideQuestionTabsBar {
   @Param tabsStore: SideQuestionTabsStore = sideQuestionTabsStore;
   @Event onSelectSide: (row: ResourceRow) => void = () => {};
   @Event onSelectTab: (tabId: string) => void = () => {};
+  @Event onClearSideRow: () => void = () => {};
   @Event onPromoted: (row: ResourceRow) => void = () => {};
   @Event onCloseAll: () => void = () => {};
   @Event onLink: (address: string) => void = () => {};
@@ -78,6 +79,13 @@ export struct SideQuestionTabsBar {
     return tr('side_question_action');
   }
 
+  @Monitor('sides.rows', 'parentModel.sessions', 'parentModel.conversations', 'activeTabId')
+  syncUnresolvedLiveTab(): void {
+    if (!this.activeTabId || this.activeTabId.startsWith('draft:') || this.activeSideRow) return;
+    const row = this.liveRowForTab(this.activeTabId);
+    if (row) this.onSelectSide(row);
+  }
+
   private selectTab(tab: SideQuestionTab): void {
     Haptics.tap();
     this.historyOpen = false;
@@ -85,6 +93,7 @@ export struct SideQuestionTabsBar {
     if (!tab.isDraft) {
       const row = this.liveRowForTab(tab.id);
       if (row) this.onSelectSide(row);
+      else this.onClearSideRow();
     }
   }
 
@@ -94,6 +103,7 @@ export struct SideQuestionTabsBar {
     if (tabId === this.activeTabId) {
       if (!nextId) {
         this.onSelectTab('');
+        this.onClearSideRow();
         return;
       }
       this.onSelectTab(nextId);
@@ -101,6 +111,7 @@ export struct SideQuestionTabsBar {
       if (nextTab && !nextTab.isDraft) {
         const row = this.liveRowForTab(nextTab.id);
         if (row) this.onSelectSide(row);
+        else this.onClearSideRow();
       }
     }
   }
@@ -264,6 +275,8 @@ export struct SideQuestionTabsBar {
           }
           .padding(0)
           .backgroundColor(Color.Transparent)
+          .constraintSize({ minHeight: Tokens.touch })
+          .accessibilityText(quote.sourceLabel || quote.from || quote.sourceUrl)
           .onClick(() => { if (quote.sourceUrl) this.onLink(quote.sourceUrl); })
         } else if (quote.from) {
           Text(quote.from)
@@ -318,7 +331,7 @@ export struct SideQuestionTabsBar {
 
       ForEach(draft.quotes.slice(), (q: SideQuestionQuote, index: number) => {
         this.quotePreviewCard(draft, q, index)
-      }, (_q: SideQuestionQuote, index: number) => draft.id + ':quote:' + String(index))
+      }, (q: SideQuestionQuote) => q.id || (draft.id + ':quote:' + q.text))
 
       TextArea({ text: draft.question, placeholder: tr('side_question_btw') })
         .width('100%')
@@ -372,7 +385,7 @@ export struct SideQuestionTabsBar {
           Row({ space: Tokens.spaceXs }) {
             ForEach(this.openTabs().slice(), (tab: SideQuestionTab) => {
               this.tabPill(tab)
-            }, (tab: SideQuestionTab, index: number) => String(index) + ':' + tab.id + ':' + (tab.isDraft ? 'd' : 's'))
+            }, (tab: SideQuestionTab) => tab.id + ':' + (tab.isDraft ? 'd' : 's'))
           }
         }
         .layoutWeight(1)
@@ -474,8 +487,8 @@ export struct SideQuestionTabsBar {
             .borderRadius(Tokens.radiusControl)
             .backgroundColor(Colors.sheetCard)
             .onClick(() => this.reopenDraft(draftTab))
-            .id('chat.side.history.draft.' + String(index))
-          }, (draftTab: SideQuestionTab, index: number) => String(index) + ':' + draftTab.id)
+            .id('chat.side.history.draft.' + draftTab.id)
+          }, (draftTab: SideQuestionTab) => draftTab.id)
 
           ForEach(this.sides.rows, (entry: SideSessionRow) => {
             Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
@@ -515,6 +528,20 @@ export struct SideQuestionTabsBar {
 
       if (this.activeDraft()) {
         this.draftComposer(this.activeDraft()!)
+      } else if (!this.activeSideRow && !!this.activeTabId) {
+        Row({ space: Tokens.spaceS }) {
+          LoadingProgress().width(18).height(18).color(Colors.secondary)
+          Text(tr('loading'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
+        }
+        .width('100%')
+        .padding(Tokens.section)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .id('chat.side.loading')
       } else if (!this.activeSideRow) {
         Column({ space: Tokens.gap }) {
           Text(tr('side_question_empty'))

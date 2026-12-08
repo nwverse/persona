@@ -21,6 +21,7 @@
     { "name": "side_question_promote_confirm", "value": "Continue this side question as a regular conversation? It will appear in the chat list and use regular conversation permissions." },
     { "name": "side_question_btw", "value": "Ask a side question" },
     { "name": "side_question_read_only_default", "value": "Read-only by default" },
-    { "name": "side_question_read_only_hint", "value": "Uses the main conversation’s permissions and tools. Reads and answers by default; acts when you explicitly ask. Dispatched tasks stay supervised by the main conversation." }
+    { "name": "side_question_read_only_hint", "value": "Uses the main conversation’s permissions and tools. Reads and answers by default; acts when you explicitly ask. Dispatched tasks stay supervised by the main conversation." },
+    { "name": "assistant_supervision_unavailable", "value": "Supervision policy requires Claude Code or Codex." }
   ]
 }

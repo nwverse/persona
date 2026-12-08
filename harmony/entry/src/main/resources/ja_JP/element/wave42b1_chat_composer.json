@@ -21,6 +21,7 @@
     { "name": "side_question_promote_confirm", "value": "このサイド質問を通常の会話に変換しますか？会話一覧に表示され、通常の会話の権限が適用されます。" },
     { "name": "side_question_btw", "value": "サイド質問をする" },
     { "name": "side_question_read_only_default", "value": "既定では読み取りのみ" },
-    { "name": "side_question_read_only_hint", "value": "元の会話と同じ権限とツールを使用します。既定では調査と回答を行い、明示的な依頼があれば操作します。依頼したタスクは元の会話が管理します。" }
+    { "name": "side_question_read_only_hint", "value": "元の会話と同じ権限とツールを使用します。既定では調査と回答を行い、明示的な依頼があれば操作します。依頼したタスクは元の会話が管理します。" },
+    { "name": "assistant_supervision_unavailable", "value": "監視ポリシーにより Claude Code または Codex が必要です。" }
   ]
 }

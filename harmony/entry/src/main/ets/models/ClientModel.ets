@@ -108,8 +108,6 @@ import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachin
 import { parseAssistantActionSource } from '../core/CardReplyPlace';
 import type { CardReplyParsed } from '../core/CardReplyPlace';
 import { extractSideRequest } from '../core/SideRequest';
-import { promoteSideQuestionBody, promoteSideQuestionPath } from '../core/SideChat';
-import { sessionDisplayModel } from '../core/ComposerIdentity';
 import type { SideRequestExtraction } from '../core/SideRequest';
 import { OwnSendsBook, filterWithdrawnItems, restorableTextForOwnSend, withdrawnClientMsgIds, withdrawnClientMsgIdSet } from '../core/WithdrawnMessages';
 import type { WithdrawnPendingRef } from '../core/WithdrawnMessages';
@@ -6441,8 +6439,10 @@ export class ClientModel {
     const isAssistant = sideRow.kind === 'conversation' || Wire.bool(data, 'assistant') || Wire.text(data, 'origin') === 'aside';
     const sid = sideRow.session || Wire.text(data, 'session_id') || sideRow.id;
     const mid = sideRow.machine || this.mainMachineId;
-    const path = promoteSideQuestionPath(isAssistant, mid, sid);
-    const body = promoteSideQuestionBody(isAssistant);
+    const path = isAssistant
+      ? '/api/v1/assistant/conversations/' + segment(sid) + '/aside/promote'
+      : '/api/v1/sessions/' + segment(mid) + '/' + segment(sid) + '/fork';
+    const body: Record<string, Object> = isAssistant ? {} : Wire.payload(['promote_side'], [true]);
     await this.repo().call(path, 'POST', body, util.generateRandomUUID());
     if (this.demo) this.refreshDemo();
     else await this.refresh();
@@ -6900,8 +6900,7 @@ export class ClientModel {
       }
       return '';
     }
-    const resolved = sessionDisplayModel(data as Object as JsonObject, cached);
-    return resolved !== undefined ? resolved : '';
+    return cached.trim();
   }
   async createAgent(prompt: string, machine: ResourceRow, directory: string, launcher: string, todoId: string = '', admit?: () => boolean, workspaceId: string = '', host: string = '', model: string = '', effort: string = '', tabName: string = '', agent: string = '', permissionMode: string = ''): Promise<ResourceRow> {
     if (machine.manager !== this.profile.manager) throw new Error('request_updated');
