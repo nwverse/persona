@@ -439,6 +439,27 @@ describe("where the numbers came from (#2595)", () => {
       await initI18n("zh-Hans");
     }
   });
+  it("keeps the connected strip button's content-derived accessible name instead of overriding it (D13 finding 4)", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(<UsageBars accounts={[account("claude", 10, 30, { provider: "claude", name: "Claude Code" })]} now={NOW} />),
+      );
+      const stripBtn = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+      expect(stripBtn).not.toBeNull();
+      // Connected state: no overriding aria-label (the old `unconnectedTip ?? tr("usage.title")` fallback replaced
+      // the name built from visible provider names, percentages and warnings with just the title).
+      expect(stripBtn.getAttribute("aria-label")).toBeNull();
+      // The accessible name still comes from the visible summary content, and the tooltip keeps the title fallback.
+      expect(stripBtn.textContent).toContain("Claude Code");
+      expect(stripBtn.title).toBe(t("usage.title"));
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
   it("shows agy quota windows instead of its missing-data row", () => {
     const live = [account("agy", 25, 75, { provider: "agy", name: "Antigravity", local: true })];
     const unconnected = unconnectedUsageProviders([{ name: "agy", agent: "agy" }], live);
