@@ -3091,9 +3091,9 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
   - `repo.mirror.remove`: waits for any in-flight sync on that repository,
-    safely deletes `<repo_id>.git` and its metadata/lock under
+    safely deletes `<repo_id>.git` and its metadata under
     `~/.persona/repos/`, and reports `freed_bytes`.
-- **Manager persistence & opt-in periodic sync (`server/internal/assistant/repositorystore/repo_mirrors.go`, `server/internal/assistant/repo_mirrors.go`)**:
+- **Manager persistence & opt-in periodic sync (`server/internal/assistant/repositorystore/repo_mirrors.go`, `server/internal/assistant/repomirrors/repomirrors.go`)**:
   - Per-`(machine, repo_id)` mirror settings and sync status live in
     Manager-owned table `repo_mirrors` (migration
     `20261122172523_repo_mirrors.sql`, keeping Hub thin).
