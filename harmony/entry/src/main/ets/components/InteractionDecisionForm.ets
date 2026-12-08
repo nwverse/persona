@@ -55,6 +55,7 @@ import {
   heldBodyText,
   heldDisplaySender,
   type HeldMessageData,
+  heldResolutionOption,
   heldResolutionSummaryKey,
   heldWhy,
   parseHeldMessage
@@ -177,6 +178,7 @@ export struct InteractionDecisionForm {
     this.denyExplaining = false;
     this.detailsOpen = false;
     this.detailsSenderText = '';
+    this.detailsHideOriginal = false;
     this.detailsReferences = '';
   }
 
@@ -224,7 +226,8 @@ export struct InteractionDecisionForm {
     rawLabel: string = '',
     rawText: string = '',
     referencesText: string = '',
-    senderText: string = ''
+    senderText: string = '',
+    hideOriginal: boolean = false
   ): void {
     this.detailsTitle = title || tr('disclosure_details');
     this.detailsSubtitle = this.request.kind === 'permission' ? interactionPermissionTool(this.request) : '';
@@ -236,7 +239,8 @@ export struct InteractionDecisionForm {
     this.detailsExplainText = explainText;
     this.detailsReferences = referencesText;
     this.detailsRawLabel = rawLabel;
-    this.detailsRawText = rawText || this.originalPayloadText();
+    this.detailsHideOriginal = hideOriginal;
+    this.detailsRawText = hideOriginal ? '' : (rawText || this.originalPayloadText());
     this.detailsOpen = true;
   }
 
@@ -249,18 +253,19 @@ export struct InteractionDecisionForm {
     if (!this.admission()) return;
     const title = held.from ? tr('held_title').replace('{from}', held.from) : tr('held_title_unknown');
     const why = heldWhy(held.cause, held.from);
-    const whyText = why.from ? tr(why.key).replace('{from}', why.from) : tr(why.key);
+    const whyText = !why.key ? '' : (why.from ? tr(why.key).replace('{from}', why.from) : tr(why.key));
     this.openCardDetails(
       title,
       heldBodyText(held) || tr('held_no_body'),
       'text',
       false,
-      tr('held_why_label'),
+      whyText ? tr('held_why_label') : '',
       whyText,
       '',
       '',
       '',
-      heldDisplaySender(held)
+      held.from ? heldDisplaySender(held) : '',
+      true
     );
   }
 
@@ -277,6 +282,7 @@ export struct InteractionDecisionForm {
       referencesText: this.detailsReferences,
       rawLabel: this.detailsRawLabel,
       rawText: this.detailsRawText,
+      hideOriginal: this.detailsHideOriginal,
       requestKey: this.request.id + ':' + this.request.raw,
       onLink: (address: string) => this.openDeliverableLink(address),
       onClose: () => { this.detailsOpen = false; }
@@ -476,6 +482,7 @@ export struct InteractionDecisionForm {
   @Local private detailsExplainText: string = '';
   @Local private detailsRawLabel: string = '';
   @Local private detailsRawText: string = '';
+  @Local private detailsHideOriginal: boolean = false;
   @Local private detailsReferences: string = '';
   private explainMounted: boolean = false;
   private aiExplanationSeq: number = 0;
@@ -505,7 +512,7 @@ export struct InteractionDecisionForm {
   }
 
   private resetForm(): void {
-    this.cardFolded = false; this.questionPage=0; this.reviewingQuestions=false; this.otherQuestion=''; this.detailsOpen=false; this.detailsSenderText=''; this.detailsReferences='';
+    this.cardFolded = false; this.questionPage=0; this.reviewingQuestions=false; this.otherQuestion=''; this.detailsOpen=false; this.detailsSenderText=''; this.detailsHideOriginal=false; this.detailsReferences='';
     this.denyExplaining = false;
     this.fullPlan = false;
     this.selected = '';
@@ -969,10 +976,8 @@ export struct InteractionDecisionForm {
             this.model.error = senderErr;
           } else if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'outbound_card_only'].includes(err.code)) {
             this.model.error = err.code;
-          } else if (err.code) {
-            this.model.error = err.code;
           } else if (!this.model.error) {
-            this.model.error = 'failed';
+            this.model.error = (err.code && tr(err.code) !== err.code) ? err.code : 'failed';
           }
         } else if (!this.model.error) {
           this.model.error = 'failed';
@@ -1024,7 +1029,7 @@ export struct InteractionDecisionForm {
           if (err instanceof HttpFailure) {
             const senderErr = outboundSenderErrorKey(err.status, err.code, err.rawBody, err.message);
             if (senderErr) this.model.error = senderErr;
-            else if (err.code) this.model.error = err.code;
+            else if (err.code && tr(err.code) !== err.code) this.model.error = err.code;
             else if (!this.model.error) this.model.error = 'failed';
           } else if (!this.model.error) {
             this.model.error = 'failed';
@@ -1960,15 +1965,15 @@ export struct InteractionDecisionForm {
           canHandBack: !this.supervisorHeld && interactionCanHandBack(this.request),
           errorText: this.taskQueue ? this.taskQueue.error : this.model.error,
           onDeliver: () => {
-            const held = this.heldMessageData();
-            if (held && held.deliver) {
-              this.submitFromCard(held.deliver);
+            const option = heldResolutionOption(this.heldMessageData(), 'deliver');
+            if (option) {
+              this.submitFromCard(option);
             }
           },
           onDeny: () => {
-            const held = this.heldMessageData();
-            if (held && held.deny) {
-              this.submitFromCard(held.deny);
+            const option = heldResolutionOption(this.heldMessageData(), 'deny');
+            if (option) {
+              this.submitFromCard(option);
             }
           },
           onHandBack: () => {

@@ -23,8 +23,8 @@ items:
         status: gap
         note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
       harmony:
-        status: experiment
-        note: Default-off agent communication switch with approval polling, scoped delegation list, and owner-confirmed one-tap revocation in Settings Safety and agent permission settings.
+        status: gap
+        note: Settings default-off agent communication switch (`202` owner-approval flow), scoped delegation list, and one-tap revocation shipped; Task Detail and Agent Session Info inline scope panels remain pending for Wave 44.
     exit_bar: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
     evidence:
       issues: [22464]

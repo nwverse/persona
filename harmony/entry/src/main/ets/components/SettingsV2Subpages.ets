@@ -2,7 +2,9 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import {
+  autonomyAuditErrorKey,
   buildAutopullIdleDirectionsPayload,
+  classifyAutonomyAuditError,
   isAutopullIdleDirectionsSupported,
   resolveAutopullIdleDirections
 } from '../core/AutonomyAudit';
@@ -47,6 +49,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, SessionLauncher, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { HttpFailure } from '../platform/HubTransport';
 import { AgentCommunicationScopesCard } from './AgentCommunicationScopesCard';
 import { AutonomyAuditSheet } from './AutonomyAuditSheet';
 import { PersonaEmptyState } from './PersonaEmptyState';
@@ -1628,6 +1631,7 @@ export struct AutonomyAutomationSettingsSection {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private autopullIdleDirections: boolean = false;
   @Local private autopullSupported: boolean = false;
+  @Local private autopullCanWrite: boolean = true;
   @Local private autopullSaving: boolean = false;
   @Local private autopullError: string = '';
   @Local private auditOpen: boolean = false;
@@ -1676,8 +1680,8 @@ export struct AutonomyAutomationSettingsSection {
         managerHeader(manager)
       );
       if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
-      this.autopullSupported = isAutopullIdleDirectionsSupported(res) ||
-        typeof res['orchestration_policy'] === 'string';
+      this.autopullSupported = isAutopullIdleDirectionsSupported(res);
+      this.autopullCanWrite = res['read_only'] !== true && res['can_write'] !== false;
       this.autopullIdleDirections = resolveAutopullIdleDirections(res);
       this.autopullError = '';
     } catch (_) {
@@ -1685,8 +1689,12 @@ export struct AutonomyAutomationSettingsSection {
     }
   }
 
+  private canEditAutopull(): boolean {
+    return this.autopullCanWrite && !this.autopullSaving && this.model.connected && !this.model.demo;
+  }
+
   private async setAutopullIdleDirections(nextValue: boolean): Promise<void> {
-    if (this.autopullSaving || !this.model.connected || this.model.demo) return;
+    if (!this.canEditAutopull()) return;
     const owner = this.model;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
@@ -1718,7 +1726,20 @@ export struct AutonomyAutomationSettingsSection {
       if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
       Haptics.error();
       this.autopullIdleDirections = prev;
-      this.autopullError = trError(err instanceof Error ? err.message : String(err));
+      if (err instanceof HttpFailure) {
+        const kind = classifyAutonomyAuditError(err.status, err.code || '', err.rawBody || '');
+        const key = autonomyAuditErrorKey(kind);
+        if (kind !== 'failed' && key) {
+          this.autopullError = tr(key);
+        } else if (err.userMessage) {
+          this.autopullError = err.userMessage;
+        } else {
+          const translated = err.code ? trError(err.code) : '';
+          this.autopullError = translated && translated !== tr('failed') ? translated : tr('autonomy_error_failed');
+        }
+      } else {
+        this.autopullError = trError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (this.mounted) {
         this.autopullSaving = false;
@@ -1761,7 +1782,7 @@ export struct AutonomyAutomationSettingsSection {
 
             Toggle({ type: ToggleType.Switch, isOn: this.autopullIdleDirections })
               .selectedColor(Colors.action)
-              .enabled(!this.autopullSaving && this.model.connected && !this.model.demo)
+              .enabled(this.canEditAutopull())
               .accessibilityText(tr('model_led_setting_autopull_idle_directions'))
               .onChange((checked: boolean) => {
                 if (checked !== this.autopullIdleDirections) {

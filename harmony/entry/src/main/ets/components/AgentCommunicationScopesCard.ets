@@ -36,13 +36,14 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 interface ParsedCommError {
   status: number;
   code: string;
+  rawBody: string;
 }
 
 function httpErrorCode(err: Object): ParsedCommError {
   if (err instanceof HttpFailure) {
-    return { status: err.status, code: err.code || '' };
+    return { status: err.status, code: err.code || '', rawBody: err.rawBody || '' };
   }
-  return { status: 0, code: '' };
+  return { status: 0, code: '', rawBody: '' };
 }
 
 @ComponentV2
@@ -133,6 +134,7 @@ export struct AgentCommunicationScopesCard {
     switch (kind) {
       case 'forbidden': return 'agent_comm_error_forbidden';
       case 'conflict': return 'agent_comm_error_conflict';
+      case 'bad_request': return 'agent_comm_error_bad_request';
       case 'unavailable': return 'agent_comm_error_unavailable';
       case 'already_removed': return 'agent_comm_already_removed';
       default: return 'failed';
@@ -187,8 +189,10 @@ export struct AgentCommunicationScopesCard {
     } catch (err) {
       if (!valid()) return;
       const info = httpErrorCode(err as Object);
-      const kind = classifyOutboundError(info.status, info.code);
-      this.loadError = tr(this.errorKeyForKind(kind));
+      const kind = classifyOutboundError(info.status, info.code, info.rawBody);
+      this.loadError = kind !== 'failed'
+        ? tr(this.errorKeyForKind(kind))
+        : (info.code ? trError(info.code) : tr('failed'));
     } finally {
       if (valid()) {
         this.loading = false;
@@ -254,8 +258,21 @@ export struct AgentCommunicationScopesCard {
         this.toggleNotice = tr('agent_comm_declined_notice');
       }
       await this.reloadAll();
-    } catch (_) {
-      if (!this.mounted || mySeq !== this.pollSeq) return;
+    } catch (err) {
+      if (!this.mounted || mySeq !== this.pollSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      const info = httpErrorCode(err as Object);
+      if (info.status === 404 || info.status === 403 || info.status === 401) {
+        this.stopPolling();
+        this.pendingApprovalId = '';
+        if (info.status === 404) {
+          this.toggleNotice = tr('agent_comm_declined_notice');
+        } else {
+          const kind = classifyOutboundError(info.status, info.code, info.rawBody);
+          this.toggleError = tr(this.errorKeyForKind(kind));
+        }
+        await this.reloadAll();
+        return;
+      }
       this.scheduleNextPoll(approvalId, mySeq);
     }
   }
@@ -303,8 +320,10 @@ export struct AgentCommunicationScopesCard {
       if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
       Haptics.error();
       const info = httpErrorCode(err as Object);
-      const kind = classifyOutboundError(info.status, info.code);
-      this.toggleError = info.code ? trError(info.code) : tr(this.errorKeyForKind(kind));
+      const kind = classifyOutboundError(info.status, info.code, info.rawBody);
+      this.toggleError = kind !== 'failed'
+        ? tr(this.errorKeyForKind(kind))
+        : (info.code ? trError(info.code) : tr('failed'));
     } finally {
       if (this.mounted) {
         this.toggleSubmitting = false;
@@ -371,7 +390,7 @@ export struct AgentCommunicationScopesCard {
     } catch (err) {
       if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
       const info = httpErrorCode(err as Object);
-      const kind = classifyRevokeAgentCommunicationError(info.status, info.code);
+      const kind = classifyRevokeAgentCommunicationError(info.status, info.code, info.rawBody);
       if (kind === 'already_removed') {
         this.grants = removeRevokedAgentCommunicationGrant(this.grants, grantId);
         toastCenter.info(tr('agent_comm_already_removed'));
@@ -381,7 +400,9 @@ export struct AgentCommunicationScopesCard {
         void this.reloadAll();
       } else {
         Haptics.error();
-        this.revokeError = tr(this.errorKeyForKind(kind));
+        this.revokeError = kind !== 'failed'
+          ? tr(this.errorKeyForKind(kind))
+          : (info.code ? trError(info.code) : tr('failed'));
       }
     } finally {
       if (this.mounted) {
@@ -536,6 +557,7 @@ export struct AgentCommunicationScopesCard {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.danger)
             .backgroundColor(Colors.dangerWash)
+            .accessibilityText(tr('agent_comm_revoke'))
             .enabled(!this.revokingId && this.model.connected && !this.model.demo)
             .onClick(() => {
               Haptics.tap();
@@ -622,6 +644,7 @@ export struct AgentCommunicationScopesCard {
                 .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('buttonSecondary'))
                 .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .accessibilityText(tr('agent_comm_pending_retry'))
                 .onClick(() => {
                   Haptics.tap();
                   if (this.pendingApprovalId) {
@@ -695,7 +718,9 @@ export struct AgentCommunicationScopesCard {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.link)
+              .accessibilityText(tr('retry'))
               .onClick(() => { void this.reloadAll(); })
+              .id('agent_comm.reload')
           }
           .width('100%')
         } else if (this.revokeError) {

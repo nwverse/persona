@@ -30,6 +30,7 @@
     { "name": "agent_comm_already_removed", "value": "This communication scope was already removed." },
     { "name": "agent_comm_error_forbidden", "value": "Read-only mode cannot change or revoke communication settings." },
     { "name": "agent_comm_error_conflict", "value": "Another update conflicted with this action. Refreshed latest state." },
+    { "name": "agent_comm_error_bad_request", "value": "Invalid communication settings request." },
     { "name": "agent_comm_error_unavailable", "value": "Hub service is temporarily unavailable." },
 
     { "name": "autonomy_audit_title", "value": "Autonomous action log" },
@@ -91,8 +92,8 @@
     { "name": "held_why_label", "value": "Why held" },
     { "name": "held_why_no_mode", "value": "Held because no mode was stated while running without prompts." },
     { "name": "held_why_mismatch", "value": "Held because {from}'s permission mode does not match this session." },
+    { "name": "held_why_mismatch_unknown", "value": "Held because the sender's permission mode does not match this session." },
     { "name": "held_why_setting", "value": "Held because this session holds inbound messages for review." },
-    { "name": "held_why_fallback", "value": "Held by Claude Code until you choose whether to deliver it." },
     { "name": "held_deliver", "value": "Deliver" },
     { "name": "held_deny", "value": "Don't deliver" },
     { "name": "held_no_keys", "value": "Options could not be read reliably; handle this dialog on the computer." },

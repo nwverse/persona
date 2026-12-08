@@ -99,9 +99,13 @@ export function parseHeldMessage(
 export function heldWhy(cause: string, from: string): HeldWhyResult {
   const sender = (from || '').trim();
   if (cause === 'no_mode') return { key: 'held_why_no_mode', from: sender };
-  if (cause === 'mismatch') return { key: 'held_why_mismatch', from: sender };
-  if (cause === 'setting') return { key: 'held_why_setting', from: sender };
-  return { key: 'held_why_fallback', from: sender };
+  if (cause === 'mismatch') {
+    return sender
+      ? { key: 'held_why_mismatch', from: sender }
+      : { key: 'held_why_mismatch_unknown', from: '' };
+  }
+  if (cause === 'setting') return { key: 'held_why_setting', from: '' };
+  return { key: '', from: '' };
 }
 
 export function heldDisplaySender(held: HeldMessageData): string {
@@ -139,16 +143,12 @@ export function heldMessagePreview(
   return { text: joined, truncated };
 }
 
-export function buildHeldResolutionPayload(
-  held: HeldMessageData,
+export function heldResolutionOption(
+  held: HeldMessageData | undefined,
   action: 'deliver' | 'deny'
-): Record<string, Object> | undefined {
-  if (!held.pressable) return undefined;
-  const optionKey = action === 'deliver' ? held.deliver : held.deny;
-  if (!optionKey) return undefined;
-  const payload: Record<string, Object> = {};
-  payload['option'] = optionKey;
-  return payload;
+): string {
+  if (!held || !held.pressable) return '';
+  return action === 'deliver' ? held.deliver : held.deny;
 }
 
 export function heldResolutionSummaryKey(

@@ -10,26 +10,132 @@ const HARMONY_ROOT = path.resolve(HERE, '..');
 const REPO_ROOT = path.resolve(HARMONY_ROOT, '..');
 const ETS_ROOT = path.join(HARMONY_ROOT, 'entry', 'src', 'main', 'ets');
 
+let nextFakeFetch = async () => ({ statusCode: 200, headers: {} });
+
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.includes('/entry/src/main/ets/core/') && specifier.startsWith('.')) {
-      const target = specifier.endsWith('.ts') ? specifier : specifier + '.ts';
-      return { url: new URL(target, context.parentURL).href, shortCircuit: true };
+    if (specifier.endsWith('.so')) {
+      return { url: 'w43b-stub:so', shortCircuit: true };
+    }
+    if (specifier.startsWith('@kit.') || specifier.startsWith('@ohos.')) {
+      return { url: 'w43b-stub:kit:' + specifier, shortCircuit: true };
+    }
+    if (
+      context.parentURL?.includes('/entry/src/main/ets/') &&
+      specifier.startsWith('.')
+    ) {
+      if (specifier === './NativeScreenVideo') {
+        return { url: 'w43b-stub:NativeScreenVideo', shortCircuit: true };
+      }
+      if (/\.(?:ts|ets)$/.test(specifier)) {
+        return { url: new URL(specifier, context.parentURL).href, shortCircuit: true };
+      }
+      const base = new URL(specifier, context.parentURL);
+      const target = existsSync(new URL(base.href + '.ts')) ? base.href + '.ts' : base.href + '.ets';
+      return { url: target, shortCircuit: true };
     }
     return next(specifier, context);
   },
   load(url, context, next) {
-    if (url.endsWith('.ts') && url.startsWith('file://') && url.includes('/entry/src/main/ets/')) {
-      const src = readFileSync(new URL(url), 'utf8');
+    if (url === 'w43b-stub:so') {
+      return { format: 'module', shortCircuit: true, source: 'export default undefined;' };
+    }
+    if (url === 'w43b-stub:NativeScreenVideo') {
+      return { format: 'module', shortCircuit: true, source: 'export class NativeScreenVideo {}' };
+    }
+    if (url === 'w43b-stub:kit:@kit.ArkTS') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          class URLValue extends URL {
+            static parseURL(raw, base) { return new URLValue(raw, base); }
+          }
+          export const url = { URL: URLValue };
+          export const util = {
+            TextEncoder: class {
+              static create() { return new this(); }
+              encodeInto(v) { return new TextEncoder().encode(v); }
+            },
+            TextDecoder: {
+              create: () => ({
+                decodeToString: (u8) => Buffer.from(u8).toString('utf8')
+              })
+            },
+            generateRandomUUID: () => crypto.randomUUID()
+          };
+        `
+      };
+    }
+    if (url === 'w43b-stub:kit:@kit.RemoteCommunicationKit') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export const rcp = {
+            Request: class Request {
+              constructor(url, method, headers, content) {
+                this.url = url;
+                this.method = method;
+                this.headers = headers;
+                this.content = content;
+                this.destination = undefined;
+                this.configuration = undefined;
+                this.cacheControl = undefined;
+              }
+            },
+            createSession() {
+              return {
+                async fetch(req) {
+                  return await globalThis.__w43bRcpFetch(req);
+                },
+                cancel() {},
+                close() {}
+              };
+            }
+          };
+        `
+      };
+    }
+    if (url.startsWith('w43b-stub:kit:')) {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export const hilog = { info() {}, warn() {}, error() {} };
+          export const common = {};
+          export const cert = {};
+          export const connection = {};
+          export const socket = {};
+          export const cryptoFramework = {};
+          export const bundleManager = {
+            BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
+            getBundleInfoForSelfSync: () => ({ name: 'com.nwverse.persona', versionCode: 1000000 })
+          };
+          export const i18n = { getSystemLanguage: () => 'en-US' };
+          export const deviceInfo = { osFullName: '5.0', sdkApiVersion: 26 };
+        `
+      };
+    }
+    if ((url.endsWith('.ts') || url.endsWith('.ets')) && url.startsWith('file://') && url.includes('/entry/src/main/ets/')) {
+      const src = readFileSync(new URL(url), 'utf8')
+        .replace(/@ObservedV2\s*/g, '')
+        .replace(/@Trace\s+/g, '');
       return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(src, { mode: 'strip' }) };
     }
     return next(url, context);
   }
 });
 
+globalThis.__w43bRcpFetch = async (req) => await nextFakeFetch(req);
+
 const agentComm = await import(new URL('../entry/src/main/ets/core/AgentCommunication.ts', import.meta.url).href);
 const autonomyAudit = await import(new URL('../entry/src/main/ets/core/AutonomyAudit.ts', import.meta.url).href);
 const heldMessage = await import(new URL('../entry/src/main/ets/core/HeldMessage.ts', import.meta.url).href);
+const transportPolicy = await import(new URL('../entry/src/main/ets/core/TransportPolicy.ts', import.meta.url).href);
+const { EndpointConfig, HttpFailure, HubTransport } = await import(
+  new URL('../entry/src/main/ets/platform/HubTransport.ets', import.meta.url).href
+);
 
 function readEts(rel) {
   return readFileSync(path.join(ETS_ROOT, rel), 'utf8');
@@ -39,12 +145,36 @@ function stripComments(src) {
   return src.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
+test('HubTransport preserves HTTP 202 JSON body for POST /api/v1/assistant/outbound-messages (#22499)', async () => {
+  assert.equal(transportPolicy.isOutboundMessagesApprovalPost('POST', '/api/v1/assistant/outbound-messages'), true);
+  assert.equal(transportPolicy.isOutboundMessagesApprovalPost('POST', '/api/v1/assistant/outbound-messages?manager=m1'), true);
+  assert.equal(transportPolicy.isOutboundMessagesApprovalPost('GET', '/api/v1/assistant/outbound-messages'), false);
+  assert.equal(transportPolicy.isOutboundMessagesApprovalPost('POST', '/api/v1/assistant'), false);
+
+  const hub = new HubTransport(new EndpointConfig('https://desk.test', 'hub-1', 'tok-1'));
+  nextFakeFetch = async (req) => {
+    const payload = new TextEncoder().encode(JSON.stringify({ approval_id: 'ix_appr_202', status: 'pending' }));
+    if (typeof req.destination === 'function') {
+      req.destination(payload.buffer);
+    }
+    return { statusCode: 202, headers: { 'content-type': 'application/json' } };
+  };
+
+  const body = await hub.request('/api/v1/assistant/outbound-messages', 'POST', JSON.stringify({ agent_communication: true }));
+  const parsed = agentComm.parseOutboundTogglePostResponse(JSON.parse(body));
+  assert.deepEqual(parsed, { status: 'pending', approvalId: 'ix_appr_202' });
+
+  // Other non-outbound-approval POST routes returning 202 still fail closed as pending HttpFailure(202).
+  await assert.rejects(
+    hub.request('/api/v1/assistant', 'POST', JSON.stringify({ name: 'test' })),
+    (err) => err instanceof HttpFailure && err.status === 202 && err.resultPending === true
+  );
+});
+
 test('AgentCommunication: default-off switch parsing, headers, polling & path encoding', () => {
-  assert.equal(agentComm.AGENT_COMM_MESSAGE_MAX_CHARS, 4000);
   assert.equal(agentComm.AGENT_COMM_POLL_INTERVAL_MS, 1500);
   assert.equal(agentComm.AGENT_COMM_POLL_TIMEOUT_MS, 60000);
 
-  // Built-in switch strictly defaults off unless boolean true.
   assert.deepEqual(agentComm.parseOutboundMessagesResponse(undefined), {
     identity: 'bot',
     privacy: '',
@@ -161,14 +291,17 @@ test('AgentCommunication: scoped delegation extraction, filtering, TimeRule dead
   assert.equal(extracted.grants[0].delegation.allowGroups, true);
   assert.equal(extracted.grants[0].delegation.allowEveryone, false);
 
-  assert.equal(agentComm.grantDeadlineStatus('2026-12-08T12:30:00Z', nowMs), 'active');
-  assert.equal(agentComm.grantDeadlineStatus('2026-12-08T09:00:00Z', nowMs), 'expired');
-  assert.equal(agentComm.grantDeadlineStatus('', nowMs), 'none');
+  const activeDeadline = agentComm.formatGrantDeadlineDisplay('2026-12-08T12:30:00Z', nowMs, 'en', 'UTC');
+  assert.equal(activeDeadline.status, 'active');
+  assert.ok(activeDeadline.exactTime.length > 0);
+  assert.ok(activeDeadline.aheadText.length > 0);
 
-  const deadline = agentComm.formatGrantDeadlineDisplay('2026-12-08T12:30:00Z', nowMs, 'en', 'UTC');
-  assert.equal(deadline.status, 'active');
-  assert.ok(deadline.exactTime.length > 0);
-  assert.ok(deadline.aheadText.length > 0);
+  const expiredDeadline = agentComm.formatGrantDeadlineDisplay('2026-12-08T09:00:00Z', nowMs, 'en', 'UTC');
+  assert.equal(expiredDeadline.status, 'expired');
+  assert.equal(expiredDeadline.aheadText, '');
+
+  const missingDeadline = agentComm.formatGrantDeadlineDisplay('', nowMs, 'en', 'UTC');
+  assert.equal(missingDeadline.status, 'none');
 
   assert.equal(
     agentComm.filterAgentCommunicationGrants(extracted.grants, { todoId: 'td_1', nowMs }).length,
@@ -189,14 +322,14 @@ test('AgentCommunication: scoped delegation extraction, filtering, TimeRule dead
     ['sa_comm_expired']
   );
 
-  assert.equal(agentComm.classifyOutboundError(403, ''), 'forbidden');
-  assert.equal(agentComm.classifyOutboundError(409, ''), 'conflict');
-  assert.equal(agentComm.classifyOutboundError(400, 'bad_input'), 'bad_request');
-  assert.equal(agentComm.classifyOutboundError(503, ''), 'unavailable');
-  assert.equal(agentComm.classifyRevokeAgentCommunicationError(404, ''), 'already_removed');
+  assert.equal(agentComm.classifyOutboundError(403, 'forbidden', ''), 'forbidden');
+  assert.equal(agentComm.classifyOutboundError(409, 'conflict', ''), 'conflict');
+  assert.equal(agentComm.classifyOutboundError(400, 'bad_input', JSON.stringify({ error: 'invalid' })), 'bad_request');
+  assert.equal(agentComm.classifyOutboundError(503, '', ''), 'unavailable');
+  assert.equal(agentComm.classifyRevokeAgentCommunicationError(404, '', JSON.stringify({ error: 'not found' })), 'already_removed');
 });
 
-test('AutonomyAudit: query builders, all 17 action kinds, TimeRule formatting, rollback & autopull helpers', () => {
+test('AutonomyAudit: query builders, all 17 action kinds, TimeRule formatting, rawBody doc.go errors & autopull helpers', () => {
   assert.equal(autonomyAudit.AUTONOMOUS_ACTION_KINDS.length, 17);
   for (const kind of autonomyAudit.AUTONOMOUS_ACTION_KINDS) {
     assert.notEqual(autonomyAudit.actionKindLabelKey(kind), 'autonomy_kind_other');
@@ -280,22 +413,43 @@ test('AutonomyAudit: query builders, all 17 action kinds, TimeRule formatting, r
   assert.equal(replaced[0].rollbackState, 'rolled_back');
   assert.equal(replaced[1].rollbackState, 'unsupported');
 
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(403, '')), 'autonomy_error_forbidden');
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(404, '')), 'autonomy_error_not_found');
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(400, 'not_reversible')), 'autonomy_error_not_reversible');
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(400, 'rollback_escalation_forbidden')), 'autonomy_error_escalation');
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(409, 'already_rolled_back')), 'autonomy_error_already_rolled_back');
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(409, 'conflict')), 'autonomy_error_conflict');
-  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(503, '')), 'autonomy_error_unavailable');
+  // Exact doc.go error strings parsed cleanly from rawBody
+  assert.equal(
+    autonomyAudit.autonomyAuditErrorKey(
+      autonomyAudit.classifyAutonomyAuditError(409, 'conflict', JSON.stringify({ error: 'autonomous audit entry was already rolled back' }))
+    ),
+    'autonomy_error_already_rolled_back'
+  );
+  assert.equal(
+    autonomyAudit.autonomyAuditErrorKey(
+      autonomyAudit.classifyAutonomyAuditError(400, 'bad_request', JSON.stringify({ error: 'autonomous audit entry is not reversible' }))
+    ),
+    'autonomy_error_not_reversible'
+  );
+  assert.equal(
+    autonomyAudit.autonomyAuditErrorKey(
+      autonomyAudit.classifyAutonomyAuditError(400, 'bad_request', 'rollback cannot escalate assistant.orchestration_policy to autonomous')
+    ),
+    'autonomy_error_escalation'
+  );
+  assert.equal(
+    autonomyAudit.autonomyAuditErrorKey(
+      autonomyAudit.classifyAutonomyAuditError(409, 'conflict', JSON.stringify({ error: 'autonomous rollback conflict: target changed' }))
+    ),
+    'autonomy_error_conflict'
+  );
+  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(403, 'forbidden', '')), 'autonomy_error_forbidden');
+  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(404, 'not_found', '')), 'autonomy_error_not_found');
+  assert.equal(autonomyAudit.autonomyAuditErrorKey(autonomyAudit.classifyAutonomyAuditError(503, 'internal', '')), 'autonomy_error_unavailable');
 
   assert.equal(autonomyAudit.isAutopullIdleDirectionsSupported({ autopull_idle_directions: false }), true);
-  assert.equal(autonomyAudit.isAutopullIdleDirectionsSupported({}), false);
+  assert.equal(autonomyAudit.isAutopullIdleDirectionsSupported({ orchestration_policy: 'autonomous' }), false);
   assert.equal(autonomyAudit.resolveAutopullIdleDirections({ autopull_idle_directions: true }), true);
   assert.equal(autonomyAudit.resolveAutopullIdleDirections({}, false), false);
   assert.deepEqual(autonomyAudit.buildAutopullIdleDirectionsPayload(true), { autopull_idle_directions: true });
 });
 
-test('HeldMessage: parsing, causes, sender chips, 6-line fold, pressable payload & summary labels', () => {
+test('HeldMessage: parsing, mismatch_unknown without {from}, empty unknown cause, 6-line fold & option resolution', () => {
   const rawEnvelope = JSON.stringify({
     interaction: {
       dialog: {
@@ -318,20 +472,25 @@ test('HeldMessage: parsing, causes, sender chips, 6-line fold, pressable payload
   assert.equal(held.cause, 'mismatch');
   assert.equal(held.pressable, true);
   assert.equal(heldMessage.heldDisplaySender(held), 'Worker Alpha · Codex');
-  assert.deepEqual(heldMessage.heldWhy(held.cause, held.from), {
+  assert.deepEqual(heldMessage.heldWhy('mismatch', 'Worker Alpha'), {
     key: 'held_why_mismatch',
     from: 'Worker Alpha'
   });
+  assert.deepEqual(heldMessage.heldWhy('mismatch', ''), {
+    key: 'held_why_mismatch_unknown',
+    from: ''
+  });
   assert.deepEqual(heldMessage.heldWhy('no_mode', ''), { key: 'held_why_no_mode', from: '' });
   assert.deepEqual(heldMessage.heldWhy('setting', ''), { key: 'held_why_setting', from: '' });
-  assert.deepEqual(heldMessage.heldWhy('unexpected', ''), { key: 'held_why_fallback', from: '' });
+  assert.deepEqual(heldMessage.heldWhy('unexpected', 'Worker Alpha'), { key: '', from: '' });
+  assert.deepEqual(heldMessage.heldWhy('', ''), { key: '', from: '' });
 
   const preview = heldMessage.heldMessagePreview(heldMessage.heldBodyText(held), 6);
   assert.equal(preview.truncated, true);
   assert.equal(preview.text.split('\n').length, 6);
 
-  assert.deepEqual(heldMessage.buildHeldResolutionPayload(held, 'deliver'), { option: '1' });
-  assert.deepEqual(heldMessage.buildHeldResolutionPayload(held, 'deny'), { option: '2' });
+  assert.equal(heldMessage.heldResolutionOption(held, 'deliver'), '1');
+  assert.equal(heldMessage.heldResolutionOption(held, 'deny'), '2');
   assert.equal(heldMessage.heldResolutionSummaryKey(held, '1'), 'held_delivered');
   assert.equal(heldMessage.heldResolutionSummaryKey(held, '2'), 'held_not_delivered');
   assert.equal(heldMessage.heldResolutionSummaryKey(held, '3'), '');
@@ -345,7 +504,7 @@ test('HeldMessage: parsing, causes, sender chips, 6-line fold, pressable payload
   assert.ok(noKeys);
   assert.equal(noKeys.pressable, false);
   assert.equal(heldMessage.heldBodyText(noKeys), 'Only screen snippet');
-  assert.equal(heldMessage.buildHeldResolutionPayload(noKeys, 'deliver'), undefined);
+  assert.equal(heldMessage.heldResolutionOption(noKeys, 'deliver'), '');
 
   assert.equal(heldMessage.parseHeldMessage({ dialog: { options: [] } }), undefined);
 });
@@ -364,6 +523,7 @@ test('Wave 43B 4-locale JSON files share identical keys and have zero collisions
       assert.ok(typeof entry.value === 'string' && entry.value.trim().length > 0, `${loc}:${entry.name} non-empty`);
     }
     keySets[loc] = new Set(names);
+    assert.equal(keySets[loc].has('held_why_mismatch_unknown'), true, `${loc} must include held_why_mismatch_unknown`);
 
     const existing = new Set();
     for (const fname of readdirSync(dir)) {
@@ -382,7 +542,7 @@ test('Wave 43B 4-locale JSON files share identical keys and have zero collisions
   }
 });
 
-test('Wave 43B UI components obey Colors/Tokens, fontScale, FlexWrap, ForEach key & cross-client rules', () => {
+test('Wave 43B UI components obey Colors/Tokens, a11y, FlexWrap, zero dead exports & cross-client rules', () => {
   const ownedCode = [
     'core/AgentCommunication.ts',
     'core/AutonomyAudit.ts',
@@ -403,12 +563,15 @@ test('Wave 43B UI components obey Colors/Tokens, fontScale, FlexWrap, ForEach ke
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(clean), false, `${rel} must contain no raw #hex colors`);
   }
 
-  // SettingsV2Subpages.ets must NEVER use JSON.stringify (wave40b compatibility).
   const subpagesSrc = readEts('components/SettingsV2Subpages.ets');
   assert.equal(subpagesSrc.includes('JSON.stringify'), false);
   assert.match(subpagesSrc, /export struct OutboundSafetySettingsSection/);
   assert.match(subpagesSrc, /export struct AutonomyAutomationSettingsSection/);
+  assert.doesNotMatch(subpagesSrc, /typeof res\['orchestration_policy'\] === 'string'/);
+  assert.match(subpagesSrc, /\.enabled\(this\.canEditAutopull\(\)\)/);
 
+  // Every Flex in new components must wrap & alignContent Center, ForEach keys free of JSON.stringify,
+  // and every Button in new components must declare accessibilityText.
   for (const rel of [
     'components/AgentCommunicationScopesCard.ets',
     'components/AutonomyAuditSheet.ets',
@@ -424,9 +587,46 @@ test('Wave 43B UI components obey Colors/Tokens, fontScale, FlexWrap, ForEach ke
     for (const block of forEachBlocks) {
       assert.equal(block.includes('JSON.stringify'), false, `${rel} ForEach must not use JSON.stringify in keys`);
     }
+    const btnMatches = [...src.matchAll(/\bButton\(/g)];
+    assert.ok(btnMatches.length > 0, `${rel} expected Buttons`);
+    for (let i = 0; i < btnMatches.length; i++) {
+      const start = btnMatches[i].index;
+      const end = i + 1 < btnMatches.length ? btnMatches[i + 1].index : src.length;
+      const slice = src.slice(start, Math.min(end, start + 900));
+      assert.match(slice, /\.accessibilityText\(/, `${rel} Button at offset ${start} missing .accessibilityText()`);
+    }
   }
 
-  // Verify settings and held integration wiring.
+  // Zero dead exports in new pure TS modules: every exported constant/function must be referenced in .ets files.
+  const allEtsContents = [
+    'components/AgentCommunicationScopesCard.ets',
+    'components/AutonomyAuditSheet.ets',
+    'components/HeldMessageCard.ets',
+    'components/PhoneAgentSettingsPage.ets',
+    'components/SettingsV2Subpages.ets',
+    'components/InteractionDecisionForm.ets',
+    'components/AgentPendingCards.ets'
+  ].map((rel) => readEts(rel)).join('\n');
+
+  for (const modRel of ['core/AgentCommunication.ts', 'core/AutonomyAudit.ts', 'core/HeldMessage.ts']) {
+    const modSrc = readEts(modRel);
+    const valExports = [...modSrc.matchAll(/^export (?:const|function) ([A-Za-z0-9_]+)/gm)].map((m) => m[1]);
+    for (const name of valExports) {
+      assert.equal(
+        new RegExp(`\\b${name}\\b`).test(allEtsContents),
+        true,
+        `Dead export ${name} in ${modRel} not referenced in .ets components`
+      );
+    }
+  }
+
+  const auditSrc = readEts('components/AutonomyAuditSheet.ets');
+  assert.equal(/\bprivate total\b/.test(auditSrc), false, 'AutonomyAuditSheet must not keep unused @Local total');
+
+  const heldCardSrc = readEts('components/HeldMessageCard.ets');
+  assert.match(heldCardSrc, /if\s*\(this\.held\.from\b/);
+  assert.equal(heldCardSrc.includes('fromSession'), false, 'HeldMessageCard must not expose internal fromSession');
+
   const v2ViewSrc = readEts('components/SettingsV2View.ets');
   assert.match(v2ViewSrc, /this\.category === 'safety'[\s\S]*OutboundSafetySettingsSection/);
   assert.match(v2ViewSrc, /this\.category === 'automation'[\s\S]*AutonomyAutomationSettingsSection/);
@@ -435,10 +635,14 @@ test('Wave 43B UI components obey Colors/Tokens, fontScale, FlexWrap, ForEach ke
   assert.match(agentSettingsSrc, /saveAutopullIdleDirections/);
   assert.match(agentSettingsSrc, /AutonomyAuditSheet/);
   assert.match(agentSettingsSrc, /AgentCommunicationScopesCard/);
+  assert.doesNotMatch(agentSettingsSrc, /isAutopullIdleDirectionsSupported\(this\.form\.data\)\s*\|\|\s*isKnownOrchestrationPolicy/);
+  assert.match(agentSettingsSrc, /id\('settings\.agent\.autonomy\.audit'\)/);
 
   const formSrc = readEts('components/InteractionDecisionForm.ets');
   assert.match(formSrc, /HeldMessageCard\(/);
+  assert.match(formSrc, /heldResolutionOption/);
   assert.match(formSrc, /heldResolutionSummaryKey/);
+  assert.match(formSrc, /hideOriginal:\s*this\.detailsHideOriginal/);
   assert.match(formSrc, /aboutToDisappear[\s\S]*this\.clearSecrets\(\)/);
 
   const pendingSrc = readEts('components/AgentPendingCards.ets');
@@ -446,7 +650,8 @@ test('Wave 43B UI components obey Colors/Tokens, fontScale, FlexWrap, ForEach ke
 
   const detailsSrc = readEts('components/CardDetailsSheet.ets');
   assert.match(detailsSrc, /senderText:\s*string\s*=\s*''/);
+  assert.match(detailsSrc, /hideOriginal:\s*boolean\s*=\s*false/);
 
   const trackingYaml = readFileSync(path.join(REPO_ROOT, 'spec/cross-client-tracking.yaml'), 'utf8');
-  assert.match(trackingYaml, /id:\s*agent-communication-grants[\s\S]*harmony:\s*\n\s*status:\s*experiment/);
+  assert.match(trackingYaml, /id:\s*agent-communication-grants[\s\S]*harmony:\s*\n\s*status:\s*gap/);
 });

@@ -1,6 +1,8 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import {
+  autonomyAuditErrorKey,
   buildAutopullIdleDirectionsPayload,
+  classifyAutonomyAuditError,
   isAutopullIdleDirectionsSupported,
   resolveAutopullIdleDirections
 } from '../core/AutonomyAudit';
@@ -130,7 +132,20 @@ export struct PhoneAgentSettingsPage {
       toastCenter.success(tr('saved'));
     } catch (err) {
       if (!this.govMounted) return;
-      this.autopullError = trError(err instanceof Error ? err.message : String(err));
+      if (err instanceof HttpFailure) {
+        const kind = classifyAutonomyAuditError(err.status, err.code || '', err.rawBody || '');
+        const key = autonomyAuditErrorKey(kind);
+        if (kind !== 'failed' && key) {
+          this.autopullError = tr(key);
+        } else if (err.userMessage) {
+          this.autopullError = err.userMessage;
+        } else {
+          const translated = err.code ? trError(err.code) : '';
+          this.autopullError = translated && translated !== tr('failed') ? translated : tr('autonomy_error_failed');
+        }
+      } else {
+        this.autopullError = trError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (this.govMounted) this.autopullSaving = false;
     }
@@ -1074,7 +1089,7 @@ export struct PhoneAgentSettingsPage {
         }.width('100%').padding({left:15,right:12,top:8,bottom:8}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
 
         if (this.page==='phone_agent_followup' && !this.model.demo) Column({space:Tokens.spaceXs}) {
-          if (isAutopullIdleDirectionsSupported(this.form.data) || isKnownOrchestrationPolicy(this.currentOrchestrationPolicy())) {
+          if (isAutopullIdleDirectionsSupported(this.form.data)) {
             Row({space:8}) {
               Column({space:2}) {
                 Text(tr('model_led_setting_autopull_idle_directions'))
@@ -1120,6 +1135,7 @@ export struct PhoneAgentSettingsPage {
               .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .accessibilityText(tr('autonomy_audit_title'))
               .enabled(this.model.connected && !this.model.demo)
               .onClick(() => {
                 Haptics.selection();

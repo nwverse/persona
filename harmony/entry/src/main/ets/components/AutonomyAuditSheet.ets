@@ -33,14 +33,14 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 interface AuditHttpErrorInfo {
   status: number;
   code: string;
-  message: string;
+  rawBody: string;
 }
 
 function auditHttpError(err: Object): AuditHttpErrorInfo {
   if (err instanceof HttpFailure) {
-    return { status: err.status, code: err.code || '', message: err.message || '' };
+    return { status: err.status, code: err.code || '', rawBody: err.rawBody || '' };
   }
-  return { status: 0, code: '', message: err instanceof Error ? err.message : '' };
+  return { status: 0, code: '', rawBody: '' };
 }
 
 @ComponentV2
@@ -51,7 +51,6 @@ export struct AutonomyAuditSheet {
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private entries: AutonomousAuditEntry[] = [];
-  @Local private total: number = 0;
   @Local private loading: boolean = false;
   @Local private loadError: string = '';
   @Local private rollbackError: string = '';
@@ -125,11 +124,10 @@ export struct AutonomyAuditSheet {
       if (!valid()) return;
       const parsed = parseAutonomyAuditListResponse(res);
       this.entries = parsed.entries;
-      this.total = parsed.total;
     } catch (err) {
       if (!valid()) return;
       const info = auditHttpError(err as Object);
-      const kind = classifyAutonomyAuditError(info.status, info.code);
+      const kind = classifyAutonomyAuditError(info.status, info.code, info.rawBody);
       this.loadError = tr(autonomyAuditErrorKey(kind) || 'autonomy_error_failed');
     } finally {
       if (valid()) {
@@ -202,7 +200,7 @@ export struct AutonomyAuditSheet {
     } catch (err) {
       if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
       const info = auditHttpError(err as Object);
-      const kind = classifyAutonomyAuditError(info.status, info.code);
+      const kind = classifyAutonomyAuditError(info.status, info.code, info.rawBody);
       const errKey = autonomyAuditErrorKey(kind);
       if (kind === 'already_rolled_back') {
         this.entries = replaceRolledBackEntry(this.entries, undefined, entryId, '');
@@ -214,9 +212,14 @@ export struct AutonomyAuditSheet {
         void this.loadAudit();
       } else {
         Haptics.error();
-        this.rollbackError = info.code && trError(info.code) !== tr('failed')
-          ? trError(info.code)
-          : tr(errKey || 'autonomy_error_failed');
+        if (kind !== 'failed' && errKey) {
+          this.rollbackError = tr(errKey);
+        } else {
+          const translated = info.code ? trError(info.code) : '';
+          this.rollbackError = translated && translated !== tr('failed')
+            ? translated
+            : tr('autonomy_error_failed');
+        }
       }
     } finally {
       if (this.mounted) {
@@ -377,6 +380,7 @@ export struct AutonomyAuditSheet {
             .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonSecondary'))
             .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .accessibilityText(tr('autonomy_rollback_btn'))
             .enabled(!this.rollingBackId && this.model.connected && !this.model.demo)
             .onClick(() => {
               Haptics.tap();
@@ -426,6 +430,7 @@ export struct AutonomyAuditSheet {
           .fontWeight(FontWeight.Medium)
           .backgroundColor(this.filterReversible === 'all' ? Colors.action : Colors.control)
           .fontColor(this.filterReversible === 'all' ? Colors.onAction : Colors.ink)
+          .accessibilityText(tr('autonomy_filter_all'))
           .onClick(() => {
             this.filterReversible = 'all';
             void this.loadAudit();
@@ -441,6 +446,7 @@ export struct AutonomyAuditSheet {
           .fontWeight(FontWeight.Medium)
           .backgroundColor(this.filterReversible === 'true' ? Colors.action : Colors.control)
           .fontColor(this.filterReversible === 'true' ? Colors.onAction : Colors.ink)
+          .accessibilityText(tr('autonomy_filter_reversible'))
           .onClick(() => {
             this.filterReversible = 'true';
             void this.loadAudit();
@@ -458,6 +464,7 @@ export struct AutonomyAuditSheet {
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
+          .accessibilityText(tr('autonomy_filter_kind_label'))
           .bindMenu(this.kindMenuItems())
           .id('autonomy.audit.filter.kind')
 
@@ -467,6 +474,7 @@ export struct AutonomyAuditSheet {
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.link)
+          .accessibilityText(tr('retry'))
           .enabled(!this.loading)
           .onClick(() => { void this.loadAudit(); })
           .id('autonomy.audit.refresh')
@@ -505,7 +513,9 @@ export struct AutonomyAuditSheet {
             .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonSecondary'))
             .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .accessibilityText(tr('retry'))
             .onClick(() => { void this.loadAudit(); })
+            .id('autonomy.audit.error.retry')
         }
         .width('100%')
         .layoutWeight(1)

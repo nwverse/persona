@@ -153,7 +153,7 @@ export function autonomyAuditHeaders(manager: string): Record<string, string> | 
   return headers;
 }
 
-export function parseAutonomyAuditEntry(
+function parseAutonomyAuditEntry(
   raw: Record<string, Object> | null | undefined
 ): AutonomousAuditEntry | undefined {
   const rec = asRecord(raw);
@@ -299,16 +299,43 @@ export function rollbackStateLabelKey(state: AutonomousRollbackState): string {
   }
 }
 
-export function classifyAutonomyAuditError(status: number, code: string): AutonomyAuditErrorKind {
+function auditBodyText(rawBody: string): string {
+  const clean = (rawBody || '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = asRecord(JSON.parse(clean) as Object);
+    const parts: string[] = [
+      cleanStr(parsed['code']),
+      cleanStr(parsed['error']),
+      cleanStr(parsed['message'])
+    ].filter((s: string) => !!s);
+    if (parts.length > 0) return parts.join(' ').toLowerCase();
+  } catch (_) {}
+  return clean.toLowerCase();
+}
+
+export function classifyAutonomyAuditError(
+  status: number,
+  code: string,
+  rawBody: string = ''
+): AutonomyAuditErrorKind {
   const cleanCode = (code || '').trim().toLowerCase();
-  if (status === 403 || cleanCode === 'forbidden') return 'forbidden';
-  if (status === 404 || cleanCode.includes('not_found')) return 'not_found';
-  if (cleanCode.includes('already_rolled_back')) return 'already_rolled_back';
-  if (status === 409 || cleanCode.includes('conflict')) return 'rollback_conflict';
-  if (cleanCode.includes('escalation')) return 'escalation_forbidden';
-  if (cleanCode.includes('not_reversible') || cleanCode.includes('unsupported')) return 'not_reversible';
+  const bodyDetail = auditBodyText(rawBody);
+  const text = (cleanCode + ' ' + bodyDetail).trim();
+  if (status === 403 || text.includes('forbidden')) return 'forbidden';
+  if (status === 404 || text.includes('not_found') || text.includes('not found')) return 'not_found';
+  if (text.includes('already_rolled_back') || text.includes('already rolled back')) return 'already_rolled_back';
+  if (text.includes('escalation') || text.includes('orchestration_policy')) return 'escalation_forbidden';
+  if (
+    text.includes('not_reversible') ||
+    text.includes('not reversible') ||
+    text.includes('unsupported')
+  ) {
+    return 'not_reversible';
+  }
+  if (status === 409 || text.includes('conflict')) return 'rollback_conflict';
   if (status === 400) return 'bad_request';
-  if (status === 503 || status === 0) return 'unavailable';
+  if (status === 503 || status === 0 || text.includes('unavailable')) return 'unavailable';
   return 'failed';
 }
 

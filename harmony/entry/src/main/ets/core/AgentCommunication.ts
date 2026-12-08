@@ -5,7 +5,6 @@ import { formatWhenAhead, formatWhenExact, parseTimeMs } from './TimeRule.ts';
  * Zero ArkUI / `@kit.*` imports so host Node test suites can import directly.
  */
 
-export const AGENT_COMM_MESSAGE_MAX_CHARS: number = 4000;
 export const AGENT_COMM_POLL_INTERVAL_MS: number = 1500;
 export const AGENT_COMM_POLL_TIMEOUT_MS: number = 60000;
 
@@ -227,7 +226,7 @@ export function extractAgentCommunicationGrants(
   return { revision, grants };
 }
 
-export function grantDeadlineStatus(expiresAt: string, nowMs: number = Date.now()): GrantDeadlineStatus {
+function grantDeadlineStatus(expiresAt: string, nowMs: number = Date.now()): GrantDeadlineStatus {
   const clean = (expiresAt || '').trim();
   if (!clean) return 'none';
   const parsed = parseTimeMs(clean);
@@ -279,20 +278,44 @@ export function removeRevokedAgentCommunicationGrant(
   return grants.filter((grant: AgentCommunicationGrant): boolean => grant.id !== target);
 }
 
-export function classifyOutboundError(status: number, code: string): AgentCommunicationErrorKind {
+function combinedBodyDetail(rawBody: string): string {
+  const clean = (rawBody || '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = asRecord(JSON.parse(clean) as Object);
+    const parts: string[] = [
+      cleanStr(parsed['code']),
+      cleanStr(parsed['error']),
+      cleanStr(parsed['message'])
+    ].filter((s: string) => !!s);
+    if (parts.length > 0) return parts.join(' ').toLowerCase();
+  } catch (_) {}
+  return clean.toLowerCase();
+}
+
+export function classifyOutboundError(
+  status: number,
+  code: string,
+  rawBody: string = ''
+): AgentCommunicationErrorKind {
   const cleanCode = (code || '').trim().toLowerCase();
-  if (status === 403 || cleanCode === 'forbidden') return 'forbidden';
-  if (status === 409 || cleanCode.includes('conflict')) return 'conflict';
-  if (status === 400 || cleanCode.includes('invalid') || cleanCode.includes('bad_')) return 'bad_request';
-  if (status === 503 || status === 0) return 'unavailable';
+  const detail = combinedBodyDetail(rawBody);
+  const text = (cleanCode + ' ' + detail).trim();
+  if (status === 403 || text.includes('forbidden')) return 'forbidden';
+  if (status === 409 || text.includes('conflict')) return 'conflict';
+  if (status === 400 || text.includes('invalid') || text.includes('bad_')) return 'bad_request';
+  if (status === 503 || status === 0 || text.includes('unavailable')) return 'unavailable';
   return 'failed';
 }
 
 export function classifyRevokeAgentCommunicationError(
   status: number,
-  code: string
+  code: string,
+  rawBody: string = ''
 ): AgentCommunicationErrorKind {
   const cleanCode = (code || '').trim().toLowerCase();
-  if (status === 404 || cleanCode === 'not_found') return 'already_removed';
-  return classifyOutboundError(status, code);
+  const detail = combinedBodyDetail(rawBody);
+  const text = (cleanCode + ' ' + detail).trim();
+  if (status === 404 || text.includes('not_found') || text.includes('not found')) return 'already_removed';
+  return classifyOutboundError(status, code, rawBody);
 }

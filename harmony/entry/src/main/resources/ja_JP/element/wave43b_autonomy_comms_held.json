@@ -30,6 +30,7 @@
     { "name": "agent_comm_already_removed", "value": "この通信スコープはすでに削除されています。" },
     { "name": "agent_comm_error_forbidden", "value": "読み取り専用モードでは通信設定を変更・取り消しできません。" },
     { "name": "agent_comm_error_conflict", "value": "他の更新と競合しました。最新状態に更新しました。" },
+    { "name": "agent_comm_error_bad_request", "value": "通信設定のリクエストが無効です。" },
     { "name": "agent_comm_error_unavailable", "value": "Hub サービスは一時的に利用できません。" },
 
     { "name": "autonomy_audit_title", "value": "自律実行の監査とロールバック" },
@@ -91,8 +92,8 @@
     { "name": "held_why_label", "value": "保留理由" },
     { "name": "held_why_no_mode", "value": "権限モードが明示されておらず確認なしモードで実行中のため保留されました。" },
     { "name": "held_why_mismatch", "value": "{from} の権限モードがこのセッションと一致しないため保留されました。" },
+    { "name": "held_why_mismatch_unknown", "value": "送信元の権限モードがこのセッションと一致しないため保留されました。" },
     { "name": "held_why_setting", "value": "このセッションが他セッションからの受信メッセージを保留する設定のため待っています。" },
-    { "name": "held_why_fallback", "value": "配信するかどうかを選ぶまで Claude Code によって保留されています。" },
     { "name": "held_deliver", "value": "届ける" },
     { "name": "held_deny", "value": "届けない" },
     { "name": "held_no_keys", "value": "選択肢を確実に読み取れないため、PC で対応してください。" },

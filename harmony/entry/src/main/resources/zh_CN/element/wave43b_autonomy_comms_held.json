@@ -30,6 +30,7 @@
     { "name": "agent_comm_already_removed", "value": "该沟通授权已被移除。" },
     { "name": "agent_comm_error_forbidden", "value": "只读身份无法更改或撤销对外沟通设置。" },
     { "name": "agent_comm_error_conflict", "value": "与其他更改冲突，已刷新最新状态。" },
+    { "name": "agent_comm_error_bad_request", "value": "无效的对外沟通设置请求。" },
     { "name": "agent_comm_error_unavailable", "value": "Hub 服务暂不可用。" },
 
     { "name": "autonomy_audit_title", "value": "全自主操作审计与回滚" },
@@ -91,8 +92,8 @@
     { "name": "held_why_label", "value": "拦截原因" },
     { "name": "held_why_no_mode", "value": "因发送方未注明权限模式，且当前会话处于免确认运行模式而被拦下。" },
     { "name": "held_why_mismatch", "value": "因 {from} 的权限模式与当前会话不匹配而被拦下。" },
+    { "name": "held_why_mismatch_unknown", "value": "因发送方的权限模式与当前会话不匹配而被拦下。" },
     { "name": "held_why_setting", "value": "因当前会话已配置为拦截并审阅外来消息而暂停。" },
-    { "name": "held_why_fallback", "value": "已被 Claude Code 暂存，等待你选择是否转交给该会话。" },
     { "name": "held_deliver", "value": "转交" },
     { "name": "held_deny", "value": "不转交" },
     { "name": "held_no_keys", "value": "无法可靠识别选项按键，请直接在电脑端处理该弹窗。" },

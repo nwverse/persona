@@ -33,6 +33,7 @@ export struct CardDetailsSheet {
   @Param referencesText: string = '';
   @Param rawLabel: string = '';
   @Param rawText: string = '';
+  @Param hideOriginal: boolean = false;
   @Param requestKey: string = '';
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Event onClose: () => void = () => {};
@@ -248,7 +249,7 @@ export struct CardDetailsSheet {
             .alignItems(HorizontalAlign.Start)
           }
 
-          if (this.rawText) {
+          if (!this.hideOriginal && this.rawText) {
             Column({ space: Tokens.spaceS }) {
               Disclosure({
                 open: this.originalOpen,

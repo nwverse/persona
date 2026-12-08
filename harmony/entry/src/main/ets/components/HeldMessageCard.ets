@@ -42,6 +42,7 @@ export struct HeldMessageCard {
 
   private whyText(): string {
     const why = heldWhy(this.held.cause, this.held.from);
+    if (!why.key) return '';
     const template = tr(why.key);
     return why.from ? template.replace('{from}', why.from) : template;
   }
@@ -81,32 +82,14 @@ export struct HeldMessageCard {
       .width('100%')
       .alignItems(HorizontalAlign.Start)
 
-      if (this.senderLabel() || this.held.fromSession) {
-        Flex({
-          wrap: FlexWrap.Wrap,
-          alignItems: ItemAlign.Center,
-          alignContent: FlexAlign.Center,
-          space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
-        }) {
-          if (this.senderLabel()) {
-            PersonaStatusPill({
-              tone: 'neutral',
-              label: this.senderLabel(),
-              showDot: true,
-              identity: 'held.message.sender'
-            })
-          }
-          if (this.held.fromSession) {
-            Text(this.held.fromSession)
-              .fontFamily('monospace')
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .id('held.message.session')
-          }
+      if (this.held.from && this.senderLabel()) {
+        Row({ space: Tokens.spaceXs }) {
+          PersonaStatusPill({
+            tone: 'neutral',
+            label: this.senderLabel(),
+            showDot: true,
+            identity: 'held.message.sender'
+          })
         }
         .width('100%')
       }
@@ -158,15 +141,17 @@ export struct HeldMessageCard {
           .id('held.message.no_body')
       }
 
-      Text(this.whyText())
-        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('caption'))
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-        .fontColor(Colors.secondary)
-        .wordBreak(WordBreak.BREAK_WORD)
-        .width('100%')
-        .id('held.message.why')
+      if (this.whyText()) {
+        Text(this.whyText())
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+          .fontColor(Colors.secondary)
+          .wordBreak(WordBreak.BREAK_WORD)
+          .width('100%')
+          .id('held.message.why')
+      }
 
       if (!this.readOnly && !this.resolved) {
         if (this.held.pressable) {
@@ -183,6 +168,7 @@ export struct HeldMessageCard {
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .accessibilityText(tr('held_deny'))
               .enabled(this.canRespond && !this.busy)
               .onClick(() => {
                 Haptics.tap();
@@ -200,6 +186,7 @@ export struct HeldMessageCard {
               .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .backgroundColor(Colors.action)
               .fontColor(Colors.onAction)
+              .accessibilityText(tr('held_deliver'))
               .enabled(this.canRespond && !this.busy)
               .onClick(() => {
                 Haptics.impactMedium();
@@ -235,6 +222,7 @@ export struct HeldMessageCard {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link)
             .backgroundColor(Color.Transparent)
+            .accessibilityText(tr('held_hand_back'))
             .enabled(this.canRespond && !this.busy)
             .onClick(() => {
               Haptics.tap();
