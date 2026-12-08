@@ -61,6 +61,11 @@ func TestAgentTitleLanguageHint(t *testing.T) {
 		{`Hi "你好"`, "English"},
 		{`Translate "こんにちは" to English`, "English"},
 		{`"你好"`, ""}, // quoted material alone, no outer request language: do not guess
+		// Round 3 finding 2: boundary ASCII single quotes and CJK 『』 quotes strip like double quotes.
+		{`Hi '你好'`, "English"},
+		{`Translate 『こんにちは』 to English`, "English"},
+		// Apostrophes inside contractions are not quote delimiters and must not change the hint.
+		{"Don't rename the file and summarize the meeting", "English"},
 		// The observed G16 Chinese request with embedded Latin product/path terms stays Chinese-dominant.
 		{"[体验测试] Agent 分享测试：请只读地列出 ~/persona-test-hub 目录下的文件", "Chinese"},
 		{"请把这个报告翻译成日文并总结", "Chinese"},

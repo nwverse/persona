@@ -189,15 +189,17 @@ func isSlugAgentTitle(title string) bool {
 	return agentSlugTitleRe.MatchString(strings.TrimSpace(title))
 }
 
-// stripQuotedSpans removes the contents of quote-delimited spans (ASCII double quotes, curly quotes,
-// CJK corner brackets and single curly quotes), replacing each span with a space. Quoted material is
-// usually the text the request asks to translate, summarize or title — not the language of the request
-// itself — so counting it let `Hi "你好"` or `Translate "こんにちは" to English` guess the quoted
-// script instead of the outer request (independent review round 2, finding 3).
+// stripQuotedSpans removes the contents of quote-delimited spans (ASCII double quotes, boundary-aware
+// ASCII single quotes, curly quotes, CJK corner brackets 「」 and 『』 and single curly quotes), replacing
+// each span with a space. Quoted material is usually the text the request asks to translate, summarize or
+// title — not the language of the request itself — so counting it let `Hi "你好"`, `Hi '你好'` or
+// `Translate 『こんにちは』 to English` guess the quoted script instead of the outer request (review rounds
+// 2-3, finding 3). ASCII apostrophes inside contractions (don't, it's, you're) are not quote delimiters.
 func stripQuotedSpans(s string) string {
-	closeOf := map[rune]rune{'"': '"', '“': '”', '「': '」', '‘': '’'}
+	closeOf := map[rune]rune{'"': '"', '“': '”', '「': '」', '『': '』', '‘': '’'}
 	runes := []rune(s)
 	var b strings.Builder
+	isLetter := func(r rune) bool { return unicode.IsLetter(r) }
 	for i := 0; i < len(runes); {
 		if close, quoted := closeOf[runes[i]]; quoted {
 			j := i + 1
@@ -210,6 +212,34 @@ func stripQuotedSpans(s string) string {
 				continue
 			}
 			// Unmatched quote: keep the quote character and the rest.
+			b.WriteRune(runes[i])
+			i++
+			continue
+		}
+		if runes[i] == '\'' {
+			// A paired ASCII single quote delimits a span only at word boundaries on both sides, so
+			// contraction apostrophes between letters stay literal.
+			j := i + 1
+			for j < len(runes) && runes[j] != '\'' {
+				j++
+			}
+			if j < len(runes) {
+				before := rune(0)
+				if i > 0 {
+					before = runes[i-1]
+				}
+				afterClose := rune(0)
+				if j+1 < len(runes) {
+					afterClose = runes[j+1]
+				}
+				openBoundary := i == 0 || !isLetter(before)
+				closeBoundary := j+1 >= len(runes) || !isLetter(afterClose)
+				if openBoundary && closeBoundary {
+					b.WriteRune(' ')
+					i = j + 1
+					continue
+				}
+			}
 			b.WriteRune(runes[i])
 			i++
 			continue
