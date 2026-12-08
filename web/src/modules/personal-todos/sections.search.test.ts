@@ -1,5 +1,6 @@
 // D2 (#24893): what a Personal To-dos search matches.
 import { describe, expect, it } from "vitest";
+import { todoID } from "../../lib/ids-wire";
 import type { PersonalTodo } from "./api";
 import { buildDueGroups, matchesPersonalSearch } from "./sections";
 
@@ -24,15 +25,15 @@ describe("matchesPersonalSearch", () => {
 describe("buildDueGroups", () => {
   const due = {
     groups: [
-      { key: "overdue" as const, total_count: 2, visible_count: 2, todo_ids: ["b", "gone"] },
+      { key: "overdue" as const, total_count: 2, visible_count: 2, todo_ids: [todoID("b"), todoID("gone")] },
       { key: "due_today" as const, total_count: 0, visible_count: 0, todo_ids: [] },
-      { key: "later" as const, total_count: 3, visible_count: 3, todo_ids: ["d", "a", "b"] },
+      { key: "later" as const, total_count: 3, visible_count: 3, todo_ids: [todoID("d"), todoID("a"), todoID("b")] },
     ],
   };
   const shown = ["a", "b", "c", "d"].map((id) => item({ id, title: id }));
 
   it("keeps the module's order and counts, drops empty and unknown buckets, and leaves unnamed items to the rest", () => {
-    const withUnknown = { ...due, groups: [...due.groups, { key: "someday_new" as never, total_count: 1, visible_count: 1, todo_ids: ["c"] }] };
+    const withUnknown = { ...due, groups: [...due.groups, { key: "someday_new" as never, total_count: 1, visible_count: 1, todo_ids: [todoID("c")] }] };
     const { groups, rest } = buildDueGroups(withUnknown, shown, false);
     expect(groups.map((g) => [g.key, g.items.map((x) => x.id), g.count])).toEqual([
       ["overdue", ["b"], 2],
