@@ -1,4 +1,4 @@
-import { phoneDueDate, phoneTodoPlanDate, relativeActivityDate } from '../core/PhoneDate';
+import { phoneDueDate, phoneTodoPlanDate, phoneWhenText } from '../core/PhoneDate';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
 import { common } from '@kit.AbilityKit';
@@ -22,10 +22,9 @@ import {
   toggleBatchItem
 } from '../core/BatchSelection';
 import type { BatchDomainItemMeta, BatchSelectionState, BatchTodoDueTarget, TodoReschedulePreset } from '../core/BatchSelection';
-import { computeDueBoundaryWaitMs, parseDueBoundaryMs } from '../core/TodoDueBuckets';
+import { computeDueBoundaryWaitMs, isTodoItemOverdue, parseDueBoundaryMs } from '../core/TodoDueBuckets';
 import { BatchSelectionBar } from './BatchSelectionBar';
 import type { BatchActionDescriptor } from './BatchSelectionBar';
-import settings from '@ohos.settings';
 import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
 import { Colors } from '../design/Colors';
@@ -82,6 +81,14 @@ import { TODO_SCOPE_OPTIONS, todoScopeLabelKey } from '../core/TodoScopeFilter';
 import type { TodoScopeChoice } from '../core/TodoScopeFilter';
 import { CORE_TASKS_SPLIT_TABS, resolveCoreTasksTitleKey, resolveSplitTodoSide, resolveTodoRowSplitSide, shouldShowCoreTasksSwitcher } from '../core/TasksKernel';
 import type { CoreTasksSplitTab, TasksKernelManagerEntry } from '../core/TasksKernel';
+import {
+  isSidebarDerivedNavEnabled,
+  parseSidebarDerivedNavEnabled,
+  setSidebarDerivedNavEnabled,
+  SIDEBAR_DERIVED_NAV_STORAGE_KEY,
+  subscribeSidebarDerivedNav
+} from '../core/LabsSettings';
+import { shouldShowDerivedTodoLineage } from '../core/SidebarNavigation';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
 interface TodoRescheduleUndoEntry { id: string; manager: string; previous: TodoCalendarDue; }
@@ -163,7 +170,6 @@ export struct TodoWorkspacePage {
   private dragY:number = 0;
   private ignoreClickUntil:number = 0;
   @Local clock:number = Date.now();
-  @Local listClockStyle:string = 'locale';
   private clockTimer:number = -1;
   private dueBoundaryTimer: number = -1;
   private dueBoundaryTracked: string = '';
@@ -192,6 +198,8 @@ export struct TodoWorkspacePage {
   @Local activeAgentBindings: BoundRow<TodoWorkspaceAgent>[] = [];
   @Local previousAgentBindings: BoundRow<TodoWorkspaceAgent>[] = [];
   @Local previousAgentsOpen: boolean = false;
+  @Local private derivedNavEnabled: boolean = isSidebarDerivedNavEnabled();
+  private derivedNavUnsub: (() => void) | undefined = undefined;
   private rowBindingOwner: Object | undefined;
   private rowBindingScope: string = '';
   private sectionBindingSequence: number = 0;
@@ -204,8 +212,27 @@ export struct TodoWorkspacePage {
 
   aboutToAppear(): void {
     this.pageAvailable = true;
+    this.derivedNavEnabled = isSidebarDerivedNavEnabled();
+    this.derivedNavUnsub = subscribeSidebarDerivedNav((enabled: boolean) => {
+      if (this.derivedNavEnabled !== enabled) {
+        this.derivedNavEnabled = enabled;
+        this.syncRowBindings();
+      }
+    });
+    if (this.model.profile?.id && typeof this.model.captureView === 'function') {
+      const gen = this.model.connectionGeneration();
+      const scope = this.model.scope();
+      this.model.captureView(SIDEBAR_DERIVED_NAV_STORAGE_KEY).read().then((raw: string) => {
+        if (!this.pageAvailable || !this.model.owns(gen, scope)) return;
+        const enabled = parseSidebarDerivedNavEnabled(raw);
+        setSidebarDerivedNavEnabled(enabled);
+        if (this.derivedNavEnabled !== enabled) {
+          this.derivedNavEnabled = enabled;
+          this.syncRowBindings();
+        }
+      }).catch(() => {});
+    }
     this.applySplitRouteForRow();
-    this.readListClockStyle();
     try { this.weekStart = i18n.System.getFirstDayOfWeek() % 7; } catch (_) {}
     this.clock=Date.now(); this.clockTimer=setInterval(() => { if (this.visible) this.clock=Date.now(); },60000);
     this.lastVisible = this.visible;
@@ -318,6 +345,8 @@ export struct TodoWorkspacePage {
   }
 
   aboutToDisappear(): void {
+    this.derivedNavUnsub?.();
+    this.derivedNavUnsub = undefined;
     this.setTodoSearchFocused(false);
     this.shiftHeld = false;
     clearTimeout(this.seenNoticeTimer);
@@ -421,7 +450,6 @@ export struct TodoWorkspacePage {
       this.refreshWhenReady();
       this.clock = Date.now();
       this.dueBoundaryTries = 0;
-      this.readListClockStyle();
       this.reconcileDueBoundaryTimer();
     }
   }
@@ -541,7 +569,8 @@ export struct TodoWorkspacePage {
         online: m.state === 'online' || Wire.bool(data, 'online', true),
         tasks_contracts_v1: Wire.has(data, 'tasks_contracts_v1') ? Wire.bool(data, 'tasks_contracts_v1') : undefined,
         tasks_write_routes_v1: Wire.has(data, 'tasks_write_routes_v1') ? Wire.bool(data, 'tasks_write_routes_v1') : undefined,
-        tasks_inbox_v1: Wire.has(data, 'tasks_inbox_v1') ? Wire.bool(data, 'tasks_inbox_v1') : undefined
+        tasks_inbox_v1: Wire.has(data, 'tasks_inbox_v1') ? Wire.bool(data, 'tasks_inbox_v1') : undefined,
+        tasks_search_v1: Wire.has(data, 'tasks_search_v1') ? Wire.bool(data, 'tasks_search_v1') : undefined
       };
     });
   }
@@ -616,7 +645,8 @@ export struct TodoWorkspacePage {
       ? this.workspace.dueUndatedCount(this.clock, this.weekStart)
       : 0;
     const current = this.workspace.selected;
-    this.lineageRowBindings = reconcileBoundRows(this.lineageRowBindings, current.id ? this.workspace.lineageResources(current) : [],
+    const showLineage = shouldShowDerivedTodoLineage(this.derivedNavEnabled, !!current.id);
+    this.lineageRowBindings = reconcileBoundRows(this.lineageRowBindings, showLineage ? this.workspace.lineageResources(current, true) : [],
       (resource: ResourceRow) => resource.key(), this.rowBindingOwner, this.model, this.rowBindingScope, scope);
     this.relatedTodoBindings = reconcileBoundRows(this.relatedTodoBindings, current.id ? this.workspace.relatedTodos(current) : [],
       (todo: TodoWorkspaceItem) => JSON.stringify([todo.manager, todo.id]),
@@ -1913,13 +1943,13 @@ export struct TodoWorkspacePage {
         .id('todos.ctx.select')
     }
   }
-  @Builder metadata(todo:TodoWorkspaceItem) {
+  @Builder metadata(todo:TodoWorkspaceItem, overdueBucket:boolean=false) {
     if (Number.isFinite(todo.due) || !!todo.priority) Row({space:6}) {
       if (Number.isFinite(todo.due)) {
-        SymbolGlyph(Symbols.calendar).fontSize('12vp').fontColor([!todo.isDone() && todo.dueBy < this.clock ? Colors.danger : Colors.secondary])
+        SymbolGlyph(Symbols.calendar).fontSize('12vp').fontColor([isTodoItemOverdue(todo.dueBy, todo.isDone(), this.clock, overdueBucket) ? Colors.danger : Colors.secondary])
         Text(this.dueTitle(todo)).fontSize(Tokens.typeSize('label', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals)
-          .fontColor(!todo.isDone() && todo.dueBy < this.clock ? Colors.danger : Colors.secondary)
+          .fontColor(isTodoItemOverdue(todo.dueBy, todo.isDone(), this.clock, overdueBucket) ? Colors.danger : Colors.secondary)
       }
       if (todo.priority) Text(tr(['low','medium','high'].includes(todo.priority) ? todo.priority : 'flow_todo_priority') +
         (!['low','medium','high'].includes(todo.priority) ? ' · ' + todo.priority : ''))
@@ -1927,18 +1957,8 @@ export struct TodoWorkspacePage {
         .fontColor(todo.priority === 'high' ? Colors.needs : Colors.secondary).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.control).borderRadius(Tokens.radiusBadge)
     }.width('100%')
   }
-  private readListClockStyle():void {
-    if (!this.phoneList) return;
-    const context=this.getUIContext().getHostContext();
-    if (!context) return;
-    try {
-      const preference=settings.getValueSync(context,settings.date.TIME_FORMAT,'default');
-      this.listClockStyle=preference==='12' || preference==='24' ? preference : 'locale';
-    } catch (_) { this.listClockStyle='locale'; }
-  }
   private since(todo:TodoWorkspaceItem):string {
-    return relativeActivityDate(Date.parse(todo.updatedAt || todo.createdAt), this.clock, this.dateLocale(),
-      tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday'), this.phoneList && !this.hubMode() ? this.listClockStyle : '');
+    return phoneWhenText(todo.updatedAt || todo.createdAt, this.clock, this.dateLocale());
   }
   private phoneMeasure(regular:number, largest:number):number {
     return PhoneStyle.formSize(regular,largest,nativeEnvironment.fontScale);
@@ -1951,19 +1971,19 @@ export struct TodoWorkspacePage {
     const record=todo.data();
     return !todo.isDone() && !Wire.text(record,'reminded_at') ? Date.parse(Wire.text(record,'remind_at')) : Number.NaN;
   }
-  @Builder phonePlan(binding:BoundRow<TodoWorkspaceGroup>) {
+  @Builder phonePlan(binding:BoundRow<TodoWorkspaceGroup>, overdueBucket:boolean=false) {
     if (Number.isFinite(binding.value.lead.due) || (!binding.value.lead.isDone() && binding.value.lead.priority==='high') || Number.isFinite(this.activeReminder(binding.value.lead))) {
       Row({space:6}) {
         if (!binding.value.lead.isDone() && binding.value.lead.priority==='high') SymbolGlyph($r('sys.symbol.flag_fill'))
           .fontSize(Tokens.cappedFontVp('caption', nativeEnvironment.fontScale, this.listCompact())).fontColor([Colors.needs]).accessibilityText(tr('phone_todo_high_priority'))
         if (Number.isFinite(binding.value.lead.due)) Row({space:4}) {
           SymbolGlyph(Symbols.calendar).fontSize(Tokens.cappedFontVp('caption', nativeEnvironment.fontScale, this.listCompact())).width(this.phoneMeasure(16,23.3))
-            .fontColor([!binding.value.lead.isDone() && binding.value.lead.dueBy<this.clock ? Colors.danger : Colors.secondary]).accessibilityLevel('no')
+            .fontColor([isTodoItemOverdue(binding.value.lead.dueBy, binding.value.lead.isDone(), this.clock, overdueBucket) ? Colors.danger : Colors.secondary]).accessibilityLevel('no')
           Text(this.phonePlanDue(binding.value.lead)).fontSize(Tokens.typeSize('caption', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
             .lineHeight(this.phoneMeasure(15.7,23.4)+'vp')
             .letterSpacing(this.phoneMeasure(0,-0.29)+'vp')
-            .fontColor(!binding.value.lead.isDone() && binding.value.lead.dueBy<this.clock ? Colors.danger : Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+            .fontColor(isTodoItemOverdue(binding.value.lead.dueBy, binding.value.lead.isDone(), this.clock, overdueBucket) ? Colors.danger : Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
         }.alignItems(VerticalAlign.Top).layoutWeight(1)
         if (Number.isFinite(this.activeReminder(binding.value.lead))) SymbolGlyph($r('sys.symbol.bell')).fontSize(Tokens.cappedFontVp('caption', nativeEnvironment.fontScale, this.listCompact()))
           .fontColor([Colors.secondary]).accessibilityText(tr('phone_todo_remind_at').replace('{date}',phoneTodoPlanDate(this.activeReminder(binding.value.lead),this.clock,this.dateLocale(),true)))
@@ -2081,7 +2101,7 @@ export struct TodoWorkspacePage {
       .fontFeature(Tokens.proportionalNumerals)
       .fontColor(Colors.secondary).maxLines(1)
   }
-  @Builder phoneRowWords(binding:BoundRow<TodoWorkspaceGroup>) {
+  @Builder phoneRowWords(binding:BoundRow<TodoWorkspaceGroup>, overdueBucket:boolean=false) {
     Column({space:4}) {
       Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Baseline,space:{main:LengthMetrics.vp(5)}}) {
         Text(binding.value.lead.title).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
@@ -2102,7 +2122,7 @@ export struct TodoWorkspacePage {
       } else {
         Row() { this.phoneStatusWords(binding) }.width('100%')
       }
-      this.phonePlan(binding)
+      this.phonePlan(binding, overdueBucket)
       this.todoWaitLine(binding.value.lead)
       if (this.rowLine(binding.value)) Text(this.rowLine(binding.value))
         .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
@@ -2162,7 +2182,7 @@ export struct TodoWorkspacePage {
             .accessibilityText(tr(this.completionShown(binding.value.lead) ? 'reopen' : 'todo_complete') + ' · ' + binding.value.lead.title)
             .onClick(() => this.setRowDone(binding.value.lead)).id('todos.toggle.'+binding.value.lead.id)
           Row({space:this.phoneList && !this.hubMode() ? this.phoneMeasure(10,12) : 7}) {
-            if (this.phoneList && !this.hubMode()) this.phoneRowWords(binding)
+            if (this.phoneList && !this.hubMode()) this.phoneRowWords(binding, section.value.key === 'overdue')
             else Column({space:4}) {
               Row({space:5}) {
                 Text(binding.value.lead.title).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
@@ -2195,7 +2215,7 @@ export struct TodoWorkspacePage {
                   .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
               }.width('100%')
-              this.metadata(binding.value.lead)
+              this.metadata(binding.value.lead, section.value.key === 'overdue')
               this.todoWaitLine(binding.value.lead)
               if (this.rowLine(binding.value)) Text(this.rowLine(binding.value))
                 .fontSize(Tokens.typeSize(this.hubMode() ? 'secondary' : 'caption', this.listCompact()))
@@ -2234,7 +2254,7 @@ export struct TodoWorkspacePage {
                 .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink).layoutWeight(1).maxLines(2)
               if (this.phoneList && !this.hubMode() && this.workspace.showsSeenOnMember(todo)) this.seenChip(():TodoWorkspaceItem=>this.workspace.items.find((item:TodoWorkspaceItem):boolean=>item.id===todo.id && item.manager===todo.manager) || todo)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
-            }.constraintSize({minHeight:44}).width('100%').padding({left:57,right:14})
+            }.constraintSize({minHeight:44}).width('100%').padding({left:57,right:this.phoneList && !this.hubMode() ? 20 : 14})
               .accessibilityGroup(!(this.phoneList && !this.hubMode() && this.workspace.showsSeenOnMember(todo)))
               .onClick((event:ClickEvent) => this.openTodoAt(todo,this.workspace.showsSeenOnMember(todo),event)).id('todos.member.'+todo.id)
           },(todo:TodoWorkspaceItem) => todo.id + ':' + todo.title)
@@ -2321,7 +2341,7 @@ export struct TodoWorkspacePage {
       Blank().layoutWeight(1)
       if (this.foldable(binding.value)) SymbolGlyph(this.sectionOpen(binding.value) ? Symbols.down : Symbols.expand)
         .fontSize(Tokens.cappedFontVp('label', nativeEnvironment.fontScale, this.listCompact())).fontColor([Colors.secondary])
-    }.width('100%').constraintSize({minHeight:this.phoneList && !this.hubMode() ? this.phoneMeasure(38.3,45.7) : 40}).padding({left:this.phoneList && !this.hubMode() ? 20 : 5,right:8}).accessibilityGroup(true)
+    }.width('100%').constraintSize({minHeight:this.phoneList && !this.hubMode() ? this.phoneMeasure(38.3,45.7) : 40}).padding({left:this.phoneList && !this.hubMode() ? 20 : 5,right:this.phoneList && !this.hubMode() ? 20 : (this.workspace.effectiveGroup() === 'direction' ? 14 : 8)}).accessibilityGroup(true)
       .onClick(() => {
         if (!this.foldable(binding.value)) return;
         Haptics.tap();
@@ -3802,7 +3822,7 @@ export struct TodoWorkspacePage {
             Row() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: this.workspace.threadTitle(this.workspace.selected) }) }) }
               .onClick(() => this.openThread())
           }
-          if (this.workspace.sourceResource(this.workspace.selected)) {
+          if (shouldShowDerivedTodoLineage(this.derivedNavEnabled, !!this.workspace.sourceResource(this.workspace.selected))) {
             Row() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('todo_source_conversation') }) }) }
               .onClick(() => this.openSource())
           }
