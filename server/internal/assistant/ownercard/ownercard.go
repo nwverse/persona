@@ -202,6 +202,49 @@ func stripLocalTerminalInputPrompt(text string) string {
 	return localTerminalInputPrompt.ReplaceAllString(text[:end], "") + text[end:]
 }
 
+// stripLocalTerminalInputToolInput decodes the fields produced by Codex's approvalCard before stripping the local
+// terminal-input prompt. Scanning the serialized JSON would leave escaped newlines in place and could expose the
+// prompt's "send" as risk text instead of preserving the actual payload from "Input:" onward.
+func stripLocalTerminalInputToolInput(raw json.RawMessage) string {
+	rawText := string(raw)
+	if !strings.HasPrefix(strings.TrimSpace(rawText), "{") {
+		return rawText
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return rawText
+	}
+	changed := false
+	for _, key := range []string{"title", "detail"} {
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(value, &text); err != nil {
+			continue
+		}
+		stripped := stripLocalTerminalInputPrompt(text)
+		if stripped == text {
+			continue
+		}
+		encoded, err := json.Marshal(stripped)
+		if err != nil {
+			return rawText
+		}
+		fields[key] = encoded
+		changed = true
+	}
+	if !changed {
+		return rawText
+	}
+	normalized, err := json.Marshal(fields)
+	if err != nil {
+		return rawText
+	}
+	return string(normalized)
+}
+
 // permissionRiskTextContext is shared verbatim by Approval and PermissionClass so routing and the
 // trusted DecisionClass cannot disagree about either the matched text or its boundary policy. Text preserves
 // original casing so command-execution contexts (!allowSourceFilename) can detect camelCase action boundaries
@@ -210,7 +253,7 @@ func stripLocalTerminalInputPrompt(text string) string {
 // get_comments with the supervisor while preserving non-ASCII tool-name matching.
 func permissionRiskTextContext(ix proto.Interaction) (text string, allowSourceFilename bool) {
 	parts := []string{stripLocalTerminalInputPrompt(ix.ToolTitle), stripLocalTerminalInputPrompt(ix.Summary),
-		stripLocalTerminalInputPrompt(ix.Reason), ix.Plan, ix.EditableText, string(ix.ToolInput)}
+		stripLocalTerminalInputPrompt(ix.Reason), ix.Plan, ix.EditableText, stripLocalTerminalInputToolInput(ix.ToolInput)}
 	if nonASCII := nonASCIIOnly(ix.ToolName); nonASCII != "" {
 		parts = append([]string{nonASCII}, parts...)
 	}

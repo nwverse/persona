@@ -23,12 +23,14 @@ func TestLocalTerminalInputApprovalPreservesPayloadRisk(t *testing.T) {
 	for _, tool := range []string{"Codex", "send_command_input", "send_input"} {
 		for _, tc := range cases {
 			t.Run(tool+"/"+tc.input, func(t *testing.T) {
+				detail := "Environment: local\nInput: " + tc.input
 				ix := proto.Interaction{
-					ToolName: tool,
-					Kind:     proto.IxPermission,
-					Agent:    "codex",
-					Reason:   "Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy...",
-					Summary:  "Would you like to send input to terminal 7088?\nEnvironment: local\nInput: " + tc.input,
+					ToolName:  tool,
+					Kind:      proto.IxPermission,
+					Agent:     "codex",
+					Reason:    "Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy...",
+					Summary:   "Would you like to send input to terminal 7088?\nEnvironment: local\nInput: " + tc.input,
+					ToolInput: json.RawMessage(`{"command":"","detail":` + quoteJSONString(detail) + `,"title":"Would you like to send input to terminal 7088?"}`),
 				}
 				if got := PermissionClass(ix); got != tc.class {
 					t.Errorf("PermissionClass = %q, want %q", got, tc.class)
@@ -38,6 +40,39 @@ func TestLocalTerminalInputApprovalPreservesPayloadRisk(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestLocalTerminalInputToolInputStripsEscapedPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		toolInput string
+	}{
+		{
+			name:      "prompt in title",
+			toolInput: `{"command":"","detail":"Environment: local\nInput: \"Tool Permission\"","title":"Would you like to send input to terminal 7088?"}`,
+		},
+		{
+			name:      "prompt in detail",
+			toolInput: `{"command":"","detail":"Would you like to send input to terminal 7088?\nEnvironment: local\nInput: \"Tool Permission\"","title":"Would you like to send input to terminal 7088?"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ToolName:  "Codex",
+				Kind:      proto.IxPermission,
+				Agent:     "codex",
+				Reason:    "Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy...",
+				Summary:   "Would you like to send input to terminal 7088?\nEnvironment: local\nInput: \"Tool Permission\"",
+				ToolInput: json.RawMessage(tc.toolInput),
+			}
+			if got := PermissionClass(ix); got != "" {
+				t.Errorf("PermissionClass = %q, want empty", got)
+			}
+			if got := Approval(ix); got != "" {
+				t.Errorf("Approval = %q, want empty", got)
+			}
+		})
 	}
 }
 
