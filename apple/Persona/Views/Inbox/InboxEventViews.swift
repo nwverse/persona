@@ -463,7 +463,7 @@ struct InboxSuggestionCard: View {
                     .font(Theme.Font.labelStrong).foregroundStyle(Theme.ai).lineLimit(1)
                 Spacer(minLength: 0)
                 if let at = s.at {
-                    Text(LarkTime.short(at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
+                    Text(WhenText.text(of: at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
             }
             if let notice = model.notice {
@@ -869,7 +869,7 @@ struct InboxChainSection: View {
 
     private func line(_ e: InboxItem.ChainEntry, target: InboxChainTarget, open: Bool, showsLiveState: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            Text(LarkTime.short(e.at)).font(Theme.Font.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
+            Text(WhenText.text(of: e.at)).font(Theme.Font.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
             chainIcon(e)
             if e.kind == "reported" {
                 Chip(text: InboxEventText.assistantSays, look: .neutral, compact: true)
