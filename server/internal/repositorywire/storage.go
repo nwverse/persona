@@ -65,11 +65,12 @@ type StorageResource struct {
 }
 
 // StorageRemoval reports one selected resource. FreedBytes is the observed
-// net change in free space on its filesystem, or nil if it could not be measured.
+// increase in free space on its filesystem, or nil if it could not be measured.
 type StorageRemoval struct {
 	ResourceID          StorageResourceID        `json:"resource_id"`
 	Kind                StorageResourceKind      `json:"resource_kind"`
 	EstimatedBytes      int64                    `json:"estimated_bytes"`
+	SizePartial         bool                     `json:"size_partial,omitempty"`
 	Removed             bool                     `json:"removed"`
 	SkipReason          string                   `json:"skip_reason,omitempty"`
 	FreedBytes          *int64                   `json:"freed_bytes"`

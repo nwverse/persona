@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +88,15 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 	const todo, op = "todo_storage", "op_storage"
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	web, api := workspaceRemote(t, "trunk"), workspaceRemote(t, "main")
+	deep := filepath.Join(api, strings.Repeat("nested/", 65))
+	if err := os.MkdirAll(deep, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "data.txt"), []byte("Beyond the inventory depth budget\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	workspaceGit(t, api, "add", ".")
+	workspaceGit(t, api, "commit", "-m", "Track a deeply nested file")
 	if err := st.CreateTodo(ctx, db.TodoRow{ID: todo, Title: "Review workspace usage", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +104,13 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var selectedCalls int
+	var beforeEligibility func()
 	platform.HandleCalls(func(ctx context.Context, _, method string, params any) (any, error) {
+		if method == taskworkspace.MethodPrefix+taskworkspace.ReclaimPreviewMethod && beforeEligibility != nil {
+			check := beforeEligibility
+			beforeEligibility = nil
+			check()
+		}
 		if method == taskworkspace.MethodPrefix+taskworkspace.ReclaimSelectedMethod {
 			selectedCalls++
 			if _, err := st.UpdateTodo(ctx, todo, nil, nil, new(false), time.Now()); !errors.Is(err, db.ErrTodoStateConflict) {
@@ -199,7 +216,26 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 		t.Fatalf("disable and release cache: result=%+v config=%+v err=%v", removedMirror, record, err)
 	}
 	setClosed(true, now.Add(time.Microsecond))
+	changed := ready.Repositories[0]
+	beforeEligibility = func() {
+		workspaceGit(t, changed.Path, "config", "user.name", "Example")
+		workspaceGit(t, changed.Path, "config", "user.email", "me@example.com")
+		if err := os.WriteFile(filepath.Join(changed.Path, "file.txt"), []byte("New measured checkout contents\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		workspaceGit(t, changed.Path, "commit", "-am", "Change checkout between inventory and eligibility")
+		workspaceGit(t, changed.Path, "push", "origin", "HEAD:refs/heads/"+changed.TaskBranch)
+	}
+	between := preview()
+	changedAt := slices.IndexFunc(between.ManagedWorktrees, func(r repository.StorageResource) bool { return r.Path == changed.Path })
+	if changedAt < 0 || !between.Partial || between.ManagedWorktrees[changedAt].SkipReason != "resource_changed" ||
+		between.ManagedWorktrees[changedAt].CanReclaim || between.ManagedWorktrees[changedAt].PreviewToken != "" {
+		t.Fatalf("preview mixed a checkout estimate with a newer HEAD: %+v", between)
+	}
 	closed := preview()
+	if !closed.Partial || !closed.ManagedWorktrees[changedAt].SizePartial || closed.ManagedWorktrees[changedAt].EstimatedBytes == 0 {
+		t.Fatalf("preview omitted the checkout's partial size: %+v", closed)
+	}
 	stale := confirm(closed.ManagedWorktrees...)
 	if w := post("elsewhere", stale); w.Code != http.StatusConflict {
 		t.Fatalf("cross-machine preview replay = %d: %s", w.Code, w.Body)
@@ -210,7 +246,8 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 		t.Fatalf("unpreviewed resource/identity pair = %d: %s", w.Code, w.Body)
 	}
 	setClosed(false, now.Add(2*time.Microsecond))
-	if got := results(stale); got[0].SkipReason != "task_open" || got[0].Removed || selectedCalls != 0 {
+	if got := results(stale); got[0].SkipReason != "task_open" || got[0].Removed || selectedCalls != 0 ||
+		!got[changedAt].SizePartial || got[changedAt].EstimatedBytes != closed.ManagedWorktrees[changedAt].EstimatedBytes {
 		t.Fatalf("reopened task got to the Node: %+v", got)
 	}
 	setClosed(true, now.Add(3*time.Microsecond))
@@ -224,7 +261,8 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 	workspaceGit(t, member.Path, "commit", "--allow-empty", "-m", "Keep the new local commit")
 	got := results(confirm(fresh.ManagedWorktrees...))
 	at := slices.IndexFunc(fresh.ManagedWorktrees, func(r repository.StorageResource) bool { return string(r.RepoID) == member.RepoID })
-	if at < 0 || got[at].Removed || got[at].SkipReason != "resource_changed" || !got[1-at].Removed || selectedCalls != 1 {
+	if at < 0 || got[at].Removed || got[at].SkipReason != "resource_changed" || !got[1-at].Removed || selectedCalls != 1 ||
+		!got[1-at].SizePartial || got[1-at].EstimatedBytes != fresh.ManagedWorktrees[1-at].EstimatedBytes {
 		t.Fatalf("per-member result: %+v", got)
 	}
 	saved, err := st.TaskWorkspace(ctx, todo, op)

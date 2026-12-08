@@ -95,7 +95,7 @@ func (c Component) storageInventory(ctx context.Context, mirrors storageMirrors,
 		if item.CanReclaim && key != nil {
 			p := storagePreview{
 				Target: item.StorageTarget, Machine: machine, Expires: expires,
-				EstimatedBytes: item.EstimatedBytes, MirrorAction: mirrorAction,
+				EstimatedBytes: item.EstimatedBytes, SizePartial: item.SizePartial, MirrorAction: mirrorAction,
 			}
 			if item.MirrorConfig != nil {
 				p.MirrorUpdatedAt = item.MirrorConfig.UpdatedAt
@@ -114,7 +114,8 @@ func (c Component) storageInventory(ctx context.Context, mirrors storageMirrors,
 				item.CanReclaim = item.SkipReason == "" && item.ExpectedVersion != "" && report.Unavailable == ""
 				if item.CanReclaim && key != nil {
 					item.PreviewToken = key.sign(storagePreview{
-						Target: item.StorageTarget, Machine: machine, Expires: expires, EstimatedBytes: item.EstimatedBytes,
+						Target: item.StorageTarget, Machine: machine, Expires: expires,
+						EstimatedBytes: item.EstimatedBytes, SizePartial: item.SizePartial,
 					})
 				}
 			}
@@ -209,14 +210,28 @@ func (c Component) previewWorkspaceStorage(ctx context.Context, st workspaceStor
 			continue
 		}
 		seen := reply.StoragePreview[i]
-		item.StorageTarget, item.SkipReason = seen.StorageTarget, seen.SkipReason
-		item.CanReclaim = item.SkipReason == "" && seen.ExpectedVersion != "" && seen.PhysicalIdentity != ""
-		if item.SkipReason == "scan_budget" {
-			partial = true
+		if seen.SkipReason != "" {
+			item.SkipReason = seen.SkipReason
+			partial = partial || seen.SkipReason == "scan_budget"
+			continue
 		}
-		if item.CanReclaim && key != nil {
+		if seen.ExpectedVersion == "" || seen.PhysicalIdentity == "" {
+			item.SkipReason = "inspection_failed"
+			partial = true
+			continue
+		}
+		// The estimate and the eligibility check must describe the same resource.
+		if item.PhysicalIdentity != seen.PhysicalIdentity || item.ExpectedHead != seen.ExpectedHead ||
+			item.ExpectedVersion != "" && item.ExpectedVersion != seen.ExpectedVersion {
+			item.SkipReason = "resource_changed"
+			partial = true
+			continue
+		}
+		item.StorageTarget, item.CanReclaim = seen.StorageTarget, true
+		if key != nil {
 			item.PreviewToken = key.sign(storagePreview{
-				Target: item.StorageTarget, Machine: machine, Expires: expires, EstimatedBytes: item.EstimatedBytes,
+				Target: item.StorageTarget, Machine: machine, Expires: expires,
+				EstimatedBytes: item.EstimatedBytes, SizePartial: item.SizePartial,
 				TaskID: group.task, OperationID: group.operation, Revision: record.Revision,
 				ClosedAt: closedAt, ReopenEpoch: reopenEpoch,
 			})

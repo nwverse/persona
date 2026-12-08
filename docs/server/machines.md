@@ -697,11 +697,12 @@ estimates that are lower bounds. An unowned checkout discovered through Git regi
 2. Send `confirm:true` and up to 24 `selections`, each with its `resource_id` and opaque `preview_token`. The token
    expires after ten minutes or a Manager restart. It binds the machine, action, Node identity, size estimate and
    relevant Git or task version. A changed or invalid token returns 409 `storage_preview_changed`.
-3. Each outcome reports `removed`, `estimated_bytes`, an optional `skip_reason` and `freed_bytes`. A checkout outcome
-   reports when its common directory was retained. Free bytes measure the net change on the affected filesystem
-   around each removal, including unrelated activity during that interval. A null value means the change could not
-   be measured. A hard link can survive a removed checkout and keep the file's blocks in use. When the last checkout
-   also releases its empty workspace container, that removal and its measurement are reported separately.
+3. Each outcome reports `removed`, the preview's `estimated_bytes` and `size_partial` flag, an optional `skip_reason`
+   and `freed_bytes`. A checkout outcome reports when its common directory was retained. The measured increase in
+   free space includes other changes on the filesystem during the removal. The result is zero when free space does
+   not increase and null when it cannot be measured. A hard link can survive a removed checkout and keep the file's
+   blocks in use. When the last checkout also releases its empty workspace container, that removal and its measurement
+   are reported separately.
 
 A selected checkout must belong to the same task closure and workspace revision. It must meet the configured grace
 period when automatic cleanup is enabled. Turning automatic cleanup off still allows explicit cleanup of a closed

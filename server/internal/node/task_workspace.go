@@ -652,8 +652,14 @@ func (e *workspaceExecutor) inspectWorkspaceContainer() *taskworkspace.Problem {
 	if slices.ContainsFunc(j.Plan.Repositories, func(repo workspacenaming.RepositoryPlan) bool { return repo.AbsolutePath == root }) {
 		return nil
 	}
-	entries, err := os.ReadDir(root)
+	dir, err := os.Open(root)
 	if err != nil {
+		return taskworkspace.Failure("inspection_failed", "inspect", j.OperationID, "", root)
+	}
+	defer dir.Close()
+	// One entry beyond the recorded members is enough to refuse the container.
+	entries, err := dir.ReadDir(len(j.Repositories) + 1)
+	if err != nil && err != io.EOF {
 		return taskworkspace.Failure("inspection_failed", "inspect", j.OperationID, "", root)
 	}
 	for _, entry := range entries {
@@ -663,6 +669,9 @@ func (e *workspaceExecutor) inspectWorkspaceContainer() *taskworkspace.Problem {
 		}) {
 			return taskworkspace.Failure("worktree_dirty", "inspect", j.OperationID, "", path)
 		}
+	}
+	if len(entries) > len(j.Repositories) {
+		return taskworkspace.Failure("worktree_dirty", "inspect", j.OperationID, "", root)
 	}
 	return nil
 }

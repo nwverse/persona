@@ -28,6 +28,7 @@ type storagePreview struct {
 	Machine         string
 	Expires         time.Time
 	EstimatedBytes  int64
+	SizePartial     bool
 	TaskID          string
 	OperationID     string
 	Revision        int64

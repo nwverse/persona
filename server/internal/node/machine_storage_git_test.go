@@ -161,11 +161,26 @@ func TestMachineStorageSelectedReclaimOnlyRemovesConfirmedSafeMembers(t *testing
 func TestMachineStorageRemovesEmptyWorkspaceAndLegacyPrivateStore(t *testing.T) {
 	upstream := workspaceRemote(t, "trunk")
 	n, _, req, ready := reclaimWorkspace(t, repository.LayoutContainer)
+	note := filepath.Join(ready.Plan.RootPath, "notes.txt")
+	content := []byte("Keep the workspace notes\n")
+	if err := os.WriteFile(note, content, 0600); err != nil {
+		t.Fatal(err)
+	}
 	report := gitStorageReport(t, n)
 	if len(report.ManagedWorktrees) != 1 || report.ManagedWorktrees[0].Kind != repository.StorageEmptyWorkspace ||
-		report.ManagedWorktrees[0].Path != ready.Plan.RootPath {
+		report.ManagedWorktrees[0].Path != ready.Plan.RootPath || report.Partial ||
+		report.ManagedWorktrees[0].EstimatedBytes != int64(len(content)) || report.CheckoutBytes != int64(len(content)) {
 		t.Fatalf("empty container inventory: %+v", report)
 	}
+	req.Reclaim.Targets = []repository.StorageTarget{report.ManagedWorktrees[0].StorageTarget}
+	if got := workspaceCall(t, n, taskworkspace.ReclaimPreviewMethod, req); len(got.StoragePreview) != 1 ||
+		got.StoragePreview[0].SkipReason != "dirty_files" || storagePathMissing(note) {
+		t.Fatalf("container with notes: %+v", got)
+	}
+	if err := os.Remove(note); err != nil {
+		t.Fatal(err)
+	}
+	report = gitStorageReport(t, n)
 	req.Reclaim.Targets = previewNodeStorage(t, n, req, report.ManagedWorktrees[0].StorageTarget)
 	if got := workspaceCall(t, n, taskworkspace.ReclaimSelectedMethod, req); got.State != "removed" ||
 		len(got.StorageRemovals) != 1 || got.StorageRemovals[0].FreedBytes == nil || !storagePathMissing(ready.Plan.RootPath) {

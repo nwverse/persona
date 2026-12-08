@@ -53,7 +53,7 @@ func (c Component) executeStorage(ctx context.Context, mirrors storageMirrors, m
 
 func storageSkipped(p storagePreview, reason string) repositorywire.StorageRemoval {
 	return repositorywire.StorageRemoval{
-		ResourceID: p.Target.ResourceID, Kind: p.Target.Kind, EstimatedBytes: p.EstimatedBytes, SkipReason: reason,
+		ResourceID: p.Target.ResourceID, Kind: p.Target.Kind, EstimatedBytes: p.EstimatedBytes, SizePartial: p.SizePartial, SkipReason: reason,
 	}
 }
 
@@ -65,7 +65,7 @@ func verifiedStorageResult(p storagePreview, result repositorywire.StorageRemova
 		}
 		return storageSkipped(p, reason)
 	}
-	result.EstimatedBytes = p.EstimatedBytes
+	result.EstimatedBytes, result.SizePartial = p.EstimatedBytes, p.SizePartial
 	return result
 }
 

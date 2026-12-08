@@ -260,11 +260,16 @@ func (n *Node) inventoryWorkspaces(ctx context.Context, report *proto.MachineGit
 				report.Partial = true
 				continue
 			}
-			report.ManagedWorktrees = append(report.ManagedWorktrees, repository.StorageResource{
+			item := repository.StorageResource{
 				StorageTarget: emptyWorkspaceStorageTarget(&journal),
 				OperationID:   repository.WorkspaceOperationID(journal.OperationID), TaskID: wireids.TodoID(journal.Plan.Source.TodoID),
 				Path: journal.Plan.RootPath, WorkspacePath: journal.Plan.RootPath,
-			})
+			}
+			item.PhysicalIdentity = storagePhysicalIdentity(item.Path)
+			item.EstimatedBytes, item.SizePartial = storageSize(ctx, item.Path)
+			report.CheckoutBytes += item.EstimatedBytes
+			report.Partial = report.Partial || item.SizePartial
+			report.ManagedWorktrees = append(report.ManagedWorktrees, item)
 		}
 	}
 	ids, partial := storageRepoEntries(filepath.Join(control, managedworkspace.StoreDirectory), storageDirectoryCap)
