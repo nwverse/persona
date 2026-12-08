@@ -1565,3 +1565,50 @@ not stopped it. A strict JSON Schema sent with the call (`ai.Request.Schema`: Re
   shrank that miss and "wrong task", but moved 23% of the lines and sent 17 more lines that belong on a task to "not a
   task" (by kind 11 points under v6). They were dropped; a rule aimed at one error class needs the whole confusion
   table, not that class alone.
+
+## A catalog that passes any name on is not evidence that it serves a model (#26169)
+
+New Agent kept its default launcher, plain Claude Code, and the start opened Codex with `-m opus`. Three things lined
+up. The form restores the model row last started, and for Opus that row is Claude Code's own alias `opus`. #22187
+rewrote the alias rows of a computer's model list to the models they stand for and kept the alias table beside the
+declarations (`ExecDecl.modelAliases`), where only `Judge` read it: the unified resolver of #23406 takes its own facts
+(`factsSnapshot`), and nothing carried the table across, so `opus` was a prefix of every Opus the list names and
+matched none of them. And for an explicit model the default pair cannot place, the resolver took the best other pair
+whose candidates "match", where a passthrough channel or a catalog nobody read matches any ID at all. The same missing
+table refused `opus` on a picked Claude Code launcher and on a Persona-managed provider with two Opus models, and
+dropped the alias Model Settings names when no model was picked.
+
+- When a second reader of the declarations gets a snapshot of its own, list what the first reader takes from fields
+  outside it (aliases, health, scope) and carry each across, with a test at the entry point that reads the computer's
+  real list first. The tests of both changes passed because no fixture read a model list before starting, and an
+  unread catalog passes the alias through.
+- Listed and passed on are different answers. Ask `modelListedBy` when a match decides where a start goes, and
+  `modelMatchesCandidates` only when it decides whether the place already chosen can take the model.
+- A longer catalog made the name fit worse: with one Opus listed the prefix was unique and everything worked. Test a
+  short name against a list with several models of its family.
+
+## Moving a client's sorting to the manager (2026-12-08, #25810)
+
+The Assistant's tray (which entry each task goes to, its group and each entry's number) moved from the web's
+`assistantEntries` to `server/internal/assistant/tray`, rule for rule, with the helpers it calls.
+
+- The shared cases are not enough to prove a port. All 55 cases of `spec/fixtures/entries` passed on the first run. A
+  temporary capture then recorded every `assistantEntries` call the web tests made (172 of them, with the web's
+  answer) and replayed them through Go; that is what showed the port covers the paths the fixtures never reach. Keep the
+  fixtures as the contract and use a capture like this once, when the rules move.
+- An unknown number is not zero. Against a hub without trays the web has no In progress number, and drawing "no number"
+  with the quiet look of an empty entry told the owner nothing was running while tasks were. The owner chose to drop
+  only the number and keep the mark while a row is at work. Decide what "unknown" looks like before a count moves to
+  the hub.
+- A live round sorts every conversation, so take the round's sessions as pointers into its own lists and decode the
+  to-do rows once per list read (`tray.SortWith`, `traytell`). With 300 to-dos the main conversation sorts in about
+  1.5 ms and another conversation in about 0.3 ms.
+- A new application or library package may not export records (`TestDomainLayers`, `app-exported-record`): hand its
+  inputs and outputs over as contract types (`assistantwire.TrayInput`, `ConversationTrayEvent`) instead of structs of
+  its own.
+- The hub's `TestBroadcastTypes` finds a manager's message by the typed literal at the `conversationEvent` call site;
+  passing a variable there fails the scan.
+- A generated wire type's name must not match a hand-written one in a language the schema only guards: Android's
+  `AssistantTray` made the Kotlin guard refuse `AssistantTray`, so the type is `ConversationTray`.
+- The assistant root package may not grow, so the wiring paid for itself by moving a self-contained file out
+  (`deploy_github_error.go` became `githubdiag`), call sites edited in place, in the same PR.
