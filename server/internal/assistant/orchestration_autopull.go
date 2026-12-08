@@ -402,7 +402,7 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 				OnceID:    autopull.OnceID(dir.id, now, previews),
 			}
 			c, listed := s.session(ctx, dir.machine, dir.id)
-			if !listed || !autopull.SessionIdle(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
+			if !listed || !autopull.SessionWakeable(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
 				recordSkip(dir.id, assistantwire.SelfCheckAutopullLeaderBusy)
 				continue
 			}
@@ -479,7 +479,7 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 			OnceID:    autopull.ReplenishOnceID(dir.id, now),
 		}
 		c, listed := s.session(ctx, dir.machine, dir.id)
-		if !listed || !autopull.SessionIdle(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
+		if !listed || !autopull.SessionWakeable(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.directRelayBlocked(ctx, dir.machine, c, listed, dir.id, msg) {
 			recordSkip(dir.id, assistantwire.SelfCheckAutopullLeaderBusy)
 			continue
 		}
@@ -900,13 +900,10 @@ func (s *Service) autopullLeaderStatus(ctx context.Context, machine, dirID strin
 	if !ok {
 		c, ok = s.session(ctx, machine, dirID)
 	}
-	if !ok || c.Status == proto.StatusOffline {
-		return assistantwire.SelfCheckAutopullLeaderOffline
+	if outcome := autopull.LeaderSessionStatus(c, ok); outcome != "" {
+		return outcome
 	}
-	if c.PendingInteractions > 0 || c.State == proto.StateNeedsYou {
-		return assistantwire.SelfCheckAutopullPendingDecision
-	}
-	if !autopull.SessionIdle(c) || !assistantwire.ReportsTurnErrors(c.Agent) || s.runtimeWithoutSupervisionPolicy(ctx, machine, dirID) {
+	if s.runtimeWithoutSupervisionPolicy(ctx, machine, dirID) {
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
 	if waiting, ok := s.relayWaitingFor(dirID); !ok || waiting {
@@ -1301,6 +1298,10 @@ func (s *Service) autopullReplenishQuality(ctx context.Context, dirID string, no
 }
 
 func (s *Service) collectSelfCheckAutopullStatus(ctx context.Context, until time.Time) *assistantwire.SelfCheckAutopullStatus {
+	return s.autopullStatusWithOldestReady(ctx, until, nil)
+}
+
+func (s *Service) autopullStatusWithOldestReady(ctx context.Context, until time.Time, oldestReady map[string]time.Time) *assistantwire.SelfCheckAutopullStatus {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -1402,6 +1403,13 @@ func (s *Service) collectSelfCheckAutopullStatus(ctx context.Context, until time
 		var classified autopullDirectionTodos
 		if todosOK && pickErr == nil {
 			classified = s.classifyAutopullDirectionTodos(sctx, cfg, admCfg, dir, active, dirPick, sessionsByMachine, sessionReadOK, headroomByMachine, pending, until)
+		}
+		if oldestReady != nil {
+			for _, t := range classified.ready {
+				if at := oldestReady[dir.id]; !t.CreatedAt.IsZero() && (at.IsZero() || t.CreatedAt.Before(at)) {
+					oldestReady[dir.id] = t.CreatedAt
+				}
+			}
 		}
 		boundRepos := s.autopullDirectionBoundRepos(sctx, dir)
 		quality := s.autopullReplenishQuality(sctx, dir.id, until)

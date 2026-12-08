@@ -36,6 +36,7 @@ type autonomyTestHub struct {
 	cards    chan proto.Interaction
 	seenCard map[string]bool
 	appCalls []assistant.AppCall
+	resolved map[string]int // machines the devices were asked for by id (Summary), by id
 }
 
 func newAutonomyTestHub(devices ...assistant.Device) *autonomyTestHub {
@@ -347,6 +348,12 @@ func (d *autonomyTestDevices) List() []devices.Summary {
 	return []devices.Summary{{ID: "server", Name: "Server", Home: "/home/dev", Online: true, Reachable: true}}
 }
 func (d *autonomyTestDevices) Summary(id string) (devices.Summary, bool) {
+	d.hub.mu.Lock()
+	if d.hub.resolved == nil {
+		d.hub.resolved = map[string]int{}
+	}
+	d.hub.resolved[id]++
+	d.hub.mu.Unlock()
 	if id != "server" {
 		return devices.Summary{}, false
 	}
@@ -1010,6 +1017,7 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 			{ID: "ix_block_oauth", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "mcp__github__create_comment", Summary: "Authorize at https://github.com/login/oauth/authorize?client_id=1", CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
 		} {
 			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			done := make(chan struct{})
 			applied := false
 			go func(ix proto.Interaction) {
@@ -1073,6 +1081,7 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 			{ID: "ix_dev_1pw", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission, ToolName: "computer_run", ToolInput: json.RawMessage(`{"app":"1Password"}`), CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute)},
 		} {
 			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			done := make(chan struct{})
 			go func(ix proto.Interaction) {
 				defer close(done)
