@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,31 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func TestTerminalReclaimGrace(t *testing.T) {
+	now := time.Now()
+	ft, _, _ := idleArchiveTestSetup(t, now, nil)
+	res := httptest.NewRecorder()
+	ft.s.ServeHTTP(res, httptest.NewRequest(http.MethodPut, "/api/v1/assistant",
+		strings.NewReader(`{"herdr_terminal_grace_minutes":5}`)))
+	if res.Code != http.StatusOK {
+		t.Fatalf("settings update: %d %s", res.Code, res.Body)
+	}
+	idle := int64(299)
+	q := assistantwire.TerminalReclaimQuery{GraceSeconds: 1800, IdleSeconds: &idle}
+	allowed := func() bool { return ft.s.terminalReclaimAllowed(t.Context(), "mac", q, now) }
+	if allowed() {
+		t.Fatal("pane was eligible before the configured grace period")
+	}
+	idle++
+	if !allowed() {
+		t.Fatal("pane was still ineligible after the configured grace period")
+	}
+	q.GraceOverride = true
+	if allowed() {
+		t.Fatal("app grace period overrode the node environment")
+	}
+}
 
 func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	now := time.Now()
@@ -32,6 +58,23 @@ func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	}
 	if !allowed() {
 		t.Fatal("old session without a task or pending interaction must be eligible")
+	}
+	for _, body := range []string{`{"herdr_terminal_reclaim":false}`, `{"herdr_terminal_reclaim":true}`} {
+		want := strings.Contains(body, "true")
+		res := httptest.NewRecorder()
+		ft.s.ServeHTTP(res, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
+		var view struct {
+			Enabled *bool `json:"herdr_terminal_reclaim"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil || res.Code != http.StatusOK || view.Enabled == nil || *view.Enabled != want {
+			t.Fatalf("settings update %s: %d %s", body, res.Code, res.Body)
+		}
+		if got := allowed(); got != want {
+			t.Fatalf("terminal reclaim permission = %v after %s", got, body)
+		}
+		if got := ft.s.terminalReclaimAllowed(t.Context(), "mac", assistantwire.TerminalReclaimQuery{GraceSeconds: 600}, now); got != want {
+			t.Fatalf("terminal reclaim permission without a session ID = %v after %s", got, body)
+		}
 	}
 	row.State = proto.StateNeedsYou
 	ft.d.setSessions("mac", []proto.Session{row})

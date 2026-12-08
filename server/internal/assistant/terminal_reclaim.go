@@ -8,9 +8,29 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func herdrTerminalGraceMinutes(prefs Settings) int {
+	if n := prefs.HerdrTerminalGraceMinutes; n != nil && *n >= 1 && *n <= 1440 {
+		return *n
+	}
+	return 30
+}
+
 func (s *Service) terminalReclaimAllowed(ctx context.Context, machine string, q assistantwire.TerminalReclaimQuery, now time.Time) bool {
-	if q.SessionID == "" || q.GraceSeconds <= 0 {
+	if q.GraceSeconds <= 0 {
 		return false
+	}
+	prefs, ok := s.savedSettings(ctx)
+	if !ok || !quietOn(prefs.HerdrTerminalReclaim) {
+		return false
+	}
+	if !q.GraceOverride && prefs.HerdrTerminalGraceMinutes != nil {
+		q.GraceSeconds = int64(herdrTerminalGraceMinutes(prefs)) * 60
+	}
+	if q.IdleSeconds != nil && *q.IdleSeconds < q.GraceSeconds {
+		return false
+	}
+	if q.SessionID == "" {
+		return true // The node found a Persona-owned pane with no associated session.
 	}
 	sessionID := string(q.SessionID)
 	row, listed := s.nodeSession(machine, sessionID)

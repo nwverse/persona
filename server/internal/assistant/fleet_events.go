@@ -283,7 +283,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		return assistantwire.TerminalReclaimReply{Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now())}, true, nil
+		return assistantwire.TerminalReclaimReply{
+			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
+		}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
 		out, err := s.ownerWords().NodeLines(ctx, machine, params)
 		return out, true, err

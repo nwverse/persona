@@ -175,10 +175,15 @@ func (n *Node) closeFinishedRound(ctx context.Context, grace time.Duration, now 
 			}
 		}
 		n.mu.Unlock()
-		if state != restAtRest || !had || clock.screen != screen || now.Sub(clock.since) < grace {
+		idle := now.Sub(clock.since)
+		minimum := grace
+		if c.h.Kind() == host.Herdr && n.peer != nil && strings.TrimSpace(os.Getenv(agentTerminalGraceEnv)) == "" {
+			minimum = time.Minute
+		}
+		if state != restAtRest || !had || clock.screen != screen || idle < minimum {
 			continue
 		}
-		if n.closeFinishedPane(ctx, c, screen, herdrMarks, grace) {
+		if n.closeFinishedPane(ctx, c, screen, herdrMarks, grace, idle) {
 			closed = append(closed, c.p.PaneID)
 		}
 	}
@@ -439,7 +444,7 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 // closeFinishedPane closes c's pane when, under its session's recovery lock (a Resume holds it while it picks the kept
 // shell) and on a fresh snapshot of its host, it is still a finished Agent's terminal showing screen. A lock held now
 // or a failed close leaves it for a later round.
-func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, grace time.Duration) bool {
+func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, grace, idle time.Duration) bool {
 	if validID(c.id) {
 		release, ok := n.recovery.tryLock(c.id)
 		if !ok {
@@ -469,7 +474,7 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	if !ok {
 		return false
 	}
-	if c.h.Kind() == host.Herdr && !n.terminalReclaimAllowed(ctx, c.id, grace) {
+	if c.h.Kind() == host.Herdr && !n.queryTerminalReclaim(ctx, c.id, grace, idle) {
 		return false
 	}
 	start := time.Now()
@@ -529,19 +534,32 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 }
 
 func (n *Node) terminalReclaimAllowed(ctx context.Context, id string, grace time.Duration) bool {
+	return n.queryTerminalReclaim(ctx, id, grace, -1)
+}
+
+func (n *Node) queryTerminalReclaim(ctx context.Context, id string, grace, idle time.Duration) bool {
 	if grace <= 0 {
 		return false
 	}
-	if !validID(id) || n.peer == nil {
+	if n.peer == nil {
 		return true
+	}
+	if !validID(id) {
+		id = ""
 	}
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var reply assistantwire.TerminalReclaimReply
-	err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
+	q := assistantwire.TerminalReclaimQuery{
 		SessionID: wireids.SessionID(id), GraceSeconds: int64((grace-1)/time.Second) + 1,
-	}, &reply)
-	return err == nil && reply.Allowed
+		GraceOverride: strings.TrimSpace(os.Getenv(agentTerminalGraceEnv)) != "",
+	}
+	if idle >= 0 {
+		seconds := int64(idle / time.Second)
+		q.IdleSeconds = &seconds
+	}
+	err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, q, &reply)
+	return err == nil && reply.Allowed && (idle < 0 || idle >= grace || reply.IdleChecked)
 }
 
 func (n *Node) saveFinishedTerminalTail(ctx context.Context, h host.Host, ref host.PaneRef, id string) error {
