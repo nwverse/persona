@@ -20,7 +20,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 	for _, finish := range []string{"confirmed", "session ended", "unconfirmed", "interrupt"} {
 		t.Run(finish, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { // the busy probe's retry (codexAnswerRetry) passes on the bubble's clock
-				ft, node := newCardFleet(t, false)
+				ft, node := bubbleCardFleet(t)
 				s := ft.s
 				ix := proto.Interaction{
 					ID: "cxq_queue", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: true, CanAnswerWorking: true, CanInterruptAnswer: true,

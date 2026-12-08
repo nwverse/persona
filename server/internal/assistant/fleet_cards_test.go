@@ -67,7 +67,7 @@ func TestScreenCardWaitsOnlyForHooks(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { // the head start passes on the bubble's clock
 				productionWait(t, &screenCardHookWait)
-				ft, n := newCardFleet(t, false)
+				ft, n := bubbleCardFleet(t)
 				n.setScreen(pickModel)
 				if c.event {
 					ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "UserPromptSubmit"})
@@ -112,7 +112,7 @@ func TestScreenCardAfterHookExpires(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ft, node := newCardFleet(t, false)
+				ft, node := bubbleCardFleet(t)
 				if tc.reviewer {
 					setSettings(t, ft.s, func(v *Settings) { v.Main, v.MachineID, v.MainMachineID = "conv1", "mac", "mac" })
 				}
@@ -162,10 +162,8 @@ func TestScreenCardAfterHookExpires(t *testing.T) {
 // After a screen card's answer the agent asks again while herdr keeps it blocked: no status change comes, so the
 // manager looks at the screen again and the new dialog gets its card. The answered dialog still on screen gets none.
 func TestScreenCardAfterAnAnswerWhileStillBlocked(t *testing.T) {
-	shorten(t, &screenRecheck, 50*time.Millisecond)
-	shorten(t, &screenRecheckFor, 400*time.Millisecond)
 	synctest.Test(t, func(t *testing.T) { // the looks again and the waits pass on the bubble's clock
-		ft, n := newCardFleet(t, false)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		n.setScreen(pickModel)
 		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -173,7 +171,7 @@ func TestScreenCardAfterAnAnswerWhileStillBlocked(t *testing.T) {
 		if err := s.resolve(first, proto.Resolution{Option: "1"}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(600 * time.Millisecond) // sleep-ok: on the bubble's clock, past the looks again
+		time.Sleep(screenRecheckFor + 500*time.Millisecond) // sleep-ok: on the bubble's clock, past the looks again
 		if got := pendingIDs(s); len(got) != 0 {
 			t.Fatalf("a card again for the answered dialog: %v", got)
 		}
@@ -190,9 +188,9 @@ func TestScreenCardAfterAnAnswerWhileStillBlocked(t *testing.T) {
 		if err := s.resolve(second, proto.Resolution{Option: "2"}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(80 * time.Millisecond) // sleep-ok: on the bubble's clock, between two looks again
+		time.Sleep(300 * time.Millisecond) // sleep-ok: on the bubble's clock, between two looks again (250 ms apart)
 		n.setScreen("  ⏺ Thinking…\n")
-		time.Sleep(80 * time.Millisecond) // sleep-ok: on the bubble's clock, between two looks again
+		time.Sleep(300 * time.Millisecond) // sleep-ok: on the bubble's clock, between two looks again (250 ms apart)
 		n.setScreen(pickModel)
 		got, took = waitCards(s, 1, 2*time.Second)
 		if len(got) != 1 || got[first] == "" || took > 300*time.Millisecond {
@@ -324,11 +322,11 @@ func waitReplaced(s *Service, oldID string, d time.Duration) (string, bool) {
 	return "", false
 }
 
-// noDialogPlaceholder blocks a session whose screen has no dialog yet, with the upgrade loop's timing set per
-// Service before the card is made (#4665): the loop reads its timing as it starts.
+// noDialogPlaceholder blocks a session whose screen has no dialog yet, in a synctest bubble, with the upgrade loop's
+// timing set per Service before the card is made (#4665): the loop reads its timing as it starts.
 func noDialogPlaceholder(t *testing.T, screenText string, poll, window time.Duration) (*fleetTest, *cardNode) {
 	t.Helper()
-	ft, n := newCardFleet(t, false)
+	ft, n := bubbleCardFleet(t)
 	ft.s.fleet.upgradeEvery, ft.s.fleet.upgradeFor = poll, window
 	n.setScreen(screenText)
 	blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -338,24 +336,26 @@ func noDialogPlaceholder(t *testing.T, screenText string, poll, window time.Dura
 
 // A card made while its dialog is not drawn yet goes to the apps but does not ring (#4450: it used to ring twice).
 func TestScreenCardWithoutDialogShowsWithoutAPush(t *testing.T) {
-	ft, n := noDialogPlaceholder(t, "  ✢ Percolating… (running PreToolUse hooks… 1/2 · 3s)\n", 20*time.Millisecond, 600*time.Millisecond)
-	ft.waitShown("scr_mac_s1", 2*time.Second)
-	// Persona Link's summary lists it, but notifies only the real card, which the phone is pushed for.
-	summary := func() link.Attention {
-		agents, ixs, told := ft.s.fleetInputs()
-		return linkAttention("en", agents, ixs, told)
-	}
-	if a := summary(); len(a.Items) != 1 || a.Items[0].InteractionID != "scr_mac_s1" || a.Items[0].Notify {
-		t.Fatalf("summary with the placeholder %+v", a)
-	}
-	n.setScreen(pickModel)
-	realID, ok := waitReplaced(ft.s, "scr_mac_s1", 2*time.Second)
-	if !ok {
-		t.Fatal("no real card")
-	}
-	waitUntil(t, func() bool {
-		a := summary()
-		return len(a.Items) == 1 && a.Items[0].InteractionID == realID && a.Items[0].Notify
+	synctest.Test(t, func(t *testing.T) { // the waits pass on the bubble's clock
+		ft, n := noDialogPlaceholder(t, "  ✢ Percolating… (running PreToolUse hooks… 1/2 · 3s)\n", 20*time.Millisecond, 600*time.Millisecond)
+		ft.waitShown("scr_mac_s1", 2*time.Second)
+		// Persona Link's summary lists it, but notifies only the real card, which the phone is pushed for.
+		summary := func() link.Attention {
+			agents, ixs, told := ft.s.fleetInputs()
+			return linkAttention("en", agents, ixs, told)
+		}
+		if a := summary(); len(a.Items) != 1 || a.Items[0].InteractionID != "scr_mac_s1" || a.Items[0].Notify {
+			t.Fatalf("summary with the placeholder %+v", a)
+		}
+		n.setScreen(pickModel)
+		realID, ok := waitReplaced(ft.s, "scr_mac_s1", 2*time.Second)
+		if !ok {
+			t.Fatal("no real card")
+		}
+		waitUntil(t, func() bool {
+			a := summary()
+			return len(a.Items) == 1 && a.Items[0].InteractionID == realID && a.Items[0].Notify
+		})
 	})
 }
 
@@ -426,7 +426,7 @@ func TestScreenCardGoneWhenTheAgentMovesOnIsRecorded(t *testing.T) {
 // the apps without ringing the phone a second time (#4252).
 func TestScreenCardBackAfterTheNodeReconnectsIsQuiet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the wait passes on the bubble's clock, once all else in it is idle
-		ft, n := newCardFleet(t, false)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		n.setScreen(pickModel)
 		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -476,7 +476,7 @@ func TestScreenCardAskedAgainAfterTheNodeWasAwayIsPushed(t *testing.T) {
 // dialog shows, are the card that was pushed already (#4252).
 func TestScreenCardBackHalfDrawnAfterTheNodeReconnectsIsQuiet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the looks and the wait pass on the bubble's clock
-		ft, n := newCardFleet(t, false)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		shortScreenUpgrade(s)
 		n.setScreen(pickModel)
@@ -521,7 +521,7 @@ func TestScreenCardBackHalfDrawnAfterTheNodeReconnectsIsQuiet(t *testing.T) {
 // A half-drawn reconnect-back card that stays unreadable past the window rang before the detach: no late ring (#4450/#4252).
 func TestScreenCardBackHalfDrawnUnreadableStaysQuiet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the window and the waits pass on the bubble's clock
-		ft, n := newCardFleet(t, false)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		s.fleet.upgradeEvery, s.fleet.upgradeFor = 20*time.Millisecond, 600*time.Millisecond
 		n.setScreen(pickModel)
@@ -649,7 +649,7 @@ func TestScreenCardBackAfterTheGraceIsPushed(t *testing.T) {
 // still gets its card.
 func TestNoScreenCardWithoutATerminal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the wait passes on the bubble's clock, once all else in it is idle
-		ft, n := newCardFleet(t, false)
+		ft, n := bubbleCardFleet(t)
 		n.setScreen(pickModel)
 		runtime := proto.Session{SessionID: "session-dsh", Status: proto.StatusBlocked, Agent: "dsh", SourceKind: proto.SourceRuntime,
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Approve: true}}
@@ -675,7 +675,7 @@ func TestCodexNativeApprovalOwnsItsScreen(t *testing.T) {
 	for _, source := range []string{"root", "child"} {
 		t.Run(source, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ft, node := newCardFleet(t, false)
+				ft, node := bubbleCardFleet(t)
 				s := ft.s
 				text, err := os.ReadFile("../screen/testdata/codex-0.163.0-exec-approval-120.txt")
 				if err != nil {
@@ -1093,7 +1093,7 @@ func TestCodexCardsRelistedQuietly(t *testing.T) {
 // and an existing screen card stays when the question's card comes.
 func TestCodexAsyncQuestionLeavesTheTerminalCard(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the wait passes on the bubble's clock, once all else in it is idle
-		ft, n := newCardFleet(t, false)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		q := proto.Interaction{ID: "cxq_1", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", ToolName: "request_user_input_async",
 			ExpiresAt: time.Now().Add(time.Hour)}
@@ -1651,9 +1651,8 @@ func TestScreenCardIgnoresANumberedAnswer(t *testing.T) {
 // The same Codex question asked again rings the phone again (#3766): after it was handed back to the computer, and
 // after it was answered at the computer and asked again a while later. A reconnect's relisting stays quiet.
 func TestCodexCardAskedAgainIsAnnounced(t *testing.T) {
-	shorten(t, &codexAskedAgain, 50*time.Millisecond)
-	synctest.Test(t, func(t *testing.T) { // the waits pass on the bubble's clock
-		ft, _ := newCardFleet(t, false)
+	synctest.Test(t, func(t *testing.T) { // the waits (codexAskedAgain as in the product) pass on the bubble's clock
+		ft, _ := bubbleCardFleet(t)
 		s := ft.s
 		a := proto.Interaction{ID: "cxa_1", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, Agent: "codex", Summary: "send project update",
 			ExpiresAt: time.Now().Add(time.Hour)}
@@ -1718,7 +1717,7 @@ func TestCodexCardAnsweredOnThePhoneAskedAgainIsAnnounced(t *testing.T) {
 // answer) stays quiet for codexAskedAgain.
 func TestCodexApprovalAskedAgainAtOnceIsAnnounced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the wait passes on the bubble's clock, once all else in it is idle
-		ft, _ := newCardFleet(t, false)
+		ft, _ := bubbleCardFleet(t)
 		s := ft.s
 		a := proto.Interaction{ID: "cxa_1", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, Agent: "codex", Summary: "send project update",
 			ExpiresAt: time.Now().Add(time.Hour)}
@@ -1760,14 +1759,14 @@ func TestCodexEndedPrunedOnItsOwn(t *testing.T) {
 	}
 }
 
-// quietCardFleet is newCardFleet(t, false) for a test in a synctest bubble, with screenAnsweredQuiet set to quiet. A
-// bubble's goroutines must end with its test: when it ends, the looks after an answer (recheckScreen, the quiet time's)
-// and at a card without a dialog (upgradeScreenCard) run out on the bubble's clock, then the fleet queue (inOrder) ends.
-func quietCardFleet(t *testing.T, quiet time.Duration) (*fleetTest, *cardNode) {
-	shorten(t, &screenAnsweredQuiet, quiet)
+// bubbleCardFleet is newCardFleet(t, false) for a test in a synctest bubble, on the product's timing. A bubble's
+// goroutines must end with its test, a failed one's too (else synctest aborts the whole test binary): when it ends, the
+// looks after an answer (recheckScreen, the quiet time's) and at a card without a dialog (upgradeScreenCard) run out on
+// the bubble's clock, then the fleet queue (inOrder) ends.
+func bubbleCardFleet(t *testing.T) (*fleetTest, *cardNode) {
 	ft, n := newCardFleet(t, false)
 	t.Cleanup(func() {
-		time.Sleep(quiet + screenRecheckFor) // sleep-ok: on the bubble's clock: a retry and the looks again run out
+		time.Sleep(screenAnsweredQuiet + screenRecheckFor) // sleep-ok: on the bubble's clock: a retry and the looks again run out
 		ft.s.fleet.upgrades.Wait()
 		synctest.Wait()
 		q := &ft.s.fleet.q
@@ -1800,7 +1799,7 @@ func TestScreenCardJustAnsweredIsNotAskedAgain(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { // the windows, the quiet time and the waits pass on the bubble's clock
-				ft, n := quietCardFleet(t, time.Second)
+				ft, n := bubbleCardFleet(t)
 				s := ft.s
 				if c.screen != pickModel {
 					s.fleet.upgradeEvery, s.fleet.upgradeFor = 20*time.Millisecond, 600*time.Millisecond
@@ -1834,7 +1833,7 @@ func TestScreenCardJustAnsweredIsNotAskedAgain(t *testing.T) {
 // stays; once the agent moves on, the next dialog is asked as usual (#4867).
 func TestScreenCardHandedBackIsNotAskedAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the quiet time and the waits pass on the bubble's clock
-		ft, n := quietCardFleet(t, 200*time.Millisecond)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		n.setScreen(pickModel)
 		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -1846,7 +1845,7 @@ func TestScreenCardHandedBackIsNotAskedAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 		for range 2 { // still blocked on the same dialog, past the answered quiet time too
-			time.Sleep(300 * time.Millisecond) // sleep-ok: on the bubble's clock, past the quiet time
+			time.Sleep(screenAnsweredQuiet + 100*time.Millisecond) // sleep-ok: on the bubble's clock, past the quiet time
 			blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
 			if got, _ := waitCards(s, 1, 300*time.Millisecond); len(got) != 0 {
 				t.Fatalf("the dialog handed back got a card again: %v", got)
@@ -1870,7 +1869,7 @@ func TestScreenCardHandedBackIsNotAskedAgain(t *testing.T) {
 func TestScreenCardHandedBackHalfDrawn(t *testing.T) {
 	t.Run("handed back before the dialog was drawn", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) { // the waits pass on the bubble's clock
-			ft, n := quietCardFleet(t, 200*time.Millisecond)
+			ft, n := bubbleCardFleet(t)
 			s := ft.s
 			n.setScreen("  Waiting for something\n")
 			blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -1880,7 +1879,7 @@ func TestScreenCardHandedBackHalfDrawn(t *testing.T) {
 			n.setScreen(pickModel)
 			for range 2 {
 				blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
-				if got, _ := waitCards(s, 1, 400*time.Millisecond); len(got) != 0 {
+				if got, _ := waitCards(s, 1, 2*screenAnsweredQuiet); len(got) != 0 {
 					t.Fatalf("the dialog handed back half drawn got a card: %v", got)
 				}
 			}
@@ -1888,7 +1887,7 @@ func TestScreenCardHandedBackHalfDrawn(t *testing.T) {
 	})
 	t.Run("something else after the dialog handed back", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) { // the waits pass on the bubble's clock
-			ft, n := quietCardFleet(t, 200*time.Millisecond)
+			ft, n := bubbleCardFleet(t)
 			s := ft.s
 			n.setScreen(pickModel)
 			blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -1908,7 +1907,7 @@ func TestScreenCardHandedBackHalfDrawn(t *testing.T) {
 // The answer did not take: the same dialog still there once the quiet time is over is asked again, once.
 func TestScreenCardAnswerThatDidNotTakeIsAskedAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the quiet time and the waits pass on the bubble's clock
-		ft, n := quietCardFleet(t, 600*time.Millisecond)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		n.setScreen(pickModel)
 		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -1917,10 +1916,10 @@ func TestScreenCardAnswerThatDidNotTakeIsAskedAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
-		if got, _ := waitCards(s, 1, 200*time.Millisecond); len(got) != 0 {
+		if got, _ := waitCards(s, 1, screenAnsweredQuiet/3); len(got) != 0 {
 			t.Fatalf("a card before the quiet time is over: %v", got)
 		}
-		if got, _ := waitCards(s, 1, 2*time.Second); got[id] == "" {
+		if got, _ := waitCards(s, 1, screenAnsweredQuiet+time.Second); got[id] == "" {
 			t.Fatalf("the dialog still on screen got no card: %v", got)
 		}
 		if pushes := ft.pushesOf(assistantwire.NotifyInput, 3, 300*time.Millisecond); len(pushes) != 2 {
@@ -1932,7 +1931,7 @@ func TestScreenCardAnswerThatDidNotTakeIsAskedAgain(t *testing.T) {
 // The agent worked between two prompts that read the same: the second one is a new question, asked at once.
 func TestScreenCardSameDialogAfterWorkingIsAsked(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the looks again pass on the bubble's clock
-		ft, n := quietCardFleet(t, time.Second)
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		n.setScreen(pickModel)
 		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
@@ -1953,9 +1952,8 @@ func TestScreenCardSameDialogAfterWorkingIsAsked(t *testing.T) {
 
 // An answer the node refuses with prompt_changed ends the card too: the same approval asked again later rings.
 func TestCodexCardPromptChangedAskedAgainIsAnnounced(t *testing.T) {
-	shorten(t, &codexAskedAgain, 50*time.Millisecond)
-	synctest.Test(t, func(t *testing.T) { // the waits pass on the bubble's clock
-		ft, n := newCardFleet(t, false)
+	synctest.Test(t, func(t *testing.T) { // the waits (codexAskedAgain as in the product) pass on the bubble's clock
+		ft, n := bubbleCardFleet(t)
 		s := ft.s
 		a := proto.Interaction{ID: "cxa_1", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, Agent: "codex", Summary: "send project update",
 			ExpiresAt: time.Now().Add(time.Hour)}
