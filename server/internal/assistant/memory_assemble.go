@@ -50,7 +50,7 @@ type assembleFor struct {
 	Query      string // text a hand-off or Inbox entry must bear on
 	// ExtensionStanding is the extension's stated/owner standing budget, capped by the ceiling.
 	ExtensionStanding int
-	// H2 facts; MemoryCheck is on only when the owner switch is on, and zero values keep the old path.
+	// H2 facts; MemoryCheck is on only when its switch is on, and zero values keep the old path.
 	MemoryCheck      bool
 	MemoryPlace      [4]string
 	MemoryMain       bool
@@ -58,6 +58,8 @@ type assembleFor struct {
 	MemoryNow        time.Time
 	MemoryLang       string
 	MemoryTodoClosed func(string) bool
+	// handoffRules makes a hand-off assembly split standing rules from fact details (H3).
+	handoffRules bool
 }
 
 // assembled is what an assembly carries, in the ledger's order, and the ids of the sensitive ones among them.
@@ -205,7 +207,6 @@ func (s *Service) memoryApplicabilityOn(ctx context.Context) bool {
 	return ok && v.MemoryApplicability != nil && *v.MemoryApplicability
 }
 
-// memoryHandoffStandingOn is the saved H3 switch; the expanded channel also requires memory_applicability.
 func (s *Service) memoryHandoffStandingOn(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
 	return v.MemoryHandoffStanding != nil && *v.MemoryHandoffStanding

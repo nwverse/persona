@@ -10,10 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A dispatched task's first message carries the memory entries it may use (#13532, scene 3, docs/assistant/health.md
-// "Memory by scene"): facts selected by the task's words and, with H3, the worker's applicable standing rules whole.
-// Sensitive entries still require OwnerStarted and every category in the confirmed MemoryTopic; the to-do brief
-// notes the carried ids once the start went through.
+// A dispatched first message carries fact details and, with H3, worker-applicable standing rules whole; sensitive entries still need OwnerStarted and the confirmed topic.
 
 // handOffMemory is what task t, handed to machine, carries of the ledger and the memory extension's entries: entries
 // for any executor that apply on machine, and personal ones (every one of the extension's) on the owner's own computer.
@@ -33,7 +30,11 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		return assembled{}
 	}
 	rulesOn := memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
-	t.Project = s.handoffProject(ctx, t, machine, rulesOn)
+	project := strings.TrimSpace(t.Project)
+	if project == "" && rulesOn && machine != "" && strings.TrimSpace(t.Cwd) != "" && s.knowledge != nil {
+		project = memoryapp.UniqueProjectSlug(s.knowledge.ProjectSlugsForDir(ctx, machine, t.Cwd))
+	}
+	t.Project = project
 	f := assembleFor{Role: assembleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
 	s.checkMemoryApplicability(ctx, &f, t.Supervisor, "worker", t.Project)
 	if f.MemoryCheck && t.TodoID != "" {
@@ -48,6 +49,12 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		return a
 	}
 	f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
+	a := assembleHandoffChannels(all, f, info, ext)
+	a.project = t.Project
+	return a
+}
+
+func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
 	ruleIDs := make([]string, 0, len(ext.Entries))
 	for _, e := range ext.Entries {
 		if e.Standing {
@@ -59,22 +66,10 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	rf.Role = assembleHandOffRules
 	ra := assembleEntries(rules, rf, info)
 	fa := assembleEntries(facts, f, info)
-	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive), project: t.Project}
+	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}
 }
 
-// handoffProject keeps an explicit project; otherwise H3 resolves a unique directory match, failing open on none or several.
-func (s *Service) handoffProject(ctx context.Context, t PlanTask, machine string, rulesOn bool) string {
-	if p := strings.TrimSpace(t.Project); p != "" {
-		return p
-	}
-	if !rulesOn || machine == "" || strings.TrimSpace(t.Cwd) == "" || s.knowledge == nil {
-		return ""
-	}
-	return memoryapp.UniqueProjectSlug(s.knowledge.ProjectSlugsForDir(ctx, machine, t.Cwd))
-}
-
-// handOffMemoryContext is the context block of the entries task t carries to machine, empty when none, and the
-// entries themselves: the caller notes them in the to-do's brief once the start went through (noteHandOffMemory).
+// handOffMemoryContext is the context block and entries for the start's brief note and journal.
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
 	if len(a.Entries) == 0 {
@@ -84,7 +79,6 @@ func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine 
 	return s.renderMemoryEntries(ctx, a), a
 }
 
-// renderMemoryEntries is the context block of a's entries, in the answer language.
 func (s *Service) renderMemoryEntries(ctx context.Context, a assembled) string {
 	return memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale))
 }

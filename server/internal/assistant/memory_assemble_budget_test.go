@@ -135,7 +135,6 @@ func TestMemoryExtensionStandingBudgetStated(t *testing.T) {
 	}
 }
 
-// Handoff budgets are independent too.
 func TestMemoryHandOffBudgetsApart(t *testing.T) {
 	ext := budgetEntries(memoryExtensionIDPrefix+"qa-", 3, 600)
 	ledger := budgetEntries("entry-qa-", 3, 600)

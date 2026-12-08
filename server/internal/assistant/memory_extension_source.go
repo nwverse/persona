@@ -141,6 +141,9 @@ func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memory
 		return assembled{}
 	}
 	f.ExtensionStanding = b.standingBudget(s.memoryExtensionStandingBytes(ctx))
+	if f.handoffRules {
+		return assembleHandoffChannels(all, f, info, b)
+	}
 	return assembleEntries(all, f, info)
 }
 
@@ -221,6 +224,7 @@ func (s *Service) agentStartMemory(ctx context.Context, machine, query string) s
 	}
 	f := assembleFor{Role: assembleHandOff, Query: query}
 	s.checkMemoryApplicability(ctx, &f, "", "worker", "")
+	f.handoffRules = memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
 	a := s.assembleExtension(ctx, f, b)
 	if len(a.Entries) == 0 {
 		return ""

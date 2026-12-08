@@ -168,7 +168,8 @@ func TestMemoryHandoffStandingWhole(t *testing.T) {
 	src.batch.Entries = append(src.batch.Entries,
 		memoryExtensionEntry{ID: "ext-main-leader", Text: "qa: only main and leaders", Standing: true,
 			Who: &proto.AssistantEntryWho{Mode: proto.AssistantEntryApplicabilityLimited, Executors: []string{"main", "leader"}}},
-		memoryExtensionEntry{ID: "ext-fact-relevant", Text: "qa fact: quarterly budget envelope totals"})
+		memoryExtensionEntry{ID: "ext-fact-relevant", Text: "qa fact: quarterly budget envelope totals"},
+		memoryExtensionEntry{ID: "ext-fact-big", Text: "qa quarterly budget envelope totals " + strings.Repeat("x", 1600)})
 	same := func(a assembled, want ...string) {
 		t.Helper()
 		if got := entryIDList(a.Entries); !slices.Equal(got, want) {
