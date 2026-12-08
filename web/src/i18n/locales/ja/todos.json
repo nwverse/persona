@@ -8,7 +8,7 @@
   "still_running_passed": "「{title}」を承認しました · Agent「{agent}」はまだ{things}",
   "still_running_done_own": "「{title}」を完了しました · その Agent はまだ{things}",
   "still_running_passed_own": "「{title}」を承認しました · その Agent はまだ{things}",
-  "still_running_loop": "/loop を実行中",
+  "still_running_loop": "ループを実行中",
   "still_running_background": "バックグラウンド作業を実行中",
   "still_running_monitor": "監視中",
   "still_running_wake": "予定の起動を待機中",

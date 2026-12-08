@@ -8,7 +8,7 @@
   "still_running_passed": "Passed: “{title}”. Agent “{agent}” is still {things}",
   "still_running_done_own": "Done: “{title}”. Its Agent is still {things}",
   "still_running_passed_own": "Passed: “{title}”. Its Agent is still {things}",
-  "still_running_loop": "running a /loop",
+  "still_running_loop": "running a loop",
   "still_running_background": "running background work",
   "still_running_monitor": "monitoring",
   "still_running_wake": "waiting for a scheduled wake",

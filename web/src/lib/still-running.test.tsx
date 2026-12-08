@@ -37,7 +37,8 @@ describe("still running after the owner's close", () => {
     expect(stillRunningThings(sr({ kinds: ["monitor"] }))).toBe("监听");
     const wake = new Date(2026, 11, 8, 18, 30).toISOString();
     expect(stillRunningThings(sr({ kinds: ["loop", "background", "monitor", "wake"], wake_at: wake }))).toContain("18:30");
-    expect(stillRunningThings(sr({ kinds: ["loop", "background", "monitor", "wake"] }))).toContain("跑 /loop");
+    expect(stillRunningThings(sr({ kinds: ["loop", "background", "monitor", "wake"] }))).toBe("跑循环、跑后台任务、监听和等定时唤醒");
+    expect(stillRunningThings(sr({ kinds: ["loop", "background"] }))).toBe("跑循环和跑后台任务");
   });
 
   it("says nothing without still_running, so the caller shows its own Done", () => {

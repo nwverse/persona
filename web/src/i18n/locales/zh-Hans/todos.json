@@ -8,7 +8,7 @@
   "still_running_passed": "已通过「{title}」· Agent「{agent}」还在{things}",
   "still_running_done_own": "已完成「{title}」· 它的 Agent 还在{things}",
   "still_running_passed_own": "已通过「{title}」· 它的 Agent 还在{things}",
-  "still_running_loop": "跑 /loop",
+  "still_running_loop": "跑循环",
   "still_running_background": "跑后台任务",
   "still_running_monitor": "监听",
   "still_running_wake": "等定时唤醒",
