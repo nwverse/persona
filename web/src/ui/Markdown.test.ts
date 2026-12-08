@@ -426,6 +426,51 @@ describe("Markdown cache (#2465)", () => {
     expect(html.includes(text)).toBe(true);
   });
 
+  it("keeps rich blocks immediately before and after an oversized paragraph and fence", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const paragraph = "**plain** " + "x".repeat(250_000);
+    const source = "const payload = " + "1".repeat(250_000);
+    const text = "### Before\n" + paragraph + "\n### Between\n~~~js\n" + source + "\n~~~\n### After\n\n- **Still rich**\n\n" + paragraph + "\n\n> Kept quote\n\n2. Kept list";
+    const before = parses.n;
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html).toContain("<h3>Before</h3>");
+    expect(html.includes(paragraph)).toBe(true);
+    expect(html).toContain("<h3>Between</h3>");
+    expect(html).toContain("data-code-copy");
+    expect(html).toContain("data-code-wrap");
+    expect(html.includes("<pre><code>" + source + "\n</code></pre>")).toBe(true);
+    expect(html).toContain("<h3>After</h3>");
+    expect(html).toContain("<li><strong>Still rich</strong></li>");
+    expect(html).toContain("Kept quote");
+    expect(html).toContain('<ol start="2">');
+    expect(html).toContain("<li>Kept list</li>");
+    expect(parses.n - before).toBe(4);
+  });
+
+  it("carries the original link definitions across both prose cuts and card fences", async () => {
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { createElement } = await import("react");
+    const { Markdown } = await import("./Markdown");
+    const text = [
+      "[first][ref], [second][other], and [third][multiline]",
+      "x".repeat(250_001),
+      "~~~persona-view\n" + "{broken".repeat(10_000) + "\n~~~",
+      "[ref]: https://example.com/first\n[other]: https://example.com/second\n[multiline]:\n  https://example.com/third",
+      "[ref]: https://example.com/ignored\n\n[still first][ref]",
+    ].join("\n\n");
+    const html = renderToStaticMarkup(createElement(Markdown, { text, sharePreview: false }));
+    const links = html.match(/<a [^>]+>[^<]+<\/a>/g) ?? [];
+    expect(links).toEqual([
+      expect.stringMatching(/href="https:\/\/example\.com\/first"[^>]*>first</),
+      expect.stringMatching(/href="https:\/\/example\.com\/second"[^>]*>second</),
+      expect.stringMatching(/href="https:\/\/example\.com\/third"[^>]*>third</),
+      expect.stringMatching(/href="https:\/\/example\.com\/first"[^>]*>still first</),
+    ]);
+    expect(html).not.toContain("https://example.com/ignored");
+  });
+
   const CORPUS = [
     "## 结果 Results\n\n| step | before | after |\n| --- | ---: | ---: |\n| parse | 1,496 ms | $O(n \\log n)$ |\n| 渲染 | **快** | `src/a.ts:12` |",
     "面积 $\\pi r^2$，水是 $\\ce{H2O}$，热量 $\\pu{123 kJ/mol}$，价格 $5\n\n$$\n\\sum_{i=1}^{n} t_i\n$$",
