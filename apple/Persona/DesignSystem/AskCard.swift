@@ -76,7 +76,7 @@ struct AskCard: View {
                         done()
                     }
                 } label: {
-                    Label("Send again [To-dos Answers]", systemImage: "paperplane").lineLimit(1).buttonLabelHeight()
+                    Label("Send again [To-dos Answers]", systemImage: Theme.Icon.send).lineLimit(1).buttonLabelHeight()
                 }
                 .font(Theme.Font.captionStrong)
                 .themedButton(prominent: true)

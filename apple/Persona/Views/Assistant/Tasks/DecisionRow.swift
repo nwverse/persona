@@ -567,7 +567,7 @@ struct DecisionRow: View {
                 Button {
                     Task { await answers.sendAgain(option, of: ask, todo: todo.id, group: group) }
                 } label: {
-                    Label("Send again [To-dos Answers]", systemImage: "paperplane").lineLimit(1).buttonLabelHeight()
+                    Label("Send again [To-dos Answers]", systemImage: Theme.Icon.send).lineLimit(1).buttonLabelHeight()
                         .opacity(sending ? 0 : 1)
                         .overlay { if sending { ProgressView().controlSize(.small) } }
                 }
