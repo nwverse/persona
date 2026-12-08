@@ -253,16 +253,16 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 	}
 	for _, tc := range allowedCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
-			dec := EvaluatePreparedCard(trustedMain, tc.ix, false, riskFn)
+			dec := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), riskFn)
 			if !dec.Allowed() || dec.ActionKind() != tc.wantKind {
 				t.Fatalf("got allowed=%v kind=%q reason=%q, want allowed=true kind=%q", dec.Allowed(), dec.ActionKind(), dec.Reason(), tc.wantKind)
 			}
 			// Same card MUST be denied for untrusted caller.
-			if u := EvaluatePreparedCard(untrustedGuest, tc.ix, false, riskFn); u.Allowed() {
+			if u := EvaluatePreparedCard(untrustedGuest, tc.ix, unasked(t), riskFn); u.Allowed() {
 				t.Fatalf("untrusted guest must be denied for %s", tc.name)
 			}
 			// Same card MUST be denied when crossing a privacy-space boundary.
-			if p := EvaluatePreparedCard(trustedMain, tc.ix, true, riskFn); p.Allowed() {
+			if p := EvaluatePreparedCard(trustedMain, tc.ix, privacy(true), riskFn); p.Allowed() {
 				t.Fatalf("privacy-space outbound must be denied for %s", tc.name)
 			}
 		})
@@ -403,7 +403,7 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 	}
 	for _, tc := range deniedCases {
 		t.Run("deny_"+tc.name, func(t *testing.T) {
-			dec := EvaluatePreparedCard(trustedMain, tc.ix, false, riskFn)
+			dec := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), riskFn)
 			if dec.Allowed() {
 				t.Fatalf("expected denial for %s, got allowed (%s)", tc.name, dec.Reason())
 			}
@@ -433,7 +433,7 @@ func TestEvaluateAgentCardPermissionsPlanAndPhysicalBoundary(t *testing.T) {
 		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__persona__confirm_outbound", OutwardWrite: true}, assistantwire.AutonomousActionOutboundMessage},
 	}
 	for _, tc := range allowedAgentCases {
-		dec := EvaluateAgentCard(trustedTask, tc.ix, false, false)
+		dec := EvaluateAgentCard(trustedTask, tc.ix, false, privacy(false))
 		if !dec.Allowed() || dec.ActionKind() != tc.wantKind {
 			t.Fatalf("expected auto-approval kind=%q for kind=%s tool=%s, got allowed=%v kind=%q (%s)", tc.wantKind, tc.ix.Kind, tc.ix.ToolName, dec.Allowed(), dec.ActionKind(), dec.Reason())
 		}
@@ -480,7 +480,7 @@ func TestEvaluateAgentCardPermissionsPlanAndPhysicalBoundary(t *testing.T) {
 	}
 	for _, tc := range blockedCases {
 		t.Run("block_"+tc.name, func(t *testing.T) {
-			dec := EvaluateAgentCard(trustedTask, tc.ix, tc.hasAuthLink, tc.confirmsOutbound)
+			dec := EvaluateAgentCard(trustedTask, tc.ix, tc.hasAuthLink, privacy(tc.confirmsOutbound))
 			if dec.Allowed() {
 				t.Fatalf("expected block for %s, got allowed (%s)", tc.name, dec.Reason())
 			}
@@ -550,17 +550,17 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"extension_write", proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__github__create_issue", OutwardWrite: true}, assistantwire.AutonomousActionExtensionWrite},
 	} {
 		t.Run("hub_allow_"+tc.name, func(t *testing.T) {
-			dec := EvaluateHubCard(trustedMain, tc.ix, false, false)
+			dec := EvaluateHubCard(trustedMain, tc.ix, false, privacy(false))
 			if !dec.Allowed() || dec.ActionKind() != tc.wantKind {
 				t.Fatalf("got allowed=%v kind=%q reason=%q, want allowed kind=%q", dec.Allowed(), dec.ActionKind(), dec.Reason(), tc.wantKind)
 			}
-			if EvaluateHubCard(untrusted, tc.ix, false, false).Allowed() {
+			if EvaluateHubCard(untrusted, tc.ix, false, unasked(t)).Allowed() {
 				t.Fatalf("untrusted caller must be denied for %s", tc.name)
 			}
-			if EvaluateHubCard(trustedMain, tc.ix, false, true).Allowed() {
+			if EvaluateHubCard(trustedMain, tc.ix, false, privacy(true)).Allowed() {
 				t.Fatalf("privacy space must deny %s", tc.name)
 			}
-			if EvaluateHubCard(trustedMain, tc.ix, true, false).Allowed() {
+			if EvaluateHubCard(trustedMain, tc.ix, true, privacy(false)).Allowed() {
 				t.Fatalf("auth link must deny %s", tc.name)
 			}
 		})
@@ -576,7 +576,7 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"owner_proposal", proto.Interaction{Kind: proto.IxPermission, ToolName: "confirm_outbound", OwnerProposal: true}},
 	} {
 		t.Run("hub_deny_"+tc.name, func(t *testing.T) {
-			if dec := EvaluateHubCard(trustedMain, tc.ix, false, false); dec.Allowed() {
+			if dec := EvaluateHubCard(trustedMain, tc.ix, false, privacy(false)); dec.Allowed() {
 				t.Fatalf("expected denial for %s, got %+v", tc.name, dec)
 			}
 		})
@@ -603,7 +603,7 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"non_phone_tool", "message_send", `{}`, false},
 	} {
 		t.Run("phone_"+tc.name, func(t *testing.T) {
-			dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), false)
+			dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(false))
 			if dec.Allowed() != tc.want {
 				t.Fatalf("EvaluatePhoneWrite(%s) allowed=%v reason=%q, want %v", tc.tool, dec.Allowed(), dec.Reason(), tc.want)
 			}
@@ -614,10 +614,10 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 				if strings.Contains(dec.Target(), "SECRET_") {
 					t.Fatalf("phone write target leaked sensitive body: %q", dec.Target())
 				}
-				if EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), true).Allowed() {
+				if EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(true)).Allowed() {
 					t.Fatalf("privacy space must deny phone write %s", tc.tool)
 				}
-				if EvaluatePhoneWrite(untrusted, tc.tool, json.RawMessage(tc.args), false).Allowed() {
+				if EvaluatePhoneWrite(untrusted, tc.tool, json.RawMessage(tc.args), unasked(t)).Allowed() {
 					t.Fatalf("untrusted caller must deny phone write %s", tc.tool)
 				}
 			}
@@ -683,7 +683,7 @@ func TestRedactedAuditMetadataNeverLeaksBodies(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gate := EvaluatePreparedCard(trustedMain, tc.ix, false, nil)
+			gate := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), nil)
 			if !gate.Allowed() || gate.ActionKind() != tc.wantKind {
 				t.Fatalf("gate = allowed=%v kind=%q reason=%q, want %q", gate.Allowed(), gate.ActionKind(), gate.Reason(), tc.wantKind)
 			}
@@ -768,5 +768,18 @@ func TestExternalDataTurnTaintingAndDetectors(t *testing.T) {
 	}
 	if !eng.HasExternalDataTurn("srv", fmt.Sprintf("sess-%04d", maxExternalDataMarks+9), now.Add(time.Hour)) {
 		t.Fatal("newest taint mark should survive eviction")
+	}
+}
+
+// privacy answers a gate's privacy-space question with in.
+func privacy(in bool) func() bool { return func() bool { return in } }
+
+// unasked fails t when a gate asks the privacy-space question of a caller it refuses: the answer costs a session
+// lookup per machine, and a caller outside autonomous mode is refused before it (#26014).
+func unasked(t *testing.T) func() bool {
+	return func() bool {
+		t.Helper()
+		t.Fatal("the gate asked the privacy-space question of a caller it refuses")
+		return true
 	}
 }
