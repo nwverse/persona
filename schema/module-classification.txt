@@ -107,6 +107,7 @@ go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
 go server/internal/assistant/askround/askroundwire core
 go server/internal/assistant/attentionmetrics core
+go server/internal/assistant/autonomy core
 go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/callerror core
@@ -231,6 +232,7 @@ go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
+go server/internal/assistant/startops core
 go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core

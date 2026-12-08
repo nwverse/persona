@@ -684,7 +684,7 @@ Once the server declares `client_ops`, clients may send `X-Persona-Op-Id: <UUID>
 | --- | --- |
 | `message` | `POST /api/v1/sessions/{mid}/{sid}/messages`, the full-device Agent-only `/agent-messages` route (`agent_terminal_send`), or the paired-device `/annotation-messages` route |
 | `start` | `POST /api/v1/sessions` |
-| `assistant_start` | `POST /api/v1/assistant/conversations` (hub feature `assistant_start_ops`) |
+| `assistant_start` | `POST /api/v1/assistant/conversations` (hub feature `assistant_start_ops`): when the target manager advertises `assistant_start_op_id`, `assistant_in_doubt` keeps no hub receipt so an unchanged retry with the same `X-Persona-Op-Id` reconciles to the original started conversation without starting a second one (#23538) |
 | `resolve` | `POST /api/v1/interactions/{id}/resolve` |
 | `clarify` | `POST /api/v1/interactions/{id}/clarify`: one that never reached a manager (`assistant_offline`), was cut off on the way (`assistant_in_doubt`) or that its computer got nothing of (`delivered: "none"`, `retryable: true`, #13360) keeps no receipt, so the unchanged retry (the same `client_msg_id`) asks again |
 | `choose` | `POST /api/v1/interactions/{id}/choose` (also accepts a body `client_id`; see "Answering a question from its notification") |
@@ -718,7 +718,7 @@ Lark sends and Inbox replies also derive receipts from the body's `client_id`; s
 
 When a new session is started with an operation ID, the hub keeps finishing an accepted start after the caller disconnects and stores the receipt. Replaying the same ID won't start it again; an existing HTTP result is returned as-is even if marked `unknown`, and leftover operations with no result still return `202 {"state":"unknown"}`. Android persists the ID and parameters before sending, and queries the ID if the response is lost. Neither a 404 nor an unknown result proves it didn't start, so it keeps the pending-confirmation record and doesn't POST again. Only a clearly failed receipt allows editing the form and starting a new operation. Clients without the header keep the old behavior.
 
-A new assistant conversation (`assistant_start`, #1349) works the same way: an accepted start finishes after the caller disconnects, a repeat with the same ID gets the first answer (also when it was `502 assistant_in_doubt`, recorded as `unknown`), and nothing is started twice. `503 assistant_offline` keeps no receipt (nothing reached the assistant), and neither does the manager's answer that the assistant's computer got nothing (`503 node_unreachable` with `delivered: "none"` and `retryable: true`, its node away for a moment, #13360), so the same ID can try again once they are back. iOS / Mac send one ID per first message and, on a hub with `assistant_start_ops`, try it again through a gap (no network, a timeout, the hub restarting, `202 pending`) for up to a minute; on an older hub they send no ID and don't retry gaps.
+A new assistant conversation (`assistant_start`, #1349) works the same way: an accepted start finishes after the caller disconnects, a repeat with the same ID gets the first answer, and nothing is started twice. `503 assistant_offline` keeps no receipt (nothing reached the assistant), and neither does the manager's answer that the assistant's computer got nothing (`503 node_unreachable` with `delivered: "none"` and `retryable: true`, its node away for a moment, #13360), so the same ID can try again once they are back. When the target manager advertises `assistant_start_op_id` (#23538), the manager persists the start receipt keyed by `X-Persona-Op-Id` (for the 30-day receipt lifetime, scoped to the authenticated caller and payload digest) and forwards `op_id` to `assistant.send`, so `502 assistant_in_doubt` on a dropped hub-manager link also keeps no hub receipt: retrying the unchanged request with the same `X-Persona-Op-Id` reconciles to the original conversation instead of replaying `502 assistant_in_doubt` or opening a second conversation; older managers without `assistant_start_op_id` keep `502 assistant_in_doubt` as `unknown`. iOS / Mac send one ID per first message and, on a hub with `assistant_start_ops`, try it again through a gap (no network, a timeout, the hub restarting, `202 pending`) for up to a minute; on an older hub they send no ID and don't retry gaps.
 
 For an interactive app start, `POST /api/v1/assistant/conversations?defer_start=<uuid>` can return
 `202 {operation_id,state}` after the selected manager commits the first turn. The app sends the same UUID as
@@ -1223,46 +1223,38 @@ and Branch to new chat forks one.
 
 ## Assistant side chats (`assistant_aside`)
 
-An assistant chat (the main chat, a direction's lead, an ordinary chat) can have a **side chat** too: a question asked
-beside it without interrupting it. Unlike an Agent's side chat (above), an assistant side chat is **read-only**: the
-chat it is opened from may supervise tasks, and a second copy of it with every tool would be a second conductor (it
-would supervise what it starts, send to Agents and leads, and raise its own cards). Its one write path is the owner's:
-the clients bring one of its replies into the parent chat's composer, where the owner reads it and sends it.
+Assistant side questions may explicitly relay a concise handover to their recorded source with `conversation_send` and `wake: true`, on user request or when the source clearly needs to take over. The relay preserves the side sender and wakes the source through the ordinary conversation relay flow. Other side messages stay private to the side; the existing Send to main chat button remains available.
 
-- **Request.** `POST /api/v1/assistant/conversations/{id}/aside` with `{"text": "<question>", "lang"?, "client_msg_id"?,
-  "machine_id"?}` → `{"session_id": "<the side>", "send_error"?}`. `{id}` is the chat's public id. `text` is required
-  (`400 aside_text_required`), at most 32000 characters (`400 aside_text_too_long`). Refused with `409 aside_unsupported`:
-  a chat this manager does not list as an assistant chat, archived, in a space (health), a guest's or a meeting's room,
-  an Inbox handling chat, a scheduled task's own chat, the background supervisor, a side chat itself, a chat run by a
-  runtime (Antigravity and the others; a later change), and any chat on a computer whose node did not announce
-  `assistant_aside_v1` (never a plain branch instead). A full device's credential only.
-- **How it is made** (`server/internal/assistant/aside.go`, `server/internal/node/assistant_aside.go`). The manager notes
-  the side's origin first (`aside`, `origin_ref` the chat's public id) under an id it chooses, then asks the node
-  (`assistant.aside`). A Claude Code chat is copied as Branch copies it (`/fork`), under that id: the whole conversation
-  when it is idle, and up to its last finished turn when it is answering (the copy is bounded by the transcript's size when
-  it starts and ends at the last turn's close; the parent's file is only read). The question then goes in as the copy's
-  first message. A Codex chat, which has no fork, is told as a read-only record (the engine-switch handoff's builder) in the
-  first message of a new chat on the same launcher, which the node then links (`assistant.aside_link`). The question goes
-  behind one `<persona-context kind="context" title="Side chat">` block (`prompts/assistant/aside.md`) telling the model it
-  is a read-only side chat, not the conversation, and how the owner brings a reply back.
-- **Read-only, enforced by the manager.** Every model entry point (`mcp.call`, the assistant's tool calls) refuses a side
-  chat every Persona tool outside a closed read list (`server/internal/assistant/aside_policy.go`: the knowledge base's,
-  Agents', conversations', to-dos' and repositories' reads, the phone's reads, and extension tools registered read-only).
-  A tool added later is refused until it is put on the list. The origin comes from the node's attestation on each call
-  (`origin: "aside"`), the side's tool set (`tool_set: "aside"` on `mcp.tools`), or the manager's book; a recorded side
-  is never taken for an ordinary chat, and an unreadable book refuses the call. `mcp.tools` lists only what may be called.
-  A side chat never supervises (`liveSideSupervisor`), takes no `conversation_send`, is not in `conversations_list`, and
-  its finished turns are not pushed.
-- **On the node.** A Claude side gets `--tools Bash,Read,Glob,Grep,WebFetch,WebSearch,ToolSearch` and
-  `--strict-mcp-config` with only Persona's server: no Write, Edit, subagents or `SendMessage`. The shell stays, for
-  read-only commands; the Persona command line from it is the side's own MCP identity, so its writes are refused as
-  above, and `personad ask`, `notify`, `decision raise` / `withdraw` and the direction writes are refused to a caller the
-  node finds inside a side's process. A Codex side's turns run in a read-only sandbox with no network and approval
-  `never`. The side gets none of its chat's roles: no supervision instructions, not main, not following the main chat's
-  model setting.
-- **Where it shows.** The node records `side_of` and names the chat as the side's `parent_agent_id`, so the managers fold
-  it under its chat as a side (`folded_as: "side"`; an assistant side folds only under an assistant chat, an Agent side only
-  under an Agent). The clients show it in the chat's Side sessions panel, marked read-only, never in Recent or the sidebar.
+An assistant chat (main, a direction lead or an ordinary chat) can have a **side chat** without interrupting its turn
+or adding side messages to its history. The side inherits the source's model, permission mode and tools. Its prompt
+requests reading, searching and answering by default; an explicit user request in the side may authorize an action
+within the existing permissions. Dispatched tasks and Agent answers use the source conversation's authority.
+
+- **Request.** `POST /api/v1/assistant/conversations/{id}/aside` accepts `text`, optional `lang`, `client_msg_id` and
+  `machine_id`, and returns `session_id` plus an optional `send_error`. The source id is public. Text is required
+  (`400 aside_text_required`) and limited to 32000 characters (`400 aside_text_too_long`). A full device is required.
+  Unsupported or archived chats, guests, meeting rooms, Inbox handling chats, scheduled-task chats, background
+  supervisors, nested sides and unsupported runtime engines return `409 aside_unsupported`. The node must announce
+  `assistant_aside_v1`. Space conversations may open sides.
+- **Creation.** The manager records `origin: aside` and `origin_ref` before requesting `assistant.aside`. Claude copies
+  the completed transcript under the manager's chosen id; a running source contributes only completed turns. Codex
+  uses a new conversation with a source record. The node's response includes optional `cwd`, `permission_mode`,
+  `effort` and `config_dir` alongside `launcher` and `model`, preserving the source's execution settings. The manager
+  links a new Codex id through `assistant.aside_link`. See `server/internal/assistant/aside.go` and
+  `server/internal/node/assistant_aside.go`.
+- **Authority.** `server/internal/assistant/aside_policy.go` resolves the manager-recorded source for tool discovery
+  and execution, including the source's tool visibility restrictions. Its origin is re-attested on sends. Discovery's
+  `tool_set: aside` identifies a side whose new id may not yet be registered; it no longer selects a read-only tool
+  catalog. Missing source registration or an unreadable origin book refuses the call until recovery. Exact live
+  permission proofs remain bound to their tool name and arguments when attributed to the source.
+- **Node execution.** Claude sides use ordinary assistant built-ins and configured MCP servers. Codex sides inherit
+  ordinary approval and sandbox settings for the selected permission mode. Scripts use the same permission flow as
+  the source. A side is never main, gets no independent supervision policy and does not follow future main-model picks.
+- **History and presentation.** The node saves `side_of` and the source's `parent_agent_id`; the side folds under its
+  assistant source as `folded_as: side`. It appears in the source's side panel with a read-only-by-default label.
+  Its questions, tool calls and answers stay separate. Dispatched work produces ordinary task cards and supervision
+  notices in the source. `conversation_send` cannot target a side, lists omit sides, and side replies are not pushed.
+  **Send to main chat** inserts a selected reply into the source's composer for the owner to send.
 
 ## Model providers and per-purpose configuration
 
@@ -2820,7 +2812,9 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | GET / PUT | `/api/v1/machines/{mid}/codex-settings` | Allow-listed Codex settings (a few top-level entries of this machine's `~/.codex/config.toml`): GET → `{"settings":[{key, title, detail, type, options?, default, value}]}`; PUT `{"key","value"}`, same as `claude-settings` |
 | GET / PUT | `/api/v1/machines/{mid}/grok-settings` | Allow-listed Grok CLI settings (#8353) in this machine's `$GROK_HOME/config.toml` (default `~/.grok/config.toml`): `models.default`, `models.default_reasoning_effort`, `ui.permission_mode` (`default`, `ask`, `auto`, `always-approve`), `ui.yolo`, `ui.compact_mode`. Same shape as `codex-settings`; keys are `table.key`, written in their TOML table (created when missing) with every other line, table and comment kept. Unknown keys and values outside an enum are refused; a machine without the file returns the defaults. An older node answers an error, which the web shows in place of the rows |
 | GET | `/api/v1/machines/{mid}/claude-dirs` | This machine's Claude Code config directories and block rules: `{"dirs":[{"path","default"?,"blocked"?,"blocked_by"?,"source","running","sessions"?}],"blocked":[…],"home","live"}` (`docs/integrations/claude-integration.md` ("Blocking configuration directories")) |
-| PUT | `/api/v1/machines/{mid}/claude-dirs/blocked` | Replace the block rules wholesale `{"blocked":["~/.automation/*", …]}` (paths or globs starting with `/` or `~/`, otherwise 400); returns the same state as GET |
+| PUT | `/api/v1/machines/{mid}/claude-dirs/blocked` | Replace the block rules wholesale `{"blocked":["~/.automation/*", …]}` (paths or globs starting with `/`, `~/` or `*`, otherwise 400); returns the same state as GET |
+| GET | `/api/v1/machines/{mid}/codex-dirs` | This machine's Codex home directories (`CODEX_HOME`) and block rules (#24650): `{"dirs":[{"path","default"?,"blocked"?,"blocked_by"?,"source","running","sessions"?}],"blocked":[…],"home","live"}`. Full credentials only |
+| PUT | `/api/v1/machines/{mid}/codex-dirs/blocked` | Replace the blocked `CODEX_HOME` rules wholesale `{"blocked":["~/multica_workspaces_*/**/codex-home", …]}` (paths or globs starting with `/`, `~/` or `*`, supporting recursive `**` segments, otherwise 400). Prunes matching homes and servers from `codex_inventory/<mid>`, pushes `node.configure` (`codex_dirs_blocked` and pruned `codex`), and returns the same state as GET. The machine's default `~/.codex` / `legacy_home` is never blocked. Full credentials only |
 | GET / PUT | `/api/v1/machines/{mid}/claude-live-replies` | **Settings › Claude Code › Live replies** (#1309): whether the Claude sessions Persona starts on this machine load the live replies plugin (the `MessageDisplay` hook; their replies reach the apps as `delta` while Claude writes them, and the computer's terminal shows a reply a few lines at a time). PUT `{"on":bool}` → 200 `{"on"}`; GET also returns `{"on"}`. Stored per machine in the hub's settings table (key `claude_live_replies/<machine id>`); on when never set; works while offline, and a PUT sends `node.configure {"claude_live_replies", "claude_dirs"}` right away (`claude_dirs` so the node keeps its directories). Reaches the sessions started after it; a running one changes when Claude restarts. Missing `on` 400; an older hub 404, and clients hide the switch (`docs/integrations/claude-integration.md` "Live replies (MessageDisplay)") |
 | GET | `/api/v1/interactions/history?machine_id=&session_id=&limit=&since=&before=&before_id=&kind=` | `{"interactions":[{"interaction","status","resolution","resolved_at","reanswerable","ended_by","answered_via"}],"next_before","next_before_id"}`, newest first (`ended_by` and `answered_via`: "Who answered a card"). With `since`, `before` or `kind` it pages back by time (the cursor is set while a page is full); `reanswerable` marks an answer the assistant gave that the user may still change. An extension's token is never shown private or health-space cards, card field values, or the answering device's id and name (`docs/extensions/extensions.md` "Question history") |
 | GET | `/api/v1/interactions` | `{"interactions":[Interaction]}` (pending) |
@@ -2964,6 +2958,13 @@ When the hub merges several managers' boards it joins their buckets in manager o
 members, takes the earliest `next_boundary`, and keeps `zone` only when every manager names the same one. If any
 contributing board lacks `due`, the merged board omits it. An older manager omits `due`; clients then keep the status
 sections and do not offer the due grouping.
+
+**Personal To-dos (#24893).** `GET /api/v1/modules/personal-todos/items` carries `due` in the same shape and by the
+same rule for its active items (not done, and not set aside for Someday past now): `todo_ids` are the items' IDs in
+the list. The module computes it in the owner's time zone (`server/internal/modules/personal-todos/due.go`); the
+board's buckets and the module's pass the same cases (`spec/fixtures/due-groups/cases.json`). The module has no list
+cache, so a read at `next_boundary` sees the moved buckets. A module from before it omits `due`, and clients keep the
+plain list.
 
 ### Moving work between computers (#18021)
 
@@ -8389,13 +8390,13 @@ the devices layer's settings beside each other (`claude_dirs_blocked/<machine id
 the second keeps the name it had when hiding was its only action), and use one pattern syntax and matcher
 (`proto.DirPatternMatchedBy`). They differ in what they do:
 
-| | Blocked Claude config directories | Agent folder rules |
-| --- | --- | --- |
-| Matches | a Claude Code `CLAUDE_CONFIG_DIR` | a session's working directory (`cwd`), any runtime |
-| Effect | the node does not scan it; its sessions are never collected | `action: "block"`: the node does not collect the sessions (below); `"hide"`: sessions stay collected and recorded, the manager leaves them out of Agents and the assistant's view |
-| Switch | delete the rule | each rule has `enabled`; off keeps the rule and does nothing |
-| HTTP | `GET /api/v1/machines/{mid}/claude-dirs`, `PUT …/claude-dirs/blocked {"blocked": [...]}` | `GET /api/v1/machines/{mid}/agent-dirs/hidden`, `PUT …/agent-dirs/hidden {"rules": [...]}` |
-| `persona_settings` | `agents.blocked_claude_dirs` get / add / remove | `agents.hidden_dirs` get / add / remove |
+| | Blocked Claude config directories | Blocked Codex home directories (#24650) | Agent folder rules |
+| --- | --- | --- | --- |
+| Matches | a Claude Code `CLAUDE_CONFIG_DIR` | a Codex `CODEX_HOME` (never the default `~/.codex` / `legacy_home`) | a session's working directory (`cwd`), any runtime |
+| Effect | the node does not scan it; its sessions are never collected | the node does not discover, remember, hook (`hooks.json`), scan with `sqlite3`, or list sessions from it; the hub prunes matching homes and servers from `codex_inventory/<mid>` | `action: "block"`: the node does not collect the sessions (below); `"hide"`: sessions stay collected and recorded, the manager leaves them out of Agents and the assistant's view |
+| Switch | delete the rule | delete the rule | each rule has `enabled`; off keeps the rule and does nothing |
+| HTTP | `GET /api/v1/machines/{mid}/claude-dirs`, `PUT …/claude-dirs/blocked {"blocked": [...]}` | `GET /api/v1/machines/{mid}/codex-dirs`, `PUT …/codex-dirs/blocked {"blocked": [...]}` | `GET /api/v1/machines/{mid}/agent-dirs/hidden`, `PUT …/agent-dirs/hidden {"rules": [...]}` |
+| `persona_settings` | `agents.blocked_claude_dirs` get / add / remove | `agents.blocked_codex_dirs` get / add / remove | `agents.hidden_dirs` get / add / remove |
 
 `GET /api/v1/machines/{mid}/agent-dirs/hidden` returns `{rules: [{pattern, enabled, action}], home?}` (`home` is the
 computer's home for showing `~`, absent before its node first said). `PUT` replaces the computer's whole list and
@@ -9019,3 +9020,9 @@ The node's `launchers.check` optionally accepts `refresh_quota: true`, forwarded
 ## Criterion evidence
 
 Criterion artifacts and their server-projected observations are defined in `schema/wire/criterion-evidence.schema.json`. Criteria are read-only evidence; whole-task Accept and verification feedback use their existing task routes. The manager does not publish `todo_criterion_review` or `POST /api/v1/todos/{id}/criteria/review` as a current capability. Older peers may retain decoding compatibility for historical criterion review fields, but must not offer per-criterion decisions based on a capability this hub no longer announces.
+
+### Promoting a side question (#24882)
+
+An owner may explicitly turn an idle side question into an ordinary conversation. Agent clients post `{"promote_side":true}` to the existing session fork endpoint. The hub relays the distinct `session.side_promote` node method; an old node refuses that method and never interprets promotion as a fork. Assistant clients post to `POST /api/v1/assistant/conversations/{id}/aside/promote`, which requires a full device and calls `assistant.aside_promote`. The response is `{"session_id":"<same conversation id>"}`. Promotion preserves the transcript, clears the node's side-parent link and records a durable retry marker. A working or blocked side is refused with `conversation_busy`. An Assistant's idle process is retired before its origin changes to `user`; the manager persists the ordinary origin before acknowledging. Until explicit promotion, existing read-only Assistant aside policy is unchanged.
+
+The existing node-state settings persist `side_of` and the monotonic `side_promoted` marker, without a schema migration. Loading state restores saved membership after an early process observation; a stored or fresh promotion cannot be reattached by stale writes. Assistant list decoration can also recover pre-upgrade side membership from its manager-recorded `origin_ref`.
