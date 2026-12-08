@@ -387,14 +387,15 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if p.Origin != "" {
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
-		native := p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
-			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-")
-		if native {
-			ctx = context.WithValue(ctx, nativeCodexParentKey{}, p.CodexParent)
+		var native *nativeCodexCard
+		if p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
+			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
+			native = &nativeCodexCard{parent: p.CodexParent}
+			ctx = context.WithValue(ctx, nativeCodexCardKey{}, native)
 		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
 		cardreceipt.StampDenyResolution(s.lang(ctx), p.Interaction.Kind, &r, err)
-		if native && r.SupervisorDecision {
+		if native != nil && native.supervised.Load() {
 			return struct {
 				proto.Resolution
 				SupervisorDecision bool `json:"supervisor_decision"`

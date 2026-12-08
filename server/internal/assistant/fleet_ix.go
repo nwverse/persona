@@ -36,9 +36,9 @@ import (
 // relayed route (fleet_routes.go).
 
 type pending struct {
-	ix                proto.Interaction
-	done              chan proto.Resolution
-	nativeCodexParent string // authenticated node request, available before the session inventory catches up
+	ix          proto.Interaction
+	done        chan proto.Resolution
+	nativeCodex *nativeCodexCard // authenticated node request, available before the session inventory catches up
 	// prepared is the authoritative process-local operation behind an assistant-owned approvalops.
 	// Clarification releases only its original caller; the card and this operation stay pending.
 	prepared *preparedApproval
@@ -941,8 +941,8 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			ix.Resumable = true
 		}
 	}
-	nativeParent, _ := ctx.Value(nativeCodexParentKey{}).(string)
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodexParent: nativeParent}
+	nativeCodex, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard)
+	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodex: nativeCodex}
 	if restoredHandoff != nil {
 		p.restoreStandaloneHandoff(*restoredHandoff)
 		ix = p.ix
@@ -1525,8 +1525,9 @@ func (s *Service) resolve(id string, r proto.Resolution) error {
 // call can be replaced even when its timestamp changes; legacy zero-time
 // non-detachable requests retain their old ID-only behavior.
 type interactionExpectation struct {
-	createdAt  *time.Time
-	occurrence *proto.Interaction
+	createdAt          *time.Time
+	occurrence         *proto.Interaction
+	supervisorDecision bool
 }
 
 func (e *interactionExpectation) matches(ix proto.Interaction) bool {
@@ -1771,6 +1772,9 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		p.claimed = true
 		p.resolution = &r
 		p.endedBy = by
+		if p.nativeCodex != nil && expected != nil && expected.supervisorDecision {
+			p.nativeCodex.supervised.Store(true)
+		}
 		if durableQuestion(p.ix) || authorization != nil {
 			p.persisting = &questionPersistence{done: make(chan struct{})}
 			p.persistenceErr = nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
@@ -193,17 +194,24 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 	})
 }
 
-type nativeCodexParentKey struct{}
+type nativeCodexCardKey struct{}
+
+// nativeCodexCard binds the node's native parent to the original request and records whether the pending card
+// was claimed by interaction_answer. This provenance stays outside the app and history Resolution contract.
+type nativeCodexCard struct {
+	parent     string
+	supervised atomic.Bool
+}
 
 func (s *Service) nativeCodexParent(ctx context.Context, ix proto.Interaction) string {
-	if parent, _ := ctx.Value(nativeCodexParentKey{}).(string); parent != "" {
-		return parent
+	if card, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard); card != nil {
+		return card.parent
 	}
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
-	if p := s.fleet.interactions[ix.ID]; p != nil && p.ix.SessionID == ix.SessionID &&
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.nativeCodex != nil && p.ix.SessionID == ix.SessionID &&
 		p.ix.MachineID == ix.MachineID && p.ix.CreatedAt.Equal(ix.CreatedAt) {
-		return p.nativeCodexParent
+		return p.nativeCodex.parent
 	}
 	return ""
 }
