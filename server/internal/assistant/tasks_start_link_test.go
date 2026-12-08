@@ -19,13 +19,12 @@ import (
 // and pass on the bubble's clock.
 func linkHub(t *testing.T, wait time.Duration) (*Service, *fakeHub) {
 	t.Helper()
-	s, f := reconcileHub(t, "box")
+	s, f := reconcileHub(t, true, "box")
 	f.mu.Lock()
 	f.devices = nil
 	f.slowStart = false
-	f.down = map[string]bool{}
+	f.down, f.downLists = map[string]bool{}, map[string]int{}
 	f.mu.Unlock()
-	f.downLists = map[string]int{}
 	s.taskRetry = wait
 	shorten(t, &taskReconnectPoll, 10*time.Millisecond)
 	shorten(t, &nodeStartBudget, 0)
@@ -66,16 +65,16 @@ func nodeBuildsFirstStart(f *fakeHub, finish time.Duration) *string {
 	f.onStart = func(f *fakeHub, p map[string]any) {
 		if startID == "" {
 			startID, _ = p["session_id"].(string)
-			time.AfterFunc(finish, func() { f.setSessions("box", builtSession(startID)) })
+			time.AfterFunc(finish, func() { f.setSessions("box", builtSession("box", startID)) })
 		}
 		inner(f, p)
 	}
 	return &startID
 }
 
-// builtSession is the session box lists for the start with id once its node built it.
-func builtSession(id string) proto.Session {
-	return proto.Session{SessionID: id, MachineID: "box", Cwd: "/code/app", Agent: "claude", Launcher: "claude",
+// builtSession is the session machine lists for the start with id once its node built it.
+func builtSession(machine, id string) proto.Session {
+	return proto.Session{SessionID: id, MachineID: machine, Cwd: "/code/app", Agent: "claude", Launcher: "claude",
 		StartedByPersona: true, Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now().UTC()}
 }
 
@@ -119,7 +118,7 @@ func TestTaskStartAdoptsTheSessionOnceTheLinkIsBack(t *testing.T) {
 		s, f := linkHub(t, 5*time.Second)
 		dropFirstStart(f, 1500*time.Millisecond, func(f *fakeHub, p map[string]any) { // after the first look found nothing
 			id, _ := p["session_id"].(string)
-			f.sessions["box"] = []proto.Session{builtSession(id)}
+			f.sessions["box"] = []proto.Session{builtSession("box", id)}
 		})
 		todo := startReconcileTask(t, s, "box", machineFixed)
 		waitFor(t, "the session to be adopted", func() bool { return len(todoNow(s, todo.ID).Agents) == 1 })
@@ -155,7 +154,7 @@ func TestTaskStartFailsAsLinkDownWhenItDoesNotComeBack(t *testing.T) {
 // The wait runs out while the machine stays connected: a busy node, not the link. No retry, and the card says so.
 func TestTaskStartWaitOnAConnectedMachineSaysBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s, f := reconcileHub(t, "box")
+		s, f := reconcileHub(t, true, "box")
 		todo := startReconcileTask(t, s, "box", machineFixed)
 		waitFor(t, "the task to fail", func() bool { return todoNow(s, todo.ID).DoneAt != nil })
 		got := todoNow(s, todo.ID)
@@ -281,18 +280,9 @@ func TestTaskStartLinkDropWithoutSnapshotOrExactIDWaitsForBudget(t *testing.T) {
 		f.mu.Lock()
 		f.sessionsFail["box"] = 1
 		f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
-		starts := 0
-		var firstAt, retryAt time.Time
+		var at []time.Time // when each start came
 		inner := f.onStart
-		f.onStart = func(f *fakeHub, p map[string]any) {
-			starts++
-			if starts == 1 {
-				firstAt = time.Now()
-			} else if starts == 2 {
-				retryAt = time.Now()
-			}
-			inner(f, p)
-		}
+		f.onStart = func(f *fakeHub, p map[string]any) { at = append(at, time.Now()); inner(f, p) }
 		f.mu.Unlock()
 
 		todo, err := s.createTodo(context.Background(), "无快照启动", "等待节点时限", "conv1", "plan_x")
@@ -307,7 +297,7 @@ func TestTaskStartLinkDropWithoutSnapshotOrExactIDWaitsForBudget(t *testing.T) {
 		if got := taskStartMachines(f); len(got) != 2 {
 			t.Fatalf("starts %v, want the original and one post-budget retry", got)
 		}
-		if elapsed := retryAt.Sub(firstAt); elapsed < 1800*time.Millisecond {
+		if elapsed := at[1].Sub(at[0]); elapsed < 1800*time.Millisecond {
 			t.Fatalf("the retry ran after %s, before the node's 2s start budget expired", elapsed)
 		}
 	})

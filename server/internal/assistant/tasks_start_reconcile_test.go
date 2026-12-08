@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -49,7 +50,7 @@ func TestPlanStartTimeout(t *testing.T) {
 }
 
 // shortTaskStartAdopt shortens only the search for the session of a start that did not answer (100 ms, quick polls),
-// for a test whose fake fails the start at once and lists no session for it. The start keeps its budget: what it reads
+// for a test whose fake lists none, its start failing at once or timing out. The start keeps its budget: what it reads
 // before it asks the node (the plan, the model configuration in Postgres) is not squeezed into milliseconds (#14158).
 func shortTaskStartAdopt(t *testing.T) {
 	t.Helper()
@@ -58,8 +59,8 @@ func shortTaskStartAdopt(t *testing.T) {
 }
 
 // reconcileHub is a fake hub with the given machines (no sessions yet) whose session.start always spends the
-// caller's wait, like a node whose link is stuck while it builds the tab.
-func reconcileHub(t *testing.T, machines ...string) (*Service, *fakeHub) {
+// caller's wait, like a node whose link is stuck while it builds the tab: in a synctest bubble, through ctxStartHub.
+func reconcileHub(t *testing.T, inBubble bool, machines ...string) (*Service, *fakeHub) {
 	t.Helper()
 	shortTaskStartReconcile(t)
 	f := newFakeHub()
@@ -71,7 +72,27 @@ func reconcileHub(t *testing.T, machines ...string) (*Service, *fakeHub) {
 	f.devices = devs
 	f.settings, f.ownModels = &Settings{Timezone: "Asia/Shanghai"}, true // no model server: its accept loop would hold a bubble's clock
 	f.slowStart = true
-	return newStorelessService(t, f), f
+	if !inBubble { // the fake's own slowStart, which holds every device call until the start's context ends
+		return newStorelessService(t, f), f
+	}
+	return newServiceOnOpts(t, f, nil, Options{Hub: ctxStartHub{f}}), f
+}
+
+// ctxStartHub is f whose slowStart session.start waits out its context outside the fake's lock: a goroutine queued on
+// that lock (tellInboxNeedsYou's Tell) is not durably blocked, so a bubble's clock would never reach the deadline.
+type ctxStartHub struct{ *fakeHub }
+
+func (h ctxStartHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method != DeviceSessionStart {
+		return h.fakeHub.DeviceCall(ctx, p)
+	}
+	spent, cancel := context.WithCancel(ctx)
+	cancel() // the fake records the start and runs onStart; a slowStart then answers at once, with spent's own error
+	if out, err := h.fakeHub.DeviceCall(spent, p); err != spent.Err() {
+		return out, err
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func startReconcileTask(t *testing.T, s *Service, machine, policy string) Todo {
@@ -102,10 +123,7 @@ func lateSessionAfterTheWait(f *fakeHub, machine string) {
 			return
 		}
 		if lists++; lists == 2 {
-			f.sessions[machine] = []proto.Session{{
-				SessionID: "s-late", MachineID: machine, Cwd: "/code/app", Agent: "claude", Launcher: "claude",
-				StartedByPersona: true, Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now().UTC(),
-			}}
+			f.sessions[machine] = []proto.Session{builtSession(machine, "s-late")}
 		}
 	}
 }
@@ -113,7 +131,7 @@ func lateSessionAfterTheWait(f *fakeHub, machine string) {
 // The node spends the hub's whole wait but creates the tab afterwards: the hub reconciles the session from the
 // machine's own list and links it to the task — no failure, no receipt, no second start (#6540).
 func TestTaskStartAdoptsTheSessionThatStartedLate(t *testing.T) {
-	s, f := reconcileHub(t, "box")
+	s, f := reconcileHub(t, false, "box")
 	lateSessionAfterTheWait(f, "box")
 	todo := startReconcileTask(t, s, "box", machineFixed)
 	waitFor(t, "the late session to be linked", func() bool { return len(todoNow(s, todo.ID).Agents) == 1 })
@@ -145,16 +163,8 @@ func TestTaskStartAdoptionLinksOnADetachedContext(t *testing.T) {
 	f.slowStart = true
 	st := newCtxAwareLinkStore()
 	s := newServiceOn(t, f, st)
-	ctx := context.Background()
 	lateSessionAfterTheWait(f, "box")
-	todo, err := s.createTodo(ctx, "超时对账", "把活干完", "conv1", "plan_x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.startPlanTask("plan_x", "conv1", 0, PlanTask{
-		Title: todo.Title, Prompt: "把活干完", Machine: "box", Cwd: "/code/app",
-		Permission: "bypassPermissions", TodoID: todo.ID, MachinePolicy: machineFixed,
-	}, false)
+	todo := startReconcileTask(t, s, "box", machineFixed)
 	waitFor(t, "the late session to be linked through the store", func() bool {
 		return st.linkCount() == 1 && len(todoNow(s, todo.ID).Agents) == 1
 	})
@@ -178,7 +188,7 @@ func TestTaskStartAdoptionLinksOnADetachedContext(t *testing.T) {
 // no start anywhere else.
 func TestTaskStartUnknownAndNothingStartedStillFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s, f := reconcileHub(t, "box")
+		s, f := reconcileHub(t, true, "box")
 		todo := startReconcileTask(t, s, "box", machineFixed)
 		waitFor(t, "the task to end as a failed start", func() bool { return todoNow(s, todo.ID).DoneAt != nil })
 
@@ -199,7 +209,7 @@ func TestTaskStartUnknownAndNothingStartedStillFails(t *testing.T) {
 // so the existing failure behavior stands, and nothing is started elsewhere.
 func TestTaskStartUnknownWithUnreachableNodeKeepsFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s, f := reconcileHub(t, "box")
+		s, f := reconcileHub(t, true, "box")
 		f.mu.Lock()
 		f.sessionsFail["box"] = 10000
 		f.mu.Unlock()
@@ -220,7 +230,7 @@ func TestTaskStartUnknownWithUnreachableNodeKeepsFailure(t *testing.T) {
 // the node can still be creating the first session, so a reroute would open a duplicate agent there (#6540).
 func TestUnknownTaskStartNeverReroutesAFlexibleTask(t *testing.T) {
 	t.Run("late session adopted on the fixed target", func(t *testing.T) {
-		s, f := reconcileHub(t, "box", "alt")
+		s, f := reconcileHub(t, false, "box", "alt")
 		ctx := context.Background()
 		// box carries a failing record (what used to justify the detour); alt is healthy and has the directory.
 		s.models().RecordHealth(ctx, "box", "claude", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceStart})
@@ -240,7 +250,7 @@ func TestUnknownTaskStartNeverReroutesAFlexibleTask(t *testing.T) {
 
 	t.Run("nothing confirmed still fails on the same machine", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			s, f := reconcileHub(t, "box", "alt")
+			s, f := reconcileHub(t, true, "box", "alt")
 			ctx := context.Background()
 			s.models().RecordHealth(ctx, "box", "claude", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceStart})
 			s.models().RecordHealth(ctx, "alt", "claude", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
