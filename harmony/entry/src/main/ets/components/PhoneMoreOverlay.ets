@@ -137,6 +137,7 @@ export struct PhoneMoreOverlay {
             .borderRadius(PhoneStyle.cardRadius)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
           }
+          .accessibilityText(this.badgeCount(kind) > 0 ? this.titleFor(kind) + ' · ' + String(this.badgeCount(kind)) : this.titleFor(kind))
           .onClick(() => {
             if (!this.interactive) return;
             Haptics.tap();
@@ -145,6 +146,7 @@ export struct PhoneMoreOverlay {
           .id('phone_more.item.' + kind)
         }, (kind: string) => kind)
       }
+      .cachedCount(6)
       .width('100%')
       .layoutWeight(1)
       .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXl })

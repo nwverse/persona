@@ -835,7 +835,8 @@ struct Index {
       this.phoneMoreDragFraction = Math.max(0.001, Math.min(1, this.gestureKind === 'more' ? -dx / w : 1 - Math.max(0, dx) / w));
     } else if (this.gestureKind === 'agents' || this.gestureKind === 'persona') {
       const here = this.compactPeerIndex();
-      this.peerDrag = Math.max(-here, Math.min(1-here, -dx/Math.max(this.phoneWidth,1)));
+      const dir = this.look?.phoneNavigation === 'tabs' ? 1 : -1;
+      this.peerDrag = Math.max(-here, Math.min(1 - here, dir * dx / Math.max(this.phoneWidth, 1)));
     }
   }
   private endPhonePan(dx:number,vx:number): void {
@@ -854,7 +855,7 @@ struct Index {
       else this.settlePhoneDrawer(open, vx);
     } else if (done && (kind === 'more' && dx < 0 || kind === 'leave_more' && dx > 0)) {
       Haptics.selection(); this.phoneMoreShown = kind === 'more';
-    } else if (done && this.phonePeer() && (kind === 'agents' && dx < 0 || kind === 'persona' && dx > 0)) {
+    } else if (done && this.phonePeer() && (kind === 'agents' || kind === 'persona')) {
       Haptics.selection();
       this.browsePeer(kind === 'agents' ? 1 : 0);
     }

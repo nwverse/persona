@@ -39,7 +39,7 @@ export function phonePanIntent(section: number, atRoot: boolean, drawerOpen: boo
   }
   if (dx > 0 && x < 28) return 'open';
   if (options?.moreEnabled && options?.navigationMode === 'merged') {
-    if (section === 0 && dx < 0) return 'more';
+    if ((section === 0 || section === -1) && dx < 0) return 'more';
     return dx > 0 ? 'open' : '';
   }
   if (section === 0 && dx < 0) return 'agents';

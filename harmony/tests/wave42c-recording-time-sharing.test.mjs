@@ -551,7 +551,9 @@ test('Wave42C Area 5: AssistantStripSwipe, ShellRouteState, PhoneNavigation & In
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'tabs', moreShown: false }), 'more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, 18, 0, { navigationMode: 'tabs', moreShown: true }), 'leave_more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'tabs', moreShown: true }), '');
-  // Harmony live merged & separate More swipe + legacy 9-arg untouched
+  // Harmony live merged (passes -1 from Index.ets) & separate More swipe + legacy 9-arg untouched
+  assert.equal(phoneNav.phonePanIntent(-1, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'merged', moreShown: false, moreEnabled: true }), 'more');
+  assert.equal(phoneNav.phonePanIntent(-1, true, false, 280, 200, 390, 840, 18, 0, { navigationMode: 'merged', moreShown: true, moreEnabled: true }), 'leave_more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'merged', moreShown: false, moreEnabled: true }), 'more');
   assert.equal(phoneNav.phonePanIntent(1, true, false, 280, 200, 390, 840, -18, 0, { navigationMode: 'separate', moreShown: false, moreEnabled: true }), 'more');
   assert.equal(phoneNav.phonePanIntent(0, true, false, 280, 200, 390, 840, 18, 0, { navigationMode: 'merged', moreShown: true, moreEnabled: true }), 'leave_more');

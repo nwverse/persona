@@ -1981,7 +1981,7 @@ export struct AgentSharingSheet {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
             .fontColor(Colors.ink)
-            .onClick(() => { this.editingShare = undefined; this.editingDetail = undefined; this.phase = 'list'; })
+            .onClick(() => { this.editingShare = undefined; this.editingDetail = undefined; this.errorCode = ''; this.freshPreviewRequired = false; this.phase = 'list'; })
           Button(tr(this.busy ? 'share_saving_action' : 'share_save_action'), { type: ButtonType.Capsule })
             .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonPrimary'))
