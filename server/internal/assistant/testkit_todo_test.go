@@ -2029,12 +2029,14 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
+	e.f.mu.Lock()
 	e.f.launcherList = []proto.Launcher{
 		{Name: "claude", Agent: "claude"},
 		{Name: "profiles-ag", Agent: "claude"},
 		{Name: "codex", Agent: "codex"},
 	}
 	e.f.ownModels = true
+	e.f.mu.Unlock()
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	if err != nil {
@@ -2078,6 +2080,7 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	}
 	e.sessions("box", srcSess)
 
+	e.f.mu.Lock()
 	e.f.nodes = map[string]nodeAnswer{
 		DeviceSessionItems: func(_ string, _ json.RawMessage) (any, error) {
 			return map[string]any{
@@ -2107,6 +2110,7 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 			}, nil
 		},
 	}
+	e.f.mu.Unlock()
 	return e, todoNow(e.s, todo.ID), brief
 }
 
