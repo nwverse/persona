@@ -173,22 +173,35 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	return nil
 }
 
-// FillCollectDocTitles is the pull lane's title-completion phase: at most ten untitled documents owned by source
-// get a title from the connector's items.doc_title call. It adapts the connector's string-only DocTitle to the
-// shared FillDocTitles helper (the Lark import uses the same helper with its own title function and want filter),
-// preserving the connector-pull behavior of falling back to the document URL when the source gives no title.
-// Callers that drive fetch and ingestion separately for lock granularity (the assistant knowledge lane) call this
-// after the ingestion phase.
+// FillCollectDocTitles is the connector-pull lane's title-completion phase: up to ten untitled documents owned by
+// source get a title from the connector's items.doc_title call per round; a title the source cannot tell falls
+// back to the URL. It also attributes a legacy document that only recovers its owner through a source chat (for
+// example a doc with an empty Source and Where=<chat id>) to the pulling source, matching the ownership contract
+// pinned by TestCollectItemsConnectorOwnership. The generic FillDocTitles helper in lark.go serves the Lark
+// import path with its own title function and does not perform this source attribution, so the pull lane keeps
+// its own loop here. Callers that drive fetch and ingestion separately for lock granularity (the assistant
+// knowledge lane) call this after the ingestion phase.
 func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, source string) {
-	e.FillDocTitles(ctx, 10,
-		func(ctx context.Context, url string) (string, error) {
-			if title := src.DocTitle(ctx, url); title != "" {
-				return title, nil
+	sel := e.selection()
+	n := 0
+	for _, it := range e.Store.Items(KindDoc) {
+		if it.Title != "" || n >= 10 || ctx.Err() != nil || e.itemSource(it) != source {
+			continue
+		}
+		if sel != nil {
+			if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
+				continue
 			}
-			return url, nil
-		},
-		func(it *Item) bool { return e.itemSource(it) == source },
-	)
+		}
+		it.Source = source
+		n++
+		if t := src.DocTitle(ctx, it.URL); t != "" {
+			it.Title = t
+		} else {
+			it.Title = it.URL
+		}
+		_ = e.Store.PutItem(it)
+	}
 }
 
 // BodylessItems returns stored items of kinds that carry a URL but have no body content yet (Content and BodyHash are
