@@ -363,13 +363,17 @@ a summary up to 40 characters, and a short reason:
   else or a bot / on-call assistant / agent, group discussions that neither @ nor name the owner, automated alerts, monitoring
   and capacity reports, on-call and ticket notices (unless one assigns the owner to act now), @all notices, small talk, threads
   already answered or closed (or answered by the owner), and Persona's own Lark bot pushes and cards ("要你批准", "在问你",
-  "请验收", "任务进展" and the like, which the app handles). When unsure, the question is whether someone waits on the owner or
-  the owner's own work slips (it used to be "choose action"). @me no longer makes something Needs you by itself.
+  "请验收", "任务进展" and the like, which the app handles). When unsure, Needs you requires naming specifically who is
+  waiting and for what; "maybe relevant" is FYI (it used to be "will someone wait or something slip" — too easy to answer
+  yes to anything). @me no longer makes something Needs you by itself.
   A real person's direct message stays Needs you by default, even without a question, unless it is plainly small talk.
   The tier criteria (`tiers.md`, shared by triage and grouping) spell out what the `（@了我）` / `（@所有人）` markers mean:
   a message marked with both counts as @-ing the owner; a Lark group message (the Feishu plugin's batches and the `larkcli`
-  connector's context) without them did not @ the owner, and a name @'d in the text is someone else. Other sources write
-  no markers, so their absence there says nothing and the kind and text decide (#9124). Grouping's input names the other side of a direct chat in
+  connector's context) without them did not @ the owner, and a name @'d in the text is someone else. Only this marker, or an
+  explicit line stating the owner themselves is the one named, counts as an @mention; other sources write no markers at all,
+  so their absence there defaults to FYI rather than assuming a personal mention (#9124). A reply that directly answers the
+  owner, quotes them or names them is addressed to them; merely continuing the same topic or thread the owner took part in
+  earlier is not, and defaults to FYI on its own. Grouping's input names the other side of a direct chat in
   the connector's kind words (`group_input.md`: a person, a bot or an app), so a bot's "在问你" isn't read as a person asking.
   The user's own rules are unchanged and still come last and win.
   For a `larkcli` human DM, the triage input also names the newest message's preview separately from the conversation.

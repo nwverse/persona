@@ -1076,14 +1076,23 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		thing.Last = releaseSeenKey(latest, c.releaseCardRules)
 		c.inboxMu.Unlock()
 	}
-	if group.addressed || thing.OwnerAssigned {
+	switch {
+	case thing.OwnerAssigned:
+		// A card's role label (负责人/值班人/on-call/assignee…) naming the user is a rule-certain assignment.
 		thing.Tier = connectorwire.TierAction
 		thing.Why = i18n.T(lang, "hub-connectors.larkcli_addressed_rule")
+	case group.addressed:
+		// A plain card @ of the user, or a message @ing the bot, is not yet rule-certain: the model sorts it first
+		// (a real ask vs. an FYI mention), and only its own failure falls back to action.
+		thing.Extra = &connectorwire.ThingExtra{RuleTier: string(connectorwire.TierAction)}
 	}
 	if group.handoff {
 		thing.Kind = "bot_handoff"
 		thing.Tier = connectorwire.TierFYI
 		thing.Why = i18n.T(lang, "hub-connectors.larkcli_handoff_rule")
+		// The handoff rule is itself rule-certain (FYI): it overrides any plain-@-mention Extra.RuleTier set above
+		// rather than leaving a stale "action" alongside the forced FYI tier.
+		thing.Extra = nil
 	}
 	// Keep the CLI's link opaque: it includes the message position and, for a
 	// topic, the source thread. Do not guess a link from a sender or a thread id.

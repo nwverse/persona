@@ -158,6 +158,21 @@ func TestInboxGroupFallbackTierUsesFallbackEventDefault(t *testing.T) {
 	}
 }
 
+// A connector item whose source the hub does not yet know as built in (ruleTier(it) itself returns "", not a tier:
+// inbox_triage.go's doc comment) still resolves to a real tier through fallbackEventTier's own final default: FYI,
+// not action, now that nothing says otherwise.
+func TestInboxGroupFallbackTierDefaultsConnectorWithNoRuleToFYI(t *testing.T) {
+	h := newInboxHub(t)
+	it := &InboxItem{Connector: &InboxConnector{Thread: "t1"}, Source: "not-yet-known"}
+
+	if got := h.Service.inbox.ruleTier(it); got != "" {
+		t.Fatalf("ruleTier(it) = %q, want \"\" (the source is neither a known extension nor a known built-in yet)", got)
+	}
+	if got := h.Service.inbox.fallbackEventTier(connector.InboxThing{}, it); got != TierFYI {
+		t.Fatalf("fallbackEventTier with nothing from the connector or the rules = %q, want %q", got, TierFYI)
+	}
+}
+
 // The existing direct-chat fallback-new rewrite remains monotonic. Only its actual rise contributes a triaged entry;
 // equal, lower and noise cases preserve the original reason and contribute none.
 func TestInboxGroupFallbackTierDMJoinChainIsMonotonic(t *testing.T) {
