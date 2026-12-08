@@ -2117,28 +2117,25 @@ func sentSources(f *fakeHub) []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, a := range f.agentSent {
-		src := agentSource(a)
-		if out = append(out, ""); src != nil {
-			out[len(out)-1] = src.Kind + " " + src.ConversationID
-		}
+		out = append(out, agentSource(a))
 	}
 	return out
 }
 
-// agentSource is the source block one of Persona's conversations puts on what it sends an Agent itself (#26538);
-// agentWords is the text after it.
-func agentSource(a map[string]any) *proto.MessageSource {
+// agentSource is the source block one of Persona's conversations puts on what it sends an Agent itself (#26538), as
+// "kind conversation"; agentWords is the text after it.
+func agentSource(a map[string]any) string {
 	text, _ := a["text"].(string)
 	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}); src != nil && src.Title == "" &&
 		(src.Kind == proto.SourceConversation || src.Kind == proto.SourceSideConversation) {
-		return src
+		return src.Kind + " " + src.ConversationID
 	}
-	return nil
+	return ""
 }
 
 func agentWords(a map[string]any) string {
 	text, _ := a["text"].(string)
-	if agentSource(a) != nil {
+	if agentSource(a) != "" {
 		_, text, _ = strings.Cut(text, "</persona-context>\n")
 	}
 	return text
