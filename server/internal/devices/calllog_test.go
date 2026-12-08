@@ -197,7 +197,7 @@ func TestCallLogRefusalKeyLimit(t *testing.T) {
 		if ok, suppressed := m.shouldLogCall("codex.answer", callError, code, time.Millisecond, start); !ok || suppressed != 0 {
 			t.Fatalf("new code %q: log=%v suppressed=%d, want true and 0", code, ok, suppressed)
 		}
-		if n := len(m.refused); n > callRepeatKeys {
+		if n := len(m.refusalLog); n > callRepeatKeys {
 			t.Fatalf("remembered %d refusal keys, want at most %d", n, callRepeatKeys)
 		}
 	}
@@ -219,9 +219,9 @@ func TestCallLogReportsSuppressedRefusals(t *testing.T) {
 
 	key := method + "\x00" + code
 	m.callLogMu.Lock()
-	last := m.refused[key]
+	last := m.refusalLog[key]
 	last.at = time.Now().Add(-callRepeatEvery)
-	m.refused[key] = last
+	m.refusalLog[key] = last
 	m.callLogMu.Unlock()
 	m.logCall(method, repeat, time.Millisecond, 1)
 	lines := log.with("method="+method, "result=error", "code="+code)

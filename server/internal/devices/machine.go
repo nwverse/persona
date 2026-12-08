@@ -77,11 +77,11 @@ type MachineConfig struct {
 // connector's stream (kind service), or a stream through a member hub (a derived machine).
 type Machine struct {
 	callCount atomic.Uint64 // calls that worked, for sampling their log lines (calllog.go)
-	// callLogMu guards the offline and coded refusal log times and skipped counts.
+	// callLogMu guards offlineLogged, offlineSkipped and refusalLog, which track log times and skipped counts.
 	callLogMu      sync.Mutex
 	offlineLogged  time.Time
 	offlineSkipped int
-	refused        map[string]callRefusal
+	refusalLog     map[string]callRefusal
 	cfg            MachineConfig
 	// named is what the computer is called now: cfg.Name until the hub renames it, which changes nothing else of the
 	// running machine (startMachines); read through name().

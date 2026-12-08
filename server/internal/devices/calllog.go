@@ -16,6 +16,10 @@ import (
 // The hub's calls to a node are its hot path (a task's session.start, the apps' reads): until #7509 none of them
 // left a line in the log, and a start that failed with "context deadline exceeded" or "rpc: connection closed" could
 // not be told apart from a busy node afterwards. The log records the machine, method, duration and result.
+// Calls canceled before 2 seconds are skipped. All other failures are logged, with offline calls limited to one
+// line per minute per machine and tracked coded refusals to one per minute per machine, method and code. Session
+// starts bypass both limits. The next matching line reports how many calls were skipped. Successful calls are
+// logged if they took at least 2 seconds, started a session, or hit the one-in-200 sample of other successes.
 
 // Result kinds of a call, as the log line's result= field says them.
 const (
@@ -75,8 +79,10 @@ type callRefusal struct {
 	skipped int
 }
 
-// shouldLogCall logs failures subject to cancellation and rate limits, and successes when slow, for a session
-// start, or sampled. suppressed counts the matching failures skipped since their last log line.
+// shouldLogCall skips cancellations under 2 seconds and logs other failures, limiting offline calls to one line
+// per minute per machine and tracked coded refusals to one per minute per machine, method and code. Session starts
+// bypass both limits. suppressed counts matching failures skipped since their last log line. Successes are logged
+// for session starts, calls taking at least 2 seconds, and one in 200 of the remaining calls.
 func (m *Machine) shouldLogCall(method, result, code string, took time.Duration, now time.Time) (ok bool, suppressed int) {
 	switch result {
 	case callOK:
@@ -103,16 +109,16 @@ func (m *Machine) shouldLogCall(method, result, code string, took time.Duration,
 		m.callLogMu.Lock()
 		defer m.callLogMu.Unlock()
 		key := method + "\x00" + code
-		last, seen := m.refused[key]
+		last, seen := m.refusalLog[key]
 		if seen && now.Sub(last.at) < callRepeatEvery {
 			last.skipped++
-			m.refused[key] = last
+			m.refusalLog[key] = last
 			return false, 0
 		}
-		if m.refused == nil || !seen && len(m.refused) >= callRepeatKeys {
-			m.refused = map[string]callRefusal{}
+		if m.refusalLog == nil || !seen && len(m.refusalLog) >= callRepeatKeys {
+			m.refusalLog = map[string]callRefusal{}
 		}
-		m.refused[key] = callRefusal{at: now}
+		m.refusalLog[key] = callRefusal{at: now}
 		return true, last.skipped
 	}
 	return true, 0
