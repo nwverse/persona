@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/agentcomm"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -171,9 +172,8 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 		}
 		if grant.ID == "" {
 			if grant.Messages != nil && grant.Messages.Delegation != nil {
-				deadline := grant.Messages.Delegation.ExpiresAt
-				if !deadline.After(now) || deadline.After(now.Add(24*time.Hour)) {
-					return StandingAuthorizations{}, errors.New("communication deadline must be in the next 24 hours")
+				if err := agentcomm.ValidDeadline(grant.Messages.Delegation.ExpiresAt, now); err != nil {
+					return StandingAuthorizations{}, err
 				}
 			}
 			grant.ID, grant.GrantedAt = "sa_"+randomHex(12), now.UTC()

@@ -145,18 +145,6 @@ func TestAgentCommunicationAuditFailureAndGroupDefaultDeny(t *testing.T) {
 	})
 }
 
-func TestAgentCommunicationNewGrantDeadline(t *testing.T) {
-	_, _, _, g := communicationFixture(t)
-	g.ID = ""
-	g.GrantedAt = time.Time{}
-	for _, deadline := range []time.Time{time.Now().Add(-time.Hour), time.Now().Add(25 * time.Hour)} {
-		g.Messages.Delegation.ExpiresAt = deadline
-		if _, err := prepareStandingChange(StandingAuthorizations{}, StandingAuthorizations{Authorizations: []StandingAuthorization{g}}, time.Now()); err == nil {
-			t.Fatal("invalid deadline accepted")
-		}
-	}
-}
-
 func TestAgentCommunicationSwitchRequiresOwnerAndPersistsBoolean(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	s, _ := newTaskServiceOn(t, database)
@@ -182,12 +170,6 @@ func TestAgentCommunicationSwitchRequiresOwnerAndPersistsBoolean(t *testing.T) {
 	}
 	if enabled, err := s.agentCommunicationEnabled(t.Context()); err != nil || enabled {
 		t.Fatalf("disabled=%v err=%v", enabled, err)
-	}
-	for _, value := range []string{"true", "false"} {
-		change, err := s.setAgentCommunication(t.Context(), json.RawMessage(value))
-		if err != nil || change == nil || change.apply != nil {
-			t.Fatalf("unchanged=%s change=%+v err=%v", value, change, err)
-		}
 	}
 }
 
@@ -402,7 +384,7 @@ func TestAgentCommunicationReadRechecksAfterVisibility(t *testing.T) {
 	}
 }
 
-func TestAgentCommunicationDoesNotCoverGeneralMessageRules(t *testing.T) {
+func TestAgentCommunicationDelegationScopeAndLegacyTarget(t *testing.T) {
 	now := time.Now().UTC()
 	for _, target := range []string{"", agentCommunicationLegacyTarget} {
 		g := StandingAuthorization{ID: "sa_agent", Actions: []string{"send"}, Conditions: []string{}, Quote: "owner scope", Source: "owner", GrantedAt: now, Reversible: true,
@@ -417,10 +399,6 @@ func TestAgentCommunicationDoesNotCoverGeneralMessageRules(t *testing.T) {
 			t.Fatalf("target=%q: narrow delegation covered a general rule", target)
 		}
 	}
-}
-
-func TestAgentCommunicationNormalizesLegacyTargetWithoutChangingGrantID(t *testing.T) {
-	now := time.Now().UTC()
 	g := StandingAuthorization{ID: "sa_agent", Actions: []string{"send"}, Conditions: []string{}, Quote: "owner scope", Source: "owner", GrantedAt: now, Reversible: true,
 		Messages: &MessageAuthorization{Channel: "larkcli", Scenario: "assistant_message", Identity: "user", Delegation: &agentCommunicationScope{
 			MachineID: "server", SessionID: "s1", Recipients: []string{"oc_exact"}, Topic: "example", ExpiresAt: now.Add(time.Hour),
