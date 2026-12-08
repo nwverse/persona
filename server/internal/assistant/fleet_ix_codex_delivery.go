@@ -2,129 +2,109 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
 var (
-	errCodexAnswerQueued          = errors.New("the answer is queued")
-	errCodexAnswerUnconfirmed     = i18n.Err("assistant-codex_delivery.unconfirmed")
-	errInvalidCodexQuestionAnswer = i18n.Err("assistant-codex_delivery.invalid_answer")
+	errNativeQuestionUnavailable  = codexq.ErrUnavailable
+	errCodexTerminalReview        = codexq.ErrTerminalReview
+	errCodexTerminalOnly          = codexq.ErrTerminalOnly
+	errCodexAnswerQueued          = codexq.ErrQueued
+	errCodexAnswerUnconfirmed     = codexq.ErrUnconfirmed
+	errInvalidCodexQuestionAnswer = codexq.ErrInvalidAnswer
 )
 
 const codexAnswerRetry = time.Second
 
+func (s *Service) persistNativeIntent(ctx context.Context, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
+	st, ok := s.store().(codexq.IntentStore)
+	if !ok {
+		return errNoTable
+	}
+	return codexq.PersistIntent(ctx, historyTimeout, st, ix, intent)
+}
+
+type nativeQuestionOutcome struct {
+	p *pending
+	codexq.Outcome
+}
+
+func (p *pending) interruptAuthorized() bool {
+	return p.answerIntent != nil && p.answerIntent.InterruptAuthorized
+}
+
 func (p *pending) displayInteraction() proto.Interaction {
-	ix := p.ix
-	ix.AnswerState = p.answerDelivery
-	ix.AnswerWaitReason = p.answerWaitReason
-	ix.CanInterruptAnswer = ix.CanInterruptAnswer && p.answerDelivery.IsQueued() && !p.answerInterruptRequested
-	return ix
+	return codexq.DisplayInteraction(p.ix, p.answerDelivery, p.nativeTerminalOnly, p.nativeSourceUnknown, p.answerWaitReason, p.answerInterruptRequested)
 }
 
-func validateCodexQuestionAnswer(ix proto.Interaction, r proto.Resolution) error {
-	if len(ix.Questions) == 0 || len(r.Answers) != len(ix.Questions) {
-		return errInvalidCodexQuestionAnswer
-	}
-	for _, q := range ix.Questions {
-		if strings.TrimSpace(r.Answers[q.Question]) == "" {
-			return errInvalidCodexQuestionAnswer
-		}
-	}
-	return nil
+// codexCard is the manager's side of answering one Codex card (codexq.DeliveryHooks, codexq.LocalHooks): the card's
+// pending entry p, the card ix as it was when the answer started, and the machine its codex.answer goes to.
+type codexCard struct {
+	s       *Service
+	p       *pending
+	ix      proto.Interaction
+	machine string
 }
 
-// deliverCodexAnswer owns this occurrence's answer. Only the node's explicit
-// preflight refusal permits another attempt. An ambiguous send is never replayed.
 func (s *Service) deliverCodexAnswer(ctx context.Context, p *pending, r proto.Resolution, by string) {
 	ix := p.ix
-	ctx, cancel := context.WithDeadline(ctx, ix.ExpiresAt)
-	defer cancel()
-	s.showCodexAnswer(p)
-	params := map[string]any{
-		"session_id": ix.SessionID, "id": ix.ID, "created_at": ix.CreatedAt,
-		"resolution": r, "wait_until_idle": true,
+	codexq.Deliver(ctx, ix, r, by, codexAnswerRetry, codexAnswerTimeout, p.answerInterrupt, codexCard{s, p, ix, ix.MachineID})
+}
+
+func (c codexCard) IsCurrent() bool {
+	c.s.fleet.mu.Lock()
+	defer c.s.fleet.mu.Unlock()
+	return c.s.fleet.interactions[c.ix.ID] == c.p
+}
+
+func (c codexCard) Show() { c.s.showCodexAnswer(c.p) }
+
+func (c codexCard) CallNode(ctx context.Context, params map[string]any) error {
+	return c.s.nodeCall(ctx, c.machine, "codex.answer", params, nil)
+}
+
+func (c codexCard) SetWait(reason string) bool {
+	c.s.fleet.mu.Lock()
+	defer c.s.fleet.mu.Unlock()
+	changed := c.p.answerWaitReason != reason
+	c.p.answerWaitReason = reason
+	return changed
+}
+
+func (c codexCard) LogWait(reason string) {
+	c.s.logf("Codex answer waiting session=%s card=%s reason=%s", c.ix.SessionID, c.ix.ID, reason)
+}
+
+func (c codexCard) MarkGone() {
+	c.s.fleet.mu.Lock()
+	if c.s.fleet.interactions[c.ix.ID] == c.p {
+		c.p.answerDelivery = c.p.answerDelivery.AfterAttempt(proto.AnswerUnconfirmed)
 	}
-	if ix.CanAnswerWorking || ix.CanInterruptAnswer {
-		params["allow_native_question"] = true
-	}
-	for {
-		s.fleet.mu.Lock()
-		current := s.fleet.interactions[ix.ID] == p
-		s.fleet.mu.Unlock()
-		if !current {
-			return
-		}
-		if ctx.Err() != nil {
-			s.finishCodexAnswer(p, r, by, proto.CodexAnswerGone)
-			return
-		}
-		attempt, stop := context.WithTimeout(ctx, codexAnswerTimeout)
-		err := s.nodeCall(attempt, ix.MachineID, "codex.answer", params, nil)
-		stop()
-		var re *rpc.Error
-		if err == nil {
-			s.finishCodexAnswer(p, r, by, "")
-			return
-		}
-		code := proto.AnswerUnconfirmed
-		if errors.As(err, &re) {
-			code = re.Code
-		}
-		switch code {
-		case proto.CodexAnswerBusy:
-			reason := "busy"
-			if !ix.CanAnswerWorking {
-				reason = "older_peer"
-			}
-			if re != nil {
-				var detail struct {
-					Reason string `json:"reason"`
-				}
-				_ = json.Unmarshal(re.Data, &detail)
-				if detail.Reason != "" {
-					reason = detail.Reason
-				}
-			}
-			s.fleet.mu.Lock()
-			changed := p.answerWaitReason != reason
-			p.answerWaitReason = reason
-			s.fleet.mu.Unlock()
-			if changed {
-				s.logf("Codex answer waiting session=%s card=%s reason=%s", ix.SessionID, ix.ID, reason)
-				s.showCodexAnswer(p)
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(codexAnswerRetry):
-			case <-p.answerInterrupt:
-				r.Action = "interrupt_and_deliver"
-				params["resolution"] = r
-				s.showCodexAnswer(p)
-			}
-		case proto.CodexAnswerGone, screen.PromptChanged:
-			s.finishCodexAnswer(p, r, by, proto.CodexAnswerGone)
-			return
-		default:
-			if code != screen.InputDraft && code != screen.DialogOpen {
+	c.s.fleet.mu.Unlock()
+}
+
+func (c codexCard) MarkFailure(ctx context.Context, code string) {
+	c.s.fleet.mu.Lock()
+	if c.s.fleet.interactions[c.ix.ID] == c.p {
+		if c.p.answerIntent != nil && (code == screen.InputDraft || code == screen.DialogOpen) {
+			if err := c.s.persistNativeIntent(ctx, c.ix, nil); err == nil {
+				c.p.answerIntent = nil
+			} else {
 				code = proto.AnswerUnconfirmed
 			}
-			s.fleet.mu.Lock()
-			if s.fleet.interactions[ix.ID] == p {
-				p.answerDelivery = p.answerDelivery.AfterAttempt(code)
-			}
-			s.fleet.mu.Unlock()
-			s.showCodexAnswer(p)
-			return
 		}
+		c.p.answerDelivery = c.p.answerDelivery.AfterAttempt(code)
 	}
+	c.s.fleet.mu.Unlock()
+}
+
+func (c codexCard) Finish(res proto.Resolution, who, failure string) {
+	c.s.finishCodexAnswer(c.p, res, who, failure)
 }
 
 func (s *Service) showCodexAnswer(p *pending) {
@@ -137,8 +117,17 @@ func (s *Service) showCodexAnswer(p *pending) {
 	}
 }
 
+func (s *Service) recordCodexEndLocked(ix proto.Interaction, at time.Time) {
+	s.fleet.codexAnswered, s.fleet.codexEnded = codexq.RecordMapEnd(s.fleet.codexAnswered, s.fleet.codexEnded, ix, at)
+}
+
 func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure string) {
 	ix := p.ix
+	if ix.IsNativeCodexQuestion() && failure == "" {
+		told := redacted(ix, r)
+		s.settleNativeQuestion(nativeQuestionOutcome{p: p, Outcome: codexq.Settled(endStatus(r), by, &told)})
+		return
+	}
 	s.fleet.mu.Lock()
 	if s.fleet.interactions[ix.ID] != p {
 		s.fleet.mu.Unlock()
@@ -146,31 +135,50 @@ func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure 
 	}
 	delete(s.fleet.interactions, ix.ID)
 	p.answerDelivery = p.answerDelivery.AfterAttempt(failure)
-	status := "failed"
-	var kept *proto.Resolution
-	if failure == "" {
-		status = endStatus(r)
-		if s.fleet.codexAnswered == nil {
-			s.fleet.codexAnswered = make(map[string]time.Time)
-		}
-		if s.fleet.codexEnded == nil {
-			s.fleet.codexEnded = make(map[string]time.Time)
-		}
-		s.fleet.codexAnswered[ix.ID] = ix.CreatedAt
-		s.fleet.codexEnded[ix.ID] = time.Now()
-		told := redacted(ix, r)
-		kept = &told
+	status, kept := codexq.FinishState(failure, func() string { return endStatus(r) }, func() proto.Resolution { return redacted(ix, r) })
+	if kept != nil {
+		s.recordCodexEndLocked(ix, time.Now())
 		p.answeredBy, p.answeredReason, p.answeredWith = r.AnsweredBy, r.Reason, r.Answers
 	}
 	s.fleet.mu.Unlock()
 	if err := s.recordEndOccurrenceStrictBy(ix, status, by, kept); err != nil {
 		s.logf("record Codex answer delivery: %v", err)
 	}
-	if kept != nil {
-		s.channelsEnded(ix, kept)
+	s.notifyCodexSettled(p, ix, status, kept)
+}
+
+func (s *Service) settleNativeQuestion(out nativeQuestionOutcome) {
+	p, ix := out.p, out.p.ix
+	s.fleet.mu.Lock()
+	if s.fleet.interactions[ix.ID] != p || out.TurnAborted() && p.interruptAuthorized() {
+		s.fleet.mu.Unlock()
+		return
+	}
+	if err := s.recordEndOccurrenceStrictBy(ix, out.Status(), out.By(), out.Resolution()); err != nil {
+		s.fleet.mu.Unlock()
+		s.logf("persist native question receipt: %v", err)
+		return
+	}
+	delete(s.fleet.interactions, ix.ID)
+	s.recordCodexEndLocked(ix, time.Now())
+	p.answerDelivery = p.answerDelivery.AfterAttempt("")
+	if res := out.Resolution(); res != nil {
+		p.answeredBy, p.answeredReason, p.answeredWith = res.AnsweredBy, res.Reason, res.Answers
+	}
+	s.fleet.mu.Unlock()
+	if out.Status() == "resolved" {
+		s.notifyCodexSettled(p, ix, out.Status(), out.Resolution())
+		return
 	}
 	s.finished(p)
-	if kept != nil {
-		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: *kept, Status: status})
+}
+
+func (s *Service) notifyCodexSettled(p *pending, ix proto.Interaction, status string, res *proto.Resolution) {
+	if res != nil {
+		s.channelsEnded(ix, res)
+	}
+	s.finished(p)
+	if res != nil {
+		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: *res, Status: status})
 	}
 }

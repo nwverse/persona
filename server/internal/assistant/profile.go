@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -205,6 +207,9 @@ type Settings struct {
 	// ConversationTagFilters is the user's exact filter-entry order above the conversation list (#12018). Nil keeps
 	// the automatic all-in-use-tag row; a non-nil empty list is a deliberately customized empty row.
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
+	// ConversationGroups are the sidebar's groups of chats in their order, each a tag and its color (#25940). Nil is
+	// never set, and the filter entries stand in (convtags.Groups); an empty list is no group.
+	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
 	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
@@ -754,6 +759,7 @@ func (s *Service) settings(ctx context.Context) Settings {
 
 func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	def := s.hello(ctx).Assistant
+	v.ConversationGroups = convtags.Groups(v.ConversationGroups, v.ConversationTagFilters)
 	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
 		v.MachineID = def.MachineID
 	}
@@ -1195,10 +1201,11 @@ func stateDirOn(home, dataDir, name string) string {
 
 type assistantView struct {
 	assistantwire.TodoReadMetadata
-	MachineHandoffs         bool                   `json:"machine_handoffs,omitempty"`
-	WorkspaceNamingVersion  string                 `json:"workspace_naming_version"`
-	EffectiveWorkspaceRules workspacenaming.Rules  `json:"effective_workspace_rules"`
-	SystemDefaults          *workspacenaming.Rules `json:"system_defaults,omitempty"`
+	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
+	WorkspaceNamingVersion    string                  `json:"workspace_naming_version"`
+	EffectiveWorkspaceRules   workspacenaming.Rules   `json:"effective_workspace_rules"`
+	WorkspaceCleanupRetention taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
+	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                    string             `json:"manager"`
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
@@ -1402,6 +1409,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
+		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
@@ -1584,7 +1592,7 @@ func (s *Service) profileRoutes() {
 			out.Conversations = filterConversationsByTopics(out.Conversations, topicsFilter)
 		}
 		if tag := strings.TrimSpace(r.URL.Query().Get("tag")); tag != "" {
-			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !hasTag(c, tag) })
+			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !convtags.HasTag(c, tag) })
 		}
 		if isExt {
 			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask

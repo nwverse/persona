@@ -1153,9 +1153,7 @@ func startRestartPlan(t *testing.T, s *Service, f *fakeHub, id string, failure e
 		over := len(cur.Agents) == 1 || failure != nil && (cur.StartError != "" || inRemedy)
 		return over && len(startsOf(f)) > before && s.taskStarting.Load() == 0
 	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	return todo, startsOf(f)[before]
 }
 
@@ -2003,7 +2001,7 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) MutateTaskWorkspace(_ context.Context, todo, op string, version int64, action, use string, closedBefore ...time.Time) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) MutateTaskWorkspace(_ context.Context, todo, op string, version int64, action, use string) (*taskworkspace.Record, error) {
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	r, ok := m.workspaces[op]
