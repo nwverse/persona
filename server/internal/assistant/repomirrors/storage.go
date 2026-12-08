@@ -55,7 +55,7 @@ func (c *Component) StorageInventory(ctx context.Context, report *proto.MachineG
 		} else if report.Partial {
 			item.SkipReason = "scan_budget"
 		} else {
-			item.MirrorPresent = new(false)
+			item.MirrorPresence = repositorywire.StorageAbsent
 		}
 		report.RepoMirrors = append(report.RepoMirrors, item)
 	}

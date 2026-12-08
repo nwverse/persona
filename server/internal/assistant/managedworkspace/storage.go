@@ -171,9 +171,9 @@ func (c Component) previewWorkspaceStorage(ctx context.Context, st workspaceStor
 	for _, item := range items {
 		reason := c.storageEligibility(record, closedAt, machine, item.Kind, window)
 		if record != nil && reason != "unknown_ownership" {
-			item.TaskTitle, item.TaskClosedAt, item.TaskStatus = title, closedAt, "closed"
+			item.TaskTitle, item.TaskClosedAt, item.TaskStatus = title, closedAt, repositorywire.StorageTaskClosed
 			if closedAt.IsZero() {
-				item.TaskStatus = "open"
+				item.TaskStatus = repositorywire.StorageTaskOpen
 			}
 		}
 		if item.SkipReason == "" {

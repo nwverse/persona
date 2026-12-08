@@ -196,7 +196,7 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 		}
 	}
 	open := preview()
-	if len(open.ManagedWorktrees) != 2 || open.ManagedWorktrees[0].TaskTitle != "Review workspace usage" ||
+	if len(open.ManagedWorktrees) != 2 || open.ManagedWorktrees[0].TaskTitle != "Review workspace usage" || open.ManagedWorktrees[0].TaskStatus != repository.StorageTaskOpen ||
 		open.ManagedWorktrees[0].SkipReason != "task_open" || open.ManagedWorktrees[0].PreviewToken != "" ||
 		len(open.RepoMirrors) != 1 || open.RepoMirrors[0].MirrorConfig == nil || !open.RepoMirrors[0].MirrorConfig.AutoSync {
 		t.Fatalf("Manager inventory on open task: %+v", open)
@@ -233,7 +233,8 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 		t.Fatalf("preview mixed a checkout estimate with a newer HEAD: %+v", between)
 	}
 	closed := preview()
-	if !closed.Partial || !closed.ManagedWorktrees[changedAt].SizePartial || closed.ManagedWorktrees[changedAt].EstimatedBytes == 0 {
+	if !closed.Partial || !closed.ManagedWorktrees[changedAt].SizePartial || closed.ManagedWorktrees[changedAt].EstimatedBytes == 0 ||
+		closed.ManagedWorktrees[changedAt].TaskStatus != repository.StorageTaskClosed {
 		t.Fatalf("preview omitted the checkout's partial size: %+v", closed)
 	}
 	stale := confirm(closed.ManagedWorktrees...)
@@ -272,7 +273,8 @@ func TestMachineStoragePostgresAndGit(t *testing.T) {
 	platform.SetDevices(assistantwire.Device{ID: "box"})
 	offline := preview()
 	if !offline.Partial || offline.Unavailable != "node_unavailable" || len(offline.RepoMirrors) != 1 ||
-		offline.RepoMirrors[0].SkipReason != "node_unavailable" || offline.RepoMirrors[0].PreviewToken != "" || selectedCalls != 1 {
+		offline.RepoMirrors[0].SkipReason != "node_unavailable" || offline.RepoMirrors[0].MirrorPresence != "" ||
+		offline.RepoMirrors[0].PreviewToken != "" || selectedCalls != 1 {
 		t.Fatalf("offline storage: %+v", offline)
 	}
 }

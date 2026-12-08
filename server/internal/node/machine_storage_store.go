@@ -32,9 +32,9 @@ func (n *Node) inspectStorageStore(ctx context.Context, item *repository.Storage
 	if err != nil {
 		return paths
 	}
-	item.RetainedRefs = new(refs != "")
+	item.RetainedRefs = repository.StoragePresenceOf(refs != "")
 	if refs != "" {
-		item.RetainedObjects = new(true)
+		item.RetainedObjects = repository.StoragePresent
 	}
 	switch {
 	case len(paths) != 0:
@@ -48,7 +48,7 @@ func (n *Node) inspectStorageStore(ctx context.Context, item *repository.Storage
 		}
 		empty := strings.HasPrefix(objects, "count: 0\n") && strings.Contains(objects, "\nin-pack: 0\n") &&
 			strings.Contains(objects, "\npacks: 0\n") && strings.Contains(objects, "\ngarbage: 0\n")
-		item.RetainedObjects = new(!empty)
+		item.RetainedObjects = repository.StoragePresenceOf(!empty)
 		if !empty {
 			item.SkipReason = "retained_objects"
 			return paths

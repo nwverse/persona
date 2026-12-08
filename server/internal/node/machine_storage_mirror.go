@@ -45,7 +45,7 @@ func (n *Node) inspectStorageMirror(ctx context.Context, repoID string) reposito
 	if err != nil {
 		return item
 	}
-	item.MirrorPresent = new(info.Exists)
+	item.MirrorPresence = repository.StoragePresenceOf(info.Exists)
 	if !info.Exists {
 		item.SkipReason = "missing"
 		return item

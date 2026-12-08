@@ -63,6 +63,9 @@ func (e *workspaceExecutor) storageReclaimProblem(ctx context.Context, targets [
 	if code := e.ownershipProblem(root); code != "" {
 		return code
 	}
+	if problem := e.inspectWorkspaceContainer(); problem != nil {
+		return problem.Code
+	}
 	if problem := e.inspectIdleWorkspace(ctx); problem != nil {
 		return problem.Code
 	}
@@ -175,7 +178,7 @@ func (e *workspaceExecutor) reclaimStorageSelection(ctx context.Context, req tas
 				if i := slices.IndexFunc(previous, func(item repository.StorageRemoval) bool { return item.ResourceID == target.ResourceID }); i >= 0 && previous[i].Removed {
 					result = previous[i]
 				} else if r != nil && target.Kind == repository.StorageManagedWorktree && e.settleStorageCheckout(ctx, r) {
-					result.Removed, result.SkipReason, result.ObjectStoreKept = true, "", new(true)
+					result.Removed, result.SkipReason, result.ObjectStorePresence = true, "", repository.StoragePresent
 				}
 			case problem != "":
 			case ctx.Err() != nil:
@@ -213,7 +216,7 @@ func (e *workspaceExecutor) reclaimStorageSelection(ctx context.Context, req tas
 				if result.SkipReason == "" {
 					result.FreedBytes, result.Removed = e.removeReclaimCheckout(ctx, r)
 					if result.Removed {
-						result.ObjectStoreKept = new(true)
+						result.ObjectStorePresence = repository.StoragePresent
 						lastCheckoutRemoved = len(j.StorageRemovals)
 					} else {
 						result.SkipReason = "cleanup_failed"

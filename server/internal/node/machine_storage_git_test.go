@@ -51,7 +51,7 @@ func TestMachineGitStorageInventoryOwnsAndCountsStoresOnce(t *testing.T) {
 	var sum int64
 	for _, store := range report.ObjectStores {
 		sum += store.EstimatedBytes
-		if store.EstimatedBytes <= 0 || store.RetainedRefs == nil || !*store.RetainedRefs {
+		if store.EstimatedBytes <= 0 || store.RetainedRefs != repository.StoragePresent || store.RetainedObjects != repository.StoragePresent {
 			t.Fatalf("store usage or refs missing: %+v", store)
 		}
 		switch store.Kind {
@@ -82,7 +82,7 @@ func TestMachineGitStorageInventoryOwnsAndCountsStoresOnce(t *testing.T) {
 		t.Fatalf("checkout total = %d, want %d", report.CheckoutBytes, wantCheckoutBytes+secondBytes)
 	}
 	item := report.RepoMirrors[0]
-	if item.Path != mirror.Path || item.ActiveWorktrees == nil || *item.ActiveWorktrees != 0 || item.ExpectedVersion == "" ||
+	if item.Path != mirror.Path || item.MirrorPresence != repository.StoragePresent || item.ActiveWorktrees == nil || *item.ActiveWorktrees != 0 || item.ExpectedVersion == "" ||
 		item.MirrorLastSyncedAt.IsZero() || report.MirrorBytes <= 0 {
 		t.Fatalf("mirror storage: %+v", item)
 	}
@@ -122,6 +122,22 @@ func TestMachineStorageSelectedReclaimOnlyRemovesConfirmedSafeMembers(t *testing
 	first, second := ready.Repositories[0], ready.Repositories[1]
 	j := workspaceJournal{Record: ready}
 	targets := previewNodeStorage(t, n, req, checkoutStorageTarget(&j, &first), checkoutStorageTarget(&j, &second))
+	outside := filepath.Join(ready.Plan.RootPath, "notes.txt")
+	if err := os.WriteFile(outside, []byte("Keep notes outside the checkouts\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.Reclaim.Targets = targets
+	refused := workspaceCall(t, n, taskworkspace.ReclaimSelectedMethod, req)
+	if len(refused.StorageRemovals) != 2 || slices.ContainsFunc(refused.StorageRemovals, func(removal repository.StorageRemoval) bool {
+		return removal.Removed || removal.SkipReason != "dirty_files"
+	}) || storagePathMissing(first.Path) || storagePathMissing(second.Path) || storagePathMissing(outside) {
+		t.Fatalf("container with files outside the checkouts: %+v", refused)
+	}
+	if err := os.Remove(outside); err != nil {
+		t.Fatal(err)
+	}
+	req.Reclaim.Attempt++
+	targets = previewNodeStorage(t, n, req, checkoutStorageTarget(&j, &first), checkoutStorageTarget(&j, &second))
 	newRequest := sharedStoreRequest(t, n.home, upstream, "after_preview", "")
 	newCheckout := workspaceCall(t, n, "prepare", newRequest).Repositories[0].Path
 	sharedLink := filepath.Join(n.home, "linked-file")
@@ -135,7 +151,7 @@ func TestMachineStorageSelectedReclaimOnlyRemovesConfirmedSafeMembers(t *testing
 	got := workspaceCall(t, n, taskworkspace.ReclaimSelectedMethod, req)
 	if got.ReclaimAttempt != req.Reclaim.Attempt || got.Cleanup == nil || got.Cleanup.Removed ||
 		len(got.StorageRemovals) != 2 || !got.StorageRemovals[0].Removed || got.StorageRemovals[0].FreedBytes == nil ||
-		got.StorageRemovals[0].ObjectStoreKept == nil || !*got.StorageRemovals[0].ObjectStoreKept ||
+		got.StorageRemovals[0].ObjectStorePresence != repository.StoragePresent ||
 		got.StorageRemovals[1].Removed || got.StorageRemovals[1].SkipReason != "dirty_files" {
 		t.Fatalf("partial reclaim: %+v", got)
 	}
@@ -203,8 +219,8 @@ func TestMachineStorageRemovesEmptyWorkspaceAndLegacyPrivateStore(t *testing.T) 
 	}
 	workspaceGit(t, common, "prune", "--expire=now")
 	report = gitStorageReport(t, n)
-	if len(report.ObjectStores) != 1 || report.ObjectStores[0].Kind != repository.StoragePrivateStore ||
-		report.ObjectStores[0].SkipReason != "" {
+	if len(report.ObjectStores) != 1 || report.ObjectStores[0].Kind != repository.StoragePrivateStore || report.ObjectStores[0].SkipReason != "" ||
+		report.ObjectStores[0].RetainedRefs != repository.StorageAbsent || report.ObjectStores[0].RetainedObjects != repository.StorageAbsent {
 		t.Fatalf("empty private store inventory: %+v", report.ObjectStores)
 	}
 	legacy.Reclaim.Targets = previewNodeStorage(t, n, legacy, report.ObjectStores[0].StorageTarget)
