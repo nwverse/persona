@@ -34,7 +34,7 @@ struct StillRunningNoticeTests {
     }
 
     /// A to-do write's answer carries it; one from a hub before it has none.
-    @Test func aWriteAnswerCarriesIt() throws {
+    @MainActor @Test func aWriteAnswerCarriesIt() throws {
         let with = try JSON.decoder.decode(APIClient.TodoResponse.self, from: Data((#"{"todo":{"id":"a","title":"T"},"#
             + #""still_running":{"machine_id":"m","session_id":"s","agent":"A","kinds":["background"]}}"#).utf8))
         #expect(with.stillRunning?.kinds == [.background])

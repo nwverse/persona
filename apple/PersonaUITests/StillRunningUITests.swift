@@ -22,7 +22,8 @@ final class StillRunningUITests: XCTestCase {
         super.tearDown()
     }
 
-    /// The To-dos list: a to-do Persona works on, then one whose Agent still runs something, then View; and a Pass on the
+    /// The To-dos list: a to-do Persona works on (Release Weather App 1.3, its steps' Agents at work), then one whose Agent
+    /// still runs something, then View; and a Pass on the
     /// main chat's facts card.
     @MainActor func testShots() throws {
         continueAfterFailure = true
@@ -31,8 +32,8 @@ final class StillRunningUITests: XCTestCase {
             if let hub = env["PERSONA_STILL_RUNNING_TODOS_HUB"] {
                 reset(hub)
                 launchTodos(hub, look)
-                let working = element("todos.tick.t05")
-                XCTAssertTrue(working.waitForExistence(timeout: 30), "\(look): no T05:\n\(app.debugDescription)")
+                let working = element("todos.tick.t02")
+                XCTAssertTrue(working.waitForExistence(timeout: 30), "\(look): no T02:\n\(app.debugDescription)")
                 sleep(2)
                 working.tap()
                 sleep(1)
@@ -78,8 +79,8 @@ final class StillRunningUITests: XCTestCase {
         reset(hub)
         defer { reset(hub) }
         launchTodos(hub, "light")
-        let working = element("todos.tick.t05")
-        XCTAssertTrue(working.waitForExistence(timeout: 30), "no T05:\n\(app.debugDescription)")
+        let working = element("todos.tick.t02")
+        XCTAssertTrue(working.waitForExistence(timeout: 30), "no T02:\n\(app.debugDescription)")
         working.tap()
         XCTAssertTrue(app.buttons["toast-action"].waitForExistence(timeout: 3), "Done · Undo:\n\(app.debugDescription)")
         XCTAssertFalse(app.buttons["todos.stop.confirm"].exists, "asked first")

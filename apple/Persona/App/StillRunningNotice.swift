@@ -30,14 +30,16 @@ nonisolated enum StillRunningContext {
     /// the same name twice.
     nonisolated static func message(_ work: StillRunningWork, title: String, passed: Bool,
                                     calendar: Calendar = .autoupdatingCurrent, locale: Locale = .autoupdatingCurrent) -> String {
+        let wake = work.wakeAt?.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar,
+                                                           timeZone: calendar.timeZone))
         let things = work.kinds.map { kind -> String in
             switch kind {
             case .loop: String(localized: "running a loop [Still Running]")
             case .background: String(localized: "running background work [Still Running]")
             case .monitor: String(localized: "monitoring [Still Running]")
             case .wake:
-                if let at = work.wakeAt {
-                    String(localized: "waiting for a scheduled wake at \(at.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar, timeZone: calendar.timeZone))) [Still Running]")
+                if let wake {
+                    String(localized: "waiting for a scheduled wake at \(wake) [Still Running]")
                 } else {
                     String(localized: "waiting for a scheduled wake [Still Running]")
                 }

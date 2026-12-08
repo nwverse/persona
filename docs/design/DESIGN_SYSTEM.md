@@ -1269,14 +1269,16 @@ on upgrade; existing shared structured-question components and explicit decision
     filled, the title struck through in the secondary color), with a tap haptic and "Done · Undo" for
     `Theme.Motion.todoUndo` (the app's toast, under the navigation bar and clear of the foot toolbar); nothing goes to
     the hub until that window ends, so Undo, or a second tap on the tick, sends nothing. The row then leaves for where
-    the hub files it once the list rests. On a to-do Persona or an Agent works on (Working), the tick asks first:
-    "Persona is still working on this. Mark it done and stop?"; on one whose Agent waits for the owner's answer (a run's
-    question, plan or tool in its asks), "An Agent is waiting for your answer on this. Mark it done and stop it?". Both
-    offer **Done and Stop**, in red since it interrupts work (4.4's busy-Agent close), and Cancel, and are presented
-    from the row they ask about. A closed to-do's title stays in the primary color, its tick filled; a tick on it
+    the hub files it once the list rests. A to-do Persona or an Agent works on, or whose Agent waits for the owner's
+    answer, closes the same way, with no question first (#25811, as the web; Undo is the backstop). The hub then says
+    in its answer what the task's Agent still runs (`still_running`), and once it closed the app says so in a toast, in
+    the web's words ("Done: “Fix login crash”. Agent “Login fix” is still monitoring and waiting for a scheduled wake
+    at 18:30", "Its Agent" when the Agent carries the task's title; "Passed: …" after a Pass), with **View** (that
+    Agent's background tasks, in its overview) and **Undo** (it opens again). A closed to-do's title stays in the
+    primary color, its tick filled; a tick on it
     reopens it at once. A finished to-do the owner has seen ("Finished Tue") ends its line with **Mark Done**, the tick
     in words.
-  - **One trailing swipe**, as the Inbox's (4.2): **Done** in `positive` (the full swipe; it asks first as the tick
+  - **One trailing swipe**, as the Inbox's (4.2): **Done** in `positive` (the full swipe; it closes as the tick
     does) and **Someday** in `Theme.somedayTint` (`Theme.Icon.someday`), which files the row under Someday at once, the
     numbers with it, with "Moved to Someday · Undo". A Someday row's second action is **Remove from Someday**; a closed
     row swipes to **Reopen**, a row ticked a moment ago to **Undo**. A row still being saved has none; one nobody knows
