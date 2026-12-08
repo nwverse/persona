@@ -159,9 +159,12 @@ The manager therefore tells the Agent's node when the task's wait state changes 
 `server/internal/assistant/codex_goal_sync.go`). A task waits when its supervisor review is `parked` or its structured
 runtime report records `phase: waiting` with a `wait_state`. The wait's review time or report time identifies its
 generation. When the wait clears, or an Agent turn starts and ends the parking, the manager sends the corresponding
-wake. The node compares generations, so unrelated task updates do not send the same transition again. On node
-connection, the manager reconciles that machine's current tasks once; a failed generation is not retried merely because
-the connection returned.
+wake. The node compares generations, so unrelated task updates do not send the same transition again. A turn whose
+`task_started.turn_attribution.turn_trigger` is `goal` is the goal's own continuation, not a wake: it must not clear
+the park or structured wait while a pause is still taking effect. `Session.goal_turn` carries that attribution for a
+start the node observed, and the recovered-turn path reads the same marker from the rollout. On node connection, the
+manager reconciles that machine's current tasks once; a failed generation is not retried merely because the connection
+returned.
 
 On the node (`server/internal/node/codex_goal_sync.go`):
 

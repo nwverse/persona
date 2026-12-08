@@ -24,7 +24,7 @@ import (
 // Derive the merged layout only after proving that it is the union of both incoming
 // schemas. Removing either new field must reproduce the layout from the branch that
 // did not add it. Any subsequent Session change still fails the layout comparison.
-var sessionWireLayout = uint64(0x71f622dac0a01a73)
+var sessionWireLayout = uint64(0xd8764a6c4c052014)
 
 var sessionWireCurrent = sessionLayout() == sessionWireLayout && hierarchyLayout() == hierarchyWireLayout
 
@@ -202,6 +202,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	w.boolean(`"background_working":`, s.BackgroundWorking, true)
 	w.boolean(`"background_waiting":`, s.BackgroundWaiting, true)
 	w.boolean(`"woke_by_task":`, s.WokeByTask, true)
+	w.boolean(`"goal_turn":`, s.GoalTurn, true)
 	w.boolean(`"starting":`, s.Starting, true)
 	w.boolean(`"quiet":`, s.Quiet, true)
 	w.boolean(`"awaiting_first_message":`, s.AwaitingFirstMessage, true)

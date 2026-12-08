@@ -392,6 +392,8 @@ type Session struct {
 	// WokeByTask: the latest turn was started by a background task reporting back, not by the user; finishing
 	// it sends no push (the user did not ask for anything).
 	WokeByTask bool `json:"woke_by_task,omitempty"`
+	// GoalTurn: the latest Codex turn was the thread goal's own continuation, not a user or supervisor wake.
+	GoalTurn bool `json:"goal_turn,omitempty"`
 	// Starting: Persona is opening its tab and waiting for claude (node/starting.go); messages sent now go in once it is
 	// ready.
 	Starting bool `json:"starting,omitempty"`
