@@ -77,7 +77,8 @@ final class AssistantSortCardUITests: XCTestCase {
 
     @MainActor private var tray: XCUIElement { app.otherElements["action-tray.summary"] }
     @MainActor private var sortButton: XCUIElement { app.buttons["plugin-ui-action-sort"] }
-    @MainActor private var loading: XCUIElement { app.descendants(matching: .any)["plugin-ui-loading"] }
+    /// The loading line's words (its id is on its spinner too).
+    @MainActor private var loading: XCUIElement { app.staticTexts.matching(identifier: "plugin-ui-loading").firstMatch }
     @MainActor private var recordRow: XCUIElement { app.buttons["plugin-ui-action-record"] }
 
     @MainActor private func text(_ words: String) -> XCUIElement {
@@ -192,7 +193,7 @@ final class AssistantSortCardUITests: XCTestCase {
         let created = undo("整理会议纪要", id: "undo:e1")
         XCTAssertTrue(created.waitForExistence(timeout: 5))
         created.tap()
-        let confirm = app.buttons["assistant-view-confirm"]
+        let confirm = app.alerts.firstMatch.buttons["assistant-view-confirm"].firstMatch // an alert's button is listed twice
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), "Undo of a created task is not asked first:\n\(app.debugDescription)")
         actions = try await sent(at: hub)
         XCTAssertEqual(actions.count, 1, "sent before the owner confirmed")
