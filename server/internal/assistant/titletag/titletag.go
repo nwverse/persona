@@ -55,3 +55,14 @@ func WithTag(title, tag string) string {
 	}
 	return tag + " " + title
 }
+
+// Compose builds the "MMDD | kind | topic" title for a generated conversation title and attaches the
+// owner's leading tag exactly once: when the cut topic already begins with the tag (the fallback topic
+// is cut from the first message), the tag is not drawn a second time.
+func Compose(day, kind, topic, tag string) string {
+	base := day + " | " + kind + " | " + topic
+	if tag != "" && !strings.HasPrefix(strings.TrimSpace(topic), tag) {
+		return WithTag(base, tag)
+	}
+	return base
+}

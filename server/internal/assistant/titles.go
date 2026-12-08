@@ -636,17 +636,9 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 	refining := len(input.Exchanges) > 1
 	thin := !refining && len(first.Contexts) == 0 && genericTitleText.MatchString(first.User) && genericTitleText.MatchString(input.Source)
 	day := titleDay(started, s.location(ctx))
-	// A label the owner put on the opening message (e.g. "[体验测试]") is their own prefix and must survive the
-	// automatic title even when the model treats it as boilerplate (UX review G16). Attached deterministically.
-	tag := titleLeadingTag(first.User)
-	compose := func(kind, topic string) string {
-		base := day + " | " + kind + " | " + topic
-		// The fallback topic is cut from the first message and may already begin with the tag; never draw it twice.
-		if tag != "" && !strings.HasPrefix(strings.TrimSpace(topic), tag) {
-			return withTitleTag(base, tag)
-		}
-		return base
-	}
+	// The owner's leading bracket label (e.g. "[体验测试]") survives the automatic title; the tag
+	// rules and composition live in the titletag component (UX review G16).
+	tag := titletag.LeadingTag(first.User)
 	fallback := func(final, answered bool) (string, bool, bool) {
 		if refining {
 			return "", true, false
@@ -662,7 +654,7 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		if topic == "" {
 			topic = "新对话"
 		}
-		return compose(titleFallback, topic), final, answered && (thin || genericTitleText.MatchString(topic))
+		return titletag.Compose(day, titleFallback, topic, tag), final, answered && (thin || genericTitleText.MatchString(topic))
 	}
 	if first.User == "" && len(first.Contexts) == 0 && !refining {
 		return fallback(false, false)
@@ -710,12 +702,12 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			return "", true, false
 		}
 		if ok && !leaked {
-			return compose(kind, topic), true, thin || generic
+			return titletag.Compose(day, kind, topic, tag), true, thin || generic
 		}
 		if misformed {
 			if kind != "" && topic != "" && !leaked { // a known kind and a topic that is still too long: cut it
 				topic = cutRunes(topic, max)
-				return compose(kind, topic), true, thin || genericTitleText.MatchString(topic)
+				return titletag.Compose(day, kind, topic, tag), true, thin || genericTitleText.MatchString(topic)
 			}
 			return fallback(true, true)
 		}
@@ -838,11 +830,3 @@ func cutRunes(s string, n int) string {
 	}
 	return s
 }
-
-// titleLeadingTag is the root call site for extracting the owner's leading bracket prefix; the pure
-// rule lives in the titletag component (assistant root shrink ratchet, #7891 direction).
-func titleLeadingTag(firstUser string) string { return titletag.LeadingTag(firstUser) }
-
-// withTitleTag is the root call site for placing the tag before the topic of a "MMDD | kind | topic"
-// title; the pure rule lives in titletag.
-func withTitleTag(title, tag string) string { return titletag.WithTag(title, tag) }

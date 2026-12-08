@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/titlelang"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -164,10 +163,8 @@ func ValidAgentName(title string) bool {
 	if strings.ContainsAny(title, "\r\n<>`#") {
 		return false
 	}
-	// A kebab/snake slug such as "list-persona-hub-files" is an identifier, not a readable localized title
-	// (UX review G16: a Chinese request was named with an English slug). The prompt forbids it; reject the shape
-	// so the naming pass retries instead of recording the slug.
-	if isSlugAgentTitle(title) {
+	// G16: reject kebab/snake slugs — an identifier, not a readable localized title.
+	if titlelang.IsSlugTitle(title) {
 		return false
 	}
 	hasWords := false
@@ -180,24 +177,6 @@ func ValidAgentName(title string) bool {
 		}
 	}
 	return hasWords
-}
-
-// agentSlugTitleRe matches an all-lowercase ASCII identifier with at least three segments joined by - or _,
-// e.g. "list-persona-hub-files" or "list_persona_hub_files". A two-segment terse name ("fix-bug") is left alone.
-var agentSlugTitleRe = lazyre.New(`^[a-z0-9]+(?:[-_][a-z0-9]+){2,}$`)
-
-func isSlugAgentTitle(title string) bool {
-	return agentSlugTitleRe.MatchString(strings.TrimSpace(title))
-}
-
-// agentTitleLanguageHint is the root call site for the deterministic title-language hint; the pure
-// implementation lives in the titlelang component (assistant root shrink ratchet, #7891 direction).
-func agentTitleLanguageHint(first string) string { return titlelang.Hint(first) }
-
-// agentNamingLanguageSource is the root call site for choosing the hint's source text; the pure
-// implementation lives in titlelang.
-func agentNamingLanguageSource(first, recent string) string {
-	return titlelang.Source(first, recent)
 }
 
 func knownAgentTitle(c proto.Session) bool {
@@ -594,7 +573,7 @@ func (s *Service) agentNameFromDialogue(ctx context.Context, first, recent strin
 		return "", agentNamingCtxReason(ctx, "no_dialogue")
 	}
 	reason = "model_call_failed"
-	reply, err := s.models().PurposeModel("inbox.triage").Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent, Language: agentTitleLanguageHint(agentNamingLanguageSource(first, recent))})}}, MaxTokens: 256, BoundOutput: true})
+	reply, err := s.models().PurposeModel("inbox.triage").Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent, Language: titlelang.Hint(titlelang.Source(first, recent))})}}, MaxTokens: 256, BoundOutput: true})
 	if ai.IsNotConfigured(err) {
 		reason = "model_not_configured"
 	}

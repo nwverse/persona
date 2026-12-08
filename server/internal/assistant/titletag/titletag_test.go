@@ -44,3 +44,18 @@ func TestWithTag(t *testing.T) {
 		t.Fatalf("title without separators: %q", got)
 	}
 }
+
+func TestCompose(t *testing.T) {
+	got := Compose("1209", "探索", "Markdown 渲染测试", "[体验测试]")
+	if want := "1209 | 探索 | [体验测试] Markdown 渲染测试"; got != want {
+		t.Fatalf("Compose = %q, want %q", got, want)
+	}
+	// The fallback topic may already begin with the tag: never draw it twice.
+	got = Compose("1209", "探索", "[体验测试] 渲染", "[体验测试]")
+	if want := "1209 | 探索 | [体验测试] 渲染"; got != want {
+		t.Fatalf("Compose with tagged topic = %q, want %q", got, want)
+	}
+	if got := Compose("1102", "修复", "搜索框重叠", ""); got != "1102 | 修复 | 搜索框重叠" {
+		t.Fatalf("Compose without tag = %q", got)
+	}
+}

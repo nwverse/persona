@@ -9,7 +9,20 @@ package titlelang
 import (
 	"strings"
 	"unicode"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
+
+// slugTitleRe matches an all-lowercase ASCII identifier with at least three segments joined by - or _,
+// e.g. "list-persona-hub-files" or "list_persona_hub_files". A two-segment terse name ("fix-bug") is
+// left alone.
+var slugTitleRe = lazyre.New(`^[a-z0-9]+(?:[-_][a-z0-9]+){2,}$`)
+
+// IsSlugTitle reports whether a proposed agent title is an English kebab/snake slug rather than a
+// readable localized title (UX review G16: a Chinese request was named with an English slug).
+func IsSlugTitle(title string) bool {
+	return slugTitleRe.MatchString(strings.TrimSpace(title))
+}
 
 // stripQuotedSpans removes the contents of quote-delimited spans (ASCII double quotes, boundary-aware
 // ASCII single quotes, curly quotes, CJK corner brackets 「」 and 『』 and single curly quotes), replacing
