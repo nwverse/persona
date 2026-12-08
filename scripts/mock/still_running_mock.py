@@ -2,19 +2,19 @@
 
 The hub since #25875 closes a task at once on the owner's own Done or Pass and says in its answer what the task's Agent
 keeps running (`still_running`: machine_id, session_id, agent, kinds in the order loop, background, monitor, wake, and
-wake_at with wake). This switch adds that to the answers the mock already gives: a PATCH of a to-do with `done: true`,
-the accept route's plain press and the asks route's one action, on a to-do with a linked Agent not released (the first
-one). Its Agent is said to be monitoring, with a scheduled wake two hours after the next half hour, and its session
+wake_at with wake). This switch adds that to the answers the mock already gives on the two routes the hub says it on: a
+PATCH of a to-do with `done: true` and the accept route's plain press, on a to-do with a linked Agent not released (the
+first one). The asks route (`…/asks/{ask}/answer`) never says it, as on the hub. Its Agent is said to be monitoring, with a scheduled wake two hours after the next half hour, and its session
 lists that monitor as a background task from then on (pushed), so View opens onto it. Everything else answers as before,
 so the app's Undo reaches the mock's own PATCH.
 """
 import os
 from datetime import datetime, timedelta, timezone
 
-HELP = ("MOCK_STILL_RUNNING=1  closing a to-do with a linked Agent (PATCH done, the accept route's plain press, the asks "
-        "route's one action) answers with still_running: its Agent monitoring and a scheduled wake (#25811)")
+HELP = ("MOCK_STILL_RUNNING=1  closing a to-do with a linked Agent (PATCH done, the accept route's plain press) answers "
+        "with still_running: its Agent monitoring and a scheduled wake (#25811)")
 
-PLAIN_ONLY = ("option", "response", "text", "outcome")
+PLAIN_ONLY = ("option", "response")  # a decision answered, not the plain press that closes it
 
 
 def wake_at(now=None):
@@ -98,7 +98,6 @@ def register(d):
     d.on_reset(reset)
     d.route("PATCH", r"/api/v1/todos/(?P<id>[^/]+)", patch)
     d.route("POST", r"/api/v1/todos/(?P<id>[^/]+)/accept", plain)
-    d.route("POST", r"/api/v1/todos/(?P<id>[^/]+)/asks/.+/answer", plain)
     d.route("GET", "/mock/still-running", lambda h, req: h.send_json(
         {t["id"]: still_running(t) for t in hub.TODOS if not t.get("done_at") and still_running(t)}))
 

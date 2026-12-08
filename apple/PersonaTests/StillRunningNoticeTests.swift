@@ -42,6 +42,24 @@ struct StillRunningNoticeTests {
         #expect(without.stillRunning == nil)
     }
 
+    private static let said = #"{"machine_id":"m","session_id":"s","agent":"Widget","kinds":["monitor","wake"],"wake_at":"2026-12-08T18:30:00Z"}"#
+
+    /// The two routes the hub says it on (#25811): the tick's PATCH and the accept route's plain press; a reply without
+    /// it (a hub before it, or nothing running) says nothing.
+    @MainActor @Test func readFromTheRoutesThatCloseATask() async throws {
+        let hub = FakeHub()
+        hub.on("PATCH", "/api/v1/todos/a", json: #"{"todo":{"id":"a","title":"T"},"still_running":"# + Self.said + "}")
+        hub.on("POST", "/api/v1/todos/a/accept", json: #"{"ok":true,"still_running":"# + Self.said + "}")
+        hub.on("PATCH", "/api/v1/todos/b", json: #"{"todo":{"id":"b","title":"T"}}"#)
+        hub.on("POST", "/api/v1/todos/b/accept", json: #"{"ok":true}"#)
+        let ticked = try await hub.client.setTodoDoneReply(id: "a", done: true, opID: UUID())
+        #expect(ticked.stillRunning?.kinds == [.monitor, .wake] && ticked.stillRunning?.agent == "Widget")
+        let passed = try await hub.client.acceptTodo("a", askedAt: "2026-12-08T10:00:00Z")
+        #expect(passed?.sessionID == "s" && passed?.wakeAt == JSON.parseDate("2026-12-08T18:30:00Z"))
+        #expect(try await hub.client.setTodoDoneReply(id: "b", done: true, opID: UUID()).stillRunning == nil)
+        #expect(try await hub.client.acceptTodo("b", askedAt: "2026-12-08T10:00:00Z") == nil)
+    }
+
     /// Names the task and its Agent and every kind in order, the wake's time with it; Passed and Done differ.
     @Test func saysTheTaskTheAgentAndWhatRuns() {
         let wake = Self.utc.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 18, minute: 30))!

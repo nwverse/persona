@@ -1112,13 +1112,9 @@ final class TodoStore {
     private func answer(_ a: TodoOutbox.AskAnswer, todo id: String, opID: UUID, api: APIClient) async throws -> String? {
         if v1.features().asks, !a.ask.isEmpty {
             do {
-                let answered = try await api.answerAsk(todo: id, ask: a.ask, a.body, opID: opID)
-                // a Pass that closed it while its Agent still runs something (#25811): the hub says so only then
-                if let work = answered.stillRunning.map(StillRunningWork.init), work.isSaid {
-                    StillRunningNotice.show(work, title: byID[id]?.title ?? "", todoID: id, passed: true,
-                                            group: AppModel.shared.hub?.group ?? "")
-                }
-                return answered.delivered
+                // What a closed task's Agent still runs comes back from the routes that close it (PATCH done, the
+                // accept route), not from this one (#25811)
+                return try await api.answerAsk(todo: id, ask: a.ask, a.body, opID: opID).delivered
             } catch where TodoAskRefusal.routeMissing(error) {}
         }
         let target = a.step ?? id

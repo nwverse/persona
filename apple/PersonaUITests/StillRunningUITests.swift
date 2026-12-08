@@ -170,8 +170,10 @@ final class StillRunningUITests: XCTestCase {
         launch(hub, look, ["-openShellPage", "todos", "-app.navigation", "sidebar", "-showTodosV1", "YES"])
         let v1 = element("todos.v1")
         for place in ["sidebar-inbox", "sidebar-todos"] where !v1.waitForExistence(timeout: 10) {
-            let menu = element("shell-place-sidebar"), row = element(place)
-            guard menu.waitForExistence(timeout: 10) else { break }
+            // ☰: the drawer's button in this layout (the Separate layout's is `shell-place-sidebar`)
+            let drawer = element("sidebar-drawer-button"), row = element(place)
+            let menu = drawer.waitForExistence(timeout: 10) ? drawer : element("shell-place-sidebar")
+            guard menu.exists else { break }
             for _ in 0..<3 where !row.exists {
                 if menu.isHittable { menu.tap() }
                 _ = row.waitForExistence(timeout: 5)
