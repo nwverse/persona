@@ -119,9 +119,9 @@ describe("tray row and fold shapes (#24596)", () => {
   it("tells a stopped unfinished task's wait and conclusion when opened (#26204)", async () => {
     const stopped = makeTodo({
       id: "stopped", title: "Review the archived path alias", origin: "conv-review",
-      view: { phase: "needs_you", section: "needs_you", reason: "stopped_unfinished", line: { key: "stopped_unfinished", args: { text: "Waiting for the review report" } } },
+      view: { phase: "needs_you", section: "needs_you", reason: "stopped_unfinished", rank: 0, line: { key: "stopped_unfinished", args: { text: "Waiting for the review report" } } },
       supervision: { supervisor: "conv-review", state: "accepted", reviews: [{ at, verdict: "accepted", reason: "Two blockers remain; the comment is published." }] },
-    } as Partial<Todo>);
+    });
     await serveTodos([stopped]);
     const rows = [needsTask(stopped, "follow_up")];
     const open = new Set<string>();
