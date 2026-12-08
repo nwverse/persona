@@ -45,7 +45,7 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Ti
 		if plans, err := s.planAssignmentCandidates(ctx, id); err == nil {
 			for _, plan := range plans {
 				for _, task := range plan.Tasks {
-					if task.TodoID == id && task.StartPermission != "" && task.Readonly && plan.UpdatedAt.After(readonlyAt) {
+					if task.TodoID == id && task.Readonly && plan.UpdatedAt.After(readonlyAt) {
 						readonlyAt = plan.UpdatedAt
 					}
 				}
@@ -128,7 +128,8 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		t.Capability = "readonly"
 		return nil
 	}
-	readonly := s.todoStages(ctx)[id].Readonly
+	stage := s.todoStages(ctx)[id]
+	readonly := stage.Readonly || stage.ReadonlyOrigin
 	if !readonly && (todo.PlanID != "" || todo.Origin != "") {
 		if plan, at, err := s.currentPlanAssignment(ctx, todo); err == nil {
 			prior := plan.Tasks[at]
@@ -141,8 +142,7 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 			if plans, histErr := s.planAssignmentCandidates(ctx, id); histErr == nil {
 				for _, plan := range plans {
 					for _, prior := range plan.Tasks {
-						if prior.TodoID == id && prior.StartPermission != "" &&
-							taskapp.IsReadonlyTask(prior.Readonly, prior.StartPermission, prior.Capability) {
+						if prior.TodoID == id && taskapp.IsReadonlyTask(prior.Readonly, cmp.Or(prior.StartPermission, prior.Permission), prior.Capability) {
 							readonly = true
 						}
 					}

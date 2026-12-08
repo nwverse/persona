@@ -394,15 +394,18 @@ type todoStage struct {
 	// closeout's commit or branch, a delivery held at a PR or a merge). What taskStageKind keeps reading (restage).
 	Readonly bool `json:"readonly,omitempty"`
 	// ReadonlyAt is the latest read-only dispatch. Owner approval to widen scope must postdate it.
-	ReadonlyAt time.Time     `json:"readonly_at,omitzero"`
-	Change     bool          `json:"change,omitempty"`
-	PR         string        `json:"pr,omitempty"`
-	PRs        []string      `json:"prs,omitempty"`       // the PRs named before PR, newest last, at most stagePRsKept (#6507)
-	Delivery   *TodoDelivery `json:"delivery,omitempty"`  // delivery.go
-	Deploy     *deployWatch  `json:"deploy,omitempty"`    // deploy_check.go: held until the running hub has the work
-	Verified   bool          `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
-	Check      *TodoCheck    `json:"check,omitempty"`     // task_check.go
-	PRStatus   *TodoPRStatus `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
+	ReadonlyAt time.Time `json:"readonly_at,omitzero"`
+	// ReadonlyOrigin marks that this to-do ever started read-only. Unlike Readonly, a writable successor does not
+	// clear it, so later replanning cannot forget the owner-approval history.
+	ReadonlyOrigin bool          `json:"readonly_origin,omitempty"`
+	Change         bool          `json:"change,omitempty"`
+	PR             string        `json:"pr,omitempty"`
+	PRs            []string      `json:"prs,omitempty"`       // the PRs named before PR, newest last, at most stagePRsKept (#6507)
+	Delivery       *TodoDelivery `json:"delivery,omitempty"`  // delivery.go
+	Deploy         *deployWatch  `json:"deploy,omitempty"`    // deploy_check.go: held until the running hub has the work
+	Verified       bool          `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
+	Check          *TodoCheck    `json:"check,omitempty"`     // task_check.go
+	PRStatus       *TodoPRStatus `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
 	// EarlierPRStatus: the same facts for the PRs in PRs, by URL (#7935): work that spans several PRs waits for merge
 	// while any of them is open, not only the last one named.
 	EarlierPRStatus map[string]TodoPRStatus      `json:"prs_status,omitempty"`
@@ -429,7 +432,7 @@ const reportStagesKey = db.TodoStagesKey
 
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {
-	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
+	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
 		st.Deploy == nil && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && st.CreationRun == nil && !st.hasTaskRuntime()
 }
 

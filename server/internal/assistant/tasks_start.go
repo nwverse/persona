@@ -1737,9 +1737,8 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// the read-only predecessor that a later continuation still has to answer for.
 		s.restage(ctx, t.TodoID, func(st *todoStage) {
 			st.Readonly = t.Readonly
-			st.ReadonlyAt = time.Time{}
 			if t.Readonly {
-				st.ReadonlyAt = t.startSince.UTC()
+				st.ReadonlyOrigin, st.ReadonlyAt = true, t.startSince.UTC()
 			}
 		})
 		if !linkedDone && s.supervisedTaskRecoveryEnabled(ctx) {

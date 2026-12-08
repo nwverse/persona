@@ -133,6 +133,25 @@ func TestUnstartedWritablePlanDoesNotClearReadonlyGate(t *testing.T) {
 	}
 }
 
+func TestReadonlyHistoryWithoutStartPermissionStillGates(t *testing.T) {
+	ctx := context.Background()
+	st := newReadonlyDecisionStore()
+	e := newThreadEnv(t, st)
+	todo, err := e.s.createTaskTodo(ctx, "Inspect once", "Find the cause", "m1", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Old rows can lose the stage marker while their started plan still carries readonly=true and no
+	// start_permission. The history fallback must not depend on the latter.
+	st.plans["plan_old_readonly"] = db.TaskPlanRow{ID: "plan_old_readonly", Conversation: "m1", State: planStarted,
+		UpdatedAt: time.Now().UTC().Add(-time.Minute), Tasks: json.RawMessage(`[{"todo_id":"` + todo.ID + `","readonly":true}]`)}
+	mode := "bypassPermissions"
+	task := PlanTask{Continues: todo.ID, ContinuesWhy: "implement the fix", Permission: mode, CallerPermission: &mode}
+	if err := e.s.takeOver(ctx, "m1", &task, true); err != nil || !task.ReadonlyScopeChange {
+		t.Fatalf("readonly history was forgotten: err=%v gate=%v", err, task.ReadonlyScopeChange)
+	}
+}
+
 func TestReadonlyOwnerApprovedPlanStartsOnSameTodo(t *testing.T) {
 	ctx := context.Background()
 	st := newReadonlyDecisionStore()
