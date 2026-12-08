@@ -3151,6 +3151,8 @@ When a coding Agent cannot continue a to-do on its current provider or launcher 
   - `GET /api/v1/todos/{id}` includes an optional `handoff` field (the latest handoff record; omitted for extensions and ignored safely by legacy clients).
   - `GET /api/v1/todos/{id}/handoffs` returns all recorded handoff artifacts for the to-do, newest first.
   - `POST /api/v1/todos/{id}/handoff` lets the owner preview (`preview: true`), defer on missing sources (`defer_on_missing_sources: true`), or execute an auditable continuation onto an eligible target. Specify a `launcher` or `tier`, with optional `model`, `effort`, or `speed`. A role resolves through the same ordered candidates as a task launch.
+  - `rerun: true` requires a `tier` and starts that role in the same to-do and workspace using its original task request. Omit `launcher`, `prompt`, `regenerate`, and `defer_on_missing_sources`. The manager uses the exact original plan task prompt or a complete opening message from its first linked session corroborated by the to-do's recorded words. If it cannot verify the original request, it returns `rerun_request_unavailable` before stopping an agent.
+  - Rerun preview and confirmation carry the original request in `summary` with `strategy: "rerun_original_request"`. Confirmation retains the old session in the to-do's history and saves the operation before stopping it. The new session starts with the original request and role instruction, with no predecessor transcript, compact handoff, or prior to-do decisions injected. An operation ID used for a continuation cannot also be used for a rerun.
 
 ### Command-backed parked waits
 

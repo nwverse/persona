@@ -30,6 +30,9 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 			!machineHandoffOwnsAgent(todo, source.MachineID, source.SessionID) {
 			return ownerTodoHandoffPlan{}, http.StatusConflict, "source_changed", i18n.Err("assistant-machine_handoff.agent_changed")
 		}
+		req.Launcher = pred.launcher()
+	}
+	if req.Rerun || req.expectedSource.SessionID != "" {
 		history, err := s.listTodoContextHandoffs(ctx, todo.ID)
 		if err != nil {
 			return ownerTodoHandoffPlan{}, http.StatusServiceUnavailable, "handoff_unavailable", err
@@ -37,7 +40,6 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 		if len(history) > 0 && (history[0].DeliveryStatus == handoffDeliveryPending || history[0].DeliveryStatus == handoffDeliveryUnknown) {
 			return ownerTodoHandoffPlan{}, http.StatusConflict, "prior_unconfirmed", i18n.Err("assistant-machine_handoff.prior_unconfirmed")
 		}
-		req.Launcher = pred.launcher()
 	}
 	targetMachine := cmp.Or(req.Machine, pred.agent.MachineID)
 	m, ok := s.machineByName(ctx, targetMachine)
@@ -71,7 +73,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 		return ownerTodoHandoffPlan{}, http.StatusBadRequest, "invalid_workspace", i18n.Err("rpc-errors.agent_assistant_workspace")
 	}
 
-	if req.expectedSource.SessionID != "" {
+	if req.Rerun || req.expectedSource.SessionID != "" {
 		ws, err := s.taskWorkspaceResolve(ctx, m.ID, targetCwd)
 		if err != nil || !ws.Available || !proto.NodeAbs(ws.Cwd) || assistantWorkspace(m, ws.Cwd) {
 			return ownerTodoHandoffPlan{}, http.StatusConflict, "workspace_unavailable", i18n.Err("assistant-machine_handoff.workspace")
@@ -157,6 +159,9 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	req.Model, req.Effort = strings.TrimSpace(req.Model), strings.TrimSpace(req.Effort)
 	req.Tier, req.Speed = strings.TrimSpace(req.Tier), strings.TrimSpace(req.Speed)
 	req.Prompt, req.Permission = strings.TrimSpace(req.Prompt), strings.TrimSpace(req.Permission)
+	if req.Rerun && (req.Tier == "" || req.Launcher != "" || req.Prompt != "" || req.Regenerate || req.DeferOnMissingSources) {
+		return nil, http.StatusBadRequest, "invalid_rerun", i18n.Err("assistant-machine_handoff.rerun_options")
+	}
 	if req.Launcher == "" && req.Tier == "" && req.expectedSource.SessionID == "" {
 		return nil, http.StatusBadRequest, "invalid_request", errors.New("launcher or tier is required")
 	}
@@ -174,7 +179,7 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 				return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
 			}
 			if existing != nil {
-				return existing, http.StatusOK, "", nil
+				return replayOwnerHandoff(*existing, req.Rerun)
 			}
 		}
 		if claimErr != nil {
@@ -190,9 +195,19 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		return nil, status, code, err
 	}
 	task := &plan.task
+	if req.Rerun {
+		original, err := s.todoRerunPrompt(ctx, todo)
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
+		}
+		if original == "" {
+			return nil, http.StatusConflict, "rerun_request_unavailable", i18n.Err("assistant-machine_handoff.rerun_request")
+		}
+		task.Prompt, task.freshRerun = original, true
+	}
 	if brief, ok := s.briefOfTodo(todoID); ok {
 		task.Brief = &brief
-	} else if !req.Preview && !req.DeferOnMissingSources {
+	} else if !req.Preview && !req.DeferOnMissingSources && !req.Rerun {
 		brief, err := s.ensureTaskBrief(ctx, todo)
 		if err != nil {
 			return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
@@ -215,7 +230,7 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		return nil, http.StatusServiceUnavailable, "handoff_persist_failed", err
 	}
 	if !created {
-		return &saved, http.StatusOK, "", nil
+		return replayOwnerHandoff(saved, req.Rerun)
 	}
 	task.HandoffID = saved.ID
 	todo, err = s.recheckContinuationSnapshot(ctx, task, saved)
@@ -234,6 +249,13 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		})
 	}
 	return s.finishOwnerHandoff(ctx, saved, s.launchOwnerContinuation(ctx, task, todo, stopped, plan.targetAgent))
+}
+
+func replayOwnerHandoff(saved TodoContextHandoff, rerun bool) (*TodoContextHandoff, int, string, error) {
+	if (saved.Strategy == handoffStrategyOriginalRerun) != rerun {
+		return nil, http.StatusConflict, "handoff_operation_conflict", i18n.Err("assistant-machine_handoff.handoff_action_changed")
+	}
+	return &saved, http.StatusOK, "", nil
 }
 
 type handoffLaunchResult struct {
@@ -325,7 +347,7 @@ func (s *Service) continuationSnapshot(ctx context.Context, todo Todo, pred todo
 		targetTier = cmp.Or(task.Resolved.Preset, targetTier)
 	}
 	targetContext := task.Context
-	if targetTier != "" {
+	if targetTier != "" && !task.freshRerun {
 		if catalog, err := s.models().ActiveTiers(ctx); err == nil && catalog != nil {
 			targetContext += "\n" + catalog.Tiers[targetTier].Prompt
 		}
@@ -334,6 +356,7 @@ func (s *Service) continuationSnapshot(ctx context.Context, todo Todo, pred todo
 		todo: todo, source: pred, brief: task.Brief, operationID: task.HandoffOperationID, supersedesID: supersedes,
 		targetMachine: task.Machine, targetLauncher: launcher, targetAgent: agent, targetCwd: taskRunDir(task),
 		targetModel: targetModel, targetTier: targetTier, prompt: task.Prompt, context: targetContext,
+		rerun: task.freshRerun,
 	})
 }
 

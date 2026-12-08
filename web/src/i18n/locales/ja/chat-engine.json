@@ -7,11 +7,16 @@
   "handoff_ranges": "省略した会話範囲",
   "handoff_range": "会話履歴 {from}–{to}",
   "handoff_range_more": "この範囲をさらに読み込む",
-  "handoff_choose_role": "別のロールで続ける",
+  "handoff_choose_role": "別のロールでタスクを再実行",
   "handoff_choose_engine": "エンジンを切り替える",
   "handoff_select_target": "引き継ぎ先を選択",
   "handoff_unavailable": "引き継ぎを読み込めません",
   "handoff_preview": "引き継ぎをプレビュー",
   "handoff_confirm": "作業を続ける",
-  "handoff_requested": "引き継ぎをリクエストしました"
+  "handoff_requested": "引き継ぎをリクエストしました",
+  "rerun_select_role": "ロールを選択",
+  "rerun_unavailable": "再実行できません",
+  "rerun_preview": "元の依頼をプレビュー",
+  "rerun_confirm": "再実行を確認",
+  "rerun_requested": "再実行をリクエストしました"
 }

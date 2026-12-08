@@ -21,6 +21,12 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
   const [done, setDone] = useState(false);
   if (readOnly) return null;
 
+  const rerun = choice === "tier";
+  const unavailable = t(rerun ? "chat-engine.rerun_unavailable" : "chat-engine.handoff_unavailable");
+  const requested = t(rerun ? "chat-engine.rerun_requested" : "chat-engine.handoff_requested");
+  const previewLabel = t(rerun ? "chat-engine.rerun_preview" : "chat-engine.handoff_preview");
+  const confirmLabel = t(rerun ? "chat-engine.rerun_confirm" : "chat-engine.handoff_confirm");
+
   const choose = async (next: Choice) => {
     setChoice(next);
     setTarget("");
@@ -57,14 +63,18 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
     try {
       const result = await api<{ handoff?: { summary?: string; delivery_status?: string } }>(`/todos/${enc(todo)}/handoff`, {
         method: "POST",
-        json: { operation_id: id, [choice]: target, ...(choice === "launcher" && machine && { machine }), ...(!preview && { preview: true }) },
+        json: {
+          operation_id: id, [choice]: target,
+          ...(rerun ? { rerun: true } : machine && { machine }),
+          ...(!preview && { preview: true }),
+        },
       });
       if (preview) {
         setDone(true);
-        toast(t("chat-engine.handoff_requested"));
+        toast(requested);
       } else {
         const summary = result.handoff?.summary;
-        if (!summary) throw new Error(t("chat-engine.handoff_unavailable"));
+        if (!summary) throw new Error(unavailable);
         setPreview(summary);
       }
     } catch (err) {
@@ -73,7 +83,7 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
       setBusy(false);
     }
   };
-  if (done) return <p role="status" className="mt-2 text-label text-ink-2">{t("chat-engine.handoff_requested")}</p>;
+  if (done) return <p role="status" className="mt-2 text-label text-ink-2">{requested}</p>;
   return (
     <div className="mt-3 flex flex-col gap-2" data-handoff-actions>
       <div className="flex flex-wrap gap-2">
@@ -82,7 +92,7 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
       </div>
       {choice && (
         <div className="flex flex-wrap items-center gap-2">
-          <select aria-label={t(choice === "tier" ? "chat-engine.handoff_choose_role" : "chat-engine.handoff_choose_engine")}
+          <select aria-label={t(rerun ? "chat-engine.rerun_select_role" : "chat-engine.handoff_choose_engine")}
             className="min-w-0 max-w-full rounded-control border border-line-strong bg-page p-2 text-sm text-ink"
             value={target} disabled={busy || choices.length === 0} onChange={(event) => {
               setTarget(event.target.value);
@@ -90,11 +100,11 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
               setOperation("");
               setError("");
             }}>
-            <option value="">{t(loadingChoices ? "chat-fulltext.loading" : choices.length ? "chat-engine.handoff_select_target" : "chat-engine.handoff_unavailable")}</option>
+            <option value="">{loadingChoices ? t("chat-fulltext.loading") : choices.length ? t(rerun ? "chat-engine.rerun_select_role" : "chat-engine.handoff_select_target") : unavailable}</option>
             {choices.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           </select>
           <Button size="sm" disabled={!target || busy} onClick={() => void submit()}>
-            {t(busy ? "chat-fulltext.loading" : preview ? "chat-engine.handoff_confirm" : "chat-engine.handoff_preview")}
+            {busy ? t("chat-fulltext.loading") : preview ? confirmLabel : previewLabel}
           </Button>
         </div>
       )}

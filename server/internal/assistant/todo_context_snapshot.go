@@ -35,6 +35,7 @@ type todoHandoffBuildInput struct {
 	context        string
 	operationID    string
 	supersedesID   string
+	rerun          bool
 }
 
 func handoffBriefRevision(brief *TaskBrief) string {
@@ -70,6 +71,11 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 		DeliveryStatus: handoffDeliveryPending,
 		CreatedAt:      now,
 		UpdatedAt:      now,
+	}
+	if in.rerun {
+		h.Strategy, h.Summary = handoffStrategyOriginalRerun, in.prompt
+		h.SourceRanges, h.MissingSources = []HandoffSourceRange{}, []HandoffGap{}
+		return h
 	}
 	data := prompts.TodoContextHandoff{
 		HandoffID: h.ID, OperationID: h.OperationID, TodoID: h.TodoID,

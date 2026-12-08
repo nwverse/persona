@@ -7,11 +7,16 @@
   "handoff_ranges": "省略的对话片段",
   "handoff_range": "对话片段 {from}–{to}",
   "handoff_range_more": "加载此片段的更多内容",
-  "handoff_choose_role": "换个角色继续",
+  "handoff_choose_role": "用其他角色重跑任务",
   "handoff_choose_engine": "换引擎接力",
   "handoff_select_target": "选择接力目标",
   "handoff_unavailable": "无法读取交接内容",
   "handoff_preview": "预览交接单",
   "handoff_confirm": "确认接力",
-  "handoff_requested": "已请求交接"
+  "handoff_requested": "已请求交接",
+  "rerun_select_role": "选择角色",
+  "rerun_unavailable": "暂时无法重跑",
+  "rerun_preview": "预览原始请求",
+  "rerun_confirm": "确认重跑",
+  "rerun_requested": "已请求重跑"
 }

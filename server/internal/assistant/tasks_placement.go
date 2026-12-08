@@ -653,10 +653,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		effectiveAgyMode = ""
 	}
-	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, t.Prompt)
-	prompt = withRoleInstruction(fit.Agent, prompt, tierPickRes)
+	taskPrompt, promptContinues := t.Prompt, t.Continues
+	var handoff *TodoContextHandoff
+	freshRerun := false
 	if t.HandoffID != "" {
-		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+		handoff, err = s.getTodoContextHandoff(ctx, t.HandoffID)
 		if err != nil {
 			return "", "", err
 		}
@@ -666,6 +667,17 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err := checkHandoffBrief(t, *handoff); err != nil {
 			return "", "", err
 		}
+		if !retry {
+			params["op_id"] = handoff.ID
+		}
+		freshRerun = handoff.Strategy == handoffStrategyOriginalRerun
+		if freshRerun {
+			taskPrompt, promptContinues = handoff.Summary, ""
+		}
+	}
+	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, taskPrompt)
+	prompt = withRoleInstruction(fit.Agent, prompt, tierPickRes)
+	if handoff != nil && !freshRerun {
 		handoffContext := strings.TrimSpace(handoff.Summary)
 		if handoff.Budget != nil {
 			handoffContext = strings.TrimSpace(prompts.RenderEngineHandoffMessage(prompts.EngineHandoffMessage{
@@ -676,9 +688,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			params["compact_handoff_id"] = handoff.ID
 		}
 		prompt = agentprompt.WithContext(fit.Agent, prompt, handoffContext)
-		if !retry {
-			params["op_id"] = handoff.ID
-		}
 	}
 	if t.usesPreparedWorkspace() && len(t.WorkspaceResolved.Repositories) > 0 {
 		rows, err := json.Marshal(t.WorkspaceResolved.Repositories)
@@ -697,8 +706,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if strings.TrimSpace(t.Context) != "" {
 		prompt += "\n\n" + t.Context
 	}
-	if t.Continues != "" && !slim {
-		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: t.Continues, Readonly: t.Readonly})
+	if promptContinues != "" && !slim {
+		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: promptContinues, Readonly: t.Readonly})
 	}
 	if t.Readonly {
 		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(answerLanguage(s.hello(ctx).Locale))
@@ -727,7 +736,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
 			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
-			Continues: t.Continues, Investigation: investigation, PlanFirst: t.planFirst,
+			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst,
 		}))
 	} else {
 		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
@@ -784,8 +793,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 	}
-	if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
-		background = strings.TrimSpace(background + "\n\n" + decisions)
+	if !freshRerun {
+		if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
+			background = strings.TrimSpace(background + "\n\n" + decisions)
+		}
 	}
 	// The memory entries the task needs (memory_handoff.go, scene 3): general ones its words bear on, sensitive ones
 	// only after the owner confirmed a plan whose words carry their categories. The brief notes which went only once
@@ -1346,6 +1357,9 @@ func readTaskNotice(item FeedItem) FeedItem {
 // restarted start read back), else the latest dispatch recorded for its to-do (a task_plan continuation, which shares
 // the to-do it continues). nil for a first start, or when the previous Agent did not run on a tier.
 func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
+	if t.freshRerun {
+		return nil
+	}
 	todo := cmp.Or(t.TodoID, t.ReuseTodo, t.Continues)
 	var prev *models.TaskDispatch
 	if t.Dispatch != nil {

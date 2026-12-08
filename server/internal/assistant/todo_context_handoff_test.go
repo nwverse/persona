@@ -229,6 +229,156 @@ func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
 	}
 }
 
+func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
+	store := &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
+	e, todo, _ := setupHandoffFixture(t, store, "claude", "claude", "default", proto.Session{
+		SessionID: "agent01", Status: proto.StatusIdle, State: proto.StateIdle,
+	})
+	allowRerunWorkspace(e)
+	const original = "Check the token refresh lock and add a regression for concurrent refresh."
+	plan := &TaskPlan{
+		ID: "plan_original", Conversation: todo.Origin, State: planStarted,
+		Tasks: []PlanTask{
+			{TodoID: "todo_other", Prompt: "Unrelated request in the same plan"},
+			{ReservedTodoID: todo.ID, Prompt: original}, // the current assignment already retired this TodoID
+		},
+	}
+	if err := e.s.savePlan(t.Context(), plan); err != nil {
+		t.Fatal(err)
+	}
+	e.s.todos.mu.Lock()
+	e.s.todos.todos[todo.ID].PlanID = plan.ID
+	e.s.todos.mu.Unlock()
+	role := todoHandoffHTTPReq(t, e.s, http.MethodPut, "/api/v1/model-roles/verify",
+		`{"revision":0,"launcher":"codex","prompt":"Run the focused tests before the full suite."}`, "")
+	if role.Code != http.StatusOK {
+		t.Fatalf("save role: %d %s", role.Code, role.Body)
+	}
+
+	path := "/api/v1/todos/" + todo.ID + "/handoff"
+	execute := func(body string) TodoContextHandoff {
+		t.Helper()
+		w := todoHandoffHTTPReq(t, e.s, http.MethodPost, path, body, "")
+		var got struct {
+			Handoff TodoContextHandoff `json:"handoff"`
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("rerun: %d %s", w.Code, w.Body)
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		h := got.Handoff
+		if h.Strategy != handoffStrategyOriginalRerun || h.Summary != original || h.TargetTier != "verify" || h.TargetLauncher != "codex" ||
+			h.Budget != nil || len(h.SourceRanges) != 0 || h.DiffRef != nil {
+			t.Fatalf("rerun artifact: %+v", h)
+		}
+		return h
+	}
+	request := `{"operation_id":"rerun-1","tier":"verify","rerun":true}`
+	execute(`{"operation_id":"rerun-1","tier":"verify","rerun":true,"preview":true}`)
+	if records, err := e.s.listTodoContextHandoffs(t.Context(), todo.ID); err != nil || len(records) != 0 {
+		t.Fatalf("preview wrote a record: %+v %v", records, err)
+	}
+	e.f.mu.Lock()
+	previewStarts, previewStops := len(e.f.starts), len(e.f.stopped)
+	e.f.mu.Unlock()
+	if previewStarts != 0 || previewStops != 0 {
+		t.Fatalf("preview started %d and stopped %d sessions", previewStarts, previewStops)
+	}
+
+	saved := execute(request)
+	if saved.DeliveryStatus != handoffDeliveryAccepted || execute(request).ID != saved.ID {
+		t.Fatalf("operation did not keep its accepted result: %+v", saved)
+	}
+	conflict := todoHandoffHTTPReq(t, e.s, http.MethodPost, path, `{"operation_id":"rerun-1","tier":"verify"}`, "")
+	if conflict.Code != http.StatusConflict || !strings.Contains(conflict.Body.String(), "handoff_operation_conflict") {
+		t.Fatalf("continuation reused rerun ID: %d %s", conflict.Code, conflict.Body)
+	}
+
+	e.f.mu.Lock()
+	starts := append([]map[string]any(nil), e.f.starts...)
+	e.f.mu.Unlock()
+	if len(starts) != 1 {
+		t.Fatalf("rerun started %d sessions", len(starts))
+	}
+	got := starts[0]
+	prompt, _ := got["prompt"].(string)
+	if strings.Count(prompt, original) != 1 || !strings.Contains(prompt, "Run the focused tests before the full suite.") ||
+		strings.Contains(prompt, "Identified the race in refreshLocked") || strings.Contains(prompt, `kind="engine-switch"`) ||
+		got["compact_handoff_id"] != nil || got["op_id"] != saved.ID || got["cwd"] != "/code/app" || got["permission_mode"] != "default" {
+		t.Fatalf("rerun received the wrong prompt or launch settings: %+v", got)
+	}
+	current := todoNow(e.s, todo.ID)
+	if todoCount(e.s) != 1 || len(current.Agents) != 2 || current.Agents[0].ReleasedAt == nil || current.Agents[1].SessionID != saved.TargetSession {
+		t.Fatalf("rerun did not retain task history: %+v", current.Agents)
+	}
+}
+
+func TestTodoContextHandoffRerunRequiresVerifiableOriginal(t *testing.T) {
+	e, todo, _ := setupHandoffFixture(t, nil, "claude", "claude", "default", proto.Session{
+		SessionID: "agent01", Status: proto.StatusIdle, State: proto.StateIdle,
+	})
+	allowRerunWorkspace(e)
+	for _, body := range []string{
+		`{"rerun":true,"launcher":"codex"}`,
+		`{"rerun":true,"tier":"daily","launcher":"codex"}`,
+		`{"rerun":true,"tier":"daily","prompt":"a new request"}`,
+		`{"rerun":true,"tier":"daily","defer_on_missing_sources":true}`,
+		`{"rerun":true,"tier":"daily","regenerate":true}`,
+	} {
+		w := todoHandoffHTTPReq(t, e.s, http.MethodPost, "/api/v1/todos/"+todo.ID+"/handoff", body, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("accepted conflicting options %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		seq, size int
+		want      int
+	}{
+		{name: "later message", seq: 4, want: http.StatusConflict},
+		{name: "truncated opening", seq: 1, size: 100, want: http.StatusConflict},
+		{name: "exact opening", seq: 1, want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.f.mu.Lock()
+			e.f.nodes[DeviceSessionItems] = func(_ string, _ json.RawMessage) (any, error) {
+				return map[string]any{"items": []proto.Item{{Seq: tc.seq, FullSize: tc.size, Role: "user", Kind: proto.KindText, Text: todo.Notes}}}, nil
+			}
+			e.f.mu.Unlock()
+			path := "/api/v1/todos/" + todo.ID + "/handoff"
+			w := todoHandoffHTTPReq(t, e.s, http.MethodPost, path, `{"rerun":true,"tier":"daily","preview":true}`, "")
+			if w.Code != tc.want {
+				t.Fatalf("preview: %d %s", w.Code, w.Body)
+			}
+			if tc.want == http.StatusConflict {
+				w = todoHandoffHTTPReq(t, e.s, http.MethodPost, path, `{"rerun":true,"tier":"daily"}`, "")
+				if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "rerun_request_unavailable") {
+					t.Fatalf("rerun with unverifiable request = %d %s", w.Code, w.Body)
+				}
+			}
+			if records, err := e.s.listTodoContextHandoffs(t.Context(), todo.ID); err != nil || len(records) != 0 {
+				t.Fatalf("unconfirmed rerun wrote a record: %+v %v", records, err)
+			}
+			e.f.mu.Lock()
+			starts, stops := len(e.f.starts), len(e.f.stopped)
+			e.f.mu.Unlock()
+			if starts != 0 || stops != 0 {
+				t.Fatalf("unconfirmed rerun started %d and stopped %d sessions", starts, stops)
+			}
+		})
+	}
+}
+
+func allowRerunWorkspace(e *threadEnv) {
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	e.f.nodes["workspace.resolve"] = func(_ string, _ json.RawMessage) (any, error) {
+		return proto.Workspace{Available: true, Cwd: "/code/app"}, nil
+	}
+}
+
 // Acceptance Criterion A2 (part 1):
 // With 503, expired login, or exhausted quota fixtures, the owner can select an eligible target
 // without requiring a response from the old model. Also verifies preview and regeneration superseding.

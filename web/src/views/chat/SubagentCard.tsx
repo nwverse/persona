@@ -6,7 +6,7 @@
 // remembered per card: what it was asked, what it reported (a long report folds), its last tool and its output file.
 // A background subagent's call returns at once with a launch receipt, which is not its result: the card runs until its
 // report comes back as a notice.
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { bytes } from "../../lib/format";
 import { agentSummary, isLaunchReceipt, modelChipLabel, subagentCardKey, subagentEnded, subagentFor, subagentTitle, type TaskIndex } from "../../lib/tasks";
@@ -18,6 +18,7 @@ import { collaborationHandle, tsMs, workDuration, type AgentStatus, type ToolSte
 import { agentName } from "../../lib/agent-kind";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { useClamped } from "../../ui/use-clamped";
 import { useChatContext } from "./chat-context";
@@ -196,6 +197,7 @@ function SubagentCardView({
   loadFullText,
 }: SubagentCardViewProps) {
   const { use, result } = step;
+  const traceId = useId();
   // The read-only archive has no panel to open a subagent's writer chat in: its "View full" stays hidden there.
   const readOnly = useReadOnlyFile();
   const call = use.tool_use_id ?? use.id;
@@ -270,11 +272,11 @@ function SubagentCardView({
           )}
           {open && receipt?.todo_id && !running && !readOnly && <HandoffActions todo={receipt.todo_id} machine={receipt.machine_id || mid} />}
           {open && role !== undefined && (
-            <details className="mt-2 text-label text-ink-3">
-              <summary className="cursor-pointer">{t("chat-lines.collaboration_trace")}</summary>
+            <DisclosureSection header={t("chat-lines.collaboration_trace")} bodyId={traceId}
+              className="mt-2 text-label text-ink-3" headerClassName="flex w-full min-w-0 items-center gap-2 [@media(pointer:coarse)]:min-h-11">
               <SubagentArguments input={inp} />
               {receipt && <pre className="m-0 whitespace-pre-wrap break-words">{JSON.stringify(receipt, null, 2)}</pre>}
-            </details>
+            </DisclosureSection>
           )}
         </div>
       </Collapse>

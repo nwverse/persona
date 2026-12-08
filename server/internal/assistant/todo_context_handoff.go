@@ -16,6 +16,7 @@ import (
 // A handoff keeps the exact context a continuation carries and the outcome of its launch.
 const (
 	handoffStrategyFreshFull        = "fresh_full_summary"
+	handoffStrategyOriginalRerun    = "rerun_original_request"
 	handoffGeneratorDeterministicV2 = "deterministic_v2"
 
 	handoffDeliveryPending  = "pending"
@@ -293,6 +294,7 @@ type todoHandoffPostRequest struct {
 	Prompt                string `json:"prompt,omitempty"`
 	Permission            string `json:"permission,omitempty"`
 	Preview               bool   `json:"preview,omitempty"`
+	Rerun                 bool   `json:"rerun,omitempty"`
 	Regenerate            bool   `json:"regenerate,omitempty"`
 	DeferOnMissingSources bool   `json:"defer_on_missing_sources,omitempty"`
 
@@ -325,8 +327,7 @@ func (s *Service) todoHandoffRoutes() {
 		apierr.WriteJSON(w, map[string]any{"handoffs": list})
 	})
 
-	// POST /api/v1/todos/{id}/handoff: owner-approved continuation of a to-do onto another provider or
-	// launcher without requiring a response from the previous model.
+	// POST /api/v1/todos/{id}/handoff: owner-approved continuation or fresh role rerun without a predecessor reply.
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/handoff", assistantwire.RouteTaskHandoff, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("full credentials required to hand off a to-do"))
