@@ -1400,7 +1400,11 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 			}
 			if app.Start.Main {
 				s.main.mu.Lock()
-				_, _ = s.updateSettings(cctx, func(v *Settings) error { *v = s.effective(cctx, *v); v.Main, v.MainMachineID = sess.SessionID, sess.MachineID; return nil })
+				_, _ = s.updateSettings(cctx, func(v *Settings) error {
+					*v = s.effective(cctx, *v)
+					v.Main, v.MainMachineID = sess.SessionID, sess.MachineID
+					return nil
+				})
 				s.main.mu.Unlock()
 				s.settingsChanged(cctx)
 			} else if app.ReportTasks {
@@ -1465,19 +1469,11 @@ func (s *Service) startRoutes() {
 			apierr.WriteCode(w, http.StatusForbidden, "permission_denied", i18n.Err("apierr-apierr.health_start_forbidden"))
 			return
 		}
-		if in.Model = strings.TrimSpace(in.Model); models.CheckModelID(in.Model) != nil {
-			apierr.Write(w, http.StatusBadRequest, models.CheckModelID(in.Model))
-			return
-		}
-		if err := startops.ValidateStartFlags(in.Space, in.Main, in.Guest != nil, in.Orchestrator); err != nil {
+		in.Model = strings.TrimSpace(in.Model)
+		if err := startops.ValidateStart(in.Model, in.Space, in.MachineID, in.Main, in.Guest != nil, in.Orchestrator,
+			models.CheckModelID, func(id string) bool { _, ok := s.device(ctx, id); return ok }); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
-		}
-		if in.MachineID != "" {
-			if _, ok := s.device(ctx, in.MachineID); !ok {
-				apierr.Write(w, http.StatusBadRequest, fmt.Errorf("no machine %q", in.MachineID))
-				return
-			}
 		}
 		if err := s.checkGuest(ctx, in.Guest); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)

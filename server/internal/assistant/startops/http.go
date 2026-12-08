@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -108,13 +109,22 @@ func Digest(payload any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// ValidateStartFlags checks the stateless combinations on POST /api/v1/assistant/conversations.
-func ValidateStartFlags(space string, main, hasGuest bool, orch *proto.OrchestratorConfig) error {
+// ValidateStart checks the request validation rules on POST /api/v1/assistant/conversations.
+func ValidateStart(model, space, machineID string, main, hasGuest bool, orch *proto.OrchestratorConfig,
+	checkModel func(string) error, hasDevice func(string) bool) error {
+	if checkModel != nil {
+		if err := checkModel(model); err != nil {
+			return err
+		}
+	}
 	if err := orch.Validate(); err != nil {
 		return err
 	}
 	if space != "" && main {
 		return errors.New("a space has no main conversation")
+	}
+	if machineID != "" && hasDevice != nil && !hasDevice(machineID) {
+		return errors.New("no machine " + strconv.Quote(machineID))
 	}
 	if hasGuest && (main || space != "") {
 		return errors.New("a guest conversation is neither the main one nor in a space")
