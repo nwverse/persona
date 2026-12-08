@@ -1555,3 +1555,13 @@ not stopped it. A strict JSON Schema sent with the call (`ai.Request.Schema`: Re
   (`decision`) and test that it does; "the reason before the decision" cannot be had by ordering a schema either.
 - Keep checking what a schema cannot say (a join to a line that opens nothing, a title's length), and measure the
   change with the same-window replay, not with tests alone: a schema only shows its effect on the model's real answers.
+- What it bought, measured (one fixed window, 163 labelled lines, the arms run one after another the same evening):
+  "answer did not hold" went to 0 in every run with the schema (prompt v6 alone: 5 to 41 lines a run, more the worse
+  the gateway's day, and nearly all of them labelled attach lines the schema run then got right). Accuracy on the
+  lines that did hold did not move beyond noise: two runs of the same v6 build differed by 11 points (83.7% of lines
+  the same kind), more than v6 against the schema (83.5%). So a single replay per arm cannot show a few points either
+  way, and a per-line sign test overstates one run pair: lines of one matter flip together.
+- Three prompt rules written against the largest miss (a line attached to a task it only shares a subject with)
+  shrank that miss and "wrong task", but moved 23% of the lines and sent 17 more lines that belong on a task to "not a
+  task" (by kind 11 points under v6). They were dropped; a rule aimed at one error class needs the whole confusion
+  table, not that class alone.
