@@ -1,4 +1,4 @@
-package assistant
+package titletag
 
 import (
 	"strings"
@@ -6,7 +6,7 @@ import (
 )
 
 // UX review G16: the user's own leading bracket prefix (e.g. "[体验测试]") must survive the automatic title.
-func TestTitleLeadingTag(t *testing.T) {
+func TestLeadingTag(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string
@@ -26,21 +26,21 @@ func TestTitleLeadingTag(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := titleLeadingTag(tc.in); got != tc.want {
-				t.Fatalf("titleLeadingTag(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := LeadingTag(tc.in); got != tc.want {
+				t.Fatalf("LeadingTag(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestWithTitleTag(t *testing.T) {
-	if got := withTitleTag("1209 | 探索 | Markdown 渲染测试", "[体验测试]"); got != "1209 | 探索 | [体验测试] Markdown 渲染测试" {
+func TestWithTag(t *testing.T) {
+	if got := WithTag("1209 | 探索 | Markdown 渲染测试", "[体验测试]"); got != "1209 | 探索 | [体验测试] Markdown 渲染测试" {
 		t.Fatalf("got %q", got)
 	}
-	if got := withTitleTag("1102 | 修复 | 搜索框重叠", ""); got != "1102 | 修复 | 搜索框重叠" {
+	if got := WithTag("1102 | 修复 | 搜索框重叠", ""); got != "1102 | 修复 | 搜索框重叠" {
 		t.Fatalf("empty tag changed title: %q", got)
 	}
-	if got := withTitleTag("plain title", "[标签]"); got != "[标签] plain title" {
+	if got := WithTag("plain title", "[标签]"); got != "[标签] plain title" {
 		t.Fatalf("title without separators: %q", got)
 	}
 }

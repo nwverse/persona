@@ -1,48 +1,10 @@
-package assistant
+package titlelang
 
 import "testing"
 
-// UX review G16: an English kebab slug must not be accepted as an Agent title for a Chinese request.
-func TestIsSlugAgentTitle(t *testing.T) {
-	slugs := []string{
-		"list-persona-hub-files",
-		"list_persona_hub_files",
-		"fix-image-export-now",
-		"a-b-c",
-	}
-	for _, in := range slugs {
-		if !isSlugAgentTitle(in) {
-			t.Errorf("isSlugAgentTitle(%q) = false, want true", in)
-		}
-	}
-	readable := []string{
-		"List persona hub files",
-		"整理 Persona 测试目录文件",
-		"修复导出图片的问题",
-		"Fix image export",
-		"fix-bug", // two segments: a terse phrase, not the observed slug shape
-		"",
-	}
-	for _, in := range readable {
-		if isSlugAgentTitle(in) {
-			t.Errorf("isSlugAgentTitle(%q) = true, want false", in)
-		}
-	}
-}
-
-func TestValidAgentNameRejectsSlug(t *testing.T) {
-	if ValidAgentName("list-persona-hub-files") {
-		t.Fatal("kebab slug must not be a valid agent name")
-	}
-	if !ValidAgentName("整理测试目录文件") {
-		t.Fatal("a readable Chinese title must be valid")
-	}
-	if !ValidAgentName("List persona hub files") {
-		t.Fatal("a readable English title must be valid")
-	}
-}
-
-func TestAgentTitleLanguageHint(t *testing.T) {
+// UX review G16 / review rounds 1-3: the deterministic language hint must classify the observed
+// Japanese/Chinese/English and quoted-mixed cases without guessing on other scripts.
+func TestHint(t *testing.T) {
 	cases := []struct {
 		first string
 		want  string
@@ -75,21 +37,21 @@ func TestAgentTitleLanguageHint(t *testing.T) {
 		{"~/---...", ""}, // symbols and punctuation only
 	}
 	for _, tc := range cases {
-		if got := agentTitleLanguageHint(tc.first); got != tc.want {
-			t.Errorf("agentTitleLanguageHint(%q) = %q, want %q", tc.first, got, tc.want)
+		if got := Hint(tc.first); got != tc.want {
+			t.Errorf("Hint(%q) = %q, want %q", tc.first, got, tc.want)
 		}
 	}
 }
 
-func TestAgentNamingLanguageSourcePrefersRecentUserLine(t *testing.T) {
+func TestSourcePrefersRecentUserLine(t *testing.T) {
 	// Ambiguous opening (Russian) with a clear recent Chinese subject uses the recent user line.
 	first := "Сделай задачу"
 	recent := "user: 帮我整理季度报告\nassistant: 好的"
-	if got := agentTitleLanguageHint(agentNamingLanguageSource(first, recent)); got != "Chinese" {
+	if got := Hint(Source(first, recent)); got != "Chinese" {
 		t.Fatalf("recent user line should clarify the language, got %q", got)
 	}
 	// A high-confidence opening is kept even when recent dialogue is present.
-	if got := agentNamingLanguageSource("議事録を作成して共有する", "user: 別の話\nassistant: ok"); got != "議事録を作成して共有する" {
+	if got := Source("議事録を作成して共有する", "user: 別の話\nassistant: ok"); got != "議事録を作成して共有する" {
 		t.Fatalf("high-confidence first message should win, got %q", got)
 	}
 }

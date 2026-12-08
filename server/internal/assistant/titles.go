@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/titleguard"
+	"github.com/nwverse/persona/server/internal/assistant/titletag"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -838,43 +839,10 @@ func cutRunes(s string, n int) string {
 	return s
 }
 
-// titleLeadingTagRe matches a bracket label the owner wrote at the very start of the first message, allowing leading
-// whitespace and stripped tag blocks (the title input already has context blocks replaced by spaces).
-var titleLeadingTagRe = lazyre.New(`^\s*(?:<[^>]+>\s*)*([\[【][^\]】\r\n]{1,20}[\]】])`)
+// titleLeadingTag is the root call site for extracting the owner's leading bracket prefix; the pure
+// rule lives in the titletag component (assistant root shrink ratchet, #7891 direction).
+func titleLeadingTag(firstUser string) string { return titletag.LeadingTag(firstUser) }
 
-// titleTagPlaceholders are bracket tokens that stand for an attached image/file rather than a user label.
-var titleTagPlaceholders = map[string]bool{
-	"图片": true, "照片": true, "图像": true, "截图": true, "附件": true, "文件": true,
-	"视频": true, "语音": true, "音频": true, "消息": true, "贴图": true,
-	"image": true, "photo": true, "screenshot": true, "attachment": true, "file": true,
-	"video": true, "audio": true, "voice": true, "message": true, "img": true,
-}
-
-// titleLeadingTag returns the user's leading bracket prefix as written (e.g. "[体验测试]"), or "" when there is none
-// or it is a media placeholder / too long to be a label (UX review G16: the auto title dropped "[体验测试]").
-func titleLeadingTag(firstUser string) string {
-	m := titleLeadingTagRe.FindStringSubmatch(firstUser)
-	if m == nil {
-		return ""
-	}
-	tag := strings.TrimSpace(m[1])
-	inner := strings.Trim(strings.TrimSpace(tag), "[]【】")
-	if inner == "" || utf8.RuneCountInString(inner) > 16 {
-		return ""
-	}
-	if titleTagPlaceholders[strings.ToLower(strings.TrimSpace(inner))] {
-		return ""
-	}
-	return tag
-}
-
-// withTitleTag places the owner's bracket tag immediately before the topic of a "MMDD | kind | topic" title.
-func withTitleTag(title, tag string) string {
-	if tag == "" {
-		return title
-	}
-	if i := strings.LastIndex(title, " | "); i >= 0 {
-		return title[:i+3] + tag + " " + title[i+3:]
-	}
-	return tag + " " + title
-}
+// withTitleTag is the root call site for placing the tag before the topic of a "MMDD | kind | topic"
+// title; the pure rule lives in titletag.
+func withTitleTag(title, tag string) string { return titletag.WithTag(title, tag) }
