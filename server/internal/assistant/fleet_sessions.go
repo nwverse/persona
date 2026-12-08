@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -619,9 +620,14 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	}
 	s.fleet.mu.Lock()
 	counts := map[string]int{}
+	waiting := map[string]bool{}
 	asking := map[string]proto.Interaction{} // a session's card: its own before the manager's
 	for _, p := range s.fleet.interactions {
 		if p.ix.MachineID != machine || machine == mainMachine && p.ix.SessionID == mainSession && !directUserInteraction(p.ix) {
+			continue
+		}
+		if !p.displayInteraction().NeedsAnswer() {
+			waiting[p.ix.SessionID] = true
 			continue
 		}
 		counts[p.ix.SessionID]++
@@ -686,7 +692,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].Channels = ch // where its messages came from (docs/extensions/channels.md "Source markers")
 		}
 		if list[i].Assistant {
-			list[i].Archived, list[i].Tags = v.Archived, rowTagsOf(v.Tags)
+			list[i].Archived, list[i].Tags = v.Archived, convtags.RowTags(v.Tags)
 			list[i].Origin, list[i].OriginRef, list[i].OpenedBy = v.Origin, v.OriginRef, v.OpenedBy // origins.go
 			if v.Origin == OriginSubagent {
 				list[i].IsSubagent, list[i].Origin = true, ""
@@ -719,6 +725,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].StartError = startfailure.Text(lang, cmp.Or(m.Name, machine), list[i])
 		}
 		list[i].State, list[i].BackgroundWorking = stateWithBackground(agentState(list[i], list[i].SeenAt), list[i])
+		if waiting[list[i].SessionID] && list[i].PendingInteractions == 0 && list[i].State == proto.StateNeedsYou {
+			list[i].State = proto.StateWorking
+		}
 		list[i].State = logicalDeliveryState(list[i]) // never idle while its input has not gone in (logical_undelivered.go)
 		list[i].BackgroundWaiting = backgroundWaiting(list[i])
 		if !list[i].BackgroundWorking && !stalledAfterTurn(list[i]) || backgroundIsWork(list[i]) {

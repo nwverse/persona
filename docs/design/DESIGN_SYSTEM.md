@@ -303,7 +303,7 @@ Android has a device setting, Settings › Appearance › Layout density (#5564)
 | `page` | 55 | page pushed aside as a card | none | 55 |
 | `appIcon(side)` | side x 0.2237 | home-screen squircle | mark 8/12 | n/a |
 
-Outside the scale: composer 32 (`Shell.composerRadius`, `apple/Shared/Design/Theme.swift:852`), sidebar rows 6-10, watch card 16, chart 4. Styles differ in color and surface, not in corners (only preview tiles vary). Android varies shapes per style (DS-13). The docs list five radii; the code has seven plus `appIcon` (DS-03).
+Outside the scale: composer 32 (`Shell.composerRadius`, `apple/Shared/Design/Theme.swift:852`), sidebar rows 6-10, watch card 16, chart 4. Styles differ in color and surface, not in corners (only preview tiles vary). Android varies shapes per style (DS-13). The docs list five radii; the code has seven plus `appIcon` (DS-03). On the web the sidebar's two corners are tokens of their own, for the sidebar only: `rounded-row` (`--radius-row`, 7 px) for a row and its highlight, and `rounded-row-group` (`--radius-row-group`, 11 px) for the fill a group of rows sits on (the row's 7 px plus the fill's 4 px padding).
 
 ### 2.5 Sizes
 
@@ -1472,8 +1472,8 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 ### 3.5 Navigation
 
 - Shell (compact width): Assistant and Agents as pages on a strip, a drawer sidebar, no tab bar. Top bar: persona button, `ShellSwitch`, circle button (`apple/Persona/DesignSystem/ShellComponents.swift:24,739,775`). Both destinations of the switch across the top look tappable at rest (#13450): the chosen one sits on the pill, and each other one is outlined, a hairline capsule where it is (`Size.hairline`: Liquid Glass in `Theme.cardStroke`, as the app's other glass capsules are edged; BeautifulUI in `lineStrong`, lighter than the chosen capsule's ring), faded by how far the pill is from it, so the pill takes it in as it glides with the strip. While tapping the chosen one again opens its menu, its name is followed by the pull-down mark (`Theme.Icon.pullDown`, small, in the name's quieter color, not read by VoiceOver: the menu says what it is), and the name gives way to the mark within the segment's 72 pt; a segment with no menu has no mark, and the bar that stands in while the strip slides marks what the page's bar marks at rest. A finger on a segment fills it with `Theme.Fill.pressed`. Each segment is hit the capsule's whole height, 44 pt at the default text size: the capsule's padding above and below is inside the segment's button or menu, and the capsule is drawn as before; the Agents count hangs off the corner of that hit frame, clear of the mark. iPhone Duo's tab bar keeps its own look. Re-tapping Assistant opens its menu. Explicitly selecting Agents opens its list, clearing any retained detail navigation; re-tapping Agents from a detail returns to the list. Re-tapping Agents while already at the list opens the existing list-options menu. A card, notification or session link remains a targeted open and goes directly to that Agent, not through the list. This list-first rule serves people moving between their everyday Assistant conversation and Agent work, without a setting or a new visual style.
-- **Phone tab bar (iOS, #24480, `ShellTabBar`)**: the iPhone's places along the foot — Agents, Assistant, the pages
-  pinned there (at most two) and More, in that order (the owner, 2026-12-06). Symbols only, flat, with no capsule and
+- **Phone tab bar (iOS, #24480, `ShellTabBar`)**: the iPhone's places along the foot — Assistant, Agents, the pages
+  pinned there (at most two) and More, in that order (the owner, 2026-12-08, #25980; Agents came first from 12-06). Symbols only, flat, with no capsule and
   no box round the chosen one (the owner, 2026-12-06): the chosen place is `Color.primary` and the others
   `Color.secondary`, and chosen Assistant shows the persona's still face as the iPhone Duo's bar does. Counts sit at a
   symbol's corner (`TabBarCount`), and More carries a dot while a page under it waits on the owner. The page fades out
@@ -4361,6 +4361,36 @@ conversation nor changes supervision. The lifted row and the drop line add no co
 All chats keeps its automatic row of one chip per tag in use until the user chooses **Customize tag filters…** in the existing display-options menu. Editing happens above the same list, not in a detached settings page: an exact-tag field and **Add filter**, a small × beside each chosen chip, **Reset to all in-use tags**, and **Done**. Chips still filter the list by exact tag while editing. Removing the selected chip also clears that filter rather than leaving an invisible selection; Reset restores the automatic chips. A deliberately empty custom row says **No tag filters** instead of silently refilling itself. Saves are optimistic and a refusal restores the previous entries and reports the error. The hub stores the exact entries and their order for every client; null means automatic and an empty array remains a real choice.
 
 The filter bar is a controlled component: its caller owns the entries, order, selection and editing state, and the bar owns only its draft and pending action. It can therefore move into another pane without moving conversation-list state with it. Default chips have no persistent editing controls, a fresh install with no tags has no empty row, and no sidebar structure, navigation pattern, token or dialog is added.
+
+## Conversation groups in the sidebar (web, #25940)
+
+Who it serves: anyone who keeps several Persona chats about the same thing and wants them together in the sidebar. The
+groups work like a browser's tab groups (the owner, 2026-12-08: no tag button on the rows; right-click a chat to make a
+group, drag chats in, or move them from the menu). A group **is a tag**: a chat is in "planning" exactly when it carries
+the tag "planning". A chat is in one group at a time, which the hub keeps on every tag write (`docs/assistant/assistant.md`,
+"Conversation tags"): moving it replaces its group tag and keeps its other tags. The list, its order and its colors are the hub's
+`conversation_groups`, separate from All chats' filter entries (#12018), which stand in until it is set.
+
+- **A group** is a capsule (`rounded-full`, the group's `--hue-*` at 18 % over the sidebar, `text-label` semibold in
+  `--ink`) that folds the group, followed by its count and, folded, the same state tally as the other groups. Its chats
+  sit a level in with a 2 px bar of its color on their left; the rows are Recent's rows. An empty group stays, saying
+  "Drag chats here". The colors are eight of the existing `--hue-*` (gray, blue, green, amber, orange, pink, purple,
+  teal); red is left for errors, and white text on a solid color would be under 4.5:1 for seven of them.
+- **On a group**: ✎ at the end of its row on hover (always on a touch screen) edits its name and color in place; a right
+  click (a long press) opens Edit group…, Move up, Move down and Ungroup. Ungroup removes only the group: its chats keep
+  the tag and go back to Recent, and the toast's Undo puts it back. A capsule is dragged to reorder the groups, with the
+  pinned directions' 2 px accent drop line.
+- **On a chat** (Recent's or a group's; not the main chat, a pinned direction or the built-in supervisor): its menu starts
+  with **New group…**, **Move to group ›** (each group with its color dot, the current one checked, New group… last) and
+  **Remove from group** while it is in one. A held chat (300 ms, as in "Arranging conversations in place") lands in a
+  group when dropped on its capsule (a 2 px accent ring) or among its rows, and leaves its group when dropped on Recent.
+- **New group / Edit group** is a small card beside what opened it, a bottom sheet on a phone: a name field (the search
+  field's look), the eight colors as a radio group, and for a new group the in-use tags that are not groups yet as one-click
+  names; a name ungrouped chats already carry says they join too (one already in a group stays there). Enter creates; a color applies at once; a rename reaches
+  every chat carrying the old name. The row hover card closes while it is open.
+- Every change shows at once and is put back with a toast when the hub refuses it. Without groups the sidebar is as before
+  apart from the menu items; a hub without groups draws its filter entries as groups without editing them. No token,
+  color or component is added; the tag icon and "Pinned tag groups" panel of #20349 are gone.
 
 ## Values a form fills in by itself (#4975)
 
