@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +11,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
 
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -116,7 +114,7 @@ func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instanc
 		}
 		return ""
 	}
-	if !e.n.workspaceSourceAllowed(r.Input) {
+	if !e.n.repositorySourceAllowed(r.Input.SourceSnapshot.Identity, r.Input.SourceSnapshot.CloneURL) {
 		return "source_invalid"
 	}
 	transport := r.Input.SourceSnapshot.CloneURL
@@ -219,7 +217,7 @@ func (e *workspaceExecutor) sourceFromMirror(ctx context.Context, r *taskworkspa
 		return false, ""
 	}
 	// Guard against reusing a mirror that belongs to a different repository identity.
-	if _, _, metaPath, _, _, err := e.n.repoMirrorPaths(r.RepoID); err == nil {
+	if _, _, metaPath, _, err := e.n.repoMirrorPaths(r.RepoID); err == nil {
 		if existingMeta, ok := readRepoMirrorMeta(metaPath); ok && existingMeta.Identity != (repository.Identity{}) && existingMeta.Identity != r.Input.SourceSnapshot.Identity {
 			return false, ""
 		}
@@ -885,44 +883,4 @@ func (e *workspaceExecutor) cleanup(ctx context.Context, req taskworkspace.Reque
 
 func canDeleteTaskBranch(r *taskworkspace.Instance) bool {
 	return !r.BranchDeleted && (r.Input.Local == nil || !r.Input.Local.ExistingBranch)
-}
-
-func (n *Node) workspaceSourceAllowed(input repository.PreparationRepository) bool {
-	transport := input.SourceSnapshot.CloneURL
-	if transport == "" || len(transport) > 4096 || strings.ContainsFunc(transport, unicode.IsControl) {
-		return false
-	}
-	source := input.SourceSnapshot.Identity
-	if repository.IsExtensionProvider(source.Provider) {
-		// The Manager resolved the provider before freezing this source. Recheck its shape locally; preparation
-		// does not need the provider to remain installed and never calls it.
-		u, err := url.Parse(source.InstanceURL)
-		if err != nil || u.Hostname() == "" {
-			return false
-		}
-		checked, err := repository.CheckParseAnswer(repository.ProviderInfo{ID: source.Provider, Hosts: []string{u.Hostname()}},
-			repository.ParseAnswer{InstanceURL: source.InstanceURL, Path: source.Path, CanonicalURL: source.CanonicalURL})
-		if err != nil || checked.Identity != source {
-			return false
-		}
-	} else {
-		identity, err := repository.Parse(source.CanonicalURL, source.Provider)
-		if err != nil || identity != source {
-			return false
-		}
-	}
-	local := transport
-	if strings.HasPrefix(transport, "file://") {
-		u, err := url.Parse(transport)
-		if err != nil || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return false
-		}
-		local = u.Path
-	}
-	if filepath.IsAbs(local) {
-		local = n.resolveHomeAlias(local)
-		return n.offLimits(local) == nil && workspaceNoLinks(local) == nil
-	}
-	_, err := repository.CloneTransport(transport, input.SourceSnapshot.Identity)
-	return err == nil
 }

@@ -433,7 +433,7 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 			continue
 		}
 		remoteRepos++
-		if !n.workspaceSourceAllowed(source) {
+		if !n.repositorySourceAllowed(source.SourceSnapshot.Identity, source.SourceSnapshot.CloneURL) {
 			return taskworkspace.Record{Error: taskworkspace.Failure("source_invalid", "validation", req.OperationID, source.RepoID, "")}, nil
 		}
 	}
