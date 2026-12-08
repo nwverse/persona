@@ -1052,7 +1052,7 @@ func visualMetricsBulletMarkdown(l i18n.Lang, rows []visualMetricRow) string {
 }
 
 // visualScreenshotElements renders the labeled screenshots and their fail-open text fallbacks.
-func visualScreenshotElements(l i18n.Lang, ve *visualEvidence) []map[string]any {
+func visualScreenshotElements(l i18n.Lang, ve *visualEvidence, withHeading bool) []map[string]any {
 	if ve == nil || len(ve.Screenshots) == 0 {
 		return nil
 	}
@@ -1061,7 +1061,7 @@ func visualScreenshotElements(l i18n.Lang, ve *visualEvidence) []map[string]any 
 	var pendingLines []string
 	headingAdded := false
 	ensureHeading := func() {
-		if !headingAdded {
+		if withHeading && !headingAdded {
 			pendingLines = append(pendingLines, i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"))
 			headingAdded = true
 		}
@@ -1142,7 +1142,7 @@ func visualEvidencePanelElements(l i18n.Lang, ve *visualEvidence, useColumns boo
 	}
 
 	// 2. Visual captures (screenshots with img_key or graceful fallback).
-	els = append(els, visualScreenshotElements(l, ve)...)
+	els = append(els, visualScreenshotElements(l, ve, true)...)
 
 	// 3. Preview / recording / report direct links (http/https only).
 	if len(ve.Links) > 0 {
@@ -1202,7 +1202,7 @@ func appendBoundedDecisionPanel(c *botcard.Card, l i18n.Lang, title string, ve *
 		// details panel. The byte/component budget decides whether the group fits; otherwise the
 		// bounded details path keeps the labels and safe links.
 		shots := &visualEvidence{Screenshots: ve.Screenshots}
-		shotElems := visualScreenshotElements(l, shots)
+		shotElems := visualScreenshotElements(l, shots, false)
 		shotTitle := strings.Trim(i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"), "*")
 		probe := botcard.NewCard("", "", "")
 		probe.PanelElements(shotTitle, true, shotElems...)
