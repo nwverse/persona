@@ -76,16 +76,15 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
 	}
 	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
-	policyText := prompts.RenderReadonlyTaskPlanExit()
 	var r proto.Resolution
 	switch {
 	case rule.Verdict == "allow":
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, policyText)
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, prompts.RenderReadonlyTaskPlanExit())
 	case rule.Verdict == "deny":
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, policyText)
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, prompts.RenderReadonlyTaskPlanExit())
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -138,11 +137,9 @@ func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, sel
 	chain, ok := s.custodyChain(ctx, ix.MachineID, ix.SessionID)
 	var kinds, sessions []string
 	if ok {
-		levels := custodyadapt.Levels(chain)
-		kinds = make([]string, len(levels))
-		sessions = make([]string, len(levels))
-		for i, lvl := range levels {
-			kinds[i], sessions[i] = lvl.Kind, lvl.Session
+		for _, lvl := range custodyadapt.Levels(chain) {
+			kinds = append(kinds, lvl.Kind)
+			sessions = append(sessions, lvl.Session)
 		}
 	}
 	return cardreceipt.ActorForCard(self, ok, kinds, sessions)
