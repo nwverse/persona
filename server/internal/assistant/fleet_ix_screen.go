@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -206,6 +208,9 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		s.settleScreenAnswer(ix, re != nil && re.Code == "codex_read_only")
 		if err == nil {
 			go s.recheckScreen(machine, sess.SessionID, ix.ID)
+			if d != nil && d.Held != nil && d.Held.FromSession != "" && r.Option == d.Held.Deny { // declined: the sender is told (#25941)
+				go s.relayOrQueue(context.Background(), d.Held.FromSession, heldDeclined(s.hello(context.Background()).Locale, sess, d.Held.HeldSend))
+			}
 		}
 		return err
 	}}
@@ -526,14 +531,16 @@ func (s *Service) recheckScreen(machine, session, answered string) {
 // dialog on it (screencard.Dialog: its revision is the node's own, the one it will check the answer against).
 func (s *Service) screenDialog(ctx context.Context, machine, session string) (string, *screen.Dialog, bool, error) {
 	var scr struct {
-		Text  string `json:"text"`
-		Rev   string `json:"dialog_rev"`
-		Owned bool   `json:"codex_approval_owned"`
+		Text  string               `json:"text"`
+		Rev   string               `json:"dialog_rev"`
+		Owned bool                 `json:"codex_approval_owned"`
+		Held  *dialogwire.HeldSend `json:"held"`
 	}
 	if err := s.nodeCall(ctx, machine, "session.screen", map[string]any{"session_id": session, "lines": screen.DialogLines, "dialog": true}, &scr); err != nil {
 		return "", nil, false, err
 	}
-	return scr.Text, screencard.Dialog(scr.Text, scr.Rev, s.lang(ctx)), scr.Owned, nil
+	lang := s.lang(ctx)
+	return scr.Text, screencard.WithHeld(screencard.Dialog(scr.Text, scr.Rev, lang), scr.Held, lang), scr.Owned, nil
 }
 
 // screenCardCodexWait and screenCardHookWait are screenCardWait's head starts (TestMain shortens them).
@@ -556,4 +563,11 @@ func screenCardWait(sess proto.Session, hooks bool) time.Duration {
 // Agent's, not the Agent's own screen (fleet_ix_command.go).
 func coversScreen(p *pending) bool {
 	return !(p.codex && (p.ix.ToolName == "request_user_input_async" || p.ix.ToolName == proto.CommandInputTool))
+}
+
+// heldDeclined is the notice for the conversation whose message to Agent sess the owner declined on its card (#25941).
+func heldDeclined(locale string, sess proto.Session, h dialogwire.HeldSend) relayMsg {
+	text := prompts.RenderRelayRefused(prompts.RelayRefused{Language: answerLanguage(locale), Tool: "agent_send", ID: sess.SessionID,
+		Title: agentLabel(sess), Code: "owner_declined", Excerpt: clip(oneLine(h.Text), 120)})
+	return relayMsg{From: sess.SessionID, FromTitle: agentLabel(sess), Tool: relayRefusedTool, Text: text, At: time.Now().UTC()}
 }
