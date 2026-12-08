@@ -133,9 +133,12 @@ struct ShellView: View {
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) { room = wants ? Theme.Shell.tabBarHeight : 0 }
+                #if DEBUG
+                ShellTrace.shared.note("room \(Int(room)) of \(Int(g.size.height))")
+                #endif
             }
             #if DEBUG
-            .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }
+            .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, room: room, height: g.size.height - room) }
             #endif
             .onAppear { shell.pager.width = g.size.width }
             .onChange(of: g.size.width) { _, w in shell.pager.width = w }
@@ -253,12 +256,17 @@ struct ShellView: View {
 private struct ShellPagerProbe: View {
     @Environment(AppModel.self) private var model
     let shell: ShellState
+    /// The room the strip keeps for the bar and the height the pages are laid out in, so a test can watch the frame
+    /// that gives the bar its room change through a push (#25538) rather than guessing from a screenshot.
+    let room: CGFloat
+    let height: CGFloat
 
     var body: some View {
         Color.clear
             .frame(width: Theme.Size.line, height: Theme.Size.line)
             .allowsHitTesting(false)
-            .screenProbe("shell", ScreenProbe.enabled ? ShellShown(shell, tab: model.selectedTab) : ShellShown())
+            .screenProbe("shell", ScreenProbe.enabled
+                         ? ShellShown(shell, tab: model.selectedTab, room: room, height: height) : ShellShown())
     }
 }
 
@@ -266,6 +274,8 @@ private struct ShellPagerProbe: View {
 nonisolated struct ShellShown: Encodable, Equatable {
     var strip = "", selected = "", tab = ""
     var position = 0.0
+    /// The room the page gives the bar, and the height the pages are laid out in (`ShellView.room`, `pages`).
+    var room = 0.0, pageHeight = 0.0
     var moving = false, lingering = false, drawerOpen = false, chatRoot = true, workRoot = true
     /// The hub's link: `none` or `link` (it floats with the toasts, `ToastWindow`), how many times it came and went.
     var status = "none"
@@ -274,8 +284,10 @@ nonisolated struct ShellShown: Encodable, Equatable {
 
     init() {}
 
-    @MainActor init(_ shell: ShellState, tab t: AppTab) {
+    @MainActor init(_ shell: ShellState, tab t: AppTab, room: CGFloat = 0, height: CGFloat = 0) {
         let pager = shell.pager, n = shell.notices
+        self.room = (room * 100).rounded() / 100
+        pageHeight = (height * 100).rounded() / 100
         // The strip is measured in slots, which the Tab Bar layout orders as its bar reads (`ShellState.slot(for:)`);
         // its page is named here, so what a test reads is the same in either layout. `position` stays the slot, which
         // is what decides the direction of a slide.

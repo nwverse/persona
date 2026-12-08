@@ -4,6 +4,9 @@ import XCTest
 struct ShellShown: Decodable {
     var strip, selected, tab: String
     var position: Double
+    /// The room the page gives the bar, and the height the pages are laid out in (`ShellView.room`).
+    var room = 0.0
+    var pageHeight = 0.0
     var moving, lingering, drawerOpen, chatRoot, workRoot: Bool
     var status: String
     var opened, folded: Int
