@@ -50,8 +50,7 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 		},
 	}})}
 
-	// Configure unified decision ledger entries: global user decision, direction-project user decision,
-	// other-project user decision, expired user decision, and agent decision.
+	// Ledger decisions: global, direction-project, other-project, expired, agent, and a card answered in conv1 (#25801).
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{
 		{ID: "d-global", Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "先出方案再动手", Quote: "先出方案再动手", At: now, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}},
 		{ID: "d-weather", Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "天气版暂缓上线", Quote: "天气版暂缓上线", At: now, ExpiresAt: future, Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"天气-app"}, Personal: true}},
@@ -81,9 +80,7 @@ func TestLeaderMemoryInjectsProjectExtensionAndUserDecisions(t *testing.T) {
 	if strings.Count(got, "qa: standing preference") != 1 {
 		t.Errorf("standing entry duplicated in leader context:\n%s", got)
 	}
-
-	// A card answered in another conversation stayed out above; once that conversation is the main one, its answer is global (#25801).
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" }) // conv1's card answer stayed out above; as main chat's it is global
 	// Compaction recovery for leader deterministically restores direction notes, project extension block, and scoped user decisions.
 	s.directions.mu.Lock()
 	s.directions.m["conv_lead"].Notes = "DIRECTION_REDLINE_RULE"
