@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,43 @@ func TestReadonlyOwnerApprovedContinuation(t *testing.T) {
 				t.Fatalf("refusal does not explain recovery: %v", err)
 			}
 		})
+	}
+}
+
+func TestUnstartedWritablePlanDoesNotClearReadonlyGate(t *testing.T) {
+	ctx := context.Background()
+	e := newThreadEnv(t, nil)
+	todo, err := e.s.createTaskTodo(ctx, "Inspect once", "Find the cause", "m1", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatchedAt := time.Now().UTC().Add(-time.Minute)
+	e.s.restage(ctx, todo.ID, func(stage *todoStage) { stage.Readonly, stage.ReadonlyAt = true, dispatchedAt })
+	mode := "bypassPermissions"
+	first := PlanTask{Continues: todo.ID, ContinuesWhy: "implement the fix", Permission: mode, CallerPermission: &mode}
+	if err := e.s.takeOver(ctx, "m1", &first, true); err != nil || !first.ReadonlyScopeChange {
+		t.Fatalf("first writable plan: err=%v gate=%v", err, first.ReadonlyScopeChange)
+	}
+	if stage := e.s.todoStages(ctx)[todo.ID]; !stage.Readonly || stage.ReadonlyAt.IsZero() {
+		t.Fatalf("planning changed the predecessor stage: %+v", stage)
+	}
+	first.Title, first.Prompt, first.Machine, first.Cwd = "Implement", "Try the fix", "box", "/code/app"
+	plan := &TaskPlan{ID: "plan_unstarted_writable", Conversation: "m1", State: planOpen, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		Tasks: []PlanTask{first}}
+	if err := e.s.savePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	e.f.failStart = errors.New("synthetic start failure before any Agent runs")
+	if _, err := e.s.startPlan(ownerStart(ctx), plan.ID, nil, false); err != nil {
+		t.Fatalf("owner-started plan admission: %v", err)
+	}
+	waitFor(t, "failed launch to finish", func() bool { return e.s.taskStarting.Load() == 0 })
+	if stage := e.s.todoStages(ctx)[todo.ID]; !stage.Readonly || stage.ReadonlyAt.IsZero() {
+		t.Fatalf("failed or unstarted launch cleared readonly scope: %+v", stage)
+	}
+	second := PlanTask{Continues: todo.ID, ContinuesWhy: "implement it again", Permission: mode, CallerPermission: &mode}
+	if err := e.s.takeOver(ctx, "m1", &second, false); err == nil || !strings.Contains(err.Error(), "needs_user") {
+		t.Fatalf("second writable plan escaped the owner gate: %v", err)
 	}
 }
 

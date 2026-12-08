@@ -464,14 +464,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			t.Placement = queuedPlacement(*t, t.Queue)
 		}
 		s.briefStarted(ctx, p, t, todo) // what was asked, kept from now on (task_brief_plan.go)
-		// Its stage kind from that brief; how it is handed out is kept for every later look (task_stage_kind.go).
-		s.restage(ctx, todo.ID, func(st *todoStage) {
-			st.Readonly = t.Readonly
-			st.ReadonlyAt = time.Time{}
-			if t.Readonly {
-				st.ReadonlyAt = time.Now().UTC()
-			}
-		})
 		// The planning lead owns its task from the first dispatch; main owns its own plans. A task leader's worker
 		// keeps its leader Agent through supervisors[i].
 		if sup := supervisors[i]; sup != "" {
@@ -1741,6 +1733,15 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.closeDeferredTaskStart(ctx, &t, mid, sid)
 	}
 	if err == nil {
+		// Only an Agent actually handed out changes the latest launch scope. A saved or waiting plan must not erase
+		// the read-only predecessor that a later continuation still has to answer for.
+		s.restage(ctx, t.TodoID, func(st *todoStage) {
+			st.Readonly = t.Readonly
+			st.ReadonlyAt = time.Time{}
+			if t.Readonly {
+				st.ReadonlyAt = t.startSince.UTC()
+			}
+		})
 		if !linkedDone && s.supervisedTaskRecoveryEnabled(ctx) {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
