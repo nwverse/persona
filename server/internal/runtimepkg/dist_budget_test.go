@@ -308,7 +308,9 @@ func TestDistBudget(t *testing.T) {
 	// `antigravity/lib/{map,runtime,desktop}.js`) adds 16,242 B (436,988 B -> 453,230 B, measured with Go 1.27.1).
 	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
 	// `antigravity/lib/runtime.js` (#25962) adds 185 B (453,230 B -> 453,415 B).
-	const budget = 453_415
+	// Clearing model-discovery backoffs, channel catalogs, and the 24h `usage --json` blacklist on
+	// `runtime.binary_update` in `antigravity/lib/runtime.js` (#26007) adds 120 B (453,415 B -> 453,535 B).
+	const budget = 453_535
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
