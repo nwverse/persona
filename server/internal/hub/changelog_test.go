@@ -34,9 +34,7 @@ func TestHubChangelogFallbackAndPreferencePersistence(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(h.cfg.dir, update.DeployedCommitsName), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	routes := http.NewServeMux()
-	h.changelogRoutes(routes)
-	api := h.auth(routes)
+	api := h.routes()
 	get := func(path string) changelogwire.Response {
 		t.Helper()
 		return readChangelogResponse(t, changelogRequest(api, http.MethodGet, path, h.cfg.Token, ""))

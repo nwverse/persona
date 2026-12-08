@@ -825,6 +825,12 @@ struct ChatView: View {
             .navigationTransition(.zoom(sourceID: v.source, in: imageZoom))
         }
         .stackSegment()
+        // View on a completion notice (#25811): this Agent's background work, in its overview, once the page is up.
+        .task(id: key) {
+            guard let focus = AppModel.shared.takeOverviewRequest(for: key) else { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            overviewUI.openOverview(focus: focus)
+        }
         .environment(\.openLink, actions.openLink)
         .environment(\.openPort, actions.openPort)
         // Web links open in the in-app sheet (Feishu docs in the native reader); local paths open the machine's file viewer.
@@ -9303,9 +9309,8 @@ struct WorkLine: View, Equatable {
                             summary(now: end ?? .now)
                         }
                         if !isEmpty {
-                            ThemedIcon(Theme.Icon.disclosure)
+                            DisclosureChevron(open: open)
                                 .font(Theme.Font.labelStrong)
-                                .rotationEffect(.degrees(open ? 90 : 0))
                         }
                     }
                     .font(Theme.Font.caption.monospacedDigit())

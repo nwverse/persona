@@ -1125,11 +1125,29 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // `now`: the message menu's Select messages (#9469), Forward to's chunk starts picking with it, showing nothing
       forward: (p: ForwardPick, now?: boolean) => openForward({ from: { chat: forwardFrom(), picks: [p] }, select: { first: p, start: setPicker }, now }),
       shareImage: (p: ForwardPick) => void import("./share-image").then(
-        (m) => m.openShareMessage(forwardFrom(), p),
+        (m) => m.openShareMessage(forwardFrom(), p, {
+          onPickInChat: () => openForward({ from: { chat: forwardFrom(), picks: [p] }, select: { first: p, start: setPicker }, now: true }),
+        }),
         (e: unknown) => toast(errorText(e), "error"),
       ),
       shareSelection: (req) => void import("./share-image").then(
-        (m) => m.openShareSelection(forwardFrom(), req),
+        (m) => {
+          const from = forwardFrom();
+          const onPickInChat = req.itemId
+            ? () => {
+              const latest = forwardFrom();
+              const item = latest.items.find((it) => it.id === req.itemId);
+              const seed: ForwardPick = {
+                itemId: req.itemId!,
+                text: item?.text ?? req.snapshot.plainText,
+                isUser: req.role === "user",
+                ts: item?.ts ?? (typeof req.ts === "string" ? req.ts : undefined),
+              };
+              openForward({ from: { chat: latest, picks: [seed] }, select: { first: seed, start: setPicker }, now: true });
+            }
+            : undefined;
+          return m.openShareSelection(from, { ...req, onPickInChat });
+        },
         (e: unknown) => toast(errorText(e), "error"),
       ),
       pick: picker,
@@ -5252,7 +5270,7 @@ export const Header = memo(function Header({
   );
   const showNewChatButton = Boolean(assistant && !chrome && session?.space !== "health");
   const hasAlwaysVisibleToolbar = Boolean(
-    overview || team || sides || showTerminal || openPanelTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow,
+    session || overview || team || sides || showTerminal || openPanelTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow,
   );
   const hasSmToolbar = Boolean(showFiles || tasks);
   const moreDividerClass = hasAlwaysVisibleToolbar
@@ -5410,6 +5428,8 @@ export const Header = memo(function Header({
           onClick={() => void openAgentSpatial(session.machine_id, session.session_id)}
         />
       )}
+      {/* Share at every width, for a Persona conversation and an Agent alike (#26515): one way in, where people look for it */}
+      {session && <IconButton icon="share" label={t("chat-chatview.share_button")} title={t("chat-chatview.share")} onClick={() => setSharingOpen(true)} active={sharingOpen} />}
       {showMore && moreDividerClass !== null && (
         <span aria-hidden data-header-divider className={cx("mx-0.5 h-3.5 w-px shrink-0 bg-line", moreDividerClass)} />
       )}
