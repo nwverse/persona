@@ -231,13 +231,17 @@ func (c *Remote) rows(ctx context.Context) ([]connectorwire.InboxThing, time.Tim
 func (c *Remote) thing(ctx context.Context, chat Chat) connectorwire.InboxThing {
 	last := strconv.FormatInt(chat.Last.UnixNano(), 10)
 	t := connectorwire.InboxThing{Thread: chat.ID, Kind: "dm", Title: chat.Name, Sender: chat.Name, Preview: MaskCodes(chat.Preview),
-		At: chat.Last, Last: last, ReplyTo: "在「信息」里回复（Persona 不替你发）", Tier: connectorwire.TierAction,
+		At: chat.Last, Last: last, ReplyTo: "在「信息」里回复（Persona 不替你发）",
 		Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: chat.ID, Name: chat.Name}}}
 	if chat.Group {
 		t.Kind, t.Label, t.Tier = "group", "群聊", connectorwire.TierFYI
 		if s, _, ok := strings.Cut(t.Preview, "："); ok {
 			t.Sender = s
 		}
+	} else {
+		// The model sorts a direct chat first (a sender's number may be a notification, not a person); action is
+		// only the rule's fallback when the model fails or times out (ruleTier, inbox_connectors.go fillConnectorItem).
+		t.Extra = &connectorwire.ThingExtra{RuleTier: string(connectorwire.TierAction)}
 	}
 	if !chat.Group && len(chat.Members) == 1 {
 		t.OpenURL = "sms:" + chat.Members[0].Handle

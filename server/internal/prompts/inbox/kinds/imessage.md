@@ -1,4 +1,4 @@
 {{if eq .Language "日本語"}}{{if eq .Kind "group"}}種類：「メッセージ」（iMessage / SMS）のグループの新着。多くは参考情報で、質問や応答の依頼がある場合は対応が必要
-{{- else}}種類：「メッセージ」（iMessage / SMS）の未返信の個人チャット{{end}}{{else if .Language}}{{if eq .Kind "group"}}Type: new message in a Messages (iMessage / SMS) group; usually FYI, needing the user only for a question or requested response
-{{- else}}Type: an unanswered direct message to the user in Messages (iMessage / SMS){{end}}{{else}}{{if eq .Kind "group"}}类型：「信息」（iMessage / 短信）群聊里的新消息；多数知悉即可，有人问用户、要用户回应时才需要用户
-{{- else}}类型：「信息」（iMessage / 短信）里有人私聊用户，还没回{{end}}{{end}}
+{{- else}}種類：「メッセージ」（iMessage / SMS）の未返信の個人チャット。番号だけの送信元（認証コード、銀行、宅配便、通信会社、広告）からのものは通知であって生身の人との個人チャットではない；noise / fyi として判断する{{end}}{{else if .Language}}{{if eq .Kind "group"}}Type: new message in a Messages (iMessage / SMS) group; usually FYI, needing the user only for a question or requested response
+{{- else}}Type: an unanswered direct message to the user in Messages (iMessage / SMS). A sender that is only a number (a verification code, a bank, a courier, a carrier, marketing) is sending a notification, not chatting with a real person; judge it as noise / fyi{{end}}{{else}}{{if eq .Kind "group"}}类型：「信息」（iMessage / 短信）群聊里的新消息；多数知悉即可，有人问用户、要用户回应时才需要用户
+{{- else}}类型：「信息」（iMessage / 短信）里有人私聊用户，还没回。号码类发送方（验证码、银行、快递、运营商、营销）发来的是通知，不是真人私聊，按 noise / fyi 判{{end}}{{end}}
