@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
@@ -224,6 +225,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		t.Audience = aud
 		t.DirectionID = strings.TrimSpace(t.DirectionID)
+		if err := s.checkTodoDirectionLabel(ctx, t.DirectionID); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		if s.settings(ctx).todosV2On() {
 			if len(t.BlockedByPR) > 0 {
 				normPRs, err := parseBlockedByPRURLs(t.BlockedByPR)
@@ -339,7 +343,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 			if t.Continues != "" {
 				if prevTodo, ok := s.todoNow(t.Continues); ok {
-					if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, false); err != nil {
+					if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, false, t.ReadonlyOwnerApproved); err != nil {
 						return "", fmt.Errorf("task %d: %w", i+1, err)
 					}
 				}
@@ -440,7 +444,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 						t.preservePermission = true
 					}
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, providerSwitch); err != nil {
+				if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, providerSwitch, t.ReadonlyOwnerApproved); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}
 				if t.Readonly && fitOK && t.Resolved == nil {
@@ -455,7 +459,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 		if fitOK {
-			if !t.preservePermission {
+			if !t.preservePermission && !dispatchcap.ExplicitCallerPermission(t.CallerPermission) {
 				switch {
 				case t.Readonly:
 					if fit.AllowAll() {
@@ -708,6 +712,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		fmt.Fprintf(&b, "Plan %s needs the user's Start on its card; nothing has started through this call.\n", p.ID)
 		for _, t := range p.Tasks {
 			fmt.Fprintf(&b, "- %s: waiting for the user to tap Start\n", t.Title)
+			if t.ReadonlyScopeChange {
+				b.WriteString(i18n.T(s.lang(ctx), "assistant-tasks.readonly_scope_wait_hint", i18n.Args{"todo": t.TodoID}))
+				b.WriteByte('\n')
+			}
 		}
 		b.WriteString("After the user taps Start, check the task cards or context snapshot for the outcome.")
 		b.WriteString(reuse)
@@ -794,11 +802,11 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			fmt.Fprintf(&b, "- %s: automatic dispatch failed (%s) on %s: %s\n", t.Title, reason, t.Machine, t.Error)
 		} else {
 			if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason)
+				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)%s\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)\n", t.Title, reason, t.TodoID)
+				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)%s\n", t.Title, reason, t.TodoID, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			} else {
-				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)\n", t.Title, reason, t.TodoID, t.Machine)
+				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			}
 			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
 				supervisor = todo.Supervision.Supervisor

@@ -660,8 +660,8 @@
       "type": "object",
       "required": ["machine_id", "session_id", "agent", "kinds"],
       "properties": {
-        "machine_id": {"type": "string", "description": "The Agent's computer."},
-        "session_id": {"type": "string", "description": "The Agent's session."},
+        "machine_id": {"type": "string", "x-id": "MachineID", "description": "The Agent's computer."},
+        "session_id": {"type": "string", "x-id": "SessionID", "description": "The Agent's session."},
         "agent": {"type": "string", "maxLength": 200, "description": "The Agent's title, as its rows say it."},
         "kinds": {"type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": {"$ref": "#/$defs/TodoStillRunningKind"}, "description": "What it still runs, in this order: a /loop, background work (a command or a running subagent), a monitor, a scheduled wake. Clients word each kind."},
         "wake_at": {"type": "string", "format": "date-time", "description": "When its scheduled wake is due, with kind wake."}

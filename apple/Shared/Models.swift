@@ -1193,6 +1193,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     var send = false
     var interrupt = false
     var approve = false
+    var answerQuestions = false
     var terminal = false
     var attach = false
     var modes: Bool?
@@ -1217,6 +1218,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case read, send, interrupt, approve, terminal, attach, modes, takeover, close, rename, model, rewind
+        case answerQuestions = "answer_questions"
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
         case permissionModes = "permission_modes"
@@ -1228,6 +1230,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         send = try c.decodeIfPresent(Bool.self, forKey: .send) ?? false
         interrupt = try c.decodeIfPresent(Bool.self, forKey: .interrupt) ?? false
         approve = try c.decodeIfPresent(Bool.self, forKey: .approve) ?? false
+        answerQuestions = (try? c.decode(Bool.self, forKey: .answerQuestions)) ?? false
         terminal = try c.decodeIfPresent(Bool.self, forKey: .terminal) ?? false
         attach = try c.decodeIfPresent(Bool.self, forKey: .attach) ?? false
         modes = try c.decodeIfPresent(Bool.self, forKey: .modes)
@@ -1565,6 +1568,14 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// when; nil once it writes again. The hub's `activity` / `activity_at` (docs/protocol/protocol.md); older hubs send neither.
     var activity: String? = nil
     var activityAt: Date? = nil
+    /// The manager's line for that step in the owner's language, without the Agent's own words, and the Agent's words it
+    /// quotes (#24549; docs/protocol/protocol.md); an older hub sends neither. An In Progress row's line says the
+    /// summary, the row opened the original.
+    var activitySummary: String? = nil
+    var activityOriginal: String? = nil
+    /// The Agent's own task list (`plan`: Claude Code's TodoWrite, Codex's update_plan…): an In Progress row's step count
+    /// and its opened checklist. Absent when it keeps none; older nodes send no items.
+    var checklist: SessionChecklist? = nil
     var pendingInteractions: Int
     /// Changes whenever the transcript does: the app pulls sessions whose rev it has not synced (`AgentSync`).
     var rev: Int64?
@@ -1946,7 +1957,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
              assistantSpace = "space",
              spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceRole = "space_role", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
-             updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
+             updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", activitySummary = "activity_summary", activityOriginal = "activity_original", checklist = "plan", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
              attentionReason = "attention_reason", failureReason = "failure_reason",
              turnError = "turn_error", turnErrorKind = "turn_error_kind", turnErrorCode = "turn_error_code", turnErrorResetsAt = "turn_error_resets_at", turnErrorResumes = "turn_error_resumes", externalURL = "external_url", channels, origin, originRef = "origin_ref", openedBy = "opened_by", compaction, work,
@@ -2081,6 +2092,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         backgroundStalledSince = (try? c.decodeIfPresent(Date.self, forKey: .backgroundStalledSince)).flatMap { $0.isMeaningful ? $0 : nil }
         activity = try c.decodeIfPresent(String.self, forKey: .activity)
         activityAt = try c.decodeIfPresent(Date.self, forKey: .activityAt)
+        // odd values never drop the session: the row keeps its older line
+        activitySummary = (try? c.decodeIfPresent(String.self, forKey: .activitySummary)).flatMap { $0 }
+        activityOriginal = (try? c.decodeIfPresent(String.self, forKey: .activityOriginal)).flatMap { $0 }
+        checklist = (try? c.decodeIfPresent(SessionChecklist.self, forKey: .checklist)).flatMap { $0 }
         pendingInteractions = try c.decodeIfPresent(Int.self, forKey: .pendingInteractions) ?? 0
         rev = try c.decodeIfPresent(Int64.self, forKey: .rev)
         suggestion = try c.decodeIfPresent(String.self, forKey: .suggestion)
@@ -2129,6 +2144,50 @@ nonisolated struct LenientText: Codable, Hashable, Sendable {
         var c = encoder.singleValueContainer()
         if let value { try c.encode(value) } else { try c.encodeNil() }
     }
+}
+
+/// An Agent's own task list (`Session.plan`, docs/integrations/agent-goal.md "Plan"): done of total, the item in progress
+/// and, from newer nodes, the items themselves (at most 12, each a line). An item's status this app does not know reads
+/// as pending.
+nonisolated struct SessionChecklist: Codable, Hashable, Sendable {
+    nonisolated struct Item: Codable, Hashable, Sendable {
+        enum Status: String, Codable, Sendable { case pending, inProgress = "in_progress", done, skipped, failed }
+        var text: String
+        var status: Status
+
+        init(text: String, status: Status) {
+            self.text = text
+            self.status = status
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            text = (try? c.decodeIfPresent(String.self, forKey: .text)).flatMap { $0 } ?? ""
+            status = (try? c.decodeIfPresent(String.self, forKey: .status)).flatMap { $0 }.flatMap(Status.init(rawValue:)) ?? .pending
+        }
+    }
+
+    var done: Int?
+    var total: Int?
+    var current: String?
+    var items: [Item]?
+
+    init(done: Int? = nil, total: Int? = nil, current: String? = nil, items: [Item]? = nil) {
+        self.done = done
+        self.total = total
+        self.current = current
+        self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        done = (try? c.decodeIfPresent(Int.self, forKey: .done)).flatMap { $0 }
+        total = (try? c.decodeIfPresent(Int.self, forKey: .total)).flatMap { $0 }
+        current = (try? c.decodeIfPresent(String.self, forKey: .current)).flatMap { $0 }
+        items = (try? c.decodeIfPresent([Item].self, forKey: .items)).flatMap { $0 }?.filter { !$0.text.isEmpty }
+    }
+
+    enum CodingKeys: String, CodingKey { case done, total, current, items }
 }
 
 /// One running background task or monitor holding a kept queued message back (`proto.BlockingBackgroundTask`, #25181).
@@ -2810,6 +2869,10 @@ nonisolated extension Session {
         x.lastText = nil
         x.activity = nil
         x.activityAt = nil
+        // the step in the owner's words and its checklist: only the task rows show them (#25668)
+        x.activitySummary = nil
+        x.activityOriginal = nil
+        x.checklist = nil
         // A running subagent's transcript time and last line tick with each of its steps: the page shows neither (its
         // sheet shows the time it started, its write time only when that is missing), and the whole chat page ran
         // again for each (#5602).
@@ -3743,6 +3806,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var canCancel: Bool?
     /// Whether the hub can accept an answer before it reaches the Agent (#18270).
     var canQueueAnswer: Bool?
+    var terminalOnly: Bool?
+    var questionSourceUnavailable: Bool?
     var answerDelivery: String?
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
@@ -3939,6 +4004,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
+        case terminalOnly = "terminal_only", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -3978,6 +4044,8 @@ nonisolated extension Interaction {
         questions = try c.decodeIfPresent([Question].self, forKey: .questions)
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
         canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
+        terminalOnly = try c.decodeIfPresent(Bool.self, forKey: .terminalOnly)
+        questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
@@ -4055,6 +4123,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(questions, forKey: .questions)
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
         try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
+        try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
+        try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)

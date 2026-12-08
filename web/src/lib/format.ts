@@ -6,6 +6,7 @@ import { agentId, normalizeTraeCliName, sessionAgent, sessionAgentName } from ".
 import { usageLimitLabel } from "./usage-limit";
 import { workLine } from "./work";
 import { closeoutLine, closeoutSuffix, shownCloseout } from "./closeout";
+import { isMeaningfulTime } from "./times";
 
 // Missing session metadata is not permission to write. A native row (no source_kind) that carries capabilities is held
 // to them, as every other source is: a stopped Agent's row says read and terminal only (#4754). A native row without
@@ -51,17 +52,30 @@ export function isStoppedAgent(s: Session | undefined): boolean {
   return Boolean(c && c.read === true && c.terminal === true && !c.send);
 }
 
-/** A script request explicitly outside a session has no session-source approval
- *  policy. A nonempty session id still requires its real session metadata. */
-export function interactionCanAnswer(ix: Pick<Interaction, "session_id">, session: Session | undefined): boolean {
-  return ix.session_id === "" || sessionCan(session, "approve");
+export function needsAnswer(ix: Pick<Interaction, "answer_delivery" | "question_source_unavailable">): boolean {
+  return !ix.question_source_unavailable && ix.answer_delivery !== "queued" && ix.answer_delivery !== "unconfirmed";
+}
+
+type AnswerTarget = Pick<Interaction, "session_id"> & Partial<Pick<Interaction,
+  "machine_id" | "kind" | "agent" | "tool_name" | "questions" | "terminal_only" | "question_source_unavailable">>;
+
+/** Desktop Codex can receive an async answer through its message route even when it has no approval channel. */
+export function interactionCanAnswer(ix: AnswerTarget, session: Session | undefined): boolean {
+  if (ix.terminal_only || ix.question_source_unavailable) return false;
+  const native = ix.kind === "question" && ix.agent === "codex" && ix.tool_name === "request_user_input_async";
+  if (native && (session?.is_subagent || session?.parent_thread_id || session?.source_kind === "identity_conflict")) return false;
+  if (ix.session_id === "" || sessionCan(session, "approve")) return true;
+  return Boolean(session?.capabilities?.answer_questions && sessionCan(session, "send")
+    && ix.machine_id === session.machine_id && ix.session_id === session.session_id
+    && native && ix.questions?.length);
 }
 
 /** Why this page can't answer a card (#7497), as iOS (#6868) and Android (`approvalBlockedReason`) say it: null when it
  *  can; "attach" when linking the session live would let it (a Codex thread Persona hasn't joined yet); else "computer",
  *  an unknown session included. */
-export function answerBlock(ix: Pick<Interaction, "session_id">, session: Session | undefined): "attach" | "computer" | null {
+export function answerBlock(ix: AnswerTarget, session: Session | undefined): "attach" | "computer" | null {
   if (interactionCanAnswer(ix, session)) return null;
+  if (ix.terminal_only || ix.question_source_unavailable) return "computer";
   return sessionCan(session, "attach") ? "attach" : "computer";
 }
 
@@ -356,11 +370,12 @@ export function clock(iso?: string): string {
   return t("lib-format.date_time", { date: formatDate(d, { month: "short", day: "numeric" }), time: hm });
 }
 
-/** 18:20 today, "Yesterday", "Wed" within the week, "Oct 28" this year, else 2025-10-28 (LarkTime.short). */
+/** 18:20 today, "Yesterday", "Wed" within the week, "Oct 28" this year, else 2025-10-28 (LarkTime.short). "" for no
+ *  real time (lib/times.ts): the same floor `when` holds, so a row given the Apple reference date's zero (2001-01-01, a
+ *  logical conversation rewound by a 0-step segment, #25251/#25258) reads no pseudo-date here either. */
 export function shortTime(iso?: string, now = new Date()): string {
-  if (!iso) return "";
+  if (!iso || !isMeaningfulTime(iso, now.getTime())) return "";
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime()) || d.getFullYear() < 2000) return "";
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day(now) - day(d)) / 86400_000);
   if (days <= 0) return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -393,15 +408,15 @@ export function whenForm(at: number, now: number): WhenForm {
 }
 
 /** A past moment in words by the one time rule (whenForm): "Just now", "18 minutes ago", "3 hours ago", "Dec 4",
- *  "Dec 30, 2025". "" when there is no valid time (including Go's zero time "0001-01-01T00:00:00Z" and the Unix epoch
- *  sentinel). The exact time goes in its hover text and spoken label (whenExact). */
-function validWhenMs(iso?: string): number {
-  const at = iso ? Date.parse(iso) : NaN;
-  return Number.isFinite(at) && at >= 86_400_000 ? at : NaN;
+ *  "Dec 30, 2025". "" when there is no real time: not a time at all, Go's zero time "0001-01-01T00:00:00Z", the Unix
+ *  epoch sentinel, or the Apple reference date's zero ("2001-01-01T00:00:00Z"). `isMeaningfulTime` decides (lib/times.ts),
+ *  with the floor every one of those falls under. The exact time goes in its hover text and spoken label (whenExact). */
+function validWhenMs(iso: string | undefined, now: number): number {
+  return isMeaningfulTime(iso, now) ? Date.parse(iso) : NaN;
 }
 
 export function when(iso?: string, now = Date.now()): string {
-  const at = validWhenMs(iso);
+  const at = validWhenMs(iso, now);
   if (!Number.isFinite(at)) return "";
   const w = whenForm(at, now);
   switch (w.form) {
@@ -418,7 +433,7 @@ export function when(iso?: string, now = Date.now()): string {
 
 /** The exact moment behind `when`, for its hover text and spoken label: "Dec 4, 2026, 14:41". */
 export function whenExact(iso?: string): string {
-  const at = validWhenMs(iso);
+  const at = validWhenMs(iso, Date.now());
   return Number.isFinite(at) ? formatDate(at, { dateStyle: "medium", timeStyle: "short" }) : "";
 }
 

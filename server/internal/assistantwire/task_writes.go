@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -185,5 +187,5 @@ func NewTodoStillRunning(machine, session, agent, kinds string, wakeAt time.Time
 	if kinds == "" {
 		return nil
 	}
-	return &TodoStillRunning{MachineID: machine, SessionID: session, Agent: agent, Kinds: strings.Split(kinds, ","), WakeAt: wakeAt.UTC()}
+	return &TodoStillRunning{MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), Agent: agent, Kinds: strings.Split(kinds, ","), WakeAt: wakeAt.UTC()}
 }

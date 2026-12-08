@@ -1400,9 +1400,9 @@ public nonisolated struct TodoAskAnswer: Codable, Hashable, Sendable {
 /// Absent when nothing runs, and from a hub before it (which asked through a permission card instead).
 public nonisolated struct TodoStillRunning: Codable, Hashable, Sendable {
     /// The Agent's computer.
-    public var machineId: String
+    public var machineId: MachineID
     /// The Agent's session.
-    public var sessionId: String
+    public var sessionId: SessionID
     /// The Agent's title, as its rows say it.
     public var agent: String
     /// What it still runs, in this order: a /loop, background work (a command or a running subagent), a monitor, a
@@ -1411,7 +1411,7 @@ public nonisolated struct TodoStillRunning: Codable, Hashable, Sendable {
     /// When its scheduled wake is due, with kind wake.
     public var wakeAt: String?
 
-    public init(machineId: String = "", sessionId: String = "", agent: String = "", kinds: [String] = [], wakeAt: String? = nil) {
+    public init(machineId: MachineID = MachineID(""), sessionId: SessionID = SessionID(""), agent: String = "", kinds: [String] = [], wakeAt: String? = nil) {
         self.machineId = machineId
         self.sessionId = sessionId
         self.agent = agent
@@ -1429,8 +1429,8 @@ public nonisolated struct TodoStillRunning: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.machineId = (try? c.decodeIfPresent(String.self, forKey: .machineId)) ?? ""
-        self.sessionId = (try? c.decodeIfPresent(String.self, forKey: .sessionId)) ?? ""
+        self.machineId = (try? c.decodeIfPresent(MachineID.self, forKey: .machineId)) ?? MachineID("")
+        self.sessionId = (try? c.decodeIfPresent(SessionID.self, forKey: .sessionId)) ?? SessionID("")
         self.agent = (try? c.decodeIfPresent(String.self, forKey: .agent)) ?? ""
         self.kinds = (try? c.decodeIfPresent([String].self, forKey: .kinds)) ?? []
         self.wakeAt = try? c.decodeIfPresent(String.self, forKey: .wakeAt)

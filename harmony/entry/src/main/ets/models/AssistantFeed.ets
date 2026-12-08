@@ -4,6 +4,9 @@ import { receiptWireState } from './AssistantReceipt';
 import { Wire, ResourceRow } from './Wire';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
+import type { ConversationTray } from './ConversationTrayWire';
+import type { TraySyncDecision, TraySyncSnapshot } from './AssistantTrays';
+import { acceptConversationTrayRecord, parseConversationTrayRecord } from './SessionArchive';
 import {
   SURFACE_STREAM_EVENT_TYPE,
   SurfaceStreamReducer,
@@ -63,6 +66,12 @@ export interface DecisionBlockerState {
   readonly mid: string;
   readonly sid: string;
   readonly recorded: boolean;
+  readonly choice?: string;
+  readonly round?: string;
+  readonly fixedResponse?: string;
+  readonly customReply?: boolean;
+  readonly askId?: string;
+  readonly origin?: string;
 }
 
 function makeMessageClientId(counter: number): string {
@@ -318,6 +327,8 @@ export class AssistantFeedModel {
   private repository: HubRepository | undefined;
   private routeAdmission: (() => boolean) | undefined;
   private routeAdmissionRevision: number = 0;
+  @Trace serverTraySnapshot: TraySyncSnapshot | undefined = undefined;
+  @Trace serverTrayRevision: number = 0;
   private refreshPromise: Promise<void> | undefined;
   private refreshRun: number = -1;
   private offEvents: (() => void) | undefined;
@@ -354,6 +365,7 @@ export class AssistantFeedModel {
     this.tailState = createInitialTailReadState(false); this.tailPendingPlanIds = []; this.tailHasPendingPlanIds = false;
     this.conversationId = ''; this.owner = ''; this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.surfaceStore.clear(); this.surfaceRevision++; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
+    this.serverTraySnapshot = undefined; this.serverTrayRevision++;
     this.summaryTrayRequestConversation = '';
     this.editing = false; this.editingPlanId = ''; this.editingPlanVersion = ''; this.editTasks = []; this.rememberPlans = [];
     this.busyKeys = []; this.uncertainKeys = []; this.pendingMessageIds = []; this.messageDrafts = {};
@@ -393,9 +405,25 @@ export class AssistantFeedModel {
     this.machineId = row.machine;
     this.conversationId = row.id;
     this.owner = owner;
+    const cachedTray = model.conversationTraySnapshot?.(row.id);
+    if (cachedTray) {
+      this.serverTraySnapshot = cachedTray;
+      this.serverTrayRevision++;
+    }
     if (!this.current(run)) { this.error = 'request_updated'; return; }
     this.offEvents = model.observeEvents((raw: string): void => this.receiveEvent(raw, run));
     if (load) await this.refresh();
+  }
+
+  /** Accepts a parsed server `tray` payload monotonically (`epoch`/`rev`, `#26059`). */
+  acceptServerTray(rawTray: Object | undefined | null): boolean {
+    const viaClient: TraySyncSnapshot | undefined = this.client?.acceptConversationTrayPayload?.(this.conversationId, rawTray);
+    const parsed: ConversationTray | undefined = viaClient ? viaClient.tray : parseConversationTrayRecord(rawTray);
+    const decision: TraySyncDecision = acceptConversationTrayRecord(this.serverTraySnapshot, parsed);
+    if (!decision.accepted || !decision.snapshot) return false;
+    this.serverTraySnapshot = decision.snapshot;
+    this.serverTrayRevision++;
+    return true;
   }
 
   close(): void {
@@ -548,8 +576,21 @@ export class AssistantFeedModel {
       this.refresh().catch(() => undefined);
       return;
     }
-    if (Wire.text(frame,'conversation')!==this.conversationId) return;
-    if (type === 'assistant_view') {
+    const eventConvId = Wire.text(frame, 'conversation') || Wire.text(frame, 'conversation_id') ||
+      (type === 'conversation_deleted' ? Wire.text(frame, 'id') : '');
+    if (eventConvId !== this.conversationId) return;
+    if (type === 'assistant_tray' || type === 'conversation_tray') {
+      const trayPayload = Wire.has(frame, 'tray') ? (frame['tray'] as Object | undefined) : (Wire.has(frame, 'entries') ? frame : undefined);
+      this.acceptServerTray(trayPayload);
+    } else if (type === 'conversation_deleted') {
+      this.serverTraySnapshot = undefined;
+      this.serverTrayRevision++;
+      this.items = [];
+      this.views = {};
+      this.plans = {};
+      this.directoryTodos = [];
+      this.error = 'conversation_deleted';
+    } else if (type === 'assistant_view') {
       const view = Wire.object(frame, 'view'), id = Wire.text(view, 'id'); if (id) this.mergeViews(Wire.payload([id], [view]));
     } else if (type === 'assistant_view_action') {
       const action = Wire.object(frame, 'action'), key = Wire.text(action, 'key'); if (key) this.mergeViewActions(Wire.payload([key], [action]));
@@ -894,6 +935,7 @@ export class AssistantFeedModel {
       );
     }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
+    if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));
     this.mergeViewActions(Wire.object(result, 'view_actions'));
     this.mergeViewBlocks(Wire.strings(result, 'view_blocks'));
@@ -2199,6 +2241,74 @@ export class AssistantFeedModel {
     const row = ResourceRow.from(todo, 'todo'); row.manager = this.owner; return row;
   }
 
+  /**
+   * Opens a covering/superseding task referenced by `covered_by` or `view.line.args.todo_id` (`#25898`).
+   * Looks up loaded todos first and falls back to explicit title metadata only when `id` is verified non-empty.
+   */
+  openCoveringTodo(id: string, fallbackTitle: string = ''): ResourceRow | undefined {
+    const cleanId = (id || '').trim();
+    if (!cleanId || !this.current(this.generation)) return undefined;
+    const direct = this.openTodo(cleanId);
+    if (direct) return direct;
+    const owned = this.todo(cleanId);
+    const found = Object.keys(owned).length
+      ? owned
+      : (this.directoryTodos.find((value: Record<string, Object>) => Wire.text(value, 'id') === cleanId) || {});
+    if (Object.keys(found).length > 0 && Wire.text(found, 'manager', this.owner) === this.owner) {
+      const row = ResourceRow.from(found, 'todo');
+      row.manager = this.owner;
+      return row;
+    }
+    if (!fallbackTitle.trim()) return undefined;
+    const row = new ResourceRow(cleanId, fallbackTitle.trim(), 'todo');
+    row.manager = this.owner;
+    return row;
+  }
+
+  /** Authenticated fetch for sanitized visual-evidence todo images (`#24067`). */
+  async fetchDecisionVisualImageBytes(todoId: string, imageUrl: string): Promise<ArrayBuffer | undefined> {
+    const run = this.generation;
+    const cleanId = (todoId || '').trim();
+    const path = (imageUrl || '').trim();
+    const expectedPrefix = cleanId ? '/api/v1/todos/' + segment(cleanId) + '/images/decision-' : '';
+    if (!expectedPrefix || !path.startsWith(expectedPrefix)) return undefined;
+    const suffix = path.slice(expectedPrefix.length);
+    if (!/^[-0-9T:.Z]+$/.test(suffix)) return undefined;
+    if (!this.current(run) || !this.repository) return undefined;
+    const repository = this.repository;
+    const routeSnapshot = this.routeSnapshot();
+    const route = this.ownerPath(path);
+    try {
+      const response = await repository.transport.requestBytes(route);
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return undefined;
+      }
+      return response.data;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  /** Authenticated eager download for inline decision-prose image refs (`#22425`). */
+  async fetchDecisionMachineImageBytes(machineId: string, filePath: string, cwd: string = '~'): Promise<ArrayBuffer | undefined> {
+    const run = this.generation;
+    const mid = (machineId || '').trim();
+    const cleanPath = (filePath || '').trim();
+    if (!mid || !cleanPath || !this.current(run) || !this.repository) return undefined;
+    const repository = this.repository;
+    const routeSnapshot = this.routeSnapshot();
+    const route = '/api/v1/machines/' + segment(mid) + '/file/download?path=' + segment(cleanPath) + '&cwd=' + segment(cwd || '~');
+    try {
+      const response = await repository.transport.requestBytes(route);
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return undefined;
+      }
+      return response.data;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   openAgent(todoId: string, agent: Record<string, Object>): ResourceRow | undefined {
     if (!this.current(this.generation) || Wire.text(this.todo(todoId), 'origin') !== this.conversationId) return undefined;
     const machine = Wire.text(agent, 'machine_id'), session = Wire.text(agent, 'session_id');
@@ -2379,7 +2489,8 @@ export class AssistantFeedModel {
     todoId: string,
     askedAt: string,
     option: string = '',
-    fixedResponse: string = ''
+    fixedResponse: string = '',
+    choiceLabel: string = ''
   ): Promise<boolean> {
     const run = this.generation;
     const id = (todoId || '').trim();
@@ -2425,12 +2536,16 @@ export class AssistantFeedModel {
       const recorded = Wire.bool(errInfo, 'recorded');
       const delivered = Wire.text(errInfo, 'delivered');
       if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
+        const keptChoice = (choiceLabel || '').trim() || (option || '').trim() || (fixedResponse || '').trim();
         this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, '');
         this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
           dialog: Wire.text(errInfo, 'dialog'),
           mid: Wire.text(errInfo, 'machine_id'),
           sid: Wire.text(errInfo, 'session_id'),
-          recorded: true
+          recorded: true,
+          choice: keptChoice,
+          round,
+          fixedResponse: (fixedResponse || '').trim() || undefined
         });
         return false;
       }
@@ -2499,6 +2614,7 @@ export class AssistantFeedModel {
           : 'done';
       this.replyStates = this.replaceStringMap(this.replyStates, key, nextState);
       this.replyDrafts = this.replaceStringMap(this.replyDrafts, key, '');
+      this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, undefined);
       await this.refreshTodos(run);
       return true;
     } catch (error) {
@@ -2511,6 +2627,17 @@ export class AssistantFeedModel {
       if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
         this.replyStates = this.replaceStringMap(this.replyStates, key, 'failed');
         this.replyErrors = this.replaceStringMap(this.replyErrors, key, 'card_action_recorded_refused');
+        this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
+          dialog: Wire.text(errInfo, 'dialog'),
+          mid: Wire.text(errInfo, 'machine_id'),
+          sid: Wire.text(errInfo, 'session_id'),
+          recorded: true,
+          choice: trimmedText,
+          round,
+          customReply: true,
+          askId: effectiveAsk,
+          origin
+        });
         return false;
       }
       if (code === 'ask_stale') {

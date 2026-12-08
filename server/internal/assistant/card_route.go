@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/readonlycmd"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -80,11 +84,9 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		approve := false
-		r = proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, prompts.RenderReadonlyTaskPlanExit())
 	case rule.Verdict == "deny":
-		allow := false
-		r = proto.Resolution{Allow: &allow, Message: prompts.RenderReadonlyTaskPlanExit()}
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, prompts.RenderReadonlyTaskPlanExit())
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -94,11 +96,23 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 	return r, true, nil
 }
 
-// sessionLevel is the level ("readonly", "workspace" or "full") the session that raised ix runs at, as the hub
-// resolved it: a read-only task of a started plan is readonly; an agent a party dispatched runs at its permission mode's
-// level. Empty when the hub resolved none: a session the owner
-// started, or an assistant conversation, keeps every card for its route.
 func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (string, error) {
+	level, err := s.directSessionLevel(ctx, ix)
+	if err != nil || level != "" {
+		return level, err
+	}
+	if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != ix.SessionID {
+		ix.SessionID = dispatch
+		// Inherit a parent's read-only restriction. Its other modes cannot grant the child a capability.
+		level, err := s.directSessionLevel(ctx, ix)
+		if err != nil || level == capabilityadapt.Level(true, "").Level {
+			return level, err
+		}
+	}
+	return "", nil
+}
+
+func (s *Service) directSessionLevel(ctx context.Context, ix proto.Interaction) (string, error) {
 	if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
 		plans, err := s.conversationPlans(ctx, todo.Origin)
 		if err != nil {
@@ -123,7 +137,31 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 	if !ok || s.listedAssistant(machine, ix.SessionID) {
 		return "", nil
 	}
+	lvl := func(capability, legacyMode string) string {
+		return capabilityadapt.ResolvedLevel(capability, legacyMode).Level
+	}
+	if st := s.custodyStore(); st != nil {
+		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil && dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
+			return capabilityadapt.Level(true, "").Level, nil
+		}
+	}
+	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok && dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl) {
+		return capabilityadapt.Level(true, "").Level, nil
+	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil
+}
+
+func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, self string) string {
+	machine := s.canonical(ix.MachineID)
+	chain, ok := s.custodyChain(ctx, machine, cmp.Or(s.cardDispatch(ctx, ix), ix.SessionID))
+	var kinds, sessions []string
+	if ok {
+		for _, lvl := range custodyadapt.Levels(chain) {
+			kinds = append(kinds, lvl.Kind)
+			sessions = append(sessions, lvl.Session)
+		}
+	}
+	return cardreceipt.ActorForCard(self, ok, kinds, sessions)
 }
 
 // dispatchedAgent says whether a party (a conversation or another agent) started the agent machine/session, so a
@@ -133,6 +171,49 @@ func (s *Service) dispatchedAgent(ctx context.Context, machine, session string) 
 		return false
 	}
 	return len(s.custodyRows(ctx, s.canonical(machine), session)) > 0
+}
+
+// cardDispatch returns the recorded dispatch used for this card. Native Codex children inherit their nearest
+// dispatched worker's card route without becoming directly linked to its to-do or gaining general tool custody.
+func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string {
+	machine, session := s.canonical(ix.MachineID), ix.SessionID
+	if s.dispatchedAgent(ctx, machine, session) {
+		return session
+	}
+	if session == "" || s.settings(ctx).supervisorConversation(session) {
+		return ""
+	}
+	parent := s.nativeCodexParent(ctx, ix)
+	if parent == "" && ix.Agent == "codex" && ix.Kind == proto.IxPermission && strings.HasPrefix(ix.ID, "codex-") {
+		return "" // Older app-server observers cannot apply a supervisor's answer.
+	}
+	return cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
+		return s.nodeSession(machine, id)
+	}, func(id string) bool {
+		return s.ensureTodosLoaded(ctx) == nil && s.dispatchedAgent(ctx, machine, id)
+	})
+}
+
+type nativeCodexCardKey struct{}
+
+// nativeCodexCard binds the node's native parent to the original request and records whether the pending card
+// was claimed by interaction_answer. This provenance stays outside the app and history Resolution contract.
+type nativeCodexCard struct {
+	parent     string
+	supervised atomic.Bool
+}
+
+func (s *Service) nativeCodexParent(ctx context.Context, ix proto.Interaction) string {
+	if card, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard); card != nil {
+		return card.parent
+	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.nativeCodex != nil && p.ix.SessionID == ix.SessionID &&
+		p.ix.MachineID == ix.MachineID && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		return p.nativeCodex.parent
+	}
+	return ""
 }
 
 // routeCard is where new card ix goes (announce): the routes fixed before any decision (an Orca owner item, a watch
@@ -203,8 +284,8 @@ func (s *Service) routeCard(ix proto.Interaction) {
 // chainCard says whether card ix of a dispatched agent climbs its custody chain rather than going to the owner: not
 // private, not a hub card, not the owner's own, and the owner's switch "Agents' cards to me" is off.
 func (s *Service) chainCard(ctx context.Context, ix proto.Interaction) bool {
-	return !ix.Private && ix.SessionID != "" && hubCardSource(ix) == "" && s.dispatchedAgent(ctx, ix.MachineID, ix.SessionID) &&
-		!s.ownersOwnCard(ctx, ix) && !s.agentCardsToOwner(ctx)
+	return !ix.Private && ix.SessionID != "" && hubCardSource(ix) == "" && !s.agentCardsToOwner(ctx) &&
+		s.cardDispatch(ctx, ix) != "" && !s.ownersOwnCard(ctx, ix)
 }
 
 // restoreOnChain routes a card restored after a restart onto its custody chain (restoreRoute), as routeDispatchedCard
@@ -216,7 +297,7 @@ func (s *Service) restoreOnChain(ctx context.Context, ix proto.Interaction) bool
 	if !s.chainCard(ctx, ix) {
 		return false
 	}
-	if _, _, _, ladder := s.askLadder(ctx, ix); ladder || s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+	if _, _, _, ladder := s.askLadder(ctx, ix); ladder || s.openTaskSupervises(ctx, ix) {
 		return false
 	}
 	return s.routeOnChain(ix)
@@ -233,13 +314,18 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), askOwnerLookup)
 	defer cancel()
-	if !s.dispatchedAgent(ctx, ix.MachineID, ix.SessionID) {
+	dispatch := s.cardDispatch(ctx, ix)
+	if dispatch == "" {
 		return false
 	}
 	if s.agentCardsToOwner(ctx) {
 		if !s.ownersOwnCard(ctx, ix) {
 			s.stampOwnerAgentCard(ix)
 		}
+		s.tell(ix)
+		return true
+	}
+	if dispatch != ix.SessionID && s.ownersOwnCard(ctx, ix) {
 		s.tell(ix)
 		return true
 	}
@@ -250,7 +336,7 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	}
 	// An open supervised to-do whose ladder declined the card (the task waits for the owner, its supervisor is away)
 	// keeps the routes it had: the to-do's state, not the chain, says who sees it.
-	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+	if s.openTaskSupervises(ctx, ix) {
 		return false
 	}
 	if s.ownersOwnCard(ctx, ix) {
@@ -436,16 +522,17 @@ func (s *Service) routeOnChain(ix proto.Interaction) bool {
 		return false
 	}
 	machine := s.canonical(ix.MachineID)
-	chain, ok := s.custodyChain(ctx, machine, ix.SessionID)
+	dispatch := cmp.Or(s.cardDispatch(ctx, ix), ix.SessionID)
+	chain, ok := s.custodyChain(ctx, machine, dispatch)
 	if !ok {
 		return false
 	}
 	home := s.canonical(s.settings(ctx).MachineID)
-	ladder, machines, tasks := s.chainLadder(ctx, chain, machine, ix.SessionID, home)
+	ladder, machines, tasks := s.chainLadder(ctx, chain, machine, dispatch, home)
 	if len(ladder) == 0 {
 		return false
 	}
-	t, found := s.taskOf(ctx, machine, ix.SessionID)
+	t, found := s.taskOf(ctx, machine, dispatch)
 	return s.attachChainRoute(ctx, ix, ladder, machines, tasks, home, openReviewID(t, found), opt.Some(chain), "")
 }
 
