@@ -239,7 +239,7 @@ type Node struct {
 	watches         map[string]*watch
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
-	agyMetas        *lru[string, agyMetaEntry]
+	agyMetas        *lru[string, *agyMetaEntry]
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
@@ -1581,8 +1581,21 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	forceAppServer := hasRoute && route.Kind == proto.SessionRouteAppServer
 	if forceAppServer || (!hasRoute && func() bool { h, _, _ := n.runtimes.belongs(p.SessionID); return h == nil }() && n.externalCodex(p.SessionID)) {
 		switch method {
-		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.queue.edit", "session.rename", "assistant.send":
+		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.rename", "assistant.send":
 			return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+		case "session.queue.edit":
+			if !forceAppServer {
+				return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+			}
+			var edit struct {
+				Keep          []int    `json:"keep"`
+				ExpectedQueue []string `json:"expected_queue"`
+			}
+			if err := json.Unmarshal(params, &edit); err != nil {
+				return nil, err
+			}
+			queue, err := n.editCodexQueue(ctx, p.SessionID, edit.Keep, edit.ExpectedQueue)
+			return map[string]any{"queue": queue}, err
 		case "session.queue.send_now":
 			// #21867 real-UI round 4: the manager leases the app_server route to a default /t pane Codex too
 			// (two live routes tie and app_server sorts first), so blacklisting this method here made the Web's

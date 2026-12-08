@@ -328,7 +328,7 @@ Codex keeps its normal launcher configuration and Claude keeps its existing disp
 matching manager and full role; Agent-initiated changes require owner confirmation. Details and rollback:
 `docs/assistant/todos.md`.
 
-It also exposes a three-tier `orchestration_policy` (`guided` conservative default, `model_led` balanced, and opt-in `autonomous` full autonomy), available as a three-segment control in Web Settings (Settings v2 Automation and legacy Settings › Assistant) and Android Settings (Glass, Brief, and Board styles) and readable via `persona_settings` as `assistant.orchestration_policy`. `guided` preserves existing step-by-step workflow instructions and strict ceremony checks unchanged. `model_led` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. `autonomous` is a pure opt-in tier that inherits Model-Led orchestration semantics and requires explicit owner confirmation (`confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager, returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false). No AI or MCP tool — including `persona_settings` (single or batch) and an assistant already in `autonomous` mode — can escalate `orchestration_policy` to `autonomous`. Stepping down to `model_led` or `guided` succeeds immediately without confirmation, and `assistant.model_led_bundle` remains scoped to the balanced `model_led` tier (never escalating to `autonomous`). Details: `docs/assistant/todos.md`.
+It also exposes a three-tier `orchestration_policy` (`guided` conservative default, `model_led` balanced, and opt-in `autonomous` full autonomy), available as a three-segment control in Web Settings (Settings v2 Automation and legacy Settings › Assistant) and Android Settings (Glass, Brief, and Board styles) and as a menu on the iOS Agent Follow-Up page, and is readable via `persona_settings` as `assistant.orchestration_policy`. `guided` preserves existing step-by-step workflow instructions and strict ceremony checks unchanged. `model_led` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. `autonomous` is a pure opt-in tier that inherits Model-Led orchestration semantics and requires explicit owner confirmation (`confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager, returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false). No AI or MCP tool — including `persona_settings` (single or batch) and an assistant already in `autonomous` mode — can escalate `orchestration_policy` to `autonomous`. Stepping down to `model_led` or `guided` succeeds immediately without confirmation, and `assistant.model_led_bundle` remains scoped to the balanced `model_led` tier (never escalating to `autonomous`). Details: `docs/assistant/todos.md`.
 
 To change the default, name the target explicitly with `X-Persona-Manager: <manager id>` or `?manager=<manager id>`, including the built-in `assistant`. Capture that id when opening the settings and use it for every read and save; do not read a later global page selection. Conflicting header and query targets, an omitted target, an unknown target, an invalid mode, an empty string or `null` are refused without saving mixed fields. Omitting the field preserves it; sending `default` restores ordinary approval mode. Existing role checks apply. Web and Android assistant/model configuration pages show the selected assistant and keep requests and responses scoped to it. Native runtime policy remains subject to node version and managed restrictions; a saved preference alone does not prove the next turn accepted it.
 
@@ -1487,7 +1487,8 @@ windows or any main-only automatic policy.
   if turn `result` arrives first without a boundary, `failed` with Claude Code's original error (e.g. "Not enough messages to compact" for short chats).
   Claude Code's stream-json can report cancellation as local command output just before an empty result, so the node uses that notice to explain the failure.
   10 minutes without result, process exit, or node restart means `failed` (`reapAssistants` checks each minute). Automatic compaction triggered within a turn doesn't change it.
-- Not a chat turn: no Working state, push, or unarchive. Transcript `/compact` and boundary remain "Compact context" / "Context compacted" notices;
+- The manager excludes standalone compaction from work-turn tracking, including when a runtime reports Working during the operation.
+  Supervised tasks retain their waits through compaction. Transcript `/compact` and boundary remain "Compact context" / "Context compacted" notices;
   clients draw one divider per compaction: "Content above compacted · Manual · Nk tokens before compaction".
 
 ### New main chat (2026-11-04, #1727)
@@ -3587,7 +3588,7 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 queued items after a restart.
 
 The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
-(including `agy` transcript `CHECKPOINT.content`, capped at 12,000 UTF-8 bytes) before falling back to
+(including `agy` transcript `CHECKPOINT.content`, capped at 24 KiB of valid UTF-8) before falling back to
 `summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
 (60 seconds). When that model is paused, not set up, fails, returns nothing or does not answer in time, the switch goes
 on at once with the recent turns, the earlier summary if any, and the handoff marked partial, so the new session is told
@@ -3598,8 +3599,9 @@ completes. Waiting out a paused model used to keep switches
 unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted or rendered, `boundLogicalHandoff` and `renderLogicalHandoff` strip any nested or
 escaped `<persona-context>`, `<persona-view-errors>`, and `<system-reminder>` blocks (preventing recursive snowball
 growth or duplication with live snapshots, Conversation Topics, and `RecoveryOnly` compaction recovery across repeated
-rotations) and enforce UTF-8 safe byte ceilings: at most 12,000 bytes for the summary, 1,200 bytes per recent turn,
-6,000 bytes across recent turns, and 16 KiB for the entire rendered `<persona-context>` handoff block without ever
+rotations) and enforce UTF-8 safe byte ceilings: at most 24 KiB for the summary, 1,200 bytes per recent turn,
+6,000 bytes across recent turns, and a whole rendered `<persona-context>` block ceiling sized to hold those
+components plus open to-dos, execution metadata and the localized template (about 36 KiB), without ever
 truncating the user's message. Any truncation keeps valid UTF-8, appends the trailing ellipsis, and marks the handoff
 partial.
 
