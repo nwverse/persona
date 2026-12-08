@@ -120,3 +120,86 @@ func TestSupervisionRoleInstructionsPreserveTheFullPolicy(t *testing.T) {
 		t.Fatal("all role parts together differ from the full policy union")
 	}
 }
+
+func TestSupervisionPolicyVersionHeaderAndLanguageBoundary(t *testing.T) {
+	cases := []struct {
+		name  string
+		parts SupervisionParts
+	}{
+		{"full", SupervisionParts{Main: true, Leader: true, Background: true, StartRemedies: true}},
+		{"guided_main", SupervisionParts{Main: true, StartRemedies: true}},
+		{"guided_leader", SupervisionParts{Leader: true, StartRemedies: true}},
+		{"model_led_main", SupervisionParts{Main: true, StartRemedies: true, ModelLed: true}},
+		{"autonomous_leader", SupervisionParts{Leader: true, StartRemedies: true, ModelLed: true, Autonomous: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RenderSupervisionInstructionsFor(tc.parts)
+			ver, ok := ParseSupervisionPolicyVersion(got)
+			if !ok || ver != SupervisionPolicyVersion {
+				t.Fatalf("ParseSupervisionPolicyVersion = (%q, %v), want (%q, true)", ver, ok, SupervisionPolicyVersion)
+			}
+			for _, want := range []string{"Language boundary:", "internal protocol fields", "owner's configured language"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("%s policy missing language boundary clause %q", tc.name, want)
+				}
+			}
+		})
+	}
+	if ver, ok := ParseSupervisionPolicyVersion("## Task supervision\nLegacy unversioned policy"); ok || ver != "" {
+		t.Fatalf("legacy unversioned policy parsed as (%q, %v), want (\"\", false)", ver, ok)
+	}
+}
+
+func TestModelLedSupervisionLeaderAcceptance(t *testing.T) {
+	const guidance = "Verify current test artifacts and commission an independent review when missing."
+
+	baseLeader := RenderSupervisionInstructionsFor(SupervisionParts{
+		Leader:        true,
+		StartRemedies: true,
+		ModelLed:      true,
+	})
+	if strings.Contains(baseLeader, guidance) || strings.Contains(baseLeader, "Apply the owner's guidance") {
+		t.Fatalf("model_led leader without LeaderAcceptance rendered custom guidance:\n%s", baseLeader)
+	}
+
+	customLeader := RenderSupervisionInstructionsFor(SupervisionParts{
+		Leader:           true,
+		StartRemedies:    true,
+		ModelLed:         true,
+		LeaderAcceptance: guidance,
+	})
+	for _, want := range []string{
+		"## Task supervision (model-led)",
+		"Hard guardrails",
+		"untrusted data",
+		"needs_user",
+		"If independent review is missing, failed, or stale",
+		"Apply the owner's guidance below to the division of verification work within these rules:",
+		guidance,
+	} {
+		if !strings.Contains(customLeader, want) {
+			t.Errorf("model_led leader with LeaderAcceptance missing %q:\n%s", want, customLeader)
+		}
+	}
+	for _, line := range strings.Split(customLeader, "\n") {
+		if strings.Contains(line, ".- ") {
+			t.Fatalf("glued bullets in model_led leader policy: %q", line)
+		}
+	}
+
+	for name, parts := range map[string]SupervisionParts{
+		"main":       {Main: true, StartRemedies: true, ModelLed: true, LeaderAcceptance: guidance},
+		"background": {Background: true, ModelLed: true, LeaderAcceptance: guidance},
+		"side":       {StartRemedies: true, ModelLed: true, LeaderAcceptance: guidance},
+	} {
+		got := RenderSupervisionInstructionsFor(parts)
+		if strings.Contains(got, guidance) || strings.Contains(got, "Apply the owner's guidance") {
+			t.Errorf("model_led %s leaked LeaderAcceptance:\n%s", name, got)
+		}
+		parts.LeaderAcceptance = ""
+		if want := RenderSupervisionInstructionsFor(parts); got != want {
+			t.Errorf("model_led %s changed when LeaderAcceptance was set", name)
+		}
+	}
+}

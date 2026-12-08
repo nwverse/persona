@@ -410,12 +410,63 @@ pathlib.Path({str(resumed)!r}).touch()
                     self.assertEqual((restored / name).read_bytes(), (runtime / name).read_bytes())
                 self.assertEqual((snapshot / "database-0.dump").read_bytes()[5:], (self.root / "database.json").read_bytes())
 
+    def test_absolute_symlink_containment_through_symlinked_parent(self):
+        # macOS resolves the default TMPDIR through /var -> /private/var; a Linux CI
+        # TMPDIR usually has no such link, so build the same parent-link layout explicitly.
+        request = self.history_fixture()
+        real_area = self.root / "real-area"
+        real_area.mkdir()
+        (self.root / "runtime").rename(real_area / "runtime")
+        link_area = self.root / "link-area"
+        link_area.symlink_to(real_area)
+        runtime = link_area / "runtime"
+        request["runtime"] = str(runtime)
+
+        previous = runtime / "web.prev"
+        active = previous / "active"
+        active.mkdir(parents=True)
+        (active / "index.html").write_text("active web override")
+        (previous / "current").symlink_to(active.name)
+        (runtime / "web").rename(runtime / "unused-web")
+        (runtime / "web").symlink_to(previous / "current")
+
+        receipt = webdev.snapshot(request)
+        snapshot = runtime / "update" / "development-backups" / receipt["id"]
+        destination = self.root / "symlinked-parent"
+        webdev.extract_history(snapshot, destination)
+        restored_web = destination / "root-0" / "web"
+        self.assertEqual(os.readlink(restored_web), "web.prev/active")
+        self.assertEqual((restored_web / "index.html").read_text(), "active web override")
+
+        # An absolute link whose resolved target leaves the resolved history root is still
+        # rejected, even when its text spells the symlinked parent prefix. The link must
+        # live under a declared subtree (runtime/data) to be traversed by history_entries.
+        outside = self.root / "outside-target"
+        outside.mkdir()
+        (outside / "secret").write_text("outside")
+        evil_link = runtime / "data" / "evil-link"
+        evil_link.parent.mkdir(parents=True, exist_ok=True)
+        evil_link.symlink_to(outside)
+        with self.assertRaises(webdev.BackupValidationError) as caught:
+            webdev.snapshot(request)
+        self.assertIn("outside its history root", str(caught.exception))
+
+        # A cancelled ".." spelling is rejected on canonical-spelling grounds even though
+        # resolving it would land inside the root.
+        dotdot_link = runtime / "data" / "dotdot-link"
+        dotdot_link.symlink_to(str(runtime) + "/data/../data/history.txt")
+        with self.assertRaises(webdev.BackupValidationError) as caught_dotdot:
+            webdev.snapshot(request)
+        self.assertIn("non-canonical", str(caught_dotdot.exception))
+
     def test_runtime_allowlist_prunes_excluded_and_undeclared_subtrees(self):
         request = self.history_fixture()
         runtime = Path(request["runtime"])
         excluded = (
             "task-workspaces/task/git/repo.git/objects/pack/tmp_pack_fixture", "repos/mirror/data",
+            "task-workspaces/stores/repo.git/objects/pack/pack-fixture.pack",
             "runtime-packages/bridge/assets", "cache/thumb", "logs/old", "run/pid", "hub.log.1",
+            "finished-terminal-tails/example.txt",
             "node-attach.sock", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
             "update/development/old", "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
@@ -423,6 +474,7 @@ pathlib.Path({str(resumed)!r}).touch()
             "extensions/cache/packages/cached", "extensions/run/worker/state", "data/.search/index",
             "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",
             "managers/assistant/.manager-update.lock", "data/.lock",
+            "managers/assistant/update/development-manager/retry.json",
             "uploads/terminal/expired", "uploads/snapshots/earlier-backup", "net-expose.json",
         )
         for name in excluded:
@@ -450,6 +502,7 @@ pathlib.Path({str(resumed)!r}).touch()
         self.assertEqual(manifest["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
         self.assertIn("web/", manifest["backup_scope"]["runtime_paths"])
         self.assertIn("task-workspaces/", manifest["backup_scope"]["runtime_exclusions"])
+        self.assertIn("finished-terminal-tails/", manifest["backup_scope"]["runtime_exclusions"])
         self.assertIn(".search/", manifest["backup_scope"]["knowledge_exclusions"])
         with tarfile.open(snapshot / "files.tar.gz") as archive:
             names = set(archive.getnames())

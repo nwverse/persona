@@ -24,8 +24,8 @@ older version can still use.
 | `web/` | [Hub](../../server/internal/hub/web.go) | Yes | Yes | Active Web override for the installed Hub. A web deploy also leaves the previous build's hashed assets in it, listed by `.assets-own` ([web-swap.sh](../../scripts/deploy/web-swap.sh)). |
 | `hub.json` | [Hub](../../server/internal/hub/config.go) | Yes | Yes | Hub configuration and credentials used by database and settings migrations. |
 | `secret.key` | [Hub](../../server/internal/hub/secretkey.go) | Yes | Yes | Encryption key for secrets in the Hub database dump. |
-| `secret.key.prev` | [Manager key rotation](../../server/internal/assistant/keyrotate.go) | Yes | Yes | Fallback keys still needed to open secrets during rotation. |
-| `secret.key.next-*` | [Manager key rotation](../../server/internal/assistant/keyrotate.go) | Yes | Yes | Staged key material needed to recover an unfinished key rotation. |
+| `secret.key.prev` | [Manager key rotation](../../server/internal/assistant/models/keyrotate.go) | Yes | Yes | Fallback keys still needed to open secrets during rotation. |
+| `secret.key.next-*` | [Manager key rotation](../../server/internal/assistant/models/keyrotate.go) | Yes | Yes | Staged key material needed to recover an unfinished key rotation. |
 | `tls/` | [Hub](../../server/internal/hub/tlscert.go) | Yes | Yes | Hub TLS identity and trust material used by paired clients. |
 | `docker/db-password` | [Container installer](../../deploy/docker/personad.sh) | Yes | Yes | Password for the managed Postgres cluster, kept with its Hub configuration. |
 | `hub.machines_kept/` | [Hub and legacy restore tooling](../../server/internal/operations/backup/files.go) | Yes | Yes | Retained machine ownership files on older installs. Current ownership is in Postgres. |
@@ -73,6 +73,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/.manager-updates/` | [Manager updater](../../server/internal/managerupdate/transaction.go) | Yes | No | Independent Manager update transactions and their retained preimages. |
 | `managers/*/controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | A standalone Manager's install journal, compatibility diagnostic, and stopped database snapshots with restore manifests. |
 | `managers/*/update/development-manager/run.lock` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Supervisor process lock for the Manager's development worker. |
+| `managers/*/update/development-manager/retry.json` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Temporary retry deadline for the candidate digest, shared by the serving Manager and its supervisor. |
 | `managers/*/update/development-manager/worker-*` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Per-process Manager worker coordination and staging. |
 | `managers/*/extensions/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache for a local Manager's extensions. |
 | `managers/*/extensions/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Local Manager's transient extension process directories. |
@@ -86,7 +87,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | Path | Owner or source | Hub-version-coupled | Upgrade backup | Purpose |
 | --- | --- | --- | --- | --- |
 | `.search/` | [Knowledge search](../../server/internal/kb/search_index.go) | No | No | Full-text index can be rebuilt from the knowledge files. |
-| `.lock` | [Manager knowledge base](../../server/internal/assistant/kb_lock_unix.go) | No | No | Process lock for the active knowledge-base writer. |
+| `.lock` | [Manager knowledge base](../../server/internal/assistant/knowledge/kb_lock_unix.go) | No | No | Process lock for the active knowledge-base writer. |
 | `recordings/*/attachments/audio/` | [Manager meeting transcription](../../server/internal/recordingwire/rules.go) | No | No | Intermediate Hub-transcribed audio is deleted after minutes are written. |
 
 ## Runtime paths excluded by default
@@ -98,10 +99,14 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | Path | Owner or source | Hub-version-coupled | Upgrade backup | Purpose |
 | --- | --- | --- | --- | --- |
 | `task-workspaces/` | [Node task execution](../../server/internal/node/task_workspace.go) | No | No | Node-managed worktrees, private Git objects, and task execution state survive a Hub upgrade in place. |
+| `task-workspaces/stores/` | [Node work stores](../../server/internal/node/managedworkspace/store.go) | No | No | Node-managed bare Git repositories hold the objects and branches shared by each repository's task worktrees. |
+| `artifacts/` | [Hub web publishing](../../server/internal/hub/artifacts_store.go) | No | No | Content-addressed static site blobs for published web pages survive Hub upgrades in place. |
+| `start-requests/` | [Node Agent starts](../../server/internal/node/start_idempotency.go) | No | No | Durable Agent start reservations and recent receipts owned by the Node. Hub upgrades and rollbacks leave these in place. |
+| `finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/finished_close.go) | No | No | Node-local terminal tails saved before reclaiming finished Agent panes. |
 | `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
-| `repos/` | [Node Git mirrors](../../server/internal/node/repo_mirror.go) | No | No | Git mirrors owned and refreshed by the Node independently of the Hub. |
+| `repos/` | [Node Git mirrors](../../server/internal/node/repo_mirror.go) | No | No | Git mirrors and the repository locks shared with Node work stores. |
 | `runtime-packages/` | [Node Agent bridges](../../server/internal/node/opencodebridge.go) | No | No | Agent bridge packages installed and managed by the Node. |
-| `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, and package caches can be fetched or rebuilt. |
+| `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
 | `logs/` | [Local services](../../server/internal/node/machine_storage.go) | No | No | Local service diagnostics have their own lifecycle. |
 | `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination are recreated on restart. |
 | `update/` | [Hub updater](../../server/internal/update/install.go) | Yes | No | Hub updater staging, journals, and earlier development snapshots. |
@@ -129,7 +134,10 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `node-switch.*` | [Persona Link Node switch](../../server/cmd/persona-link/nodeswitch.go) | No | No | Local Node service switch lock and retained service preimage. |
 | `machine-uid` | [Node](../../server/internal/node/machineuid.go) | No | No | Stable machine identity that belongs to the Node. |
 | `node-signing.json` | [Node signing](../../server/internal/nodesign/nodesign.go) | No | No | Local Node signing preferences belong to that computer. |
+| `report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Node-local worker reports retry after reconnect. Permanently refused files stay in the private `dead-letter/` subdirectory and are excluded from replay. |
 | `node-spool.jsonl*` | [Node delivery](../../server/internal/node/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
+| `owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
+| `hub-capabilities.json` | [Node MCP negotiation](../../server/internal/node/hub_capability_snapshot.go) | No | No | Last confirmed hub feature snapshot (`persona_contracts_v1`) used only to seed a replacement Node's startup `mcp.json` write across a SIGHUP/deploy restart, so the shared file does not briefly revert to the dual namespace. Refreshed by every `node.configure`; missing or corrupt files fail safe to the legacy dual policy and the file can be deleted. |
 | `node-plugins/` | [Node extension host](../../server/internal/node/plugins.go) | No | No | Node-side extension programs and local data belong to the computer. |
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |
 | `health-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Another Manager's private health workspace on the Node. |
@@ -161,6 +169,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `worktrees/` | [Node and terminal engines](../../server/internal/node/machine_storage.go) | No | No | Git worktrees stored under the runtime by a terminal or Node setup. |
 | `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant_guest.go) | No | No | Node-local work directories for short-lived meeting guests. |
 | `memory-merge/` | [Node memory merge](../../server/internal/node/memory_merge.go) | No | No | Node-local recovery files from Assistant memory merge runs. |
+| `memory-dream/` | [Node memory organization](../../server/internal/node/memory_dream_change.go) | No | No | Node-local receipts and recovery copies for Assistant memory organization. |
 | `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |
 | `agy-hooks.off` | [Node Antigravity hooks](../../server/internal/node/agyhooks.go) | No | No | Local preference to leave Antigravity hooks uninstalled. |
 | `traex/` | [Node TraeX runtime](../../server/internal/node/traex.go) | No | No | Files owned by the Node's local TraeX runtime. |

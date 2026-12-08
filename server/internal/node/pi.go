@@ -74,6 +74,15 @@ func (n *Node) mergePiRow(s *proto.Session) {
 		s.LastText = r.LastText
 	}
 	s.Model, s.UpdatedAt, s.Rev = r.Model, r.UpdatedAt, r.Rev
+	if r.Effort != "" {
+		s.Effort = r.Effort
+	}
+	if len(r.Efforts) > 0 {
+		s.Efforts = r.Efforts
+	}
+	if r.Launcher != "" && s.Launcher == "" {
+		s.Launcher = r.Launcher
+	}
 	if r.Status == proto.StatusBlocked {
 		s.Status = proto.StatusBlocked
 	}
@@ -139,7 +148,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		return nil, err
 	}
 	n.bindPane(pane, id) // the pane is this session's before herdr or the extension says so
-	cmd := n.agentStartCommand(shellQuote(n.bin)+" tab-start "+shellQuote(file), shellQuote, shells...)
+	cmd := n.agentStartCommand(localInvocation(n.bin, shellQuote)+" tab-start "+localShellQuote(file), shellQuote, shells...)
 	if powerShellPane(shells...) {
 		typed, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...)
 		if err != nil {

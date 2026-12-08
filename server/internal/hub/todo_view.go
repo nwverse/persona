@@ -78,6 +78,36 @@ func (h *Hub) todoRevisionFeatures() []string {
 	return []string{featureTodoRevision}
 }
 
+func (h *Hub) todoListNotesFeatures() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, id := range h.listManagers(ctx) {
+		if h.archiveManagerHas(id, assistantwire.CapabilityTodoListNotes) != http.StatusOK {
+			return nil
+		}
+	}
+	return []string{assistantwire.CapabilityTodoListNotes}
+}
+
+// A manager can downgrade after hello. Pass its rejection through so the client retries the complete fleet.
+func writeUnsupportedTodoNotes(w http.ResponseWriter, answers []listAnswer) bool {
+	for _, answer := range answers {
+		if answer.status != http.StatusBadRequest {
+			continue
+		}
+		var failure struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(answer.body, &failure) == nil && failure.Code == assistantwire.CodeInvalidTodoFields {
+			copyHeader(w.Header(), answer.header)
+			w.WriteHeader(answer.status)
+			_, _ = w.Write(answer.body)
+			return true
+		}
+	}
+	return false
+}
+
 // todoAsksFeatures is todo_asks while every manager whose to-dos the list merges is connected and names it, as
 // todoViewFeatures lists the view's: an answer goes to the manager that holds the to-do, and a client that answers
 // through the route before every manager has it would get 404 for the others' asks.
@@ -228,11 +258,12 @@ func mergeTodoBoards(boards []*assistantwire.TodoBoardProjection) *assistantwire
 		SidebarTree:      []assistantwire.TodoBoardSidebarNode{},
 		PendingDecisions: []assistantwire.TodoPendingDecision{},
 	}
-	projectGroupsComplete, pendingComplete := true, true
+	projectGroupsComplete, pendingComplete, dueComplete := true, true, true
 	for _, board := range boards {
 		out.Counts.Add(board.Counts)
 		out.SidebarTree = append(out.SidebarTree, board.SidebarTree...)
 		projectGroupsComplete = projectGroupsComplete && board.ProjectGroups != nil
+		dueComplete = dueComplete && board.Due != nil
 		pendingComplete = pendingComplete && board.PendingDecisions != nil
 		out.PendingDecisions = append(out.PendingDecisions, board.PendingDecisions...)
 	}
@@ -287,6 +318,32 @@ func mergeTodoBoards(boards []*assistantwire.TodoBoardProjection) *assistantwire
 				g.Counts.NeedsYou += next.Counts.NeedsYou
 			})
 	}
+	if dueComplete {
+		out.Due = mergeTodoBoardDue(boards)
+	}
+	return out
+}
+
+// mergeTodoBoardDue joins the managers' due buckets (#19376) in manager order, as the status groups: each manager
+// orders its own members. The next boundary is the earliest any manager names, the zone the one they all name.
+func mergeTodoBoardDue(boards []*assistantwire.TodoBoardProjection) *assistantwire.TodoBoardDue {
+	out := &assistantwire.TodoBoardDue{Zone: boards[0].Due.Zone}
+	for _, board := range boards {
+		if next := board.Due.NextBoundary; !next.IsZero() && (out.NextBoundary.IsZero() || next.Before(out.NextBoundary)) {
+			out.NextBoundary = next
+		}
+		if board.Due.Zone != out.Zone {
+			out.Zone = ""
+		}
+	}
+	out.Groups = mergeTodoBoardGroups(boards,
+		func(b *assistantwire.TodoBoardProjection) []assistantwire.TodoBoardDueGroup { return b.Due.Groups },
+		func(g assistantwire.TodoBoardDueGroup) assistantwire.TodoBoardDueKey { return g.Key },
+		func(g *assistantwire.TodoBoardDueGroup, next assistantwire.TodoBoardDueGroup) {
+			g.TodoIds = slices.Concat(g.TodoIds, next.TodoIds)
+			g.TotalCount += next.TotalCount
+			g.VisibleCount += next.VisibleCount
+		})
 	return out
 }
 
@@ -594,16 +651,4 @@ func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound)))
 	}
-}
-
-// todoCriterionReviewFeatures requires every owning manager to support the route, and this hub to relay it.
-func (h *Hub) todoCriterionReviewFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityCriterionReview) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{assistantwire.CapabilityCriterionReview}
 }

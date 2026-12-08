@@ -125,6 +125,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 	n.mu.Unlock()
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
+	n.noteModes(sid, proto.ModeDefault, "") // the card is the point: Full access would let the write through (#25228)
 	ask := hookSock(t, n)
 	hubCalls := func() int {
 		calls.mu.Lock()
@@ -287,6 +288,10 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no peer process here")
 	}
+	// The fixture's proxy wrapper runs curl with --fail-with-body (curl 7.76, 2021, and newer).
+	if out, err := exec.Command("curl", "--help", "all").Output(); err != nil || !strings.Contains(string(out), "--fail-with-body") {
+		t.Skip("curl here has no --fail-with-body (needs curl 7.76 or newer)")
+	}
 	oldCtx := larkContextFromCLI
 	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
 		return larkCardContext{}
@@ -395,6 +400,7 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
+	n.noteModes(sid, proto.ModeDefault, "") // these tests are about the card: Full access lets writes through (#25228)
 	st, _ := n.state.get(sid)
 	rig.host = host
 	rig.sid = sid

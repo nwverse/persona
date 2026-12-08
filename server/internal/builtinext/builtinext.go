@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
@@ -104,6 +105,9 @@ type Voice struct {
 	// GatewayProvider is the upstream a quota gateway extension's settings give the extension (config, its name and
 	// API key), serialized as the extension reads PERSONA_VOICE_GATEWAY_CONFIG; false when they give none.
 	GatewayProvider func(config json.RawMessage, name, key string) (json.RawMessage, bool)
+	// VolcProvider is the upstream the Volcengine Speech extension's key gives the extension (its name, its key; #1229):
+	// one key for meetings and calls.
+	VolcProvider func(name, key string) (json.RawMessage, bool)
 	// State is what the extension lacks before a conversation can start ("" nothing) and the settings it does not
 	// take, merged as the extension merges them; an error when they do not merge (the extension says why itself).
 	State func(VoiceSources) (setup string, warnings []string, err error)
@@ -114,6 +118,10 @@ type Voice struct {
 	// Handler serves the extension's HTTP side in this process on a configuration as hub.json gives it, reaching
 	// the hub at hubURL with hubToken: the manager's end-to-end tests of meeting transcription run it so.
 	Handler func(config json.RawMessage, hubURL, hubToken string, logger *log.Logger) (http.Handler, error)
+	// ShortenTranscriptionWaits shortens, for the rest of the process, how long the transcription jobs Handler runs
+	// wait in wall-clock time for a live window's last replies (settle) and a replay window's (quiet): those tests'
+	// stand-in answers at once. Called before any job runs.
+	ShortenTranscriptionWaits func(settle, quiet time.Duration)
 }
 
 // VoiceSources are where the voice extension's settings come from (the extension's own Sources).
@@ -122,8 +130,9 @@ type VoiceSources struct {
 	Form   json.RawMessage
 	Key    string
 	TTSKey string
-	// HubJSON is the config of the hub.json entry the extension took over; Gateway the upstream a quota gateway gives.
-	HubJSON, Gateway json.RawMessage
+	// HubJSON is the config of the hub.json entry the extension took over; Gateway the upstream a quota gateway gives;
+	// Volc the upstream the Volcengine Speech extension's key gives.
+	HubJSON, Gateway, Volc json.RawMessage
 }
 
 var voice = moduleswitch.NewPort[Voice]("builtinext.ProvideVoice")

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +44,7 @@ type inboxBook struct {
 	handingOff            sync.Map       // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
 	botHandoff            sync.Mutex     // one pass forwarding explicit owner bot mentions to the main conversation
 	telling               sync.Map       // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
-	watchWakes            sync.Map       // session id -> externalWatchWakeMark: active same-chat external watch wake (inbox_external_watch.go)
+	watchWakes            sync.Map       // session id -> externalWatchWakeMark: active same-chat or dedicated external watch wake (inbox_external_watch.go)
 	snapshots             inboxSnapshots // the lists answered with a cursor, for GET /api/v1/inbox?since (inbox_delta.go)
 	mutes                 []InboxMute
 	mutesMu               sync.Mutex // one read-change-save of the kept mutes at a time
@@ -84,11 +85,13 @@ type inboxBook struct {
 	// retriaged: the stale "Needs you" items sorted again this run (retriageStale), tried once each. settling: one
 	// handled-elsewhere pass at a time; settleAsked: when each item was last looked at by one (inbox_settle.go). Memory
 	// only, under mu.
-	retriaged   map[string]bool
-	settling    sync.Mutex
-	settleAsked map[string]time.Time
-	settleSeen  map[string]string // the newest later position the settle model said "open" to, by item
-	settlePass  time.Time         // when the last handled-elsewhere pass started
+	retriaged     map[string]bool
+	settling      sync.Mutex
+	settleAsked   map[string]time.Time
+	settleSeen    map[string]string // the newest later position the settle model said "open" to, by item
+	settleNoGroup map[string]bool   // connector ids known to lack group.tool / messages_around support
+	settleGrouped map[string]bool   // connector ids last seen with Group capability enabled
+	settlePass    time.Time         // when the last handled-elsewhere pass started
 	// ruledFails / ruledRetryAt: the passes in a row whose retries of rule-tiered items (RuleOf) went out with no model
 	// answer since, and when the next may go out (retryRuled). Memory only, under mu.
 	ruledFails   int
@@ -104,7 +107,8 @@ type inboxBook struct {
 
 	purgedAt time.Time // the last purge of the done items past inboxKeepHistory (purgeInboxHistory), under mu
 
-	listMemo inboxListMemo // each listed item's JSON for GET /api/v1/inbox, under mu (inbox_list_memo.go)
+	listMemo      inboxListMemo              // each listed item's JSON for GET /api/v1/inbox, under mu (inbox_list_memo.go)
+	taskLinkCache taskapp.InboxTaskLinkCache // parsed item references for task routing, under mu
 
 	// Scoped routing receives source arrivals under mu and wakes the outbox worker after persistence.
 	externalCapture bool
@@ -121,6 +125,7 @@ type inboxBook struct {
 	forwardLedger   map[string]inboxTodoForwardRecord
 	forwardPending  map[string]inboxTodoForwardRecord
 	forwardInFlight map[string]bool
+	taskTerm        taskapp.TerminalQueue
 }
 
 // inboxVia is what the last round said a subscription reads (the connector's id and the source's name), for the AI
@@ -138,6 +143,7 @@ func (b *inboxBook) init() {
 		b.extensions, b.builtin, b.kinds, b.names = map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]string{}
 		b.vias = map[string]inboxVia{}
 		b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
+		b.settleNoGroup, b.settleGrouped = map[string]bool{}, map[string]bool{}
 	})
 }
 

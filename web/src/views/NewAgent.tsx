@@ -53,10 +53,11 @@ import { addAgentWorktree, agentBranch, agentNameHint, suggestedPath, worktreeSt
 import { getState, useStore } from "../lib/store";
 import type { Launcher, Machine } from "../lib/types";
 import { Button, cx, Dialog, IconButton, Menu, Spinner, Switch, toast, useMenu } from "../ui/atoms";
-import { SegmentedTrack } from "../ui/Segmented";
+import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
 import { Pill } from "./settings/SettingsParts";
 import { startBlocked, ultracodeStartOffered } from "../lib/ultracode";
 import { UltracodeStartRow } from "./chat/UltracodeControls";
+import { DisclosureBody, DisclosureHeader } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
 import { ProviderName } from "../ui/ProviderName";
 import { t } from "../i18n";
@@ -68,7 +69,7 @@ import { initialLauncher, launcherBlock } from "../lib/launcher-health";
 import { opensAsOrcaChat, type DefaultOpens } from "../lib/orca-chat";
 import { navigate } from "../lib/router";
 import { providersPath } from "../lib/readiness";
-import { settingsHref } from "./settings/nav";
+import { settingsHref } from "../lib/settings-href";
 import { LauncherBlockedHelp } from "./LauncherBlockedHelp";
 import { launcherTitle, namedLauncher, namesFromProviders, providerIdNote, providerLabel, providerTitle, type Named } from "../lib/provider-names";
 import { WorkSessionForm } from "./WorkSessionForm";
@@ -76,6 +77,9 @@ import { NewAgentModel, useModelList } from "./NewAgentModel";
 import { ExecutionCheck } from "./execution/ExecutionCheck";
 import { useNewAgentSlots } from "../core/NewAgentSlots";
 import { ProjectDocumentContext, ProjectDocumentSource, projectDocumentText, type ProjectDocumentSnapshot } from "./NewAgentProjectDocument";
+
+/** The folder list's two views, picked in a radio group (#24539: not a tab bar). */
+const FOLDER_VIEWS = ["browse", "recent"] as const;
 
 // The terminal engines a document's start goes to as its first message, as any first message does: Orca's terminals too
 // (#17053), which open in the chosen folder since #17036. Paseo and the other runtimes are not terminals.
@@ -363,7 +367,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const carrying = useRef<ModelChoice | null>(null);
   const formTop = useRef<HTMLDivElement>(null);
   const firstMessage = useRef<HTMLTextAreaElement>(null);
-  const advancedOptions = useRef<HTMLDetailsElement>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const workspaceCardRef = useRef<HTMLDivElement>(null);
   const worktreeBranchRef = useRef<HTMLInputElement>(null);
@@ -854,15 +858,30 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const { agyModes, claudeModes, providerModes } = launcherPermissionKinds(agent, listEntry, nativeOmp);
   const claudeModeOptions = agyModes ? PERMISSION_MODES.filter((m) => agyModes.includes(m.id)) : PERMISSION_MODES;
   const effectiveClaudeMode = agyModes && mode && !agyModes.includes(mode) ? "" : mode;
+  const resolvedDefaultPermissionMode = (!explicitRoute ? (followed?.permission_mode || listEntry?.default_permission_mode) : listEntry?.default_permission_mode) || "";
+  const resolvedClaudeDefault = resolvedDefaultPermissionMode && (!agyModes || agyModes.includes(resolvedDefaultPermissionMode)) ? resolvedDefaultPermissionMode : "";
+  const resolvedClaudeMode = effectiveClaudeMode || resolvedClaudeDefault;
+  const resolvedProviderDefault = providerModes
+    ? (resolvedDefaultPermissionMode && resolvedDefaultPermissionMode !== "default" && providerModes.includes(resolvedDefaultPermissionMode) ? resolvedDefaultPermissionMode : "")
+    : "";
+  const resolvedProviderMode = providerModes
+    ? (providerMode && providerMode !== "default" && providerModes.includes(providerMode) ? providerMode : resolvedProviderDefault)
+    : "";
   // Codex CLI can omit the first message when prompt_optional is advertised. The App needs one to expose its new chat.
   const codex = agent === "codex";
   const needsFirst = codex && (desktopStart || listEntry?.prompt_optional !== true);
   const documentHost = opensIn ?? hostDefault;
   // An explicit launcher family must agree with the catalog. Older Claude entries use launcherAgent's default.
   const documentAgent = listEntry?.agent_type || listEntry?.agent || agent;
+  const [modelPanelOpen, setModelPanelOpen] = useState(false);
   const documentScope = picked && listEntry && !loadingModels && !workspace && !desktopStart
     && documentAgent === agent && (agent === "claude" || codex) && PROJECT_DOCUMENT_HOSTS.has(documentHost)
     ? JSON.stringify([credential, manager, mid, documentHost, listLauncher, agent]) : null;
+  // Keep ProjectDocumentSource's rendered visibility steady while ModelPanel is open so switching between terminal
+  // and non-terminal launchers never shifts the modal or anchored picker vertically mid-interaction (#22232).
+  const stableDocumentScope = useRef<string | null>(documentScope);
+  if (!modelPanelOpen) stableDocumentScope.current = documentScope;
+  const displayedDocumentScope = modelPanelOpen ? stableDocumentScope.current : documentScope;
   const documentContextCurrent = !projectDocument || (projectDocument.owner === credential && projectDocument.manager === manager);
   useLayoutEffect(() => {
     if (!documentPreparation.current) return;
@@ -1110,7 +1129,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // Every opening starts at the task, including a phone-width sheet and a reopen without a remount.
   useEffect(() => {
     if (!open) return;
-    if (advancedOptions.current) advancedOptions.current.open = false;
+    setAdvancedOpen(false);
     firstMessage.current?.focus({ preventScroll: true });
   }, [open]);
   const settled = launchersOf === mid && !loadingModels;
@@ -1188,10 +1207,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     }
     const key = `${mid}:${startBlocker?.code ?? ""}:${wtError ? "wt" : ""}`;
     if (autoExpandedKey.current === key) return;
-    autoExpandedKey.current = key;
-    if (advancedOptions.current && !advancedOptions.current.open) {
-      advancedOptions.current.open = true;
+    // its fields mount when it opens: the focus moves on the next pass, once they are there
+    if (!advancedOpen) {
+      setAdvancedOpen(true);
+      return;
     }
+    autoExpandedKey.current = key;
     if (advancedBlockerField === "folder") {
       if (document.activeElement !== folderInputRef.current) {
         folderInputRef.current?.focus({ preventScroll: true });
@@ -1203,7 +1224,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       worktreeBranchRef.current?.focus({ preventScroll: true });
       worktreeBranchRef.current?.scrollIntoView?.({ block: "nearest" });
     }
-  }, [open, mid, advancedBlockerField, startBlocker?.code, wtError]);
+  }, [open, mid, advancedBlockerField, startBlocker?.code, wtError, advancedOpen]);
   const catalogFailed = catalog.owner === credential && catalog.manager === manager
     && (catalog.failedMachines === null || catalog.failedMachines?.includes(mid));
 
@@ -1382,13 +1403,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     !desktopScratch && cwd.trim() ? shortPath(cwd) : "",
     inWorktree && worktreeOffered && !desktopScratch ? wtBranch.trim() || t("newagent.worktree") : "",
     runCount > 1 ? t("newagent.advanced_runs", { count: runCount }) : "",
-    claudeModes ? (effectiveClaudeMode ? modeTitle(effectiveClaudeMode) : "") : providerModes && providerMode ? listedModeOption(providerMode).title : "",
+    claudeModes ? (resolvedClaudeMode ? modeTitle(resolvedClaudeMode) : "") : providerModes && resolvedProviderMode ? listedModeOption(resolvedProviderMode).title : "",
     advancedEffort ? effortTitle(advancedEffort) : "",
   ].filter(Boolean).join(" · ");
 
   return (
     <ProjectDocumentContext value={{
-      open, scope: documentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
+      open, scope: displayedDocumentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
       onAttach: (snapshot) => {
         if (!open || !documentScope || submitted.current || credential !== credentialOwner()) return;
         setProjectDocument((current) => current ?? { snapshot, owner: credential, manager });
@@ -1458,7 +1479,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 releaseAttachments(attachments.filter((a) => a.id === id));
                 setAttachments((current) => current.filter((a) => a.id !== id));
               }} /></div>}
-              <ProjectDocumentSource />
               <textarea
                 ref={firstMessage}
                 autoFocus={typeof document === "undefined" || !document.documentElement.classList.contains("is-spatial")}
@@ -1513,10 +1533,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                       dismiss();
                       navigate(settingsHref("models", null, false, null, "providers"));
                     }}
+                    onOpenChange={setModelPanelOpen}
                   />
                 </span>
               </div>
             </div>
+            <ProjectDocumentSource />
             {runs && launchersOf === mid && startIsOrchestrator && (
               <div className="mt-2" data-testid="new-agent-orchestrator">
                 <OrchestratorPickers
@@ -1656,16 +1678,16 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           </Field>
 
           {catalogFailed && <p role="alert" className="text-submeta text-red">{t("newagent.workspace_load_failed")}</p>}
-          <details ref={advancedOptions} data-testid="new-agent-advanced" className="group rounded-card bg-inset shadow-hairline">
-            <summary aria-controls="new-agent-advanced-content" className="flex cursor-pointer list-none items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
+          <div data-testid="new-agent-advanced" className="rounded-card bg-inset shadow-hairline">
+            <DisclosureHeader open={advancedOpen} onToggle={() => setAdvancedOpen((o) => !o)} controls="new-agent-advanced-content" chevron="end" chevronClassName="text-ink-3"
+              className="flex w-full min-w-0 items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-meta text-ink">{t("newagent.advanced_options")}</span>
                 <span className="mt-0.5 block truncate text-submeta text-ink-3">{advancedSummary || t("newagent.advanced_summary")}</span>
               </span>
               {advancedSummary && <span className="shrink-0 text-submeta text-ink-3">{t("newagent.advanced_configured")}</span>}
-              <Icon name="chevron" size={12} stroke={2} className="shrink-0 -rotate-90 text-ink-3 transition-transform duration-150 group-open:rotate-0" />
-            </summary>
-            <div id="new-agent-advanced-content" className="border-t border-line bg-inset">
+            </DisclosureHeader>
+            <DisclosureBody open={advancedOpen} id="new-agent-advanced-content" className="border-t border-line bg-inset">
           <div className="flex flex-col gap-4 p-3">
           {workspace ? <Field label={t("newagent-workspace.destination")}>
             <div
@@ -1786,22 +1808,24 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 {!showRecent && !drivesView && desktopStart && dirs?.path && !naming && <Suspense fallback={null}><NewFolderButton onClick={() => setNaming(true)} /></Suspense>}
                 {recentFolders.length > 0 && (
                   <SegmentedTrack
-                    role="tablist"
+                    role="radiogroup"
                     label={t("newagent.folder_view")}
                     data-testid="folder-view-toggle"
                     className="flex h-6 shrink-0 items-center rounded-[6px] p-0.5"
                     thumbClassName="rounded-[4px]"
                   >
-                    {(["browse", "recent"] as const).map((view) => {
+                    {FOLDER_VIEWS.map((view, i) => {
                       const selected = (showRecent ? "recent" : "browse") === view;
                       return (
                         <button
                           key={view}
                           type="button"
-                          role="tab"
-                          aria-selected={selected}
+                          role="radio"
+                          aria-checked={selected}
+                          tabIndex={selected ? 0 : -1}
                           data-selected={selected}
                           onClick={() => { setDrivesView(false); setFolderView(view); }}
+                          onKeyDown={(e) => onSegmentKey(e, i, FOLDER_VIEWS.length, (j) => { setDrivesView(false); setFolderView(FOLDER_VIEWS[j]!); })}
                           className={cx(
                             "touch-hit relative z-[1] h-5 whitespace-nowrap rounded-[4px] px-1.5 text-submeta font-medium transition-colors duration-150",
                             selected ? "text-ink" : "text-ink-3 hover:text-ink",
@@ -1932,15 +1956,28 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           {claudeModes && (
             <Field label={t("newagent.permission_mode")}>
               <div role="radiogroup" aria-label={t("newagent.permission_mode")} className="flex flex-wrap gap-1.5">
-                <Choice radio selected={effectiveClaudeMode === ""} onClick={() => chooseMode("")}>{t("newagent.follow_launcher")}</Choice>
+                <Choice radio selected={effectiveClaudeMode === ""} onClick={() => chooseMode("")}>
+                  {resolvedClaudeDefault ? t("newagent.follow_launcher_mode", { mode: modeTitle(resolvedClaudeDefault) }) : t("newagent.follow_launcher")}
+                </Choice>
                 {claudeModeOptions.map((m) => (
                   <Choice key={m.id} radio selected={effectiveClaudeMode === m.id} onClick={() => chooseMode(m.id)} title={m.detail}>
                     {m.title}
                   </Choice>
                 ))}
               </div>
-              <p className={cx("mt-1.5 text-[11.5px]", effectiveClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {effectiveClaudeMode === BYPASS_MODE ? BYPASS_WARNING : claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")}
+              <p className={cx("mt-1.5 text-[11.5px]", resolvedClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
+                {effectiveClaudeMode === BYPASS_MODE
+                  ? BYPASS_WARNING
+                  : effectiveClaudeMode
+                    ? claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")
+                    : resolvedClaudeDefault
+                      ? t("newagent.permission_mode_resolved", {
+                        mode: modeTitle(resolvedClaudeDefault),
+                        detail: resolvedClaudeDefault === BYPASS_MODE
+                          ? BYPASS_WARNING
+                          : claudeModeOptions.find((m) => m.id === resolvedClaudeDefault)?.detail ?? t("newagent.permission_mode_hint"),
+                      })
+                      : t("newagent.permission_mode_hint")}
               </p>
             </Field>
           )}
@@ -1950,15 +1987,24 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           {providerModes && providerModes.some((m) => m !== "default") && (
             <Field label={t("newagent.permission_mode")}>
               <div role="radiogroup" aria-label={t("newagent.permission_mode")} data-testid="new-agent-provider-modes" className="flex flex-wrap gap-1.5">
-                <Choice radio selected={providerMode === "" || providerMode === "default" || !providerModes.includes(providerMode)} onClick={() => chooseProviderMode("")}>{t("newagent.follow_launcher")}</Choice>
+                <Choice radio selected={providerMode === "" || providerMode === "default" || !providerModes.includes(providerMode)} onClick={() => chooseProviderMode("")}>
+                  {t("newagent.follow_launcher")}
+                </Choice>
                 {providerModes.filter((id) => id !== "default").map(listedModeOption).map((m) => (
                   <Choice key={m.id} radio selected={providerMode === m.id} onClick={() => chooseProviderMode(m.id)} title={m.detail}>
                     {m.title}
                   </Choice>
                 ))}
               </div>
-              <p className={cx("mt-1.5 text-submeta", providerMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {providerMode === BYPASS_MODE ? BYPASS_WARNING : t("newagent.provider_mode_hint")}
+              <p className={cx("mt-1.5 text-submeta", resolvedProviderMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
+                {resolvedProviderMode === BYPASS_MODE
+                  ? BYPASS_WARNING
+                  : !providerMode && resolvedProviderDefault
+                    ? t("newagent.permission_mode_resolved", {
+                      mode: listedModeOption(resolvedProviderDefault).title,
+                      detail: listedModeOption(resolvedProviderDefault).detail || t("newagent.provider_mode_hint"),
+                    })
+                    : t("newagent.provider_mode_hint")}
               </p>
             </Field>
           )}
@@ -1980,8 +2026,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             </Field>
           )}
           </div>
-            </div>
-          </details>
+            </DisclosureBody>
+          </div>
 
 
         </div>

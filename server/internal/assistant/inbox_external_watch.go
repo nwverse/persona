@@ -1,11 +1,14 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/externalwatch"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -16,27 +19,33 @@ type externalWatchStore interface {
 	CreateExternalWatch(context.Context, w.ExternalWatchID, w.ExternalWatchInput, time.Time) (w.ExternalWatch, error)
 	ExternalWatch(context.Context, w.ExternalWatchID) (w.ExternalWatch, bool, error)
 	ListExternalWatches(context.Context, string, w.ExternalWatchStatus) ([]w.ExternalWatch, error)
+	ListAllExternalWatches(context.Context, w.ExternalWatchStatus) ([]w.ExternalWatch, error)
 	SetExternalWatchStatus(context.Context, w.ExternalWatchID, w.ExternalWatchStatus, time.Time) (w.ExternalWatch, error)
 	DeleteExternalWatch(context.Context, w.ExternalWatchID) error
 }
 
 type externalWatchWakeMark struct {
-	machine string
-	watchID w.ExternalWatchID
-	at      time.Time
+	machine     string
+	watchID     w.ExternalWatchID
+	at          time.Time
+	triggeredAt time.Time
 }
 
-func (s *Service) noteExternalWatchWake(machine, session string, watchID w.ExternalWatchID, at time.Time) {
+func (s *Service) noteExternalWatchWake(machine, session string, watchID w.ExternalWatchID, at, triggeredAt time.Time) {
 	if session == "" || watchID == "" {
 		return
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
+	if triggeredAt.IsZero() {
+		triggeredAt = at
+	}
 	s.inbox.watchWakes.Store(session, externalWatchWakeMark{
-		machine: machine,
-		watchID: watchID,
-		at:      at.UTC(),
+		machine:     machine,
+		watchID:     watchID,
+		at:          at.UTC(),
+		triggeredAt: triggeredAt.UTC(),
 	})
 }
 
@@ -47,30 +56,24 @@ func (s *Service) clearExternalWatchWake(session string) {
 	s.inbox.watchWakes.Delete(session)
 }
 
-func (s *Service) activeExternalWatchWake(machine, session string, now time.Time) (w.ExternalWatchID, bool) {
+func (s *Service) activeExternalWatchWake(machine, session string, now time.Time) (externalWatchWakeMark, bool) {
 	if session == "" {
-		return "", false
+		return externalWatchWakeMark{}, false
 	}
 	raw, ok := s.inbox.watchWakes.Load(session)
 	if !ok {
-		return "", false
+		return externalWatchWakeMark{}, false
 	}
 	mark := raw.(externalWatchWakeMark)
-	if machine != "" && mark.machine != "" && mark.machine != machine {
-		return "", false
+	if !externalwatch.WakeLive(mark.machine, mark.watchID, mark.at, machine, now, reportLead, schedule.RunWatchTimeout) {
+		return externalWatchWakeMark{}, false
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if delta := now.Sub(mark.at); delta < -reportLead || delta > runWatchTimeout {
-		return "", false
-	}
-	return mark.watchID, true
+	return mark, true
 }
 
 // ownerSubscribedExternalWatch reports whether (machine, session) is currently executing an
-// owner-created external watch wake (either a dedicated conversation started with OriginTask
-// pointing to a watch rule, or an active same-chat watch wake before the owner's next message).
+// owner-created external watch wake. An OriginTask alone is only historical provenance: the watch
+// must be an active standing rule or the exact completed one-shot occurrence with a live wake.
 func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, session string, now time.Time) bool {
 	if session == "" {
 		return false
@@ -79,19 +82,12 @@ func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, ses
 	if !ok {
 		return false
 	}
-	if origins, ok := s.conversationOrigins(); ok {
-		if o, found := origins[session]; found && o.origin == OriginTask && o.ref != "" && (machine == "" || o.machine == "" || o.machine == machine) {
-			if _, exists, err := store.ExternalWatch(ctx, w.ExternalWatchID(o.ref)); err == nil && exists {
-				return true
-			}
-		}
-	}
-	watchID, ok := s.activeExternalWatchWake(machine, session, now)
+	mark, ok := s.activeExternalWatchWake(machine, session, now)
 	if !ok {
 		return false
 	}
-	_, exists, err := store.ExternalWatch(ctx, watchID)
-	return err == nil && exists
+	watch, exists, err := store.ExternalWatch(ctx, mark.watchID)
+	return err == nil && externalwatch.OwnerSubscribed(watch, exists, mark.watchID, mark.triggeredAt)
 }
 
 func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
@@ -105,6 +101,7 @@ func (s *Service) deliverExternalWatches(ctx context.Context, store externalInbo
 		if !claimed {
 			continue
 		}
+		s.broadcastWatchesChanged(ctx)
 		var deliverErr error
 		switch claimedWatch.OnMatch {
 		case w.ExternalWatchActionNotify:
@@ -116,6 +113,9 @@ func (s *Service) deliverExternalWatches(ctx context.Context, store externalInbo
 			failures = append(failures, deliverErr)
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			releaseErr := store.ReleaseExternalWatchHit(releaseCtx, claimedWatch.ID, work.Key, now)
+			if releaseErr == nil {
+				s.broadcastWatchesChanged(releaseCtx)
+			}
 			cancel()
 			if releaseErr != nil {
 				failures = append(failures, releaseErr)
@@ -146,7 +146,8 @@ func (s *Service) deliverExternalWatchNotify(ctx context.Context, watch w.Extern
 		Body:       body,
 		DeviceID:   machineID,
 		SessionID:  sessionID,
-		Level:      w.LevelP1,
+		Level:      w.LevelP0,
+		GateClass:  w.PushGateSubscribed,
 		RelatedKey: "external-watch:" + string(watch.ID) + ":" + work.Key,
 		Track:      watch.Space,
 	}
@@ -171,10 +172,14 @@ func (s *Service) deliverExternalWatchNotify(ctx context.Context, watch w.Extern
 }
 
 func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.ExternalWatch, work w.ExternalInboxWork, now time.Time) error {
+	triggeredAt := watch.LastTriggeredAt
+	if triggeredAt.IsZero() {
+		triggeredAt = now
+	}
 	l := s.lang(ctx)
 	source := externalWatchSourceLabel(l, work.Ref)
 	sender := externalWatchSender(work.Senders)
-	body := prompts.RenderExternalWatchWake(prompts.ExternalWatchWake{
+	message := prompts.ExternalWatchWake{
 		Language:    answerLanguage(s.hello(ctx).Locale),
 		Event:       work.Key,
 		WatchTitle:  watch.Title,
@@ -184,7 +189,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		Title:       work.Title,
 		Summary:     work.Summary,
 		URL:         work.URL,
-	})
+	}
 	msgSource := &proto.MessageSource{
 		Kind:  proto.SourceFollowup,
 		Title: firstNonEmpty(watch.Title, work.Title, source),
@@ -193,19 +198,26 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 	if machine == "" {
 		machine = s.settings(ctx).MachineID
 	}
+	key := namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key)
 	if !watch.NewConversation && watch.SessionID != "" {
+		summary, err := s.budgetExternalInboxEvent(ctx, machine, string(watch.SessionID), key, "watch matched", work.ExternalInboxEvent)
+		if err != nil {
+			return err
+		}
+		delivery := message
+		delivery.Summary = summary
 		params := map[string]any{
 			"session_id":    string(watch.SessionID),
-			"text":          prompts.MessageSourceText(body, msgSource),
+			"text":          prompts.MessageSourceText(prompts.RenderExternalWatchWake(delivery), msgSource),
 			"resume_only":   true,
-			"client_msg_id": namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key),
+			"client_msg_id": key,
 		}
-		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now)
-		err := s.call(ctx, machine, DeviceAssistantSend, params, nil)
+		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
+		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
 		if err == nil {
 			return nil
 		}
-		if !taskSourceDefinitelyUnsent(err, string(watch.SessionID)) {
+		if !schedule.TaskSourceDefinitelyUnsent(err, string(watch.SessionID)) {
 			// Ambiguous delivery after the hit was durably claimed: do not risk opening a duplicate conversation.
 			s.logf("inbox: external watch %s wake into %s uncertain: %v", watch.ID, short(string(watch.SessionID)), err)
 			return nil
@@ -213,14 +225,22 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		s.clearExternalWatchWake(string(watch.SessionID))
 		s.logf("inbox: external watch %s originating chat %s unavailable (%v); opening a new conversation", watch.ID, short(string(watch.SessionID)), err)
 	}
-	sess, err := s.startConversation(ctx, startParams{
-		Text:      body,
-		Source:    msgSource,
-		Origin:    OriginTask,
-		OriginRef: string(watch.ID),
-		MachineID: machine,
-		Space:     watch.Space,
-	})
+	sess, err := s.startSystemEvent(ctx, machine, externalInboxSystemEvent(key, "watch matched", work.ExternalInboxEvent),
+		func(machine, body string) (proto.Session, error) {
+			delivery := message
+			delivery.Summary = body
+			return s.startConversation(ctx, startParams{
+				Text:      prompts.RenderExternalWatchWake(delivery),
+				Source:    msgSource,
+				Origin:    OriginTask,
+				OriginRef: string(watch.ID),
+				MachineID: machine,
+				Space:     watch.Space,
+			})
+		})
+	if sess.SessionID != "" {
+		s.noteExternalWatchWake(cmp.Or(sess.MachineID, machine), sess.SessionID, watch.ID, now, triggeredAt)
+	}
 	if err != nil {
 		if sess.SessionID != "" || startResultUnknown(err) || sendUnknown(err) {
 			// Ambiguous start after the hit was durably claimed: the node may already have created
@@ -239,61 +259,15 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 }
 
 func externalWatchSourceLabel(l i18n.Lang, ref w.ExternalRef) string {
-	var provider string
-	switch ref.Provider {
-	case "mail":
-		provider = i18n.T(l, "assistant-external_watches.source_mail")
-	case "lark":
-		provider = i18n.T(l, "assistant-external_watches.source_lark")
-	case "github":
-		provider = i18n.T(l, "assistant-external_watches.source_github")
-	case "subscription":
-		provider = i18n.T(l, "assistant-external_watches.source_subscription")
-	default:
-		provider = string(ref.Provider)
-	}
-	parts := []string{provider}
-	for _, part := range []string{string(ref.Channel), string(ref.Container.ID)} {
-		if part != "" {
-			parts = append(parts, clip(oneLine(part), 64))
-		}
-	}
-	return strings.Join(parts, " · ")
+	return inboxview.WatchSourceLabel(l, ref)
 }
 
-func externalWatchSender(senders []string) string {
-	for _, s := range senders {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
+func externalWatchSender(senders []string) string { return inboxview.WatchSender(senders) }
 
 func externalWatchNotifyTitle(watchTitle, eventTitle, fallback string) string {
-	wt, et := strings.TrimSpace(watchTitle), strings.TrimSpace(eventTitle)
-	switch {
-	case wt != "" && et != "" && !strings.EqualFold(wt, et):
-		return clipRunesTo(wt+" · "+et, maxNotificationTitleRunes)
-	case et != "":
-		return clipRunesTo(et, maxNotificationTitleRunes)
-	case wt != "":
-		return clipRunesTo(wt, maxNotificationTitleRunes)
-	default:
-		return clipRunesTo(fallback, maxNotificationTitleRunes)
-	}
+	return inboxview.WatchNotifyTitle(watchTitle, eventTitle, fallback, maxNotificationTitleRunes)
 }
 
 func externalWatchNotifyBody(l i18n.Lang, sender, title, summary, link string) string {
-	var lines []string
-	if sender != "" {
-		lines = append(lines, i18n.T(l, "assistant-external_watches.from", i18n.Args{"sender": sender}))
-	}
-	if sum := strings.TrimSpace(summary); sum != "" && !strings.EqualFold(sum, strings.TrimSpace(title)) {
-		lines = append(lines, clipRunesTo(sum, 320))
-	}
-	if u := strings.TrimSpace(link); u != "" {
-		lines = append(lines, u)
-	}
-	return clipRunesTo(strings.Join(lines, "\n"), maxNotificationBodyRunes)
+	return inboxview.WatchNotifyBody(l, sender, title, summary, link, maxNotificationBodyRunes)
 }

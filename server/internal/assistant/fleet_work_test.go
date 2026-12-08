@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -7,38 +9,16 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The work line of an agent waiting on the user reads in the language asked for, Chinese when none was said.
-func TestInteractionLineLanguages(t *testing.T) {
-	plan := proto.Interaction{Kind: proto.IxPlan}
-	perm := proto.Interaction{Kind: proto.IxPermission, Summary: "Bash: go test"}
-	for _, c := range []struct {
-		l    i18n.Lang
-		ix   proto.Interaction
-		want string
-	}{
-		{"", plan, "计划等你审批"},
-		{i18n.ZhHans, perm, "需要你授权：Bash: go test"},
-		{i18n.En, plan, "Plan awaiting approval"},
-		{i18n.En, perm, "Needs your permission: Bash: go test"},
-		{i18n.Ja, proto.Interaction{}, "ターミナルで対応が必要です"},
-	} {
-		if got := interactionLine(c.l, c.ix); got != c.want {
-			t.Errorf("%q %s: %q, want %q", c.l, c.ix.Kind, got, c.want)
-		}
-	}
-}
-
 func TestWorkState(t *testing.T) {
 	done := &proto.WorkState{Phase: proto.WorkDone}
 	wake := time.Now()
-	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: &wake}
+	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: wake}
 	unwoken := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署"}
 	background := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "后台 1 个任务在跑"}
 	user := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser}
@@ -60,15 +40,6 @@ func TestWorkState(t *testing.T) {
 			t.Errorf("workState(%s, %+v) = %s, want %s", c.state, c.w, got, c.want)
 		}
 	}
-}
-
-func listed(t *testing.T, s *Service, machine, sid string) proto.Session {
-	t.Helper()
-	sess, ok := s.decoratedSession(machine, sid)
-	if !ok {
-		t.Fatalf("no session %s", sid)
-	}
-	return sess
 }
 
 func workReport(on bool, ws map[string]proto.WorkState) *WorkReport {
@@ -136,13 +107,13 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	soon, late := time.Now().Add(time.Minute).UTC(), time.Now().Add(-10*time.Minute).UTC()
 	wait := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "模型服务暂时出错，自动重试", Wait: "503", TurnAt: turnEnd}
 	soonW, lateW := wait, wait
-	soonW.WakeAt, lateW.WakeAt = &soon, &late
+	soonW.WakeAt, lateW.WakeAt = soon, late
 	ft.d.setSessions("mac", []proto.Session{stopped("s4", "API Error: 503"), stopped("s5", "API Error: 503")})
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"s4": soonW, "s5": lateW})})
-	if sess := listed(t, s, "mac", "s4"); sess.State != proto.StateIdle || sess.Work.WakeAt == nil {
+	if sess := listed(t, s, "mac", "s4"); sess.State != proto.StateIdle || sess.Work.WakeAt.IsZero() {
 		t.Fatalf("a wake due soon: %s %+v", sess.State, sess.Work)
 	}
-	if sess := listed(t, s, "mac", "s5"); sess.State != proto.StateUnread || sess.Work == nil || sess.Work.WakeAt != nil {
+	if sess := listed(t, s, "mac", "s5"); sess.State != proto.StateUnread || sess.Work == nil || !sess.Work.WakeAt.IsZero() {
 		t.Fatalf("a wake long overdue: %s %+v", sess.State, sess.Work)
 	}
 	s.fleetTakeSnapshot(Snapshot{Work: &WorkReport{On: false}})
@@ -338,7 +309,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	var report []assistantwire.SessionWork
 	for sid, w := range map[string]proto.WorkState{
 		"aaaaaaaa-1": {Phase: proto.WorkDone, Line: "已合并 PR #12"},
-		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署跑完再跑线上测试", Wait: "部署跑完", WakeAt: &wake},
+		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署跑完再跑线上测试", Wait: "部署跑完", WakeAt: wake},
 		"cccccccc-3": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "等你选 D2 / D4"},
 	} {
 		w.TurnAt = at
@@ -355,41 +326,6 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 		t.Fatalf("snapshot header: %q", res.Text)
 	}
 	golden(t, "assistant_snapshot.work", "- 现在：YYYY-MM-DD 周X HH:MM（"+m[1]+"）\n"+res.Text[len(m[0]):])
-}
-
-// A plan's work line says what the plan is, and a card of several questions says more follow (#4331): the user tells
-// one agent's plan from another's and knows a question is not the only one before opening the card.
-func TestInteractionLineSaysWhatIsAsked(t *testing.T) {
-	plan := proto.Interaction{Kind: proto.IxPlan, Plan: "# Move the cache to Postgres\n\n1. add a table"}
-	long := strings.Repeat("问", 80)
-	two := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "部署到哪？"}, {Question: "要回滚吗？"}}}
-	three := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: long}, {Question: "b"}, {Question: "c"}}}
-	for _, c := range []struct {
-		l    i18n.Lang
-		ix   proto.Interaction
-		want string
-	}{
-		{i18n.ZhHans, plan, "计划等你审批：Move the cache to Postgres"},
-		{i18n.En, plan, "Plan awaiting approval: Move the cache to Postgres"},
-		{i18n.ZhHans, two, "部署到哪？（还有 1 个问题）"},
-		{i18n.En, two, "部署到哪？ (1 more question)"},
-		{i18n.Ja, two, "部署到哪？（ほかに1問）"},
-		{i18n.En, proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: " "}, {Question: "b"}, {Question: "c"}}}, "Has a question (2 more questions)"},
-		{i18n.ZhHans, proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "部署到哪？"}}}, "部署到哪？"},
-		{i18n.ZhHans, proto.Interaction{Kind: proto.IxPlan, Plan: " \n#\n"}, "计划等你审批"},
-		// The plan's first line without its Markdown marks (#4387).
-		{i18n.ZhHans, proto.Interaction{Kind: proto.IxPlan, Plan: "- [ ] **第一步**：改 `cache.go`\n- [ ] 第二步"}, "计划等你审批：第一步：改 cache.go"},
-	} {
-		if got := interactionLine(c.l, c.ix); got != c.want {
-			t.Errorf("%q %s: %q, want %q", c.l, c.ix.Kind, got, c.want)
-		}
-	}
-	// A long first question is what gets cut, never the count after it; the line is 60 runes and an ellipsis, as
-	// every other work line.
-	got := interactionLine(i18n.ZhHans, three)
-	if !strings.HasSuffix(got, "…（还有 2 个问题）") || utf8.RuneCountInString(got) != 61 {
-		t.Errorf("long question: %q (%d runes)", got, utf8.RuneCountInString(got))
-	}
 }
 
 // The snapshot's "Needs you" is the agents in that state, as the Live Activity, the lists and the badges count them: a
@@ -470,13 +406,6 @@ func TestSnapshotLeavesMutedAgentsOut(t *testing.T) {
 	}
 }
 
-// setMutes is the user's mutes as the hub told them (GET /api/v1/mutes).
-func setMutes(s *Service, p Pins) {
-	s.fleet.mutesMu.Lock()
-	s.fleet.mutes = &p
-	s.fleet.mutesMu.Unlock()
-}
-
 func TestWorkProjectionRejectsStoredUnsupportedModelWait(t *testing.T) {
 	at := time.Now().UTC()
 	row := proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: at,
@@ -487,9 +416,9 @@ func TestWorkProjectionRejectsStoredUnsupportedModelWait(t *testing.T) {
 		wantReply bool
 	}{
 		{name: "only a model summary"},
-		{name: "verified question", edit: func(w *proto.WorkState) {
-			w.Questions = []proto.Question{{Question: "Which file should I use?"}}
-		}, wantReply: true},
+		{name: "the model's copied question", edit: func(w *proto.WorkState) {
+			w.Questions = []proto.Question{{Question: "Which file should I use?"}} // a reply's prose is no wait (#22121)
+		}},
 		{name: "authorization link", edit: func(w *proto.WorkState) {
 			w.Link = &proto.WorkLink{URL: "https://example.com/authorize"}
 		}, wantReply: true},

@@ -311,10 +311,11 @@ class AssistantParkedTrayTest {
         }
         rule.waitForIdle()
 
-        // Total parked count remains 5 (folding never alters entries.parked membership or counts)
-        rule.onAllNodes(hasText("5") and hasAnyAncestor(hasTestTag("assistant-entry-parked")), useUnmergedTree = true)
+        // Parked counts one per tree, as the web counts roots: the parent (its idle intermediate p-mid, child and grandchild
+        // folded under it), the orphan and the self-cycle
+        rule.onAllNodes(hasText("3") and hasAnyAncestor(hasTestTag("assistant-entry-parked")), useUnmergedTree = true)
             .assertCountEquals(1)
-        rule.onNodeWithText("5 items", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("3 items", useUnmergedTree = true).assertIsDisplayed()
 
         // Parent renders with PR marker, natural merge copy, and collapsed "2 subtasks" toggle (>= 48dp touch floor)
         rule.onNodeWithTag("assistant-parked-row-p-parent").assertIsDisplayed()
@@ -323,7 +324,7 @@ class AssistantParkedTrayTest {
         rule.onNodeWithText("Waiting for PR #123 to merge", substring = true, useUnmergedTree = true).assertIsDisplayed()
         val toggle = rule.onNodeWithTag("assistant-parked-subtasks-toggle-p-parent")
         toggle.assertIsDisplayed()
-        rule.onNodeWithText("2 subtasks", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("3 subtasks", useUnmergedTree = true).assertIsDisplayed()
         val minTouchPx = with(rule.density) { Tokens.MinTouch.android.toPx() }
         val collapsedNode = toggle.fetchSemanticsNode()
         assertTrue("Subtasks toggle must satisfy 48dp minimum touch height", collapsedNode.boundsInRoot.height >= minTouchPx - 1f)
@@ -348,6 +349,10 @@ class AssistantParkedTrayTest {
         rule.onNodeWithText("Waiting on Legal to reply", substring = true, useUnmergedTree = true).assertIsDisplayed()
         rule.onNodeWithTag("assistant-parked-row-p-grandchild").assertIsDisplayed()
         rule.onNodeWithText("Waiting on Play Store", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        // the idle milestone between them waits with its parked parent, not as an In progress row (no wait start: last)
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("assistant-parked-row-p-mid"))
+        rule.onNodeWithTag("assistant-parked-row-p-mid").assertIsDisplayed()
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("assistant-parked-row-p-child"))
 
         // Tapping a nested subtask opens that task
         rule.onNodeWithText("Wait on legal sign-off", useUnmergedTree = true).performClick()
@@ -478,5 +483,88 @@ class AssistantParkedTrayTest {
         rule.waitForIdle()
         // "Alex \u306e\u8fd4\u4fe1\u5f85\u3061" = Waiting on Alex to reply
         rule.onNodeWithText("Alex \u306e\u8fd4\u4fe1\u5f85\u3061", substring = true, useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-w400dp-h900dp")
+    fun `long wait summary preserves wait age and keeps subtasks and details toggles isolated from opening task`() {
+        val parent = Todo(
+            id = "narrow-parent",
+            title = "\u5ba2\u6237\u7aef\u540c\u6b65\u6a21\u5757\u540e\u7eed\u51b2\u523a\u4e0e\u5c01\u7248\u4ea4\u4ed8",
+            origin = "main",
+            wait = TodoWait(
+                kind = TodoWaitKind.ExternalEvent,
+                waitingOn = "\u5b63\u5ea6\u53d1\u5e03\u5c01\u7248\u7f13\u51b2\u590d\u6838\u8282\u70b9\uff08\u622a\u7a3f 12-19 09:00\uff09\u4e0e\u5b50\u5f85\u529e\u9a8c\u6536\u7ed3\u5355",
+                since = nowInstant.minusSeconds(26 * 3600).toString(),
+                wakeCondition = "\u5b50\u5f85\u529e\u5b8c\u6210\u9a8c\u6536\u540e\u63d0\u524d\u5173\u5355",
+            ),
+            createdAt = nowIso,
+            updatedAt = nowIso,
+        )
+        val child = Todo(
+            id = "narrow-child",
+            title = "\u9636\u6bb5\u516d\uff1a\u516c\u5f00\u6587\u6863\u6574\u7406\u4e0e\u53d1\u5e03",
+            origin = "main",
+            partOf = "narrow-parent",
+            wait = TodoWait(
+                kind = TodoWaitKind.PersonReply,
+                waitingOn = "\u8bc4\u5ba1\u786e\u8ba4",
+                since = nowInstant.minusSeconds(5 * 3600).toString(),
+            ),
+            createdAt = nowIso,
+            updatedAt = nowIso,
+        )
+        val host = hostFor(listOf(parent, child))
+        val store = AppStyleStore(rule.activity)
+        val trayState = AssistantTrayState().apply { expanded = AssistantTray.Parked }
+
+        rule.setContent {
+            CompositionLocalProvider(LocalAppStyleStore provides store) {
+                PersonaTheme(reduceMotion = true) {
+                    AssistantTrays(
+                        host, trayState, emptyList(), emptyList(), { 600.dp },
+                        busy = false, enabled = true, onApprove = {}, onReview = {}, onSend = {},
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        // Summary and independent age suffix both render on a 400dp phone without age being truncated away
+        rule.onNodeWithTag("assistant-parked-summary-narrow-parent", useUnmergedTree = true).assertIsDisplayed()
+        val ageNode = rule.onNodeWithTag("assistant-parked-age-narrow-parent", useUnmergedTree = true)
+        ageNode.assertIsDisplayed()
+        val ageBounds = ageNode.fetchSemanticsNode().boundsInRoot
+        assertTrue("Wait age suffix must remain visible with non-zero width", ageBounds.width > 0f)
+
+        // Subtasks toggle sits on title row, wait details toggle sits below it without horizontal collision
+        val subtasksBounds = rule.onNodeWithTag("assistant-parked-subtasks-toggle-narrow-parent").fetchSemanticsNode().boundsInRoot
+        val detailsBounds = rule.onNodeWithTag("assistant-parked-wait-toggle-narrow-parent").fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Wait details toggle should sit below subtasks toggle rather than crowding the title row",
+            detailsBounds.top >= subtasksBounds.bottom - 1f,
+        )
+        val detailsMinTouchPx = with(rule.density) { (Tokens.Size.wellXS + Tokens.Space.xs).toPx() }
+        assertTrue(
+            "Wait details toggle should keep a comfortable >= 32dp touch height",
+            detailsBounds.height >= detailsMinTouchPx - 1f,
+        )
+
+        // Clicking subtasks toggle or wait details toggle must NOT open the task sheet
+        rule.onNodeWithTag("assistant-parked-subtasks-toggle-narrow-parent").performClick()
+        rule.waitForIdle()
+        assertEquals(null, host.sheet.value)
+        rule.onNodeWithTag("assistant-parked-wait-toggle-narrow-parent").performClick()
+        rule.waitForIdle()
+        assertEquals(null, host.sheet.value)
+        rule.onNodeWithTag("assistant-parked-wait-details-narrow-parent").assertIsDisplayed()
+        // Expanded summary flows inline with wait age in a single text block (no separate side column)
+        rule.onAllNodesWithTag("assistant-parked-age-narrow-parent", useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithTag("assistant-parked-summary-narrow-parent", useUnmergedTree = true).assertIsDisplayed()
+
+        // Clicking the title still opens the task sheet
+        rule.onNodeWithText(parent.title, useUnmergedTree = true).performClick()
+        rule.waitForIdle()
+        assertEquals(TaskSheet.Task("narrow-parent"), host.sheet.value)
     }
 }

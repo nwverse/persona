@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -169,8 +170,8 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 }
 
 func (s *Service) conversationAvailable(ctx context.Context, machine, id string) error {
-	if id == "" {
-		return nil
+	if err := webbundlereview.CheckSessions(id); err != nil || id == "" {
+		return err
 	}
 	_, deleted, err := s.deletedConversation(ctx, machine, id)
 	if err != nil {
@@ -194,6 +195,7 @@ func (s *Service) deletedRow(ctx context.Context, row deletedConversation) proto
 func (s *Service) deletionRows(ctx context.Context, machine string, list []proto.Session, complete bool) []proto.Session {
 	rows, err := s.deletedConversationsSnapshot(ctx)
 	if err != nil {
+		rejectTodoListCache(ctx)
 		// Do not expose assistant history while its deletion ledger is unreadable.
 		kept := list[:0]
 		for _, row := range list {
@@ -355,6 +357,7 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	if err := s.commitConversationDeletion(ctx, row); err != nil {
 		return err
 	}
+	s.directionTreeSoon()
 	return s.finishDeletedConversation(ctx, machine, id)
 }
 
@@ -375,17 +378,16 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 		if err != nil {
 			return err
 		}
-		kept := s.conversationKeptPages(ctx, machine, id)
-		// The deletion's transaction moves the pages it kept to Recently removed (db.RemoveConversationAssistantPagesTx).
-		if err := durable.PutConversationDeletion(ctx, machine, id, raw); err != nil {
+		kept, err := s.viewsComp().DeleteConversationPages(ctx, durable, machine, id, raw)
+		if err != nil {
 			return err
 		}
 		s.refreshDurableConversationDeletion(ctx, machine, id, row)
 		for i, page := range kept {
 			if i == 0 {
-				s.pagesListChanged(ctx)
+				s.viewsComp().PagesListChanged(ctx)
 			}
-			s.pageChanged(page, pageContent)
+			s.viewsComp().PageConversationRemoved(ctx, page)
 		}
 		return nil
 	}
@@ -544,6 +546,10 @@ func conversationWrite(method string) bool {
 // Check every referenced identity: a resume may name both a new session id and
 // the old transcript it would copy, and neither may bypass a tombstone.
 func (s *Service) conversationParamsAvailable(ctx context.Context, machine string, params any) error {
+	ids := assistantwire.ConversationParamIDs(params)
+	if err := webbundlereview.CheckSessions(ids[:]...); err != nil {
+		return err
+	}
 	var err error
 	if _, durable := s.store().(durableConversationDeletions); !durable {
 		b := &s.deletedConversations
@@ -555,7 +561,6 @@ func (s *Service) conversationParamsAvailable(ctx context.Context, machine strin
 			return nil
 		}
 	}
-	ids := conversationParamIDs(params)
 	for _, id := range ids {
 		if id == "" {
 			continue

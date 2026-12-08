@@ -46,6 +46,12 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		return 0, err
 	}
 	sel, ret, facts := e.selection(), e.Retention(), ChatFactsOf(src.Name(), sc)
+	// A chat-domain source (a connector declaring chat history, or a built-in chat module) gets the unified
+	// unknown-kind rule: an empty/unknown kind normalizes to group instead of bypassing the selection. Non-chat
+	// sources (mail, issues, subscriptions) do not implement ChatDomainSource and keep their domain kinds outside.
+	if cd, ok := src.(ChatDomainSource); ok && cd.ChatDomain() {
+		facts.ChatDomain = true
+	}
 	selecting := sel != nil && facts.Selected()
 	unchanged := func() (int, error) {
 		if exists {
@@ -63,7 +69,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		if !sel.ReadChat(ret, facts).Read {
 			return unchanged()
 		}
-		if span = sel.MineContext(); span > 0 {
+		if span = sel.MineContext(facts.Source); span > 0 {
 			if win, err = e.Store.mineWindow(c.ID, src.Name(), sc.ID); err != nil {
 				return 0, err
 			}
@@ -195,16 +201,17 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
 	}
-	for id, at := range dups {
-		r.IDs[id] = at
-	}
+	entries := messageReceiptEntries{IDs: dups}
 	for i, m := range kept {
 		if m.ID != "" {
-			r.IDs[m.ID] = m.At
-			if r.Lines == nil {
-				r.Lines = map[string]messageReceiptLine{}
+			if entries.IDs == nil {
+				entries.IDs = map[string]time.Time{}
 			}
-			r.Lines[m.ID] = messageReceiptLine{Hash: receiptLineHash(lines[i].Line), Mine: m.Mine}
+			if entries.Lines == nil {
+				entries.Lines = map[string]messageReceiptLine{}
+			}
+			entries.IDs[m.ID] = m.At
+			entries.Lines[m.ID] = messageReceiptLine{Hash: receiptLineHash(lines[i].Line), Mine: m.Mine}
 		}
 		e.notePerson(c, src.Name(), m)
 		c.Mine = c.Mine || m.Mine
@@ -225,7 +232,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		usual = sel.UsualRule(ret, facts)
 		c.Rule = usual
 	}
-	if err := e.Store.commitIngest(c, lines, r, selecting, usual); err != nil {
+	if err := e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: r.Gen, Entries: entries}, selecting, usual); err != nil {
 		return 0, err
 	}
 	if stateChanged {
@@ -251,10 +258,9 @@ func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[
 	if err := attributeChat(c, src); err != nil {
 		return err
 	}
-	for id, at := range dups {
-		r.IDs[id] = at
-	}
-	return e.Store.commitIngest(c, nil, r, false, "")
+	return e.Store.commitIngest(c, nil, archiveDelta[messageReceiptEntries]{
+		Gen: r.Gen, Entries: messageReceiptEntries{IDs: dups},
+	}, false, "")
 }
 
 // Defined in the contract package kbwire (docs/server/architecture.md "Contract packages"); the old names stay.
@@ -313,6 +319,9 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	}
 	if err != nil {
 		return nil, ErrNotFound
+	}
+	if kind == KindChat || kind == KindPerson {
+		raw = sanitizeMetaCommunicationStyle(omitStyleDreamMetadata(raw))
 	}
 	d.Meta = raw
 	if kind == KindDoc {
@@ -705,6 +714,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if u.Name != "" {
 				c.Name = u.Name
 			}
+			if u.CommunicationStyle != nil {
+				c.CommunicationStyle = SanitizeCommunicationStyle(*u.CommunicationStyle)
+			}
 			for _, pr := range linked {
 				c.Projects = addUnique(c.Projects, pr.Slug)
 				le.linked(&c.Tagging, "projects", pr.Slug)
@@ -775,6 +787,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			protectUpdate(u, &p.Tagging, le)
 			if u.Note != "" {
 				p.Note = oneLine(u.Note)
+			}
+			if u.CommunicationStyle != nil {
+				p.CommunicationStyle = SanitizeCommunicationStyle(*u.CommunicationStyle)
 			}
 			if u.Status != "" {
 				p.Status = u.Status

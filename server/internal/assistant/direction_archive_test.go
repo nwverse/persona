@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -126,8 +128,8 @@ func TestArchiveHandsDirectionTasksToMain(t *testing.T) {
 	}
 	e.handedBack(e.s)
 	e.delivered()
-	if got := todoNow(e.s, reminder.ID); got.Supervision != nil || got.RemindAt == nil || !got.RemindAt.Equal(at) || got.DirectionID != direction || got.Origin != "lead1" {
-		t.Fatalf("archiving changed a personal reminder: %+v", got)
+	if got := todoNow(e.s, reminder.ID); got.Supervision != nil || got.RemindAt == nil || !got.RemindAt.Equal(at) || got.DirectionID != "" || got.Origin != "lead1" {
+		t.Fatalf("archiving must clear the ended direction label and preserve the reminder: %+v", got)
 	}
 	if w := serve(e.s, "POST", "/api/v1/assistant/conversations/lead1/unarchive", ""); w.Code != 200 {
 		t.Fatalf("restore: %d %s", w.Code, w.Body)
@@ -144,15 +146,11 @@ func TestDirectionArchiveFailureAndStaleApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := s.store().(*memStore)
-	store.mu.Lock()
-	store.failPut = errors.New("write failed")
-	store.mu.Unlock()
+	store.FailPuts(errors.New("write failed"))
 	if _, err := s.setArchived(ctx, "server", "first", true, titleByUser); err == nil || s.isArchived("first") || !s.isLeader(ctx, "first") {
 		t.Fatalf("archive write failure: %v, leaders %v", err, s.settings(ctx).Leaders)
 	}
-	store.mu.Lock()
-	store.failPut = nil
-	store.mu.Unlock()
+	store.FailPuts(nil)
 	if _, err := s.setArchived(ctx, "server", "second", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}

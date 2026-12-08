@@ -6,6 +6,7 @@ import { conversationDeletionScope, conversationKeyDeleted, onConversationDelete
 import type { DraftImage } from "./drafts";
 import { uuid } from "./format";
 import type { EditedImage } from "./image-edit";
+import { MountReferences } from "./mount-references";
 
 export interface Attachment extends DraftImage {
   id: string;
@@ -15,18 +16,40 @@ export interface Attachment extends DraftImage {
   original?: Blob;
 }
 
+export interface PreparingAttachment {
+  id: string;
+  name: string;
+  url: string;
+}
+
 export function fromDraftImage(image: DraftImage, id = uuid(), edited?: EditedImage, original?: Blob): Attachment {
   const preview = (!edited && original) || base64File(image.name, image.mime, image.data);
   return { ...image, id, url: URL.createObjectURL(preview), edited, original };
 }
 
 const EMPTY: Attachment[] = [];
+const EMPTY_PREPARING: PreparingAttachment[] = [];
 interface ImageDraft {
   scope: string;
   generation: number;
   images: Attachment[];
+  pending: number;
 }
+interface PreparingDraft {
+  scope: string;
+  items: PreparingAttachment[];
+}
+interface ImageMemoryLimits {
+  maxDrafts: number;
+  maxBytes: number;
+}
+let memoryLimits: ImageMemoryLimits = { maxDrafts: 30, maxBytes: 64 * 1024 * 1024 };
 const drafts = new Map<string, ImageDraft>();
+const preparingDrafts = new Map<string, PreparingDraft>();
+const preparingKeys = new Map<string, string>();
+const tileOrder = new Map<string, number>();
+let tileSeq = 0;
+const mounted = new MountReferences();
 const listeners = new Set<() => void>();
 const sending = new Set<{ key: string; images: Attachment[] }>();
 const scope = () => `${credentialOwner()}/${conversationDeletionScope()}`;
@@ -35,6 +58,133 @@ const subscribe = (listener: () => void) => {
   listeners.add(listener);
   return () => listeners.delete(listener);
 };
+
+export function composerImageOrder(id: string): number {
+  return tileOrder.get(id) ?? 0;
+}
+
+function pruneTileOrder(removed: readonly { id: string }[], keep?: ReadonlySet<string>) {
+  for (const item of removed) if (!keep?.has(item.id)) tileOrder.delete(item.id);
+}
+
+function clearPreparingKey(key: string): boolean {
+  const draft = preparingDrafts.get(key);
+  if (!draft) return false;
+  preparingDrafts.delete(key);
+  for (const item of draft.items) {
+    preparingKeys.delete(item.id);
+    tileOrder.delete(item.id);
+  }
+  releaseAttachments(draft.items);
+  return true;
+}
+
+export function getComposerPreparingImages(key: string): PreparingAttachment[] {
+  const draft = preparingDrafts.get(key);
+  return draft && draft.scope === scope() && !conversationKeyDeleted(key) ? draft.items : EMPTY_PREPARING;
+}
+
+export function useComposerPreparingImages(key: string | null): PreparingAttachment[] {
+  return useSyncExternalStore(subscribe, () => key === null ? EMPTY_PREPARING : getComposerPreparingImages(key), () => EMPTY_PREPARING);
+}
+
+/** Synchronously register a preparing placeholder tile before async decode/scaling starts. */
+export function startPreparingComposerImage(key: string, file: File): PreparingAttachment | null {
+  if (conversationKeyDeleted(key)) return null;
+  const currentScope = scope();
+  const existing = preparingDrafts.get(key);
+  if (existing && existing.scope !== currentScope) clearPreparingKey(key);
+  for (const ready of getComposerImages(key)) {
+    if (!tileOrder.has(ready.id)) tileOrder.set(ready.id, ++tileSeq);
+  }
+  const item: PreparingAttachment = { id: uuid(), name: file.name || "image.png", url: URL.createObjectURL(file) };
+  tileOrder.set(item.id, ++tileSeq);
+  preparingKeys.set(item.id, key);
+  const items = preparingDrafts.get(key)?.items ?? EMPTY_PREPARING;
+  preparingDrafts.set(key, { scope: currentScope, items: [...items, item] });
+  emit();
+  return item;
+}
+
+/** Current draft key for an in-flight preparing image (tracks carryDraft moves), or undefined once cancelled/cleared. */
+export function preparingComposerImageKey(id: string): string | undefined {
+  const key = preparingKeys.get(id);
+  if (!key) return undefined;
+  const draft = preparingDrafts.get(key);
+  if (!draft || draft.scope !== scope() || conversationKeyDeleted(key)) {
+    if (draft) clearPreparingKey(key);
+    return undefined;
+  }
+  return key;
+}
+
+/** Cancel and remove an in-flight preparing image, revoking its preview URL immediately. */
+export function cancelPreparingComposerImage(id: string): boolean {
+  const key = preparingKeys.get(id);
+  if (!key) return false;
+  preparingKeys.delete(id);
+  tileOrder.delete(id);
+  const draft = preparingDrafts.get(key);
+  if (!draft) return false;
+  const item = draft.items.find((entry) => entry.id === id);
+  if (!item) return false;
+  const next = draft.items.filter((entry) => entry.id !== id);
+  if (next.length) preparingDrafts.set(key, { scope: draft.scope, items: next });
+  else preparingDrafts.delete(key);
+  releaseAttachments([item]);
+  emit();
+  return true;
+}
+
+/** Promote a preparing image to a ready attachment in-place, reusing its id and object URL without double-revoking. */
+export function finishPreparingComposerImage(id: string, image: DraftImage, original?: Blob): Attachment | null {
+  const key = preparingComposerImageKey(id);
+  if (!key) return null;
+  const draft = preparingDrafts.get(key);
+  const item = draft?.items.find((entry) => entry.id === id);
+  if (!draft || !item) return null;
+  preparingKeys.delete(id);
+  const remaining = draft.items.filter((entry) => entry.id !== id);
+  if (remaining.length) preparingDrafts.set(key, { scope: draft.scope, items: remaining });
+  else preparingDrafts.delete(key);
+
+  const ready: Attachment = { ...image, id: item.id, url: item.url, original };
+  const current = getComposerImages(key);
+  const seq = composerImageOrder(item.id);
+  const insertAt = seq > 0 ? current.findIndex((existing) => composerImageOrder(existing.id) > seq) : -1;
+  const next = insertAt >= 0 ? [...current.slice(0, insertAt), ready, ...current.slice(insertAt)] : [...current, ready];
+  put(key, next);
+  return ready;
+}
+
+function draftBytes(draft: ImageDraft): number {
+  return draft.images.reduce((sum, image) =>
+    sum + 2 * (image.data.length + image.name.length + image.mime.length) + (image.original?.size ?? 0), 0);
+}
+
+/** Evicts unmounted, settled drafts oldest first. The newest draft and in-flight disk reads/writes are retained. */
+export function trimComposerImageMemory(maxDrafts = memoryLimits.maxDrafts, maxBytes = memoryLimits.maxBytes): string[] {
+  let total = 0;
+  for (const draft of drafts.values()) total += draftBytes(draft);
+  const evicted: string[] = [];
+  while (drafts.size > 1 && (drafts.size > maxDrafts || total > maxBytes)) {
+    const victim = [...drafts.entries()].find(([key, draft]) => !mounted.has(key) && draft.pending === 0);
+    if (!victim) break;
+    const [key, draft] = victim;
+    total -= draftBytes(draft);
+    releaseAttachments(draft.images);
+    pruneTileOrder(draft.images);
+    drafts.delete(key);
+    evicted.push(key);
+  }
+  if (evicted.length) emit();
+  return evicted;
+}
+
+/** Tests use small budgets instead of allocating dozens of megabytes. */
+export function setComposerImageMemoryLimitsForTests(next: Partial<ImageMemoryLimits>) {
+  memoryLimits = { ...memoryLimits, ...next };
+}
 
 export function getComposerImages(key: string): Attachment[] {
   const draft = drafts.get(key);
@@ -50,7 +200,8 @@ const loadDisk = () => disk ??= import("./composer-images-idb").catch((error) =>
 let generation = 0;
 
 function putDraft(key: string, images: Attachment[]): ImageDraft {
-  const draft = { scope: scope(), generation: ++generation, images };
+  const draft = { scope: scope(), generation: ++generation, images, pending: 0 };
+  drafts.delete(key); // insertion order is the memory LRU
   drafts.set(key, draft);
   return draft;
 }
@@ -58,13 +209,16 @@ function putDraft(key: string, images: Attachment[]): ImageDraft {
 // A later mutation supersedes both reads and writes, even if the draft is empty again by the time the read returns.
 async function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>) {
   const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
+  draft.pending++;
   try {
     const store = await loadDisk();
     if (current()) await work(store, current);
   } catch {
     // Storage is optional. The live draft is still usable.
   } finally {
+    draft.pending--;
     if (!draft.images.length && drafts.get(key) === draft) drafts.delete(key);
+    trimComposerImageMemory();
   }
 }
 
@@ -82,6 +236,11 @@ export function hydrateComposerImages(key: string) {
 
 export function useComposerImages(key: string | null): Attachment[] {
   const images = useSyncExternalStore(subscribe, () => key === null ? EMPTY : getComposerImages(key), () => EMPTY);
+  useEffect(() => {
+    if (key === null) return;
+    mounted.retain(key);
+    return () => { mounted.release(key); };
+  }, [key]);
   useEffect(() => { if (key !== null) void hydrateComposerImages(key); }, [key]);
   return images;
 }
@@ -90,6 +249,7 @@ function put(key: string, images: Attachment[]) {
   if (!images.length && !drafts.has(key) && !hasImageDraft(key)) return;
   const draft = putDraft(key, images);
   void withDisk(key, draft, (store, current) => store.writeImageDraft(key, images, current));
+  trimComposerImageMemory();
   emit();
 }
 
@@ -99,15 +259,32 @@ export function setComposerImages(key: string, images: Attachment[]) {
     releaseAttachments(images.filter((image) => !previous.includes(image)));
     images = EMPTY;
   }
+  if (preparingDrafts.has(key)) {
+    for (const image of images) if (!tileOrder.has(image.id)) tileOrder.set(image.id, ++tileSeq);
+  }
   releaseAttachments(previous, new Set(images.flatMap(({ url, edited }) => edited ? [url, edited.source] : [url])));
+  pruneTileOrder(previous, new Set(images.map((image) => image.id)));
   put(key, images);
 }
 
 export function moveComposerImages(from: string, to: string) {
+  if (from === to || conversationKeyDeleted(to)) return;
   const images = getComposerImages(from);
-  if (!images.length || from === to || conversationKeyDeleted(to)) return;
-  put(from, EMPTY);
-  put(to, [...images, ...getComposerImages(to)]);
+  const preparing = getComposerPreparingImages(from);
+  if (!images.length && !preparing.length) return;
+  if (preparing.length) {
+    const currentScope = scope();
+    const targetPreparing = getComposerPreparingImages(to);
+    preparingDrafts.delete(from);
+    for (const item of preparing) preparingKeys.set(item.id, to);
+    preparingDrafts.set(to, { scope: currentScope, items: [...preparing, ...targetPreparing] });
+  }
+  if (images.length) {
+    put(from, EMPTY);
+    put(to, [...images, ...getComposerImages(to)]);
+  } else {
+    emit();
+  }
 }
 
 /** Remove the sent snapshot optimistically. Keep its URLs alive until delivery settles or its owner is cleared. */
@@ -120,25 +297,35 @@ export function takeComposerImages(key: string, sent: Attachment[]): (restore: b
   return (restore) => {
     if (!sending.delete(send)) return;
     if (restore && scope() === owner && !conversationKeyDeleted(key)) put(key, [...send.images, ...getComposerImages(key)]);
-    else releaseAttachments(send.images);
+    else {
+      releaseAttachments(send.images);
+      pruneTileOrder(send.images);
+    }
   };
 }
 
 onConversationDeleted((mid, sid) => {
   const key = `${mid}/${sid}`;
+  const clearedPreparing = clearPreparingKey(key);
   setComposerImages(key, EMPTY);
   for (const send of sending) {
     if (send.key !== key) continue;
     sending.delete(send);
     releaseAttachments(send.images);
+    pruneTileOrder(send.images);
   }
+  if (clearedPreparing) emit();
 });
 
 function clearOwner() {
-  const changed = drafts.size > 0;
+  const changed = drafts.size > 0 || preparingDrafts.size > 0;
   for (const draft of drafts.values()) releaseAttachments(draft.images);
+  for (const draft of preparingDrafts.values()) releaseAttachments(draft.items);
   for (const send of sending) releaseAttachments(send.images);
   drafts.clear();
+  preparingDrafts.clear();
+  preparingKeys.clear();
+  tileOrder.clear();
   sending.clear();
   if (disk || imageDraftMarkers().length) {
     const owner = imageDraftOwner();

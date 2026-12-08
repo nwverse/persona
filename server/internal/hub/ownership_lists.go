@@ -24,6 +24,7 @@ import (
 // list); each item gets "manager". The rest of the answer is the default manager's.
 var mergedLists = map[string]string{
 	"GET /api/v1/inbox":                   "items",
+	"GET /api/v1/inbox/sources":           "source_options",
 	"GET /api/v1/todos":                   "todos",
 	"GET /api/v1/extensions":              "extensions",
 	"GET /api/v1/extensions/-/web-shells": "web_shells",
@@ -55,10 +56,11 @@ func (a listAnswer) ok() bool { return a.status >= 200 && a.status < 300 }
 
 // bufferedWriter keeps what a handler writes (a manager's answer to a list request).
 type bufferedWriter struct {
-	header   http.Header
-	status   int
-	body     bytes.Buffer
-	localize *inboxLocalize // what its listAnswer gets (forwardInboxList)
+	header          http.Header
+	status          int
+	body            bytes.Buffer
+	localize        *inboxLocalize // what its listAnswer gets (forwardInboxList)
+	busDecodeFailed bool
 }
 
 func newBufferedWriter() *bufferedWriter { return &bufferedWriter{header: http.Header{}} }
@@ -76,6 +78,21 @@ func (b *bufferedWriter) WriteHeader(code int) {
 	if b.status == 0 {
 		b.status = code
 	}
+}
+
+func (b *bufferedWriter) listAnswer(id string) listAnswer {
+	return listAnswer{id: id, status: cmp.Or(b.status, http.StatusOK), header: b.header, body: b.body.Bytes(), localize: b.localize}
+}
+
+// writeBusDecodeFailure sends a malformed bus reply's 502 before it can be skipped as an unavailable manager.
+func (b *bufferedWriter) writeBusDecodeFailure(w http.ResponseWriter) bool {
+	if !b.busDecodeFailed {
+		return false
+	}
+	copyHeader(w.Header(), b.header)
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
+	return true
 }
 
 // listManagers are the managers a merged list asks: the default first, then the others connected now, by id.
@@ -152,6 +169,9 @@ func (h *Hub) mergedAsk(w http.ResponseWriter, r *http.Request) ([]string, []byt
 	} else if r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path) {
 		ids, err = h.retainedListManagers(r.Context())
 		if err != nil {
+			if writeClientClosedRequest(w, r) {
+				return nil, nil, false
+			}
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return nil, nil, false
 		}
@@ -175,34 +195,59 @@ func (h *Hub) mergedAsk(w http.ResponseWriter, r *http.Request) ([]string, []byt
 // answer is given as it is. A paginated to-dos read is one manager's (pagedTodoList): its cursor cannot name rows of
 // another manager's list.
 func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask func(w http.ResponseWriter, r *http.Request, id string)) {
-	if key == "todos" && (r.URL.Query().Has("limit") || r.URL.Query().Has("cursor")) {
-		h.pagedTodoList(w, r, key, ask)
-		return
+	var todoGeneration uint64
+	if key == "todos" {
+		if query := r.URL.Query(); query.Has("limit") || query.Has("cursor") {
+			h.pagedTodoList(w, r, key, ask)
+			return
+		}
+		if r.Method == http.MethodGet {
+			todoGeneration = h.todoAnswers.generation()
+		}
 	}
 	ids, body, ok := h.mergedAsk(w, r)
 	if !ok {
 		return
 	}
+	var todoShape todoAnswerShape
+	if key == "todos" && r.Method == http.MethodGet && len(body) == 0 {
+		todoShape = h.todoAnswerShape(r)
+	}
 	var answers []listAnswer
 	for _, id := range ids {
-		bw := newBufferedWriter()
 		asked := withBody(r, body)
+		var ans listAnswer
 		if key == "todos" {
-			asked.Header.Del("If-None-Match") // the merged list's validator is the hub's: a manager's 304 would leave its todos out
-		}
-		ask(bw, asked, id)
-		ans := listAnswer{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes(), localize: bw.localize}
-		if key == "todos" && ans.ok() {
-			h.noteTodoOwners(&ans)
+			ans, ok = h.askTodoList(w, asked, id, todoShape, todoGeneration, ask)
+			if !ok {
+				return
+			}
+			if ans.ok() {
+				h.noteTodoOwners(&ans)
+			}
+		} else {
+			bw := newBufferedWriter()
+			ask(bw, asked, id)
+			if bw.writeBusDecodeFailure(w) {
+				return
+			}
+			ans = bw.listAnswer(id)
 		}
 		answers = append(answers, ans)
 	}
 	if key == "todos" {
+		if slices.Contains(r.URL.Query()["fields"], assistantwire.TodoFieldsNotes) && writeUnsupportedTodoNotes(w, answers) {
+			return
+		}
 		writeTaggedList(w, r, key, answers, todoListSums(answers)) // the counts added up (todo_view.go)
 		return
 	}
 	if key == "web_shells" {
 		writeMergedWebShells(w, answers)
+		return
+	}
+	if key == "source_options" {
+		writeInboxSourceOptions(w, answers)
 		return
 	}
 	writeMerged(w, key, answers)
@@ -288,7 +333,7 @@ func (h *Hub) pagedList(w http.ResponseWriter, r *http.Request, key string, ask 
 	}
 	bw := newBufferedWriter()
 	ask(bw, r, id)
-	writeMerged(w, key, []listAnswer{{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes(), localize: bw.localize}})
+	writeMerged(w, key, []listAnswer{bw.listAnswer(id)})
 }
 
 // pagedTodoList answers a paginated to-dos read from one manager. A cursor belongs to one manager's list, so merging
@@ -301,6 +346,8 @@ func (h *Hub) pagedTodoList(w http.ResponseWriter, r *http.Request, key string, 
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, err)
 		return
 	}
+	r = r.Clone(r.Context())
+	r.Header.Del("If-None-Match") // the client's validator is for the hub's unpaged list
 	if named == "" {
 		ids, err := h.retainedListManagers(r.Context())
 		if err != nil {
@@ -316,9 +363,7 @@ func (h *Hub) pagedTodoList(w http.ResponseWriter, r *http.Request, key string, 
 				errors.New("a paginated to-do list is one manager's: name it with X-Persona-Manager or the manager query parameter"))
 			return
 		}
-		named = ids[0]
-		r = r.Clone(r.Context())
-		r.Header.Set(assistantwire.ManagerHeader, named)
+		r.Header.Set(assistantwire.ManagerHeader, ids[0])
 	}
 	id, ok := h.owner(w, r, h.byRequest)
 	if !ok {
@@ -326,7 +371,7 @@ func (h *Hub) pagedTodoList(w http.ResponseWriter, r *http.Request, key string, 
 	}
 	bw := newBufferedWriter()
 	ask(bw, r, id)
-	ans := listAnswer{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes(), localize: bw.localize}
+	ans := bw.listAnswer(id)
 	if ans.ok() {
 		// Older managers ignore limit and cursor and answer the complete list. Even a final page
 		// from a pagination-aware manager explicitly includes has_more=false.

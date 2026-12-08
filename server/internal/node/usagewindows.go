@@ -48,19 +48,20 @@ const (
 )
 
 type usageWindowsState struct {
-	round        sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
-	restore      sync.Once
-	disk         sync.Mutex // orders saves and removal without holding mu during disk writes
-	mu           sync.Mutex
-	off          bool // the hub said usage_windows false
-	cancel       context.CancelFunc
-	at           time.Time
-	accounts     map[string]proto.UsageNodeAccount // by reporting source
-	dirty        bool                              // accounts need saving
-	scanRestored bool                              // still need to scan local files over the restored samples
-	scanGen      uint64                            // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
-	claudeProbes map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
-	agyProbes    map[string]agyUsageProbe          // by launcher name
+	round              sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
+	restore            sync.Once
+	disk               sync.Mutex // orders saves and removal without holding mu during disk writes
+	mu                 sync.Mutex
+	off                bool // the hub said usage_windows false
+	cancel             context.CancelFunc
+	at                 time.Time
+	accounts           map[string]proto.UsageNodeAccount // by reporting source
+	dirty              bool                              // accounts need saving
+	scanRestored       bool                              // still need to scan local files over the restored samples
+	scanGen            uint64                            // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
+	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
+	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
+	agyProbes          map[string]agyUsageProbe          // by launcher name
 }
 
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off
@@ -80,7 +81,7 @@ func (n *Node) setUsageWindows(on bool) {
 		}
 		st.at, st.accounts, st.claudeProbes = time.Time{}, nil, nil
 		st.agyProbes = nil
-		st.dirty, st.scanRestored = false, false
+		st.dirty, st.scanRestored, st.builtinAgyInferred = false, false, false
 	}
 	st.mu.Unlock()
 	if !on {
@@ -125,7 +126,7 @@ func (n *Node) refreshUsageWindows(ctx context.Context) {
 
 	homes := n.usageWindowCodexHomes()
 	claudeDirs := n.usageWindowClaudeDirs()
-	found := n.collectUsageWindows(time.Now(), homes)
+	found := n.collectUsageWindowsWithClaudeDirs(time.Now(), homes, claudeDirs)
 	collectCodexAppUsage(ctx, homes, found)
 	probeUpdates := n.collectClaudeCLIUsage(ctx, claudeDirs, prevClaudeProbes, found)
 	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, found)
@@ -208,7 +209,9 @@ func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) p
 	sort.Strings(keys)
 	out := proto.UsageSnapshot{Enabled: true, CollectedAt: at, Accounts: []proto.UsageNodeAccount{}}
 	for _, k := range keys {
-		out.Accounts = append(out.Accounts, view[k])
+		a := view[k]
+		sanitizeClaudeDetailsAccount(&a)
+		out.Accounts = append(out.Accounts, a)
 	}
 	return out
 }
@@ -223,7 +226,7 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 		}
 	}
 	for k, a := range found {
-		previous := out[k]
+		previous, hadPrev := out[k]
 		if previous.AccountKey != "" && a.AccountKey == "" && !a.SampledAt.After(previous.SampledAt) {
 			continue
 		}
@@ -235,8 +238,19 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 			}
 			a.Name, a.Plan, a.AccountKey = previous.Name, previous.Plan, previous.AccountKey
 		}
+		// Preserve a carried Claude tier on an unnamed status-line drop across repeated refreshes and CLI sample
+		// expiry while its active plan window still identifies the same account. Named drops (Details != nil) own
+		// their own persona_account metadata and never inherit heuristic plans from unnamed CLI readings.
+		if isClaudeStatusKey(k) && hadPrev && previous.Details == nil && a.Details == nil &&
+			a.Plan == "" && previous.Plan != "" && sameClaudeAccount(previous.UsageAccount, a.UsageAccount) {
+			a.Plan = previous.Plan
+			if a.Name == "" || a.Name == "Claude" {
+				a.Name = claudeAccountName(previous.Plan)
+			}
+		}
 		out[k] = a
 	}
+	carryClaudeCLIPlansToStatus(out)
 	return out
 }
 
@@ -285,17 +299,31 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	a.ReadingSource = "" // A runtime event is independent of this node's rollout reader.
 	a.Windows = liveWindows(windows, now)
 	a.SampledAt = a.SampledAt.UTC()
-	inferredLocally := enrichLegacyAgyUsage(&a, &accountKey, now)
 
 	h.mu.Lock()
 	base := "runtime:" + h.hello.Runtime
 	h.mu.Unlock()
+	isBuiltinAgy := base == "runtime:"+agyRuntimeID && isAgyUsageProvider(a.Provider)
+	n.restoreUsageWindows(now)
+	st := &n.usageWin
+	skipLocalStatus := false
+	if isBuiltinAgy && accountKey == "" && strings.EqualFold(a.Name, "Antigravity") {
+		st.mu.Lock()
+		if st.off {
+			st.mu.Unlock()
+			return
+		}
+		skipLocalStatus = !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(st.accounts)
+		st.mu.Unlock()
+	}
+	var inferredLocally bool
+	if !skipLocalStatus {
+		inferredLocally = enrichLegacyAgyUsage(&a, &accountKey, now)
+	}
 	source := base
 	if accountKey != "" {
 		source += ":" + accountKey
 	}
-	n.restoreUsageWindows(now)
-	st := &n.usageWin
 	st.mu.Lock()
 	if st.off {
 		st.mu.Unlock()
@@ -306,11 +334,37 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 		return
 	}
 	accounts := st.copyAccounts()
-	if accountKey != "" {
-		if inferredLocally && !replaceSingleAgyRuntimeUsage(accounts, base, a.SampledAt) {
-			st.mu.Unlock()
-			return
+	if isBuiltinAgy {
+		switch {
+		case inferredLocally:
+			// Never let a concurrent local-status probe overwrite a modern verified or named built-in runtime:agy entry.
+			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
+				st.mu.Unlock()
+				return
+			}
+		case accountKey == "" && strings.EqualFold(a.Name, "Antigravity"):
+			// Preserve an existing modern verified/named built-in runtime:agy snapshot across transient GetUserStatus
+			// failures (or tier-only placeholder responses) without forging a newer timestamp or duplicate entry.
+			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
+				st.mu.Unlock()
+				return
+			}
+			if st.builtinAgyInferred && !replaceBuiltinAgyRuntimeUsage(accounts, source, a.SampledAt) {
+				st.mu.Unlock()
+				return
+			}
+		default:
+			if !replaceBuiltinAgyRuntimeUsage(accounts, source, a.SampledAt) {
+				st.mu.Unlock()
+				return
+			}
 		}
+	}
+	if inferredLocally && !replaceSingleAgyRuntimeUsage(accounts, base, a.SampledAt) {
+		st.mu.Unlock()
+		return
+	}
+	if accountKey != "" {
 		if legacy, ok := accounts[base]; ok && (strings.EqualFold(legacy.Provider, a.Provider) ||
 			isAgyUsageProvider(legacy.Provider) && isAgyUsageProvider(a.Provider)) {
 			delete(accounts, base)
@@ -322,6 +376,12 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 		accounts[source] = proto.UsageNodeAccount{UsageAccount: a, AccountKey: accountKey, SourceKey: source}
 	}
 	st.setAccounts(accounts, now)
+	if isBuiltinAgy {
+		st.builtinAgyInferred = inferredLocally && len(a.Windows) > 0
+		if !inferredLocally && (accountKey != "" || !strings.EqualFold(a.Name, "Antigravity")) {
+			invalidateAgyIdentityCache()
+		}
+	}
 	st.mu.Unlock()
 	n.persistUsageWindows()
 }
@@ -342,8 +402,15 @@ func (n *Node) readableUsageCodexHomes(homes []string) []string {
 
 // collectUsageWindows reads the local files of every source once.
 func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]proto.UsageNodeAccount {
+	return n.collectUsageWindowsWithClaudeDirs(now, homes, nil)
+}
+
+func (n *Node) collectUsageWindowsWithClaudeDirs(now time.Time, homes, claudeDirs []string) map[string]proto.UsageNodeAccount {
 	out := map[string]proto.UsageNodeAccount{}
 	pass := newCodexListPass()
+	if n.codices != nil {
+		pass.index = &n.codices.index
+	}
 	for _, home := range n.readableUsageCodexHomes(homes) {
 		if a, ok := codexUsageAccountIn(home, now, pass); ok {
 			source := codexUsageKey(usageRealPath(home))
@@ -351,6 +418,7 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 		}
 	}
 	files, _ := filepath.Glob(filepath.Join(n.dir, "usage", "claude*.json"))
+	var statusKeys []string
 	for _, p := range files {
 		st, err := os.Stat(p)
 		if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 || now.Sub(st.ModTime()) > usageWindowsMaxAge {
@@ -361,7 +429,25 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 			continue
 		}
 		if a, ok := parseClaudeStatusLimits(data, st.ModTime(), now); ok {
-			out["claude:"+filepath.Base(p)] = proto.UsageNodeAccount{UsageAccount: a, Details: parseClaudeStatusAccount(data)}
+			key := "claude:" + filepath.Base(p)
+			out[key] = proto.UsageNodeAccount{UsageAccount: a, Details: parseClaudeStatusAccount(data)}
+			statusKeys = append(statusKeys, key)
+		}
+	}
+	// Enrich a status-line-only Claude account from local .claude.json only when both the drop and the computer's
+	// Claude config directory are unambiguous (one unnamed drop and one Claude config directory).
+	if len(statusKeys) == 1 {
+		key := statusKeys[0]
+		entry := out[key]
+		if entry.Plan == "" && entry.Details == nil {
+			dirs := claudeDirs
+			if dirs == nil {
+				dirs = n.usageWindowClaudeDirs()
+			}
+			if len(dirs) == 1 {
+				applyClaudeLocalPlan(&entry.UsageAccount, readClaudeLocalPlan(n.claudeConfigPathForDir(dirs[0])))
+				out[key] = entry
+			}
 		}
 	}
 	return out

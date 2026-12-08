@@ -139,6 +139,10 @@ func (n *Node) outsideSource(c claudeProc) string {
 // claudeSessions lists live claudes outside Persona's panes that are not in seen, including placeholders before
 // their first transcript: background sessions, the desktop app's, and sessions in other terminals.
 func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePanes map[string]bool) []proto.Session {
+	return n.claudeSessionsIn(procs, seen, livePanes, nil)
+}
+
+func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePanes map[string]bool, pass *codexListPass) []proto.Session {
 	if len(procs) == 0 {
 		n.setOutsideListed(nil)
 		return nil
@@ -152,7 +156,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if seen[id] || listed[id] {
 			continue // a pane lists it (and a cli claude's environment is not read for nothing)
 		}
-		if sess := n.claudeProcHerdrSession(c); n.herdrSessionBlocked(sess) && !n.isAssistantSession(id) && !n.keptSessions()[id] {
+		if sess := n.claudeProcHerdrSession(c); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(id, pass) && !n.keptSessions()[id] {
 			n.noteHerdrSessionID(id, sess)
 			continue
 		}
@@ -160,7 +164,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if source == "" {
 			continue
 		}
-		p := n.transcriptPath(id)
+		p := n.transcriptPathIn(id, pass)
 		var m quickMeta
 		var updatedAt time.Time
 		var rev int64
@@ -170,7 +174,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			updatedAt = time.UnixMilli(c.StartedAt).UTC()
 		}
 		if p != "" {
-			st, err := os.Stat(p)
+			st, err := pass.stat(p)
 			if err == nil {
 				m = n.meta(p, st)
 				updatedAt, rev = lastUsed(m, st), st.Size()
@@ -183,19 +187,25 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if !ok {
 			status = proto.StatusUnknown
 		}
+		desktopArchived := false
 		if source == proto.SourceClaudeDesktop {
 			if desktop == nil {
 				d := readClaudeDesktopIndex(n.home)
 				desktop = &d
 			}
-			// Its last turn ended while nobody looked: Unread until it is seen (claudedesktop_unread.go).
-			if status == proto.StatusIdle && n.desktopTurnUnread(id, *desktop) {
+			desktopArchived = desktop.archived(id)
+			if desktopArchived {
+				if status == proto.StatusDone {
+					status = proto.StatusIdle
+				}
+			} else if status == proto.StatusIdle && n.desktopTurnUnread(id, *desktop) {
+				// Its last turn ended while nobody looked: Unread until it is seen (claudedesktop_unread.go).
 				status = proto.StatusDone
 			}
 		}
 		// Its turn ended on the app's end-of-turn question to the owner, marked blocked: it waits on them (#16406).
 		endAsk := ""
-		if p != "" && source == proto.SourceClaudeDesktop && (status == proto.StatusIdle || status == proto.StatusDone) {
+		if p != "" && source == proto.SourceClaudeDesktop && !desktopArchived && (status == proto.StatusIdle || status == proto.StatusDone) {
 			if endAsk = endOfTurnAsk(p); endAsk != "" {
 				status = proto.StatusBlocked
 			}
@@ -257,9 +267,22 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if endAsk != "" && s.AttentionReason == "" {
 			s.AttentionReason = endAsk // the owner answers it with a message, which reaches it through its inbox
 		}
+		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
+			settleDownstreamArchived(&s)
+		}
 		hasActiveCard := n.activeAsks.active(id) || n.ccPlugins.hasActivePermission(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
-		if hasActiveCard || hasPublishedAsk {
+		// Reconcile the pane-less held records before deriving the card capability (#26490): a record whose
+		// message was taken or whose Held-dialog episode ended on the computer is pruned, so the Approve grant
+		// below and the session.screen projection both stop reviving the stale card.
+		if s.PaneID == "" && n.heldSends.hasRecords(id) {
+			n.reconcileHeldSends(id, c)
+		}
+		// A pane-less desktop/IDE Claude with a transcript-confirmed held peer message has the read-only held card
+		// (#25972); its only phone action is Dismiss (hand back to the computer), which the clients' answer gate
+		// admits only with the session's approve capability, exactly as for the clq_ question cards.
+		hasReadOnlyHeld := s.PaneID == "" && n.heldSends.hasConfirmed(id, time.Now())
+		if hasActiveCard || hasPublishedAsk || hasReadOnlyHeld {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true}
 			}
@@ -293,6 +316,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			s.Title = c.Name
 		}
 		n.setSessionContext(&s, m)
+		n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
 		if m.agentIntroduced || (desktop != nil && desktop.scheduled[id]) ||
 			(transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop) {
 			s.SetAgentIntroduced(true)
@@ -307,7 +331,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			}
 		}
 		s.ModelFallback = m.modelFallback
-		s.Activity, s.ActivityAt = m.activityOf()
+		m.putActivity(&s)
 		var level string
 		var observedAt time.Time
 		if source == proto.SourceClaudeDesktop {
@@ -328,7 +352,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if source == proto.SourceClaudeDesktop {
 			n.decorateClaudeDesktop(&s, *desktop, projects)
 		}
-		n.decorate(&s)
+		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
 	n.setOutsideListed(listed)
@@ -474,7 +498,7 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 		return false, nil
 	}
 	p.fromMode = n.peerAttest(ctx, c, id)
-	_, p.source = ctx.Value(sourceDeliveryKey{}).(string)
+	p.voice = peerVoiceOf(ctx) // only the owner's own words read as the user's (#25790)
 	err = peerSendAt(ctx, p, id, text, priority)
 	var pe *errPeer
 	if asPeer(err, &pe) {
@@ -498,6 +522,13 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 	if err != nil {
 		log.Printf("send %s: claude %d's inbox: %v", id, c.pid, err)
 		return true, uncertain(err)
+	}
+	if !p.voice.owner {
+		// The hold notice (when Claude writes one) names why and is the evidence the message is actually held: keep
+		// both with the record so the pane-less read-only card can show the same grey reason line as the terminal's
+		// held dialog and is only projected once the notice exists (#25972).
+		cause, held := peerHeldNotice(n.transcriptPath(id), offset)
+		n.heldSends.add(id, text, relayFromOf(ctx), cause, held, time.Now(), offset) // its card names the sender and shows all of it (#25941)
 	}
 	if peerHeldSeen(n.transcriptPath(id), offset) {
 		log.Printf("send %s: written to claude %d's inbox, not taken within %s: it holds it for approval at the computer", id, c.pid, peerConfirmWait)
@@ -793,7 +824,12 @@ func (n *Node) interruptOutside(ctx context.Context, id string) (handled bool, e
 	if st, err := os.Stat(n.transcriptPath(id)); err == nil {
 		offset = st.Size()
 	}
+	// The owner's Stop says the user pressed it; any other (a manager's session.interrupt) says Persona asked (#25790).
+	p.voice = peerVoiceOf(ctx)
 	stop := prompts.PeerStop()
+	if !p.voice.owner {
+		stop = prompts.PeerRelayStop()
+	}
 	p.fromMode = n.peerAttest(ctx, c, id)
 	err = peerSendAt(ctx, p, id, stop, peerNow)
 	var pe *errPeer

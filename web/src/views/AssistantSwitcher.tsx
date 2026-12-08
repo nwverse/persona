@@ -10,7 +10,7 @@ import { useAssistantIdentity } from "../lib/assistant-identity";
 import { BREATHING, connStatus, phaseTone, type ConnPhase } from "../lib/connection";
 import { chooseManager, useShownManager } from "../lib/manager-choice";
 import { useManagerBadges } from "../lib/manager-attention";
-import { loadRoster, managerError, managerOf, multiManager, renewCode, statusLine, switcherLine, useRoster, type InstallCode, type Manager, type Tone } from "../lib/managers";
+import { loadRoster, managerError, managerOf, renewCode, statusLine, switcherLine, switcherShowsSeveral, useRoster, type InstallCode, type Manager, type Tone } from "../lib/managers";
 import { refreshReadiness } from "../lib/readiness";
 import { navigate, type Route } from "../lib/router";
 import { routeAfterSwitch } from "../lib/persona-nav";
@@ -36,6 +36,9 @@ const NewManager = lazyDialog(() => import("./ManagerInstall").then((m) => m.New
 const CodeDialog = lazyDialog<CodeProps>(() => import("./ManagerInstall").then(({ CodeDialog: Code }) => ({ open: _open, ...rest }: CodeProps) => <Code {...rest} />));
 // Roster, appearance and hub rows load only when their menu opens; the eager owner below retains every dialog and action state.
 const SwitcherMenu = lazyOverlay(() => import("./AssistantSwitcherMenu").then((m) => m.AssistantSwitcherMenu));
+/** Its menu's code, fetched once the pointer is over its button (or a key or finger on it): loaded by the click, the
+ *  menu opens on it rather than a beat later (#23823). A failed fetch is tried again on the open. */
+const preloadMenu = () => void SwitcherMenu.preload().catch(() => {});
 
 // The install codes this page was given, by manager: a row still installing shows its code again while it lasts,
 // rather than asking for a new one (which ends the old).
@@ -87,11 +90,10 @@ const DefaultAssistantFace = memo(function DefaultAssistantFace({ tone, waiting 
   );
 });
 
-// Waiting counts keep their separate gate: only several installed assistants subscribe to sessions and cards. One
-// assistant still shows identity and the roster without subscribing to those counts, and SwitcherRow stays mounted
-// across roster arrival so the avatar and menu never flash or reset.
+// The collector subscribes to sessions and cards when the switcher lists several assistants.
+// SwitcherRow stays mounted across roster arrival so the avatar and menu keep their state.
 export const AssistantSwitcher = memo(function AssistantSwitcher(props: SwitcherProps) {
-  const several = multiManager(useRoster());
+  const several = switcherShowsSeveral(useRoster());
   const [badges, setBadges] = useState<Record<string, number>>(NO_BADGES);
   return (
     <>
@@ -235,6 +237,9 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
       <button
         type="button"
         onClick={menu.open}
+        onPointerEnter={preloadMenu}
+        onPointerDown={preloadMenu}
+        onFocus={preloadMenu}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
         aria-label={me ? t(othersWaiting ? "sidebar.switcher_label_waiting" : "sidebar.switcher_label", { name }) : undefined}
@@ -277,7 +282,7 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
 /** Settings' Switch beside "<name>'s settings": the sidebar's list of assistants (the same rows: switch, New assistant,
  *  Manage assistants…) under a text button. Shown with one assistant too; a hub without a roster has none to show. */
 export function AssistantSwitchButton({ route }: { route: Route }) {
-  const several = multiManager(useRoster());
+  const several = switcherShowsSeveral(useRoster());
   const [badges, setBadges] = useState<Record<string, number>>(NO_BADGES);
   return (
     <>
@@ -298,6 +303,9 @@ function SwitchButton({ route, badges }: { route: Route; badges: Record<string, 
       <button
         type="button"
         onClick={menu.open}
+        onPointerEnter={preloadMenu}
+        onPointerDown={preloadMenu}
+        onFocus={preloadMenu}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
         aria-label={t("settings-nav.switch_label")}

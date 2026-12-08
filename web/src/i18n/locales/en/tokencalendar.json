@@ -21,7 +21,7 @@
   "hour_note": "Each square is an hour in your time zone, shaded by where it ranks among the week's hours.",
   "hour_grid": "Tokens by the hour, the last 7 days. Arrow keys pick an hour.",
   "hour_line": "{day} {hour} · {tokens} tokens",
-  "count_note": "Input, output, cache write and cache read added up: the same count as Today on the Machines page.",
+  "count_note": "Input, output, cache write and cache read added up: the same count as Today's tokens at the top of this page.",
   "failed": "Can't reach the hub. This refreshes automatically once it's back.",
   "by_project": "By project",
   "days_3": "3 days",
@@ -51,5 +51,8 @@
   "by_launcher": "By launcher",
   "by_hour_plain": "By the hour",
   "launcher_terminal": "Opened in a terminal",
-  "project_unknown_model": "Unknown model"
+  "project_unknown_model": "Unknown model",
+  "unknown_model_note": "Usage whose records name no model",
+  "other_models_one": "{count} other model",
+  "other_models_other": "{count} other models"
 }

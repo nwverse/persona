@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Each built-in entry of the sidebar draws a glyph of its own (#16282), so a monochrome sidebar and the folded rail
 // tell them apart: the main chat's row, every page of the sidebar's table (useNavPages, the optional ones turned on),
-// History (where its row is, by the hub's features), All Persona chats and New chat. Scheduled tasks and History both
+// History (where its row is, by the hub's features) and New chat. The chat history footer uses a disclosure chevron.
+// Scheduled tasks and History both
 // drew `clock`, the main chat and Overview both `home`. The glyphs are compared as drawn (the svg's markup), so two
 // icon names with the same paths count as one glyph. The entries this issue changed, Overview and History, also draw no
 // glyph an extension's page can name: an extension may name any icon of the vocabulary for its nav_page. Every
@@ -22,6 +23,10 @@ vi.mock("../lib/workspace-board-setting", async (original) => ({
 vi.mock("../lib/starred-summary", async (original) => ({
   ...(await original<typeof import("../lib/starred-summary")>()),
   useStarredCount: () => 0,
+}));
+vi.mock("../lib/artifacts-availability", async (original) => ({
+  ...(await original<typeof import("../lib/artifacts-availability")>()),
+  useArtifactsEnabled: () => true,
 }));
 import { t } from "../i18n";
 import { MODULES } from "../modules";
@@ -154,14 +159,18 @@ describe("the sidebar's built-in entries (#16282)", () => {
   it.each([
     { where: "History after the Agents list", features: ["tasks_contracts_v1"] },
     { where: "History under Pending, in the Agents list's place", features: ["sessions_dimensions", "lark", "tasks_contracts_v1"] },
+    { where: "To-dos, before it splits into Personal To-dos and Tasks", features: [] },
   ])("draw pairwise distinct icons: $where", async ({ features }) => {
     await render(features, <Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />);
-    // the optional pages are on, so the whole table is checked
-    expect(pages.map((p) => p.k)).toEqual(expect.arrayContaining(["home", "inbox", "messages", "starred", "workspace-board", "todos", "tasks", "routines", "kb", "machines", "settings", ...MODULE_PAGES]));
+    // the optional pages are on, so the whole table is checked; with the Task Kernel and Personal To-dos, Tasks and
+    // Personal To-dos stand in To-dos' place (#24893)
+    const split = features.includes("tasks_contracts_v1");
+    const modules = MODULE_PAGES.filter((page) => split || page !== "personal-todos");
+    expect(pages.map((p) => p.k)).toEqual(expect.arrayContaining(["home", "inbox", "messages", "starred", "workspace-board", split ? "tasks" : "todos", "routines", "kb", "machines", "published", "settings", ...modules]));
+    expect(pages.some((p) => p.k === "todos")).toBe(!split);
     const entries: Record<string, string | undefined> = {
       [t("sidebar.main_chat")]: glyph(host.querySelector(`a[aria-description="${t("sidebar.persona_main")}"]`)),
       [t("work-entry.title")]: glyph(linkTo(href({ name: "terminal" }), t(features.includes("sessions_dimensions") ? "work-entry.all" : "work-entry.title"))),
-      [t("sidebar.all_chats")]: glyph(linkTo(href({ name: "history" }))),
       [t("sidebar.new_chat")]: glyph(linkTo(href({ name: "persona-new" }))),
     };
     const inMenu = await headMenuGlyphs();
@@ -170,6 +179,15 @@ describe("the sidebar's built-in entries (#16282)", () => {
     // every entry is drawn with an icon, so a missing row cannot pass as distinct
     expect(Object.entries(entries).filter(([, g]) => !g).map(([name]) => name)).toEqual([]);
     expect(clashes(entries)).toEqual([]);
+  });
+
+  it("draws only a decorative chevron on the chat history footer", async () => {
+    await render([], <Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    const footer = linkTo(href({ name: "history" }));
+    expect(footer?.textContent).toContain(t("sidebar.view_all_chats"));
+    expect(footer?.querySelectorAll("svg")).toHaveLength(1);
+    expect(footer?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(glyph(footer)).toBe([...drawnGlyphs(["chevronRight"]).keys()][0]);
   });
 
   it("Overview and History draw no glyph an extension's page can name", async () => {

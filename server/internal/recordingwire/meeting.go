@@ -147,13 +147,14 @@ const (
 // revision is kept in photos.json (recording_photos.go); PartAsks', PartTopics' and PartHighlights' in live.json, and
 // PartLines' is the live log's length (live.go); the others' in meeting.json.
 const (
-	PartRoom     = "room"
-	PartAsks     = "asks"
-	PartPrivate  = "private"
-	PartFollowup = "followup"
-	PartPhotos   = "photos"
-	PartLines    = "lines"
-	PartTopics   = "topics"
+	PartRoom      = "room"
+	PartAsks      = "asks"
+	PartPrivate   = "private"
+	PartFollowup  = "followup"
+	PartPhotos    = "photos"
+	PartArtifacts = "artifacts"
+	PartLines     = "lines"
+	PartTopics    = "topics"
 	// PartHighlights is the room's highlights of the meeting so far (phase 2b, live.go HighlightsSet).
 	PartHighlights = "highlights"
 	// PartSpeakers is the meeting's speaker list, state and timeline (#17674, meeting.json).
@@ -192,6 +193,9 @@ type Meeting struct {
 	// Speakers is the meeting's speaker list, state and quality (#17674): nil until speaker separation runs or a
 	// timeline is imported. Kept when a transcript is trimmed.
 	Speakers *MeetingSpeakers `json:"speakers,omitempty"`
+	// Capture is server-internal capture state (for example, a Lark meeting bot session) used for pagination
+	// and restart recovery. Nil for phone, watch and web recordings.
+	Capture *MeetingCapture `json:"capture,omitempty"`
 	// Revs are the parts' revisions (PartRoom, PartPrivate, PartFollowup, PartTranscription, PartSpeakers): each only goes up.
 	Revs map[string]int64 `json:"revs,omitempty"`
 }
@@ -222,6 +226,10 @@ func (m Meeting) Clone() Meeting {
 	out.Transcription = m.Transcription.Clone()
 	out.Handoffs = slices.Clone(m.Handoffs)
 	out.Speakers = m.Speakers.Clone()
+	if m.Capture != nil {
+		c := *m.Capture
+		out.Capture = &c
+	}
 	return out
 }
 

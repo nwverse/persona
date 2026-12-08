@@ -74,14 +74,76 @@ test('a request the service refuses as it is names its cause and is the user\'s 
   assert.equal(stepsToItems([input, step]).items.at(-1).text, `API Error: ${INVALID_MEDIA_TEXT} (INVALID_MEDIA)`)
   const generic = (errorCode, shortError) => nativeErrorStep({ ...invalidMedia, errorMessage: { error: {
     userErrorMessage: 'Agent execution terminated due to error.', shortError, errorCode } } }, 0).turn_error
-  // Only the wording changes for failures worth a Continue, or the transient 401 the runtime retries.
-  assert.deepEqual(generic(503, 'UNAVAILABLE (code 503): overloaded'), { turn_error: 'UNAVAILABLE (code 503): overloaded' })
+  // HTTP 503 classifies as transient capacity_unavailable; 401 and 408 stay unclassified for runtime retry.
+  assert.deepEqual(generic(503, 'UNAVAILABLE (code 503): overloaded'), {
+    turn_error: 'UNAVAILABLE (code 503): overloaded',
+    turn_error_kind: 'transient',
+    turn_error_code: 'capacity_unavailable',
+  })
   assert.deepEqual(generic(401, TRANSIENT_401), { turn_error: TRANSIENT_401 })
   assert.deepEqual(generic(408, 'DEADLINE_EXCEEDED (code 408)'), { turn_error: 'DEADLINE_EXCEEDED (code 408)' })
   assert.deepEqual(generic(400, undefined), { turn_error: 'Agent execution terminated due to error.', turn_error_kind: 'user' })
   // A specific message of the user's own stays as it is.
   assert.deepEqual(nativeErrorStep({ ...invalidMedia, errorMessage: { error: { userErrorMessage: 'Model not available', errorCode: 404 } } }, 0)
     .turn_error, { turn_error: 'Model not available', turn_error_kind: 'user' })
+})
+
+test('HTTP 503 and No capacity errors classify as transient capacity_unavailable without overriding 429 or 4xx', () => {
+  const noCapacityMsg = 'API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high'
+  const native503 = nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: AT },
+    errorMessage: { error: { userErrorMessage: noCapacityMsg, errorCode: 503 } },
+  }, 1)
+  assert.deepEqual(native503?.turn_error, {
+    turn_error: noCapacityMsg,
+    turn_error_kind: 'transient',
+    turn_error_code: 'capacity_unavailable',
+  })
+
+  // Transport-wrapped 503 / No capacity text classifies even when errorCode is omitted.
+  const textOnly = nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: AT },
+    errorMessage: { error: { userErrorMessage: noCapacityMsg } },
+  }, 2)
+  assert.deepEqual(textOnly?.turn_error, {
+    turn_error: noCapacityMsg,
+    turn_error_kind: 'transient',
+    turn_error_code: 'capacity_unavailable',
+  })
+
+  // Streamed 503 UNAVAILABLE banners get the same transient capacity classification.
+  assert.deepEqual(streamedErrorInfo('⚠ UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high'), {
+    turn_error: 'UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high',
+    turn_error_kind: 'transient',
+    turn_error_code: 'capacity_unavailable',
+  })
+
+  // 4xx user errors and 429 rate limits must never be misclassified as capacity_unavailable.
+  const badRequest = nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: AT },
+    errorMessage: { error: { userErrorMessage: 'Bad request: no capacity option', errorCode: 400 } },
+  }, 3)
+  assert.deepEqual(badRequest?.turn_error, {
+    turn_error: 'Bad request: no capacity option',
+    turn_error_kind: 'user',
+  })
+
+  const rateLimited = nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: AT },
+    errorMessage: { error: { userErrorMessage: 'No capacity right now (429)', errorCode: 429 } },
+  }, 4)
+  assert.deepEqual(rateLimited?.turn_error, {
+    turn_error: 'No capacity right now (429)',
+    turn_error_code: 'rate_limited',
+  })
 })
 
 const INTERRUPTED_NOTE = 'The stream was interrupted. Please continue the task you were working on.'
@@ -109,7 +171,11 @@ test('stopping a turn drops agy\'s stream-interrupted note in both export and na
     metadata: { createdAt: AT },
     errorMessage: { error: { userErrorMessage: 'The stream was interrupted: 503 unavailable', errorCode: 503 } },
   }, 1)
-  assert.deepEqual(realUpstream?.turn_error, { turn_error: 'The stream was interrupted: 503 unavailable' })
+  assert.deepEqual(realUpstream?.turn_error, {
+    turn_error: 'The stream was interrupted: 503 unavailable',
+    turn_error_kind: 'transient',
+    turn_error_code: 'capacity_unavailable',
+  })
 
   const interrupted = { step_index: 2, type: 'ERROR_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: AT, error: INTERRUPTED_NOTE }
   const reply = { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: AT, content: 'Partial reply.' }
@@ -197,6 +263,7 @@ async function fixture(t, options = {}) {
     ] },
     promptError: options.rpcError,
     promptPlan: options.promptPlan,
+    promptQueue: options.promptQueue,
     resumePlan: options.resumePlan,
     stepsRequireLoad: options.stepsRequireLoad,
     stepsUnavailable: options.stepsUnavailable,
@@ -225,9 +292,10 @@ async function fixture(t, options = {}) {
   await until('session listed', row)
   const calls = () => readFileSync(join(home, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse)
   const items = () => node.peer.call('session.items', { session_id: SESSION })
+  let refreshes = 0
   const refresh = async () => {
     const before = node.all('runtime.sessions').length
-    await node.peer.call('session.rename', { session_id: SESSION, title: 'Refreshed' })
+    await node.peer.call('session.rename', { session_id: SESSION, title: `Refreshed ${++refreshes}` })
     await until('inventory refreshed', () => node.all('runtime.sessions').length > before)
   }
   const restart = async () => {
@@ -309,7 +377,7 @@ test('a blank cancelled turn is recorded before its queued successor and does no
   ] })
   await node.peer.call('session.send', { session_id: SESSION, text: 'Interrupted request.' })
   await until('first prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
-  assert.equal((await node.peer.call('session.send', { session_id: SESSION, text: 'New request.' })).queued, true)
+  assert.equal((await node.peer.call('session.send', { session_id: SESSION, text: 'New request.', mode: 'plan' })).queued, true)
   await node.peer.call('session.queue.send_now', { session_id: SESSION })
   await until('successor settled', idle)
   const methods = calls().filter((call) => ['session/prompt', 'session/cancel'].includes(call.method))
@@ -584,8 +652,73 @@ test('only agy\'s one-line streamed error shape reads as an error', () => {
   assert.deepEqual(streamedErrorInfo(`\n⚠ ${STREAMED}\n`), { turn_error: STREAMED, turn_error_kind: 'user' })
   assert.deepEqual(streamedErrorInfo('⚠ RESOURCE_EXHAUSTED (code 429): Slow down.'),
     { turn_error: 'RESOURCE_EXHAUSTED (code 429): Slow down.', turn_error_code: 'rate_limited' })
-  for (const text of [`Done.\n⚠ ${STREAMED}`, `⚠ ${STREAMED}\nMore text.`, '⚠ Careful: this deletes files.', STREAMED, '⚠ failed (code 400): x'])
+  assert.deepEqual(streamedErrorInfo('\n⚠ Verification Required\n'),
+    { turn_error: 'Verification Required', turn_error_kind: 'user' })
+  assert.deepEqual(streamedErrorInfo('⚠️ Verification Required: Complete check.'),
+    { turn_error: 'Verification Required: Complete check.', turn_error_kind: 'user' })
+  const verifyNative = nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+    errorMessage: { error: { userErrorMessage: '⚠ Verification Required' } },
+  }, 1)
+  assert.deepEqual(verifyNative?.turn_error, {
+    turn_error: '⚠ Verification Required',
+    turn_error_kind: 'user',
+  })
+  for (const text of [
+    `Done.\n⚠ ${STREAMED}`, `⚠ ${STREAMED}\nMore text.`, '⚠ Careful: this deletes files.', STREAMED, '⚠ failed (code 400): x',
+    'Done.\n⚠ Verification Required', '⚠ Verification Required\nExtra line.', 'Verification Required',
+  ])
     assert.equal(streamedErrorInfo(text), null, text)
+})
+
+test('a streamed Verification Required error after tool activity is classified user and settles idle', async (t) => {
+  const { node, row, items, idle, calls } = await fixture(t, { initialCount: 1, promptQueue: [
+    {
+      export: true,
+      streamOnly: true,
+      toolStart: true,
+      calls: [{ name: 'run_command', args: { cmd: 'ls' } }],
+      toolOutput: 'ok',
+      reply: '\n⚠ Verification Required\n',
+    },
+    { export: true, reply: 'Recovered.' },
+  ] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run task.' })
+  await until('streamed verification error published', () => idle() && row()?.turn_error)
+  assert.equal(row().turn_error, 'Verification Required')
+  assert.equal(row().turn_error_kind, 'user')
+  assert.equal(row().turn_error_after_work, true)
+  assert.equal(row().status, 'idle')
+  const page = (await items()).items
+  assert.equal(page.some((item) => item.role === 'assistant' && item.text?.includes('⚠')), false)
+  const notice = page.find((item) => item.kind === 'notice' && item.text === 'API Error: Verification Required')
+  assert.ok(notice)
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Continue.' })
+  await until('successor settled', () => idle() && row()?.last_text === 'Recovered.')
+  assert.equal(row().turn_error, undefined)
+  const workerIds = new Set(calls().filter((c) => c.method === 'session/prompt').map((c) => c.worker))
+  assert.equal(workerIds.size, 2, 'accountTrouble should rotate the stale ACP worker after Verification Required')
+})
+
+test('mid-turn SYSTEM_MESSAGE keeps prompt_notice turnError and idle state consistent', () => {
+  const errNotice = { text: 'API Error: Verification Required', ts: AT, error: { turn_error: 'Verification Required', turn_error_kind: 'user' } }
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Run check', prompt_notice: errNotice },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'bash', args: {} }] },
+    { step_index: 2, type: 'SYSTEM_MESSAGE', content: 'Background job finished.' },
+    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'ok' },
+  ]
+  const behindSummary = { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 }
+  assert.deepEqual(transcriptState(steps, behindSummary), { status: 'idle' })
+  assert.deepEqual(stepsToItems(steps).turnError, { turn_error: 'Verification Required', turn_error_kind: 'user', turn_error_after_work: true })
+
+  const afterWake = [
+    ...steps,
+    { step_index: 4, type: 'PERSONA_AUTONOMOUS_WAKE', content: 'wake' },
+    { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Wake answer.' },
+  ]
+  assert.deepEqual(transcriptState(afterWake, { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 6 }), { status: 'done' })
 })
 
 test('an API error agy streams as text is the turn error, settles idle and stays in history', async (t) => {

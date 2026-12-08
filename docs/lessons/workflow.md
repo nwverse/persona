@@ -57,7 +57,7 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   and reported "chat not loaded"): before starting a mock, check with `lsof -nP -iTCP:<port> -sTCP:LISTEN`; on failure read the mock's log, not just the test error.
   Stop your own mock by port (`kill $(lsof -t -iTCP:<port> -sTCP:LISTEN)`), not `pkill -f mock_hub.py`: it also kills mocks other lanes are using (hit on 2026-10-31).
   A remote `pkill -f <path>` over ssh also matches the `bash -c '…'` ssh itself started (its command line contains the same path), killing this ssh along with the commands after it: stop by the recorded pid / process group.
-- Scripts must run on macOS's bundled Python 3.9 (2026-11-03, #579): `def f(x: str | None = None)` written on a newer Python raises `TypeError: unsupported operand type(s) for |` on import under 3.9, so TestFlight could not be released from the Mac mini, while all tests passed on the newer Python. If annotations use `X | None`, add `from __future__ import annotations` at the top of the file; it cannot rescue uses outside annotations like `isinstance(x, int | str)` or `A = int | None`; use a tuple / `Optional` there. On 3.9, `datetime.fromisoformat` accepts only 3 or 6 fractional-second digits, while RFC 3339 times written by Go have 0–9; pad to 6 digits before parsing (`ts` in `redact_transcript.py`). `scripts/test/test_script_layout.py` scans source for `X | Y` in annotations and syntax newer than 3.9; it cannot catch `|` outside annotations.
+- Scripts must run on macOS's bundled Python 3.9 (#579: an `X | None` annotation blocked a TestFlight release). `scripts/test/test_script_layout.py` parses them as 3.9 and requires `from __future__ import annotations` for `X | Y` annotations; it cannot see `|` outside annotations (`isinstance(x, int | str)`, `A = int | None`): use a tuple / `Optional`. On 3.9 `datetime.fromisoformat` takes only 3 or 6 fractional digits; pad Go's RFC 3339 times to 6 (`ts` in `redact_transcript.py`).
 - Worktrees for deploying the site / releasing must be created on a freshly fetched `origin/main` (2026-11-04): `git worktree add --detach … origin/main` uses the locally recorded `origin/main`,
   which can be behind after a few minutes without a fetch. That time the `SITE_ONLY=1 publish.sh` worktree was 7 minutes older than #1164 (Hong Kong entry, relay trusting the IP forwarded by the entry); `wrangler deploy` replaced the live
   `worker.mjs` wholesale with the old version, and for about 30 minutes the relay again rate-limited only by the entry's egress IP; the old `wrangler.jsonc` also tried to bind the site's apex domain, already handed to DNS, back to the Worker
@@ -339,6 +339,31 @@ set `max-parallel`, and measure normal-load PRs separately from peak queues.
   one that takes seconds gets skipped. `scripts/ci/changed_ratchets.py` reads only the changed files from Git objects (0.14 s
   per merge, median, over those commits) and leaves a file `main` already fails to its own fix.
 
+## A new wire field holding an id needs `x-id` before the merge (2026-12-08, #25875, #26215)
+
+- #25875 added `TodoStillRunning` with `machine_id` and `session_id` as plain `"type": "string"`. The build, archguard,
+  `changed_ratchets.py`, `merge_assistant_root.py` and the doc tests all passed. Then `scripts/hooks/merge-pr.sh` refused
+  the merge: `merge_wire_types.py` counts a bare string id as a new weak type. The fix (`"x-id": "MachineID"` /
+  `"SessionID"`, as the same schema's other refs have, then regenerating every platform) changed a head that had already
+  been reviewed. It also broke a fixture in the web PR stacked on it.
+- A schema field that holds an id gets its `x-id` (`MachineID`, `SessionID`, `TodoID` and the rest of
+  `wireids`) from the start. In Go, convert at the constructor (`wireids.MachineID(raw)`); in web fixtures, use
+  `machineID()` / `sessionID()` from `lib/ids-wire.ts`. Before asking for review of a PR that changes `schema/wire/` or a
+  contract package, run `python3 scripts/ci/merge_wire_types.py --root "$PWD" --base "$(git merge-base origin/main HEAD)"
+  --head HEAD`.
+
+## A PR stacked on one that was squash-merged (2026-12-08, #25895, #26215)
+
+- #25895 (web) was branched from #25875's (hub) branch. Once #25875 was squash-merged, `git merge origin/main` into the
+  web branch still saw the old merge base. Every file the hub PR changed conflicted: the schema, the hand-written
+  contract and the generated wire files of all five platforms. `main` held a later version of them than the commit the
+  web branch was stacked on.
+- For each conflicted file, check whether the stacked branch ever changed it:
+  `git diff --quiet <base PR's commit the branch was stacked on> <stacked head> -- <file>`. If it didn't, take main's
+  copy (`git checkout --theirs`). Afterwards `git diff --cached --stat origin/main` should list only the stacked PR's own
+  files. Then build: changes the base PR made after the stack point can still break the stacked PR's code. Here that was
+  the typed IDs in a test fixture.
+
 ## Make work visible early so it doesn't collide (2026-11-15, #8186)
 
 - Push the branch and open a draft PR on the day you claim an issue, with the plan in its body. Work kept only on a local
@@ -396,3 +421,18 @@ Apple builds, where a cold build costs the most:
 
 - Routed questions without offered options need one text answer in both structured normalization and final validation
   (#21202). Preserve punctuation and line breaks; do not apply comma-separated option parsing to free text.
+
+## A shot script's mock from another worktree, and a fetch that stops a chain (2026-12-08, #24893)
+
+Two quiet ways a lane tested something other than what it changed:
+
+- **The mock ran from the other worktree.** A screenshot script built the app from worktree A and started the mock hub
+  from worktree B (`cd "$CAL"` near its top), while the mock change was only in A. Three rounds of shots showed the old
+  behaviour. Start the mock from the worktree that holds the change, and read the mock's request log for the route the
+  shot depends on before looking at the pictures.
+- **A failed fetch stopped an `&&` chain before its checkout.** `git fetch -q origin && git checkout -b new origin/main
+  && <edit files>` lost a ref race with another worktree's fetch (`cannot lock ref 'refs/remotes/origin/main'`), so the
+  checkout never ran and the edits landed on the branch already checked out. Retry the fetch on its own
+  (`for i in 1 2 3; do git fetch -q origin && break; sleep 3; done`), and check `git branch --show-current` before
+  editing. Edits that landed on the wrong branch move cleanly as a patch (`git diff > p; git checkout -- files;
+  git checkout -b …; git apply -3 p`).

@@ -1,3 +1,4 @@
+import { powerShell } from './powershell.js'
 // Runtime packages (docs/integrations/runtimes.md "Auto-update"): the code of a runtime's plugin as files with one hash, the same as
 // personad's (server/internal/runtimepkg). The loader (loader.js) hashes the copy it ships with, keeps the versions the
 // node sends in a store and checks every one before it runs it.
@@ -195,8 +196,8 @@ function processStartIdentity(pid) {
     const args = process.platform === 'win32'
       ? ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString("o")`]
       : ['-o', 'lstart=', '-p', String(pid)]
-    const command = process.platform === 'win32' ? 'powershell.exe' : 'ps'
-    return execFileSync(command, args, { encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim().replace(/\s+/g, ' ')
+    const command = process.platform === 'win32' ? powerShell() : 'ps'
+    return execFileSync(command, args, { encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim().replace(/\s+/g, ' ')
   } catch {
     return ''
   }
@@ -388,7 +389,7 @@ export function installCurrent(store, hash, files, { keep = [] } = {}) {
     }
     const entries = readdirSync(store)
     const preserve = new Set([hash, before, currentHash(store)])
-    for (const active of keep) if (HASH_DIR.test(active)) preserve.add(active)
+    for (const active of keep ?? []) if (HASH_DIR.test(active)) preserve.add(active)
     try {
       for (const active of activeVersions(store)) preserve.add(active)
     } catch {

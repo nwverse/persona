@@ -6,6 +6,7 @@ import { MANAGER_HEADER } from "./manager-choice";
 import { t } from "../i18n";
 import { api, ApiError, enc, pastHub } from "./api";
 import { cleanModelId, validModelId } from "./model-id";
+import { modelDisplayName, withoutContextQualifier } from "./model-display";
 import type { ModelBinding } from "./model-config";
 import type { PanelPrice } from "./model-panel";
 import { CODEX_EFFORTS, EFFORTS } from "./session-actions";
@@ -80,6 +81,8 @@ export interface LauncherModels {
   agent: string;
   /** Empty: this agent has no list (no picker). */
   models: AgentModel[];
+  /** How this launcher's channel treats models outside `models`: "fixed" (listed only) or "passthrough" (any ID). */
+  model_policy?: "fixed" | "passthrough";
   /** Why a pick would not reach the agent (the launcher fixes its own --model); the start sends no model then. */
   locked?: string;
   /** The node accepts a model when starting the native omp launcher on the queried host (#11964). */
@@ -123,6 +126,8 @@ export interface MachineLaunchers {
   launchers: Launcher[];
   /** Absent from an older hub; null when the purpose is not a launcher use. */
   default?: LauncherDefault | null;
+  /** Present only for `?purpose=assistant` on managers that include the main chat's default. */
+  main_default?: LauncherDefault | null;
   /** "New agent" only: absent from an older hub, with no profile in use, or none whose launcher this computer has. */
   tiers?: PickerTier[];
   /** The profile the presets come from (they follow its switches). */
@@ -171,7 +176,7 @@ export function defaultLabel(d: LauncherDefault | null | undefined, fallback = "
   return parts.length ? t("lib-launcher-models.default_named", { name: parts.join(" · ") }) : t("lib-launcher-models.default");
 }
 
-// The hub gives a model list 70 s (assistant/models_launchers.go): the node may have to start the CLI to ask its /model.
+// The hub gives a model list 70 s (assistant/models/models_launchers.go): the node may have to start the CLI to ask its /model.
 const MODELS_HUB_MS = 70_000;
 
 async function readModelCatalog<T extends LauncherModels>(path: string, params: [string, string | undefined][], opts: { manager?: string; signal?: AbortSignal; dedupe?: boolean }): Promise<T | null> {
@@ -227,6 +232,10 @@ export function nativeOmpStart(agent: string, launcher: Pick<Launcher, "name" | 
 /** omp's start capability belongs to the terminal host, including when another launcher's destination is a desktop app. */
 export const startCatalogHost = (launcher: Pick<Launcher, "name" | "source"> | undefined, host: string | undefined, terminalHost: string) =>
   launcher?.name === "omp" && terminalOmp("omp", launcher) ? terminalHost || undefined : host;
+
+/** Whether a launcher catalog restricts model selection strictly to its listed models. */
+export const isFixedModelPolicy = (list: LauncherModels | null | undefined): boolean =>
+  !!list && (Boolean(list.locked) || list.model_policy === "fixed" || (!list.model_policy && !takesTypedModel(list.agent)));
 
 /** A fixed launcher keeps its model. Live pickers do not opt into the native omp start capability. */
 export const typedModelOffered = (agent: string, list: LauncherModels | null | undefined, nativeOmp = false) =>
@@ -306,13 +315,13 @@ export function defaultModel(models: AgentModel[]): AgentModel | undefined {
   return models.find((m) => m.default);
 }
 
-/** Display only: explicit aliases win; raw GPT ids keep the GPT- prefix and separate their variant words. */
+/** Display only (#26534, lib/model-display.ts): a name the list gives that is not its id is the list's own and stays,
+ *  less a context-window qualifier (the row's description says the size); an id named only by itself reads as people
+ *  read it ("seed-ultrafast[1m]" → "Seed Ultrafast", "gpt-6.2-sol" → "GPT-6.2 Sol"), never with a gateway's route. */
 export function modelName(m: { id: string; name?: string }): string {
   const name = m.name?.trim() ? m.name : m.id;
-  if (name.toLowerCase() !== m.id.toLowerCase()) return name;
-  const gpt = /^gpt-([a-z0-9]+(?:\.[a-z0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*)$/i.exec(name);
-  if (!gpt) return name;
-  return `GPT-${gpt[1].split("-").map((part, i) => i ? part[0].toUpperCase() + part.slice(1) : part).join(" ")}`;
+  if (name.toLowerCase() !== m.id.toLowerCase()) return withoutContextQualifier(name)[0];
+  return modelDisplayName(m.id) || m.id;
 }
 
 /** A catalog variant encodes its default effort in its model ID. */

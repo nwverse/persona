@@ -150,10 +150,10 @@ test('the sign-in stamp follows who the token file belongs to, not each rewrite 
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const read = credentialStampReader({ agyDir: dir })
   const token = (email, refresh, access) => JSON.stringify({ token: { access_token: access, refresh_token: refresh, expires_in: 3599 }, id_token_email: email })
-  assert.equal(await read(), 'file:none keychain:off')
+  assert.equal(await read(), 'none')
   writeFileSync(join(dir, 'antigravity-oauth-token'), token('me@example.com', 'refresh-1', 'access-1'))
   const first = await read()
-  assert.match(first, /^file:account:[0-9a-f]{16}:[0-9a-f]{16} keychain:off$/)
+  assert.match(first, /^account:[0-9a-f]{16}:[0-9a-f]{16}$/)
   assert.doesNotMatch(first, /me@example|refresh-1|access-1/, 'the stamp never holds the token in the clear')
   // The hourly refresh: a new access token for the same account.
   writeFileSync(join(dir, 'antigravity-oauth-token'), token('me@example.com', 'refresh-1', 'access-2'))
@@ -163,7 +163,7 @@ test('the sign-in stamp follows who the token file belongs to, not each rewrite 
   // A token that does not parse still changes the stamp when its content changes.
   writeFileSync(join(dir, 'antigravity-oauth-token'), 'one')
   const opaque = await read()
-  assert.match(opaque, /^file:content:[0-9a-f]{16} keychain:off$/)
+  assert.match(opaque, /^content:[0-9a-f]{16}$/)
   writeFileSync(join(dir, 'antigravity-oauth-token'), 'second')
   assert.notEqual(await read(), opaque)
 })
@@ -190,7 +190,7 @@ test('the keychain identity reads the secret only when the item dates change, an
 
   item('20261202055253Z', keyring('me@example.com', 'refresh-1', 'access-1'))
   const first = await read()
-  assert.match(first, /^file:none keychain:account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  assert.match(first, /^account:[0-9a-f]{16}:[0-9a-f]{16}$/)
   assert.equal(await read(), first)
   assert.equal(secretReads(), 1, 'unchanged dates do not read the secret again')
 
@@ -200,6 +200,57 @@ test('the keychain identity reads the secret only when the item dates change, an
 
   item('20261202070000Z', keyring('other@example.com', 'refresh-2', 'access-3'))
   assert.notEqual(await read(), first, 'another account is')
+})
+
+test('unreadable keychain secret falls back to cdat only so hourly mdat refreshes do not flap, while preserving sign-out and new cdat transitions', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-keychain-cdat-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = join(dir, 'calls')
+  const state = join(dir, 'state')
+  const program = join(dir, 'security')
+  writeFileSync(program, [
+    '#!/bin/sh',
+    `echo "$@" >> '${calls}'`,
+    `mode=$(sed -n 1p '${state}')`,
+    `cdat=$(sed -n 2p '${state}')`,
+    `mdat=$(sed -n 3p '${state}')`,
+    'if [ "$mode" = "none" ]; then exit 44; fi',
+    'case "$*" in',
+    '  *" -w") exit 1 ;;',
+    '  *) [ -n "$cdat" ] && echo "    \\"cdat\\"<timedate>=0x00  \\"${cdat}\\\\000\\""; echo "    \\"mdat\\"<timedate>=0x00  \\"${mdat}\\\\000\\"" ;;',
+    'esac',
+  ].join('\n') + '\n')
+  chmodSync(program, 0o755)
+  const setState = (mode, cdat, mdat) => writeFileSync(state, `${mode}\n${cdat}\n${mdat}\n`)
+  const secretReads = () => readFileSync(calls, 'utf8').trim().split('\n').filter((line) => line.endsWith(' -w')).length
+  const read = credentialStampReader({ agyDir: dir, keychain: true, platform: 'darwin', security: { program } })
+
+  setState('present', '20261112163904Z', '20261202055253Z')
+  const first = await read()
+  assert.equal(first, 'keychain:cdat:20261112163904Z')
+  assert.equal(await read(), first)
+  assert.equal(secretReads(), 1, 'unchanged dates reuse cdat fallback without re-running security -w')
+
+  // Hourly access-token refresh changes mdat while cdat stays constant -> stamp stays identical.
+  setState('present', '20261112163904Z', '20261202065253Z')
+  assert.equal(await read(), first)
+  setState('present', '20261112163904Z', '20261202075253Z')
+  assert.equal(await read(), first)
+  assert.equal(secretReads(), 3)
+
+  // Sign-out (exit 44) transitions cleanly to none.
+  setState('none', '', '')
+  assert.equal(await read(), 'none')
+
+  // Re-signing in with a newly created item (new cdat) changes the stamp.
+  setState('present', '20261203120000Z', '20261203120000Z')
+  const second = await read()
+  assert.equal(second, 'keychain:cdat:20261203120000Z')
+  assert.notEqual(second, first)
+
+  // Missing cdat falls back to full dates stamp without crashing.
+  setState('present', '', '20261203130000Z')
+  assert.equal(await read(), 'keychain::20261203130000Z')
 })
 
 test('the keychain stamp is the item dates from security, never its secret', async (t) => {
@@ -502,7 +553,9 @@ test('genuine intentional switch back A -> B -> A works when old-A exited before
   await f1.send(id1, 'On B')
   await f1.replied(id1, 'OK (second)')
   const pidB1 = f1.processes().find((pid) => pid !== pidA1)
-  assert.equal(f1.alive(pidB1), true)
+  // B ran as its own process. It may already have idled out: sharedAcpIdleMs is 120 ms here so that old A exits
+  // before the switch, and a slow runner can pass that between the reply and this line.
+  assert.ok(pidB1, 'the B turn ran in a new agy process')
 
   f1.signIn('first', {}, tokenA)
   await until('intentional B -> A switch replaces B immediately when no A was alive during A -> B', () => !f1.alive(pidB1), WAIT)
@@ -568,7 +621,7 @@ test('on darwin, an active valid token file ignores idle or unreadable macOS Key
   writeFileSync(tokenPath, oauthJson('file-user@example.com', 'refresh-file-1', 'access-1'))
   setKeychain('ok', '20261202055253Z', keyring('kc-user@example.com', 'refresh-kc-1', 'access-kc-1'))
   const first = await read()
-  assert.match(first, /^file:account:[0-9a-f]{16}:[0-9a-f]{16} keychain:off$/)
+  assert.match(first, /^account:[0-9a-f]{16}:[0-9a-f]{16}$/)
   assert.equal(securityCalls(), 0, 'security CLI is not even called when valid token file is active')
 
   // Keychain mutates hourly or fails completely -> stamp stays identical.
@@ -588,17 +641,17 @@ test('on darwin, an active valid token file ignores idle or unreadable macOS Key
   writeFileSync(tokenPath, '{}')
   setKeychain('ok', '20261202080000Z', keyring('kc-user@example.com', 'refresh-kc-1', 'access-kc-1'))
   const emptyFallback = await read()
-  assert.match(emptyFallback, /^file:content:[0-9a-f]{16} keychain:account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  assert.match(emptyFallback, /^content:[0-9a-f]{16} account:[0-9a-f]{16}:[0-9a-f]{16}$/)
   assert.ok(securityCalls() > 0)
 
   writeFileSync(tokenPath, '{truncated-json')
   const corruptFallback = await read()
-  assert.match(corruptFallback, /^file:content:[0-9a-f]{16} keychain:account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  assert.match(corruptFallback, /^content:[0-9a-f]{16} account:[0-9a-f]{16}:[0-9a-f]{16}$/)
 
   // Absent token file tracks Keychain normally (and returns null when security fails).
   rmSync(tokenPath)
   const kcFirst = await read()
-  assert.match(kcFirst, /^file:none keychain:account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  assert.match(kcFirst, /^account:[0-9a-f]{16}:[0-9a-f]{16}$/)
   setKeychain('ok', '20261202090000Z', keyring('kc-other@example.com', 'refresh-kc-2', 'access-kc-2'))
   const kcSecond = await read()
   assert.notEqual(kcSecond, kcFirst)
@@ -611,21 +664,113 @@ test('on darwin, an active valid token file ignores idle or unreadable macOS Key
     agyDir: dir, keychain: true, platform: 'darwin', security: { program },
     env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' },
   })
-  assert.equal(await readForced(), 'file:none keychain:off')
+  assert.equal(await readForced(), 'none')
   writeFileSync(tokenPath, '{}')
-  assert.match(await readForced(), /^file:content:[0-9a-f]{16} keychain:off$/)
+  assert.match(await readForced(), /^content:[0-9a-f]{16}$/)
   writeFileSync(tokenPath, '{truncated-json')
-  assert.match(await readForced(), /^file:content:[0-9a-f]{16} keychain:off$/)
+  assert.match(await readForced(), /^content:[0-9a-f]{16}$/)
   assert.equal(securityCalls(), callsBeforeForce, 'explicit FORCE_FILE=1 never invokes security CLI')
 
-  // Explicit AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0 respects opt-out and tracks Keychain even with valid token file.
+  // Explicit AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0 respects opt-out, tracks Keychain canonical identity, and ignores stray token file changes.
   writeFileSync(tokenPath, oauthJson('file-user@example.com', 'refresh-file-1', 'access-1'))
   setKeychain('ok', '20261202110000Z', keyring('kc-other@example.com', 'refresh-kc-2', 'access-kc-2'))
   const readOptOut = credentialStampReader({
     agyDir: dir, keychain: true, platform: 'darwin', security: { program },
     env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '0' },
   })
-  assert.match(await readOptOut(), /^file:account:[0-9a-f]{16}:[0-9a-f]{16} keychain:account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  const optOutStamp = await readOptOut()
+  assert.equal(optOutStamp, kcSecond)
+  assert.notEqual(optOutStamp, first)
+  writeFileSync(tokenPath, oauthJson('kc-other@example.com', 'refresh-kc-2', 'access-stray'))
+  assert.equal(await readOptOut(), optOutStamp, 'mode=off ignores stray same-account file writes')
+  writeFileSync(tokenPath, oauthJson('other-stray@example.com', 'refresh-stray', 'access-stray-2'))
+  assert.equal(await readOptOut(), optOutStamp, 'mode=off ignores stray different-account file writes')
+  rmSync(tokenPath)
+  assert.equal(await readOptOut(), optOutStamp, 'mode=off ignores stray file deletions')
+})
+
+test('same-account transition across token file and macOS Keychain keeps canonical stamp and zero agy acp replacements, while cross-account or full sign-out replaces', async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'agy-canonical-rt-'))
+  t.after(() => rmSync(scratch, { recursive: true, force: true }))
+  const state = join(scratch, 'kc-state')
+  const program = join(scratch, 'security')
+  writeFileSync(program, [
+    '#!/bin/sh',
+    `mode=$(sed -n 1p '${state}')`,
+    `mdat=$(sed -n 2p '${state}')`,
+    `value=$(sed -n 3p '${state}')`,
+    'if [ "$mode" = "none" ]; then exit 44; fi',
+    'case "$*" in',
+    '  *" -w") printf "%s\\n" "$value" ;;',
+    '  *) echo "    \\"cdat\\"<timedate>=0x00  \\"20261112163904Z\\\\000\\""; echo "    \\"mdat\\"<timedate>=0x00  \\"${mdat}\\\\000\\"" ;;',
+    'esac',
+  ].join('\n') + '\n')
+  chmodSync(program, 0o755)
+  const setKeychain = (mode, mdat, value = '') => writeFileSync(state, `${mode}\n${mdat}\n${value}\n`)
+  const keyring = (email, refresh, access) => 'go-keyring-base64:' + Buffer.from(oauthJson(email, refresh, access)).toString('base64')
+
+  // 1. Direct reader check: coexist -> delete file -> recreate file for same account produces identical canonical stamp.
+  const unitDir = join(scratch, 'unit-agy')
+  mkdirSync(unitDir)
+  const unitTokenPath = join(unitDir, 'antigravity-oauth-token')
+  const read = credentialStampReader({ agyDir: unitDir, keychain: true, platform: 'darwin', security: { program }, env: {} })
+  writeFileSync(unitTokenPath, oauthJson('alpha@example.com', 'refresh-alpha', 'access-a1'))
+  setKeychain('ok', '20261202050000Z', keyring('alpha@example.com', 'refresh-alpha', 'access-a2'))
+  const sCoexist = await read()
+  assert.match(sCoexist, /^account:[0-9a-f]{16}:[0-9a-f]{16}$/)
+  rmSync(unitTokenPath)
+  const sKeychainOnly = await read()
+  assert.equal(sKeychainOnly, sCoexist, 'deleting token file when Keychain holds same account keeps canonical stamp')
+  writeFileSync(unitTokenPath, oauthJson('alpha@example.com', 'refresh-alpha', 'access-a3'))
+  const sRecreated = await read()
+  assert.equal(sRecreated, sCoexist, 'recreating token file for same account keeps canonical stamp')
+
+  // 2. Runtime check: coexist -> delete file -> recreate file triggers zero replacements/kills.
+  setKeychain('ok', '20261202050000Z', keyring('alpha@example.com', 'refresh-alpha', 'access-a2'))
+  let stampReader
+  const f = await fixture(t, {
+    initialToken: oauthJson('alpha@example.com', 'refresh-alpha', 'access-a1'),
+    runtimeOptions: {
+      credentialCheckMs: 30,
+      signInGraceMs: 120,
+      assistantAcpIdleMs: 600_000,
+      readCredentialStamp: () => stampReader(),
+    },
+  })
+  const tokenPath = join(f.agyDir, 'antigravity-oauth-token')
+  stampReader = credentialStampReader({ agyDir: f.agyDir, keychain: true, platform: 'darwin', security: { program }, env: {} })
+
+  const id = await f.start({ cwd: f.home, prompt: 'Initial on alpha' })
+  await f.replied(id, 'OK (first)')
+  const [pidA] = f.processes()
+
+  rmSync(tokenPath)
+  await f.runtime._checkCredentials(true)
+  await new Promise((r) => setTimeout(r, 90))
+  writeFileSync(tokenPath, oauthJson('alpha@example.com', 'refresh-alpha', 'access-a3'))
+  await f.runtime._checkCredentials(true)
+  await new Promise((r) => setTimeout(r, 90))
+
+  assert.equal(f.alive(pidA), true, 'same-account file delete/recreate must not replace agy acp')
+  assert.deepEqual(f.logs.filter((line) => /sign-in changed|replacing the process/.test(line)), [])
+
+  // 3. File deleted while Keychain holds a different account B -> stamp changes immediately and replaces agy acp.
+  f.account({ id: 'second' })
+  setKeychain('ok', '20261202060000Z', keyring('beta@example.com', 'refresh-beta', 'access-b1'))
+  rmSync(tokenPath)
+  await f.runtime._checkCredentials(true)
+  await until('old alpha worker exits after switching to Keychain beta', () => !f.alive(pidA), WAIT)
+
+  await f.send(id, 'Now on beta')
+  await f.replied(id, 'OK (second)')
+  const pidB = f.processes().find((pid) => pid !== pidA)
+  assert.ok(pidB && f.alive(pidB))
+
+  // 4. Signing out both file (absent) and Keychain (exit 44) transitions cleanly to none and replaces agy acp.
+  setKeychain('none', '', '')
+  assert.equal(await stampReader(), 'none')
+  await f.runtime._checkCredentials(true)
+  await until('beta worker exits after full sign-out', () => !f.alive(pidB), WAIT)
 })
 
 test('runtime on darwin with valid token file ignores stale Keychain changes without restarting agy acp', async (t) => {

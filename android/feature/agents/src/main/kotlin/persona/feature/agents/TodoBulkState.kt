@@ -445,8 +445,10 @@ internal fun rememberTodoScreenB1Controllers(
         bulk.prune(presentIds)
     }
     LaunchedEffect(view) {
-        if (view == TodosView.Calendar) {
+        if (view != TodosView.List) {
             bulk.exit()
+        }
+        if (view == TodosView.Calendar) {
             decisionQueue.closeQueue()
         }
     }

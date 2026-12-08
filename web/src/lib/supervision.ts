@@ -1,5 +1,5 @@
 import type { TodoWaitWatch, TodoWaitWatchObservation } from "./todo-wait-wire";
-import type { CriterionArtifact, CriterionReview } from "./criterion-evidence-wire";
+import type { CriterionArtifact } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { isLegacyCodexRouteNotice } from "./compatibility";
 import type { Todo } from "./todos";
@@ -121,13 +121,14 @@ export interface Supervision {
   progress?: TaskProgress;
   /** The latest independent review of its change (#2173); absent when none ran (or on an older hub). */
   auto_review?: AutoReview;
+  /** Wire-only projection true while auto_review.state === "running"; keeps ReviewState closed. */
+  auto_review_running?: boolean;
 }
 
 export type { CriterionArtifact } from "./criterion-evidence-wire";
 export interface CriterionStatus {
   evidence_at?: string;
   return_reason?: string;
-  review?: CriterionReview;
   criterion: string;
   state: "pending" | "met" | "not_met";
   evidence?: string;
@@ -137,16 +138,38 @@ export interface CriterionStatus {
   by?: string;
 }
 
+export type AutoReviewOutcome =
+  | "clean"
+  | "blocking"
+  | "rework_cap_reached"
+  | "timed_out"
+  | "budget_exceeded"
+  | "permission_blocked"
+  | "unavailable"
+  | "skipped"
+  | "failed"
+  | "cancelled";
+
 /** An independent reviewer's run over a supervised task's change: its state, counts and report. */
 export interface AutoReview {
   id: string;
-  state: "running" | "clean" | "blocking" | "failed" | "cancelled";
+  state: "running" | "clean" | "blocking" | "skipped" | "failed" | "cancelled";
   round?: number;
   count?: number;
   blocking?: number;
   findings?: string;
   started_at?: string;
+  deadline_at?: string;
   ended_at?: string;
+  launcher?: string;
+  model?: string;
+  effort?: string;
+  outcome?: AutoReviewOutcome;
+  rework_round?: number;
+  turns?: number;
+  tool_calls?: number;
+  dedup_joined?: boolean;
+  error?: string;
 }
 
 /** The independent review in a line for the task's page ("Nothing blocking · 2 findings"); undefined when there is
@@ -251,7 +274,6 @@ export type CheckMark = "met" | "missing" | "open" | "unchecked" | "stale";
 
 export interface ChecklistEntry {
   return_reason?: string;
-  review?: CriterionReview;
   criterion: string;
   mark: CheckMark;
   evidence?: string;
@@ -276,7 +298,6 @@ export function checklist(sup: Supervision | undefined): ChecklistEntry[] {
       mark: "state" in c && c.state !== "not_met" && c.artifacts?.some((a) => a.stale) ? "stale" : "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
       evidence: c.evidence || undefined,
       artifacts: c.artifacts,
-      review: "state" in c ? c.review : undefined,
       return_reason: "state" in c ? c.return_reason : undefined,
       ...("state" in c ? { at: c.at, by: c.by } : {}),
     });
@@ -317,10 +338,10 @@ export function progressLine(sup: Supervision | undefined): string | undefined {
 }
 
 /** The agent's latest report as it wrote it, for the task's details (Markdown); undefined when it has none. */
-export function reportText(sup: Supervision | undefined): string | undefined {
+export function reportText(sup: Supervision | undefined, expanded = true): string | undefined {
   const p = sup?.progress;
   if (!p || isLegacyStartupProgress(p)) return undefined;
-  return p.detail?.trim() || p.text?.trim() || undefined;
+  return (expanded ? p.detail?.trim() : "") || p.text?.trim() || undefined;
 }
 
 /** A report (on a card, or a feed item of kind "report") in a line. */

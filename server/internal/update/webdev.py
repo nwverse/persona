@@ -57,7 +57,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 2
+BACKUP_POLICY_VERSION = 4
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -95,6 +95,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("plugin-skills/", "state", True, True, "extension_skills", "Deployed extension skills used by the Assistant at this version."),
     RuntimePathSpec("data/", "state", True, True, "knowledge_base", "The default knowledge base, including history and attachments referenced by the Manager."),
     RuntimePathSpec("uploads/", "state", True, True, "uploads", "Persisted conversation and task files referenced by Hub or Manager state."),
+    RuntimePathSpec("artifacts/", "excluded", False, False, "published_artifacts", "Content-addressed static site blobs for published web pages survive Hub upgrades in place."),
     RuntimePathSpec("extensions/cache/", "excluded", False, False, "extension_cache", "Downloaded extension packages can be fetched again."),
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
     RuntimePathSpec("plugins/cache/", "excluded", False, False, "legacy_extension_cache", "Download cache at the former extension location."),
@@ -107,6 +108,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/.manager-updates/", "excluded", False, True, "manager_update_transactions", "Independent Manager update transactions and their retained preimages."),
     RuntimePathSpec("managers/*/controlled-upgrade/", "excluded", False, True, "manager_controlled_upgrade", "The Manager's local controlled-upgrade journal and recovery checklist."),
     RuntimePathSpec("managers/*/update/development-manager/run.lock", "excluded", False, False, "manager_worker_lock", "Supervisor process lock for the Manager's development worker."),
+    RuntimePathSpec("managers/*/update/development-manager/retry.json", "excluded", False, False, "manager_worker_retry", "Temporary deadline shared by the Manager supervisor and its worker."),
     RuntimePathSpec("managers/*/update/development-manager/worker-*", "excluded", False, False, "manager_workers", "Per-process Manager worker coordination and staging."),
     RuntimePathSpec("managers/*/extensions/cache/", "excluded", False, False, "manager_extension_cache", "Download cache for a local Manager's extensions."),
     RuntimePathSpec("managers/*/extensions/run/", "excluded", False, False, "manager_extension_run", "Local Manager's transient extension process directories."),
@@ -117,7 +119,10 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec(".lock", "excluded", False, False, "knowledge_lock", "Process lock for the active knowledge-base writer.", "knowledge"),
     RuntimePathSpec("recordings/*/attachments/audio/", "excluded", False, False, "meeting_audio", "Intermediate Hub-transcribed audio is deleted after minutes are written.", "knowledge"),
     RuntimePathSpec("docker/*", "excluded", False, True, "docker_other", "Container setup and upgrade artifacts. Only the declared database password is archived here."),
+    RuntimePathSpec("start-requests/", "excluded", False, False, "start_requests", "Node-owned Agent start reservations and receipts survive Hub upgrades in place."),
+    RuntimePathSpec("finished-terminal-tails/", "excluded", False, False, "finished_terminal_tails", "Node-local terminal tails saved before reclaiming finished Agent panes."),
     RuntimePathSpec("task-workspaces/", "excluded", False, False, "task_workspaces", "Node-managed worktrees, private Git objects, and task execution state survive a Hub upgrade in place."),
+    RuntimePathSpec("task-workspaces/stores/", "excluded", False, False, "task_work_stores", "Node-managed object stores shared by task worktrees survive a Hub upgrade in place."),
     RuntimePathSpec("repos/", "excluded", False, False, "repository_mirrors", "Git mirrors owned and refreshed by the Node independently of the Hub."),
     RuntimePathSpec("runtime-packages/", "excluded", False, False, "node_runtime_packages", "Agent bridge packages installed and managed by the Node."),
     RuntimePathSpec("cache/", "excluded", False, False, "runtime_cache", "Derived images, media, downloads, and package caches can be fetched or rebuilt."),
@@ -147,7 +152,9 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("node-switch.*", "excluded", False, False, "node_switch", "Local Node service switch lock and retained service preimage."),
     RuntimePathSpec("machine-uid", "excluded", False, False, "node_machine_uid", "Stable machine identity that belongs to the Node."),
     RuntimePathSpec("node-signing.json", "excluded", False, False, "node_signing", "Local Node signing preferences belong to that computer."),
+    RuntimePathSpec("report-outbox/", "excluded", False, False, "worker_report_outbox", "Node-local worker report transport; replayed after reconnect and never restored over newer reports."),
     RuntimePathSpec("node-spool.jsonl*", "excluded", False, False, "node_spool", "Resident Node delivery queue is replayed by that Node."),
+    RuntimePathSpec("owner-lines.json*", "excluded", False, False, "node_owner_lines", "Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node."),
     RuntimePathSpec("node-plugins/", "excluded", False, False, "node_plugins", "Node-side extension programs and local data belong to the computer."),
     RuntimePathSpec("health/", "excluded", False, False, "health_workspace", "Private health workspace on the Node is outside Hub upgrade recovery."),
     RuntimePathSpec("health" + MANAGER_ID_SUFFIX, "excluded", False, False, "manager_health_workspace", "Another Manager's private health workspace on the Node."),
@@ -179,6 +186,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("worktrees/", "excluded", False, False, "node_worktrees", "Git worktrees stored under the runtime by a terminal or Node setup."),
     RuntimePathSpec("guest-meeting/", "excluded", False, False, "guest_meetings", "Node-local work directories for short-lived meeting guests."),
     RuntimePathSpec("memory-merge/", "excluded", False, False, "memory_merge", "Node-local recovery files from Assistant memory merge runs."),
+    RuntimePathSpec("memory-dream/", "excluded", False, False, "memory_dream", "Node-local receipts and recovery copies for Assistant memory organization."),
     RuntimePathSpec("agy-proxy", "excluded", False, False, "agy_proxy", "Node-local Antigravity bridge endpoint information."),
     RuntimePathSpec("agy-hooks.off", "excluded", False, False, "agy_hooks_opt_out", "Local preference to leave Antigravity hooks uninstalled."),
     RuntimePathSpec("traex/", "excluded", False, False, "traex_runtime", "Files owned by the Node's local TraeX runtime."),
@@ -519,6 +527,11 @@ def build(request, progress=None):
             # unbuilt optional program stays absent from the published manifest.
             print(f"development build: {program} unavailable for {platform}", flush=True)
             continue
+        if sys.platform == "darwin" and platform == request["platform"] and goos == "darwin":
+            runtime = Path(request["runtime"])
+            hub = Path(request["installed_hub_binary"])
+            installed = hub if program == "personad" else hub.parent / program
+            run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed), str(runtime), program])
         archive = artifacts / (binary.name + ".gz")
         with binary.open("rb") as src, gzip.open(archive, "wb") as dst:
             shutil.copyfileobj(src, dst)
@@ -1520,9 +1533,23 @@ def archive_history(scope, excluded, target, progress):
                 root = name.split("/")[0]
                 prefix = root_paths[root]
                 if info.linkname.startswith("/"):
-                    if not info.linkname.startswith(prefix):
+                    # The root prefix comes from the resolved runtime (inventory() resolves
+                    # the request runtime), while an absolute link's text may still spell an
+                    # unresolved prefix whose parent path is a symlink (macOS /var -> /private/var,
+                    # or a TMPDIR reached through a link). Resolve the target before the
+                    # containment check so a link that stays inside the root after normalization
+                    # is accepted through such a prefix. The archive keeps its canonical-spelling
+                    # invariant: a traversal cancelled by ".." in the link text is rejected even
+                    # when normalization would land inside the root (see symlink_target).
+                    if ".." in PurePosixPath(info.linkname).parts:
+                        raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target uses a non-canonical '..' spelling")
+                    root_path = Path(prefix.rstrip("/"))
+                    try:
+                        target_path = Path(info.linkname).resolve(strict=False)
+                        target_relative = target_path.relative_to(root_path)
+                    except (ValueError, OSError, RuntimeError):
                         raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target is outside its history root")
-                    relative = archive_path(info.linkname[len(prefix):], name)
+                    relative = archive_path(target_relative.as_posix(), name)
                     info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
                 if scope.web_target is not None and path == scope.runtime / "web":
                     # The active bundle can be reached through a release alias

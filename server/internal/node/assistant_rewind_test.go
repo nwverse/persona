@@ -524,3 +524,146 @@ func TestNodeSessionBranchesAndSubtreeRPC(t *testing.T) {
 		t.Fatalf("unexpected branch subtree items: %+v", subItems)
 	}
 }
+
+func TestClaudeAssistantOfflineListStateRewindAndResend(t *testing.T) {
+	n, argv, _ := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.322"), false)
+	n.claudeV.set("2.1.322")
+	n.setKept([]string{roundConversation}) // as the hub keeps the main/direction assistant conversations listed at rest
+
+	// Idle/at-rest Claude assistant (no live entry in n.procs) is listed from disk with StatusOffline
+	// while still advertising send, rewind, and edit_in_place capabilities (#22457).
+	if roundProc(n) != nil {
+		t.Fatal("expected no live assistant process before rewind")
+	}
+	listed := byID(listSessions(t, n))
+	row, ok := listed[roundConversation]
+	if !ok {
+		t.Fatalf("offline assistant conversation %s not listed; got keys=%v", roundConversation, listed)
+	}
+	if row.Status != proto.StatusOffline {
+		t.Fatalf("expected at-rest assistant status %q, got %q", proto.StatusOffline, row.Status)
+	}
+	if row.Capabilities == nil || !row.Capabilities.Send || row.Capabilities.Rewind == nil || !*row.Capabilities.Rewind ||
+		row.Capabilities.RewindCode == nil || *row.Capabilities.RewindCode || !row.Capabilities.EditInPlace {
+		t.Fatalf("expected offline assistant rewind=true rewind_code=false edit_in_place=true, got %+v", row.Capabilities)
+	}
+
+	// Rewind succeeds while offline without requiring a running process.
+	res, err := n.rewind(context.Background(), roundConversation, rewindOpts{
+		TargetItemID: "u2#0",
+		Restore:      RestoreConversation,
+		Reason:       proto.RewindReasonEdit,
+	})
+	if err != nil {
+		t.Fatalf("offline assistant rewind failed: %v", err)
+	}
+	if res["prompt"] != "second question" || res["anchor_uuid"] != "a1" || res["code_restored"] != false {
+		t.Fatalf("unexpected offline rewind result: %+v", res)
+	}
+
+	// Follow-up send (Phase 2 of in-place edit) spawns a fresh Claude turn resuming at anchor a1.
+	if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "edited while offline", nil, "", ""); err != nil {
+		t.Fatalf("post-rewind send on offline assistant failed: %v", err)
+	}
+	starts := roundStarts(t, argv)
+	if len(starts) != 1 {
+		t.Fatalf("expected 1 fresh Claude spawn after offline rewind, got %d (%v)", len(starts), starts)
+	}
+	if got := argAfter(starts[0], "--resume"); got != roundConversation {
+		t.Fatalf("expected --resume %s, got %q (args=%v)", roundConversation, got, starts[0])
+	}
+	if got := argAfter(starts[0], "--resume-session-at"); got != "a1" {
+		t.Fatalf("expected --resume-session-at a1, got %q (args=%v)", got, starts[0])
+	}
+}
+
+func TestRuntimeRewindRejectsActiveCompaction(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		assistant bool
+		silent    bool
+	}{
+		{name: "assistant silent compaction", assistant: true, silent: true},
+		{name: "assistant explicit compaction", assistant: true, silent: false},
+		{name: "non-assistant explicit compaction", assistant: false, silent: false},
+		{name: "non-assistant silent compaction", assistant: false, silent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, hub := runtimeNode(t)
+			assistantHub(hub)
+
+			hello := assistantRuntimeHello()
+			hello["runtime"], hello["agent"], hello["launcher"] = agyRuntimeID, agyAgent, agyAgent
+			caps := hello["caps"].(map[string]any)
+			caps["rewind"] = true
+			host := dialRuntime(t, n, hello)
+
+			const sid = "agy-11111111-2222-4333-8444-555555555599"
+			cwd := filepath.Join(n.home, "work")
+			if tc.assistant {
+				cwd = identity.AssistantDir(n.home)
+				n.state.put(sid, sessionState{Launcher: agyAgent, Cwd: cwd, RuntimeAssistant: true})
+			} else {
+				n.state.put(sid, sessionState{Launcher: agyAgent, Cwd: cwd})
+			}
+
+			host.mu.Lock()
+			host.answer = func(method string, _ json.RawMessage) (any, error) {
+				if method == "session.rewind" {
+					return map[string]any{"prompt": "hello", "restore": RestoreConversation, "code_restored": false, "input_cleared": true}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			}
+			host.mu.Unlock()
+
+			_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
+				"session_id": sid,
+				"agent":      agyAgent,
+				"launcher":   agyAgent,
+				"cwd":        cwd,
+				"status":     proto.StatusIdle,
+				"capabilities": map[string]any{
+					"send":   true,
+					"rewind": true,
+				},
+			}}})
+			var conn *runtimeConn
+			waitFor(t, "runtime session listed", func() bool {
+				_, c, ok := n.runtimes.rowOf(sid)
+				if ok && c != nil {
+					conn = c
+					return true
+				}
+				return false
+			})
+
+			compaction, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, tc.assistant, tc.silent, false)
+			if err != nil {
+				t.Fatalf("startRuntimeCompactionLocked: %v", err)
+			}
+
+			opts := rewindOpts{Prompt: "hello", Occurrence: 1, Restore: RestoreConversation}
+			if _, err := n.rewind(context.Background(), sid, opts); err == nil {
+				t.Fatalf("expected rewind_busy while compaction is active (silent=%v, assistant=%v), got nil", tc.silent, tc.assistant)
+			} else {
+				var re *rpc.Error
+				if !errors.As(err, &re) || re.Code != rewindBusy {
+					t.Fatalf("rewind err = %v, want rpc code %q", err, rewindBusy)
+				}
+			}
+			if calls := host.got("session.rewind"); len(calls) != 0 {
+				t.Fatalf("session.rewind called %d times during active compaction, want 0", len(calls))
+			}
+
+			// Once compaction settles, rewind is allowed again.
+			n.runtimes.settleCompaction(conn, sid, "")
+			<-compaction.done
+			if _, err := n.rewind(context.Background(), sid, opts); err != nil {
+				t.Fatalf("rewind after compaction settled failed: %v", err)
+			}
+			if calls := host.got("session.rewind"); len(calls) != 1 {
+				t.Fatalf("session.rewind calls after settle = %d, want 1", len(calls))
+			}
+		})
+	}
+}

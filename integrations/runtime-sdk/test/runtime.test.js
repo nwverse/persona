@@ -138,7 +138,11 @@ for (const [assistant, features] of [[true, []], [false, ['assistant_pids']]]) {
 test('a list carries the transcripts the runtime names as its own though it does not list them', async (t) => {
   const n = await startFakeNode(t)
   let past = ['aaaaaaaa-0000-4000-8000-0000000000a1']
-  const rt = createRuntime(minimal({ unlistedTranscripts: async () => past }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
+  let title
+  const rt = createRuntime(minimal({
+    listSessions: async () => [{ session_id: 's1', status: 'idle', ...(title ? { title } : {}) }],
+    unlistedTranscripts: async () => past,
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
   t.after(() => rt.stop())
   rt.start()
   await n.ready
@@ -149,6 +153,7 @@ test('a list carries the transcripts the runtime names as its own though it does
   await until('none any more: the list says so', () => n.all('runtime.sessions').length >= 2 && n.last('runtime.sessions').unlisted_transcripts?.length === 0)
   // It cannot say now (its archive is being read again): the field is left out, and the node keeps what it was told.
   past = undefined
+  title = 'rechecking'
   rt.sessionsChanged()
   await until('listed again', () => n.all('runtime.sessions').length >= 3)
   assert.deepEqual(n.last('runtime.sessions').unlisted_transcripts, [], 'what it named last')
@@ -172,21 +177,26 @@ test('a driver that cannot name its transcripts now still lists its sessions, wi
   const n = await startFakeNode(t)
   const past = ['aaaaaaaa-0000-4000-8000-0000000000a1']
   let fail = false
+  let rev = 1
   const logs = []
   const unlistedTranscripts = () => {
     if (fail) throw new Error('boom')
     return [...past, '', 7] // only ids go out
   }
-  const rt = createRuntime(minimal({ unlistedTranscripts }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0, log: (m) => logs.push(m) })
+  const rt = createRuntime(minimal({
+    listSessions: async () => [{ session_id: 's1', status: 'idle', rev }],
+    unlistedTranscripts,
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0, log: (m) => logs.push(m) })
   t.after(() => rt.stop())
   rt.start()
   await n.ready
   await until('the list', () => n.last('runtime.sessions'))
   assert.deepEqual(n.last('runtime.sessions').unlisted_transcripts, past)
   fail = true
+  rev = 2
   rt.sessionsChanged()
   await until('listed again', () => n.all('runtime.sessions').length >= 2)
-  assert.deepEqual(n.last('runtime.sessions'), { sessions: [{ session_id: 's1', status: 'idle' }], unlisted_transcripts: past })
+  assert.deepEqual(n.last('runtime.sessions'), { sessions: [{ session_id: 's1', status: 'idle', rev: 2 }], unlisted_transcripts: past })
   assert.ok(logs.some((l) => /unlisted transcripts: boom/.test(l)), 'and the log says why')
 })
 
@@ -850,9 +860,29 @@ test('page: from the end by turns or limit, back from a seq, forward with a cut,
   assert.deepEqual([fwd.from_seq, fwd.to_seq, fwd.more_after, fwd.items.length], [4, 9, false, 2])
   const span = page(all, { from_seq: 2, through_seq: 3 }, at)
   assert.deepEqual(span.items.map((i) => i.seq), [2, 3])
+  assert.deepEqual([span.history, span.from_seq, span.to_seq, span.more], ['h', 1, 3, false])
   const many = Array.from({ length: 600 }, (_, i) => it(i + 1, 'assistant'))
   const cut = page(many, { after_seq: 0 }, { history: 'h', toSeq: 600 })
   assert.deepEqual([cut.items.length, cut.more_after, cut.to_seq], [500, true, 500])
+})
+
+test('fold range pages keep sequence groups intact and cover gaps up to the transcript tip', async () => {
+  const { page } = await import('../index.js')
+  const all = Array.from({ length: 1000 }, (_, i) => ({ seq: i + 1 }))
+  all.push({ seq: 1000 }, { seq: 1002 })
+  const state = { history: 'h', toSeq: 1005 }
+
+  const first = page(all, { through_seq: 1007 }, state)
+  assert.deepEqual([first.history, first.from_seq, first.to_seq, first.more], ['h', 0, 1000, true])
+  assert.deepEqual(first.items, all.slice(0, 1001))
+  const rest = page(all, { from_seq: first.to_seq + 1, through_seq: 1007 }, state)
+  assert.deepEqual(rest, { items: [{ seq: 1002 }], more: false, history: 'h', from_seq: 1000, to_seq: 1005 })
+
+  const wholeGroup = page(all, { through_seq: 1001 }, state)
+  assert.deepEqual([wholeGroup.history, wholeGroup.from_seq, wholeGroup.to_seq, wholeGroup.more], ['h', 0, 1001, false])
+  assert.deepEqual(wholeGroup.items, first.items)
+  const pastTip = page(all, { from_seq: 1008, through_seq: 1010 }, state)
+  assert.deepEqual(pastTip, { items: [], more: false, history: 'h', from_seq: 1005, to_seq: 1005 })
 })
 
 test('a runtime that requires a node feature stays off an older node until a new one replaces the socket', async (t) => {
@@ -1689,6 +1719,137 @@ test('hello advertises inbox_policy only with assistant and attestOrigin calls s
   assert.equal(noAsstNode.hello.caps.inbox_policy, undefined)
 })
 
+test('session.send dedup refreshes origin_token on an in-flight call when a retry arrives with a newer token', async (t) => {
+  const n = await startFakeNode(t, { features: ['inbox_policy'] })
+  let gate = Promise.withResolvers()
+  let entered = Promise.withResolvers()
+  let calls = 0
+  let lastParams = null
+  const rt = createRuntime(minimal({
+    start: async () => ({ session: { session_id: 's-dedup', status: 'idle' } }),
+    send: async (params) => {
+      calls++
+      lastParams = params
+      entered.resolve()
+      await gate.promise
+      return { ok: true }
+    },
+  }), {
+    runtime: 'agy-dedup', assistant: true, inboxPolicy: true, socketPath: n.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+
+  // 1. In-flight inbox send with unconsumed origin_token accepts refresh from matching inbox retry,
+  //    rejects mismatched session_id/origin, and releases entry.params after completion.
+  const first = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-stale-1',
+    inbox_policy: { deny_read_paths: ['/old'] },
+  })
+  await entered.promise
+
+  const mismatchSession = n.peer.call('session.send', {
+    session_id: 's-other',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-wrong-session',
+  })
+  const mismatchOrigin = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'user',
+    origin_token: 'tok-wrong-origin',
+    inbox_policy: { deny_read_paths: ['/bad'] },
+  })
+
+  const retry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-fresh-2',
+    inbox_policy: { deny_read_paths: ['/fresh'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  gate.resolve()
+  await Promise.all([first, mismatchSession, mismatchOrigin, retry])
+  assert.equal(calls, 1)
+  assert.equal(lastParams.origin_token, 'tok-fresh-2')
+  assert.deepEqual(lastParams.inbox_policy, { deny_read_paths: ['/fresh'] })
+
+  // After settlement, a subsequent cached retry MUST NOT mutate the completed call's params (entry.params released).
+  const settledParamsRef = lastParams
+  await n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-after-done',
+    inbox_policy: { deny_read_paths: ['/after'] },
+  })
+  assert.equal(settledParamsRef.origin_token, 'tok-fresh-2')
+  assert.deepEqual(settledParamsRef.inbox_policy, { deny_read_paths: ['/fresh'] })
+
+  // 2. Once driver.send consumes/clears origin_token (post-attestation), an in-flight retry MUST NOT backfill it.
+  gate = Promise.withResolvers()
+  entered = Promise.withResolvers()
+  const consumedCall = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-2',
+    text: 'consumed',
+    origin: 'inbox',
+    origin_token: 'tok-once-consumed',
+    inbox_policy: { deny_read_paths: ['/orig'] },
+  })
+  await entered.promise
+  lastParams.origin_token = ''
+  const lateRetry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-2',
+    text: 'consumed',
+    origin: 'inbox',
+    origin_token: 'tok-late-backfill',
+    inbox_policy: { deny_read_paths: ['/backfill'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  assert.equal(lastParams.origin_token, '', 'consumed origin_token must not be backfilled')
+  assert.deepEqual(lastParams.inbox_policy, { deny_read_paths: ['/orig'] }, 'inbox_policy must not be overwritten after token consumption')
+  gate.resolve()
+  await Promise.all([consumedCall, lateRetry])
+
+  // 3. Non-inbox sends MUST NEVER store/mutate inbox_policy even if a retry carries origin_token.
+  gate = Promise.withResolvers()
+  entered = Promise.withResolvers()
+  const nonInbox = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-non-inbox',
+    text: 'ordinary',
+    origin: 'user',
+    origin_token: 'tok-non-inbox-1',
+  })
+  await entered.promise
+  const nonInboxRetry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-non-inbox',
+    text: 'ordinary',
+    origin: 'user',
+    origin_token: 'tok-non-inbox-2',
+    inbox_policy: { deny_read_paths: ['/injected'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  assert.equal(lastParams.origin_token, 'tok-non-inbox-1', 'non-inbox send must not refresh origin_token')
+  assert.equal(lastParams.inbox_policy, undefined, 'non-inbox send must never receive inbox_policy')
+  gate.resolve()
+  await Promise.all([nonInbox, nonInboxRetry])
+})
+
 test('hello advertises guest_isolation only with assistant and attestGuest calls session.attest_guest', async (t) => {
   const n = await startFakeNode(t, { features: ['guest_isolation'] })
   const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }), {
@@ -1770,8 +1931,10 @@ test('append reports whether items were accepted and unwatched append does not p
   const n = await startFakeNode(t)
   let releaseCatchup
   let inCatchup = false
+  let rev = 1
   const catchup = new Promise((resolve) => { releaseCatchup = resolve })
   const rt = createRuntime(minimal({
+    listSessions: async () => [{ session_id: 's1', status: 'idle', rev }],
     cursor: async () => {
       inCatchup = true
       await catchup
@@ -1787,6 +1950,7 @@ test('append reports whether items were accepted and unwatched append does not p
 
   // Unwatched append must not postpone an already-scheduled urgent sessionsChanged(0) push.
   const beforeLists = n.all('runtime.sessions').length
+  rev++
   rt.sessionsChanged(0)
   assert.equal(rt.append('s1', { items: [{ id: 'i1', seq: 1 }], fromSeq: 0, toSeq: 1, history: 'h1' }), false)
   await until('urgent sessions push arrives promptly', () => n.all('runtime.sessions').length > beforeLists, 500)
@@ -1918,4 +2082,188 @@ test('session.start strips timeout_ms, clamps huge values, and fires deadline Ab
   } finally {
     process.off('warning', onWarning)
   }
+})
+
+test('poolsChanged reports worker pools to a node that takes them, again after every connect, and never to one that does not', async (t) => {
+  const n = await startFakeNode(t, { features: ['runtime_pools'] })
+  const rt = createRuntime(minimal(), { runtime: 'pooled', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  const full = [{ name: 'shared', limit: 2, busy: 2, waiting: 1 }]
+  rt.poolsChanged(full) // before any node: said once one is there
+  rt.start()
+  await n.ready
+  await until('the pools after hello', () => n.last('runtime.pools'))
+  assert.deepEqual(n.last('runtime.pools'), { pools: full })
+  rt.poolsChanged([{ name: 'shared', limit: 2, busy: 1, waiting: 0 }])
+  await until('the freed slot', () => n.last('runtime.pools')?.pools[0].busy === 1)
+
+  const old = await startFakeNode(t) // a node without runtime_pools hears nothing of them
+  const rt2 = createRuntime(minimal(), { runtime: 'pooled-old', socketPath: old.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt2.stop())
+  rt2.poolsChanged(full)
+  rt2.start()
+  await old.ready
+  rt2.poolsChanged(full)
+  await rt2.sessionsChanged(0)
+  await until('a sessions push', () => old.last('runtime.sessions'))
+  assert.equal(old.last('runtime.pools'), undefined)
+})
+
+test('append and recent accept null arrays without throwing', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.deepEqual(rt.recent(null), [])
+  await n.peer.call('session.watch', { session_id: 's1' })
+  assert.equal(rt.append('s1', { items: null, toSeq: 1, history: 'h' }), true)
+  await until('session.items pushed', () => n.last('session.items')?.to_seq === 1)
+  assert.deepEqual(n.last('session.items').items, [])
+})
+
+test('recent: node keep_sessions via hello and runtime.keep survive age and max caps without consuming quota or fabricating missing rows', async (t) => {
+  const day = 86400_000
+  const row = (id, ago, running = false) => ({ session_id: id, updated_at: new Date(Date.now() - ago).toISOString(), running })
+  const rows = [
+    row('s1', 1000),
+    row('s2', 2000),
+    row('s3', 3000),
+    row('s4', 4000),
+    row('kept-old', 30 * day),
+    row('kept-crowded', 5000),
+  ]
+  const n = await startFakeNode(t, { keepSessions: ['kept-old', 'kept-deleted'] })
+  let rt
+  rt = createRuntime({
+    listSessions: async () => rt.recent(rows, { days: 7, max: 3 }),
+    items: async () => ({ items: [], to_seq: 0 }),
+  }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await until('initial list pushed', () => n.all('runtime.sessions').length >= 1)
+
+  assert.equal(rt.kept('kept-old'), true)
+  assert.equal(rt.kept('s1'), false)
+  // kept-old survives past 7d and max=3 without consuming the 3-row quota; kept-deleted is never fabricated.
+  assert.deepEqual(
+    n.last('runtime.sessions').sessions.map((r) => r.session_id),
+    ['s1', 's2', 's3', 'kept-old'],
+  )
+
+  const before = n.all('runtime.sessions').length
+  n.setKeep(['kept-old', 'kept-crowded', 'kept-deleted'])
+  await until('updated list pushed after runtime.keep', () => n.all('runtime.sessions').length > before)
+  assert.deepEqual(
+    n.last('runtime.sessions').sessions.map((r) => r.session_id),
+    ['s1', 's2', 's3', 'kept-crowded', 'kept-old'],
+  )
+
+  // Clearing keep_sessions drops old/crowded kept rows back under the normal window.
+  const beforeClear = n.all('runtime.sessions').length
+  n.setKeep([])
+  await until('list pushed after clearing runtime.keep', () => n.all('runtime.sessions').length > beforeClear)
+  assert.deepEqual(
+    n.last('runtime.sessions').sessions.map((r) => r.session_id),
+    ['s1', 's2', 's3'],
+  )
+})
+
+test('runtime.sessions skips byte-identical socket writes and resets dedup on hub reconnect and pushNow', async (t) => {
+  const n = await startFakeNode(t)
+  let listCalls = 0
+  let rev = 1
+  const rt = createRuntime(minimal({
+    listSessions: async () => {
+      listCalls++
+      return [{ session_id: 's1', status: 'idle', rev }]
+    },
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await until('initial list pushed', () => n.all('runtime.sessions').length === 1)
+
+  // Repeated unchanged refreshes listSessions() but write 0 duplicate runtime.sessions frames.
+  const callsBefore = listCalls
+  rt.sessionsChanged(0)
+  await until('unchanged list ran', () => listCalls > callsBefore)
+  const callsMid = listCalls
+  rt.sessionsChanged(0)
+  await until('second unchanged list ran', () => listCalls > callsMid)
+  assert.equal(n.all('runtime.sessions').length, 1, 'byte-identical runtime.sessions payload must not be re-written to runtime.sock')
+
+  // A genuine change writes immediately.
+  rev = 2
+  rt.sessionsChanged(0)
+  await until('changed list pushed', () => n.all('runtime.sessions').length === 2)
+  assert.equal(n.last('runtime.sessions').sessions[0].rev, 2)
+
+  // Explicit pushNow() resets dedup and writes once even if unchanged.
+  await rt.pushNow()
+  await until('pushNow forced write', () => n.all('runtime.sessions').length === 3)
+
+  // Hub disconnect -> reconnect resets dedup so the refreshed hub gets the current snapshot.
+  n.peer.notify('runtime.hub', { connected: false })
+  n.peer.notify('runtime.hub', { connected: true })
+  rt.sessionsChanged(0)
+  await until('hub reconnect pushed snapshot', () => n.all('runtime.sessions').length === 4)
+})
+
+test('hostPids, caps.verify_session, and caps.resolve_call flow across hello, updates, and reconnects', async (t) => {
+  const n = await startFakeNode(t)
+  const verifyCalls = []
+  const resolveCalls = []
+  const rt = createRuntime(minimal({
+    verifySession: async (params) => {
+      verifyCalls.push(params)
+      return { active: true, session_id: params.session_id }
+    },
+    resolveCall: async (params) => {
+      resolveCalls.push(params)
+      return { session_id: 'desktop-agy-11111111-2222-3333-4444-555555555555', matches: 1 }
+    },
+  }), {
+    runtime: 'antigravity-desktop',
+    socketPath: n.path,
+    hostPids: [4100, 4100, 1, -5, process.pid],
+    retryMs: 20,
+    pushDelayMs: 5,
+    refreshMs: 0,
+  })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await until('runtime ready', () => rt.ready)
+
+  assert.deepEqual(n.hello.host_pids, [4100])
+  assert.equal(n.hello.caps.verify_session, true)
+  assert.equal(n.hello.caps.resolve_call, true)
+
+  // Calling hostPids with the same effective list is a deduped no-op; changing it emits runtime.host_pids.
+  assert.equal(rt.hostPids([4100]), false)
+  assert.equal(n.all('runtime.host_pids').length, 0)
+  assert.equal(rt.hostPids([4200]), true)
+  await until('updated host_pids received', () => n.last('runtime.host_pids')?.pids?.[0] === 4200)
+
+  // RPC dispatch for session.verify and session.resolve_call.
+  const vres = await n.peer.call('session.verify', { session_id: 'desktop-agy-11111111-2222-3333-4444-555555555555' })
+  assert.deepEqual(vres, { active: true, session_id: 'desktop-agy-11111111-2222-3333-4444-555555555555' })
+  assert.equal(verifyCalls.length, 1)
+
+  const rres = await n.peer.call('session.resolve_call', { kind: 'mcp', tool_name: 'web_publish', args_sha256: 'abc' })
+  assert.deepEqual(rres, { session_id: 'desktop-agy-11111111-2222-3333-4444-555555555555', matches: 1 })
+  assert.equal(resolveCalls.length, 1)
+
+  // Clearing hostPids emits an empty list, and reconnecting carries the latest non-empty list in hello.
+  assert.equal(rt.hostPids([]), true)
+  await until('cleared host_pids received', () => Array.isArray(n.last('runtime.host_pids')?.pids) && n.last('runtime.host_pids').pids.length === 0)
+  assert.equal(rt.hostPids([4300]), true)
+  await until('restored host_pids received', () => n.last('runtime.host_pids')?.pids?.[0] === 4300)
+
+  const prevHellos = n.hellos
+  n.peer.close(new Error('drop for reconnect'))
+  await until('reconnected with updated host_pids in hello', () => n.hellos > prevHellos)
+  assert.deepEqual(n.hello.host_pids, [4300])
 })

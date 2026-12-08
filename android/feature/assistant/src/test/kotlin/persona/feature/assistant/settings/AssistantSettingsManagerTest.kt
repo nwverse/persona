@@ -47,12 +47,19 @@ class AssistantSettingsManagerTest {
         override suspend fun config() = values.getValue(owner)
         override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig {
             val previous = values.getValue(owner)
+            if (update.orchestrationPolicy == persona.core.contracts.api.OrchestrationPolicy.Autonomous) {
+                require(update.confirmAutonomous == true) { "confirm_autonomous required" }
+            }
             return previous.copy(
                 defaultPermissionMode = update.defaultPermissionMode ?: previous.defaultPermissionMode,
                 timezone = update.timezone ?: previous.timezone,
                 recentTaskChats = update.recentTaskChats ?: previous.recentTaskChats,
                 dashboards = update.dashboards ?: previous.dashboards,
                 autoSupervisionMode = update.autoSupervisionMode ?: previous.autoSupervisionMode,
+                supervisionDigestEnabled = update.supervisionDigestEnabled ?: previous.supervisionDigestEnabled,
+                supervisionBatchMinutes = update.supervisionBatchMinutes ?: previous.supervisionBatchMinutes,
+                supervisionTodoIntervalMinutes = update.supervisionTodoIntervalMinutes ?: previous.supervisionTodoIntervalMinutes,
+                supervisionDedupWindowMinutes = update.supervisionDedupWindowMinutes ?: previous.supervisionDedupWindowMinutes,
                 autoSupervisionMessages = when {
                     update.autoSupervisionMode != null -> update.autoSupervisionMode != AutoSupervisionMode.Off
                     update.autoSupervisionMessages != null -> update.autoSupervisionMessages
@@ -60,6 +67,7 @@ class AssistantSettingsManagerTest {
                 },
                 memoryExtensionStandingBytes = update.memoryExtensionStandingBytes ?: previous.memoryExtensionStandingBytes,
                 orchestrationPolicy = update.orchestrationPolicy ?: previous.orchestrationPolicy,
+                interjectBackground = update.interjectBackground ?: previous.interjectBackground,
             ).also { values[owner] = it }
         }
         override suspend fun memory() = emptyList<MemoryFile>()

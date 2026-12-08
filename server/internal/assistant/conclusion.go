@@ -21,7 +21,7 @@ import (
 // Conclusion cards (#1226, docs/extensions/bots.md "Conclusions"): the owner hands out many tasks and wants one thing of
 // each, its conclusion. When the main conversation's review of a supervised task gives a result (task_review accepted, or
 // needs_user), the task gets one card: a verdict (done / cannot be done / needs your decision), one sentence of why and
-// one link (the PR, the page, the document or the agent's conversation). A decision carries the option the supervisor
+// labeled links (PRs, pages, documents or the agent's conversation). A decision carries the option the supervisor
 // recommends, and "OK" takes it. The conclusion is kept as the task's ask in the acceptance book, the same as a deployed
 // task's "Please verify" (acceptance.go), so the briefing, the board and the web app list it the same way, with the same
 // verdict line; a deployed task keeps its "Please verify" card, which says the verdict on top of its three lines.
@@ -114,6 +114,8 @@ func acceptedNote(l i18n.Lang, a *acceptAsk) string {
 		return i18n.T(l, "assistant-reports.decision_handled_in_agent")
 	case decideAsk(a) && a.ByDefault:
 		return i18n.T(l, "assistant-reports.verdict_taken_default")
+	case decideAsk(a) && a.Answer != nil && (a.Answer.Delivery == decisionAnswerPending || a.Answer.Delivery == decisionAnswerBlocked) && a.Chosen != "":
+		return i18n.T(l, "assistant-reports.decision_chosen_pending_delivery", i18n.Args{"option": a.Chosen})
 	case decideAsk(a) && a.TextDelivery == decisionTextAgent && a.Chosen != "":
 		return i18n.T(l, "assistant-reports.decision_chosen_noted", i18n.Args{"option": a.Chosen})
 	case decideAsk(a) && a.TextDelivery == decisionTextRecorded && a.Chosen != "":
@@ -170,15 +172,23 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	if line := notMetLine(l, s.resultOfTodo(t.ID)); line != "" {
 		c.Markdown(line)
 	}
-	if a.Link != "" {
+	if len(a.Links) == 0 && a.Link != "" {
 		c.Markdown(i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(a.Link, 80)) + "](" + a.Link + ")"}))
+	} else {
+		for _, link := range normalizedCardLinks(a.Link, a.Links) {
+			c.Markdown("[" + botcard.EscapeMarkdown(link.Label) + "](" + link.URL + ")")
+		}
 	}
 	if !a.AcceptedAt.IsZero() {
 		return c.Note(acceptedNote(l, &a))
 	}
 	bs := []botcard.Button{botcard.Btn(i18n.T(l, "assistant-reports.verdict_ack"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID})}
-	if b := safeLinkButton(i18n.T(l, "assistant-reports.accept_open"), strings.TrimSpace(a.Link)); b != nil {
-		bs = append(bs, b)
+	for _, link := range normalizedCardLinks(a.Link, a.Links) {
+		label := link.Label
+		if len(a.Links) == 0 {
+			label = i18n.T(l, "assistant-reports.accept_open")
+		}
+		bs = append(bs, safeLinkButton(label, link.URL))
 	}
 	c.Buttons(bs...)
 	return c.Note(i18n.T(l, "assistant-reports.verdict_reply_hint"))
@@ -359,8 +369,14 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	appendLinksTo := func(dst *botcard.Card) {
 		todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
 		dst.AppendToLinks(todoBtn)
-		if ext := strings.TrimSpace(a.Link); ext != "" && !sameWebURL(ext, todoURL) {
-			dst.AppendToLinks(safeLinkButton(i18n.T(l, "assistant-reports.accept_open"), ext))
+		for _, link := range normalizedCardLinks(a.Link, a.Links) {
+			if !sameWebURL(link.URL, todoURL) {
+				label := link.Label
+				if len(a.Links) == 0 {
+					label = i18n.T(l, "assistant-reports.accept_open")
+				}
+				dst.AppendToLinks(safeLinkButton(label, link.URL))
+			}
 		}
 	}
 
@@ -612,6 +628,7 @@ type conclusionInput struct {
 	Reason         string          // one sentence of why (the review's note when it gave none; legacy decision question)
 	EvidenceDetail string          // optional longer rationale / verification numbers (collapsed on Feishu cards)
 	VisualEvidence *visualEvidence // optional structured screenshots, before/after metrics, and preview links
+	Links          []visualLink    // individually actionable deliverables, separate from folded evidence
 	Link           string          // the link it gave ("" or not a web address: one is found, see conclusionLink)
 	Recommend      string          // a decision's recommended option
 	Note           string
@@ -637,7 +654,7 @@ type conclusionInput struct {
 func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *FeedItem {
 	title := i18n.T(s.lang(ctx), "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 80)})
 	body, _ := json.Marshal(noticeBody{Text: title + "\n" + clip(result, 2000)})
-	return &FeedItem{ID: "feed_" + randomHex(8), Conversation: t.Origin, Kind: feedNotice, Ref: t.ID, Body: body}
+	return &FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}
 }
 
 // askConclusion keeps supervised task t's conclusion as its ask and posts its card when the bot can; true when the card
@@ -703,6 +720,9 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	a := acceptAsk{Conclusion: true, Outcome: in.Outcome, Headline: headline, Reason: cleanedReason,
 		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120),
 		Link: s.conclusionLink(ctx, t, in), AskedAt: askedAt, Earlier: earlier}
+	if len(in.Links) > 0 {
+		a.Links = normalizedCardLinks(in.Link, in.Links)
+	}
 	if in.Outcome == outcomeDecide && a.Recommend != "" {
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
 	}
@@ -716,6 +736,9 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if a.VisualEvidence == nil {
 			a.VisualEvidence = in.Decision.VisualEvidence.Clone()
 		}
+		// Include the to-do's own attachments before the ask is saved: risk=open and batch
+		// exclusion apply even while the decision is held for a briefing or the bot is off.
+		s.prepareDecisionTodoImages(t, &a)
 		a.CostOfWaiting, a.CostOfWaitingFull = in.Decision.CostOfWaiting, in.Decision.CostOfWaitingFull
 		a.From, a.Stands = s.decisionBackground(ctx, t) // the hub's, not the model's: where it came from, where it stands
 		a.ForBriefing, a.Check = in.ForBriefing, in.Check
@@ -917,8 +940,12 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		row.Reason, row.Source = defaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
 	}
 	var sendErr error
+	if a.Check == "" && a.OutsideID == "" && !a.ByDefault && !a.AskedAt.IsZero() {
+		return s.takeRecordedRecommendation(ctx, id, t, &a, row, msg)
+	}
 	if a.Check == "" && a.OutsideID == "" {
-		if _, err := s.relayToTask(ctx, t.Origin, id, msg, a.Recommend, func(cur Todo) bool {
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
+		if _, err := s.relayToTask(sendCtx, cmp.Or(t.Origin, supervisorOf(t)), id, msg, a.Recommend, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)
 		}); err != nil {
 			s.logf("task %s: conclusion to agent: %v", id, err)

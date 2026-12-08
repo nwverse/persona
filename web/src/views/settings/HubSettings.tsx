@@ -20,12 +20,14 @@ import { Button, copyText, cx, Dialog, IconButton, Loading, toast } from "../../
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { PageBoundary } from "../PageBoundary";
-import { Group, Pill, Row, Switch, SettingsHint, settingsInputClass } from "./SettingsParts";
+import { Group, Pill, Row, Switch, SettingsHint, settingsInputClass, SettingMetaBadge } from "./SettingsParts";
 import { SettingsChapter } from "./SettingsToc";
-import { ExtensionDownloadMirrors } from "./ExtensionDownloadMirrors";
 import { RecoveryEntry } from "./RecoverySettings";
+import { SharingSiteSettings } from "./SharingSiteSettings";
 import { HubUpdatePipeline, observeHubUpdate } from "./HubUpdatePipeline";
 import { HubUpgradeStatusPanel, hubUpgradeGateReason, isRecoveryBlocked } from "./HubUpgradeStatus";
+import { HubChangelogPreference, WhatsNewButton } from "./HubChangelogSettings";
+import { HUB_CHANGELOG_FEATURE } from "./hub-changelog";
 import type { HubBackupExplorerRequest } from "./HubBackupExplorer";
 
 const HubBackupExplorer = lazy(() => import("./HubBackupExplorer"));
@@ -54,15 +56,17 @@ export function HubSettings({ onOpenRecovery }: { onOpenRecovery?: () => void })
   return (
     <>
       <HubUpdates />
+      <SharingSiteSettings />
       <SettingsChapter id="hub-recovery-mirrors" title={t("settings-toc.hub_recovery_mirrors")}>
         <RecoveryEntry onOpen={onOpenRecovery} />
-        <ExtensionDownloadMirrors />
       </SettingsChapter>
     </>
   );
 }
 
 function HubUpdates() {
+  const showChangelog = useStore((s) => !s.readOnlySession && s.features.includes(HUB_CHANGELOG_FEATURE));
+  const runningVersion = useStore((s) => s.version);
   const [snapshot, setSnapshot] = useState<{ status: HubUpdateStatus; pipeline: ReturnType<typeof observeHubUpdate> } | null>(null);
   const status = snapshot?.status ?? null;
   const [history, setHistory] = useState<HubUpdateRecord[]>([]);
@@ -303,25 +307,33 @@ function HubUpdates() {
     explorerRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
   };
 
+  const changelogEntry = !status && showChangelog && (
+    <Group title={t("settings-hubsettings.version")} anchor="hub-version">
+      <HubVersionRow version={runningVersion} showChangelog />
+      <HubChangelogPreference />
+    </Group>
+  );
   if (unsupported) {
-    return (
+    return <>
+      {changelogEntry}
       <Group>
         <div className="space-y-2 px-4 py-3">
           <p className="text-[12.5px] leading-relaxed text-ink-3">{t("settings-hubsettings.unsupported")}</p>
           <Button icon="retry" onClick={() => void load()}>{t("settings-hubsettings.retry")}</Button>
         </div>
       </Group>
-    );
+    </>;
   }
   if (!status) {
-    return error ? (
-      <div className="flex items-center gap-3 px-1">
-        <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{t("settings-hubsettings.version_error", { error })}</p>
-        <Button icon="retry" onClick={() => void load()}>{t("settings-hubsettings.retry")}</Button>
-      </div>
-    ) : (
-      <Loading />
-    );
+    return <>
+      {changelogEntry}
+      {error ? (
+        <div className="flex items-center gap-3 px-1">
+          <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{t("settings-hubsettings.version_error", { error })}</p>
+          <Button icon="retry" onClick={() => void load()}>{t("settings-hubsettings.retry")}</Button>
+        </div>
+      ) : <Loading />}
+    </>;
   }
 
   const working = updateWorking(status);
@@ -360,9 +372,8 @@ function HubUpdates() {
       )}
 
       <Group title={t("settings-hubsettings.version")} anchor="hub-version">
-        <Row label={t("settings-hubsettings.version")} mono stackOnNarrow>
-          <span className="max-w-[320px] truncate" title={status.version}>{status.version}</span>
-        </Row>
+        <HubVersionRow version={status.version} showChangelog={showChangelog} />
+        {showChangelog && <HubChangelogPreference />}
         {showChannel && <Row label={t("settings-hubsettings.channel")} anchor="hub-channel">{channelTitle(runningChannel)}</Row>}
         {status.development && <>
           <Row label={t("settings-hubsettings.source")} anchor={showChannel ? undefined : "hub-channel"} stackOnNarrow>
@@ -402,7 +413,7 @@ function HubUpdates() {
         </div>
       </Group>
 
-      <Group title={t("settings-hubsettings.update")} anchor="hub-update" footer={status.can_update ? t("settings-hubsettings.update_footer") : undefined}>
+      <Group title={t("settings-hubsettings.update")} right={<SettingMetaBadge kind="server" />} anchor="hub-update" footer={status.can_update ? t("settings-hubsettings.update_footer") : undefined}>
         {showUpdateVersion && <>
           <UpdateVersionRow latest={status.latest} backups={backups} activeBackup={activeBackup} selectedID={selectedID}
             disabled={working || checking || starting || savingSource || loadingBackups} onSelect={setSelectedVersion} />
@@ -547,6 +558,15 @@ function HubUpdates() {
         </p>
       </Dialog>
     </>
+  );
+}
+
+function HubVersionRow({ version, showChangelog }: { version: string; showChangelog: boolean }) {
+  return (
+    <Row label={t("settings-hubsettings.version")} mono stackOnNarrow>
+      <span className="min-w-0 max-w-[320px] truncate" title={version}>{version || t("settings-hubsettings.unknown")}</span>
+      {showChangelog && <WhatsNewButton />}
+    </Row>
   );
 }
 

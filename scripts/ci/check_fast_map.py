@@ -155,14 +155,23 @@ TABLE = (
     # wire lists in protocol.md and extensions.md, whose code side is in proto, hub, extension and the manifest schema.
     (
         (("docs/*", "*.md"), ("scripts/test/test_doc_paths.py", "scripts/test/test_doc_go_paths.py",
-                              "scripts/test/test_doc_sections.py", "scripts/test/test_doc_wire.py")),
+                              "scripts/test/test_doc_sections.py", "scripts/test/test_doc_wire.py",
+                              "scripts/test/test_principle_count.py", "scripts/ci/test_docs_english_ratchet.py")),
         (("server/internal/proto/*", "server/internal/hub/*", "server/internal/extension/*",
           "schema/extension/manifest.schema.json"), ("scripts/test/test_doc_wire.py",)),
     ),
     # AGENTS.md is CLAUDE.md through a symlink (#12723): the test reads how git records both, so either one's change
     # runs it, on top of the doc suites above.
     (
-        (("AGENTS.md", "CLAUDE.md"), ("scripts/test/test_agents_md.py",)),
+        (("AGENTS.md", "CLAUDE.md", "docs/lessons/common.md"),
+         ("scripts/test/test_agents_md.py", "scripts/ci/test_claude_md_size_ratchet.py")),
+    ),
+    # Scripts and workflows never run `simctl create` / `simctl boot`, `-destination name=` or `pkill -f mock_hub` outside
+    # sim-boot.sh and the hosted Apple CI helpers (#22564). It skips test_* files, as this does.
+    (
+        (("name:test_*",), ()),
+        (("*.sh", "*.bash", "*.zsh", "*Makefile", "*.mk", ".github/workflows/*", ".github/actions/*", "scripts/*"),
+         ("scripts/test/test_banned_commands.py",)),
     ),
     # The name freezes (docs/server/architecture.md "Registering a domain's entries", #12844): test_name_freezes.py
     # runs the archguard test that reads the central lists' names and their files, and mock_hub_switches.py takes its
@@ -171,6 +180,13 @@ TABLE = (
         (("server/internal/archguard/central_lists_test.go", "server/internal/archguard/testdata/central_lists/*"),
          ("scripts/test/test_name_freezes.py",)),
         (("scripts/test/name_freezes.py",), ("scripts/mock/test_mock_hub.py",)),
+    ),
+    # The assistant root ratchet's allowances (docs/server/architecture.md "The assistant root package", #22545):
+    # test_assistant_root_pending.py reads the names through the archguard test and the committed lists, and
+    # assistant_root_pending.py borrows name_freezes.py's open-PR reading.
+    (
+        (("server/internal/archguard/assistant_root_test.go", "server/internal/archguard/testdata/assistant_root*",
+          "scripts/test/name_freezes.py"), ("scripts/test/test_assistant_root_pending.py",)),
     ),
     # The domain slice scaffold (scripts/gen/new_domain_slice.py, #15179): test_new_domain_slice.py compiles and tests what
     # it writes against the domain kit and the rules, and compares the golden, so a change to any of them runs it.
@@ -200,6 +216,10 @@ TABLE = (
     # String Catalogs and Chinese Swift literals.
     (
         (("apple/*",), ("scripts/test/test_apple_l10n.py",)),
+    ),
+    # A UI test class that reads two or more hub variables of its own declares each one's mock flags (#26548).
+    (
+        (("apple/PersonaUITests/*",), ("scripts/test/test_apple_ui_hub_flags.py",)),
     ),
     # Every Apple source and build file, and the xcconfig persona_config.py writes, against CallKit (#9290).
     (
@@ -244,8 +264,11 @@ TABLE = (
     # which names a failure's rerun and compares it with the merge base (#12733), into their temp repositories too,
     # and go_test_partitioned.py with the go_partitions.py it imports, which every Go group runs through (#12765).
     (
-        (("scripts/hooks/*",), ("scripts/test/test_privacy_check.py", "scripts/test/test_check_deno_adapter_sh.py")),
+        (("scripts/hooks/*",),
+         ("scripts/test/test_privacy_check.py", "scripts/test/test_check_deno_adapter_sh.py",
+          "scripts/test/test_check_antigravity_build_sh.py")),
         (("scripts/gen/deno_adapter.sh",), ("scripts/test/test_check_deno_adapter_sh.py",)),
+        (("integrations/antigravity/scripts/build.mjs",), ("scripts/test/test_check_antigravity_build_sh.py",)),
         (("scripts/privacy_check.py",),
          ("scripts/release/test_check_bundle_privacy.py", "scripts/test/test_merge_pr_sh.py")),
         (("scripts/operations/pr_watch_merge.py", "scripts/ci/changed_ratchets.py"),
@@ -260,13 +283,18 @@ TABLE = (
           "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
           "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
-          "scripts/ci/test_migration_enum_check.py")),
+          "scripts/ci/test_web_token_ratchet.py",
+          "scripts/ci/test_migration_enum_check.py", "scripts/ci/test_docs_english_ratchet.py",
+          "scripts/ci/test_claude_md_size_ratchet.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
         (("scripts/ci/web_module_boundary_ratchet.py",), ("scripts/ci/test_web_module_boundary_ratchet.py",)),
+        (("scripts/ci/web_token_ratchet.py", "scripts/ci/web_e2e_wait_ratchet.py"),
+         ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
           "server/internal/archguard/wirecount/*"), ("scripts/ci/test_wire_types_ratchet.py",)),
+        (("scripts/ci/merge_assistant_root.py",), ("scripts/ci/test_merge_assistant_root.py",)),
         (("scripts/ci/migration_enum_baseline.json", "server/internal/db/migrations/*"),
-         ("scripts/ci/test_migration_enum_check.py",)),
+         ("scripts/ci/test_migration_enum_check.py", "scripts/ci/test_migration_contract_check.py")),
         (("scripts/test/go_trimpath.sh",), ("scripts/ci/test_ci.py", "scripts/test/test_check_fast_inputs.py")),
         (("scripts/heavy_slot.py",), ("scripts/test/test_check_fast_inputs.py", "scripts/test/test_android_sh.py")),
         (("scripts/check-fast.sh", "scripts/test/check-fast.sh", "scripts/test/test_check_fast.py",
@@ -317,6 +345,14 @@ TABLE = (
     (
         (("scripts/release/check_swift_conformances.py", "scripts/release/release.sh"),
          ("scripts/release/test_check_swift_conformances.py",)),
+    ),
+    # A release names the push relay (#25892): ci_release_config.py imports the rule, release.sh runs a staged copy of
+    # it, and the release workflow test builds the Apple config through it.
+    (
+        (("scripts/release/check_push_relay.py",),
+         ("scripts/release/test_check_push_relay.py", "scripts/operations/test_ci_release_config.py",
+          "scripts/release/test_release_debug_guard.py", "scripts/ci/test_release_pr_workflow.py")),
+        (("scripts/operations/ci_release_config.py",), ("scripts/ci/test_release_pr_workflow.py",)),
     ),
     # test_docker_entrypoint.py also reads the root Dockerfile.
     (

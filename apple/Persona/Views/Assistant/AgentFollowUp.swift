@@ -31,17 +31,25 @@ import SwiftUI
         case startRequested(Bool)
         case defaultPermission(String)
         case workspace(String)
-        case orchestrationPolicy(String)
+        /// confirmAutonomous: the owner confirmed Full Autonomy on this device; sent only with `autonomous` (the hub refuses
+        /// that tier without it, and never needs it to step down).
+        case orchestrationPolicy(String, confirmAutonomous: Bool = false)
         case mainSupervises(Bool)
+        case digestEnabled(Bool)
+        case digestBatch(Int)
+        case digestTodoInterval(Int)
+        case digestDedupWindow(Int)
         case agentTasks(Bool)
         case closeEndedTerminals(Bool)
+        case herdrTerminalReclaim(Bool)
+        case herdrTerminalGrace(Int)
         case idleHours(Int)
         case archiveDays(Int)
         case naming(Bool)
         case namingMax(Int)
         case namingInterval(Int)
 
-        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, agentTasks, closeEndedTerminals, idleHours, archiveDays, naming, namingMax, namingInterval }
+        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
 
         var field: Field {
             switch self {
@@ -50,8 +58,14 @@ import SwiftUI
             case .workspace: .workspace
             case .orchestrationPolicy: .orchestrationPolicy
             case .mainSupervises: .mainSupervises
+            case .digestEnabled: .digestEnabled
+            case .digestBatch: .digestBatch
+            case .digestTodoInterval: .digestTodoInterval
+            case .digestDedupWindow: .digestDedupWindow
             case .agentTasks: .agentTasks
             case .closeEndedTerminals: .closeEndedTerminals
+            case .herdrTerminalReclaim: .herdrTerminalReclaim
+            case .herdrTerminalGrace: .herdrTerminalGrace
             case .idleHours: .idleHours
             case .archiveDays: .archiveDays
             case .naming: .naming
@@ -67,10 +81,18 @@ import SwiftUI
             case .startRequested(let on): b.startRequestedTasks = on
             case .defaultPermission(let mode): b.defaultPermissionMode = mode
             case .workspace(let value): b.taskWorkspacePreference = value
-            case .orchestrationPolicy(let value): b.orchestrationPolicy = value
+            case .orchestrationPolicy(let value, let confirmAutonomous):
+                b.orchestrationPolicy = value
+                if confirmAutonomous && value == AgentFollowUpText.autonomousPolicy { b.confirmAutonomous = true }
             case .mainSupervises(let on): b.mainSupervisesOwnTasks = on
+            case .digestEnabled(let on): b.supervisionDigestEnabled = on
+            case .digestBatch(let n): b.supervisionBatchMinutes = n
+            case .digestTodoInterval(let n): b.supervisionTodoIntervalMinutes = n
+            case .digestDedupWindow(let n): b.supervisionDedupWindowMinutes = n
             case .agentTasks(let on): b.agentTasks = on
             case .closeEndedTerminals(let on): b.closeEndedTerminals = on
+            case .herdrTerminalReclaim(let on): b.herdrTerminalReclaim = on
+            case .herdrTerminalGrace(let minutes): b.herdrTerminalGraceMinutes = minutes
             case .idleHours(let hours): b.idleCloseHours = hours
             case .archiveDays(let days): b.archiveClosedDays = days
             case .naming(let on): b.agentAutoNaming = on
@@ -85,10 +107,16 @@ import SwiftUI
             case .startRequested(let on): s.startRequestedTasks = on
             case .defaultPermission(let mode): s.defaultPermissionMode = mode
             case .workspace(let value): s.taskWorkspacePreference = value
-            case .orchestrationPolicy(let value): s.orchestrationPolicy = value
+            case .orchestrationPolicy(let value, _): s.orchestrationPolicy = value
             case .mainSupervises(let on): s.mainSupervisesOwnTasks = on
+            case .digestEnabled(let on): s.supervisionDigestEnabled = on
+            case .digestBatch(let n): s.supervisionBatchMinutes = n
+            case .digestTodoInterval(let n): s.supervisionTodoIntervalMinutes = n
+            case .digestDedupWindow(let n): s.supervisionDedupWindowMinutes = n
             case .agentTasks(let on): s.agentTasks = on
             case .closeEndedTerminals(let on): s.closeEndedTerminals = on
+            case .herdrTerminalReclaim(let on): s.herdrTerminalReclaim = on
+            case .herdrTerminalGrace(let minutes): s.herdrTerminalGraceMinutes = minutes
             case .idleHours(let hours): s.idleCloseHours = hours
             case .archiveDays(let days): s.archiveClosedDays = days
             case .naming(let on): s.agentAutoNaming = on
@@ -106,8 +134,14 @@ import SwiftUI
         case .workspace: if let v = source.taskWorkspacePreference { target.taskWorkspacePreference = v }
         case .orchestrationPolicy: if let v = source.orchestrationPolicy { target.orchestrationPolicy = v }
         case .mainSupervises: if let v = source.mainSupervisesOwnTasks { target.mainSupervisesOwnTasks = v }
+        case .digestEnabled: if let v = source.supervisionDigestEnabled { target.supervisionDigestEnabled = v }
+        case .digestBatch: if let v = source.supervisionBatchMinutes { target.supervisionBatchMinutes = v }
+        case .digestTodoInterval: if let v = source.supervisionTodoIntervalMinutes { target.supervisionTodoIntervalMinutes = v }
+        case .digestDedupWindow: if let v = source.supervisionDedupWindowMinutes { target.supervisionDedupWindowMinutes = v }
         case .agentTasks: if let v = source.agentTasks { target.agentTasks = v }
         case .closeEndedTerminals: if let v = source.closeEndedTerminals { target.closeEndedTerminals = v }
+        case .herdrTerminalReclaim: if let v = source.herdrTerminalReclaim { target.herdrTerminalReclaim = v }
+        case .herdrTerminalGrace: if let v = source.herdrTerminalGraceMinutes { target.herdrTerminalGraceMinutes = v }
         case .idleHours: if let v = source.idleCloseHours { target.idleCloseHours = v }
         case .archiveDays: if let v = source.archiveClosedDays { target.archiveClosedDays = v }
         case .naming: if let v = source.agentAutoNaming { target.agentAutoNaming = v }
@@ -116,11 +150,47 @@ import SwiftUI
         }
     }
 
+    /// State of the one-stop `model_led` enablement bundle confirmation sheet (#24867, #25033).
+    struct ModelLedBundlePresentation: Equatable, Identifiable {
+        let id: UUID
+        var preview: ModelLedBundlePreview
+        var selection: ModelLedBundleSelection
+        var applying: Bool = false
+        var error: String? = nil
+
+        init(preview: ModelLedBundlePreview, id: UUID = UUID()) {
+            self.id = id
+            self.preview = preview
+            self.selection = ModelLedBundleSelection(preview: preview)
+        }
+    }
+
+    /// One pending Full Autonomy confirmation. The alert's button passes back the one it was shown with, so closing
+    /// the alert (SwiftUI writes `isPresented = false` before running the button) never loses the owner's answer.
+    struct AutonomousConfirmation: Equatable, Identifiable, Sendable {
+        let id: UUID
+        init(id: UUID = UUID()) { self.id = id }
+    }
+
     private(set) var state: APIClient.AssistantState?
     /// Why the first read failed; with values on screen a failed refresh says so in a toast instead.
     private(set) var error: String?
     /// Fields with a write out: their control waits for it.
     private(set) var saving: Set<Change.Field> = []
+    /// Non-nil while the `model_led` enablement bundle sheet is presented.
+    private(set) var modelLedBundle: ModelLedBundlePresentation?
+    /// True while fetching `GET /api/v1/assistant/settings/model-led-bundle`.
+    private(set) var modelLedBundleLoading = false
+    /// True while the Full Autonomy confirmation is on screen: nothing is sent until the owner confirms it.
+    private(set) var autonomousConfirmShown = false
+    /// The confirmation the alert asks about; only its own button's answer, given once, sends the write.
+    private(set) var autonomousConfirmation: AutonomousConfirmation?
+
+    /// Whether the compact bundle review row is shown under Task Orchestration.
+    var modelLedBundleEntryShown: Bool { ModelLedBundle.isEntryShown(for: state) }
+
+    /// Count of companion settings reported on `GET /api/v1/assistant` that are not yet at `model_led` recommendations.
+    var unmetModelLedCompanionCount: Int { ModelLedBundle.unmetCompanionCount(for: state) }
 
     @ObservationIgnored private let deps: Deps
     /// The client of the assistant the page opened for, kept from its first use.
@@ -153,10 +223,12 @@ import SwiftUI
     static func offered(_ s: APIClient.AssistantState?) -> Bool {
         guard let s else { return false }
         return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || !(s.orchestrationPolicy ?? "").isEmpty || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
-            || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
+            || s.supervisionDigestEnabled != nil || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
     }
 
     func load() async {
+        // A confirmation whose alert has gone without an answer is stale once the page reads again.
+        if !autonomousConfirmShown { autonomousConfirmation = nil }
         // What the app already holds shows at once; the read below brings the hub's latest.
         if state == nil { state = deps.held() }
         guard let api else {
@@ -193,7 +265,7 @@ import SwiftUI
             if case .defaultPermission(let mode) = change, answer.defaultPermissionMode != mode {
                 throw APIError(status: 0, message: String(localized: "The hub did not confirm the new-conversation permission."))
             }
-            if case .orchestrationPolicy(let policy) = change {
+            if case .orchestrationPolicy(let policy, _) = change {
                 let ownerMatches = (before.manager ?? "").isEmpty || answer.manager == before.manager
                 if !ownerMatches || answer.orchestrationPolicy != policy {
                     throw APIError(status: 0, message: String(localized: "The assistant did not confirm the task orchestration policy. Reload before trying again."))
@@ -206,6 +278,169 @@ import SwiftUI
             let text = error.shown ?? String(localized: "Can't reach the hub")
             deps.toast(Toast(String(localized: "Couldn't save: \(text) [Agent Follow-Up]"), style: .error))
         }
+    }
+
+    /// Picks an orchestration policy from the settings UI (#24867, #25033). Switching into `model_led` first previews
+    /// the recommended companion bundle; older hubs (`404` → `nil`) or already-satisfied hubs fall back to a plain `PUT`.
+    /// Switching into `autonomous` only asks first (`autonomousConfirmShown`); stepping down from it saves at once.
+    func chooseOrchestrationPolicy(_ policy: String) async {
+        guard let before = state, let current = before.orchestrationPolicy,
+              policy != current, AgentFollowUpText.orchestrationPolicies.contains(policy),
+              !saving.contains(.orchestrationPolicy), !modelLedBundleLoading, modelLedBundle == nil, !autonomousConfirmShown else { return }
+        if policy == AgentFollowUpText.autonomousPolicy {
+            autonomousConfirmation = AutonomousConfirmation()
+            autonomousConfirmShown = true
+            return
+        }
+        // Another choice drops a confirmation left behind by an alert that closed without an answer.
+        autonomousConfirmation = nil
+        // Stepping down from Full Autonomy is one tap: no bundle sheet in the way, as on the web.
+        guard policy == ModelLedBundle.targetPolicy, current != AgentFollowUpText.autonomousPolicy else {
+            await set(.orchestrationPolicy(policy))
+            return
+        }
+        guard let api = writer else { return }
+        let read = reads
+        saving.insert(.orchestrationPolicy)
+        modelLedBundleLoading = true
+        let preview: ModelLedBundlePreview?
+        do {
+            preview = try await api.modelLedBundlePreview()
+        } catch {
+            saving.remove(.orchestrationPolicy)
+            modelLedBundleLoading = false
+            guard read == reads, !error.isCancellation else { return }
+            let text = error.shown ?? String(localized: "Can't reach the hub")
+            deps.toast(Toast(String(localized: "Couldn't save: \(text) [Agent Follow-Up]"), style: .error))
+            return
+        }
+        saving.remove(.orchestrationPolicy)
+        modelLedBundleLoading = false
+        guard read == reads else { return }
+        if let preview,
+           Self.ownerMatches(expected: before.manager, actual: preview.manager),
+           preview.hasPendingItems {
+            modelLedBundle = ModelLedBundlePresentation(preview: preview)
+            return
+        }
+        await set(.orchestrationPolicy(policy))
+    }
+
+    /// The owner confirmed Full Autonomy: the one write that carries `confirm_autonomous: true`. It takes the
+    /// confirmation the alert was shown with, not whether the alert is still up: SwiftUI may close it first.
+    func confirmAutonomous(_ confirmation: AutonomousConfirmation) async {
+        guard autonomousConfirmation == confirmation else { return }
+        autonomousConfirmation = nil
+        autonomousConfirmShown = false
+        guard state?.orchestrationPolicy != AgentFollowUpText.autonomousPolicy else { return }
+        await set(.orchestrationPolicy(AgentFollowUpText.autonomousPolicy, confirmAutonomous: true))
+    }
+
+    /// The alert closed: it is no longer shown, but closing answers nothing (lessons/ios.md, #1830); the buttons answer.
+    func autonomousConfirmClosed() { autonomousConfirmShown = false }
+
+    /// The owner cancelled the Full Autonomy confirmation: the policy stays as it was and nothing is sent.
+    func cancelAutonomous() {
+        autonomousConfirmation = nil
+        autonomousConfirmShown = false
+    }
+
+    /// Opens the recommended companion bundle while already in `model_led` mode.
+    func openModelLedBundle() async {
+        guard let before = state, let api = writer,
+              saving.isEmpty, !modelLedBundleLoading, modelLedBundle == nil else { return }
+        let read = reads
+        modelLedBundleLoading = true
+        let preview: ModelLedBundlePreview?
+        do {
+            preview = try await api.modelLedBundlePreview()
+        } catch {
+            modelLedBundleLoading = false
+            guard read == reads, !error.isCancellation else { return }
+            let text = error.shown ?? String(localized: "Can't reach the hub")
+            deps.toast(Toast(String(localized: "Couldn't save: \(text) [Agent Follow-Up]"), style: .error))
+            return
+        }
+        modelLedBundleLoading = false
+        guard read == reads else { return }
+        guard let preview,
+              Self.ownerMatches(expected: before.manager, actual: preview.manager),
+              preview.hasPendingItems else {
+            deps.toast(Toast(String(localized: "Model-led mode and all recommended companion settings and folders are already set. [Model-Led Bundle]"), style: .info))
+            return
+        }
+        modelLedBundle = ModelLedBundlePresentation(preview: preview)
+    }
+
+    func toggleBundleSetting(_ key: ModelLedBundleSettingKey) {
+        guard var presentation = modelLedBundle, !presentation.applying else { return }
+        presentation.selection.toggleSetting(key)
+        modelLedBundle = presentation
+    }
+
+    func toggleBundleDirectory(_ key: String) {
+        guard var presentation = modelLedBundle, !presentation.applying else { return }
+        presentation.selection.toggleDirectory(key)
+        modelLedBundle = presentation
+    }
+
+    func dismissModelLedBundle() {
+        guard modelLedBundle?.applying != true else { return }
+        modelLedBundle = nil
+    }
+
+    /// Atomically applies `orchestration_policy = "model_led"` with the checked companion settings and trust directories
+    /// (or empty lists when `modeOnly` is true). Keeps the sheet open with an inline notice if the hub refuses.
+    func applyModelLedBundle(modeOnly: Bool = false) async {
+        guard let before = state, let api = writer,
+              var presentation = modelLedBundle, !presentation.applying else { return }
+        let request = presentation.selection.applyRequest(for: presentation.preview, modeOnly: modeOnly)
+        let read = reads
+        presentation.applying = true
+        presentation.error = nil
+        modelLedBundle = presentation
+        do {
+            let result = try await api.applyModelLedBundle(request)
+            guard read == reads else { return }
+            guard Self.ownerMatches(expected: before.manager, actual: result.manager),
+                  result.orchestrationPolicy == ModelLedBundle.targetPolicy else {
+                let message = String(localized: "The assistant did not confirm the task orchestration policy. Reload before trying again.")
+                if var current = modelLedBundle {
+                    current.applying = false
+                    current.error = message
+                    modelLedBundle = current
+                }
+                deps.toast(Toast(message, style: .error))
+                return
+            }
+            var next = state ?? before
+            ModelLedBundle.apply(result, to: &next)
+            state = next
+            modelLedBundle = nil
+            deps.saved(next)
+            deps.toast(Toast(String(localized: "Model-led setup applied. [Model-Led Bundle]"), style: .success))
+        } catch {
+            guard read == reads, !error.isCancellation else {
+                if var current = modelLedBundle {
+                    current.applying = false
+                    modelLedBundle = current
+                }
+                return
+            }
+            let text = error.shown ?? String(localized: "Can't reach the hub")
+            let message = String(localized: "Couldn't save: \(text) [Agent Follow-Up]")
+            if var current = modelLedBundle {
+                current.applying = false
+                current.error = message
+                modelLedBundle = current
+            }
+            deps.toast(Toast(message, style: .error))
+        }
+    }
+
+    private static func ownerMatches(expected: String?, actual: String) -> Bool {
+        guard let expected, !expected.isEmpty, !actual.isEmpty else { return true }
+        return expected == actual
     }
 }
 
@@ -289,12 +524,16 @@ enum AgentFollowUpText {
     /// 1000 is the hub's most, shown as Unlimited.
     static let namePresets = [1, 3, 5, 10, maxNames]
     static let intervalPresets = [6, 12, 24, 48, 168]
-    static let orchestrationPolicies = ["guided", "model_led"]
+    static let digestMinutePresets = [0, 5, 10, 30, 60, 120, 1440]
+    /// Full Autonomy: opt-in, confirmed by the owner on the device (`confirm_autonomous`).
+    static let autonomousPolicy = "autonomous"
+    static let orchestrationPolicies = ["guided", "model_led", autonomousPolicy]
 
     static func orchestrationPolicyLabel(_ value: String) -> String {
         switch value {
         case "guided": String(localized: "Guided (default)")
         case "model_led": String(localized: "Model-led")
+        case autonomousPolicy: String(localized: "Full Autonomy")
         default: value
         }
     }
@@ -316,6 +555,10 @@ enum AgentFollowUpText {
         n >= maxNames ? String(localized: "Unlimited [Agent Follow-Up]") : n.formatted()
     }
 
+    static func minutes(_ n: Int) -> String {
+        n == 0 ? String(localized: "Off / no extra wait [Agent Follow-Up minutes]") : String.localizedStringWithFormat(String(localized: "%lld min [Agent Follow-Up minutes]"), n)
+    }
+
     /// A menu's choices: the presets, and a value set elsewhere (the web, the assistant) where it sorts among them.
     static func choices(_ presets: [Int], current: Int?) -> [Int] {
         guard let current, !presets.contains(current) else { return presets }
@@ -333,7 +576,7 @@ struct AgentFollowUpView: View {
 
     /// The value a menu's Custom… asks for.
     struct Custom: Identifiable {
-        enum Kind { case idleHours, archiveDays, namingMax, namingInterval }
+        enum Kind { case idleHours, archiveDays, namingMax, namingInterval, digestBatch, digestTodoInterval, digestDedupWindow, herdrTerminalGrace }
         var kind: Kind
         var id: Kind { kind }
 
@@ -342,6 +585,8 @@ struct AgentFollowUpView: View {
             case .idleHours, .namingInterval: 1...AgentFollowUpText.maxHours
             case .archiveDays: 1...AgentFollowUpText.maxDays
             case .namingMax: 1...AgentFollowUpText.maxNames
+            case .digestBatch, .digestTodoInterval, .digestDedupWindow: 0...1440
+            case .herdrTerminalGrace: 1...1440
             }
         }
 
@@ -351,6 +596,10 @@ struct AgentFollowUpView: View {
             case .archiveDays: String(localized: "Archive After How Many Days?")
             case .namingMax: String(localized: "How Many Name Changes?")
             case .namingInterval: String(localized: "Update Every How Many Hours?")
+            case .digestBatch: String(localized: "Routine Message Window in Minutes?")
+            case .herdrTerminalGrace: String(localized: "Terminal Reclaim Grace Period")
+            case .digestTodoInterval: String(localized: "Minimum Task Gap in Minutes?")
+            case .digestDedupWindow: String(localized: "Reminder Dedup Window in Minutes?")
             }
         }
 
@@ -363,6 +612,10 @@ struct AgentFollowUpView: View {
             case .archiveDays: .archiveDays(n)
             case .namingMax: .namingMax(n)
             case .namingInterval: .namingInterval(n)
+            case .digestBatch: .digestBatch(n)
+            case .herdrTerminalGrace: .herdrTerminalGrace(n)
+            case .digestTodoInterval: .digestTodoInterval(n)
+            case .digestDedupWindow: .digestDedupWindow(n)
             }
         }
     }
@@ -376,6 +629,7 @@ struct AgentFollowUpView: View {
                 startingSection(s)
                 orchestrationSection(s)
                 followUpSection(s)
+                digestSection(s)
                 tidyingSection(s)
                 terminalsSection(s)
                 if page.namesShown { namesSection(s) }
@@ -403,6 +657,18 @@ struct AgentFollowUpView: View {
             .disabled(Int(typed.trimmingCharacters(in: .whitespaces)).map { !c.range.contains($0) } ?? true)
         } message: { c in
             Text("A whole number from \(c.range.lowerBound) to \(c.range.upperBound).")
+        }
+        .sheet(item: Binding(get: { page.modelLedBundle }, set: { if $0 == nil { page.dismissModelLedBundle() } })) { _ in
+            ModelLedBundleSheet(page: page)
+        }
+        // Closing the alert only hides it: the button carries the confirmation it was shown with (#26456).
+        .alert(String(localized: "Turn On Full Autonomy?"),
+               isPresented: Binding(get: { page.autonomousConfirmShown }, set: { if !$0 { page.autonomousConfirmClosed() } }),
+               presenting: page.autonomousConfirmation) { confirmation in
+            Button(String(localized: "Cancel"), role: .cancel) { page.cancelAutonomous() }
+            Button(String(localized: "Turn On Full Autonomy")) { Task { await page.confirmAutonomous(confirmation) } }
+        } message: { _ in
+            Text("Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. Switching back to Guided or Model-led takes effect at once.")
         }
     }
 
@@ -440,7 +706,7 @@ struct AgentFollowUpView: View {
             Section {
                 Picker(selection: Binding(get: { policy }, set: { value in
                     guard value != policy, AgentFollowUpText.orchestrationPolicies.contains(value) else { return }
-                    Task { await page.set(.orchestrationPolicy(value)) }
+                    Task { await page.chooseOrchestrationPolicy(value) }
                 })) {
                     if !AgentFollowUpText.orchestrationPolicies.contains(policy) {
                         Text(policy).lineLimit(1).tag(policy)
@@ -452,8 +718,19 @@ struct AgentFollowUpView: View {
                     Label { Text("Task Orchestration").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.supervised) }
                 }
                 .pickerStyle(.menu)
-                .disabled(page.saving.contains(.orchestrationPolicy))
+                .disabled(page.saving.contains(.orchestrationPolicy) || page.modelLedBundleLoading)
+                .trailingProgress(page.modelLedBundleLoading && !page.modelLedBundleEntryShown)
                 .accessibilityIdentifier("followup-orchestration-policy")
+
+                if page.modelLedBundleEntryShown {
+                    ModelLedBundleEntryRow(
+                        unmetCount: page.unmetModelLedCompanionCount,
+                        loading: page.modelLedBundleLoading,
+                        disabled: !page.saving.isEmpty
+                    ) {
+                        Task { await page.openModelLedBundle() }
+                    }
+                }
             } footer: {
                 Text("Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models.")
             }
@@ -481,6 +758,37 @@ struct AgentFollowUpView: View {
         }
     }
 
+    @ViewBuilder private func digestSection(_ s: APIClient.AssistantState) -> some View {
+        if let on = s.supervisionDigestEnabled {
+            Section {
+                SettingsSwitchRow(title: String(localized: "Combine Routine Supervision Reminders"), symbol: Theme.Icon.supervised, titleLines: 2,
+                                  accessibilityID: "assistant-supervision-digest", isOn: binding(on) { .digestEnabled($0) })
+                    .disabled(page.saving.contains(.digestEnabled))
+                if on {
+                    if let minutes = s.supervisionBatchMinutes {
+                        menu(String(localized: "Combined Message Window"), Theme.Icon.time, id: "followup-digest-batch", value: minutes,
+                             choices: AgentFollowUpText.choices(AgentFollowUpText.digestMinutePresets, current: minutes), custom: .digestBatch,
+                             saving: page.saving.contains(.digestBatch)) { AgentFollowUpText.minutes($0) } change: { .digestBatch($0) }
+                    }
+                    if let minutes = s.supervisionTodoIntervalMinutes {
+                        menu(String(localized: "Minimum Gap for the Same Task"), Theme.Icon.time, id: "followup-digest-todo-interval", value: minutes,
+                             choices: AgentFollowUpText.choices(AgentFollowUpText.digestMinutePresets, current: minutes), custom: .digestTodoInterval,
+                             saving: page.saving.contains(.digestTodoInterval)) { AgentFollowUpText.minutes($0) } change: { .digestTodoInterval($0) }
+                    }
+                    if let minutes = s.supervisionDedupWindowMinutes {
+                        menu(String(localized: "Similar Reminder Dedup Window"), Theme.Icon.time, id: "followup-digest-dedup", value: minutes,
+                             choices: AgentFollowUpText.choices(AgentFollowUpText.digestMinutePresets, current: minutes), custom: .digestDedupWindow,
+                             saving: page.saving.contains(.digestDedupWindow)) { AgentFollowUpText.minutes($0) } change: { .digestDedupWindow($0) }
+                    }
+                }
+            } header: {
+                Text("Routine reminders [Agent Follow-Up]")
+            } footer: {
+                Text("Off by default. Only routine progress waits for one combined message. Completed work, acceptance, settled Agent replies, parked-time reminders, decisions, failures and uncertain urgency still wake the supervisor at once. Times are whole minutes from 0 to 1440.")
+            }
+        }
+    }
+
     @ViewBuilder private func tidyingSection(_ s: APIClient.AssistantState) -> some View {
         if s.idleCloseHours != nil || s.archiveClosedDays != nil {
             Section {
@@ -504,6 +812,18 @@ struct AgentFollowUpView: View {
 
     /// Closing an Agent's terminal when its session ends (#10355): off by default, only from a hub that has it.
     @ViewBuilder private func terminalsSection(_ s: APIClient.AssistantState) -> some View {
+        if let on = s.herdrTerminalReclaim {
+            Section {
+                SettingsSwitchRow(title: String(localized: "Automatically Reclaim Stopped Agent Terminals"), symbol: Theme.Icon.closeTab, titleLines: 2,
+                                  accessibilityID: "followup-herdr-terminal-reclaim", isOn: binding(on) { .herdrTerminalReclaim($0) })
+                    .disabled(page.saving.contains(.herdrTerminalReclaim))
+                if on, let minutes = s.herdrTerminalGraceMinutes {
+                    menu(String(localized: "Terminal Reclaim Grace Period"), Theme.Icon.time, id: "followup-herdr-terminal-grace", value: minutes,
+                         choices: AgentFollowUpText.choices([5, 15, 30, 60, 120], current: minutes), custom: .herdrTerminalGrace,
+                         saving: page.saving.contains(.herdrTerminalGrace)) { AgentFollowUpText.minutes($0) } change: { .herdrTerminalGrace($0) }
+                }
+            }
+        }
         if let on = s.closeEndedTerminals {
             Section {
                 SettingsSwitchRow(title: String(localized: "Close an Agent's Terminal When It Ends"), symbol: Theme.Icon.closeTab, titleLines: 2,

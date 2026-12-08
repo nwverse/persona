@@ -25,6 +25,13 @@ nonisolated extension Interaction {
     var isSecretRun: Bool { kind == .permission && toolName == SecretRun.tool }
     /// The hand-off card (`SecretHandoff`): approved on the card only, never from a quick path.
     var isSecretHandoff: Bool { kind == .permission && toolName == SecretHandoff.tool }
+    /// Web publishing confirmation card (`web_publish`, docs/server/web-publishing.md).
+    var isWebPublish: Bool { kind == .question && toolName == WebPublishing.toolName }
+    /// Parsed draft confirmation metadata from `toolInput`, when this interaction is a valid `web_publish` card.
+    var webPublishPayload: WebPublishing.ConfirmCardPayload? {
+        guard isWebPublish else { return nil }
+        return WebPublishing.ConfirmCardPayload(toolInput: toolInput)
+    }
 }
 
 /// The hand-off card (`secret_handoff`, docs/extensions/secret-providers.md "Who may approve a hand-off"): secret values
@@ -175,6 +182,17 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
     case attach
     /// Its session's source doesn't let the app answer at all: only the computer can.
     case computer
+    case codexTerminal
+    case sourceUnavailable
+
+    var message: String {
+        switch self {
+        case .attach: String(localized: "Attach live to answer it here, or answer it on the computer.")
+        case .computer: String(localized: "This session can't be answered from here. Answer it on the computer.")
+        case .codexTerminal: String(localized: "Review the hooks in the original Codex terminal.")
+        case .sourceUnavailable: String(localized: "Waiting for the original Codex question to become available again.")
+        }
+    }
 }
 
 nonisolated extension Interaction {
@@ -182,19 +200,31 @@ nonisolated extension Interaction {
     /// session the node could tie it to (docs/integrations/script-cli.md「Attribution」).
     var isSessionless: Bool { sessionID.isEmpty }
 
-    /// Whether the app may answer it: a sessionless card always (no session source says no); else as its session's source
-    /// allows (`canApprove`; a read-only Codex history does not). A folded child's card is not blocked while its row
-    /// is still loading. Any other card whose session is unknown stays blocked.
-    func canAnswer(session: Session?) -> Bool {
-        if let session { return isSessionless || session.canApprove }
-        if requestHomeKey != sessionKey { return true }
-        return isSessionless
+    var codexSourceBlock: AnswerBlock? {
+        if questionSourceUnavailable == true { return .sourceUnavailable }
+        if terminalOnly == true { return kind == .screen ? .codexTerminal : .computer }
+        return nil
     }
 
-    /// Why the app can't answer it, for the line under its greyed card (#6868; Android `approvalBlockedReason`, the
-    /// watch's `blockedReason`): nil where it can (`canAnswer`), and on a manager work card whose local defer and dismiss
-    /// still work (#6839). An attachable session keeps its live-link line.
+    /// Native questions can use the owning desktop session's send route.
+    /// Other cards keep their existing approval and folded-session rules.
+    func canAnswer(session: Session?) -> Bool {
+        guard codexSourceBlock == nil else { return false }
+        if isSessionless { return true }
+        if kind == .question, agent == "codex", toolName == "request_user_input_async" {
+            guard let session, session.key == sessionKey, questions?.isEmpty == false,
+                  session.isSubagent != true, (session.parentThreadID ?? "").isEmpty,
+                  session.sourceKind != "identity_conflict" else { return false }
+            return session.canApprove || (session.canSend && session.capabilities?.answerQuestions == true)
+        }
+        if let session { return session.canApprove }
+        return requestHomeKey != sessionKey
+    }
+
+    /// Submitted questions already show their delivery status. Manager work cards keep their local defer and dismiss actions.
     func answerBlock(session: Session?) -> AnswerBlock? {
+        guard !answerLocked else { return nil }
+        if let codexSourceBlock { return codexSourceBlock }
         guard !canAnswer(session: session) else { return nil }
         if session?.canAttach == true { return .attach }
         return isManagerWork ? nil : .computer

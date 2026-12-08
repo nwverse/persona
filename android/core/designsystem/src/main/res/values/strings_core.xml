@@ -477,6 +477,10 @@
     <string name="designsystem_core_todo_working">In progress</string>
     <string name="designsystem_core_todo_follow_up">Follow up</string>
     <string name="designsystem_core_todo_not_started">Not started</string>
+    <string name="designsystem_core_hub_checking">Checking</string>
+    <string name="designsystem_core_hub_building">Building…</string>
+    <string name="designsystem_core_hub_backing_up">Backing up…</string>
+    <string name="designsystem_core_hub_applying_backup">Preparing backup programs…</string>
     <string name="designsystem_core_hub_downloading">Downloading</string>
     <string name="designsystem_core_hub_waiting_idle">Waiting for the assistant and agents to be idle</string>
     <plurals name="designsystem_core_hub_waiting_busy">

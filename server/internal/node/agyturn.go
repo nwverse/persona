@@ -51,10 +51,20 @@ type agyTurnEvidence struct {
 }
 
 func classifyAgyTurnErrorKind(text string) string {
+	if assistantwire.UsageLimitText(text) {
+		return proto.TurnErrorUsageLimit
+	}
+	switch kind, _ := proto.CLIErrorKind(text); kind {
+	case proto.CLIErrorQuota:
+		return proto.TurnErrorUsageLimit
+	case proto.CLIErrorSignedOut:
+		return proto.TurnErrorUser
+	}
 	switch {
 	case modelretry.Temporary(text):
 		return proto.TurnErrorTransient
-	case assistantwire.AuthErrorText(text), assistantwire.ImageLimitErrorText(text):
+	case assistantwire.AuthErrorText(text), assistantwire.ImageLimitErrorText(text),
+		assistantwire.ContextTooLongErrorText(text):
 		return proto.TurnErrorUser
 	case modelretry.Permanent(text):
 		lower := strings.ToLower(text)
@@ -143,6 +153,9 @@ func summarizeAgyTurn(steps []agyStep) agyTurnEvidence {
 		}
 		if out.turnErrorKind == "" {
 			out.turnErrorKind = classifyAgyTurnErrorKind(text)
+		}
+		if out.turnErrorCode == "" && out.turnErrorKind == proto.TurnErrorTransient && modelretry.CapacityUnavailable(text) {
+			out.turnErrorCode = proto.TurnErrorCapacityUnavailable
 		}
 	}
 	if input != nil && input.Index != nil {

@@ -4,8 +4,13 @@ import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,8 +42,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -68,16 +77,18 @@ import persona.core.contracts.Machine
 import persona.core.contracts.api.ConnectionState
 import persona.spacepro.R
 import persona.spacepro.hooks.PicoOsHooks
-import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.QrPairingScanActivity
 import persona.spacepro.state.HubWebDestination
 import persona.spacepro.state.PrimaryDestination
 import persona.spacepro.state.SettingsSection
 import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.SpatialKeyboardShortcuts
+import persona.spacepro.state.SpatialShortcutAction
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.SubwindowTab
 import persona.spacepro.state.SubwindowMode
 import persona.spacepro.state.WorkspaceMode
+import persona.spacepro.tunnel.SshTunnelForm
 
 private enum class MainContentSlot {
     Connect,
@@ -94,18 +105,11 @@ fun MainCockpitWindow(
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val baseContext = LocalContext.current
-    val localizedContext = remember(baseContext, state.selectedLanguageTag) {
-        SpatialLocale.wrapContext(baseContext, state.selectedLanguageTag)
-    }
-
-    CompositionLocalProvider(LocalContext provides localizedContext) {
-        CockpitContent(
-            state = state,
-            controller = controller,
-            modifier = modifier,
-        )
-    }
+    CockpitContent(
+        state = state,
+        controller = controller,
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -115,6 +119,8 @@ private fun CockpitContent(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
+    val hostView = LocalView.current
+    val palette = LocalSpatialPalette.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val photoActions = remember(controller, context) {
         PhotoComposerActions(
@@ -137,19 +143,88 @@ private fun CockpitContent(
         else -> MainContentSlot.Agents
     }
 
-    Box(modifier = modifier.fillMaxSize().glassCardSurface(
-        SpatialGlass.Window, radius = SpatialTokens.WindowRadius,
-    )) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            if (state.workspaceMode != WorkspaceMode.Unpaired) CockpitContextPane(
-                state = state,
-                controller = controller,
-                onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
+    val terminalFocused = activeSlot == MainContentSlot.Session &&
+        (state.subwindowMode as? SubwindowMode.AgentInspector)?.tab == SubwindowTab.Terminal
+    val canDismissLayer = state.quickSwitcherOpen ||
+        state.subwindowMode != SubwindowMode.None ||
+        state.settingsOpen ||
+        state.activeWebDestination != null
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .adaptiveGlassSurface(
+                fill = palette.windowGlass,
+                rim = palette.rimLight,
+                radius = SpatialTokens.WindowRadius,
             )
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val native = event.nativeKeyEvent
+                val action = SpatialKeyboardShortcuts.resolve(
+                    keyCode = native.keyCode,
+                    metaPressed = native.isMetaPressed,
+                    ctrlPressed = native.isCtrlPressed,
+                    altPressed = native.isAltPressed,
+                    shiftPressed = native.isShiftPressed,
+                    terminalActive = terminalFocused,
+                    canDismissLayer = canDismissLayer,
+                ) ?: return@onPreviewKeyEvent false
+                when (action) {
+                    SpatialShortcutAction.ToggleQuickSwitcher -> controller.toggleQuickSwitcher()
+                    SpatialShortcutAction.OpenAssistant -> {
+                        controller.closeQuickSwitcher()
+                        controller.selectPrimaryDestination(PrimaryDestination.Assistant)
+                    }
+                    SpatialShortcutAction.OpenAgents -> {
+                        controller.closeQuickSwitcher()
+                        controller.selectPrimaryDestination(PrimaryDestination.Agents)
+                    }
+                    SpatialShortcutAction.OpenSettings -> {
+                        controller.closeQuickSwitcher()
+                        controller.openSettings(SettingsSection.Connection)
+                    }
+                    SpatialShortcutAction.ToggleSidebar -> controller.toggleSidebarCollapsed(context)
+                    SpatialShortcutAction.NewAssistantChat -> {
+                        controller.closeQuickSwitcher()
+                        controller.createNewAssistantChat()
+                    }
+                    SpatialShortcutAction.ToggleDictation -> {
+                        if (state.activeDictationSessionKey != null) {
+                            controller.stopInlineDictation(sendNow = false)
+                        } else {
+                            state.activeConversationSession?.key?.let { key ->
+                                controller.startInlineDictation(context, key, hostView)
+                            }
+                        }
+                    }
+                    SpatialShortcutAction.DismissTopLayer -> {
+                        val _ = controller.handleBackNavigation()
+                    }
+                }
+                true
+            },
+    ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            AnimatedVisibility(
+                visible = state.workspaceMode != WorkspaceMode.Unpaired && !state.sidebarCollapsed,
+                enter = fadeIn(tween(180)) + expandHorizontally(tween(220)),
+                exit = fadeOut(tween(150)) + shrinkHorizontally(tween(200)),
+            ) {
+                CockpitContextPane(
+                    state = state,
+                    controller = controller,
+                    onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
+                )
+            }
 
             Column(
-                modifier = Modifier.weight(1f).fillMaxHeight()
-                    .padding(SpatialTokens.CardInset).readingSurface(),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(SpatialTokens.CardInset)
+                    .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+                    .background(palette.canvasSurface),
             ) {
                 if (activeSlot != MainContentSlot.Session && activeSlot != MainContentSlot.Connect) CockpitTitleBar(
                     state = state,
@@ -157,11 +232,18 @@ private fun CockpitContent(
                     onCloseSettings = controller::closeSettings,
                     onCloseWebDestination = { controller.openHubWebDestination(null) },
                     onExitDemo = controller::exitDemo,
+                    onOpenQuickSwitcher = controller::openQuickSwitcher,
+                    onOverview = {
+                        if (state.overviewWindowOpen) PicoOsHooks.recallOverviewWindow(context)
+                        else PicoOsHooks.openOverviewWindow(context)
+                    },
+                    onToggleSidebar = { controller.toggleSidebarCollapsed(context) },
                 )
 
-                // Hub notices first; a photo problem (#21529) shows in the same strip when nothing else is up.
+                // Hub notices first; a photo problem (#21529) or permission receipt shows in the same strip.
                 val photoNoticeText = state.photoNotice?.let { stringResource(photoFailureTextRes(it)) }
-                val notice = state.bannerNotice?.let { localizedNotice(it) } ?: photoNoticeText
+                val receiptNoticeText = state.approvalReceipt?.let { formatApprovalReceipt(it) }
+                val notice = state.bannerNotice?.let { localizedNotice(it) } ?: photoNoticeText ?: receiptNoticeText
                 AnimatedVisibility(visible = notice != null) {
                     notice?.let {
                         NoticeStrip(notice = it, onDismiss = controller::dismissBannerNotice)
@@ -185,7 +267,27 @@ private fun CockpitContent(
                                 onRetry = controller::probeLocalMacHub,
                                 onOtherMethods = controller::openManualPairingSettings,
                             )
-                            MainContentSlot.Settings -> SettingsPane(
+                            MainContentSlot.Settings -> {
+                                val sshTunnel by controller.sshTunnelView.collectAsState(initial = SshTunnelForm())
+                                val sshActions = remember(controller) {
+                                    SshTunnelActions(
+                                        onOpen = controller::loadSshKey,
+                                        onEdit = { field, value ->
+                                            when (field) {
+                                                SshField.Host -> controller.editSshTunnel(host = value)
+                                                SshField.Port -> controller.editSshTunnel(port = value)
+                                                SshField.User -> controller.editSshTunnel(user = value)
+                                                SshField.TargetHost -> controller.editSshTunnel(targetHost = value)
+                                                SshField.TargetPort -> controller.editSshTunnel(targetPort = value)
+                                            }
+                                        },
+                                        onAlways = controller::setSshAlways,
+                                        onTestAndSave = controller::testAndSaveSshTunnel,
+                                        onDismissQuestion = controller::dismissSshQuestion,
+                                        onDelete = controller::deleteSshTunnel,
+                                    )
+                                }
+                                SettingsPane(
                                 state = state,
                                 onSelectSection = controller::selectSettingsSection,
                                 onUpdateLink = controller::updatePairingLinkInput,
@@ -201,32 +303,72 @@ private fun CockpitContent(
                                 onScanQr = { QrPairingScanActivity.launch(context) },
                                 onExitDemo = controller::exitDemo,
                                 onSelectLanguage = { tag -> controller.setLanguageSelection(context, tag) },
+                                onSelectAppearance = { appearance -> controller.setSpatialAppearance(context, appearance) },
                                 onLaunchSystemQr = {
                                     if (!PicoOsHooks.launchPicoSystemQrCenter(context)) {
                                         QrPairingScanActivity.launch(context)
                                     }
                                 },
                                 onOpenVoiceOrb = { PicoOsHooks.openVoiceOrbWindow(context) },
+                                sshTunnel = sshTunnel,
+                                sshActions = sshActions,
                             )
+                            }
 
                             MainContentSlot.WebParity -> {
                                 val dest = state.activeWebDestination ?: HubWebDestination.Inbox
-                                HubParityWebPane(
-                                    destination = dest,
-                                    state = state,
-                                    onOpenConnectionSettings = {
-                                        controller.openHubWebDestination(null)
-                                        controller.openSettings(SettingsSection.Connection)
-                                    },
-                                )
+                                if (!state.forceWebParity && dest in NativeSpatialWorkbenchDestinations) {
+                                    SpatialWorkbenchPane(
+                                        destination = dest,
+                                        state = state,
+                                        onRefresh = controller::refreshHubParity,
+                                        onOpenWebView = { controller.openHubWebDestination(dest, forceWeb = true) },
+                                        onToggleInboxDone = controller::setInboxItemDone,
+                                        onCreateTodo = controller::createTodo,
+                                        onToggleTodoDone = controller::setTodoDone,
+                                        onRetryTodo = controller::retryTodoTask,
+                                        onOpenAgentSession = { key ->
+                                            controller.openHubWebDestination(null)
+                                            controller.openAgentInSubwindow(key, SubwindowTab.Chat)
+                                        },
+                                        onOpenComputerSessions = { machineId ->
+                                            controller.openHubWebDestination(null)
+                                            controller.selectPrimaryDestination(PrimaryDestination.Agents)
+                                            controller.selectMachineFilter(machineId)
+                                        },
+                                        onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
+                                        onStartQuickAgentOnMachine = { machineId ->
+                                            controller.openHubWebDestination(null)
+                                            controller.startQuickAgentSession(machineId = machineId)
+                                        },
+                                    )
+                                } else {
+                                    HubParityWebPane(
+                                        destination = dest,
+                                        state = state,
+                                        onOpenNativeView = if (dest in NativeSpatialWorkbenchDestinations) {
+                                            { controller.openHubWebDestination(dest, forceWeb = false) }
+                                        } else null,
+                                        onOpenConnectionSettings = {
+                                            controller.openHubWebDestination(null)
+                                            controller.openSettings(SettingsSection.Connection)
+                                        },
+                                    )
+                                }
                             }
 
                             MainContentSlot.Assistant -> AssistantPane(
                                 state = state,
-                                onOpenVoiceOrb = { PicoOsHooks.openVoiceOrbWindow(context) },
+                                voiceMeterFlow = controller.voiceMeter,
+                                onStartDictation = { key, view -> controller.startInlineDictation(context, key, view) },
+                                onStopDictation = controller::stopInlineDictation,
+                                onCancelDictation = controller::cancelInlineDictation,
                                 onUpdateDraft = controller::updateDraft,
                                 onSendMessage = controller::sendMessage,
+                                onSendQuickPrompt = controller::sendQuickPrompt,
                                 onToggleToolGroup = controller::toggleToolGroupExpanded,
+                                onRetryItems = controller::retrySessionItems,
+                                onLoadChatImage = controller::loadChatImage,
                                 photoActions = photoActions,
                             )
 
@@ -234,6 +376,8 @@ private fun CockpitContent(
                                 state = state,
                                 onSelectFilter = controller::selectAgentFilter,
                                 onInspectSession = { key -> controller.openAgentInSubwindow(key, SubwindowTab.Chat) },
+                                onPopOutSession = { key -> controller.popOutAgentWindow(context, key) },
+                                onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
                                 loadLaunchers = controller::quickAgentLaunchers,
                                 onStartQuickAgent = { machineId, launcher ->
                                     controller.startQuickAgentSession(machineId, launcher.agentType, launcherName = launcher.name)
@@ -247,11 +391,15 @@ private fun CockpitContent(
         }
 
         // Super Rule 3 & docs/apple/vision.md: Assistant and Agents are the only primary destinations in TabBar.
+        // PICO OS TabBar's own glass pill follows OS dark mode, so unselected icon ink tracks system dark theme.
         val assistantTabLabel = stringResource(R.string.spacepro_nav_assistant)
         val agentsTabLabel = stringResource(R.string.spacepro_nav_agents)
+        val assistantSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant
+        val agentsSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Agents
+        val unselectedTabInk = if (isSystemInDarkTheme()) Color(0xFFF2F2F2) else Color(0xFF1A1C20)
         if (state.workspaceMode != WorkspaceMode.Unpaired) TabBar(followViewpoints = followPoints) {
             item(
-                selected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant,
+                selected = assistantSelected,
                 onClick = {
                     controller.selectPrimaryDestination(PrimaryDestination.Assistant)
                 },
@@ -263,7 +411,7 @@ private fun CockpitContent(
                     Icon(
                         painter = painterResource(R.drawable.ic_spacepro_assistant),
                         contentDescription = null,
-                        tint = LocalContentColor.current,
+                        tint = if (assistantSelected) Color.White else unselectedTabInk,
                     )
                 },
                 badge = if (state.assistantNeedsYouCount > 0) {
@@ -272,7 +420,7 @@ private fun CockpitContent(
                 supportContent = { Text(text = assistantTabLabel, style = spatialMetaStyle()) },
             )
             item(
-                selected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Agents,
+                selected = agentsSelected,
                 onClick = {
                     controller.selectPrimaryDestination(PrimaryDestination.Agents)
                 },
@@ -284,7 +432,7 @@ private fun CockpitContent(
                     Icon(
                         painter = painterResource(R.drawable.ic_spacepro_agents),
                         contentDescription = null,
-                        tint = LocalContentColor.current,
+                        tint = if (agentsSelected) Color.White else unselectedTabInk,
                     )
                 },
                 badge = if (state.agentNeedsYouCount > 0) {
@@ -294,7 +442,7 @@ private fun CockpitContent(
             )
         }
 
-        if (state.subwindowMode is SubwindowMode.NeedsYouReviewer || state.subwindowMode == SubwindowMode.PicoHooks) {
+        if (state.subwindowMode is SubwindowMode.NeedsYouReviewer) {
             Subwindow(
                 followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
                 placement = SubwindowPlacement.Right,
@@ -303,12 +451,46 @@ private fun CockpitContent(
             }
         }
 
-        // Signature Vision Pro Floating Bottom "Needs You" Glass Ornament (smoothly hidden when count == 0).
+        // Canonical Persona visionOS / PICO OS 6 bottom "Needs You" ornament (hidden when count == 0).
         VisionNeedsYouOrnament(
             waitingCount = state.needsYouCount,
             followPoints = followPoints,
             onGo = controller::reviewNextNeedsYou,
         )
+
+        AnimatedVisibility(
+            visible = state.quickSwitcherOpen,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
+        ) {
+            SpatialQuickSwitcherOverlay(
+                state = state,
+                savedWorkspace = state.savedWorkspace,
+                onDismiss = controller::closeQuickSwitcher,
+                onSelect = { target ->
+                    controller.closeQuickSwitcher()
+                    when (target) {
+                        is QuickSwitchTarget.RestoreWorkspace -> {
+                            val _ = controller.restoreSavedWorkspace(context)
+                        }
+                        is QuickSwitchTarget.AssistantChat -> {
+                            controller.selectPrimaryDestination(PrimaryDestination.Assistant)
+                            controller.selectAssistantSession(target.session.key)
+                        }
+                        is QuickSwitchTarget.AgentSession -> {
+                            controller.openAgentInSubwindow(target.session.key, SubwindowTab.Chat)
+                        }
+                        is QuickSwitchTarget.Workbench -> {
+                            controller.selectPrimaryDestination(PrimaryDestination.Assistant)
+                            controller.openHubWebDestination(target.destination)
+                        }
+                        is QuickSwitchTarget.RemoteScreen -> {
+                            controller.openRemoteScreenWindow(context, target.machine)
+                        }
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -323,26 +505,32 @@ private fun CockpitDetail(
     val context = LocalContext.current
     CompanionSubwindowContent(
         state = state,
+        voiceMeterFlow = controller.voiceMeter,
         mode = mode,
         onClose = onClose,
         onSwitchTab = controller::switchSubwindowTab,
         onPopOutAgent = { key -> controller.popOutAgentWindow(context, key) },
+        onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
         onInterruptSession = controller::interruptSession,
         onSendTerminalKeys = controller::sendTerminalKeys,
         onTerminalViewport = controller::setTerminalViewport,
         onTerminalPanelGone = controller::releaseTerminalViewport,
+        onStartDictation = { key, view -> controller.startInlineDictation(context, key, view) },
+        onStopDictation = controller::stopInlineDictation,
+        onCancelDictation = controller::cancelInlineDictation,
         onUpdateDraft = controller::updateDraft,
         onSendMessage = controller::sendMessage,
+        onSendQuickPrompt = controller::sendQuickPrompt,
         onToggleToolGroup = controller::toggleToolGroupExpanded,
         photoActions = photoActions,
         onMarkPlanRead = controller::markPlanReviewed,
         onResolveInteraction = controller::resolveInteraction,
-        onLaunchSystemQr = {
-            if (!PicoOsHooks.launchPicoSystemQrCenter(context)) {
-                QrPairingScanActivity.launch(context)
-            }
-        },
-        onOpenVoiceOrb = { PicoOsHooks.openVoiceOrbWindow(context) },
+        onRetryItems = controller::retrySessionItems,
+        onLoadChatImage = controller::loadChatImage,
+        onToggleSessionReviewPicker = controller::toggleSessionReviewPicker,
+        onRefreshSessionReview = controller::refreshSessionReview,
+        onStartSessionReview = controller::startSessionReview,
+        onCloseSessionReviewPicker = controller::closeSessionReviewPicker,
     )
 }
 
@@ -352,6 +540,7 @@ private fun CockpitContextPane(
     controller: SpatialAppController,
     onOpenRemoteScreen: (Machine) -> Unit,
 ) {
+    val palette = LocalSpatialPalette.current
     var workspaceExpanded by rememberSaveable { mutableStateOf(false) }
     val workspaceItems = remember {
         listOf(
@@ -367,13 +556,25 @@ private fun CockpitContextPane(
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(284.dp)
+            .width(280.dp)
             .padding(start = SpatialTokens.CardInset, top = SpatialTokens.CardInset, bottom = SpatialTokens.CardInset)
-            .glassCardSurface(SpatialGlass.Sidebar)
+            .adaptiveGlassSurface(
+                fill = palette.sidebarGlass,
+                rim = palette.rimLight,
+                radius = SpatialTokens.CardRadius,
+            )
             .padding(SpatialTokens.GapCozy),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
     ) {
-        BrandStatusHeader(state = state)
+        val context = LocalContext.current
+        BrandStatusHeader(
+            state = state,
+            onCollapseSidebar = { controller.toggleSidebarCollapsed(context) },
+        )
+
+        val activeAssistantKey = state.activeAssistantSession?.key
+        val actionableBySession = state.actionableCountBySession
+        val actionableByMachine = state.actionableCountByMachine
 
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -408,23 +609,42 @@ private fun CockpitContextPane(
                     }
                 }
                 val sessions = state.assistantSessions
-                if (sessions.isNotEmpty()) {
+                if (sessions.isNotEmpty() || state.workspaceMode != WorkspaceMode.Unpaired) {
                     item(key = "assistant-header") {
-                        SidebarSectionHeader(text = stringResource(R.string.spacepro_recent_chats))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            SidebarSectionHeader(text = stringResource(R.string.spacepro_recent_chats))
+                            SpatialSecondaryIconButton(
+                                onClick = controller::createNewAssistantChat,
+                                enabled = !state.creatingAssistantChat,
+                                modifier = Modifier.spatialCompactHitTarget(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_spacepro_add),
+                                    contentDescription = stringResource(
+                                        if (state.creatingAssistantChat) R.string.spacepro_creating_chat else R.string.spacepro_new_chat,
+                                    ),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
                     }
                     items(sessions.take(6), key = { "asst-${it.key.path}" }) { session ->
                         val isMain = session.sessionId == state.mainAssistantSessionId
                         val title = if (isMain) stringResource(R.string.spacepro_main_chat) else session.displayTitle
-                        val pendingCount = state.actionableInteractions.count { it.sessionKey == session.key }
+                        val pendingCount = actionableBySession[session.key] ?: 0
                         val isSelected = !state.settingsOpen &&
                             state.activeWebDestination == null &&
-                            state.activeAssistantSession?.key == session.key
+                            activeAssistantKey == session.key
                         ContextPaneRow(
                             label = title,
                             selected = isSelected,
                             leading = { SessionMark(R.drawable.ic_lucide_message_circle) },
                             trailing = if (pendingCount > 0) {
-                                { CountPill(count = pendingCount, accent = SpatialAccents.AttentionAmber) }
+                                { CountPill(count = pendingCount, accent = palette.needsYouText) }
                             } else null,
                             onClick = {
                                 controller.openHubWebDestination(null)
@@ -499,13 +719,13 @@ private fun CockpitContextPane(
                     )
                 }
                 items(state.machines, key = { "machine-${it.id}" }) { machine ->
-                    val machinePending = state.actionableInteractions.count { it.sessionKey.machineId == machine.id }
+                    val machinePending = actionableByMachine[machine.id] ?: 0
                     ContextPaneRow(
                         label = machine.displayName,
                         selected = !state.settingsOpen && state.selectedMachineFilterId == machine.id,
                         leading = {
                             StatusDot(
-                                color = if (machine.online) SpatialAccents.WorkingGreen else PicoTheme.colorScheme.labelQuaternary,
+                                color = if (machine.online) palette.unreadDot else PicoTheme.colorScheme.labelQuaternary,
                                 size = 9.dp,
                             )
                         },
@@ -515,7 +735,7 @@ private fun CockpitContextPane(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 if (machinePending > 0) {
-                                    CountPill(count = machinePending, accent = SpatialAccents.AttentionAmber)
+                                    CountPill(count = machinePending, accent = palette.needsYouText)
                                 }
                                 SpatialSecondaryIconButton(
                                     onClick = { onOpenRemoteScreen(machine) },
@@ -556,47 +776,62 @@ private fun CockpitContextPane(
 }
 
 @Composable
-private fun BrandStatusHeader(state: SpatialUiState) {
+private fun BrandStatusHeader(
+    state: SpatialUiState,
+    onCollapseSidebar: () -> Unit,
+) {
+    val palette = LocalSpatialPalette.current
     val (statusRes, dotColor) = when (val mode = state.workspaceMode) {
         WorkspaceMode.Unpaired -> when {
-            state.autoPairingInProgress -> Pair(R.string.spacepro_connecting_badge, SpatialAccents.UnreadBlue)
-            state.localHubProbe.detected -> Pair(R.string.spacepro_local_hub_detected_title, SpatialAccents.WorkingGreen)
-            state.localHubProbe.probing -> Pair(R.string.spacepro_connecting_badge, SpatialAccents.UnreadBlue)
+            state.autoPairingInProgress -> Pair(R.string.spacepro_connecting_badge, palette.accent)
+            state.localHubProbe.detected -> Pair(R.string.spacepro_local_hub_detected_title, palette.unreadDot)
+            state.localHubProbe.probing -> Pair(R.string.spacepro_connecting_badge, palette.accent)
             else -> Pair(R.string.spacepro_offline_badge, PicoTheme.colorScheme.labelTertiary)
         }
-        WorkspaceMode.Demo -> Pair(R.string.spacepro_demo_badge, SpatialAccents.UnreadBlue)
+        WorkspaceMode.Demo -> Pair(R.string.spacepro_demo_badge, palette.accent)
         is WorkspaceMode.Live -> when (mode.connectionState) {
-            ConnectionState.Online -> Pair(R.string.spacepro_hub_live_connected, SpatialAccents.WorkingGreen)
-            ConnectionState.Connecting -> Pair(R.string.spacepro_connecting_badge, SpatialAccents.UnreadBlue)
+            ConnectionState.Online -> Pair(R.string.spacepro_hub_live_connected, palette.unreadDot)
+            ConnectionState.Connecting -> Pair(R.string.spacepro_connecting_badge, palette.accent)
             else -> Pair(R.string.spacepro_offline_badge, PicoTheme.colorScheme.labelTertiary)
         }
     }
-    val labelColor = if (dotColor == SpatialAccents.WorkingGreen) {
-        SpatialAccents.ConnectedEmeraldText
-    } else {
-        PicoTheme.colorScheme.labelSecondary
-    }
+    val labelColor = if (dotColor == palette.unreadDot) palette.positiveText else PicoTheme.colorScheme.labelSecondary
 
-    Column(
-        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = stringResource(R.string.spacepro_app_name),
-            style = spatialTitleStyle(),
-            color = PicoTheme.colorScheme.labelPrimary,
-            maxLines = 1,
-        )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            StatusDot(color = dotColor, size = 8.dp)
             Text(
-                text = stringResource(statusRes),
-                style = spatialMetaStyle(),
-                color = labelColor,
+                text = stringResource(R.string.spacepro_app_name),
+                style = spatialTitleStyle(),
+                color = PicoTheme.colorScheme.labelPrimary,
                 maxLines = 1,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                StatusDot(color = dotColor, size = 8.dp)
+                Text(
+                    text = stringResource(statusRes),
+                    style = spatialMetaStyle(),
+                    color = labelColor,
+                    maxLines = 1,
+                )
+            }
+        }
+        SpatialSecondaryIconButton(
+            onClick = onCollapseSidebar,
+            modifier = Modifier.spatialCompactHitTarget(),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_spacepro_back),
+                contentDescription = stringResource(R.string.spacepro_sidebar_hide),
+                modifier = Modifier.size(18.dp),
             )
         }
     }
@@ -613,7 +848,7 @@ private fun SidebarSectionHeader(text: String) {
     )
 }
 
-private fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestination): String? = when (destination) {
+internal fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestination): String? = when (destination) {
     HubWebDestination.Inbox -> state.hubParity.openInboxCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Todos -> state.hubParity.openTodosCount.takeIf { it > 0 }?.toString()
     HubWebDestination.TokenUsage -> state.hubParity.tokenUsage.todayTokens.takeIf { it > 0L }?.let(::formatCompactTokens)
@@ -623,7 +858,7 @@ private fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestina
 }
 
 @Composable
-private fun CountPill(
+internal fun CountPill(
     count: Int,
     accent: androidx.compose.ui.graphics.Color,
 ) {
@@ -652,12 +887,13 @@ private fun ContextPaneRow(
     trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val palette = LocalSpatialPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = SpatialTokens.CompactHitMin)
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-            .background(if (selected) SpatialAccents.SelectedSurface else Color.Transparent)
+            .background(if (selected) palette.selectedSurface else Color.Transparent)
             .spatialControlFocus()
             .spatialHoverEffect()
             .clickable(role = Role.Button, onClick = onClick)
@@ -685,6 +921,9 @@ private fun CockpitTitleBar(
     onCloseSettings: () -> Unit,
     onCloseWebDestination: () -> Unit,
     onExitDemo: () -> Unit,
+    onOpenQuickSwitcher: () -> Unit,
+    onOverview: () -> Unit,
+    onToggleSidebar: () -> Unit,
 ) {
     val titleText = when (activeSlot) {
         MainContentSlot.Settings -> stringResource(R.string.spacepro_nav_settings)
@@ -735,32 +974,93 @@ private fun CockpitTitleBar(
                     }
                 }
             }
-            else -> null
-        },
-        trailingActions = when {
-            state.workspaceMode == WorkspaceMode.Demo -> {
+            else -> if (state.sidebarCollapsed && state.workspaceMode != WorkspaceMode.Unpaired) {
                 {
+                    SpatialSecondaryIconButton(onClick = onToggleSidebar, modifier = Modifier.spatialIconTarget()) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_spacepro_arrow_right),
+                            contentDescription = stringResource(R.string.spacepro_sidebar_show),
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+            } else null
+        },
+        trailingActions = {
+            val palette = LocalSpatialPalette.current
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            ) {
+                if (state.workspaceMode != WorkspaceMode.Unpaired) {
+                    Button(
+                        onClick = onOpenQuickSwitcher,
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialCompactHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.controlFill,
+                            contentColor = palette.primaryInk,
+                        ),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.spacepro_quick_switcher_open),
+                            style = spatialMetaStyle(),
+                            maxLines = 1,
+                        )
+                    }
+                }
+                OverviewWindowButton(open = state.overviewWindowOpen, onClick = onOverview)
+                if (state.workspaceMode == WorkspaceMode.Demo) {
                     Button(
                         onClick = onExitDemo,
                         size = ButtonDefaults.Regular,
-                        modifier = Modifier.spatialHitTarget(),
+                        modifier = Modifier.spatialCompactHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.controlFill,
+                            contentColor = palette.primaryInk,
+                        ),
                     ) {
-                        Text(text = stringResource(R.string.spacepro_exit_demo), style = spatialBodyStyle(), maxLines = 1)
+                        Text(text = stringResource(R.string.spacepro_exit_demo), style = spatialMetaStyle(), maxLines = 1)
                     }
                 }
             }
-            else -> null
         },
     )
 }
 
+/**
+ * Opens the Overview glance window, or, while it is open, brings it back in front of the user (#21529): PICO OS 6 has
+ * no head-locked window, so a recall reopens it where the user is looking.
+ */
 @Composable
-private fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
+private fun OverviewWindowButton(open: Boolean, onClick: () -> Unit) {
+    val palette = LocalSpatialPalette.current
+    Button(
+        onClick = onClick,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialCompactHitTarget(),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = palette.controlFill,
+            contentColor = palette.primaryInk,
+        ),
+        leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_usage, tint = palette.primaryInk) },
+    ) {
+        Text(
+            text = stringResource(if (open) R.string.spacepro_overview_recall else R.string.spacepro_overview_open),
+            style = spatialMetaStyle(),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+internal fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
+    val palette = LocalSpatialPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 24.dp, vertical = 6.dp)
-            .glassCardSurface(SpatialGlass.Floating)
+            .adaptiveGlassSurface(fill = palette.floatingGlass, rim = palette.rimLight)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
@@ -783,11 +1083,8 @@ private fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
 }
 
 /**
- * Signature Vision Pro Floating Bottom "Needs You" Glass Ornament (`docs/apple/vision.md` / `VisionShell.swift`):
- * - Displays the combined live sum of Assistant + Agent pending approvals/questions and a 1-pinch "Go" action
- *   jumping straight to the longest-waiting item.
- * - Smoothly animates in/out with spring physics (`SpatialMotion.OrnamentEnter` / `OrnamentExit`) and cleanly
- *   unmounts the floating bottom ornament container when `waitingCount == 0` so zero clutter remains.
+ * Canonical Persona visionOS / PICO OS 6 bottom "Needs You" floating glass ornament:
+ * hidden completely when `waitingCount == 0`, styled in Persona's canonical Needs You Blue when active.
  */
 @Composable
 private fun VisionNeedsYouOrnament(
@@ -795,6 +1092,7 @@ private fun VisionNeedsYouOrnament(
     followPoints: Set<ViewPoint>,
     onGo: () -> Unit,
 ) {
+    val palette = LocalSpatialPalette.current
     var mounted by remember { mutableStateOf(waitingCount > 0) }
     var visible by remember { mutableStateOf(waitingCount > 0) }
     var displayedCount by remember { mutableStateOf(waitingCount.coerceAtLeast(1)) }
@@ -806,7 +1104,7 @@ private fun VisionNeedsYouOrnament(
             visible = true
         } else if (mounted) {
             visible = false
-            delay(220L)
+            delay(200L)
             mounted = false
         }
     }
@@ -821,7 +1119,12 @@ private fun VisionNeedsYouOrnament(
         ) {
             Row(
                 modifier = Modifier
-                    .glassCardSurface(SpatialGlass.Floating, radius = SpatialTokens.PillRadius)
+                    .adaptiveGlassSurface(
+                        fill = palette.floatingGlass,
+                        rim = palette.rimLight,
+                        radius = SpatialTokens.PillRadius,
+                        elevation = 4.dp,
+                    )
                     .padding(start = 18.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -830,7 +1133,7 @@ private fun VisionNeedsYouOrnament(
                     painter = painterResource(R.drawable.ic_spacepro_bell),
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
-                    tint = SpatialAccents.AttentionAmber,
+                    tint = palette.needsYouDot,
                 )
                 Text(
                     text = stringResource(R.string.spacepro_needs_you_summary),
@@ -838,18 +1141,18 @@ private fun VisionNeedsYouOrnament(
                     color = PicoTheme.colorScheme.labelPrimary,
                     maxLines = 1,
                 )
-                CountPill(count = displayedCount, accent = SpatialAccents.AttentionAmber)
+                CountPill(count = displayedCount, accent = palette.needsYouText)
                 Spacer(modifier = Modifier.width(2.dp))
                 Button(
                     onClick = onGo,
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialHitTarget(),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = SpatialAccents.AttentionAmber,
-                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                        containerColor = palette.needsYouDot,
+                        contentColor = Color.White,
                     ),
                     trailingIcon = {
-                        SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right)
+                        SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right, tint = Color.White)
                     },
                 ) {
                     Text(

@@ -5,19 +5,28 @@
 // and unified bottom Completed / Cancelled folds.
 // Right pane: dual-mode canvas — Global or Direction Workspace Canvas (5 governance tabs
 // automatically scoped to the active direction) or Specific Task Mode (Core TaskDetailView).
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { TasksPageSlotProps } from "../../core/module-host";
-import { getCachedTaskDetail, taskCompositeKey, type TaskSummary } from "../../features/tasks";
-import { formatDate, t } from "../../i18n";
+import { getCachedTaskDetail, taskCompositeKey, taskIdleCue, type TaskSummary } from "../../features/tasks";
+import { t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
-import { ago } from "../../lib/format";
 import { navigate } from "../../lib/router";
-import { parseTodoBoardSectionKey, type TodoBoardProjection, type TodoBoardSectionKey } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Loading, Menu, useMenu } from "../../ui/atoms";
+import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
+import { Button, cx, IconButton, Menu, PageLoading, useMenu } from "../../ui/atoms";
+import { CheckMark } from "../../ui/CheckMark";
+import { CountBadge } from "../../ui/CountBadge";
+import { DisclosureButton, DisclosureChevron, DisclosurePanel } from "../../ui/Disclosure";
+import { Empty } from "../../ui/Empty";
+import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
+import { ListError, ListLoading } from "../../ui/ListError";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import type { MenuItem } from "../../ui/menu-model";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
+import { scrollBehavior } from "../../ui/stream/motion";
+import { TreePaneSplitter } from "../../ui/TreePaneSplitter";
+import { When } from "../../ui/When";
 import {
   buildDirectionOptions,
   buildRepositoryOptions,
@@ -34,13 +43,23 @@ import {
   parseStaleHours,
   scopeBoardToDirection,
   type WorkspaceDirectionItem,
+  type WorkspaceHistoryItem,
   type WorkspaceRepositoryItem,
   type WorkspaceWriteConflict,
 } from "./api";
+import { settingsFieldClass } from "../../views/settings/SettingsParts";
+import { useTasksRailCollapsed, useTasksSplitWidth } from "../../views/tasks/tasks-split-layout";
+import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
+import { TaskStatusIndicator } from "./TaskStatusMark";
 import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
 import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
-import { WorkspaceScopeContext, type WorkspaceScopeContextValue } from "./WorkspaceScopeContext";
+import { useWorkspaceHistoryFeed, type WorkspaceHistoryFeed } from "./useWorkspaceHistory";
+import {
+  usePublishWorkspaceScope,
+  WorkspaceScopeContext,
+  type WorkspaceScopeContextValue,
+} from "./WorkspaceScopeContext";
 import {
   buildDirectionSections,
   buildDoneDirectionBuckets,
@@ -49,15 +68,31 @@ import {
   CLOSED_BUCKETS,
   findAncestorTaskIds,
   matchesTaskSearch,
+  UNCATEGORIZED_DIRECTION_KEY,
   type WorkspaceGrouping,
   type WorkspaceSidebarTask,
   type WorkspaceTreeNode,
 } from "./workspace-tree";
 
-type BucketTone = "attention" | "ai" | "green" | "orange" | "muted";
-
 const MAX_COLD_HYDRATE = 12;
+const HISTORY_SEARCH_DEBOUNCE_MS = 200;
 const GROUPING_STORAGE_KEY = "persona.task-workspace.grouping";
+
+function sidebarTaskToHistoryItem(
+  task: WorkspaceSidebarTask,
+  phase: "done" | "cancelled",
+): WorkspaceHistoryItem {
+  return {
+    id: task.id,
+    title: task.title,
+    phase,
+    updated_at: task.updatedAt ?? "",
+    direction_id: task.direction?.id ?? "",
+    direction_label: task.direction?.label ?? "",
+    part_of: task.entry.part_of ?? "",
+    parent_title: task.entry.parent_title ?? "",
+  };
+}
 
 function readGroupingPref(): WorkspaceGrouping {
   try {
@@ -104,24 +139,6 @@ function bucketLabel(key: string): string {
   }
 }
 
-function bucketTone(key: string): BucketTone {
-  const parsed = parseTodoBoardSectionKey(key);
-  switch (parsed) {
-    case "needs_you":
-      return "attention";
-    case "pending_review":
-      return "ai";
-    case "in_progress":
-    case "done":
-      return "green";
-    case "waiting":
-    case "can_wait":
-      return "orange";
-    default:
-      return "muted";
-  }
-}
-
 function groupingLabel(g: WorkspaceGrouping): string {
   switch (g) {
     case "status":
@@ -142,29 +159,6 @@ function groupingIcon(g: WorkspaceGrouping): "target" | "list" | "folder" {
     default:
       return "target";
   }
-}
-
-function TaskStatusIndicator({ bucket }: { bucket: TodoBoardSectionKey }) {
-  const parsed = parseTodoBoardSectionKey(bucket);
-  if (parsed === "done") {
-    return <Icon name="check" size={12} stroke={2.4} className="shrink-0 text-green" aria-hidden />;
-  }
-  if (parsed === "cancelled") {
-    return <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" aria-hidden />;
-  }
-  if (parsed === "needs_you") {
-    return <StatusMark state="needs_you" size="sm" label={false} />;
-  }
-  if (parsed === "in_progress") {
-    return <StatusMark state="working" size="sm" label={false} />;
-  }
-  if (parsed === "pending_review") {
-    return <StatusMark state="unread" size="sm" label={false} />;
-  }
-  if (parsed === "waiting" || parsed === "can_wait") {
-    return <StatusMark state="working" waiting size="sm" label={false} />;
-  }
-  return <StatusMark state="idle" size="sm" label={false} />;
 }
 
 export function TaskWorkspaceBoard({
@@ -200,8 +194,10 @@ export function TaskWorkspaceBoard({
   // Left-rail navigation, grouping & lightweight filters
   const [grouping, setGrouping] = useState<WorkspaceGrouping>(readGroupingPref);
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedHistoryQuery, setDebouncedHistoryQuery] = useState("");
   const [activeDirectionId, setActiveDirectionId] = useState("");
-  const [repositoryFilter, setRepositoryFilter] = useState("");
+  const [repositoryFilters, setRepositoryFilters] = useState<string[]>([]);
+  const [repoSearchQuery, setRepoSearchQuery] = useState("");
   const [staleOnly, setStaleOnly] = useState(false);
   const [staleHoursDraft, setStaleHoursDraft] = useState(() => String(DEFAULT_STALE_HOURS));
   const [staleHours, setStaleHours] = useState<number>(DEFAULT_STALE_HOURS);
@@ -220,6 +216,7 @@ export function TaskWorkspaceBoard({
   // Right-pane workspace canvas tab & narrow-viewport canvas drawer flag
   const [canvasTab, setCanvasTab] = useState<WorkspaceCanvasTab>("overview");
   const [narrowCanvasOpen, setNarrowCanvasOpen] = useState(false);
+  const rail = useTasksRailCollapsed({ narrow });
   const [writeConflicts, setWriteConflicts] = useState<WorkspaceWriteConflict[]>([]);
   const [conflictsLoading, setConflictsLoading] = useState(false);
   const [conflictsError, setConflictsError] = useState<unknown>(null);
@@ -228,11 +225,17 @@ export function TaskWorkspaceBoard({
   const [liveMergeTrainCount, setLiveMergeTrainCount] = useState<number | null>(null);
 
   const filterWrapRef = useRef<HTMLDivElement>(null);
+  const filterPopoverRef = useRef<HTMLDivElement>(null);
+  const [errorOriginalOpen, setErrorOriginalOpen] = useState(false);
   const doneFoldRef = useRef<HTMLDivElement>(null);
+  const splitContainerRef = useRef<HTMLElement | null>(null);
+  const splitPaneId = useId();
   const groupingMenu = useMenu();
+  const doneDirectionMenu = useMenu();
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const hasServerFilters = Boolean(repositoryFilter || staleOnly);
+  const activeServerFilterCount = repositoryFilters.length + (staleOnly ? 1 : 0);
+  const hasServerFilters = activeServerFilterCount > 0;
   const hasAnyFilters = Boolean(normalizedQuery || hasServerFilters);
   const scopeMatches = boardState.scope === currentScope;
   const board = scopeMatches ? boardState.data : (initialSnap?.board ?? null);
@@ -247,13 +250,16 @@ export function TaskWorkspaceBoard({
     setBoardError(null);
     setLoading(!snap?.board);
     setSearchQuery("");
+    setDebouncedHistoryQuery("");
     setActiveDirectionId("");
-    setRepositoryFilter("");
+    setRepositoryFilters((prev) => (prev.length ? [] : prev));
+    setRepoSearchQuery("");
     setStaleOnly(false);
     setFilterOpen(false);
     setDoneOpen(false);
     setCancelledOpen(false);
     setDoneDirectionFilter(null);
+    doneDirectionMenu.close();
     setCanvasTab("overview");
     setNarrowCanvasOpen(false);
     setWriteConflicts([]);
@@ -262,24 +268,44 @@ export function TaskWorkspaceBoard({
     setLiveMergeTrainCount(null);
   }, [owner, manager, currentScope]);
 
-  // Clear live tab counters whenever direction scope changes so board counts reflect the new scope immediately.
+  // Clear live tab counters whenever scope or server filters change so board counts reflect the active slice immediately.
   useEffect(() => {
     setLiveDecisionCount(null);
     setLiveMergeTrainCount(null);
-  }, [activeDirectionId]);
+  }, [activeDirectionId, repositoryFilters, staleOnly]);
+
+  // Reset inline repository search whenever the filter popover closes.
+  useEffect(() => {
+    if (!filterOpen) setRepoSearchQuery("");
+  }, [filterOpen]);
+
+  // Debounce top search input before querying `/modules/task-workspace/history` (instant reset when cleared).
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedHistoryQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedHistoryQuery(trimmed);
+    }, HISTORY_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   // Close narrow workspace canvas whenever a specific task is opened.
   useEffect(() => {
-    if (selectedId) setNarrowCanvasOpen(false);
+    if (selectedId) {
+      setNarrowCanvasOpen(false);
+    }
   }, [selectedId]);
 
   // Dismiss filter popover on outside click or Escape.
   useEffect(() => {
     if (!filterOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (filterWrapRef.current && !filterWrapRef.current.contains(e.target as Node)) {
-        setFilterOpen(false);
-      }
+      const target = e.target as Node;
+      if (filterWrapRef.current?.contains(target) || filterPopoverRef.current?.contains(target)) return;
+      setFilterOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -349,7 +375,7 @@ export function TaskWorkspaceBoard({
 
     fetchWorkspaceBoard({
       manager,
-      repository: repositoryFilter || undefined,
+      repositories: repositoryFilters.length > 0 ? repositoryFilters : undefined,
       includeOpenChildren: true,
       stale: staleOnly,
       staleHours: staleOnly ? staleHours : undefined,
@@ -370,7 +396,7 @@ export function TaskWorkspaceBoard({
 
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [owner, manager, currentScope, repositoryFilter, staleOnly, staleHours, refreshTick, localRefresh]);
+  }, [owner, manager, currentScope, repositoryFilters, staleOnly, staleHours, refreshTick, localRefresh]);
 
   const taskById = useMemo(() => {
     const map = new Map<string, TaskSummary>();
@@ -379,27 +405,6 @@ export function TaskWorkspaceBoard({
     }
     return map;
   }, [tasks]);
-
-  const visibleHydrateIds = useMemo(() => {
-    if (!board) return [];
-    const ids: string[] = [];
-    for (const group of board.status_groups) {
-      if (group.key === "done" && !doneOpen) continue;
-      if (group.key === "cancelled" && !cancelledOpen) continue;
-      for (const entry of group.entries) {
-        ids.push(entry.todo_id);
-      }
-    }
-    return ids;
-  }, [board, doneOpen, cancelledOpen]);
-
-  const { hydratedById: hydratedTitles, resolveTaskTitle } = useTaskTitleHydration({
-    taskIds: visibleHydrateIds,
-    manager,
-    owner,
-    knownTasks: taskById,
-    maxBatch: MAX_COLD_HYDRATE,
-  });
 
   const directionLabelById = useMemo(() => {
     const map = new Map<string, string>();
@@ -425,6 +430,74 @@ export function TaskWorkspaceBoard({
     }
     return map;
   }, [board, directionLabelById]);
+
+  const historyRefreshKey = refreshTick + localRefresh;
+
+  const doneFeed = useWorkspaceHistoryFeed({
+    enabled: doneOpen,
+    status: "done",
+    direction: doneDirectionFilter ?? undefined,
+    repositories: repositoryFilters,
+    q: debouncedHistoryQuery,
+    manager,
+    owner,
+    refreshKey: historyRefreshKey,
+  });
+
+  const cancelledFeed = useWorkspaceHistoryFeed({
+    enabled: cancelledOpen,
+    status: "cancelled",
+    repositories: repositoryFilters,
+    q: debouncedHistoryQuery,
+    manager,
+    owner,
+    refreshKey: historyRefreshKey,
+  });
+
+  const visibleHydrateIds = useMemo(() => {
+    if (!board) return [];
+    const ids: string[] = [];
+    for (const group of board.status_groups) {
+      if (CLOSED_BUCKETS.has(group.key)) {
+        // New hubs return full titles/metadata via `/modules/task-workspace/history` (zero N+1 detail fetches).
+        // Only hydrate visible closed entries when an older hub returns 404 and the fold is expanded.
+        if (group.key === "done" && doneOpen && doneFeed.fallback404) {
+          for (const entry of group.entries) {
+            if (doneDirectionFilter) {
+              const entryDirId = directionByTask.get(entry.todo_id)?.id?.trim() || UNCATEGORIZED_DIRECTION_KEY;
+              if (entryDirId !== doneDirectionFilter) continue;
+            }
+            ids.push(entry.todo_id);
+          }
+        } else if (group.key === "cancelled" && cancelledOpen && cancelledFeed.fallback404) {
+          for (const entry of group.entries) {
+            ids.push(entry.todo_id);
+          }
+        }
+        continue;
+      }
+      for (const entry of group.entries) {
+        ids.push(entry.todo_id);
+      }
+    }
+    return ids;
+  }, [
+    board,
+    doneOpen,
+    doneFeed.fallback404,
+    doneDirectionFilter,
+    cancelledOpen,
+    cancelledFeed.fallback404,
+    directionByTask,
+  ]);
+
+  const { hydratedById: hydratedTitles, resolveTaskTitle } = useTaskTitleHydration({
+    taskIds: visibleHydrateIds,
+    manager,
+    owner,
+    knownTasks: taskById,
+    maxBatch: MAX_COLD_HYDRATE,
+  });
 
   const reposByTask = useMemo(() => {
     const map = new Map<string, { id: string; label: string }[]>();
@@ -487,6 +560,7 @@ export function TaskWorkspaceBoard({
           manager: summary?.manager || cachedDetail?.manager || hydrated?.manager || manager,
           updatedAt: summary?.updated_at || cachedDetail?.updated_at || hydrated?.updated_at,
           waitReason: summary?.wait?.reason?.trim() || hydrated?.waitReason?.trim() || "",
+          idleCue: closed ? undefined : taskIdleCue(summary),
           hasPendingDecision: pendingDecisionByTask.has(id),
           direction: directionByTask.get(id),
           repos: reposByTask.get(id) ?? [],
@@ -557,12 +631,53 @@ export function TaskWorkspaceBoard({
     [board, filteredDoneTasks, directionLabelById, uncategorizedLabel, normalizedQuery],
   );
 
-  const totalDoneCount = normalizedQuery
-    ? filteredDoneTasks.length
-    : Math.max(board?.counts.done ?? 0, filteredDoneTasks.length);
-  const totalCancelledCount = normalizedQuery
-    ? filteredCancelledTasks.length
-    : Math.max(board?.counts.cancelled ?? 0, filteredCancelledTasks.length);
+  const boardDoneTotal = Math.max(board?.counts.done ?? 0, doneTasks.length);
+  const boardCancelledTotal = Math.max(board?.counts.cancelled ?? 0, cancelledTasks.length);
+
+  const activeDoneBucket = doneDirectionFilter
+    ? doneDirectionBuckets.find((b) => b.id === doneDirectionFilter) ?? null
+    : null;
+
+  const doneFallbackItems = useMemo<WorkspaceHistoryItem[]>(() => {
+    if (!doneFeed.fallback404) return [];
+    const source = activeDoneBucket
+      ? activeDoneBucket.tasks
+      : doneDirectionFilter
+        ? []
+        : filteredDoneTasks;
+    return source.map((task) => sidebarTaskToHistoryItem(task, "done"));
+  }, [doneFeed.fallback404, activeDoneBucket, doneDirectionFilter, filteredDoneTasks]);
+
+  const cancelledFallbackItems = useMemo<WorkspaceHistoryItem[]>(() => {
+    if (!cancelledFeed.fallback404) return [];
+    return filteredCancelledTasks.map((task) => sidebarTaskToHistoryItem(task, "cancelled"));
+  }, [cancelledFeed.fallback404, filteredCancelledTasks]);
+
+  const doneDisplayItems = doneFeed.fallback404 ? doneFallbackItems : doneFeed.items;
+  const cancelledDisplayItems = cancelledFeed.fallback404 ? cancelledFallbackItems : cancelledFeed.items;
+
+  const showDoneFold = boardDoneTotal > 0 || doneOpen;
+  const showCancelledFold = boardCancelledTotal > 0 || cancelledOpen;
+
+  const totalDoneCount = doneOpen
+    ? doneFeed.fallback404
+      ? normalizedQuery
+        ? filteredDoneTasks.length
+        : boardDoneTotal
+      : doneFeed.totalCount !== null && (Boolean(normalizedQuery) || doneDirectionFilter === null)
+        ? doneFeed.totalCount
+        : boardDoneTotal
+    : boardDoneTotal;
+
+  const totalCancelledCount = cancelledOpen
+    ? cancelledFeed.fallback404
+      ? normalizedQuery
+        ? filteredCancelledTasks.length
+        : boardCancelledTotal
+      : cancelledFeed.totalCount !== null
+        ? cancelledFeed.totalCount
+        : boardCancelledTotal
+    : boardCancelledTotal;
 
   // Ancestor task IDs of the currently selected task so selected subtasks are never hidden in a collapsed parent.
   const selectedAncestorIds = useMemo(() => {
@@ -668,6 +783,7 @@ export function TaskWorkspaceBoard({
     }),
     [activeDirectionId, openWorkspaceScope],
   );
+  usePublishWorkspaceScope(scopeContextValue);
 
   const chooseGrouping = useCallback((next: WorkspaceGrouping) => {
     setGrouping(next);
@@ -681,11 +797,26 @@ export function TaskWorkspaceBoard({
 
   const handleResetFilters = useCallback(() => {
     setSearchQuery("");
-    setRepositoryFilter("");
+    setRepositoryFilters((prev) => (prev.length ? [] : prev));
+    setRepoSearchQuery("");
     setStaleOnly(false);
     setStaleHoursDraft(String(DEFAULT_STALE_HOURS));
     setStaleHours(DEFAULT_STALE_HOURS);
     setStaleHoursInvalid(false);
+  }, []);
+
+  const toggleRepositoryFilter = useCallback((repoId: string) => {
+    setRepositoryFilters((prev) =>
+      prev.includes(repoId) ? prev.filter((id) => id !== repoId) : [...prev, repoId],
+    );
+  }, []);
+
+  const removeRepositoryFilter = useCallback((repoId: string) => {
+    setRepositoryFilters((prev) => prev.filter((id) => id !== repoId));
+  }, []);
+
+  const clearRepositoryFilters = useCallback(() => {
+    setRepositoryFilters((prev) => (prev.length ? [] : prev));
   }, []);
 
   const handleStaleHoursChange = (raw: string) => {
@@ -703,9 +834,98 @@ export function TaskWorkspaceBoard({
     setDoneOpen(true);
     setDoneDirectionFilter(dirKey);
     requestAnimationFrame(() => {
-      doneFoldRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+      doneFoldRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
     });
   }, []);
+
+  const selectedDoneDirectionLabel = useMemo(() => {
+    if (!doneDirectionFilter) return t("task-workspace.done_filter_all_directions");
+    if (activeDoneBucket) return activeDoneBucket.label;
+    if (doneDirectionFilter === UNCATEGORIZED_DIRECTION_KEY) return uncategorizedLabel;
+    return directionLabelById.get(doneDirectionFilter) ?? doneDirectionFilter;
+  }, [doneDirectionFilter, activeDoneBucket, uncategorizedLabel, directionLabelById]);
+
+  const selectedDoneDirectionUncategorized =
+    doneDirectionFilter === UNCATEGORIZED_DIRECTION_KEY || Boolean(activeDoneBucket?.uncategorized);
+
+  const selectedDoneDirectionCount = useMemo<number | null>(() => {
+    if (doneFeed.fallback404) return doneFallbackItems.length;
+    if (normalizedQuery) {
+      return !doneFeed.loading && doneFeed.totalCount !== null ? doneFeed.totalCount : null;
+    }
+    if (doneFeed.totalCount !== null) return doneFeed.totalCount;
+    if (!doneDirectionFilter) return boardDoneTotal;
+    return activeDoneBucket?.count ?? null;
+  }, [
+    doneFeed.fallback404,
+    doneFeed.loading,
+    doneFeed.totalCount,
+    doneFallbackItems.length,
+    normalizedQuery,
+    doneDirectionFilter,
+    boardDoneTotal,
+    activeDoneBucket,
+  ]);
+
+  const doneDirectionMenuItems = useMemo<MenuItem[]>(() => {
+    const items: MenuItem[] = [
+      {
+        key: "tw-done-dir-heading",
+        label: t("task-workspace.done_direction_filter_label"),
+        heading: true,
+        onSelect: () => {},
+      },
+      {
+        key: "tw-done-dir-all",
+        label: t("task-workspace.done_filter_all_directions"),
+        icon: "target",
+        hint: normalizedQuery ? undefined : String(boardDoneTotal),
+        checked: doneDirectionFilter === null,
+        radio: true,
+        onSelect: () => setDoneDirectionFilter(null),
+      },
+    ];
+
+    const seenBucketIds = new Set<string>();
+    doneDirectionBuckets.forEach((bucket, index) => {
+      seenBucketIds.add(bucket.id);
+      items.push({
+        key: `tw-done-dir-${bucket.id}`,
+        label: bucket.label,
+        tip: bucket.label,
+        icon: bucket.uncategorized ? "inbox" : "target",
+        hint: normalizedQuery ? undefined : String(bucket.count),
+        checked: doneDirectionFilter === bucket.id,
+        radio: true,
+        divider: index === 0,
+        onSelect: () => setDoneDirectionFilter(bucket.id),
+      });
+    });
+
+    if (doneDirectionFilter && !seenBucketIds.has(doneDirectionFilter)) {
+      items.push({
+        key: `tw-done-dir-${doneDirectionFilter}`,
+        label: selectedDoneDirectionLabel,
+        tip: selectedDoneDirectionLabel,
+        icon: selectedDoneDirectionUncategorized ? "inbox" : "target",
+        hint: !normalizedQuery && doneFeed.totalCount !== null ? String(doneFeed.totalCount) : undefined,
+        checked: true,
+        radio: true,
+        divider: doneDirectionBuckets.length === 0,
+        onSelect: () => setDoneDirectionFilter(doneDirectionFilter),
+      });
+    }
+
+    return items;
+  }, [
+    doneDirectionBuckets,
+    doneDirectionFilter,
+    boardDoneTotal,
+    normalizedQuery,
+    selectedDoneDirectionLabel,
+    selectedDoneDirectionUncategorized,
+    doneFeed.totalCount,
+  ]);
 
   const groupingMenuItems: MenuItem[] = useMemo(
     () => [
@@ -724,10 +944,30 @@ export function TaskWorkspaceBoard({
     [grouping, chooseGrouping],
   );
 
-  const activeRepositoryLabel = useMemo(() => {
-    if (!repositoryFilter) return "";
-    return repositoryOptions.find((r) => r.id === repositoryFilter)?.label ?? repositoryFilter;
-  }, [repositoryFilter, repositoryOptions]);
+  const selectedRepositorySet = useMemo(() => new Set(repositoryFilters), [repositoryFilters]);
+
+  const selectedRepositoryItems = useMemo(() => {
+    const labelById = new Map(repositoryOptions.map((r) => [r.id, r.label]));
+    return repositoryFilters.map((id) => ({
+      id,
+      label: labelById.get(id) ?? id,
+    }));
+  }, [repositoryFilters, repositoryOptions]);
+
+  const showRepoSearch = repositoryOptions.length > 5;
+  const normalizedRepoSearch = repoSearchQuery.trim().toLowerCase();
+  const filteredRepositoryOptions = useMemo(() => {
+    if (!normalizedRepoSearch) return repositoryOptions;
+    return repositoryOptions.filter(
+      (opt) =>
+        opt.label.toLowerCase().includes(normalizedRepoSearch) ||
+        opt.id.toLowerCase().includes(normalizedRepoSearch),
+    );
+  }, [repositoryOptions, normalizedRepoSearch]);
+
+  const filterTriggerLabel = hasServerFilters
+    ? t("task-workspace.filters_label_active", { count: activeServerFilterCount })
+    : t("task-workspace.filters_label");
 
   const renderTaskRow = (
     task: WorkspaceSidebarTask,
@@ -765,7 +1005,9 @@ export function TaskWorkspaceBoard({
       ? { text: t("task-workspace.pending_decision"), tone: "attention" as const }
       : task.waitReason
         ? { text: task.waitReason, tone: "muted" as const }
-        : null;
+        : task.idleCue
+          ? { text: task.idleCue, tone: "muted" as const }
+          : null;
     const hasLine2 = Boolean(line2Cue || showParentHint || showDirectionTag || showCollapsedNeedsYou);
 
     return (
@@ -796,9 +1038,14 @@ export function TaskWorkspaceBoard({
             <TaskStatusIndicator bucket={task.bucket} />
             <span
               title={task.title}
+              data-testid="tw-task-title"
               className={cx(
-                "min-w-0 flex-1 truncate text-meta",
-                task.isClosed ? "font-normal text-ink-3 line-through" : "font-medium text-ink",
+                "min-w-0 flex-1 truncate text-tree-row",
+                task.isClosed
+                  ? "font-normal text-ink-3 line-through"
+                  : isSelected
+                    ? "font-medium text-ink"
+                    : "font-normal text-ink",
               )}
             >
               {task.title}
@@ -822,13 +1069,7 @@ export function TaskWorkspaceBoard({
                   }}
                   className="tw-parent-progress-btn touch-hit"
                 >
-                  <Icon
-                    name="chevron"
-                    size={10}
-                    stroke={2.4}
-                    className="shrink-0 opacity-70 transition-transform"
-                    style={{ transform: parentExpanded ? "none" : "rotate(-90deg)" }}
-                  />
+                  <DisclosureChevron open={parentExpanded} size={10} className="shrink-0 opacity-70" />
                   <span data-testid="tw-child-progress">
                     {t("task-workspace.child_progress", { done: progress.done, total: progress.total })}
                   </span>
@@ -838,9 +1079,7 @@ export function TaskWorkspaceBoard({
                   {t("task-workspace.child_progress", { done: progress.done, total: progress.total })}
                 </span>
               ) : task.updatedAt ? (
-                <span className="whitespace-nowrap">
-                  {ago(task.updatedAt) || formatDate(task.updatedAt)}
-                </span>
+                <When at={task.updatedAt} className="whitespace-nowrap" />
               ) : null}
             </span>
           </div>
@@ -921,6 +1160,175 @@ export function TaskWorkspaceBoard({
     );
   };
 
+  const renderHistoryFeed = (opts: {
+    status: "done" | "cancelled";
+    feed: WorkspaceHistoryFeed;
+    items: readonly WorkspaceHistoryItem[];
+    hideDirection: boolean;
+  }) => {
+    const { status, feed, items, hideDirection } = opts;
+    const isDone = status === "done";
+    const hasMore = !feed.fallback404 && Boolean(feed.nextCursor);
+    const remainingCount =
+      feed.totalCount !== null ? Math.max(0, feed.totalCount - items.length) : 0;
+
+    if (feed.loading && items.length === 0) {
+      return (
+        <div data-testid={isDone ? "tw-done-loading" : "tw-cancelled-loading"}>
+          <ListLoading />
+        </div>
+      );
+    }
+
+    if (feed.error && items.length === 0) {
+      return (
+        <div data-testid={isDone ? "tw-done-error" : "tw-cancelled-error"}>
+          <ListError text={t("task-workspace.history_load_error")} original={errorText(feed.error)} onRetry={feed.retry} />
+        </div>
+      );
+    }
+
+    if (items.length === 0) {
+      const emptyText = normalizedQuery
+        ? t(isDone ? "task-workspace.history_empty_search_done" : "task-workspace.history_empty_search_cancelled")
+        : t(isDone ? "task-workspace.history_empty_done" : "task-workspace.history_empty_cancelled");
+      return (
+        <p
+          className="tw-history-empty"
+          data-testid={isDone ? "tw-done-empty" : "tw-cancelled-empty"}
+        >
+          {emptyText}
+        </p>
+      );
+    }
+
+    return (
+      <>
+        <div className="tw-history-feed" role="list">
+          {items.map((item) => {
+            const title = item.title.trim() || t("task-workspace.untitled_task");
+            const taskMgr = taskById.get(item.id)?.manager || manager;
+            const isSelected = Boolean(
+              selectedId &&
+                taskCompositeKey(detailManager, selectedId) === taskCompositeKey(taskMgr || detailManager, item.id),
+            );
+            const parentTitle = item.parent_title?.trim() || "";
+            const dirLabel = !hideDirection
+              ? item.direction_label?.trim() ||
+                (item.direction_id ? directionLabelById.get(item.direction_id) || "" : "")
+              : "";
+            const hasContext = Boolean(parentTitle || dirLabel);
+
+            return (
+              <div
+                key={item.id}
+                role="listitem"
+                className="tw-history-row"
+                data-tw-task={item.id}
+                data-closed="true"
+                data-selected={isSelected ? "true" : "false"}
+                onClick={() => onSelectTask(item.id, taskMgr)}
+              >
+                <button
+                  type="button"
+                  className="tw-task-row-hit"
+                  aria-label={title}
+                  aria-current={isSelected ? "true" : undefined}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectTask(item.id, taskMgr);
+                  }}
+                />
+
+                <div className="tw-task-row-content">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Icon
+                      name={isDone ? "check" : "x"}
+                      size={12}
+                      stroke={2.2}
+                      className={cx("shrink-0", isDone ? "text-green opacity-80" : "text-ink-3")}
+                      aria-hidden
+                    />
+                    <span
+                      title={title}
+                      data-testid="tw-task-title"
+                      className={cx(
+                        "min-w-0 flex-1 truncate text-tree-row",
+                        isSelected
+                          ? "font-medium text-ink"
+                          : isDone
+                            ? "font-normal text-ink-2"
+                            : "font-normal text-ink-3",
+                      )}
+                    >
+                      {title}
+                    </span>
+                    {item.updated_at && (
+                      <span data-testid="tw-history-time" className="shrink-0 whitespace-nowrap text-submeta text-ink-3">
+                        <When at={item.updated_at} />
+                      </span>
+                    )}
+                  </div>
+
+                  {hasContext && (
+                    <div className="tw-history-meta" data-testid="tw-history-meta">
+                      {dirLabel && (
+                        <span
+                          className="tw-history-dir-label"
+                          data-testid="tw-history-direction"
+                          title={dirLabel}
+                        >
+                          {dirLabel}
+                        </span>
+                      )}
+                      {dirLabel && parentTitle && (
+                        <span className="shrink-0 opacity-60" aria-hidden="true">
+                          ·
+                        </span>
+                      )}
+                      {parentTitle && (
+                        <span
+                          className="tw-history-parent-label"
+                          data-testid="tw-history-parent"
+                          title={parentTitle}
+                        >
+                          {`↳ ${parentTitle}`}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {feed.error && (
+          <div data-testid={isDone ? "tw-done-error" : "tw-cancelled-error"}>
+            <ListError text={t("task-workspace.history_load_error")} original={errorText(feed.error)} onRetry={feed.retry} />
+          </div>
+        )}
+
+        {hasMore && (
+          <Button
+            tone="secondary"
+            size="sm"
+            busy={feed.loadingMore}
+            onClick={feed.loadMore}
+            testId={isDone ? "tw-done-load-more" : "tw-cancelled-load-more"}
+            className="touch-hit w-full"
+          >
+            {feed.loadingMore
+              ? t("task-workspace.history_loading_more")
+              : remainingCount > 0
+                ? t("task-workspace.history_load_more_remaining", { count: remainingCount })
+                : t("task-workspace.history_load_more")}
+          </Button>
+        )}
+      </>
+    );
+  };
+
   const activeError = scopeMatches ? boardError : null;
   const unavailable = isWorkspaceModuleUnavailableError(activeError);
   const offline = isWorkspaceManagerOfflineError(activeError);
@@ -929,18 +1337,34 @@ export function TaskWorkspaceBoard({
     (grouping === "direction" && directionSections.length > 0) ||
     (grouping === "status" && openStatusSections.length > 0) ||
     (grouping === "project" && projectSections.length > 0) ||
-    totalDoneCount > 0 ||
-    totalCancelledCount > 0;
+    showDoneFold ||
+    showCancelledFold;
 
-  const activeDoneBucket = doneDirectionFilter
-    ? doneDirectionBuckets.find((b) => b.id === doneDirectionFilter) ?? null
-    : null;
-  const shownDoneTasks = activeDoneBucket ? activeDoneBucket.tasks : filteredDoneTasks;
-  const shownDoneExpectedCount = activeDoneBucket ? activeDoneBucket.count : totalDoneCount;
-  const foldedDoneRemainder = Math.max(0, shownDoneExpectedCount - shownDoneTasks.length);
-
+  const hostRendersDetail = Boolean(selectedId && detailPane === null);
   const showBoardPane = !narrow || (!selectedId && !narrowCanvasOpen);
-  const showRightPane = !narrow || Boolean(selectedId) || narrowCanvasOpen;
+  const showRightPane = !hostRendersDetail && (!narrow || Boolean(selectedId) || narrowCanvasOpen);
+  const isRailCollapsed = rail.collapsed;
+  const showDesktopSplitter = !narrow && showBoardPane && !isRailCollapsed;
+
+  // When hostRendersDetail is true, .tw-shell and .tw-body use display: contents so the real box
+  // owning the split geometry is the host's .tasks-core-body container.
+  const setBodyNode = useCallback(
+    (el: HTMLDivElement | null) => {
+      if (!el) {
+        splitContainerRef.current = null;
+        return;
+      }
+      splitContainerRef.current = hostRendersDetail
+        ? (el.closest<HTMLElement>(".tasks-core-body") ?? el.parentElement?.parentElement ?? el)
+        : el;
+    },
+    [hostRendersDetail],
+  );
+
+  const splitPane = useTasksSplitWidth({
+    containerRef: splitContainerRef,
+    observeKey: `${hostRendersDetail ? "host" : "self"}:${showDesktopSplitter ? "on" : "off"}`,
+  });
 
   const rightPaneElement = selectedId ? (
     <WorkspaceScopeContext.Provider value={scopeContextValue}>
@@ -949,90 +1373,106 @@ export function TaskWorkspaceBoard({
   ) : unavailable ? (
     detailPane
   ) : (
-    <TaskWorkspaceCanvas
-      manager={manager}
-      owner={owner}
-      canWrite={canWrite}
-      loading={isColdLoading}
-      board={canvasBoard}
-      activeTab={canvasTab}
-      onSelectTab={setCanvasTab}
-      directionFilter={activeDirectionId}
-      directionLabel={activeDirectionLabel}
-      onSelectDirection={(dirId) => openWorkspaceScope(dirId)}
-      scopedTaskIds={scopedTaskIds}
-      scopedConflicts={scopedConflicts}
-      conflictsLoading={conflictsLoading}
-      conflictsError={conflictsError}
-      pendingDecisionCount={pendingDecisionCount}
-      mergeTrainCount={liveMergeTrainCount}
-      refreshTick={refreshTick + localRefresh}
-      taskById={taskById}
-      hydratedTitles={hydratedTitles}
-      directionByTask={directionByTask}
-      directionOptions={directionOptions}
-      workspaceTaskOptions={workspaceTaskOptions}
-      resolveTitle={resolveBoardTaskTitle}
-      onSelectTask={onSelectTask}
-      onRefresh={handleRefresh}
-      onRefreshConflicts={() => setConflictsReload((n) => n + 1)}
-      onDecisionCountChange={setLiveDecisionCount}
-      onMergeTrainCountChange={setLiveMergeTrainCount}
-      onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
-      onNewTask={canWrite ? onNewTask : undefined}
-    />
+    <WorkspaceScopeContext.Provider value={scopeContextValue}>
+      <TaskWorkspaceCanvas
+        manager={manager}
+        owner={owner}
+        canWrite={canWrite}
+        loading={isColdLoading}
+        board={canvasBoard}
+        activeTab={canvasTab}
+        onSelectTab={setCanvasTab}
+        directionFilter={activeDirectionId}
+        directionLabel={activeDirectionLabel}
+        onSelectDirection={(dirId) => openWorkspaceScope(dirId)}
+        scopedTaskIds={scopedTaskIds}
+        scopedConflicts={scopedConflicts}
+        conflictsLoading={conflictsLoading}
+        conflictsError={conflictsError}
+        pendingDecisionCount={pendingDecisionCount}
+        mergeTrainCount={liveMergeTrainCount}
+        refreshTick={refreshTick + localRefresh}
+        openTaskById={openTaskById}
+        taskById={taskById}
+        hydratedTitles={hydratedTitles}
+        directionByTask={directionByTask}
+        directionLabelById={directionLabelById}
+        directionOptions={directionOptions}
+        workspaceTaskOptions={workspaceTaskOptions}
+        resolveTitle={resolveBoardTaskTitle}
+        onSelectTask={onSelectTask}
+        onRefresh={handleRefresh}
+        onRefreshConflicts={() => setConflictsReload((n) => n + 1)}
+        onDecisionCountChange={setLiveDecisionCount}
+        onMergeTrainCountChange={setLiveMergeTrainCount}
+        onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
+        onNewTask={canWrite ? onNewTask : undefined}
+        railCollapsed={isRailCollapsed}
+        onToggleRail={!narrow ? rail.toggle : undefined}
+      />
+    </WorkspaceScopeContext.Provider>
   );
 
   return (
-    <div className="tw-shell @container" data-testid="task-workspace-board">
-      <div className="tw-body">
+    <div
+      className={cx("tw-shell", !hostRendersDetail && "@container")}
+      data-testid="task-workspace-board"
+      data-host-detail={hostRendersDetail ? "true" : "false"}
+    >
+      <div ref={setBodyNode} className="tw-body">
         {showBoardPane && (
-          <section className="tw-board-pane" aria-label={t("task-workspace.title")}>
+          <section
+            id={splitPaneId}
+            className="tw-board-pane"
+            data-split-pane={!narrow ? "true" : "false"}
+            data-collapsed={isRailCollapsed ? "true" : "false"}
+            data-rail-animating={rail.animating ? "true" : "false"}
+            style={!narrow ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
+            aria-hidden={isRailCollapsed || undefined}
+            inert={isRailCollapsed || undefined}
+            aria-label={t("task-workspace.title")}
+          >
             <header className="tw-header">
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
                 {onToggleSidebar && (
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
                 )}
-                <div className="min-w-0">
-                  <h1 className="truncate text-base font-semibold text-ink">{t("task-workspace.title")}</h1>
-                  {board && !unavailable && (
-                    <p className="truncate text-submeta text-ink-3 tabular-nums" data-testid="tw-counts-summary">
-                      {t("task-workspace.subtitle_counts", {
-                        open: board.counts.open_total,
-                        needs_you: board.counts.needs_you,
-                        done: board.counts.done,
-                      })}
-                    </p>
-                  )}
-                </div>
+                <h1 className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
+                  {t("task-workspace.title")}
+                </h1>
               </div>
               <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  tone="quiet"
-                  size="sm"
-                  icon="menu"
-                  aria-label={t("task-workspace.view_basic")}
-                  title={t("task-workspace.view_basic")}
-                  testId="tw-switch-basic"
-                  onClick={onSwitchToBasic}
-                >
-                  <span className="tw-basic-label">{t("task-workspace.view_basic")}</span>
-                </Button>
-                <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={handleRefresh} />
+                <TasksViewSwitcher
+                  mode="workspace"
+                  onChange={(next) => {
+                    if (next === "basic") onSwitchToBasic();
+                  }}
+                />
+                <IconButton icon="retry" size={26} iconSize={14} label={t("task-workspace.refresh")} onClick={handleRefresh} />
                 {canWrite && onNewTask && !unavailable && (
-                  <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
-                    {t("task-workspace.new_task")}
+                  <Button
+                    tone="primary"
+                    size="sm"
+                    icon="plus"
+                    className="tasks-header-new-btn"
+                    aria-label={t("task-workspace.new_task")}
+                    title={t("task-workspace.new_task")}
+                    testId="tw-new-btn"
+                    onClick={onNewTask}
+                  >
+                    <span className="tasks-header-new-label">{t("task-workspace.new_task_short")}</span>
                   </Button>
                 )}
               </div>
             </header>
 
-            {composerSlot}
+            <div className="tw-pane-enter tw-pane-body">
+              {composerSlot}
 
             {/* Clean single-row toolbar: Search + Grouping switch + Compact Filter popover */}
             {!unavailable && (
               <div className="tw-toolbar" data-testid="tw-toolbar">
-                <div className="flex items-center gap-1.5">
+                <div className="relative flex items-center gap-1.5">
                   <SearchField
                     tone="inset"
                     size="sm"
@@ -1075,8 +1515,9 @@ export function TaskWorkspaceBoard({
                     <button
                       type="button"
                       data-testid="tw-filter-trigger"
-                      aria-label={t("task-workspace.filters_label")}
-                      title={t("task-workspace.filters_label")}
+                      data-active={hasServerFilters ? "true" : "false"}
+                      aria-label={filterTriggerLabel}
+                      title={filterTriggerLabel}
                       aria-haspopup="dialog"
                       aria-expanded={filterOpen}
                       onClick={() => setFilterOpen((v) => !v)}
@@ -1085,40 +1526,110 @@ export function TaskWorkspaceBoard({
                       <Icon name="filter" size={14} />
                     </button>
                     {hasServerFilters && (
-                      <span
-                        data-testid="tw-filter-active-dot"
-                        aria-hidden="true"
-                        className="tw-filter-dot"
+                      <CountBadge
+                        count={activeServerFilterCount}
+                        tone="accent"
+                        dense
+                        label={false}
+                        data-testid="tw-filter-active-count"
+                        className="tw-filter-badge"
                       />
                     )}
-                    {filterOpen && (
-                      <div
-                        role="dialog"
-                        aria-label={t("task-workspace.filters_label")}
-                        data-testid="tw-filter-popover"
-                        className="tw-filter-popover"
-                      >
-                        <div className="flex flex-col gap-1">
-                          <label htmlFor="tw-filter-repo-select" className="text-submeta font-medium text-ink-2">
-                            {t("task-workspace.filter_repository")}
-                          </label>
-                          <select
-                            id="tw-filter-repo-select"
-                            aria-label={t("task-workspace.filter_repository")}
-                            data-testid="tw-filter-repository"
-                            value={repositoryFilter}
-                            onChange={(e) => setRepositoryFilter(e.target.value)}
-                            className="tw-select tw-select-full"
-                          >
-                            <option value="">{t("task-workspace.filter_repository_all")}</option>
-                            {repositoryOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.count !== undefined ? `${opt.label} (${opt.count})` : opt.label}
-                              </option>
-                            ))}
-                          </select>
+                  </div>
+                  {/* under the toolbar row, as wide as the row allows: the list pane clips what overflows it */}
+                  {filterOpen && (
+                    <div
+                      ref={filterPopoverRef}
+                      role="dialog"
+                      aria-label={t("task-workspace.filters_label")}
+                      data-testid="tw-filter-popover"
+                      className="tw-filter-popover"
+                    >
+                      <div className="flex flex-col gap-2">
+                        <div className="tw-filter-section-head">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="tw-filter-section-title">
+                              {t("task-workspace.filter_repository")}
+                            </span>
+                            {repositoryFilters.length > 0 && (
+                              <span
+                                data-testid="tw-filter-repo-count"
+                                className="tw-filter-selected-count"
+                              >
+                                {t("task-workspace.filter_repository_selected", {
+                                  count: repositoryFilters.length,
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          {repositoryFilters.length > 0 && (
+                            <Button tone="quiet" size="sm" testId="tw-filter-repo-clear" onClick={clearRepositoryFilters}>
+                              {t("task-workspace.clear_selection")}
+                            </Button>
+                          )}
                         </div>
 
+                        {showRepoSearch && (
+                          <SearchField
+                            tone="inset"
+                            size="sm"
+                            value={repoSearchQuery}
+                            onChange={setRepoSearchQuery}
+                            placeholder={t("task-workspace.filter_repository_search")}
+                          />
+                        )}
+
+                        {repositoryOptions.length === 0 ? (
+                          <p className="tw-repo-empty" data-testid="tw-filter-repo-empty">
+                            {t("task-workspace.filter_repository_empty")}
+                          </p>
+                        ) : filteredRepositoryOptions.length === 0 ? (
+                          <p className="tw-repo-empty" data-testid="tw-filter-repo-no-match">
+                            {t("task-workspace.filter_repository_no_match")}
+                          </p>
+                        ) : (
+                          <div
+                            role="group"
+                            aria-label={t("task-workspace.filter_repository")}
+                            data-testid="tw-filter-repository-list"
+                            className="tw-repo-checklist"
+                          >
+                            {filteredRepositoryOptions.map((opt) => {
+                              const checked = selectedRepositorySet.has(opt.id);
+                              return (
+                                <label
+                                  key={opt.id}
+                                  data-testid="tw-filter-repo-option"
+                                  data-repo-id={opt.id}
+                                  data-checked={checked ? "true" : "false"}
+                                  className="tw-repo-option"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleRepositoryFilter(opt.id)}
+                                    className="tw-repo-checkbox-input"
+                                  />
+                                  <CheckMark on={checked} />
+                                  <span className="tw-repo-option-label" title={opt.label}>
+                                    {opt.label}
+                                  </span>
+                                  {opt.count !== undefined && (
+                                    <span
+                                      className="tw-repo-option-count"
+                                      data-testid="tw-filter-repo-option-count"
+                                    >
+                                      {opt.count}
+                                    </span>
+                                  )}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="tw-filter-stale-section">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <button
                             type="button"
@@ -1143,7 +1654,7 @@ export function TaskWorkspaceBoard({
                                 data-testid="tw-stale-hours"
                                 value={staleHoursDraft}
                                 onChange={(e) => handleStaleHoursChange(e.target.value)}
-                                className="tw-hours-input"
+                                className={`${settingsFieldClass} tw-hours-input w-16 tabular-nums`}
                               />
                               <span>{t("task-workspace.filter_stale_hours")}</span>
                             </label>
@@ -1151,47 +1662,50 @@ export function TaskWorkspaceBoard({
                         </div>
 
                         {staleOnly && staleHoursInvalid && (
-                          <p role="alert" className="text-submeta text-red">
+                          <p role="alert" className="mt-1.5 text-submeta text-red">
                             {t("task-workspace.filter_stale_invalid")}
                           </p>
                         )}
-
-                        {hasAnyFilters && (
-                          <div className="flex justify-end border-t border-line pt-2">
-                            <Button
-                              tone="quiet"
-                              size="sm"
-                              testId="tw-filter-reset"
-                              onClick={() => {
-                                handleResetFilters();
-                                setFilterOpen(false);
-                              }}
-                            >
-                              {t("task-workspace.filter_reset")}
-                            </Button>
-                          </div>
-                        )}
                       </div>
-                    )}
-                  </div>
+
+                      {hasAnyFilters && (
+                        <div className="flex justify-end border-t border-line pt-2">
+                          <Button
+                            tone="quiet"
+                            size="sm"
+                            testId="tw-filter-reset"
+                            onClick={() => {
+                              handleResetFilters();
+                              setFilterOpen(false);
+                            }}
+                          >
+                            {t("task-workspace.filter_reset_all")}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Active filter chips appear ONLY when repository or stale filter is active */}
                 {hasServerFilters && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5" data-testid="tw-active-filters">
-                    {repositoryFilter && (
+                  <div className="tw-active-filters" data-testid="tw-active-filters">
+                    {selectedRepositoryItems.map((repo) => (
                       <button
+                        key={repo.id}
                         type="button"
                         data-testid="tw-active-repo-chip"
-                        aria-label={t("task-workspace.clear_filter", { label: activeRepositoryLabel })}
-                        onClick={() => setRepositoryFilter("")}
+                        data-repo-id={repo.id}
+                        title={repo.label}
+                        aria-label={t("task-workspace.clear_filter", { label: repo.label })}
+                        onClick={() => removeRepositoryFilter(repo.id)}
                         className="tw-active-filter-chip touch-hit"
                       >
-                        <Icon name="git" size={10} className="shrink-0" />
-                        <span className="truncate">{activeRepositoryLabel}</span>
-                        <Icon name="x" size={10} stroke={2.4} className="shrink-0" />
+                        <Icon name="git" size={11} className="shrink-0 opacity-80" />
+                        <span className="tw-active-filter-chip-label">{repo.label}</span>
+                        <Icon name="x" size={10} stroke={2.4} className="shrink-0 opacity-75" />
                       </button>
-                    )}
+                    ))}
                     {staleOnly && (
                       <button
                         type="button"
@@ -1202,9 +1716,16 @@ export function TaskWorkspaceBoard({
                         data-tone="orange"
                       >
                         <Icon name="clock" size={10} className="shrink-0" />
-                        <span>{`${t("task-workspace.filter_stale")} ≥ ${staleHours}${t("task-workspace.filter_stale_hours")}`}</span>
-                        <Icon name="x" size={10} stroke={2.4} className="shrink-0" />
+                        <span className="tw-active-filter-chip-label">
+                          {`${t("task-workspace.filter_stale")} ≥ ${staleHours}${t("task-workspace.filter_stale_hours")}`}
+                        </span>
+                        <Icon name="x" size={10} stroke={2.4} className="shrink-0 opacity-75" />
                       </button>
+                    )}
+                    {activeServerFilterCount >= 2 && (
+                      <Button tone="quiet" size="sm" testId="tw-active-filters-clear-all" onClick={handleResetFilters} className="touch-hit">
+                        {t("task-workspace.filter_clear_all")}
+                      </Button>
                     )}
                   </div>
                 )}
@@ -1277,74 +1798,91 @@ export function TaskWorkspaceBoard({
 
             <div className="tw-scroll">
               {isColdLoading ? (
-                <div className="flex h-48 items-center justify-center" data-testid="tw-loading">
-                  <Loading />
+                <div data-testid="tw-loading">
+                  <PageLoading className="h-48" />
                 </div>
               ) : unavailable ? (
-                <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" data-testid="tw-unavailable">
-                  <Icon name="layers" size={24} className="text-ink-3" />
-                  <h2 className="text-card-title font-semibold text-ink">{t("task-workspace.unavailable_title")}</h2>
-                  <p className="max-w-xs text-meta text-ink-2">{t("task-workspace.unavailable_body")}</p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button tone="primary" size="sm" onClick={onSwitchToBasic}>
-                      {t("task-workspace.switch_to_basic")}
-                    </Button>
-                    <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
-                      {t("task-workspace.retry")}
-                    </Button>
-                  </div>
+                <div data-testid="tw-unavailable">
+                  <Empty
+                    icon="layers"
+                    title={t("task-workspace.unavailable_title")}
+                    detail={t("task-workspace.unavailable_body")}
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button tone="primary" size="sm" onClick={onSwitchToBasic}>
+                          {t("task-workspace.switch_to_basic")}
+                        </Button>
+                        <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
+                          {t("task-workspace.retry")}
+                        </Button>
+                      </div>
+                    }
+                  />
                 </div>
               ) : activeError && !board ? (
-                <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" role="alert" data-testid="tw-error">
-                  <Icon name="alertCircle" size={24} className="text-orange" />
-                  <h2 className="text-card-title font-semibold text-ink">
-                    {offline ? t("task-workspace.offline_title") : t("task-workspace.load_error_title")}
-                  </h2>
-                  <p className="max-w-xs text-meta text-ink-2">
-                    {offline ? t("task-workspace.offline_body") : errorText(activeError)}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
-                      {t("task-workspace.retry")}
-                    </Button>
-                    <Button tone="quiet" size="sm" onClick={onSwitchToBasic}>
-                      {t("task-workspace.switch_to_basic")}
-                    </Button>
-                  </div>
+                <div role="alert" data-testid="tw-error">
+                  <Empty
+                    icon="alertCircle"
+                    title={offline ? t("task-workspace.offline_title") : t("task-workspace.load_error_title")}
+                    detail={offline ? t("task-workspace.offline_body") : t("task-workspace.load_error_body")}
+                    action={
+                      <div className="flex flex-col items-center gap-2">
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
+                            {t("task-workspace.retry")}
+                          </Button>
+                          <Button tone="quiet" size="sm" onClick={onSwitchToBasic}>
+                            {t("task-workspace.switch_to_basic")}
+                          </Button>
+                          {!offline && (
+                            <DisclosureButton kind="raw" open={errorOriginalOpen} onToggle={() => setErrorOriginalOpen((o) => !o)} />
+                          )}
+                        </div>
+                        {!offline && (
+                          // the error as it came (an HTTP status, the hub's words) is the second layer (3.10.1)
+                          <DisclosurePanel open={errorOriginalOpen} className="w-56 text-left">
+                            <ErrorDetailsText text={errorText(activeError)} />
+                          </DisclosurePanel>
+                        )}
+                      </div>
+                    }
+                  />
                 </div>
               ) : !hasMainContent ? (
-                <div className="flex flex-col items-center gap-2.5 px-6 py-12 text-center" data-testid="tw-empty">
-                  <Icon name="layers" size={22} className="text-ink-3" />
-                  <p className="text-meta font-medium text-ink">
-                    {hasAnyFilters ? t("task-workspace.empty_filtered_title") : t("task-workspace.empty_title")}
-                  </p>
-                  <p className="max-w-xs text-submeta text-ink-3">
-                    {hasAnyFilters ? t("task-workspace.empty_filtered_body") : t("task-workspace.empty_body")}
-                  </p>
-                  {hasAnyFilters ? (
-                    <Button tone="secondary" size="sm" onClick={handleResetFilters}>
-                      {t("task-workspace.filter_reset")}
-                    </Button>
-                  ) : canWrite && onNewTask ? (
-                    <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
-                      {t("task-workspace.new_task")}
-                    </Button>
-                  ) : null}
+                <div data-testid="tw-empty">
+                  <Empty
+                    icon="layers"
+                    title={hasAnyFilters ? t("task-workspace.empty_filtered_title") : t("task-workspace.empty_title")}
+                    detail={hasAnyFilters ? t("task-workspace.empty_filtered_body") : t("task-workspace.empty_body")}
+                    action={
+                      hasAnyFilters ? (
+                        <Button tone="secondary" size="sm" onClick={handleResetFilters}>
+                          {t("task-workspace.filter_reset")}
+                        </Button>
+                      ) : canWrite && onNewTask ? (
+                        <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
+                          {t("task-workspace.new_task")}
+                        </Button>
+                      ) : undefined
+                    }
+                  />
                 </div>
               ) : (
                 <div className="flex flex-col gap-1.5" data-testid="tw-buckets" data-grouping={grouping}>
                   {Boolean(activeError) && (
-                    <div
-                      className="mb-1 flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-inset px-3 py-2 text-submeta text-ink-2"
+                    // the board read before is still shown: the shared quiet failure, the error as it came folded
+                    <ErrorNotice
                       role="status"
-                    >
-                      <span className="min-w-0 flex-1">
-                        {offline ? t("task-workspace.offline_body") : errorText(activeError)}
-                      </span>
-                      <Button tone="quiet" size="sm" icon="retry" onClick={handleRefresh}>
-                        {t("task-workspace.retry")}
-                      </Button>
-                    </div>
+                      className="mb-1"
+                      message={offline ? t("task-workspace.offline_body") : t("task-workspace.refresh_error")}
+                      actions={
+                        <Button tone="quiet" size="sm" icon="retry" onClick={handleRefresh}>
+                          {t("task-workspace.retry")}
+                        </Button>
+                      }
+                      details={offline ? undefined : <ErrorDetailsText text={errorText(activeError)} />}
+                      detailsKind="raw"
+                    />
                   )}
 
                   {grouping === "direction" &&
@@ -1381,13 +1919,7 @@ export function TaskWorkspaceBoard({
                                 onClick={toggleDir}
                                 className="tw-dir-chevron-btn touch-hit"
                               >
-                                <Icon
-                                  name="chevron"
-                                  size={10}
-                                  stroke={2.4}
-                                  className="shrink-0 opacity-65 transition-transform"
-                                  style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
-                                />
+                                <DisclosureChevron open={!isFolded} size={11} className="shrink-0" />
                               </button>
                             ) : (
                               <span className="tw-dir-chevron-spacer" aria-hidden="true" />
@@ -1414,11 +1946,14 @@ export function TaskWorkspaceBoard({
                             >
                               <Icon
                                 name={dir.uncategorized ? "inbox" : "target"}
-                                size={12}
+                                size={13}
                                 stroke={2}
-                                className="shrink-0 text-ink-3"
+                                className={cx("shrink-0", dir.uncategorized ? "text-ink-3" : "text-ink-2")}
                               />
-                              <span className="min-w-0 flex-1 truncate text-label font-semibold">
+                              <span
+                                data-testid="tw-direction-title"
+                                className="min-w-0 flex-1 truncate text-meta font-semibold text-ink"
+                              >
                                 {dir.label}
                               </span>
                               {isFolded && dir.hasRunning && (
@@ -1462,12 +1997,14 @@ export function TaskWorkspaceBoard({
                             )}
                           </div>
 
-                          {!isFolded && dir.roots.length > 0 && (
-                            <div className="tw-tree-group" role="list">
-                              {dir.roots.map((node) =>
-                                renderTreeNode(node, { hideDirectionTag: true, depth: 0 }),
-                              )}
-                            </div>
+                          {dir.roots.length > 0 && (
+                            <DisclosureBody open={!isFolded} lazy>
+                              <div className="tw-tree-group" role="list">
+                                {dir.roots.map((node) =>
+                                  renderTreeNode(node, { hideDirectionTag: true, depth: 0 }),
+                                )}
+                              </div>
+                            </DisclosureBody>
                           )}
                         </section>
                       );
@@ -1477,7 +2014,6 @@ export function TaskWorkspaceBoard({
                     openStatusSections.map((group) => {
                       const key = group.key;
                       const label = bucketLabel(key);
-                      const tone = bucketTone(key);
                       const holdsSelected = Boolean(selectedId && group.tasks.some((item) => item.id === selectedId));
                       const isFolded = !holdsSelected && !normalizedQuery && Boolean(foldedStatuses[key]);
 
@@ -1486,39 +2022,31 @@ export function TaskWorkspaceBoard({
                           key={key}
                           className="tw-dir-section"
                           data-tw-bucket={key}
-                          data-tone={tone}
                           aria-label={label}
                         >
-                          <button
-                            type="button"
+                          <DisclosureHeader
                             className="tw-section-header"
-                            aria-expanded={!isFolded}
-                            aria-label={t("task-workspace.bucket_toggle", { bucket: label, count: group.totalCount })}
-                            onClick={() =>
+                            open={!isFolded}
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
+                            onToggle={() =>
                               setFoldedStatuses((prev) => ({ ...prev, [key]: !isFolded }))
                             }
                           >
-                            <Icon
-                              name="chevron"
-                              size={10}
-                              stroke={2.4}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
-                            />
-                            <span className="tw-bucket-dot" data-tone={tone} aria-hidden="true" />
-                            <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink-2">
+                            <TaskStatusIndicator bucket={key} />
+                            <span className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">
                               {label}
                             </span>
                             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                               {group.totalCount}
                             </span>
-                          </button>
+                          </DisclosureHeader>
 
-                          {!isFolded && (
+                          <DisclosureBody open={!isFolded} lazy>
                             <div className="tw-tree-group" role="list">
                               {group.tasks.map((task) => renderTaskRow(task, { hideDirectionTag: false }))}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </section>
                       );
                     })}
@@ -1536,28 +2064,22 @@ export function TaskWorkspaceBoard({
                           data-project-key={proj.key}
                           aria-label={proj.label}
                         >
-                          <button
-                            type="button"
+                          <DisclosureHeader
                             className="tw-section-header"
-                            aria-expanded={!isFolded}
-                            onClick={() =>
+                            open={!isFolded}
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
+                            onToggle={() =>
                               setFoldedProjects((prev) => ({ ...prev, [proj.key]: !isFolded }))
                             }
                           >
-                            <Icon
-                              name="chevron"
-                              size={10}
-                              stroke={2.4}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
-                            />
                             <Icon
                               name={proj.uncategorized ? "inbox" : "folder"}
                               size={12}
                               stroke={2}
                               className="shrink-0 text-ink-3"
                             />
-                            <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink-2">
+                            <span className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">
                               {proj.label}
                             </span>
                             {isFolded && proj.needsYouCount > 0 && (
@@ -1568,136 +2090,133 @@ export function TaskWorkspaceBoard({
                             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                               {proj.openCount}
                             </span>
-                          </button>
+                          </DisclosureHeader>
 
-                          {!isFolded && (
+                          <DisclosureBody open={!isFolded} lazy>
                             <div className="tw-tree-group" role="list">
                               {proj.roots.map((node) =>
                                 renderTreeNode(node, { hideDirectionTag: false, depth: 0 }),
                               )}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </section>
                       );
                     })}
 
                   {/* Unified bottom folded Completed & Cancelled history sections */}
-                  {(totalDoneCount > 0 || totalCancelledCount > 0) && (
+                  {(showDoneFold || showCancelledFold) && (
                     <div className="tw-history-root" data-testid="tw-history-section">
-                      {totalDoneCount > 0 && (
+                      {showDoneFold && (
                         <div ref={doneFoldRef} className="tw-history-fold">
-                          <button
-                            type="button"
-                            data-testid="tw-done-fold"
-                            aria-expanded={doneOpen}
-                            onClick={() => setDoneOpen((v) => !v)}
+                          <DisclosureHeader
+                            testId="tw-done-fold"
+                            open={doneOpen}
+                            onToggle={() => setDoneOpen((v) => !v)}
                             className="tw-history-toggle"
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <Icon name="check" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
-                              <span className="truncate">
-                                {t("task-workspace.done_fold_label", { count: totalDoneCount })}
-                              </span>
+                            <Icon name="check" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <span className="truncate">
+                              {t("task-workspace.done_fold_label", { count: totalDoneCount })}
                             </span>
-                            <Icon
-                              name="chevron"
-                              size={11}
-                              stroke={2.2}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: doneOpen ? "rotate(180deg)" : "none" }}
-                            />
-                          </button>
+                          </DisclosureHeader>
 
-                          {doneOpen && (
-                            <div className="flex flex-col gap-1 pt-1" data-testid="tw-done-fold-list">
+                          <DisclosureBody open={doneOpen} lazy>
+                            <div className="tw-history-panel" data-testid="tw-done-fold-list">
                               {(doneDirectionBuckets.length > 1 || doneDirectionFilter !== null) && (
                                 <div
-                                  role="group"
-                                  aria-label={t("task-workspace.done_direction_filter_label")}
-                                  data-testid="tw-done-direction-filters"
-                                  className="flex flex-wrap items-center gap-1.5 px-1 pb-1"
+                                  className="tw-history-filter-bar"
+                                  data-testid="tw-done-direction-filter-bar"
                                 >
                                   <button
                                     type="button"
-                                    data-testid="tw-done-direction-chip"
-                                    data-direction-id="all"
-                                    aria-pressed={doneDirectionFilter === null}
-                                    onClick={() => setDoneDirectionFilter(null)}
-                                    className="tw-history-chip touch-hit"
+                                    data-testid="tw-done-direction-trigger"
+                                    data-direction-id={doneDirectionFilter ?? "all"}
+                                    data-filtered={doneDirectionFilter ? "true" : "false"}
+                                    aria-label={`${t("task-workspace.done_direction_filter_label")}: ${selectedDoneDirectionLabel}`}
+                                    aria-haspopup="menu"
+                                    aria-expanded={Boolean(doneDirectionMenu.anchor)}
+                                    title={selectedDoneDirectionLabel}
+                                    onClick={doneDirectionMenu.open}
+                                    className="tw-history-dir-trigger touch-hit"
                                   >
-                                    <span>{t("task-workspace.done_filter_all")}</span>
-                                    <span className="tabular-nums">{` · ${totalDoneCount}`}</span>
-                                  </button>
-                                  {doneDirectionBuckets.map((bucket) => {
-                                    const active = doneDirectionFilter === bucket.id;
-                                    return (
-                                      <button
-                                        key={bucket.id}
-                                        type="button"
-                                        data-testid="tw-done-direction-chip"
-                                        data-direction-id={bucket.id}
-                                        aria-pressed={active}
-                                        onClick={() => setDoneDirectionFilter(active ? null : bucket.id)}
-                                        className="tw-history-chip touch-hit"
+                                    <Icon
+                                      name={selectedDoneDirectionUncategorized ? "inbox" : "target"}
+                                      size={12}
+                                      stroke={2}
+                                      className="shrink-0 text-ink-3"
+                                    />
+                                    <span
+                                      className="min-w-0 flex-1 truncate text-left"
+                                      data-testid="tw-done-direction-label"
+                                    >
+                                      {selectedDoneDirectionLabel}
+                                    </span>
+                                    {selectedDoneDirectionCount !== null && (
+                                      <span
+                                        className="shrink-0 text-submeta text-ink-3 tabular-nums"
+                                        data-testid="tw-done-direction-count"
                                       >
-                                        <span className="truncate">{bucket.label}</span>
-                                        <span className="tabular-nums">{` · ${bucket.count}`}</span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-
-                              {shownDoneTasks.length > 0 && (
-                                <div className="flex flex-col gap-0.5" role="list">
-                                  {shownDoneTasks.map((task) =>
-                                    renderTaskRow(task, { hideDirectionTag: Boolean(activeDoneBucket) }),
+                                        {`· ${selectedDoneDirectionCount}`}
+                                      </span>
+                                    )}
+                                    <Icon
+                                      name="chevron"
+                                      size={11}
+                                      stroke={2.2}
+                                      className="shrink-0 opacity-60"
+                                    />
+                                  </button>
+                                  {doneDirectionMenu.anchor && (
+                                    <Menu
+                                      anchor={doneDirectionMenu.anchor}
+                                      onClose={doneDirectionMenu.close}
+                                      align="left"
+                                      width={Math.max(264, doneDirectionMenu.anchor.offsetWidth || 264)}
+                                      items={doneDirectionMenuItems}
+                                    />
                                   )}
                                 </div>
                               )}
 
-                              {foldedDoneRemainder > 0 && (
-                                <p
-                                  data-testid="tw-done-folded-note"
-                                  className="px-2 py-1 text-submeta text-ink-3"
-                                >
-                                  {t("task-workspace.done_folded_subtasks_note", { count: foldedDoneRemainder })}
-                                </p>
-                              )}
+                              {renderHistoryFeed({
+                                status: "done",
+                                feed: doneFeed,
+                                items: doneDisplayItems,
+                                hideDirection: Boolean(doneDirectionFilter),
+                              })}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </div>
                       )}
 
-                      {totalCancelledCount > 0 && (
+                      {showCancelledFold && (
                         <div className="tw-history-fold">
-                          <button
-                            type="button"
-                            data-testid="tw-cancelled-fold"
-                            aria-expanded={cancelledOpen}
-                            onClick={() => setCancelledOpen((v) => !v)}
+                          <DisclosureHeader
+                            testId="tw-cancelled-fold"
+                            open={cancelledOpen}
+                            onToggle={() => setCancelledOpen((v) => !v)}
                             className="tw-history-toggle"
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
-                              <span className="truncate">
-                                {t("task-workspace.cancelled_fold_label", { count: totalCancelledCount })}
-                              </span>
+                            <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <span className="truncate">
+                              {t("task-workspace.cancelled_fold_label", { count: totalCancelledCount })}
                             </span>
-                            <Icon
-                              name="chevron"
-                              size={11}
-                              stroke={2.2}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: cancelledOpen ? "rotate(180deg)" : "none" }}
-                            />
-                          </button>
+                          </DisclosureHeader>
 
-                          {cancelledOpen && (
-                            <div className="flex flex-col gap-0.5 pt-1" role="list" data-testid="tw-cancelled-fold-list">
-                              {filteredCancelledTasks.map((task) => renderTaskRow(task))}
+                          <DisclosureBody open={cancelledOpen} lazy>
+                            <div className="tw-history-panel" data-testid="tw-cancelled-fold-list">
+                              {renderHistoryFeed({
+                                status: "cancelled",
+                                feed: cancelledFeed,
+                                items: cancelledDisplayItems,
+                                hideDirection: false,
+                              })}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </div>
                       )}
                     </div>
@@ -1705,7 +2224,23 @@ export function TaskWorkspaceBoard({
                 </div>
               )}
             </div>
+            </div>
           </section>
+        )}
+
+        {showDesktopSplitter && (
+          <TreePaneSplitter
+            value={splitPane.width}
+            min={splitPane.min}
+            max={splitPane.max}
+            onResize={splitPane.setWidth}
+            onCommit={splitPane.commitWidth}
+            onReset={splitPane.resetWidth}
+            label={t("task-workspace.resize_label")}
+            title={t("task-workspace.resize_title")}
+            controls={splitPaneId}
+            className="tasks-split-splitter"
+          />
         )}
 
         {showRightPane && rightPaneElement}

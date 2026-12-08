@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -341,8 +344,9 @@ func newAttentionFlow(t *testing.T, delegate bool) *attentionFlow {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go s.liveLoop(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); s.liveLoop(ctx) }()
+	t.Cleanup(func() { cancel(); <-done }) // the loop ends with the test: a bubble may leave none running
 	return af
 }
 
@@ -391,41 +395,38 @@ func (af *attentionFlow) notifiedBy(t *testing.T, from int) {
 // start but notifies it only once it is the user's, as the phone is pushed only then. Before announce decided (the
 // database write is slow) and while the assistant decides, it does not notify.
 func TestLinkAttentionNotifiesOnlyOnceTheQuestionIsTheUsers(t *testing.T) {
-	af := newAttentionFlow(t, true)
-	af.raise(t, delegateQuestion("q1"))
-	if it := af.now(t, "q1"); it.Notify {
-		t.Fatalf("notifies before announce decided on it: %+v", it)
-	}
-	close(af.gate) // the write goes through: announce hands the question to the assistant
-	waitUntil(t, func() bool { ix, ok := af.s.pendingIx("q1"); return ok && ix.Delegating })
-	if it := af.now(t, "q1"); it.Notify {
-		t.Fatalf("notifies while the assistant decides: %+v", it)
-	}
-	from := len(af.d.handedAttention())
-	af.decided <- DelegateResult{} // the assistant leaves it to the user: tell pushes it
-	af.notifiedBy(t, from)
+	synctest.Test(t, func(t *testing.T) { // liveLoop's coalescing passes on the bubble's clock
+		af := newAttentionFlow(t, true)
+		af.raise(t, delegateQuestion("q1"))
+		if it := af.now(t, "q1"); it.Notify {
+			t.Fatalf("notifies before announce decided on it: %+v", it)
+		}
+		close(af.gate) // the write goes through: announce hands the question to the assistant
+		waitUntil(t, func() bool { ix, ok := af.s.pendingIx("q1"); return ok && ix.Delegating })
+		if it := af.now(t, "q1"); it.Notify {
+			t.Fatalf("notifies while the assistant decides: %+v", it)
+		}
+		from := len(af.d.handedAttention())
+		af.decided <- DelegateResult{} // the assistant leaves it to the user: tell pushes it
+		af.notifiedBy(t, from)
+	})
 }
 
 // A permission card is not the assistant's to decide: it notifies as soon as announce tells the apps of it (and the
 // phone is pushed), not while it is still being recorded.
 func TestLinkAttentionNotifiesACardOnceAnnounced(t *testing.T) {
-	af := newAttentionFlow(t, false)
-	ix := proto.Interaction{ID: "p1", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", Summary: "npm test",
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-	af.raise(t, ix)
-	if it := af.now(t, "p1"); it.Notify {
-		t.Fatalf("notifies before announce decided on it: %+v", it)
-	}
-	from := len(af.d.handedAttention())
-	close(af.gate)
-	af.notifiedBy(t, from)
-}
-
-// startAttention runs s's liveLoop until the test ends: its devices keep every summary it hands over.
-func startAttention(t *testing.T, s *Service) {
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go s.liveLoop(ctx)
+	synctest.Test(t, func(t *testing.T) { // liveLoop's coalescing passes on the bubble's clock
+		af := newAttentionFlow(t, false)
+		ix := proto.Interaction{ID: "p1", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", Summary: "npm test",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
+		af.raise(t, ix)
+		if it := af.now(t, "p1"); it.Notify {
+			t.Fatalf("notifies before announce decided on it: %+v", it)
+		}
+		from := len(af.d.handedAttention())
+		close(af.gate)
+		af.notifiedBy(t, from)
+	})
 }
 
 // lookAt has s's liveLoop look twice and returns how the second summary handed to d lists session sid (false: not
@@ -451,6 +452,15 @@ func lookAt(t *testing.T, s *Service, d *fleetDevs, sid string) (link.AttentionI
 		}
 	}
 	return link.AttentionItem{}, false
+}
+
+// startAttentionIn is startAttention in a synctest bubble, where liveLoop's 100 ms settle and the windows a test waits
+// out pass on the bubble's clock. That clock stops when the test returns: the cleanup waits for liveLoop to end.
+func startAttentionIn(t *testing.T, s *Service) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.liveLoop(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
 }
 
 // notifiedSoFar: some summary handed to d so far notified session sid.
@@ -479,53 +489,57 @@ func pushCount(f *fakeHub) int {
 // A screen card that never rang (its dialog not drawn yet), detached and back inside its window: back, it is still
 // not the user's, so no summary notifies it until it rings at the window's end, once, as the phone is pushed.
 func TestLinkAttentionScreenCardBackBeforeItRang(t *testing.T) {
-	ft, _ := noDialogPlaceholder(t, "  ✢ Percolating…\n", 20*time.Millisecond, 1500*time.Millisecond)
-	s := ft.s
-	startAttention(t, s)
-	if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.Notify {
-		t.Fatalf("the placeholder %+v (listed %v)", it, ok)
-	}
-	s.NodeDetached("mac")
-	if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
-		t.Fatalf("the placeholder did not come back: %v", back)
-	}
-	if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "scr_mac_s1" || it.Notify {
-		t.Fatalf("back before it rang %+v (listed %v)", it, ok)
-	}
-	if n := pushCount(ft.f); n != 0 || notifiedSoFar(ft.d, "s1") {
-		t.Fatalf("before the window's end: %d pushes, notified %v", n, notifiedSoFar(ft.d, "s1"))
-	}
-	if pushes := ft.pushesOf(assistantwire.NotifyInput, 1, 3*time.Second); len(pushes) != 1 {
-		t.Fatalf("the back placeholder never rang: %d pushes", len(pushes))
-	}
-	waitUntil(t, func() bool { it, ok := lookAt(t, s, ft.d, "s1"); return ok && it.Notify })
-	if n := len(ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)); n != 1 {
-		t.Fatalf("pushed %d times", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, _ := noDialogPlaceholder(t, "  ✢ Percolating…\n", 20*time.Millisecond, 1500*time.Millisecond)
+		s := ft.s
+		startAttentionIn(t, s)
+		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.Notify {
+			t.Fatalf("the placeholder %+v (listed %v)", it, ok)
+		}
+		s.NodeDetached("mac")
+		if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
+			t.Fatalf("the placeholder did not come back: %v", back)
+		}
+		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "scr_mac_s1" || it.Notify {
+			t.Fatalf("back before it rang %+v (listed %v)", it, ok)
+		}
+		if n := pushCount(ft.f); n != 0 || notifiedSoFar(ft.d, "s1") {
+			t.Fatalf("before the window's end: %d pushes, notified %v", n, notifiedSoFar(ft.d, "s1"))
+		}
+		if pushes := ft.pushesOf(assistantwire.NotifyInput, 1, 3*time.Second); len(pushes) != 1 {
+			t.Fatalf("the back placeholder never rang: %d pushes", len(pushes))
+		}
+		waitUntil(t, func() bool { it, ok := lookAt(t, s, ft.d, "s1"); return ok && it.Notify })
+		if n := len(ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)); n != 1 {
+			t.Fatalf("pushed %d times", n)
+		}
+	})
 }
 
 // A screen card that rang, detached and back: its predecessor's ring is carried, so it stays the user's and notifies
 // on, with no second push.
 func TestLinkAttentionScreenCardBackAfterItRang(t *testing.T) {
-	ft, _ := noDialogPlaceholder(t, "  ✢ Percolating…\n", 20*time.Millisecond, 300*time.Millisecond)
-	s := ft.s
-	if pushes := ft.pushesOf(assistantwire.NotifyInput, 1, 2*time.Second); len(pushes) != 1 {
-		t.Fatalf("the placeholder did not ring at its window's end: %d pushes", len(pushes))
-	}
-	startAttention(t, s)
-	if it, ok := lookAt(t, s, ft.d, "s1"); !ok || !it.Notify {
-		t.Fatalf("rang, not notified %+v (listed %v)", it, ok)
-	}
-	s.NodeDetached("mac")
-	if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
-		t.Fatalf("the placeholder did not come back: %v", back)
-	}
-	if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "scr_mac_s1" || !it.Notify {
-		t.Fatalf("back after it rang %+v (listed %v)", it, ok)
-	}
-	if n := len(ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)); n != 1 {
-		t.Fatalf("pushed %d times", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, _ := noDialogPlaceholder(t, "  ✢ Percolating…\n", 20*time.Millisecond, 300*time.Millisecond)
+		s := ft.s
+		if pushes := ft.pushesOf(assistantwire.NotifyInput, 1, 2*time.Second); len(pushes) != 1 {
+			t.Fatalf("the placeholder did not ring at its window's end: %d pushes", len(pushes))
+		}
+		startAttentionIn(t, s)
+		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || !it.Notify {
+			t.Fatalf("rang, not notified %+v (listed %v)", it, ok)
+		}
+		s.NodeDetached("mac")
+		if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
+			t.Fatalf("the placeholder did not come back: %v", back)
+		}
+		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "scr_mac_s1" || !it.Notify {
+			t.Fatalf("back after it rang %+v (listed %v)", it, ok)
+		}
+		if n := len(ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)); n != 1 {
+			t.Fatalf("pushed %d times", n)
+		}
+	})
 }
 
 // A Codex card listed again by a reconnected node: nothing says it rang before (codexAnnounced is noted before it is
@@ -533,19 +547,21 @@ func TestLinkAttentionScreenCardBackAfterItRang(t *testing.T) {
 // hands it to the user, as the phone is pushed then.
 func TestLinkAttentionCodexCardListedAgain(t *testing.T) {
 	codexQ := proto.Interaction{ID: "cxq_1", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex",
-		Questions: []proto.Question{{Question: "用哪个分支？"}}, ExpiresAt: time.Now().Add(time.Hour)}
-	t.Run("pushed before", func(t *testing.T) {
+		Questions: []proto.Question{{Question: "用哪个分支？"}}}
+	runBubble(t, "pushed before", func(t *testing.T) {
+		q := codexQ // a copy: its expiry is on the subtest's synctest clock
+		q.ExpiresAt = time.Now().Add(time.Hour)
 		ft, _ := newCardFleet(t, false)
 		s := ft.s
 		ft.d.setSessions("mac", []proto.Session{{SessionID: "s1", Agent: "codex", Status: proto.StatusBlocked}})
-		startAttention(t, s)
-		listCodex(s, codexQ)
+		startAttentionIn(t, s)
+		listCodex(s, q)
 		if n := len(ft.pushesOf(assistantwire.NotifyInput, 1, time.Second)); n != 1 {
 			t.Fatalf("%d pushes", n)
 		}
 		waitUntil(t, func() bool { it, ok := lookAt(t, s, ft.d, "s1"); return ok && it.Notify })
 		s.NodeDetached("mac")
-		listCodex(s, codexQ)
+		listCodex(s, q)
 		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "cxq_1" || it.Notify {
 			t.Fatalf("listed again %+v (listed %v)", it, ok)
 		}
@@ -553,7 +569,9 @@ func TestLinkAttentionCodexCardListedAgain(t *testing.T) {
 			t.Fatalf("pushed %d times", n)
 		}
 	})
-	t.Run("before the assistant", func(t *testing.T) {
+	runBubble(t, "before the assistant", func(t *testing.T) {
+		q := codexQ // a copy: its expiry is on the subtest's synctest clock
+		q.ExpiresAt = time.Now().Add(time.Hour)
 		ft, _ := newCardFleet(t, false)
 		s := ft.s
 		on := true
@@ -568,11 +586,11 @@ func TestLinkAttentionCodexCardListedAgain(t *testing.T) {
 			}
 		}
 		ft.d.setSessions("mac", []proto.Session{{SessionID: "s1", Agent: "codex", Status: proto.StatusBlocked}})
-		startAttention(t, s)
-		listCodex(s, codexQ)
+		startAttentionIn(t, s)
+		listCodex(s, q)
 		waitUntil(t, func() bool { ix, ok := s.pendingIx("cxq_1"); return ok && ix.Delegating })
 		s.NodeDetached("mac")
-		listCodex(s, codexQ)
+		listCodex(s, q)
 		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "cxq_1" || it.Notify {
 			t.Fatalf("listed again while the assistant decides %+v (listed %v)", it, ok)
 		}
@@ -702,46 +720,48 @@ func TestLinkAttentionCountsByTheRow(t *testing.T) {
 // that a ring went out for its session. No summary notifies it, and the phone is not pushed again, until the dialog is
 // drawn and the card that rang comes back.
 func TestLinkAttentionHalfDrawnCardBackTwice(t *testing.T) {
-	ft, n := newCardFleet(t, false)
-	s := ft.s
-	shortScreenUpgrade(s)
-	startAttention(t, s)
-	n.setScreen(pickModel)
-	blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
-	got, _ := waitCards(s, 1, 2*time.Second)
-	if len(got) != 1 || len(ft.pushesOf(assistantwire.NotifyInput, 1, time.Second)) != 1 {
-		t.Fatalf("the dialog's card: %v", got)
-	}
-	var dialog string
-	for id := range got {
-		dialog = id
-	}
-	n.setScreen("  ✢ Percolating…\n")
-	from := len(ft.d.handedAttention())
-	for range 2 {
-		s.NodeDetached("mac")
-		if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
-			t.Fatalf("the half-drawn card did not come back: %v", back)
+	synctest.Test(t, func(t *testing.T) {
+		ft, n := newCardFleet(t, false)
+		s := ft.s
+		shortScreenUpgrade(s)
+		startAttentionIn(t, s)
+		n.setScreen(pickModel)
+		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
+		got, _ := waitCards(s, 1, 2*time.Second)
+		if len(got) != 1 || len(ft.pushesOf(assistantwire.NotifyInput, 1, time.Second)) != 1 {
+			t.Fatalf("the dialog's card: %v", got)
 		}
-		if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "scr_mac_s1" || it.Notify {
-			t.Fatalf("the half-drawn card back %+v (listed %v)", it, ok)
+		var dialog string
+		for id := range got {
+			dialog = id
 		}
-	}
-	for i, a := range ft.d.handedAttention()[from:] {
-		for _, it := range a.Items {
-			if it.Notify {
-				t.Fatalf("summary %d notified the half-drawn card: %+v", i, it)
+		n.setScreen("  ✢ Percolating…\n")
+		from := len(ft.d.handedAttention())
+		for range 2 {
+			s.NodeDetached("mac")
+			if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
+				t.Fatalf("the half-drawn card did not come back: %v", back)
+			}
+			if it, ok := lookAt(t, s, ft.d, "s1"); !ok || it.InteractionID != "scr_mac_s1" || it.Notify {
+				t.Fatalf("the half-drawn card back %+v (listed %v)", it, ok)
 			}
 		}
-	}
-	if n := pushCount(ft.f); n != 1 {
-		t.Fatalf("pushed %d times", n)
-	}
-	n.setScreen(pickModel) // drawn: the card that rang is back by its own id
-	waitUntil(t, func() bool { it, ok := lookAt(t, s, ft.d, "s1"); return ok && it.InteractionID == dialog && it.Notify })
-	if n := len(ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)); n != 1 {
-		t.Fatalf("pushed %d times", n)
-	}
+		for i, a := range ft.d.handedAttention()[from:] {
+			for _, it := range a.Items {
+				if it.Notify {
+					t.Fatalf("summary %d notified the half-drawn card: %+v", i, it)
+				}
+			}
+		}
+		if n := pushCount(ft.f); n != 1 {
+			t.Fatalf("pushed %d times", n)
+		}
+		n.setScreen(pickModel) // drawn: the card that rang is back by its own id
+		waitUntil(t, func() bool { it, ok := lookAt(t, s, ft.d, "s1"); return ok && it.InteractionID == dialog && it.Notify })
+		if n := len(ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)); n != 1 {
+			t.Fatalf("pushed %d times", n)
+		}
+	})
 }
 
 // A dialog card detached while its record is still being written (it is set to ring, but has not): back by its own id,

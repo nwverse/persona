@@ -4,6 +4,7 @@
 import { useSyncExternalStore } from "react";
 import { formatDate, formatRelative, t as tr } from "../i18n";
 import { api, ApiError, credentialOwner, getToken, subscribeCredentialOwner } from "./api";
+import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { USAGE_ALERT_DEFAULT, usageAlertAt } from "./sidebar-usage";
 
 export interface UsageWindow {
@@ -78,6 +79,11 @@ const roundPct = (p: number) => Math.round(p * 1e6) / 1e6;
 /** Remaining quota share `r = 100 - used`, clamped to [0, 100]. */
 export function remainingPercent(usedPercent: number): number {
   return roundPct(100 - clampPercent(usedPercent));
+}
+
+/** Used quota share clamped to [0, 100], rounded consistently with `remainingPercent`. */
+export function usedPercent(used: number): number {
+  return roundPct(clampPercent(used));
 }
 
 /** Protection reserve `R = 100 - protect_percent` on the remaining-quota scale, or null when unprotected. */
@@ -438,6 +444,96 @@ export function usePinnedUsageAccounts(): readonly string[] {
   return useSyncExternalStore(subscribePinned, getPinnedSnapshot, getPinnedSnapshot);
 }
 
+/** Display scale for subscription usage percentages: remaining headroom (default) or used share. */
+export type UsagePercentScale = "remaining" | "used";
+/** Browser-local storage key for the Remaining / Used display toggle (display-only, shared by sidebar strip and popover). */
+export const USAGE_PERCENT_SCALE_KEY = "persona.usage.percentScale";
+
+export function parseUsagePercentScale(raw: string | null): UsagePercentScale {
+  return raw === "used" ? "used" : "remaining";
+}
+
+let scaleRaw: string | null | undefined;
+let scaleCache: UsagePercentScale = "remaining";
+let scaleVolatile = false;
+const scaleListeners = new Set<() => void>();
+let stopScaleSync: (() => void) | undefined;
+
+function readScaleRaw(): { ok: true; value: string | null } | { ok: false } {
+  try {
+    if (typeof localStorage === "undefined") return { ok: false };
+    return { ok: true, value: localStorage.getItem(USAGE_PERCENT_SCALE_KEY) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function getUsagePercentScale(): UsagePercentScale {
+  if (scaleVolatile) return scaleCache;
+  const res = readScaleRaw();
+  if (!res.ok) return scaleCache;
+  if (res.value === scaleRaw) return scaleCache;
+  scaleRaw = res.value;
+  scaleCache = parseUsagePercentScale(res.value);
+  return scaleCache;
+}
+
+function notifyScale(): void {
+  for (const l of scaleListeners) l();
+}
+
+/** Persist the user's chosen Remaining / Used display scale in this browser (default "remaining" stores nothing). */
+export function setUsagePercentScale(next: UsagePercentScale): UsagePercentScale {
+  const normalized: UsagePercentScale = next === "used" ? "used" : "remaining";
+  const raw = normalized === "remaining" ? null : normalized;
+  let persisted = false;
+  let storageFailed = false;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (raw) localStorage.setItem(USAGE_PERCENT_SCALE_KEY, raw);
+      else localStorage.removeItem(USAGE_PERCENT_SCALE_KEY);
+      persisted = true;
+    }
+  } catch {
+    storageFailed = true;
+  }
+  scaleVolatile = !persisted && (normalized !== "remaining" || storageFailed);
+  scaleRaw = persisted ? raw : undefined;
+  scaleCache = normalized;
+  notifyScale();
+  return scaleCache;
+}
+
+export function resetUsagePercentScale(): UsagePercentScale {
+  return setUsagePercentScale("remaining");
+}
+
+function subscribeScale(listener: () => void) {
+  scaleListeners.add(listener);
+  if (!stopScaleSync && typeof addEventListener === "function") {
+    const onStorage = (e: StorageEvent) => {
+      if ((e.key === null || e.key === USAGE_PERCENT_SCALE_KEY) && !scaleVolatile) {
+        const res = readScaleRaw();
+        if (res.ok && res.value !== scaleRaw) notifyScale();
+      }
+    };
+    addEventListener("storage", onStorage);
+    stopScaleSync = () => removeEventListener("storage", onStorage);
+  }
+  return () => {
+    scaleListeners.delete(listener);
+    if (scaleListeners.size === 0) {
+      stopScaleSync?.();
+      stopScaleSync = undefined;
+    }
+  };
+}
+
+/** Browser-local Remaining / Used display scale shared by UsageBars, UsagePopover, and UsagePanel. */
+export function useUsagePercentScale(): UsagePercentScale {
+  return useSyncExternalStore(subscribeScale, getUsagePercentScale, getUsagePercentScale);
+}
+
 /** Whether an account can be pinned to the collapsed sidebar strip (has usage windows or a prepaid balance). */
 export function isPinnableUsageAccount(a: UsageAccount): boolean {
   return isBalanceAccount(a) || a.windows.length > 0;
@@ -611,6 +707,7 @@ function pollUsage() {
   let activeOwner = credentialOwner();
   // The tab coming back to the front can overlap the poll or a refresh. Only the newest reply counts.
   const load = () => {
+    if (dead || !isFirstScreenGateOpen()) return;
     const prev = activeOwner;
     const owner = credentialOwner();
     if (owner !== prev || document.visibilityState !== "visible" || refreshing?.owner === owner) return;
@@ -637,7 +734,8 @@ function pollUsage() {
     if (getToken()) load();
   };
   const stopCred = subscribeCredentialOwner(onCred);
-  load();
+  if (isFirstScreenGateOpen()) load();
+  else void afterFirstMessages().then(load);
   const timer = setInterval(load, POLL_MS);
   document.addEventListener("visibilitychange", load);
   return () => {
@@ -666,9 +764,12 @@ function subscribeUsage(listener: () => void) {
   };
 }
 
+const unsubscribed = () => () => {};
+const readEmptyAccounts = () => emptyAccounts;
+
 /** The sidebar and Agent status lines share one poll, including while switching chats. */
-export function useUsageWindows(): UsageAccount[] {
-  return useSyncExternalStore(subscribeUsage, () => usageAccounts, () => emptyAccounts);
+export function useUsageWindows(enabled = true): UsageAccount[] {
+  return useSyncExternalStore(enabled ? subscribeUsage : unsubscribed, enabled ? () => usageAccounts : readEmptyAccounts, readEmptyAccounts);
 }
 
 /** The canonical providers the owner hid from the usage bars, so the strip leaves them out everywhere (#13179). */

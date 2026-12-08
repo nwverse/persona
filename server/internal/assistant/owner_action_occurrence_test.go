@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -337,6 +339,7 @@ func TestOwnerActionAmbiguousCommitErrorReconcilesGrant(t *testing.T) {
 
 func TestOwnerActionReconciliationContinuesPastInitialRetryBudget(t *testing.T) {
 	s, _, st, book := ownerReplyTestService(t)
+	s.fleet.proposalRetry = 20 * time.Millisecond // a tenth of the wait between tries: they still run past the expiry below
 	batch := createOwnerTestBatch(t, book, `{"body":"recovery after retry budget"}`)
 	ix := ownerReplyBatchIX(batch)
 	ix.NoExpiry = false

@@ -9,10 +9,10 @@ import {
   allowRequest, blockRequest, groupAccess, GroupAccess, GroupAccessMode, GroupAccessPolicy, GroupRequest, hasMember, hourlyChoices, isGroupAccessConflict,
   modeDetail, updateGroupAccess, usableTools, withMember, withMode, withoutMember, withTool,
 } from "../../../lib/feishu-group-access";
-import { Button, IconButton, Menu, toast, useMenu } from "../../../ui/atoms";
-import { Group, Row, SettingsHint, settingsInputClass, Switch } from "../SettingsParts";
+import { Button, cx, IconButton, Menu, toast, useMenu } from "../../../ui/atoms";
+import { Group, Row, SettingsHint, settingsFieldClass, settingsInputClass, Switch } from "../SettingsParts";
 import { DisclosureRow } from "./primitives";
-import { IntegrationReadProblem } from "./projectedDetail";
+import { IntegrationReadProblem } from "./detailModel";
 
 type ErrorScope = "main" | "groups" | "people" | "requests" | "tools" | "blocked";
 type Save = (change: (p: GroupAccessPolicy) => GroupAccessPolicy, scope?: ErrorScope) => Promise<boolean>;
@@ -131,7 +131,7 @@ export function FeishuGroupAccess({ status, saving, client }: { status: FeishuBo
         <Row label={t("settings-feishubot.group_access_per_hour")} hint={t("settings-feishubot.group_access_per_hour_hint")} wrapHint stackOnNarrow>
           <select
             aria-label={t("settings-feishubot.group_access_per_hour")}
-            className={`${settingsInputClass} w-auto`}
+            className={cx(settingsFieldClass, "w-auto max-sm:w-full")}
             disabled={off}
             value={policy.per_chat_hourly}
             onChange={(e) => void save((p) => ({ ...p, per_chat_hourly: Number(e.target.value) }), "main")}

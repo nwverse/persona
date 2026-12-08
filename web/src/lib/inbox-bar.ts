@@ -4,9 +4,9 @@
 import { isDone, type InboxItem, type InboxSections, type SectionKey } from "./inbox";
 import { statusOf } from "./inbox-events";
 
-/** A choice in the bar: one section, or All (every section stacked, as the page was). Collapsed has none of its own. */
-export type BarChoice = "action" | "working" | "fyi" | "done" | "all";
-export const BAR_CHOICES: readonly BarChoice[] = ["action", "working", "fyi", "done", "all"];
+/** A choice in the bar: one section (Collapsed included, "noise"), or All (every section stacked, as the page was). */
+export type BarChoice = "action" | "working" | "fyi" | "noise" | "done" | "all";
+export const BAR_CHOICES: readonly BarChoice[] = ["action", "working", "fyi", "noise", "done", "all"];
 
 /** A section the list can draw: the open ones (Collapsed included) and Done, in the list's order. */
 export type BarSection = SectionKey | "done";
@@ -70,11 +70,12 @@ export function inboxBar({ rows, chosen, chips, search, doneDays, scoped = false
     noise: rows.noise > 0,
     done: rows.done > 0 || (!chips && !search && (doneDays ?? 0) > 0),
   };
-  // Needs you and All always; the others while they have a row, or while chosen (so a choice emptied can be left)
+  // Needs you and All always; the others while they have a row, or while chosen (so a choice emptied can be left).
+  // The open sections carry their counts, Needs you's in its tone; Done and All none.
   const bar = BAR_CHOICES.filter((id) => id === "action" || id === "all" || has[id] || id === chosen).map((id): BarEntry => ({
     id,
-    count: id === "action" || id === "working" || id === "fyi" ? rows[id] : null,
-    tone: id === "action" ? "needs" : id === "working" || id === "fyi" ? "neutral" : null,
+    count: id === "done" || id === "all" ? null : rows[id],
+    tone: id === "action" ? "needs" : id === "done" || id === "all" ? null : "neutral",
   }));
   const shown = chosen === "all" ? ORDER.filter((k) => has[k]) : has[chosen] ? [chosen] : [];
   const open = has.action || has.working || has.fyi || has.noise;
@@ -88,12 +89,9 @@ export function inboxBar({ rows, chosen, chips, search, doneDays, scoped = false
   return { bar, shown, empty };
 }
 
-/** Where an item opened from outside the list lands: its section, Done for a done one, and All with Collapsed open
- *  for a collapsed one (Collapsed has no choice of its own). */
-export function barLanding(it: InboxItem): { choice: BarChoice; openCollapsed: boolean } {
-  if (isDone(it)) return { choice: "done", openCollapsed: false };
-  const section = statusOf(it);
-  return section === "noise" ? { choice: "all", openCollapsed: true } : { choice: section, openCollapsed: false };
+/** Where an item opened from outside the list lands: its section's choice (Collapsed's too), Done for a done one. */
+export function barLanding(it: InboxItem): { choice: BarChoice } {
+  return { choice: barSectionOf(it) };
 }
 
 /** The section an item is drawn in. */

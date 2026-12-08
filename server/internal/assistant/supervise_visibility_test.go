@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -33,7 +35,7 @@ This message does not replace or complete your assigned task. Answer it separate
 </persona-context>
 <persona-side-conversation />
 Can you explain a different change?`
-	if len(messages) != 1 || messages[0] != want {
+	if len(messages) != 1 || messages[0] != want || sentSources(f)[0] != "side_conversation conv-other" {
 		t.Fatalf("side instruction = %q, want %q", messages, want)
 	}
 	if _, err := s.runTool(ctx, "server", "conv1", "agent_send", args); err != nil {
@@ -225,7 +227,7 @@ func TestSupervisionReservationRollbackAndFailure(t *testing.T) {
 	if err != nil || len(out) != 1 {
 		t.Fatalf("failed delivery poisoned retry: %v, %v", out, err)
 	}
-	st.failKey(superviseDedupKey, errors.New("synthetic read failure"))
+	st.FailKey(superviseDedupKey, errors.New("synthetic read failure"))
 	_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Minute))
 	if err == nil || len(kept) != 1 {
 		t.Fatal("read failure was treated as an empty successful history")
@@ -246,6 +248,9 @@ func TestSupervisionRegisteredBeforeDispatch(t *testing.T) {
 	if !s.supervising("conv1") {
 		t.Fatal("dispatch released its own supervision hold")
 	}
+	// End the first supervision turn before testing a standalone failed dispatch on conv1
+	// (an overlapping failed dispatch intentionally leaves an earlier still-active lease intact).
+	s.endSupervisionTurn(ctx, "conv1", time.Now(), false)
 	f.onAssistantSend = nil
 	f.failAssistant = errors.New("synthetic dispatch failure")
 	if err := s.deliverRelay(ctx, "server", "conv1", relayMsg{Tool: superviseTool}); err == nil {
@@ -318,7 +323,7 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			s, _, todo := newSupervisedService(t)
+			s, f, todo := newSupervisedService(t)
 			planID := "plan_" + todo.ID
 			s.todos.mu.Lock()
 			cur := s.todos.todos[todo.ID]
@@ -373,7 +378,8 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 					}
 				}
 			}
-			s.holdPushes(ctx, "conv1")
+			startHeldSupervision(t, s, f, "server", "conv1")
+			s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 			args := map[string]any{"verdict": tc.verdict, "user_check": tc.userCheck}
 			if tc.verdict == reviewNeedsUser {
 				args["reason"] = "Choose whether the internal result should be published"

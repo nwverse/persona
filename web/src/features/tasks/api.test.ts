@@ -2,20 +2,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../lib/api";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
+import type { ManagerList } from "../../lib/managers";
 import {
   acceptTask,
   addTaskGate,
   addTaskLink,
   answerTaskAsk,
+  bindInboxEntityToTask,
   applyTaskWrittenToCache,
   clearTaskCache,
   clearTaskExternalRun,
+  confirmInboxItemTaskLink,
   createTask,
+  createTaskFromInbox,
   deleteTask,
   dismissTaskDecision,
   doneCheckTask,
   editTask,
   filterTaskSummaries,
+  tasksSearchOnHub,
   getCachedTaskCounts,
   getCachedTaskDetail,
   getCachedTaskList,
@@ -24,11 +29,13 @@ import {
   isTaskManagerOfflineError,
   isTaskNotFoundError,
   isTasksContractsUnavailableError,
+  linkInboxItemsToTask,
   listTasks,
   markTaskSeen,
   putTaskExternalRun,
   readTaskDetail,
   readTaskTimeline,
+  rebindInboxItemTaskLink,
   recordTaskDecision,
   removeTaskGate,
   removeTaskLink,
@@ -39,6 +46,7 @@ import {
   setCachedTaskList,
   setTaskQuiet,
   shouldContinueTaskPaging,
+  supportsTasksInbox,
   TASK_REVISION_HEADER,
   taskCompositeKey,
   taskExternalRunID,
@@ -48,7 +56,9 @@ import {
   taskListApiFilter,
   taskManagerID,
   unbindTaskAgent,
+  undoTaskInboxFiling,
   undoDismissTaskDecision,
+  unlinkInboxItemFromTask,
   unmarkTaskSeen,
   type TaskDetailsResponse,
   type TaskSummary,
@@ -170,6 +180,61 @@ describe("Core Task Kernel API client & capability negotiation", () => {
     expect(isTasksContractsUnavailableError(new ApiError(409, "off", { code: "tasks_contracts_unavailable" }))).toBe(true);
   });
 
+  it("offers Inbox commands only when the addressed assistant advertises them", () => {
+    const roster = { default: "current", managers: [
+      { id: "current", name: "Current", online: true, tasks_inbox_v1: true },
+      { id: "older", name: "Older", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+      { id: "away", name: "Away", online: false, tasks_inbox_v1: true },
+    ] };
+    expect(supportsTasksInbox({ roster })).toBe(true);
+    expect(supportsTasksInbox({ roster, targetManager: "older", features: ["tasks_inbox_v1"] })).toBe(false);
+    expect(supportsTasksInbox({ roster, targetManager: "away" })).toBe(false);
+    expect(supportsTasksInbox({ features: ["tasks_inbox_v1"] })).toBe(true);
+    expect(supportsTasksInbox({ assistant: { tasks_kernel: true } })).toBe(false);
+  });
+
+  it("sends the five Inbox commands with the owner's header and round-trips filing undo", async () => {
+    const manager = "work";
+    const task = "todo/a";
+    const item = { id: "mail:thread/42", version: "inbox-version" };
+    const undo = { items: [{ ...item, archive_id: "archive-token" }] };
+    const ref = { provider: "github", item: { kind: "issue", id: "org/repo#42" } };
+    const link = { items: [item], mark_done: true, forward_once: true };
+    const create = { items: [item], direction_id: "direction", part_of: "parent", bind_entity: ref };
+    const binding = { external_ref: ref, policy: { delivery_route: "supervisor_first" as const } };
+    const rebind = { to_task_id: "todo/b" };
+    const calls: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input, location.origin).pathname;
+      calls.push([init?.method, path, new Headers(init?.headers).get(MANAGER_HEADER), init?.body && JSON.parse(String(init.body))]);
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      if (path.endsWith("/confirm")) return jsonRes({ link: { id: "link_confirmed", kind: "inbox_item", external_ref: `inbox:${item.id}`, role: "context", created_at: "", updated_at: "" } });
+      if (path.endsWith("/rebind")) return jsonRes({ link: { id: "link_rebound", kind: "inbox_item", external_ref: `inbox:${item.id}`, role: "context", created_at: "", updated_at: "" } });
+      if (path.endsWith("/undo")) return jsonRes({ changed: [item.id] });
+      if (path.endsWith("/from-inbox")) return jsonRes({ task: { id: "new-task" }, links: [] }, 201);
+      if (path.endsWith("/inbox-entity-binding")) return jsonRes({ binding: { id: "binding" }, link: { id: "link" } }, 201);
+      return jsonRes({ links: [{ id: "link" }], forward_scheduled: [item.id], changed: [item.id], undo });
+    }));
+
+    const result = await linkInboxItemsToTask(task, link, manager);
+    expect(result).toMatchObject({ forward_scheduled: [item.id], undo });
+    await expect(undoTaskInboxFiling(task, result.undo!, manager)).resolves.toEqual({ changed: [item.id] });
+    await unlinkInboxItemFromTask(task, item.id, manager);
+    await expect(confirmInboxItemTaskLink(task, item.id, manager)).resolves.toMatchObject({ link: { id: "link_confirmed" } });
+    await expect(rebindInboxItemTaskLink(task, item.id, rebind, manager)).resolves.toMatchObject({ link: { id: "link_rebound" } });
+    await expect(createTaskFromInbox(create, manager)).resolves.toMatchObject({ task: { id: "new-task" } });
+    await expect(bindInboxEntityToTask(task, binding, manager)).resolves.toMatchObject({ binding: { id: "binding" } });
+    expect(calls).toEqual([
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items", manager, link],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items/undo", manager, undo],
+      ["DELETE", "/api/v1/tasks/todo%2Fa/inbox-items/mail%3Athread%2F42", manager, undefined],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items/mail%3Athread%2F42/confirm", manager, undefined],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items/mail%3Athread%2F42/rebind", manager, rebind],
+      ["POST", "/api/v1/tasks/from-inbox", manager, create],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-entity-binding", manager, binding],
+    ]);
+  });
+
   it("cold-reads detail & timeline by (manager, id) and executes Core write endpoints with exact paths and headers", async () => {
     const seen: { method: string; url: string; manager: string | null; opId: string | null; body: unknown }[] = [];
     vi.stubGlobal(
@@ -253,6 +318,25 @@ describe("Core Task Kernel API client & capability negotiation", () => {
     expect(seen.some((s) => s.method === "DELETE" && s.url.endsWith("/api/v1/tasks/todo_42/agents/mac-1/sess-1"))).toBe(true);
   });
 
+  it("sends a bare UUID as the default op id, which is all the hub's receipts accept", async () => {
+    const opIds: (string | null)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: string, init?: RequestInit) => {
+        opIds.push(new Headers(init?.headers).get("X-Persona-Op-Id"));
+        return Promise.resolve(jsonRes({ ok: true, task: { id: "todo_42", manager: "mgr-b", title: "New item", notes: "", created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", quiet: false } }));
+      }),
+    );
+
+    await createTask({ title: "New item" }, "mgr-b");
+    await createTask({ title: "New item" }, "mgr-b");
+    await answerTaskAsk("todo_42", "todo:decision@2026-12-01T01:00:00Z", { text: "Go ahead" }, "mgr-b");
+
+    expect(opIds).toHaveLength(3);
+    for (const id of opIds) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    expect(new Set(opIds).size).toBe(3);
+  });
+
   it("keeps cache entries isolated by (manager, id), filters flat summaries, and validates task image paths", () => {
     expect(taskCompositeKey("m1", "same")).not.toBe(taskCompositeKey("m2", "same"));
     const makeDetail = (manager: string, title: string): TaskDetailsResponse => ({
@@ -302,6 +386,8 @@ describe("Core Task Kernel API client & capability negotiation", () => {
     expect(filterTaskSummaries(rows, "needs_you", "").map((r) => r.id)).toEqual(["2", "4"]);
     expect(filterTaskSummaries(rows, "done", "").map((r) => r.id)).toEqual(["3"]);
     expect(filterTaskSummaries(rows, "active", "beta").map((r) => r.id)).toEqual(["2"]);
+    // The loaded rows are searched by title only (#25604): not by id, manager or wait.
+    expect(filterTaskSummaries(rows, "active", "m1").map((r) => r.id)).toEqual([]);
 
     expect(taskImagePath("t1", "img1", "/api/v1/tasks/t1/images/img1?manager=m1")).toBe("/tasks/t1/images/img1");
     expect(taskImagePath("t1", "img1", "https://evil.example/img1")).toBeNull();
@@ -493,5 +579,24 @@ describe("Core Task Kernel API client & capability negotiation", () => {
         nextCursor: undefined,
       }),
     ).toBe(false);
+  });
+});
+
+describe("tasksSearchOnHub (#25604)", () => {
+  it("follows the roster entries, never the hello alone", () => {
+    expect(tasksSearchOnHub({ roster: null })).toBe(false);
+    const roster = {
+      default: "a",
+      managers: [
+        { id: "a", name: "A", online: true, tasks_search_v1: true },
+        { id: "b", name: "B", online: true },
+        { id: "away", name: "Away", online: false, tasks_search_v1: true },
+      ],
+    } as ManagerList;
+    expect(tasksSearchOnHub({ roster, targetManager: "a" })).toBe(true);
+    expect(tasksSearchOnHub({ roster, targetManager: "b" })).toBe(false);
+    expect(tasksSearchOnHub({ roster, targetManager: "away" })).toBe(false);
+    expect(tasksSearchOnHub({ roster })).toBe(false);
+    expect(tasksSearchOnHub({ roster: { ...roster, managers: [roster.managers[0], roster.managers[2]] } })).toBe(true);
   });
 });

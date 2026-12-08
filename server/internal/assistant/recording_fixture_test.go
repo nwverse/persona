@@ -168,6 +168,20 @@ func (m *meetingFixture) do(method, path, role string, body any, want int) map[s
 	return out
 }
 
+// doInProcess is do for a body the service refuses unread, served in this process: over the test server net/http
+// holds such a connection for its half-second RST-avoidance delay, which the fixture's Close waits out.
+func (m *meetingFixture) doInProcess(method, path, body string, want int) map[string]any {
+	m.t.Helper()
+	w, req := httptest.NewRecorder(), httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Accept-Language", "ja")
+	m.s.ServeHTTP(w, req)
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != want {
+		m.t.Fatalf("%s %s: %d %s, want %d", method, path, w.Code, w.Body, want)
+	}
+	return out
+}
+
 // upload PUTs recording id: a phone meeting started an hour ago, with fields over the defaults.
 func (m *meetingFixture) upload(id string, revision int, fields map[string]any) map[string]any {
 	m.t.Helper()
@@ -261,14 +275,14 @@ func dayLines(base, revision int64) map[string]any {
 // setEvening sets the evening routine's time (enabled or not, it is the recap time's).
 func setEvening(t *testing.T, s *Service, at string, enabled bool) {
 	t.Helper()
-	sc, err := s.lockedSchedule(context.Background())
+	sc, err := s.schedule().LockedSchedule(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sc.mu.Unlock()
-	for i := range sc.tasks {
-		if sc.tasks[i].ID == "evening" {
-			sc.tasks[i].Time, sc.tasks[i].Enabled = at, enabled
+	defer sc.Mu.Unlock()
+	for i := range sc.Tasks {
+		if sc.Tasks[i].ID == "evening" {
+			sc.Tasks[i].Time, sc.Tasks[i].Enabled = at, enabled
 			return
 		}
 	}

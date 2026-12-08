@@ -59,9 +59,23 @@ func (r *Registry) CheckEnable(ctx context.Context, id string, on bool) error {
 		return held.why
 	}
 	if !p.Record.Enabled {
-		return r.canEnable(ctx, p.Record.Source, p.Manifest)
+		_, err := r.prepareEnable(ctx, p)
+		return err
 	}
 	return nil
+}
+
+func (r *Registry) prepareEnable(ctx context.Context, p *Extension) (webBundleSnapshots, error) {
+	r.mu.Lock()
+	rec := snapshotExtension(p).Record
+	r.mu.Unlock()
+	if err := r.canEnable(ctx, rec, p.Manifest); err != nil {
+		return nil, err
+	}
+	if rec.Source == SourceInstalled && p.Dir != "" {
+		return verifyWebPackage(ctx, p.Full, p.Dir, r.platform)
+	}
+	return p.webBundles, nil
 }
 
 // SetEnabled switches a plugin on or off; on only when CanEnable lets it.
@@ -96,14 +110,18 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 	if on && held != nil {
 		return held.why
 	}
+	sealed := p.webBundles
 	if on && !p.Record.Enabled {
-		if err := r.canEnable(ctx, p.Record.Source, p.Manifest); err != nil {
+		if sealed, err = r.prepareEnable(ctx, p); err != nil {
 			return err
 		}
 	}
 	r.mu.Lock()
 	row := p.Record
 	row.Enabled = on
+	if on && !p.Record.Enabled {
+		row.WebBundleLineage = nextWebBundleLineage(p, row.MarketKey, sealed)
+	}
 	if packOff != nil {
 		row.PackOff = slices.Clone(packOff)
 		if len(row.PackOff) == 0 {
@@ -119,6 +137,8 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 	}
 	r.mu.Lock()
 	p.Record.Enabled = on
+	p.Record.WebBundleLineage = row.WebBundleLineage
+	p.webBundles = sealed
 	p.Record.PackOff = row.PackOff
 	p.Record.UpdatedAt = revision
 	if held != nil {
@@ -192,16 +212,22 @@ var ErrSecretNotCleared = i18n.Err("extension-status.secret_not_cleared")
 // SetConfigClearing is SetConfig saying which secrets the change deleted. Entry-list removals and address changes
 // commit their secret deletions with the configuration. BoundSecrets retains its legacy fail-closed cleanup.
 func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.RawMessage, actor string) (cleared []string, err error) {
-	return r.saveConfig(ctx, id, raw, actor, false, nil)
+	return r.saveConfig(ctx, id, raw, actor, false, false, nil)
 }
 
 // SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
 // never matches a saved configuration.
 func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
-	return r.saveConfig(ctx, id, raw, actor, preserveLists, &expected)
+	return r.saveConfig(ctx, id, raw, actor, preserveLists, preserveLists, &expected)
 }
 
-func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected *string) (cleared []string, err error) {
+// SaveConfigPreserving commits a draft like SaveConfig while preserving secret entry lists and plain object lists
+// independently according to the caller's opt-in capabilities.
+func (r *Registry) SaveConfigPreserving(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected string) ([]string, error) {
+	return r.saveConfig(ctx, id, raw, actor, preserveEntryLists, preserveObjectLists, &expected)
+}
+
+func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected *string) (cleared []string, err error) {
 	p, err := r.editableSnapshot(id)
 	if err != nil {
 		return nil, err
@@ -209,7 +235,7 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	if expected != nil && *expected != configRevision(p) {
 		return nil, ErrSettingsMoved
 	}
-	prepared, err := prepareEntryConfig(p, raw, preserveLists)
+	prepared, err := prepareEntryConfig(p, raw, preserveEntryLists, preserveObjectLists)
 	if err != nil {
 		return nil, err
 	}
@@ -577,14 +603,26 @@ func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool
 // Missing are what a plugin needs before it can run: required secrets without a value, a configuration its schema
 // does not take (after an upgrade changed it). Empty: ready.
 func (r *Registry) Missing(ctx context.Context, p *Extension) []string {
+	missing, _ := r.MissingWithReadError(ctx, p)
+	return missing
+}
+
+// MissingWithReadError is Missing together with the first infrastructure error encountered while reading the secrets
+// the readiness answer depends on. A non-nil err means the returned problems are NOT a definitive ready/not-ready
+// answer: the secret store or database failed, whereas a registry-owned "a secret does not open" diagnosis is an
+// i18n.Message and stays a definitive missing answer (the dependency graph records only the former as its read
+// error, the same distinction LeaseReadiness uses). Callers that gate scheduled runs must treat a non-nil err as
+// readiness unknown: a transient store outage must neither pause a healthy job nor drop a durable occurrence's
+// retry (#13402 round blocking finding 2).
+func (r *Registry) MissingWithReadError(ctx context.Context, p *Extension) ([]string, error) {
 	if p == nil {
-		return nil
+		return nil, nil
 	}
 	g := r.dependencyGraph(ctx)
 	if g.nodes[p.Record.ID] == nil {
 		g.nodes[p.Record.ID] = snapshotExtension(p)
 	}
-	return slices.Clone(g.problems(p.Record.ID))
+	return slices.Clone(g.problems(p.Record.ID)), g.err
 }
 
 // ErrSettingsMoved: the settings changed while a change of them was being checked (settings_check); nothing saved.

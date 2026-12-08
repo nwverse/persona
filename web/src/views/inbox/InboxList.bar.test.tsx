@@ -98,21 +98,34 @@ describe("the Inbox's section bar (#9053)", () => {
     expect(bar.getAttribute("aria-label")).toBe("分段");
     // over the list's scroller, so it stays in sight
     expect(bar.closest("[data-inbox-list-scroll]")).toBeNull();
-    // 已折叠 has no choice of its own
-    expect(choices().map((b) => b.dataset.barChoice)).toEqual(["action", "working", "fyi", "done", "all"]);
-    expect(choices().map((b) => b.textContent)).toEqual(["需要你3", "进行中1", "知悉即可2", "已处理", "全部"]);
+    // 已折叠 has a choice of its own while it has a row, before 已处理
+    expect(choices().map((b) => b.dataset.barChoice)).toEqual(["action", "working", "fyi", "noise", "done", "all"]);
+    expect(choices().map((b) => b.textContent)).toEqual(["需要你3", "进行中1", "知悉即可2", "已折叠1", "已处理", "全部"]);
     expect(chosen()).toBe("action");
-    expect(choices().map((b) => b.tabIndex)).toEqual([0, -1, -1, -1, -1]);
-    expect(choices().map((b) => b.getAttribute("aria-label"))).toEqual(["需要你，3", "进行中，1", "知悉即可，2", null, null]);
+    expect(choices().map((b) => b.tabIndex)).toEqual([0, -1, -1, -1, -1, -1]);
+    expect(choices().map((b) => b.getAttribute("aria-label"))).toEqual(["需要你，3", "进行中，1", "知悉即可，2", "已折叠，1", null, null]);
     // the blue of 需要你 (the agent waiting counts), the neutral tone for the rest; the number is in the name, not read twice
     const badge = (id: string) => choice(id).querySelector<HTMLElement>("[data-count-badge]");
-    expect([badge("action")?.dataset.countBadge, badge("working")?.dataset.countBadge, badge("fyi")?.dataset.countBadge]).toEqual(["needs", "neutral", "neutral"]);
+    expect([badge("action")?.dataset.countBadge, badge("working")?.dataset.countBadge, badge("fyi")?.dataset.countBadge, badge("noise")?.dataset.countBadge]).toEqual(["needs", "neutral", "neutral", "neutral"]);
     expect(badge("action")?.getAttribute("aria-hidden")).toBe("true");
     expect(badge("done")).toBeNull();
     // only 需要你 is drawn, its title a heading that doesn't fold
     expect(sections()).toEqual(["action"]);
     expect(host.querySelector('[data-section="action"] h3')?.textContent).toContain("需要你");
     expect(host.querySelector('[data-section="action"] > div > button[aria-expanded]')).toBeNull();
+  });
+
+  it("shows 已折叠 alone and open under its own choice, and folded at the end of 全部 as before", async () => {
+    await show();
+    pick("noise");
+    expect(chosen()).toBe("noise");
+    expect(sections()).toEqual(["noise"]);
+    const noise = host.querySelector('[data-section="noise"]')!;
+    expect(noise.querySelector("h3")?.textContent).toContain("已折叠");
+    expect(noise.querySelector(":scope > div > button[aria-expanded]")).toBeNull(); // a heading that doesn't fold
+    expect([...noise.querySelectorAll("[data-item]")].map((r) => r.getAttribute("data-item"))).toEqual(["n1"]);
+    pick("all");
+    expect(host.querySelector('[data-section="noise"] > div > button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("shows a choice's section alone with its title's actions, and 全部 stacks them all as before", async () => {
@@ -271,20 +284,23 @@ describe("the Inbox's section bar (#9053)", () => {
     expect(host.textContent).toContain("已全部处理完毕");
   });
 
-  // a row a few px too long keeps what is in sight legible; a pill half out still reads as going on
-  it("fades the sections' row over as much as is past each edge, up to the usual fade", () => {
+  // a pill cut at an edge reads as going on, never as a sliver beside All or at the row's start (#21821)
+  it("fades the sections' row by the usual widths at each edge with anything past it, the edge's outer px clear", () => {
     expect(barFade(0, 0)).toBeUndefined();
-    expect(barFade(0, 3)).toBe("linear-gradient(90deg,transparent,#000 0px,#000 calc(100% - 3px),transparent)");
-    expect(barFade(0, 300)).toContain("calc(100% - 44px)");
-    expect(barFade(120, 0)).toContain("#000 28px,");
-    // at full width, the fade every other sideways row draws (its own copy of the widths)
-    expect(barFade(300, 300)).toBe(edgeMask({ left: true, right: true }));
+    // a few px past the end fade as much as many: a pill cut there fades out before the edge, its last px clear (#21821)
+    expect(barFade(0, 3)).toBe("linear-gradient(90deg,#000 0px,#000 calc(100% - 44px),transparent calc(100% - 10px))");
+    expect(barFade(0, 300)).toBe(barFade(0, 3));
+    expect(barFade(120, 0)).toBe("linear-gradient(90deg,transparent 6px,#000 28px,#000 100%)");
+    // the widths every other sideways row fades by (its own copy of them)
+    const both = barFade(300, 300)!;
+    expect(edgeMask({ left: true, right: true })).toContain("#000 28px,#000 calc(100% - 44px)");
+    expect(both).toContain("#000 28px,#000 calc(100% - 44px)");
   });
 
   it("keeps All beside the grouping, out of the row of sections that scrolls sideways", async () => {
     await show();
     const strip = host.querySelector<HTMLElement>("[data-bar-strip]")!;
-    expect([...strip.querySelectorAll<HTMLElement>("[data-bar-choice]")].map((b) => b.dataset.barChoice)).toEqual(["action", "working", "fyi", "done"]);
+    expect([...strip.querySelectorAll<HTMLElement>("[data-bar-choice]")].map((b) => b.dataset.barChoice)).toEqual(["action", "working", "fyi", "noise", "done"]);
     expect(strip.contains(choice("all"))).toBe(false);
     expect(choice("all").closest('[role="radiogroup"]')).toBe(strip.closest('[role="radiogroup"]'));
     expect(choice("all").textContent).toBe("全部");

@@ -217,48 +217,60 @@
   },
   "task_delete/en": {
     "Name": "task_delete",
-    "Description": "Propose deleting the requested task. The person confirms before it is deleted.",
+    "Description": "Permanently delete the requested tasks with one confirmation. Pass either id or ids (up to 100 distinct IDs).",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
         }
       }
     }
   },
   "task_delete/ja": {
     "Name": "task_delete",
-    "Description": "依頼されたタスクの削除を提案します。削除前に本人が確認します。",
+    "Description": "指定されたタスクを完全に削除します。id または ids の一方を指定してください（重複を除き最大100件）。削除前の確認は一度です。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
         }
       }
     }
   },
   "task_delete/zh-Hans": {
     "Name": "task_delete",
-    "Description": "提出删除用户指定的任务。删除前须由用户确认。",
+    "Description": "永久删除用户指定的任务。id 和 ids 二选一（去重后最多 100 条）。删除前只需确认一次。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
         }
       }
     }
@@ -910,7 +922,7 @@
   },
   "task_reopen/en": {
     "Name": "task_reopen",
-    "Description": "Reopen a task at the person's request. Linked work can require confirmation.",
+    "Description": "Reopen a task at the person's request. Linked work can require confirmation. `resume` with `text` also resumes its latest stopped Agent in its session after confirmation.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -919,6 +931,18 @@
       ],
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "resume": {
+          "type": "boolean"
+        },
+        "resume_why": {
+          "type": "string"
+        },
+        "resume_session": {
+          "type": "string"
+        },
+        "text": {
           "type": "string"
         }
       }
@@ -926,7 +950,7 @@
   },
   "task_reopen/ja": {
     "Name": "task_reopen",
-    "Description": "依頼されたタスクを再開します。担当者や作業履歴がある場合は本人の確認が必要なことがあります。",
+    "Description": "依頼されたタスクを再開します。担当者や作業履歴がある場合は本人の確認が必要なことがあります。resume と text を渡すと確認後、直近に停止したエージェントを同じセッションで再開します。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -936,13 +960,25 @@
       "properties": {
         "id": {
           "type": "string"
+        },
+        "resume": {
+          "type": "boolean"
+        },
+        "resume_why": {
+          "type": "string"
+        },
+        "resume_session": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
         }
       }
     }
   },
   "task_reopen/zh-Hans": {
     "Name": "task_reopen",
-    "Description": "按用户要求重新打开任务。已有执行记录时可能需要确认。",
+    "Description": "按用户要求重新打开任务。已有执行记录时可能需要确认。传 resume 和 text 时，确认后在原会话恢复最近停止的 Agent。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -951,6 +987,18 @@
       ],
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "resume": {
+          "type": "boolean"
+        },
+        "resume_why": {
+          "type": "string"
+        },
+        "resume_session": {
+          "type": "string"
+        },
+        "text": {
           "type": "string"
         }
       }

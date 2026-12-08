@@ -36,7 +36,7 @@ extension Theme {
         static let someday = "moon.stars.fill"
         /// An agent that only waits on background commands (Waiting in the Background, #6045): the mark in place of its dot.
         static let backgroundWaiting = "clock.fill"
-        /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
+        /// Agents grouped or ordered by their state (the Agents list's By Status grouping and its Priority order).
         static let byState = "circle.grid.2x1"
         /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
         static let fixedOrder = listView
@@ -226,6 +226,8 @@ extension Theme {
         static let resume = run
         static let add = "plus"
         static let send = "arrow.up"
+        /// Jump back from a card reply receipt to the card it answered (`CardReplyNote`).
+        static let goToCard = send
         /// Move up, the up-arrow key: the same arrow as `send`.
         static let up = send
         /// The round send button beside a composer.
@@ -281,6 +283,8 @@ extension Theme {
         static let select = "selection.pin.in.out"
         /// Select Messages… (#3838): pick several messages in a chat to forward together.
         static let pickMessages = success
+        /// Select in a list's menu (#23288): pick several rows to act on together (the To-dos list).
+        static let pickRows = success
         static let insert = "text.cursor"
         static let view = "eye"
         /// Hide from a list (it stays where it is, out of sight).
@@ -324,6 +328,8 @@ extension Theme {
         static let inboxRule = "signpost.right"
         /// Source subscriptions (#2041): what a connector's read-only tools pull into the Inbox or the knowledge base.
         static let subscriptions = "arrow.2.circlepath"
+        /// Watching for You (#21594): what Persona keeps an eye on for the owner (mail, chats, updates); the same eye as `view`.
+        static let watching = view
         static let collapseAll = "rectangle.compress.vertical"
         static let expandAll = "rectangle.expand.vertical"
         static let newConversation = "plus.bubble"
@@ -351,6 +357,10 @@ extension Theme {
         static let voiceResume = "mic.circle.fill"
         /// Cut Persona off while it speaks (the voice screen's Interrupt).
         static let voiceInterruptSpeech = "hand.tap.fill"
+        /// The CarPlay Overview: its tab and the voice screen's button back to it.
+        static let carPlayOverview = "rectangle.stack.fill"
+        /// Token use and subscription windows on the CarPlay Overview (its Usage tab and rows).
+        static let carPlayTokens = "chart.pie.fill"
 
         // MARK: Navigation
 
@@ -385,6 +395,8 @@ extension Theme {
         static let ai = "sparkles"
         /// The composer's glow while a reply is generating (Settings › Appearance › Glow While Replying).
         static let composerGlow = "wand.and.rays"
+        /// A streaming reply shown word by word (Settings › Appearance › Reply Animation, #26224).
+        static let replyMotion = "text.word.spacing"
         /// A chat's screenshot with the assistant's banner at its top (Settings › Appearance › Persona Banner in
         /// Screenshots, #9508).
         static let screenshotBanner = "menubar.rectangle"
@@ -461,6 +473,8 @@ extension Theme {
         static let machines = "macbook.and.iphone"
         /// Every machine, no filter (the Agents list's Machines › All Machines).
         static let allMachines = "square.grid.2x2"
+        /// Morning Overview (#23301): the 2x2 morning summary grid in the sidebar.
+        static let overview = allMachines
         /// Personal Agents: the Lark gateway's personal agents page (the Agents list's toolbar).
         static let personalAgents = "person.crop.circle.badge.checkmark"
         /// A computer whose kind is not known.
@@ -538,6 +552,8 @@ extension Theme {
         static let skills = "puzzlepiece.extension"
         /// A plugin of the hub's (Settings › Extensions, docs/extensions/extensions.md).
         static let plugins = "powerplug"
+        /// Settings › Integrations (#18024, #23381): the unified GA entry for connected services, channels, data sources and extensions.
+        static let integrations = plugins
         /// Extension Market: the markets' catalog of plugins to install.
         static let pluginMarket = "storefront"
         /// A plugin installed from a market / upgraded to its newer version.
@@ -760,6 +776,8 @@ extension Theme {
         static let credentials = "key"
         /// Cannot be changed from here: a session the phone cannot send to, a launcher that fixes its own model.
         static let locked = "lock"
+        /// Password-protected content that can't be read here: an encrypted archive or a file in one (#23801).
+        static let encrypted = "lock.fill"
         /// Generic protection status supplied by a messaging source.
         static let protection = "shield"
         static let memory = "brain"

@@ -14,11 +14,11 @@ import { agentId, agentName, providerAgent } from "./agent-kind";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, launcherAgent, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
 import { launcherBlock } from "./launcher-health";
 import { validModelId } from "./model-id";
-import { localizeModelDescription } from "./model-copy";
+import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
 import { canSwitchModel, isCurrentModel, modelBusy, sessionLauncher } from "./model-switch";
 import { launcherTitle } from "./provider-names";
-import { currentModelRow, defaultRunsName, engineSwitchable, modelLabel, pendingEngine, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, engineSwitchable, modelLabel, pendingEngine, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
 import { speedId, speedOptions, speedTier } from "./session-speed";
 import type { Launcher, Session } from "./types";
 
@@ -36,7 +36,8 @@ function rowEfforts(engine: string, m: AgentModel, listed: boolean, current: boo
 /** A row of the panel; `listed` false: the model the session runs, which its list doesn't name. */
 function panelModel(m: AgentModel, engine: string, current: boolean, s: Session, listed = true): PanelModel {
   const out: PanelModel = { id: m.id, name: modelName(m), efforts: rowEfforts(engine, m, listed, current, s) };
-  if (m.description) out.description = localizeModelDescription(m.description);
+  const description = modelRowDescription(m);
+  if (description) out.description = description;
   if (m.resolved) out.resolved = m.resolved;
   if (m.aliases?.length) out.aliases = m.aliases;
   if (m.default_effort && (!current || s.effort || effortVariantBase(m.id, m.default_effort))) out.defaultEffort = m.default_effort;
@@ -104,8 +105,9 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
   const all = launchers ?? [];
   const names = all.some((l) => l.name === own) ? all.map((l) => l.name) : [own, ...all.map((l) => l.name)];
   const ownList = listOf(own).list;
-  const shownModel = s.model || o.displayModel;
-  const row = currentModelRow(ownList?.models ?? [], shownModel);
+  const shownModel = sessionDisplayModel(s, o.displayModel);
+  // undefined means unknown, not the catalog default; "" is an explicit request for the launcher default.
+  const row = shownModel === undefined ? undefined : currentModelRow(ownList?.models ?? [], shownModel);
 
   const providers = names.map((name): PanelProvider => {
     const e = listOf(name);
@@ -181,8 +183,12 @@ export function pickPlan(s: Session, config: PanelConfig, listOf: (launcher: str
   if (config.provider !== own) return switchPlan(s, config, listOf(config.provider), o);
   const models = listOf(own)?.models ?? [];
   const row = models.find((m) => m.id === config.model);
-  const current = currentModelRow(models, s.model);
-  const same = row ? row === current || isCurrentModel(row, s.model) : config.model === s.model;
+  // Before the transcript confirms the model, compare a pick with the requested start model too: opening the panel and
+  // applying the same choice must not send a redundant switch. This only suppresses that duplicate; `s.model` remains
+  // the verified value used elsewhere, and an absent requested_model does not make the catalog default "current".
+  const selected = s.model || s.requested_model;
+  const current = selected === undefined ? undefined : currentModelRow(models, selected);
+  const same = row ? row === current || isCurrentModel(row, selected) : config.model === selected;
   if (!same && (!canSwitchModel(s) || (!row && !validModelId(config.model)))) return null;
   const steps: ModeStep[] = [];
   if (s.pending_switch?.launcher && s.pending_switch.launcher !== own) steps.push({ launcher: own, from: own });

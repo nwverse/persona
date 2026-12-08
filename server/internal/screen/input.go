@@ -439,10 +439,10 @@ var historyRE = lazyre.New(`^(?:❯(?: |$)|\s*[⏺⎿✻])`)
 var workedForRE = lazyre.New(`^\s*(?:─{2,}\s*)?Worked for \d`)
 
 // codexHistoryRE is the same on a Codex or TRAE CLI screen (#3214), which may have no rule under its conversation: a
-// row at the left edge with the agent's or a status's • / ◆ (`• Ran …`, `◆ Summary`), the user's › (the input box is
-// one too: no dialog is open while it shows), or an event's ✔ ✗ ■. Codex indents its dialogs under them; the › / ❯ at
-// the edge on an approval's option is the cursor (selectedRE).
-var codexHistoryRE = lazyre.New(`^(?:[•◆✔✗■] |›(?: |$))`)
+// row at the left edge with the agent's or a status's • / ◆ (`• Ran …`, `◆ Summary`), the user's › or /goal mode's »
+// (the input box is one too: no dialog is open while it shows), or an event's ✔ ✗ ■. Codex indents its dialogs under
+// them; the › / ❯ at the edge on an approval's option is the cursor (selectedRE).
+var codexHistoryRE = lazyre.New(`^(?:[•◆✔✗■] |[›»](?: |$))`)
 
 // isHistory leaves out the dialog's own cursor rows: a numbered choice (selectedRE) and a multi-select question's
 // Submit / Next row, which a ❯ puts at the left edge too (`❯    Submit`).
@@ -468,8 +468,12 @@ func withoutBlankTail(lines []string) []string {
 // agent's own answer is often a numbered list (#2872: its numbers were read as the notice's options, so dismiss_notice
 // refused the notice and the phone offered the agent's prose as buttons).
 func dialogTop(lines []string) int {
+	return dialogTopWithin(lines, DialogLines)
+}
+
+func dialogTopWithin(lines []string, rows int) int {
 	end := len(withoutBlankTail(lines)) // blank rows under the dialog are no part of it (ParseDialog)
-	top := max(0, end-DialogLines)
+	top := max(0, end-rows)
 	start := top
 	for i := end - 1; i >= top; i-- {
 		if isHistory(lines[i]) {
@@ -543,7 +547,7 @@ func NoticeOnly(plain string) bool {
 		}
 		t := strings.TrimSpace(lines[i])
 		if selectedRE.MatchString(lines[i]) || numberedRE.MatchString(lines[i]) || cursorRE.MatchString(lines[i]) ||
-			boxRE.MatchString(t) || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "›") {
+			boxRE.MatchString(t) || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "›") || strings.HasPrefix(t, "»") {
 			return false
 		}
 	}

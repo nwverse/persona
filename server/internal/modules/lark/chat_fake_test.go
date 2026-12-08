@@ -41,21 +41,28 @@ type chatData struct {
 	opened   []assistantwire.ChatOpenTodo
 
 	// What the core answers, when a test sets it.
-	resolve     func(t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
-	answer      func(id string, r proto.Resolution) (bool, error)
-	view        func(ix proto.Interaction) assistantwire.AskView
-	route       func(ix proto.Interaction) assistantwire.AskRoute
-	sensitive   func(ix proto.Interaction) bool
-	direct      func(ix proto.Interaction) bool
-	state       func(id string) (ended, pending bool)
-	pendingIx   func(id string) (proto.Interaction, bool)
-	deadline    func(ix proto.Interaction) (time.Time, bool)
-	gone        func(ix proto.Interaction) bool
-	todoOf      func(chat, thread string) (assistantwire.ChatTodo, bool)
-	decision    func(todoID, text, messageID string) string
-	openTodo    func(t assistantwire.ChatOpenTodo) (string, error)
-	acceptReply func(messageID, text string) bool
-	batchDecide func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
+	resolve        func(t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
+	answer         func(id string, r proto.Resolution) (bool, error)
+	answerStatus   assistantwire.InteractionResolveStatus
+	view           func(ix proto.Interaction) assistantwire.AskView
+	route          func(ix proto.Interaction) assistantwire.AskRoute
+	sensitive      func(ix proto.Interaction) bool
+	direct         func(ix proto.Interaction) bool
+	state          func(id string) (ended, pending bool)
+	pendingIx      func(id string) (proto.Interaction, bool)
+	deadline       func(ix proto.Interaction) (time.Time, bool)
+	gone           func(ix proto.Interaction) bool
+	todoOf         func(chat, thread string) (assistantwire.ChatTodo, bool)
+	decision       func(todoID, text, messageID string) string
+	closeAsk       func(context.Context, string) error
+	settleAsk      func(todoID string, ok bool)
+	openTodo       func(t assistantwire.ChatOpenTodo) (string, error)
+	acceptReply    func(messageID, text string) bool
+	acceptAction   func(ctx context.Context, a *botcard.CardAction) (string, string)
+	batchDecide    func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
+	interrupt      func(ctx context.Context, rt assistantwire.ChatResolved) (string, string)
+	findInterrupt  func(match func(*channel.Run) bool) func(proto.Session, func(string) string)
+	resolutionText func(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
 
 	guest *guestFake
 }
@@ -225,6 +232,14 @@ func (s *Service) AnswerLanguage(locale string) string {
 }
 
 func (s *Service) ReminderTodo(context.Context, string) *prompts.BotTodo { return nil }
+func (s *Service) ReportTodoRecipientInvalid(_ context.Context, todo string, code int) {
+	s.tmu.Lock()
+	s.recipientInvalid = append(s.recipientInvalid, struct {
+		todo string
+		code int
+	}{todo: todo, code: code})
+	s.tmu.Unlock()
+}
 
 // NoReplyCommand is the core's noReplyCommand.
 func (s *Service) NoReplyCommand(text string) bool {
@@ -255,17 +270,24 @@ func (s *Service) ApproveOwnerAction(context.Context, botcard.MessageEvent, stri
 
 func (s *Service) ProjectReviewOwnerInput(context.Context, string, string, string) error { return nil }
 
-func (s *Service) InterruptConversation(_ context.Context, rt assistantwire.ChatResolved) (string, string) {
+func (s *Service) InterruptConversation(ctx context.Context, rt assistantwire.ChatResolved) (string, string) {
 	d := s.ch()
 	s.tmu.Lock()
 	d.stopped = append(d.stopped, assistantwire.ChatTarget{MachineID: rt.Machine, SessionID: rt.Session.SessionID})
+	fn := d.interrupt
 	s.tmu.Unlock()
+	if fn != nil {
+		return fn(ctx, rt)
+	}
 	return "success", "stopped " + rt.Session.SessionID
 }
 
 func (s *Service) TurnPending(string, string) bool { return false }
 
-func (s *Service) FindInterruptibleRun(func(*channel.Run) bool) func(proto.Session, func(string) string) {
+func (s *Service) FindInterruptibleRun(match func(*channel.Run) bool) func(proto.Session, func(string) string) {
+	if fn := s.ch().findInterrupt; fn != nil {
+		return fn(match)
+	}
 	return nil
 }
 
@@ -345,7 +367,10 @@ func (s *Service) EndedText(l i18n.Lang, status, fallback string) string {
 	return i18n.T(l, fallback)
 }
 
-func (s *Service) ResolutionText(_ i18n.Lang, _ proto.Interaction, r proto.Resolution) string {
+func (s *Service) ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string {
+	if f := s.ch().resolutionText; f != nil {
+		return f(l, ix, r)
+	}
 	for _, a := range r.Answers {
 		return "answered: " + a
 	}
@@ -406,19 +431,23 @@ func (s *Service) AskPending(id string) (proto.Interaction, bool) {
 }
 
 func (s *Service) ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error) {
-	return s.ResolveInteractionAt(ctx, id, r, action, nil)
+	receipt, err := s.ResolveInteractionAt(ctx, id, r, action, nil)
+	return receipt.OK, err
 }
 
-func (s *Service) ResolveInteractionAt(_ context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error) {
+func (s *Service) ResolveInteractionAt(_ context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	d := s.ch()
 	s.tmu.Lock()
 	d.resolved = append(d.resolved, resolvedAnswer{id: id, r: r, action: action, expected: expected})
 	answer := d.answer
+	status := d.answerStatus
 	s.tmu.Unlock()
+	ok := true
+	var err error
 	if answer != nil {
-		return answer(id, r)
+		ok, err = answer(id, r)
 	}
-	return true, nil
+	return assistantwire.InteractionResolveReceipt{OK: ok, Status: status}, err
 }
 
 func (s *Service) ValidateClarifyQuestion(string) error { return nil }
@@ -431,7 +460,10 @@ func (s *Service) ClarifyInteractionAt(context.Context, string, string, string, 
 	return true, nil
 }
 
-func (s *Service) AcceptAction(context.Context, *botcard.CardAction) (string, string) {
+func (s *Service) AcceptAction(ctx context.Context, a *botcard.CardAction) (string, string) {
+	if f := s.ch().acceptAction; f != nil {
+		return f(ctx, a)
+	}
 	return "info", "accepted"
 }
 
@@ -498,8 +530,17 @@ func (s *Service) TopicWake(context.Context, string, string, string, string) {}
 func (s *Service) AskTodoTopicAnswer(context.Context, string, string) (string, bool) {
 	return "", false
 }
-func (s *Service) SettleAskClaim(context.Context, string, bool) {}
-func (s *Service) CloseAskTodo(context.Context, string)         {}
+func (s *Service) SettleAskClaim(_ context.Context, todoID string, ok bool) {
+	if f := s.ch().settleAsk; f != nil {
+		f(todoID, ok)
+	}
+}
+func (s *Service) CloseAskTodo(ctx context.Context, todoID string) error {
+	if f := s.ch().closeAsk; f != nil {
+		return f(ctx, todoID)
+	}
+	return nil
+}
 
 func (s *Service) TodoTitle(_ context.Context, words string, _ i18n.Lang, _ bool) (string, bool) {
 	return oneLine(words), true

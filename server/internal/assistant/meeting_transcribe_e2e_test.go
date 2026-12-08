@@ -23,13 +23,14 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Hub transcription end to end (docs/assistant/meeting-minutes.md "Phase 5: hub transcription"): the phone's audio
 // socket, the manager, the built-in voice extension's real adapter (its gpt-live contribution) and a scripted stand-in
 // for the GPT-Live-compatible upstream (voicetest), then the final pass, the minutes and the audio's deletion. The
-// adapter's own times are its defaults (its windows of about 15 s), so this runs for some seconds. Names and texts are
-// placeholders; the sentences mix Chinese and English as people say them, and must come out as said.
+// adapter's windows are its defaults (about 15 s), so this runs for some seconds; only its waits for a window's last
+// replies are shorter (e2eWaits). Names and texts are placeholders; the sentences mix Chinese and English as said.
 
 // e2eScript is the meeting: Chinese, English and both in one sentence.
 var e2eScript = []voicetest.Line{
@@ -51,6 +52,7 @@ var e2eTimeline = map[string]any{
 	"roles":    []map[string]any{{"at": 0, "attendance": "listener"}, {"at": 10.2, "attendance": "off"}, {"at": 12.8, "attendance": "listener"}},
 	"speaking": []map[string]any{{"start": 13.0, "end": 16.2, "text": e2eAnswer}},
 }
+var e2eWaits sync.Once // newE2EFixture shortens the adapter's waits for the stand-in's replies once: they come at once
 
 // adapterTranscribers reaches the voice extension's transcription contribution over HTTP, as the extensions layer
 // does over the extension's socket.
@@ -136,6 +138,7 @@ func newE2EFixture(t *testing.T, s voicetest.Script) *e2eFixture {
 	if !ok {
 		t.Skip("the voice module, the built-in transcription these tests run, is not in this build")
 	}
+	e2eWaits.Do(func() { voice.ShortenTranscriptionWaits(300*time.Millisecond, 500*time.Millisecond) }) // from 1.5 s and 3 s
 	live := voicetest.NewLive(t, s)
 	adapterLog := &lockedBuf{}
 	cfg, _ := json.Marshal(map[string]any{"providers": []map[string]any{{"id": "t", "url": live.URL(), "dialect": "live", "key": "k",
@@ -153,6 +156,9 @@ func newE2EFixture(t *testing.T, s voicetest.Script) *e2eFixture {
 		fmt.Fprintf(managerLog, format+"\n", args...)
 	})
 	needsRecordingModule(t)
+	minutes := &minutesCapture{reply: `{"title":"Design review","decisions":[{"text":"Keep the export cap","line":1}]}`}
+	eng := kbEng(t, s2) // the minutes model from the start: set later, it races the module's goroutines reading the engine
+	eng.Model, eng.ModelFor = minutes, func(string) kb.Model { return minutes }
 	applyShortRec(t, s2)
 	recTimings(t, s2, map[string]time.Duration{"jobReadyWait": 20 * time.Second, "audioEndWait": 25 * time.Second, "jobDoneWait": time.Minute}, nil)
 	setSettings(t, s2, func(v *Settings) { v.Main = "c-main" })
@@ -172,8 +178,7 @@ func newE2EFixture(t *testing.T, s voicetest.Script) *e2eFixture {
 		sockets.Close()
 		h.stopRuns()
 	})
-	e := &e2eFixture{hubFixture: h, live: live, adapter: adapterLog, manager: managerLog,
-		minutes: &minutesCapture{reply: `{"title":"Design review","decisions":[{"text":"Keep the export cap","line":1}]}`}}
+	e := &e2eFixture{hubFixture: h, live: live, adapter: adapterLog, manager: managerLog, minutes: minutes}
 	for _, l := range s.Sentences {
 		e.sentence = append(e.sentence, l.Text)
 	}
@@ -215,7 +220,7 @@ func (e *e2eFixture) stream(p *testPhone, s voicetest.Script, total float64, pac
 		}
 		if paceCaptions {
 			want := consumed + int64((end-off)/2)
-			waitLong(e.t, "the caption peer to consume audio", 5*time.Second, func() bool {
+			waitLong(e.t, "the caption peer to consume audio", 5*time.Second, time.Millisecond, func() bool { // within the 10 ms pace
 				heard, ready := e.live.CaptionSamples()
 				return ready && heard >= want
 			})
@@ -224,10 +229,10 @@ func (e *e2eFixture) stream(p *testPhone, s voicetest.Script, total float64, pac
 	p.send(map[string]any{"type": "end", "at": total})
 }
 
-// waitLong is waitFor with a deadline of d.
-func waitLong(t *testing.T, what string, d time.Duration, ok func() bool) {
+// waitLong is waitFor with a deadline of d, looking every every.
+func waitLong(t *testing.T, what string, d, every time.Duration, ok func() bool) {
 	t.Helper()
-	tick := time.NewTicker(20 * time.Millisecond)
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for deadline := time.Now().Add(d); time.Now().Before(deadline); <-tick.C {
 		if ok() {
@@ -251,7 +256,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 		t.Fatalf("ready %v", ready)
 	}
 	e.stream(p, script, e2eLength, true)
-	waitLong(t, "the socket's end", 40*time.Second, func() bool {
+	waitLong(t, "the socket's end", 40*time.Second, 20*time.Millisecond, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		return p.closed
@@ -304,8 +309,8 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 
 	e.upload(id, 2, map[string]any{"transcription": "hub", "attendance": "listener", "language": "zh-CN", "title": "Design review",
 		"complete": true, "duration": e2eLength, "ended_at": time.Now().UTC().Format(time.RFC3339), "timeline": e2eTimeline})
-	// The final passes' loop, looking every 100 ms (finalEvery): as the manager runs it.
-	recTimings(t, e.s, map[string]time.Duration{"finalEvery": 100 * time.Millisecond}, nil)
+	// The final passes' loop, looking every 100 ms (finalEvery): as the manager runs it; its replay at 40x (replaySecond).
+	recTimings(t, e.s, map[string]time.Duration{"finalEvery": 100 * time.Millisecond, "replaySecond": 25 * time.Millisecond}, nil)
 	fctx, stop := context.WithCancel(context.Background())
 	finalDone := make(chan struct{})
 	go func() {
@@ -317,7 +322,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 		<-finalDone
 	}
 	t.Cleanup(stopFinal)
-	waitLong(t, "the final pass", time.Minute, func() bool { return e.transcription(id)["state"] == "final" })
+	waitLong(t, "the final pass", time.Minute, 20*time.Millisecond, func() bool { return e.transcription(id)["state"] == "final" })
 	stopFinal()
 	wantFinal := e.sentence // Persona's echo (the fifth) among them, marked
 	d, err := e.engine().Get(kb.KindRecording, id, 0)
@@ -334,7 +339,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 	if !slices.Equal(got, wantFinal) {
 		t.Fatalf("detail.segments:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantFinal, "\n"))
 	}
-	md, err := os.ReadFile(filepath.Join(e.s.kb.dir, kb.KindRecording, id, "transcript.md"))
+	md, err := os.ReadFile(filepath.Join(e.s.knowledge.Dir(), kb.KindRecording, id, "transcript.md"))
 	if err != nil || !strings.Contains(string(md), e.sentence[2]) || !strings.Contains(string(md), "[Persona 回声] "+e.sentence[4]) {
 		t.Fatalf("transcript.md %s %v", md, err)
 	}
@@ -346,9 +351,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 		t.Fatalf("meeting_live events %v", e.f.liveEventsOf(id))
 	}
 
-	eng := e.engine()
-	eng.Model, eng.ModelFor = e.minutes, func(string) kb.Model { return e.minutes }
-	if n := eng.RecordingProvider().WriteMinutes(context.Background(), 5); n < 1 {
+	if n := e.engine().RecordingProvider().WriteMinutes(context.Background(), 5); n < 1 { // with the fixture's minutes model
 		t.Fatal("no minutes")
 	}
 	e.minutes.mu.Lock()
@@ -359,7 +362,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 			t.Errorf("the minutes' input has %q: %v", s, in)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(e.s.kb.dir, kb.KindRecording, id, "attachments", "audio")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(e.s.knowledge.Dir(), kb.KindRecording, id, "attachments", "audio")); !os.IsNotExist(err) {
 		t.Fatalf("the audio after the minutes: %v", err)
 	}
 	logs := e.manager.String() + e.adapter.String()
@@ -380,7 +383,7 @@ func TestHubTranscriptionEndToEndWithoutCaptions(t *testing.T) {
 	e.upload(meetingRec, 1, map[string]any{"transcription": "hub", "attendance": "listener", "language": "zh-CN"})
 	p, _ := e.open(meetingRec, 0, nil)
 	e.stream(p, script, 10, false)
-	waitLong(t, "the socket's end", 40*time.Second, func() bool {
+	waitLong(t, "the socket's end", 40*time.Second, 20*time.Millisecond, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		return p.closed
@@ -395,6 +398,7 @@ func TestHubTranscriptionEndToEndWithoutCaptions(t *testing.T) {
 
 // An upstream that fails for good: upstream_failed, and the phone's uploads fill the live log (source device).
 func TestHubTranscriptionEndToEndUpstreamFails(t *testing.T) {
+	testkit.Slow(t, "waits out the transcription's reconnect waits in real time")
 	script := voicetest.Script{Sentences: e2eScript[:3], FailAfter: 300 * time.Millisecond}
 	e := newE2EFixture(t, script)
 	e.upload(meetingRec, 1, map[string]any{"transcription": "hub", "attendance": "listener", "language": "zh-CN"})
@@ -403,10 +407,10 @@ func TestHubTranscriptionEndToEndUpstreamFails(t *testing.T) {
 	if err := p.c.Write(context.Background(), websocket.MessageBinary, pcm[:3200]); err != nil {
 		t.Fatal(err)
 	}
-	waitLong(t, "upstream_failed", 40*time.Second, func() bool {
+	waitLong(t, "upstream_failed", 40*time.Second, 20*time.Millisecond, func() bool {
 		return slices.ContainsFunc(p.of("problem"), func(f map[string]any) bool { return f["code"] == problemUpstreamFailed })
 	})
-	waitLong(t, "the fallback", 10*time.Second, func() bool { return e.transcription(meetingRec)["fallback"] == true })
+	waitLong(t, "the fallback", 10*time.Second, 20*time.Millisecond, func() bool { return e.transcription(meetingRec)["fallback"] == true })
 	e.upload(meetingRec, 2, map[string]any{"transcription": "hub", "attendance": "listener", "language": "zh-CN",
 		"segments": phoneSegs(fakeLine{0.5, 3, "Phone text one."}, fakeLine{3.8, 5.6, "Phone text two."})})
 	segs := e.lines(meetingRec)

@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func newDynamicFakeCodex(t *testing.T, n *Node, id, cwd string, handler func(method string, params map[string]any) (any, *codexError)) (*assistantProc, *codexConn) {
@@ -125,14 +127,25 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			n := codexTestNode(t)
+			n.codices = newCodexRegistry()
+			home := sessionScopePath(t.TempDir())
+			n.configureCodex(proto.CodexConfig{Homes: []string{home}})
 			asstDir := identity.AssistantDir(n.home)
 			if err := os.MkdirAll(asstDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			const sid = "11111111-2222-4333-8444-555555555501"
-			rollout := filepath.Join(n.home, ".codex", "sessions", "2026", "11", "30", "rollout-2026-"+sid+".jsonl")
+			const rawID = "11111111-2222-4333-8444-555555555501"
+			rollout := filepath.Join(home, "sessions", "2026", "11", "30", "rollout-2026-11-30T00-00-00-"+rawID+".jsonl")
 			pairs := [][2]string{{"t1", "first ask"}, {"t2", "second ask"}, {"t3", "third ask"}}
-			writeAssistantCodexRollout(t, rollout, sid, asstDir, pairs)
+			writeAssistantCodexRollout(t, rollout, rawID, asstDir, pairs)
+			sid := n.registerCodex(home, rawID, rollout)
+			if sid == "" || sid == rawID {
+				t.Fatalf("alternate home session ID = %q", sid)
+			}
+			source, ok := n.codexAssistantResumeSource(sid, nil)
+			if !ok || source.home != home || source.thread != rawID {
+				t.Fatalf("resolved alternate source = %+v, present=%t", source, ok)
+			}
 
 			var mu sync.Mutex
 			turns := []codexRewindTurn{
@@ -140,15 +153,35 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 				rewindTurn("t2", "<persona-context>live snapshot</persona-context>\nsecond ask"),
 				rewindTurn("t3", "<persona-context>live snapshot</persona-context>\nthird ask"),
 			}
-			var methods []string
-			p, _ := newDynamicFakeCodex(t, n, sid, asstDir, func(method string, params map[string]any) (any, *codexError) {
+			methods := map[string]int{}
+			var fullReads int
+			p, cx := newDynamicFakeCodex(t, n, sid, asstDir, func(method string, params map[string]any) (any, *codexError) {
 				mu.Lock()
 				defer mu.Unlock()
-				methods = append(methods, method)
+				methods[method]++
 				switch method {
+				case "thread/resume", "thread/read", "thread/turns/list", "thread/revert", "thread/rollback":
+					if params["threadId"] != rawID {
+						t.Errorf("%s used thread ID %v, want %q", method, params["threadId"], rawID)
+						return nil, &codexError{Code: -32602, Message: "wrong thread ID"}
+					}
+				}
+				switch method {
+				case "initialize":
+					return map[string]any{"codexHome": home}, nil
+				case "thread/resume":
+					return map[string]any{"thread": map[string]any{"id": rawID, "path": rollout}}, nil
 				case "thread/read":
-					return map[string]any{"thread": map[string]any{"id": sid, "status": map[string]any{"type": "idle"}}}, nil
+					thread := map[string]any{"id": rawID, "status": map[string]any{"type": "idle"}}
+					if params["includeTurns"] == true {
+						fullReads++
+						thread["turns"] = turns
+					}
+					return map[string]any{"thread": thread}, nil
 				case "thread/turns/list":
+					if legacy {
+						return nil, &codexError{Code: -32601, Message: "method not found"}
+					}
 					return map[string]any{"data": turns}, nil
 				case "thread/revert":
 					if legacy {
@@ -162,21 +195,28 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 							break
 						}
 					}
-					writeAssistantCodexRollout(t, rollout, sid, asstDir, pairs)
-					return map[string]any{"thread": map[string]any{"id": sid, "path": rollout}}, nil
+					writeAssistantCodexRollout(t, rollout, rawID, asstDir, pairs)
+					return map[string]any{"thread": map[string]any{"id": rawID, "path": rollout}}, nil
 				case "thread/rollback":
 					num := int(params["numTurns"].(float64))
 					keep := max(0, len(turns)-num)
 					turns = turns[:keep]
 					pairs = pairs[:keep]
-					writeAssistantCodexRollout(t, rollout, sid, asstDir, pairs)
-					return map[string]any{"thread": map[string]any{"id": sid, "path": rollout}}, nil
+					writeAssistantCodexRollout(t, rollout, rawID, asstDir, pairs)
+					return map[string]any{"thread": map[string]any{"id": rawID, "path": rollout}}, nil
 				}
 				return map[string]any{}, nil
 			})
+			cx.resumeSource = source
+			if err := cx.start(t.Context(), sid, asstDir, true); err != nil {
+				t.Fatal(err)
+			}
 			n.mu.Lock()
+			if p.id != sid || n.paths[sid] != rollout || n.paths[rawID] != "" {
+				n.mu.Unlock()
+				t.Fatal("resuming an alternate home lost the public session ID")
+			}
 			n.procs[sid] = p
-			n.paths[sid] = rollout
 			if n.ctxSent == nil {
 				n.ctxSent = map[string]map[string]string{}
 			}
@@ -216,9 +256,13 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 			}
 			n.mu.Lock()
 			ctxStillSent := len(n.ctxSent[sid]) > 0
+			publicPath, rawPath := n.paths[sid], n.paths[rawID]
 			n.mu.Unlock()
 			if ctxStillSent {
 				t.Fatal("expected n.ctxSent cleared after codex assistant rewind")
+			}
+			if publicPath != rollout || rawPath != "" {
+				t.Fatalf("rewind cached public path %q, raw path %q", publicPath, rawPath)
 			}
 
 			// Rewind first message too -> first_message=true.
@@ -238,15 +282,21 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 			}
 
 			mu.Lock()
-			usedRollback := false
-			for _, m := range methods {
-				if m == "thread/rollback" {
-					usedRollback = true
+			defer mu.Unlock()
+			wantRollback, wantFullReads := 0, 0
+			if legacy {
+				wantRollback, wantFullReads = 2, 4
+			}
+			for method, want := range map[string]int{
+				"thread/resume": 1, "thread/read": 2 + wantFullReads, "thread/turns/list": 4,
+				"thread/revert": 2, "thread/rollback": wantRollback,
+			} {
+				if methods[method] != want {
+					t.Errorf("%s called %d times, want %d (methods=%v)", method, methods[method], want, methods)
 				}
 			}
-			mu.Unlock()
-			if usedRollback != legacy {
-				t.Fatalf("usedRollback=%v want %v (methods=%v)", usedRollback, legacy, methods)
+			if fullReads != wantFullReads {
+				t.Errorf("full read fallbacks = %d, want %d", fullReads, wantFullReads)
 			}
 		})
 	}
@@ -407,6 +457,70 @@ func TestRuntimeAssistantRewindRoutingAndUnsupportedRuntimeCaps(t *testing.T) {
 	}
 }
 
+func TestRuntimeAssistantOfflineRowCanRewindWhenConnected(t *testing.T) {
+	n := codexTestNode(t)
+	if n.runtimes == nil {
+		n.runtimes = newRuntimeRegistry()
+	}
+	asstDir := identity.AssistantDir(n.home)
+	if err := os.MkdirAll(asstDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const agySID = "agy-11111111-2222-4333-8444-555555555599"
+	var calls int
+	agyConn, closeAgy := fakeRuntimePeer(t, func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.rewind" {
+			calls++
+			return map[string]any{
+				"prompt":        "edited prompt",
+				"restore":       "conversation",
+				"code_restored": false,
+				"input_cleared": true,
+				"history":       "new-hist",
+			}, nil
+		}
+		return map[string]any{}, nil
+	})
+	defer closeAgy()
+	hAgy := n.runtimes.add(agyConn)
+	var agyHello runtimeHello
+	agyHello.Runtime, agyHello.Agent, agyHello.Name = "agy", agyAgent, "Antigravity"
+	agyHello.Caps.Assistant, agyHello.Caps.Send, agyHello.Caps.Interrupt, agyHello.Caps.Rewind = true, true, true, true
+	hAgy.mu.Lock()
+	hAgy.hello = agyHello
+	hAgy.mu.Unlock()
+	n.state.put(agySID, sessionState{Cwd: asstDir, Launcher: "agy", RuntimeAssistant: true})
+
+	// An idle/offline-listed runtime assistant row can still rewind when its runtime is connected (#22457).
+	n.runtimes.setSessions(hAgy, normalizeRuntimeSessions(hAgy, []proto.Session{
+		{SessionID: agySID, Cwd: asstDir, Agent: agyAgent, Status: proto.StatusOffline},
+	}))
+	rawReq, _ := json.Marshal(map[string]any{
+		"session_id":     agySID,
+		"target_item_id": "2#0",
+		"restore":        "conversation",
+		"reason":         "edit",
+	})
+	out, err := n.handle(context.Background(), "session.rewind", rawReq)
+	if err != nil {
+		t.Fatalf("offline runtime assistant session.rewind failed: %v", err)
+	}
+	if calls != 1 || out.(map[string]any)["history"] != "new-hist" {
+		t.Fatalf("unexpected runtime assistant offline rewind result: calls=%d out=%+v", calls, out)
+	}
+
+	// Working and blocked runtime assistants remain refused with rewind_busy.
+	for _, st := range []string{proto.StatusWorking, proto.StatusBlocked} {
+		n.runtimes.setSessions(hAgy, normalizeRuntimeSessions(hAgy, []proto.Session{
+			{SessionID: agySID, Cwd: asstDir, Agent: agyAgent, Status: st},
+		}))
+		_, err := n.handle(context.Background(), "session.rewind", rawReq)
+		if code := rewindRPCErrorCode(t, err); code != rewindBusy {
+			t.Fatalf("status=%s: expected %s, got %q (%v)", st, rewindBusy, code, err)
+		}
+	}
+}
+
 func fakeRuntimePeer(t *testing.T, onCall func(method string, params json.RawMessage) (any, error)) (*rpc.Peer, func()) {
 	t.Helper()
 	aR, bW := io.Pipe()
@@ -424,4 +538,212 @@ func fakeRuntimePeer(t *testing.T, onCall func(method string, params json.RawMes
 		_ = aR.Close()
 		_ = bR.Close()
 	}
+}
+
+func TestCodexRewindAfterNonAuthoredInputs(t *testing.T) {
+	heartbeat := "<heartbeat><automation_id>auto-1</automation_id><current_time_iso>2026-12-08T09:00:00Z</current_time_iso><instructions>first ask</instructions></heartbeat>"
+	peerRelay := "<paseo-system version=\"1\" kind=\"agent-message\" source-agent-id=\"peer-1\" message-id=\"m1\">\nfirst ask\n</paseo-system>"
+	wakeNotice := "<paseo-system version=\"1\" kind=\"agent-notification\" source-agent-id=\"child-1\" message-id=\"m2\" event=\"finished\">\nAgent child-1 (helper) finished.\n</paseo-system>"
+	superviseRound := prompts.RenderSupervise(prompts.Supervise{
+		Fresh:   true,
+		Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "deploy", Kind: "review"}},
+	})
+	if !prompts.IsSuperviseRound(superviseRound) {
+		t.Fatalf("expected RenderSupervise(Fresh:true) to satisfy IsSuperviseRound")
+	}
+
+	type rolloutTurn struct {
+		turnID string
+		users  [][2]string // (itemID, text)
+	}
+	writeRollout := func(t *testing.T, path, threadID, cwd string, spec []rolloutTurn) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		meta, _ := json.Marshal(map[string]any{
+			"type":    "session_meta",
+			"payload": map[string]any{"id": threadID, "cwd": cwd},
+		})
+		lines = append(lines, string(meta))
+		for _, tr := range spec {
+			started, _ := json.Marshal(map[string]any{
+				"type":    "event_msg",
+				"payload": map[string]any{"type": "task_started", "turn_id": tr.turnID},
+			})
+			lines = append(lines, string(started))
+			for _, u := range tr.users {
+				uLine, _ := json.Marshal(map[string]any{
+					"type": "event_msg",
+					"payload": map[string]any{
+						"type":    "item_completed",
+						"turn_id": tr.turnID,
+						"item": map[string]any{
+							"type":    "UserMessage",
+							"id":      u[0],
+							"content": []map[string]any{{"type": "text", "text": u[1]}},
+						},
+					},
+				})
+				lines = append(lines, string(uLine))
+			}
+			aLine, _ := json.Marshal(map[string]any{
+				"type": "event_msg",
+				"payload": map[string]any{
+					"type":    "item_completed",
+					"turn_id": tr.turnID,
+					"item": map[string]any{
+						"type":    "AgentMessage",
+						"id":      "a-" + tr.turnID,
+						"content": []map[string]any{{"type": "text", "text": "Reply " + tr.turnID}},
+					},
+				},
+			})
+			done, _ := json.Marshal(map[string]any{
+				"type":    "event_msg",
+				"payload": map[string]any{"type": "task_complete", "turn_id": tr.turnID},
+			})
+			lines = append(lines, string(aLine), string(done))
+		}
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rawSpec := []rolloutTurn{
+		{turnID: "t1", users: [][2]string{{"u-t1", "<persona-context>live snapshot</persona-context>\nfirst ask"}, {"u-t1-steer", "first ask"}}},
+		{turnID: "t2", users: [][2]string{{"u-t2", heartbeat}}},
+		{turnID: "t3", users: [][2]string{{"u-t3", peerRelay}}},
+		{turnID: "t4", users: [][2]string{{"u-t4", wakeNotice}}},
+		{turnID: "t5", users: [][2]string{{"u-t5", superviseRound}}},
+		{turnID: "t6", users: [][2]string{{"u-t6", "<persona-context>live snapshot</persona-context>\nsecond ask"}}},
+	}
+
+	t.Run("resolveCodexTargetItem aligns with Codex turns and rejects non-authored targets", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rollout.jsonl")
+		writeRollout(t, path, "thr-1", t.TempDir(), rawSpec)
+		f := transcript.NewFile(path)
+		if _, _, err := f.RefreshSpan(); err != nil {
+			t.Fatal(err)
+		}
+
+		prompt, occ, after, canonicalID, err := resolveCodexTargetItem(f, "u-t1#0")
+		if err != nil {
+			t.Fatalf("resolveCodexTargetItem(u-t1#0) error = %v", err)
+		}
+		if prompt != "first ask" || occ != 2 || after != 6 || canonicalID != "u-t1#0" {
+			t.Fatalf("resolveCodexTargetItem(u-t1#0) = (%q, occ=%d, after=%d, id=%q), want (%q, occ=2, after=6, id=%q)",
+				prompt, occ, after, canonicalID, "first ask", "u-t1#0")
+		}
+
+		turns := []codexRewindTurn{
+			rewindTurn("t1", "<persona-context>live snapshot</persona-context>\nfirst ask", "first ask"),
+			rewindTurn("t2", heartbeat),
+			rewindTurn("t3", peerRelay),
+			rewindTurn("t4", wakeNotice),
+			rewindTurn("t5", superviseRound),
+			rewindTurn("t6", "<persona-context>live snapshot</persona-context>\nsecond ask"),
+		}
+		idx, matched, err := codexAssistantRewindTarget(turns, rewindOpts{Prompt: prompt, Occurrence: occ, PromptsAfter: &after})
+		if err != nil || idx != 0 || matched != "first ask" {
+			t.Fatalf("codexAssistantRewindTarget = (idx=%d, %q, err=%v), want (0, %q, nil)", idx, matched, err, "first ask")
+		}
+
+		// Native Codex target matching (without <persona-context> wrappers) also aligns.
+		nativeTurns := []codexRewindTurn{
+			rewindTurn("t1", "first ask", "first ask"),
+			rewindTurn("t2", heartbeat),
+			rewindTurn("t3", peerRelay),
+			rewindTurn("t4", wakeNotice),
+			rewindTurn("t5", superviseRound),
+			rewindTurn("t6", "second ask"),
+		}
+		idx, matched, err = codexRewindTarget(nativeTurns, rewindOpts{Prompt: prompt, Occurrence: occ, PromptsAfter: &after})
+		if err != nil || idx != 0 || matched != "first ask" {
+			t.Fatalf("codexRewindTarget = (idx=%d, %q, err=%v), want (0, %q, nil)", idx, matched, err, "first ask")
+		}
+
+		// Direct targeting of non-authored messages stays refused with rewindUnsupported.
+		for _, nonAuthoredID := range []string{"u-t1-steer#0", "u-t2#0", "u-t3#0", "u-t4#0", "u-t5#0"} {
+			if _, _, _, _, rerr := resolveCodexTargetItem(f, nonAuthoredID); rewindRPCErrorCode(t, rerr) != rewindUnsupported {
+				t.Fatalf("resolveCodexTargetItem(%s) code = %q (%v), want %q", nonAuthoredID, rewindRPCErrorCode(t, rerr), rerr, rewindUnsupported)
+			}
+		}
+
+		// A concurrently appended turn still triggers rewindMismatch.
+		turnsWithExtra := append(append([]codexRewindTurn(nil), turns...), rewindTurn("t7", "concurrent ask"))
+		if _, _, rerr := codexAssistantRewindTarget(turnsWithExtra, rewindOpts{Prompt: prompt, Occurrence: occ, PromptsAfter: &after}); rewindRPCErrorCode(t, rerr) != rewindMismatch {
+			t.Fatalf("concurrent extra turn code = %q (%v), want %q", rewindRPCErrorCode(t, rerr), rerr, rewindMismatch)
+		}
+	})
+
+	t.Run("end-to-end rewindCodexAssistant succeeds after trailing non-authored turns", func(t *testing.T) {
+		n := codexTestNode(t)
+		n.codices = newCodexRegistry()
+		home := sessionScopePath(t.TempDir())
+		n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+		asstDir := identity.AssistantDir(n.home)
+		if err := os.MkdirAll(asstDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const rawID = "11111111-2222-4333-8444-555555555599"
+		rollout := filepath.Join(home, "sessions", "2026", "12", "08", "rollout-2026-12-08T00-00-00-"+rawID+".jsonl")
+		spec := append([]rolloutTurn(nil), rawSpec...)
+		writeRollout(t, rollout, rawID, asstDir, spec)
+		sid := n.registerCodex(home, rawID, rollout)
+
+		var mu sync.Mutex
+		turns := []codexRewindTurn{
+			rewindTurn("t1", "<persona-context>live snapshot</persona-context>\nfirst ask", "first ask"),
+			rewindTurn("t2", heartbeat),
+			rewindTurn("t3", peerRelay),
+			rewindTurn("t4", wakeNotice),
+			rewindTurn("t5", superviseRound),
+			rewindTurn("t6", "<persona-context>live snapshot</persona-context>\nsecond ask"),
+		}
+		p, cx := newDynamicFakeCodex(t, n, sid, asstDir, func(method string, params map[string]any) (any, *codexError) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "initialize":
+				return map[string]any{"codexHome": home}, nil
+			case "thread/resume":
+				return map[string]any{"thread": map[string]any{"id": rawID, "path": rollout}}, nil
+			case "thread/read":
+				return map[string]any{"thread": map[string]any{"id": rawID, "status": map[string]any{"type": "idle"}}}, nil
+			case "thread/turns/list":
+				return map[string]any{"data": turns}, nil
+			case "thread/revert":
+				beforeID, _ := params["beforeTurnId"].(string)
+				for i, tr := range turns {
+					if tr.ID == beforeID {
+						turns = turns[:i]
+						spec = spec[:i]
+						break
+					}
+				}
+				writeRollout(t, rollout, rawID, asstDir, spec)
+				return map[string]any{"thread": map[string]any{"id": rawID, "path": rollout}}, nil
+			}
+			return map[string]any{}, nil
+		})
+		source, _ := n.codexAssistantResumeSource(sid, nil)
+		cx.resumeSource = source
+		if err := cx.start(t.Context(), sid, asstDir, true); err != nil {
+			t.Fatal(err)
+		}
+		n.mu.Lock()
+		n.procs[sid] = p
+		n.mu.Unlock()
+		n.state.put(sid, sessionState{Cwd: asstDir, Launcher: "codex"})
+
+		out, err := n.rewind(t.Context(), sid, rewindOpts{TargetItemID: "u-t1#0", Restore: RestoreConversation})
+		if err != nil {
+			t.Fatalf("rewindCodexAssistant(u-t1#0) after non-authored turns failed: %v", err)
+		}
+		if out["prompt"] != "first ask" || out["first_message"] != true {
+			t.Fatalf("unexpected rewind result: %+v", out)
+		}
+	})
 }

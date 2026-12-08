@@ -28,8 +28,16 @@ func init() {
 			b, _ := json.Marshal(prov)
 			return b, true
 		},
+		VolcProvider: func(name, key string) (json.RawMessage, bool) {
+			prov, ok := voice.VolcProvider(name, key)
+			if !ok {
+				return nil, false
+			}
+			b, _ := json.Marshal(prov)
+			return b, true
+		},
 		State: func(s builtinext.VoiceSources) (string, []string, error) {
-			cfg, err := voice.Merge(voice.Sources{Form: s.Form, Key: s.Key, TTSKey: s.TTSKey, HubJSON: s.HubJSON, Gateway: s.Gateway})
+			cfg, err := voice.Merge(voice.Sources{Form: s.Form, Key: s.Key, TTSKey: s.TTSKey, HubJSON: s.HubJSON, Gateway: s.Gateway, Volc: s.Volc})
 			if err != nil {
 				return "", nil, err
 			}
@@ -52,5 +60,6 @@ func init() {
 			}
 			return voice.New(cfg, hubURL, hubToken, logger).Handler(), nil
 		},
+		ShortenTranscriptionWaits: voice.ShortenTranscriptionWaits,
 	})
 }

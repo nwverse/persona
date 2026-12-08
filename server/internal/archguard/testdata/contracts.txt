@@ -5,8 +5,10 @@
 # protocol's schema, another module) are named by their full import path.
 internal/agentviewwire
 internal/aiwire
+internal/assistant/askround/askroundwire
 internal/assistantwire
 internal/buswire
+internal/changelogwire
 internal/cliwire
 internal/collabwire
 internal/connectorwire
@@ -16,10 +18,12 @@ internal/extwire
 internal/githubwire
 internal/imessagewire
 internal/kbwire
+internal/larkmeetingwire
 internal/larksyncwire
 internal/linkwire
 internal/mailwire
 internal/modapi
+internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto
 internal/proto
@@ -27,5 +31,6 @@ internal/recordingwire
 internal/relayproto
 internal/repositorywire
 internal/rpc
+internal/sessionhost
 internal/wireids
 github.com/nwverse/persona/sdk/go/wire

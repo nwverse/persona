@@ -1,0 +1,13 @@
+{
+  "$schema": "../../../../schema/module.schema.json",
+  "id": "web-publishing",
+  "api": 1,
+  "origin": "builtin",
+  "title": "Web publishing",
+  "feature": "module.web-publishing",
+  "mcp_tools": [
+    "web_publish",
+    "review_shares_list",
+    "review_comments_get"
+  ]
+}

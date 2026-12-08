@@ -17,6 +17,7 @@ const (
 	ScopeAssistantAsk            = extwire.ScopeAssistantAsk
 	ScopeSpaces                  = extwire.ScopeSpaces
 	ScopeCallPrefix              = extwire.ScopeCallPrefix
+	ScopeDeviceRelayPrefix       = extwire.ScopeDeviceRelayPrefix
 	ScopeInboxRead               = extwire.ScopeInboxRead
 	ScopeInboxWrite              = extwire.ScopeInboxWrite
 	ScopeKBImportStatus          = extwire.ScopeKBImportStatus
@@ -51,13 +52,14 @@ const (
 	ScopeLarkMessagesRead        = extwire.ScopeLarkMessagesRead
 	ScopeHealthArchiveRead       = extwire.ScopeHealthArchiveRead
 	ScopeAgentsAttention         = extwire.ScopeAgentsAttention
+	ScopeConversationsQuietWrite = extwire.ScopeConversationsQuietWrite
 )
 
 // HubScopes are the scopes, in the order the install screen lists them.
 var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsAttention, ScopeAgentsControl,
 	ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopeMachinesRead, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeNotify, ScopePushGrading, ScopeAssistantAsk, ScopeSpaces, ScopeAssistantRead, ScopeAssistantMemoryRead, ScopeAssistantEntriesRead, ScopeAssistantEntriesWrite,
 	ScopeTodosRead, ScopeTodosWrite, ScopeTasksSchedule, ScopeDecisionsRaise, ScopeBotsFeishuIdentity, ScopeBotsFeishuHandoff, ScopeLeadersRead, ScopeLeadersWrite, ScopeAssistantDispatchPolicy, ScopeAssistantStartDefaults, ScopeDispatchGuard, ScopeModels,
-	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeLarkMessagesRead, ScopeHealthArchiveRead}
+	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeConversationsQuietWrite, ScopeLarkMessagesRead, ScopeHealthArchiveRead}
 
 // InEveryScope says whether a token of every scope (an extension granted the hub's full token the old way, hub_api,
 // that gets one of every scope instead) has scope s. Scopes whose authority must be agreed to by name are left out:
@@ -69,15 +71,20 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSe
 // launchers.read (which names the hub's model providers, even through a redacted view),
 // browser.run (which runs scripts in a paired computer's browser),
 // tasks.schedule (which assigns target computers for pending tasks),
+// device.relay:<channel> (which communicates with paired devices on a named channel),
 // market.refresh_own (which spends the source marketplace's API quota),
 // lark.messages.read (which receives newly synced Lark message metadata events), and
 // bots.feishu.handoff (which makes the bot write in a group and can interrupt the owner), and
 // health.archive.read (which reads the owner's Apple Health records), and
-// assistant.entries.write (which writes managed rulebook rules the owner's conversations follow).
+// assistant.entries.write (which writes managed rulebook rules the owner's conversations follow), and
+// conversations.quiet_write (which leaves quiet bookkeeping notes in non-private assistant conversations).
 // bots.feishu.identity stays in every scope: it names the bot and holds no secret. agents.attention stays too: it is
 // event-only (opens no route) and tells less than agents.read, which every scope has.
 func InEveryScope(s string) bool {
-	return s != ScopeKBImportStatus && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite
+	if strings.HasPrefix(s, ScopeDeviceRelayPrefix) {
+		return false
+	}
+	return s != ScopeKBImportStatus && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite && s != ScopeConversationsQuietWrite
 }
 
 // EveryScope is the scopes of a token of every scope (InEveryScope), in HubScopes' order.
@@ -124,6 +131,7 @@ var scopeTitles = map[string]string{
 	ScopeTranscription:           "scope_transcription",
 	ScopeMarketRefreshOwn:        "scope_market_refresh_own",
 	ScopeAssistantEvents:         "scope_assistant_events",
+	ScopeConversationsQuietWrite: "scope_conversations_quiet_write",
 	ScopeLarkMessagesRead:        "scope_lark_messages_read",
 	ScopeHealthArchiveRead:       "scope_health_archive_read",
 }
@@ -138,6 +146,12 @@ func ScopeTitleIn(l i18n.Lang, s string) (string, bool) {
 			return "", false
 		}
 		return permissionText(l, "scope_call", i18n.Args{"id": id}), true
+	}
+	if ch, ok := strings.CutPrefix(s, ScopeDeviceRelayPrefix); ok {
+		if !idPattern.MatchString(ch) {
+			return "", false
+		}
+		return permissionText(l, "scope_device_relay", i18n.Args{"channel": ch}), true
 	}
 	key, ok := scopeTitles[s]
 	if !ok {
@@ -158,7 +172,7 @@ func hubLine(l i18n.Lang, title string, scopes []string) PermissionLine {
 		}
 	}
 	for _, s := range scopes {
-		if strings.HasPrefix(s, ScopeCallPrefix) {
+		if strings.HasPrefix(s, ScopeCallPrefix) || strings.HasPrefix(s, ScopeDeviceRelayPrefix) {
 			t, _ := ScopeTitleIn(l, s)
 			what = append(what, t)
 		}

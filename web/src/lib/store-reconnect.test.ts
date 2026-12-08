@@ -7,6 +7,12 @@ import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
 import { clientInstance } from "./device-id";
 
+let firstMessages: Promise<void> | undefined;
+vi.mock("./first-screen-gate", () => ({
+  afterFirstMessages: () => firstMessages ?? Promise.resolve(),
+  isFirstScreenGateOpen: () => firstMessages === undefined,
+}));
+
 class FakeSocket {
   static OPEN = 1;
   static all: FakeSocket[] = [];
@@ -46,6 +52,7 @@ let fetcher: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  firstMessages = undefined;
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal("location", { protocol: "http:", host: "hub" });
@@ -70,6 +77,68 @@ function online(features?: string[], receiptVersion?: number) {
   expect(getState().conn).toBe("online");
   return s;
 }
+
+describe("personal Agents on hello", () => {
+  const sources = "/api/v1/agents", prefs = `${sources}/prefs`, sessions = `${sources}/sessions`;
+  const reads = () => fetched(fetcher).filter((path) => [sources, prefs, sessions].includes(path)).sort();
+  const retireLogin = [
+    ["logout", reset],
+    ["a credential change", () => vi.stubGlobal("localStorage", { getItem: () => "replacement-token", setItem: () => {}, removeItem: () => {} })],
+  ] as const;
+  let openGate: () => void;
+
+  beforeEach(() => {
+    firstMessages = new Promise<void>((resolve) => {
+      openGate = () => { firstMessages = undefined; resolve(); };
+    });
+  });
+
+  it("waits for the first messages before reading sources and sessions, and reads prefs at hello", async () => {
+    online(["sessions_list", "agents_page_counts"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([prefs]);
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([sources, prefs, sessions]);
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toContain(`${sessions}?summary=1&limit=50&with_counts=1`);
+  });
+
+  it("reads immediately on a non-resumed reconnect after the gate opens", async () => {
+    online();
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    fetcher.mockClear();
+    online();
+    expect(reads()).toEqual([sources, prefs, sessions]);
+  });
+
+  it("schedules only one cold read across non-resumed hellos before the gate opens", async () => {
+    online();
+    online();
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([sources, prefs, prefs, sessions]);
+  });
+
+  it.each(retireLogin)("drops the pending read after %s", async (_reason, retire) => {
+    online();
+    retire();
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([prefs]);
+  });
+
+  it.each(retireLogin)("schedules a new read at hello after %s while the gate is still closed", async (_reason, retire) => {
+    online();
+    retire();
+    fetcher.mockClear();
+    online();
+    expect(reads()).toEqual([prefs]);
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([sources, prefs, sessions]);
+  });
+});
 
 describe("reconnecting", () => {
   it("trusts send receipts only after this socket's authenticated capability hello", () => {
@@ -332,14 +401,16 @@ describe("the facts behind the pill (lib/connection.ts)", () => {
 });
 
 describe("a slow refresh() does not put back an older snapshot", () => {
-  type Held = Record<string, ((body: unknown) => void)[]>;
+  type Held = Record<string, ((body: unknown, init?: ResponseInit) => void)[]>;
   /** GETs whose path is in `held` wait until their turn is resolved; the rest answer `answers[path]` (or {}) at once. */
   function holdFetch(held: string[], answers: Record<string, unknown> = {}): Held {
     const turns: Held = Object.fromEntries(held.map((p) => [p, []]));
-    const reply = (body: unknown) => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(body) });
+    const reply = (body: unknown, { status = 200, headers }: ResponseInit = {}) => ({
+      ok: status === 200, status, headers: new Headers(headers), text: async () => status === 304 ? "" : JSON.stringify(body),
+    });
     fetcher.mockImplementation(async (url: string) => {
       const path = new URL(String(url), "http://hub").pathname.replace(/^\/api\/v1/, "");
-      if (turns[path]) return reply(await new Promise((r) => turns[path].push(r)));
+      if (turns[path]) return new Promise((resolve) => turns[path].push((body, init) => resolve(reply(body, init))));
       return reply(answers[path] ?? {});
     });
     return turns;
@@ -348,19 +419,39 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
   };
   const session = (machine_id: string, session_id: string, state: string) => ({ machine_id, session_id, state, title: session_id });
+  const validators = (path: string) => fetcher.mock.calls
+    .filter(([url]) => new URL(String(url), "http://hub").pathname === `/api/v1${path}`)
+    .map(([, init]) => new Headers(init?.headers).get("If-None-Match"));
+  const todoValidators = () => validators("/todos");
 
-  it("lets a fast hello supply the only initial sidebar reads", async () => {
-    online();
-    await vi.advanceTimersByTimeAsync(300);
-    expect(fetched(fetcher).filter((p) => p === "/api/v1/assistant")).toHaveLength(1);
-    expect(fetched(fetcher).filter((p) => p === "/api/v1/todos")).toHaveLength(1);
+  it("starts both cold sidebar reads before the socket opens and waits for them on hello", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    const sock = last();
+    expect(sock.readyState).toBe(0);
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
+
+    sock.open();
+    sock.push({ type: "hello" });
+    await settle();
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
+
+    turns["/assistant"][0]({ main: "initial" });
+    turns["/todos"][0]({ todos: [] });
+    await settle();
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(turns["/todos"]).toHaveLength(2);
+    turns["/assistant"][1]({ main: "current" });
+    turns["/todos"][1]({ todos: [] });
+    await settle();
   });
 
   it("shows cold sidebar data before a slow hello and refreshes again on hello", async () => {
     const turns = holdFetch(["/assistant", "/todos"]);
     connect();
     last().open();
-    await vi.advanceTimersByTimeAsync(300);
     expect(turns["/assistant"]).toHaveLength(1);
     expect(turns["/todos"]).toHaveLength(1);
     turns["/assistant"][0]({ main: "initial" });
@@ -377,14 +468,72 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     expect(getState().todos.map((todo) => todo.id)).toEqual(["current"]);
   });
 
-  it("discards a cold sidebar read that finishes after a newer hello read", async () => {
+  it("serializes the first hello reads behind their respective cold sidebar reads", async () => {
+    const etag = 'W/"t1-initial"';
+    const assistantETag = 'W/"a1-initial"';
     const turns = holdFetch(["/assistant", "/todos"]);
     connect();
     last().open();
-    await vi.advanceTimersByTimeAsync(300);
+    expect(todoValidators()).toEqual([null]);
+    expect(turns["/assistant"]).toHaveLength(1);
+    last().push({ type: "hello" });
+    await settle();
+    expect(todoValidators()).toEqual([null]);
+    expect(turns["/assistant"]).toHaveLength(1);
+
+    turns["/todos"][0]({ todos: [{ id: "initial" }] }, { headers: { ETag: etag } });
+    await settle();
+    expect(todoValidators()).toEqual([null, etag]);
+    expect(turns["/assistant"]).toHaveLength(1);
+    const list = getState().todos;
+    expect(list.map((todo) => todo.id)).toEqual(["initial"]);
+    turns["/todos"][1](null, { status: 304 });
+    await settle();
+    expect(getState().todos).toBe(list);
+    expect(getState().todosError).toBeNull();
+
+    turns["/assistant"][0]({ manager: "assistant", main: "initial" }, { headers: { ETag: assistantETag } });
+    await settle();
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(getState().loaded).toBe(false);
+    expect(validators("/assistant")).toEqual([null, assistantETag]);
+    const initial = getState().assistant;
+    expect(initial?.main).toBe("initial");
+    turns["/assistant"][1](null, { status: 304 });
+    await settle();
+    expect(getState().assistant).toEqual(initial);
+    expect(getState().loaded).toBe(true);
+    expect(todoValidators()).toEqual([null, etag]);
+    expect(turns["/assistant"]).toHaveLength(2);
+  });
+
+  it("re-reads both lists normally when the cold reads fail after hello", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    last().push({ type: "hello" });
+    turns["/assistant"][0]({}, { status: 503 });
+    turns["/todos"][0]({}, { status: 503 });
+    await settle();
+    expect(todoValidators()).toEqual([null, null]);
+    expect(turns["/assistant"]).toHaveLength(2);
+    turns["/assistant"][1]({ main: "current" });
+    turns["/todos"][1]({ todos: [{ id: "current" }] });
+    await settle();
+    expect(getState().assistant?.main).toBe("current");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["current"]);
+    expect(getState().assistantError).toBeNull();
+    expect(getState().todosError).toBeNull();
+  });
+
+  it("discards a cold sidebar read that finishes after a replacement socket's hello read", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
     expect(turns["/assistant"]).toHaveLength(1);
     expect(turns["/todos"]).toHaveLength(1);
-    // Data changes before non-resumed hello: hello must issue fresh post-hello reads, not join pre-hello snapshots.
+    reconnectNow();
+    last().open();
     last().push({ type: "hello" });
     expect(turns["/assistant"]).toHaveLength(2);
     expect(turns["/todos"]).toHaveLength(2);
@@ -399,18 +548,18 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     expect(getState().loaded).toBe(true);
   });
 
-  it("coalesces passive pre-hello reads with the cold timer, but detaches them at non-resumed hello", async () => {
+  it("coalesces passive pre-hello reads with the startup reads and detaches them on a non-resumed reconnect", async () => {
     const turns = holdFetch(["/assistant", "/todos"]);
     connect();
     last().open();
-    await vi.advanceTimersByTimeAsync(300);
-    // Passive mounts in the same pre-hello boundary coalesce with the 250ms fallback timer.
     void refreshAssistant({ coalesce: true }).catch(() => {});
     void refreshTodos({ coalesce: true });
     expect(turns["/assistant"]).toHaveLength(1);
     expect(turns["/todos"]).toHaveLength(1);
 
-    // Non-resumed hello crosses the freshness boundary: issues fresh reads and detaches pre-hello GETs.
+    // Non-resumed reconnect issues fresh reads and detaches pre-hello GETs.
+    reconnectNow();
+    last().open();
     last().push({ type: "hello" });
     expect(turns["/assistant"]).toHaveLength(2);
     expect(turns["/todos"]).toHaveLength(2);
@@ -434,7 +583,7 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     fetcher.mockImplementation(async () => new Response("{}", { status: 503 }));
     connect();
     last().open();
-    await vi.advanceTimersByTimeAsync(300);
+    await settle();
     expect(getState().assistantError).toBeTruthy();
     expect(getState().todosError).toBeTruthy();
     holdFetch([], { "/assistant": { main: "recovered" }, "/todos": { todos: [{ id: "recovered" }] } });
@@ -449,7 +598,6 @@ describe("a slow refresh() does not put back an older snapshot", () => {
   it("drops cold sidebar responses after the credential changes", async () => {
     const turns = holdFetch(["/assistant", "/todos"]);
     connect();
-    await vi.advanceTimersByTimeAsync(300);
     vi.stubGlobal("localStorage", { getItem: () => "other-token" });
     turns["/assistant"][0]({ main: "old" });
     turns["/todos"][0]({ todos: [{ id: "old" }] });
@@ -457,6 +605,32 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     expect(getState().assistant).toBeNull();
     expect(getState().todos).toEqual([]);
     expect(getState().todosLoaded).toBe(false);
+  });
+
+  it("does not wait for cold reads from a previous credential at hello", () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    vi.stubGlobal("localStorage", { getItem: () => "other-token" });
+    last().push({ type: "hello" });
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(turns["/todos"]).toHaveLength(2);
+  });
+
+  it.each([
+    ["disconnect", disconnect],
+    ["a credential change", () => vi.stubGlobal("localStorage", { getItem: () => "other-token" })],
+  ] as const)("drops waiting hello reads after %s", async (_reason, retire) => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    last().push({ type: "hello" });
+    retire();
+    turns["/assistant"][0]({ main: "initial" });
+    turns["/todos"][0]({ todos: [{ id: "initial" }] });
+    await settle();
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
   });
 
   it("a machines push that comes while GET /machines is out wins over its answer", async () => {

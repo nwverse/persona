@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -706,6 +707,22 @@ func (h *Manager) syncExtensionNode(ctx context.Context, p *extension.Extension,
 		ps.keepNodeState(id, p.Record.Version, m.cfg.ID, proto.PluginNodeState{ID: proto.PluginNodeExtensionID(id), Version: p.Record.Version, Revision: extensionNodeRevision(p), State: extensionNodeOffline})
 		return nil
 	}
+	if builtinNodeHandoff(id) {
+		// #16271: a hand-off id's package program starts only for the approved official provider and only on a node
+		// that announces builtin_handoffs. A non-official same-id package is never started (its row explains why);
+		// an older node keeps its built-in reader and the row shows the existing update-personad state.
+		blocked := proto.PluginNodeState{ID: proto.PluginNodeExtensionID(id), Version: p.Record.Version, Revision: extensionNodeRevision(p)}
+		switch {
+		case !approvedIMessageProvider(p.Record, h.marketSpec):
+			blocked.State, blocked.Error = "error", i18n.T(h.contextLang(ctx), "hub-imessage.reader_not_official")
+			ps.keepNodeState(id, p.Record.Version, m.cfg.ID, blocked)
+			return nil
+		case !m.handsOff(id):
+			blocked.State, blocked.Error = extensionNodeOutdated, i18n.T(h.contextLang(ctx), "hub-extension_nodes.node_outdated")
+			ps.keepNodeState(id, p.Record.Version, m.cfg.ID, blocked)
+			return nil
+		}
+	}
 	st, prog := h.startExtensionNode(ctx, p, m)
 	// A state the machine reports after this answer but before this write (a program that stops right after it
 	// started) would be overwritten by the answer until the next sync or report. Not observed: of 557 traced sync
@@ -1027,16 +1044,67 @@ func (h *Manager) nodesCall(ctx context.Context, id string, params json.RawMessa
 	if pl == nil || pl.Manifest.NodeProgram() == nil {
 		return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "nodes.call: the plugin has no program on computers"}
 	}
+	authorize := isOpAuthorizeCall(id, p.Method)
+	if authorize && !extensionVersionAtLeast(pl.Record.Version, opAuthorizeMinVersion) {
+		return nil, opAuthorizeUpdateRequiredError()
+	}
 	m := h.machineByID(p.Machine)
 	if m == nil || !h.extensions.nodeRunsOn(ctx, pl, m) {
 		return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: fmt.Sprintf("nodes.call: not switched on for machine %s", p.Machine)}
+	}
+	if builtinNodeHandoff(id) {
+		// #16271: only the approved official Messages package may use the imessage node contract, and its calls are
+		// scoped to the reader's list and contact-scoped content reads (imessageNodeCallScope).
+		if !approvedIMessageProvider(pl.Record, h.marketSpec) {
+			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "nodes.call: only the official Messages extension may read Messages"}
+		}
+		if err := imessageNodeCallScope(p.Method, p.Params); err != nil {
+			return nil, err
+		}
+		// Hand to Persona is enforced by the host, not trusted to the package (design §5):
+		// imessageContentHanded is a lock-free atomic snapshot of the bridge (presence + the live Hand-to-Persona
+		// AI flag), the live visibility config combined with the record's published capability bit, and the derived
+		// Package record E (the switch applied to the registry under the per-id lock). It never takes the connector
+		// Registry lock, so an off AI/visibility flip closes the gate before its reconcile runs. Otherwise the four
+		// content reads answer not_handed (including the pre-reconciliation window and a generic switch changed
+		// while held). connector.list stays allowed via scope.
+		if imessageContentMethod(p.Method) && !h.imessageContentHanded() {
+			return nil, &rpc.Error{Code: imessagewire.CodeNotHanded, Message: "Hand to Persona is off for Messages"}
+		}
 	}
 	if !m.isOnline() {
 		return nil, &rpc.Error{Code: extensionNodeOffline, Message: "machine " + p.Machine + " is offline"}
 	}
 	var out json.RawMessage
-	if err := m.call(ctx, "plugin.node.call", proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(id), Method: p.Method, Params: proto.PluginNodeCallParams(p.Params)}, &out); err != nil {
+	call := proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(id), Method: p.Method, Params: proto.PluginNodeCallParams(p.Params)}
+	if authorize {
+		cleaned, err := authorizeNodeParams(p.Params)
+		if err != nil {
+			return nil, &rpc.Error{Code: extension.CodeUnsupported, Message: "nodes.call: op.authorize params must be a JSON object"}
+		}
+		call.Params = proto.PluginNodeCallParams(cleaned)
+		// The explicit approval probe may wait for the desktop owner. Ordinary nodes.call keeps the caller's deadline.
+		cctx, cancel := context.WithTimeout(ctx, opAuthorizeCallBudget)
+		defer cancel()
+		ctx = cctx
+		// Refuse a stale node program that predates the Hub's package revision instead of letting it answer with the
+		// old quiet-refresh behavior. Nodes too old for these fields ignore them; unknown_method below covers those.
+		call.Version = pl.Record.Version
+		call.Revision = extensionNodeRevision(pl)
+	}
+	if err := m.call(ctx, "plugin.node.call", call, &out); err != nil {
+		if authorize && isUnknownNodeMethod(err) {
+			return nil, opAuthorizeUpdateRequiredError()
+		}
 		return nil, err
+	}
+	if authorize {
+		if _, err := parseOpAuthorizeAnswer(out); err != nil {
+			if errors.Is(err, errOpAuthorizeStateMissing) {
+				return nil, opAuthorizeUpdateRequiredError()
+			}
+			return nil, &rpc.Error{Code: "invalid_response", Message: "op.authorize returned an unreadable answer; update the 1Password extension and try again"}
+		}
 	}
 	return out, nil
 }
@@ -1057,8 +1125,8 @@ func (h *Manager) serveNodeExtensionHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	m := h.machineByID(mid)
 	prefix := "/api/v1/extensions/" + requestedID + "/-/machines/" + mid
-	// /transcription/ is the manager's only, on a computer too (transcription.go).
-	if p == nil || p.Manifest.NodeProgram() == nil || !p.Manifest.Node.HTTP || m == nil || transcriptionPath(strings.TrimPrefix(r.URL.Path, prefix)) ||
+	// /transcription/ and /meeting-audio/ are the manager's only, on a computer too.
+	if p == nil || p.Manifest.NodeProgram() == nil || !p.Manifest.Node.HTTP || m == nil || transcriptionPath(strings.TrimPrefix(r.URL.Path, prefix)) || meetingAudioPath(strings.TrimPrefix(r.URL.Path, prefix)) ||
 		!h.extensions.nodeRunsOn(r.Context(), p, m) {
 		writeErrCode(w, http.StatusNotFound, "not_found", fmt.Errorf("plugin %s serves nothing on machine %s", id, mid))
 		return

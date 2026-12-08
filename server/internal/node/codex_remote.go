@@ -81,6 +81,7 @@ type remoteThread struct {
 	startingPersonaTurn bool
 	externalTurn        bool
 	joined              bool
+	archived            bool // app-server notified thread/archived; cleared on thread/unarchived or new turn
 	// provisional marks an in-flight coldResume pre-registration: incoming requests and notifications for the thread
 	// are accepted, while codexOwner does not advertise ownership until thread/resume succeeds.
 	provisional bool
@@ -407,6 +408,7 @@ func (c *codexRemote) close() {
 			ids = append(ids, t.publicID)
 		}
 		c.mu.Unlock()
+		c.n.cx.forgetChildApprovals(c, "")
 		if wire != nil {
 			wire.mu.Lock()
 			wire.closed = true
@@ -610,6 +612,16 @@ type remoteThreadData struct {
 	Status remoteThreadStatus `json:"status"`
 }
 
+func (d remoteThreadData) parentThread() string {
+	if d.ParentThreadID != "" {
+		return d.ParentThreadID
+	}
+	if parent, _, sub := codexSourceObject(d.Source); sub {
+		return firstNonEmpty(parent, "parent-managed")
+	}
+	return ""
+}
+
 func (c *codexRemote) refresh() error {
 	snapshot := time.Now()
 	c.mu.Lock()
@@ -759,10 +771,7 @@ dispatch:
 		if d.Model != "" { // an app-server that reports a thread's settings (older ones do not: keep what join said)
 			t.model, t.effort = d.Model, d.Effort
 		}
-		t.parent = d.ParentThreadID
-		if t.parent == "" && strings.Contains(string(d.Source), "subAgent") {
-			t.parent = "parent-managed"
-		}
+		t.parent = d.parentThread()
 		if t.parent != "" && validID(t.parent) {
 			// Keep the raw thread ID: decorateCodexSession maps ancestry to public IDs once.
 			c.n.registerCodex(c.spec.Home, t.parent, "")
@@ -771,10 +780,15 @@ dispatch:
 			t.files = map[string][]string{}
 		}
 		t.status = d.Status.sessionStatus()
-		if d.Status.Type != "active" {
+		if d.Status.Type == "active" {
+			t.archived = false
+		} else {
 			t.turn = ""
 			t.partial = ""
 			t.buffer = nil
+			if t.archived && t.status == proto.StatusDone {
+				t.status = proto.StatusIdle
+			}
 		}
 		for _, turn := range d.Turns {
 			if turn.Status == "inProgress" && turn.ID != t.ended {
@@ -826,7 +840,7 @@ dispatch:
 			t.personaTurn, t.startingPersonaTurn, t.externalTurn = old.personaTurn, old.startingPersonaTurn, old.externalTurn
 			t.plan = old.plan
 			if old.revision != seenRevision[raw] || old.provisional {
-				t.joined, t.turn, t.partial, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.turn, old.partial, old.files, old.status, old.revision, old.buffer, old.lastDelta
+				t.joined, t.archived, t.turn, t.partial, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.archived, old.turn, old.partial, old.files, old.status, old.revision, old.buffer, old.lastDelta
 				t.failure, t.failureKind, t.ended = old.failure, old.failureKind, old.ended
 				t.serviceTier, t.serviceTierRevision = old.serviceTier, old.serviceTierRevision
 				t.model, t.effort = old.model, old.effort // an effort just set (codex_effort.go) over a read from before it
@@ -908,6 +922,12 @@ func (c *codexRemote) readOrder(reads []string) {
 	})
 }
 
+// ownerQueueControls are a thread's queue controls under its connected app-server owner: Edit and Delete withdraw a
+// queued submission through it for a top-level thread (#25130); Send now never goes through it.
+func ownerQueueControls(c *codexRemote, t remoteThread) (edit, sendNow *bool) {
+	return proto.Bool(c.wire != nil && t.parent == ""), proto.Bool(false)
+}
+
 func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
 	if n.codexBlocked(id) {
 		return nil, remoteThread{}, errors.New("会话 ID 与另一来源重复，不能判断操作目标")
@@ -916,6 +936,10 @@ func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
 	if !known {
 		return nil, remoteThread{}, errCodexNoOwner
 	}
+	return n.codexSourceOwner(src)
+}
+
+func (n *Node) codexSourceOwner(src codexSource) (*codexRemote, remoteThread, error) {
 	n.codices.mu.Lock()
 	var remotes []*codexRemote
 	for _, c := range n.codices.remotes {
@@ -1147,6 +1171,7 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 	t.revision++
 	c.threads[src.thread] = t
 	c.mu.Unlock()
+	c.n.cx.forgetChildApprovals(c, id)
 	closeReady()
 	c.n.codices.mu.Lock()
 	if c.n.codices.config.Joined == nil {
@@ -1235,6 +1260,9 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 		c.threads[t.id] = current
 	}
 	c.mu.Unlock()
+	if ok {
+		c.n.cx.forgetChildApprovals(c, id)
+	}
 	if remember && ok {
 		c.n.codices.mu.Lock()
 		c.n.codices.config.Joined[id] = c.spec.ID
@@ -1349,6 +1377,8 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			queueErr := c.wire.call(ctx, "thread/queue/add", queueParams, &ack)
 			if queueErr == nil && ack.QueuedSubmission.ID != "" {
 				markSendQueued(ctx)
+				n.appendCodexQueueText(t.id, text)
+				n.refreshCodexQueueFromWire(c, t.id)
 				n.notifyCodex()
 				return nil
 			}
@@ -1412,7 +1442,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			}
 			params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
 			st, _ := n.state.get(id)
-			leavingPlan = st.AppMode == "plan"
+			leavingPlan = codexModeIsReadOnly(st.AppMode)
 			if leavingPlan || decision.afterMode != "default" {
 				approval, _ := codexPolicy(decision.afterMode)
 				if leavingPlan && (decision.afterMode == "default" || decision.afterMode == "acceptEdits") {
@@ -1420,6 +1450,12 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 				}
 				params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(decision.afterMode, "")
 			}
+		}
+	}
+	if method == "turn/start" && (!planDecision || decision.afterMode == "") && n.state != nil {
+		if st, ok := n.state.get(id); ok && codexModeIsReadOnly(st.AppMode) {
+			spec := codexPolicySpec(st.AppMode)
+			params["approvalPolicy"], params["sandboxPolicy"] = spec.approval, spec.sandboxPolicy("")
 		}
 	}
 	if method == "turn/start" {
@@ -1466,7 +1502,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	}
 	if leavingPlan {
 		n.state.update(id, func(st *sessionState) bool {
-			if st.AppMode != "plan" {
+			if !codexModeIsReadOnly(st.AppMode) {
 				return false
 			}
 			st.AppMode = decision.afterMode
@@ -1620,13 +1656,15 @@ func (c *codexRemote) message(m codexMessage) {
 		return
 	}
 	if m.Method == "serverRequest/resolved" {
+		key := codexRequestKey(ev.RequestID)
 		c.mu.Lock()
-		c.finished[codexRequestKey(ev.RequestID)] = true
-		a := c.asks[codexRequestKey(ev.RequestID)]
+		c.finished[key] = true
+		a := c.asks[key]
 		if a != nil && a.thread == ev.ThreadID {
-			delete(c.asks, codexRequestKey(ev.RequestID))
+			delete(c.asks, key)
 		}
 		c.mu.Unlock()
+		c.n.cx.settleChildApproval(c, codexApprovalRequest{thread: ev.ThreadID, id: key})
 		if a != nil && a.thread == ev.ThreadID {
 			if c.n.peer != nil {
 				_ = c.n.peer.Notify("interaction.dismiss", map[string]any{"id": a.interaction})
@@ -1652,18 +1690,34 @@ func (c *codexRemote) message(m codexMessage) {
 	case "thread/status/changed":
 		t.status = ev.Status.sessionStatus()
 		if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
+			t.archived = false
 			if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
 				t.externalTurn = true
 			}
 		} else {
+			if t.archived && t.status == proto.StatusDone {
+				t.status = proto.StatusIdle
+			}
 			t.externalTurn = false
 			t.personaTurn = ""
 			t.startingPersonaTurn = false
 		}
 		refresh = true
+	case "thread/archived":
+		t.ended = firstNonEmpty(t.turn, t.ended)
+		t.status, t.turn, t.partial, t.buffer = proto.StatusIdle, "", "", nil
+		t.externalTurn, t.personaTurn, t.startingPersonaTurn = false, "", false
+		t.archived = true
+		emit, refresh = true, true
+	case "thread/unarchived":
+		t.archived = false
+		refresh = true
 	case "thread/closed":
 		t.ended = firstNonEmpty(t.turn, t.ended)
 		t.status, t.turn, t.partial, t.buffer = proto.StatusDone, "", "", nil
+		if t.archived {
+			t.status = proto.StatusIdle
+		}
 		t.externalTurn, t.personaTurn, t.startingPersonaTurn = false, "", false
 		emit, refresh = true, true
 	case "thread/name/updated":
@@ -1671,7 +1725,10 @@ func (c *codexRemote) message(m codexMessage) {
 			t.title = *ev.ThreadName
 		}
 		refresh = true
-	case "thread/queue/changed", "turn/plan/updated":
+	case "thread/queue/changed":
+		refresh = true
+		c.n.refreshCodexQueueFromWire(c, ev.ThreadID) // project the queue for Web rows (#21867)
+	case "turn/plan/updated":
 		refresh = true
 	case "thread/reverted":
 		invalidateCodexPaginated(c.spec.Home)
@@ -1679,6 +1736,7 @@ func (c *codexRemote) message(m codexMessage) {
 		t.buffer = nil
 		emit, refresh = true, true
 	case "turn/started":
+		t.archived = false
 		t.turn = ev.Turn.ID
 		t.status = proto.StatusWorking
 		if t.startingPersonaTurn || (ev.Turn.ID != "" && ev.Turn.ID == t.personaTurn) {
@@ -1792,7 +1850,7 @@ func (c *codexRemote) message(m codexMessage) {
 	}
 	switch m.Method {
 	case "turn/started", "turn/completed", "thread/settings/updated", "thread/reverted",
-		"thread/status/changed", "thread/closed", "thread/name/updated", "thread/queue/changed", "item/plan/delta", "turn/plan/updated":
+		"thread/status/changed", "thread/archived", "thread/unarchived", "thread/closed", "thread/name/updated", "thread/queue/changed", "item/plan/delta", "turn/plan/updated":
 		c.n.notifyCodex()
 	}
 }

@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import PersonaWire
 import WidgetKit
 
 /// Writes the Home Screen widgets' snapshot (docs/apple/home-widgets.md「Data: the snapshot」): what the app shows, in
@@ -230,8 +231,16 @@ final class HomeWidgetWriter {
             return data(part)
         }
         let common = data(Common(paired: s.paired, look: s.look))
+        var agents = s.agents
+        agents.moreDoneRows = nil
+        var attentionAgents = s.agents
+        attentionAgents.rows.removeAll { $0.state == .working }
+        attentionAgents.more.working += s.agents.rows.count { $0.state == .working }
+        var inbox = s.inbox
+        inbox?.actionItems = nil
         let parts: [HomeKind: Data] = [
-            .agents: data(s.agents) + data(s.machines.map { [$0.id, $0.name] }),
+            .agents: data(agents) + data(s.machines.map { [$0.id, $0.name] }),
+            .attention: data(attentionAgents) + data(s.today) + data(s.todos) + data(s.inbox) + data(s.conversations),
             .today: data(s.today),
             .todos: data(s.todos),
             .usage: data(s.usage),
@@ -241,7 +250,7 @@ final class HomeWidgetWriter {
             .water: intakePart(water: true),
             .protein: intakePart(water: false),
             .healthToday: data(s.health) + data(s.activity) + data(s.intake),
-            .inbox: data(s.inbox),
+            .inbox: data(inbox),
         ]
         return parts.mapValues { common + $0 }
     }
@@ -272,11 +281,12 @@ extension AppModel {
     func openWidget(_ kind: HomeKind) {
         switch kind {
         case .agents: selectedTab = .chats
+        case .attention: openHomeQuickAction(.message(conversationID: nil))
         case .inbox:
             openNavigationEntry(.inbox)
         case .record: MeetingRecorder.openRecordings()
         case .today, .todos:
-            openNavigationEntry(.todos)
+            openNavigationEntry(.todosCalendar)
         case .usage, .computers: showShellPage(.machines)
         case .health, .water, .protein, .healthToday: showShellPage(.health)
         }
@@ -316,6 +326,7 @@ extension AppModel {
         guard s.paired else { return s }
         let look = fleetLook
         s.look = .init(name: persona.name, package: look.package)
+        s.conversations = homeConversationChoices()
         let sessions = scoped(allSessions)
         let cardRow = cardSessionResolver()
         let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
@@ -341,7 +352,7 @@ extension AppModel {
         let data = HomeWidgetData.shared
         let now = Date()
         s.today = HomeToday.build(calendar: data.events, days: data.days, hub: HomeToday.hubMeetings(TasksStore.shared, now: now), now: now)
-        s.todos = HomeTodos.build(TodoStore.shared.todos, ticks: HomeWidgetActions.ticks, now: now)
+        s.todos = HomeTodos.build(TodoStore.shared.todos, ticks: HomeWidgetActions.ticks, now: now, views: TodoStore.shared.views)
         let stats = mergedFleet().stats
         s.usage = HomeUsage.build(UsageWindows.live(UsageWindowsStore.shared.accounts, now: now), tokens: stats?.tokens ?? 0,
                                   tpm: stats?.tpm ?? 0, hourly: data.hourly, spent: data.spentToday(now))
@@ -351,6 +362,23 @@ extension AppModel {
         // Only said when off, so the file is what it was with the module on (#15214).
         if RecordingModule.allowance == .off { s.recordingModule = .off }
         return s
+    }
+
+    private func homeConversationChoices() -> [HomeSnapshot.Conversation] {
+        let main = assistantMain
+        let directions = Set(assistantLeaders)
+        var choices: [HomeSnapshot.Conversation] = assistantConversations.compactMap { conversation in
+            let id = conversation.sessionID
+            guard !id.isEmpty, id != main?.sessionID else { return nil }
+            return .init(id: id, title: directionNames[id] ?? conversation.displayTitle,
+                         role: directions.contains(id) ? .direction : .recent,
+                         updatedAt: conversation.updatedAt?.timeIntervalSince1970)
+        }
+        if let main {
+            choices.append(.init(id: main.sessionID, title: assistantShownName, role: .main,
+                                 updatedAt: latest(main)?.updatedAt?.timeIntervalSince1970))
+        }
+        return HomeSnapshot.Conversation.pickerOrder(choices)
     }
 }
 
@@ -391,8 +419,15 @@ enum HomeToday {
 enum HomeTodos {
     static let shown = 8
 
-    static func build(_ todos: [TodoItem], ticks: [String: HomeSnapshot.Tick], now: Date, calendar: Calendar = .current) -> HomeSnapshot.Todos {
-        let open = todos.filter { !$0.isDone && TodoListLogic.matches($0, .today, now: now, calendar: calendar) }
+    static func build(_ todos: [TodoItem], ticks: [String: HomeSnapshot.Tick], now: Date, calendar: Calendar = .current,
+                      views: [String: TodoSummary] = [:]) -> HomeSnapshot.Todos {
+        let superseded = todos.contains(where: \.failedToStart)
+            ? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
+            : Set<String>()
+        let open = todos.filter {
+            !$0.isDone && !superseded.contains($0.id) && views[$0.id]?.isSuperseded != true
+                && TodoListLogic.matches($0, .today, now: now, calendar: calendar)
+        }
         func key(_ t: TodoItem) -> (Int, Date, Int) {
             (TodosLogic.isOverdue(t, now: now, calendar: calendar) ? 0 : 1,
              TodoListLogic.due(t, calendar: calendar) ?? .distantFuture, t.priority == "high" ? 0 : 1)
@@ -400,7 +435,8 @@ enum HomeTodos {
         let sorted = open.sorted { key($0) < key($1) }
         return .init(items: sorted.prefix(shown).map { t in
             .init(id: t.id, title: t.title, due: t.dueAt?.timeIntervalSince1970,
-                  overdue: TodosLogic.isOverdue(t, now: now, calendar: calendar), tick: ticks[t.id])
+                  overdue: TodosLogic.isOverdue(t, now: now, calendar: calendar),
+                  dueBy: t.dueAt == nil ? TodosLogic.dueBy(t, calendar: calendar)?.timeIntervalSince1970 : nil, tick: ticks[t.id])
         }, count: open.count, overdue: open.count { TodosLogic.isOverdue($0, now: now, calendar: calendar) })
     }
 }
@@ -469,7 +505,7 @@ enum HomeWidgetActions {
 }
 
 /// The Agents widget's rows, as the Agents tab lists them: who waits for you first (oldest first, one row per session,
-/// `AgentsNeedsYou`), then who works (longest first), then who finished and is unread (newest first); only what the
+/// `AgentsNeedsYou`), then who works and who finished unread (both newest first); only what the
 /// tab's badge counts (`TabBadges.place`: no muted agents, no quiet task's agents). Past `HomeSnapshot.Agents.cap` rows
 /// are counted, not listed.
 enum HomeAgents {
@@ -489,8 +525,13 @@ enum HomeAgents {
             sessions.filter { !$0.assistant && $0.countedState == state && place($0.key) == .agents
                 && !listed.contains($0.machineID + "/" + $0.sessionID) }
         }
-        let working = others(.working).sorted { ($0.stateSince ?? .distantFuture) < ($1.stateSince ?? .distantFuture) }
-        let done = others(.unread).sorted { ($0.stateSince ?? .distantPast) > ($1.stateSince ?? .distantPast) }
+        func newest(_ a: Session, _ b: Session) -> Bool {
+            let aTime = a.stateSince ?? a.updatedAt ?? .distantPast
+            let bTime = b.stateSince ?? b.updatedAt ?? .distantPast
+            return aTime == bTime ? a.key.path < b.key.path : aTime > bTime
+        }
+        let working = others(.working).sorted(by: newest)
+        let done = others(.unread).sorted(by: newest)
         for (list, state) in [(working, HomeSnapshot.AgentState.working), (done, .done)] {
             for s in list {
                 rows.append(.init(id: s.machineID + "/" + s.sessionID, title: s.displayTitle, state: state,
@@ -501,12 +542,17 @@ enum HomeAgents {
         }
         var out = HomeSnapshot.Agents()
         out.rows = Array(rows.prefix(HomeSnapshot.Agents.cap))
-        for row in rows.dropFirst(HomeSnapshot.Agents.cap) {
+        let overflow = rows.dropFirst(HomeSnapshot.Agents.cap)
+        for row in overflow {
             switch row.state {
             case .needsYou: out.more.needsYou += 1
             case .working: out.more.working += 1
             case .done: out.more.done += 1
             }
+        }
+        if out.more.done > 0 {
+            let room = HomeSnapshot.Agents.cap - out.rows.count { $0.state == .done }
+            out.moreDoneRows = Array(overflow.lazy.filter { $0.state == .done }.prefix(room))
         }
         return out
     }
@@ -519,12 +565,20 @@ enum HomeInbox {
     static let shown = 5
 
     static func build(_ store: InboxStore) -> HomeSnapshot.Inbox {
-        let open = store.scopedItems.filter { !$0.isDone }.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
-        return .init(needsYou: store.actionCount, unread: store.unreadCount, latest: open.prefix(shown).map { item in
+        let open = store.scopedItems.filter { !$0.isDone }.sorted {
+            let a = $0.updatedAt ?? $0.startedAt ?? .distantPast
+            let b = $1.updatedAt ?? $1.startedAt ?? .distantPast
+            return a == b ? $0.id < $1.id : a > b
+        }
+        func row(_ item: InboxItem) -> HomeSnapshot.Message {
             .init(id: item.id, sender: item.sender ?? item.title, summary: item.summary ?? item.preview ?? item.title,
-                  at: (item.updatedAt ?? item.startedAt ?? .now).timeIntervalSince1970, urgent: item.urgent == true,
+                  at: (item.updatedAt ?? item.startedAt)?.timeIntervalSince1970 ?? 0, urgent: item.urgent == true,
                   needsYou: item.triage == .action)
-        })
+        }
+        let needsYou = open.filter { $0.triage == .action }
+        let actions = needsYou.filter { $0.urgent == true } + needsYou.filter { $0.urgent != true }
+        return .init(needsYou: store.actionCount, unread: store.unreadCount, latest: open.prefix(shown).map(row),
+                     actionItems: actions.prefix(shown).map(row))
     }
 }
 #endif

@@ -13,10 +13,13 @@
 /android/core/rustcore-android/ @chyroc @szupzj18
 /apple/modules-core-only.yml @chyroc @szupzj18
 /apple/modules.yml @chyroc @szupzj18
+/apple/Packages/PersonaAgentSwitch/ @chyroc @szupzj18
 /apple/Packages/PersonaCore/ @chyroc @szupzj18
 /apple/Packages/PersonaKit/ @chyroc @szupzj18
 /apple/Packages/PersonaModuleAPI/ @chyroc @szupzj18
+/apple/Packages/PersonaNavigationSchedules/ @chyroc @szupzj18
 /apple/Packages/PersonaWire/ @chyroc @szupzj18
+/apple/Packages/TasksKernel/Sources/TasksKernel/ @chyroc @szupzj18
 /apple/Persona/App/Modules.swift @chyroc @szupzj18
 /native/ @chyroc @szupzj18
 /native/iphone-bridge/
@@ -41,6 +44,7 @@
 /scripts/test/test_core_references_no_module.py @chyroc @szupzj18
 /scripts/test/test_merge_pr_sh.py @chyroc @szupzj18
 /scripts/test/test_module_classification.py @chyroc @szupzj18
+/scripts/test/test_module_e2e_console.py @chyroc @szupzj18
 /scripts/test/test_module_flags.py @chyroc @szupzj18
 /scripts/test/test_module_schema.py @chyroc @szupzj18
 /sdk/go/ @chyroc @szupzj18
@@ -49,12 +53,13 @@
 /server/internal/orcart/
 /server/internal/protectedapps/
 /server/internal/modules/briefing/
+/server/internal/modules/cache-monitor/
 /server/internal/modules/engines-extra/
 /server/internal/modules/execution-pools/
 /server/internal/modules/github/
 /server/internal/modules/health/
 /server/internal/modules/imessage/
-/server/internal/modules/knowledge-ui/
+/server/internal/modules/knowledge-history/
 /server/internal/modules/lark/
 /server/internal/modules/mail/
 /server/internal/modules/office/
@@ -62,9 +67,11 @@
 /server/internal/modules/phone-extra/
 /server/internal/modules/recording/
 /server/internal/modules/screen-share/
+/server/internal/modules/second-opinion/
 /server/internal/modules/task-workspace/
 /server/internal/modules/voice/
 /server/internal/modules/volc/
+/server/internal/modules/web-publishing/
 /server/internal/modules/weekly-review/
 /server/scripts/transcribelive/
 /web/eslint.modules.config.mjs @chyroc @szupzj18

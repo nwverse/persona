@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -7,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -37,102 +39,6 @@ func (b *blockingStartHub) DeviceCall(ctx context.Context, p DeviceCall) (json.R
 		<-b.release
 	}
 	return b.Hub.DeviceCall(ctx, p)
-}
-
-func todoHandoffHTTPReq(t *testing.T, s *Service, method, path, body, role string) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	if role != "" {
-		req.Header.Set(RoleHeader, role)
-	}
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, req)
-	return w
-}
-
-func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, TaskBrief) {
-	t.Helper()
-	e := newThreadEnv(t, store)
-	ctx := context.Background()
-	e.f.launcherList = []proto.Launcher{
-		{Name: "claude", Agent: "claude"},
-		{Name: "profiles-ag", Agent: "claude"},
-		{Name: "codex", Agent: "codex"},
-	}
-	e.f.ownModels = true
-
-	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	brief, err := e.s.putTaskBrief(ctx, briefRecord{
-		StartedBy:    briefByOwner,
-		Conversation: "m1",
-		Goal:         "Eliminate duplicate refresh calls under concurrent 401s",
-		Request:      &BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
-		DoneWhen:     []string{"go test -race passes", "no duplicate refresh requests"},
-		OutOfBounds:  []string{"Do not change wire schema"},
-	}, todo.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent); err != nil {
-		t.Fatal(err)
-	}
-	if st := e.s.todoDB(); st != nil {
-		_, err := st.InsertTodoDecision(ctx, db.TodoDecisionRow{
-			ID:        "dec_1",
-			TodoID:    todo.ID,
-			Question:  "How should refresh be serialized?",
-			Choice:    "Single-flight per token key",
-			Reason:    "Avoids lock contention across unrelated tokens",
-			Source:    db.DecisionCard,
-			CreatedAt: time.Now().UTC(),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	srcSess.MachineID = "box"
-	srcSess.Cwd = "/code/app"
-	srcSess.Agent = srcAgent
-	srcSess.Launcher = srcLauncher
-	srcSess.PermissionMode = srcPerm
-	if srcSess.UpdatedAt.IsZero() {
-		srcSess.UpdatedAt = time.Now().UTC()
-	}
-	e.sessions("box", srcSess)
-
-	e.f.nodes = map[string]nodeAnswer{
-		DeviceSessionItems: func(_ string, _ json.RawMessage) (any, error) {
-			return map[string]any{
-				"items": []proto.Item{
-					{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Fix the refresh race in server/auth.go"},
-					{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Edit", ToolUseID: "t1",
-						ToolInput: json.RawMessage(`{"file_path":"server/auth.go"}`)},
-					{Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "t2",
-						ToolInput: json.RawMessage(`{"command":"go test ./internal/auth"}`)},
-					{Seq: 4, Role: "user", Kind: proto.KindToolResult, ToolUseID: "t2", IsError: true,
-						Text: "FAIL github.com/nwverse/persona/server/internal/auth\nexit code: 1"},
-					{Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "Identified the race in refreshLocked; updating tests next."},
-				},
-				"has_more": false,
-			}, nil
-		},
-		"git.review": func(_ string, _ json.RawMessage) (any, error) {
-			return proto.GitReview{
-				Root:  "/code/app",
-				Scope: proto.ReviewUncommitted,
-				Base:  proto.GitReviewBase{Hash: "1111222233334444", Short: "1111222", Subject: "base commit"},
-				Head:  &proto.GitReviewHead{Hash: "1111222233334444", Short: "1111222", Branch: "fix/auth-race"},
-				Files: []proto.GitReviewFile{
-					{Path: "server/auth.go", Status: "modified", Added: 18, Deleted: 4},
-					{Path: ".env.local", Status: "modified", Refused: true},
-				},
-			}, nil
-		},
-	}
-	return e, todoNow(e.s, todo.ID), brief
 }
 
 // Acceptance Criterion A1:
@@ -249,7 +155,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			if h.DiffRef == nil || h.DiffRef.Scope != proto.ReviewUncommitted || h.DiffRef.BaseShort != "1111222" || h.DiffRef.Branch != "fix/auth-race" {
 				t.Fatalf("diff_ref mismatch: %+v", h.DiffRef)
 			}
-			if !strings.Contains(h.Summary, "server/auth.go (+18/-4)") || !strings.Contains(h.Summary, ".env.local [refused]") {
+			if !strings.Contains(h.Summary, "server/auth.go (+18/-4)") || !strings.Contains(h.Summary, ".env.local [refused]") || !strings.Contains(h.Summary, "Initial task prompt:\nInvestigate and fix the refresh race.") {
 				t.Fatalf("summary missing workspace snapshot or refused marker:\n%s", h.Summary)
 			}
 			if utf8.RuneCountInString(h.Summary) > todoHandoffMaxRunes {
@@ -420,73 +326,56 @@ func TestTodoContextHandoffInterruptionFixturesWithoutOldModelResponse(t *testin
 }
 
 // Acceptance Criterion A2 (part 2):
-// A safety refusal or unresolved approval stays visible. A switch never grants approval,
-// raises permissions, or replays the blocked action. Defer if the old execution cannot safely
-// relinquish the workspace.
+// Provider safety refusals stay visible while allowing explicit switching and continuation.
+// Unresolved approvals, permission non-escalation, and workspace quiescence remain enforced.
 func TestTodoContextHandoffSafetyRefusalApprovalPermissionAndQuiescence(t *testing.T) {
-	t.Run("safety_refusal_blocks_every_switch_path", func(t *testing.T) {
-		safetySess := proto.Session{
-			SessionID:     "agent01",
-			Status:        proto.StatusDone,
-			State:         proto.StateIdle,
-			TurnError:     "The model's safeguards flagged this request.",
-			TurnErrorKind: proto.TurnErrorUser,
-			ModelFallback: &proto.ModelRefusal{
-				Subtype:       "model_refusal_fallback",
-				OriginalModel: "claude-opus",
-				Category:      proto.ModelRecoveryReasonSafeguards,
-				Explanation:   "the model's safety classifier refused the request",
-			},
-		}
-		e, todo, _ := setupHandoffFixture(t, nil, "claude", "claude", "default", safetySess)
-
-		// 1. Direct owner handoff refused with 409 safety_refusal.
-		w := todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
-			`{"operation_id":"op_safety","launcher":"codex"}`, "")
-		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "safety_refusal") {
-			t.Fatalf("expected 409 safety_refusal, got %d %s", w.Code, w.Body.String())
-		}
-
-		// 2. task_plan.continues refused before creating a plan card.
-		args, _ := json.Marshal(map[string]any{
-			"tasks": []map[string]any{{
-				"title":         "Try switch after refusal",
-				"prompt":        "Continue on codex",
-				"machine":       "box",
-				"cwd":           "/code/app",
-				"launcher":      "codex",
-				"role":          "worker",
-				"continues":     todo.ID,
-				"continues_why": "Attempt switch",
-			}},
-		})
-		if _, err := e.s.toolTaskPlan(context.Background(), "m1", args); err == nil || !strings.Contains(err.Error(), "safety refusal") {
-			t.Fatalf("task_plan.continues did not block safety refusal: %v", err)
-		}
-
-		// 3. agent_switch and agents_switch refuse safety-refused sessions too.
-		ft, _ := switchRig(t)
-		safetyRow := agentRow("s1safe0001", "sub", proto.StatusIdle)
-		safetyRow.ModelFallback = safetySess.ModelFallback
-		safetyRow.TurnError = safetySess.TurnError
-		ft.sessions("mac", safetyRow)
-		if _, err := switchTool(ft, map[string]any{"machine": "mac", "session_id": "s1safe0001", "launcher": "work", "text": "go on"}); err == nil || !strings.Contains(err.Error(), "safety refusal") {
-			t.Fatalf("agent_switch did not block safety refusal: %v", err)
-		}
-		batchRes, err := batchSwitch(ft, map[string]any{"launcher": "work", "agents": []map[string]any{{"machine": "mac", "session_id": "s1safe0001"}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(batchRes, "refused, nothing changed") || !strings.Contains(batchRes, "safety refusal") {
-			t.Fatalf("agents_switch did not refuse safety refusal:\n%s", batchRes)
-		}
-		if len(nodeCalls(ft.f)) != 0 {
-			t.Fatalf("safety refusal triggered node calls: %+v", nodeCalls(ft.f))
-		}
-
-		// Predecessor was never stopped and no replacement started.
-		if len(e.f.stopped) != 0 || len(e.f.starts) != 0 {
-			t.Fatalf("safety refusal triggered stop/start: stops=%d starts=%d", len(e.f.stopped), len(e.f.starts))
+	t.Run("safety_refusal_allows_every_switch_path_and_preserves_visibility", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, turnErr, kind string
+			answered            bool
+		}{
+			{"direct_safeguards_refusal", "The model's safeguards flagged this request.", proto.TurnErrorUser, false},
+			{"fallback_then_503_turn_error", "API Error: 503 Service Unavailable", proto.TurnErrorTransient, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fb := proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: "claude-opus", FallbackModel: "claude-sonnet", Category: proto.ModelRecoveryReasonSafeguards, Explanation: "safety classifier refused", FallbackAnswered: tc.answered}
+				safetySess := proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle, TurnError: tc.turnErr, TurnErrorKind: tc.kind, ModelFallback: &fb}
+				e, todo, _ := setupHandoffFixture(t, nil, "claude", "claude", "default", safetySess)
+				w := todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff", `{"operation_id":"op_safety","launcher":"codex"}`, "")
+				if w.Code != http.StatusOK || len(e.f.stopped) != 1 || len(e.f.starts) != 1 {
+					t.Fatalf("handoff = %d stops=%d starts=%d body=%s", w.Code, len(e.f.stopped), len(e.f.starts), w.Body.String())
+				}
+				e2, todo2, _ := setupHandoffFixture(t, nil, "claude", "claude", "default", safetySess)
+				args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{"title": "Switch after refusal", "prompt": "Continue on codex", "machine": "box", "cwd": "/code/app", "launcher": "codex", "role": "worker", "continues": todo2.ID, "continues_why": "Switch provider"}}})
+				if _, err := e2.s.toolTaskPlan(context.Background(), "m1", args); err != nil {
+					t.Fatalf("task_plan.continues blocked safety refusal: %v", err)
+				}
+				ft, _ := switchRig(t)
+				row1, row2, row3 := agentRow("s1safe0001", "sub", proto.StatusIdle), agentRow("s2safe0002", "sub", proto.StatusIdle), agentRow("s3safe0003", "sub", proto.StatusWorking)
+				row1.ModelFallback, row1.TurnError, row1.TurnErrorKind = &fb, tc.turnErr, tc.kind
+				row2.ModelFallback, row2.TurnError, row2.TurnErrorKind = &fb, tc.turnErr, tc.kind
+				ft.sessions("mac", row1, row2, row3)
+				if _, err := switchTool(ft, map[string]any{"machine": "mac", "session_id": "s1safe0001", "launcher": "work", "text": "go on"}); err != nil {
+					t.Fatalf("agent_switch blocked safety refusal: %v", err)
+				}
+				batchRes, err := batchSwitch(ft, map[string]any{"launcher": "work", "agents": []map[string]any{{"machine": "mac", "session_id": "s2safe0002"}, {"machine": "mac", "session_id": "s3safe0003"}}})
+				if err != nil || !strings.Contains(batchRes, "switched, nothing sent") || !strings.Contains(batchRes, "queued: busy now") {
+					t.Fatalf("agents_switch = %q err=%v", batchRes, err)
+				}
+				row3.Status, row3.State, row3.ModelFallback, row3.TurnError, row3.TurnErrorKind = proto.StatusDone, proto.StateIdle, &fb, tc.turnErr, tc.kind
+				ft.sessions("mac", row1, row2, row3)
+				waitFor(t, "queued switch after safety refusal", func() bool {
+					for _, c := range nodeCalls(ft.f) {
+						if c.Method == DeviceSessionSwitch && bytes.Contains(c.Params, []byte(`"s3safe0003"`)) {
+							return true
+						}
+					}
+					return false
+				})
+				if got, ok := ft.s.decoratedSession("mac", "s1safe0001"); !ok || got.ModelFallback == nil || got.ModelFallback.Category != proto.ModelRecoveryReasonSafeguards {
+					t.Fatalf("ModelFallback visibility lost: %+v", got.ModelFallback)
+				}
+			})
 		}
 	})
 
@@ -1143,8 +1032,8 @@ func TestTodoContextHandoffPlanContinuationOrderingGuards(t *testing.T) {
 		}
 		e.sessions("box2")
 		reset := time.Now().Add(2 * time.Hour)
-		e.s.recordHealth(ctx, "box", "claude", healthResult{
-			err: "You've hit your usage limit", kind: errKindUsageLimit, resetsAt: &reset, source: healthSourceSession,
+		e.s.models().RecordHealth(ctx, "box", "claude", models.HealthResult{
+			Err: "You've hit your usage limit", Kind: models.ErrKindUsageLimit, ResetsAt: &reset, Source: models.HealthSourceSession,
 		})
 		e.s.mainPlansWait = false
 
@@ -1225,8 +1114,8 @@ func TestTodoContextHandoffOwnerValidationBeforeStoppingPredecessor(t *testing.T
 			State:     proto.StateWorking,
 		})
 		reset := time.Now().Add(2 * time.Hour)
-		e.s.recordHealth(context.Background(), "box", "codex", healthResult{
-			err: "You've hit your usage limit", kind: errKindUsageLimit, resetsAt: &reset, source: healthSourceSession,
+		e.s.models().RecordHealth(context.Background(), "box", "codex", models.HealthResult{
+			Err: "You've hit your usage limit", Kind: models.ErrKindUsageLimit, ResetsAt: &reset, Source: models.HealthSourceSession,
 		})
 		w := todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/todos/"+todo.ID+"/handoff",
 			`{"operation_id":"op_unhealthy","launcher":"codex"}`, "")
@@ -1351,127 +1240,6 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	if starts := startCalls(e.f); len(starts) != 1 || starts[0]["op_id"] != seen.ID {
 		t.Fatalf("standard launch did not use the committed handoff identity: %+v", starts)
 	}
-}
-
-type failingHandoffStore struct {
-	Store
-	todoStore
-	mu                 sync.Mutex
-	rows               map[string]db.TodoContextHandoffRow
-	byOp               map[string]string
-	failUpdateDelivery error
-	failLinkAgent      error
-	linkAttempts       int
-}
-
-func newFailingHandoffStore(base Store, failUpdateDelivery, failLinkAgent error) *failingHandoffStore {
-	if base == nil {
-		base = &memStore{}
-	}
-	return &failingHandoffStore{
-		Store:              base,
-		rows:               map[string]db.TodoContextHandoffRow{},
-		byOp:               map[string]string{},
-		failUpdateDelivery: failUpdateDelivery,
-		failLinkAgent:      failLinkAgent,
-	}
-}
-
-func (f *failingHandoffStore) CreateTodoContextHandoff(_ context.Context, r db.TodoContextHandoffRow) (*db.TodoContextHandoffRow, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	opKey := r.TodoID + "|" + r.OperationID
-	if id, exists := f.byOp[opKey]; exists {
-		cp := f.rows[id]
-		return &cp, false, nil
-	}
-	f.rows[r.ID] = r
-	f.byOp[opKey] = r.ID
-	cp := r
-	return &cp, true, nil
-}
-
-func (f *failingHandoffStore) UpdateTodoContextHandoffDelivery(_ context.Context, id, targetMachine, targetSession, targetAgent, deliveryStatus, deliveryError string, at time.Time) (*db.TodoContextHandoffRow, error) {
-	if f.failUpdateDelivery != nil {
-		return nil, f.failUpdateDelivery
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r, ok := f.rows[id]
-	if !ok {
-		return nil, errors.New("not found")
-	}
-	if targetMachine != "" {
-		r.TargetMachine = targetMachine
-	}
-	if targetSession != "" {
-		r.TargetSession = targetSession
-	}
-	if targetAgent != "" {
-		r.TargetAgent = targetAgent
-	}
-	r.DeliveryStatus = deliveryStatus
-	r.DeliveryError = deliveryError
-	r.UpdatedAt = at
-	if deliveryStatus == handoffDeliveryAccepted && r.DeliveredAt == nil {
-		r.DeliveredAt = &at
-	}
-	f.rows[id] = r
-	cp := r
-	return &cp, nil
-}
-
-func (f *failingHandoffStore) GetTodoContextHandoff(_ context.Context, id string) (*db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r, ok := f.rows[id]; ok {
-		cp := r
-		return &cp, nil
-	}
-	return nil, nil
-}
-
-func (f *failingHandoffStore) GetTodoContextHandoffByOperation(_ context.Context, todoID, operationID string) (*db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if id, ok := f.byOp[todoID+"|"+operationID]; ok {
-		cp := f.rows[id]
-		return &cp, nil
-	}
-	return nil, nil
-}
-
-func (f *failingHandoffStore) ListTodoContextHandoffs(_ context.Context, todoID string) ([]db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []db.TodoContextHandoffRow
-	for _, r := range f.rows {
-		if r.TodoID == todoID {
-			out = append(out, r)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.TodoContextHandoffRow) int {
-		if byTime := b.CreatedAt.Compare(a.CreatedAt); byTime != 0 {
-			return byTime
-		}
-		return strings.Compare(b.ID, a.ID)
-	})
-	return out, nil
-}
-
-func (f *failingHandoffStore) ListTodoDecisions(_ context.Context, _ string, _ bool) ([]db.TodoDecisionRow, error) {
-	return nil, nil
-}
-
-func (f *failingHandoffStore) LinkTodoAgentWithSource(_ context.Context, _, _, _, _, _, _, _, _, _ string, _ time.Time, _ ...*db.TodoRun) ([]string, error) {
-	f.mu.Lock()
-	f.linkAttempts++
-	err := f.failLinkAgent
-	f.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	return nil, nil
 }
 
 func TestTodoContextHandoffReviewRegressions(t *testing.T) {
@@ -1963,6 +1731,13 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 						t.Fatal(err)
 					}
 					res, err := e.s.toolTaskPlan(ctx, "m1", raw)
+					if tc.readonly && tc.target == "agy" {
+						assertReadonlyUnsupported(t, err)
+						if starts := e.f.started(); len(starts) != 0 {
+							t.Fatalf("G19-refused readonly agy retry started %d agent(s)", len(starts))
+						}
+						return
+					}
 					if err != nil || !strings.Contains(res, "without asking") {
 						t.Fatalf("authorized switch did not auto-start: %s %v", res, err)
 					}

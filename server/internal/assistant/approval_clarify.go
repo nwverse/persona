@@ -108,6 +108,9 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if proto.InternalMaintenanceApproval(ix) {
 		return s.waitOneShotPreparedCard(ctx, ix, op)
 	}
+	if out, ok, err := s.tryAutonomousPreparedCard(ctx, ix, op); ok {
+		return out, err
+	}
 	live := ix.MachineID != "" && ix.SessionID != ""
 	if live {
 		// Clarification needs an exact live conversation for the owner's question
@@ -989,9 +992,9 @@ func (s *Service) approvalAnswerTurnEnded(r SessionRef) {
 	s.clarificationTurnEnded(r.MachineID, r.SessionID)
 }
 
-// approvalBook is defined here; its durable journal implementation is in
-// approval_journal.go.
+// approvalBook holds approval delivery and one-time continuation grants.
 type approvalBook struct {
+	detached      detachedGrantBook // approval_detached.go owns the grant lifecycle.
 	mu            sync.Mutex
 	loaded        bool
 	list          []approvalJournalEntry

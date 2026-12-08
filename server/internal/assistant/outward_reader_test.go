@@ -88,15 +88,13 @@ func TestOutwardConversationsReadNoPrivateProfile(t *testing.T) {
 		t.Errorf("the user's conversation lost the view once no start was under way:\n%s", get)
 	}
 
-	// Where conversations come from cannot be read: every conversation reads less.
+	// Where conversations come from cannot be read: none can be told from a side chat, so each is refused (#25702).
 	s.origins.mu.Lock()
 	s.origins.loaded = false
 	s.origins.mu.Unlock()
-	st.mu.Lock()
-	st.failSetting = errors.New("down")
-	st.mu.Unlock()
-	if get, _ := read("mine"); strings.Contains(get, "too slow to answer") || !strings.Contains(get, "leads the sample project") {
-		t.Errorf("origins unreadable:\n%s", get)
+	st.FailSettings(errors.New("down"))
+	if _, err := runTool(s, "mine", "kb_get", map[string]any{"kind": "people", "id": "p1"}); err == nil || strings.Contains(err.Error(), "too slow") {
+		t.Errorf("origins unreadable: %v", err)
 	}
 }
 

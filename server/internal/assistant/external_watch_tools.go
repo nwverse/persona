@@ -13,6 +13,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -132,6 +133,7 @@ func (s *Service) toolWatchSource(ctx context.Context, call ToolCall, raw json.R
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
+		s.broadcastWatchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"watch": saved})
 	case "resume":
 		text, err := s.resumeExternalWatchTool(ctx, call, store, space, in)
@@ -153,6 +155,7 @@ func (s *Service) toolWatchSource(ctx context.Context, call ToolCall, raw json.R
 		if err := store.DeleteExternalWatch(ctx, in.WatchID); err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
+		s.broadcastWatchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"deleted": true, "watch_id": in.WatchID})
 	default:
 		return proto.TextResult("action must be create, list, pause, resume, or delete", true)
@@ -196,6 +199,7 @@ func (s *Service) createExternalWatchTool(ctx context.Context, call ToolCall, st
 		if err != nil {
 			return "", err
 		}
+		s.broadcastWatchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
@@ -257,6 +261,7 @@ func (s *Service) resumeExternalWatchTool(ctx context.Context, call ToolCall, st
 			}
 			return "", err
 		}
+		s.broadcastWatchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
@@ -302,7 +307,7 @@ func (s *Service) watchOwnerConsentVerified(ctx context.Context, machine, sessio
 	if !userRequested {
 		return false
 	}
-	texts, ok := s.verifiedOwnerTurnTexts(ctx, machine, session)
+	texts, ok := s.schedule().VerifiedOwnerTurnTexts(ctx, machine, session)
 	if !ok {
 		return false
 	}
@@ -321,7 +326,7 @@ func ownerTextRequestsWatchCreate(text string) bool {
 }
 
 func ownerTextRequestsWatchResume(text, watchID, watchTitle string) bool {
-	if !ownerRecurringEditActionRe.MatchString(text) {
+	if !schedule.OwnerRecurringEditActionRe.MatchString(text) {
 		return false
 	}
 	if ownerWatchTargetRe.MatchString(text) || ownerWatchCreateRe.MatchString(text) {

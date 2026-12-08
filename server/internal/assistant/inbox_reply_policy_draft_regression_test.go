@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -86,9 +88,9 @@ func TestInboxReplyPolicyDraftPolicyExitAfterDeviceChangeIsStaleLegacySchema(t *
 					return
 				}
 				h.setConfig(func(c *assistantwire.InboxConfig) { tc.change(c.ReplyPolicy) })
-				h.inbox.mu.Lock()
+				h.Service.inbox.mu.Lock()
 				it.Title = "Synthetic newer state from another device"
-				h.inbox.mu.Unlock()
+				h.Service.inbox.mu.Unlock()
 			}, "Synthetic draft that must not become a stale transient result")
 
 			code, out := inboxCall(t, h.routes(), "POST", "/api/v1/inbox/"+it.ID+"/draft", `{}`)
@@ -137,16 +139,16 @@ func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistenceLegacySchema(t *
 			afterCalls := 0
 			st.after = func() {
 				afterCalls++
-				h.inbox.mu.Lock()
-				defer h.inbox.mu.Unlock()
+				h.Service.inbox.mu.Lock()
+				defer h.Service.inbox.mu.Unlock()
 				mirror := mirroredLegacyReply(it)
 				tc.mutate(it)
 				if mirror == nil || mirroredLegacyReply(it) != mirror {
 					t.Errorf("%s mutation did not preserve the original mirror pointer", tc.name)
 				}
 			}
-			h.setStore(func() Store { return st })
-			text, err := h.draftReply(t.Context(), it.ID, "")
+			h.Service.setStore(func() Store { return st })
+			text, err := h.Service.draftReply(t.Context(), it.ID, "")
 			if afterCalls != 1 {
 				t.Errorf("successful publication write hook ran %d times, want once", afterCalls)
 			}
@@ -164,18 +166,18 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYILegacySchema(t *test
 	h, _, it := handledHub(t)
 	cfg := legacyReplyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	it.Tier = TierFYI
 	it.Agent = nil
 	it.Handling = nil
 	it.Context = "Synthetic replyable FYI request: arrange the Thursday project sync"
 	it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev = "", "", "", ""
 	it.ReplyReviewed = false
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	const wantDraft = "Synthetic on-demand reply for an FYI item"
 	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"ordinary_coordination"}`, wantDraft)
 
-	text, err := h.draftReply(t.Context(), it.ID, "")
+	text, err := h.Service.draftReply(t.Context(), it.ID, "")
 	if err != nil {
 		t.Errorf("replyable FYI on-demand draft error = %v, want on-demand classification followed by generation", err)
 	}
@@ -231,9 +233,9 @@ func TestInboxReplyPolicyDraftPolicyExitAfterDeviceChangeIsStale(t *testing.T) {
 					return
 				}
 				h.setConfig(func(c *assistantwire.InboxConfig) { tc.change(c.ReplyPolicy) })
-				h.inbox.mu.Lock()
+				h.Service.inbox.mu.Lock()
 				it.Title = "Synthetic newer state from another device"
-				h.inbox.mu.Unlock()
+				h.Service.inbox.mu.Unlock()
 			}, `{"category":"ordinary_coordination"}`, "Synthetic draft that must not become a stale transient result")
 
 			code, out := inboxCall(t, h.routes(), "POST", "/api/v1/inbox/"+it.ID+"/draft", `{}`)
@@ -275,16 +277,16 @@ func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistence(t *testing.T) {
 			afterCalls := 0
 			st.after = func() {
 				afterCalls++
-				h.inbox.mu.Lock()
-				defer h.inbox.mu.Unlock()
+				h.Service.inbox.mu.Lock()
+				defer h.Service.inbox.mu.Unlock()
 				mirror := mirroredLegacyReply(it)
 				tc.mutate(it)
 				if mirror == nil || mirroredLegacyReply(it) != mirror {
 					t.Errorf("%s mutation did not preserve the original mirror pointer", tc.name)
 				}
 			}
-			h.setStore(func() Store { return st })
-			text, err := h.draftReply(t.Context(), it.ID, "")
+			h.Service.setStore(func() Store { return st })
+			text, err := h.Service.draftReply(t.Context(), it.ID, "")
 			if afterCalls != 1 {
 				t.Errorf("successful publication write hook ran %d times, want once", afterCalls)
 			}
@@ -302,7 +304,7 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYI(t *testing.T) {
 	h, _, it := handledHub(t)
 	cfg := replyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	it.Tier = TierFYI
 	it.Agent = nil
 	it.Handling = nil
@@ -316,11 +318,11 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYI(t *testing.T) {
 	{
 		replyPolicyTestSetReviewed(it, false)
 	}
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	const wantDraft = "Synthetic on-demand reply for an FYI item"
 	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"ordinary_coordination"}`, wantDraft, `{"category":"ordinary_coordination"}`)
 
-	text, err := h.draftReply(t.Context(), it.ID, "")
+	text, err := h.Service.draftReply(t.Context(), it.ID, "")
 	if err != nil {
 		t.Errorf("replyable FYI on-demand draft error = %v, want on-demand classification followed by generation", err)
 	}
@@ -345,7 +347,7 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYI(t *testing.T) {
 	if replyPolicyTestCategory(it) != "ordinary_coordination" || replyPolicyTestRoute(it) != "owner_draft" || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" {
 		t.Errorf("FYI on-demand classification was not published as current: %+v", it)
 	}
-	if !replyPolicySnapshotCurrent(it, cfg) {
+	if compileReplyPolicy(cfg).allowsOwnerDraft(it.ReplyPolicy, replyPolicyContentVersion(it)) != nil {
 		t.Error("FYI on-demand draft has no current reply-policy snapshot")
 	}
 	mirror := mirroredLegacyReply(it)

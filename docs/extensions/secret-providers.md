@@ -51,7 +51,7 @@ Code: `server/internal/extension/secret_refs.go`, `server/internal/extmgr/secret
 
 ## Launcher keys
 
-Code: `server/internal/assistant/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
+Code: `server/internal/assistant/models/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
 
 - **Saving**: a Persona-managed model provider's key (`api_key_reference`) and a computer's own key for it (`machine_key_references: {"<machine id>": "<reference>" or ""}`) on `POST` / `PUT /api/v1/launchers` ([launchers.md](../integrations/launchers.md) "API"). A key and a reference for the same key at once: 400. Refused (400) like an extension secret's: text that is not a reference, and a scheme no enabled extension supplies; a reference new to that key must also resolve now, so a typo fails the save with the provider's words (one the key already is answers from what is kept, below). A key given later replaces it.
 - **Stored** sealed in the same field a key would be (`key_sealed`), behind the same marker, so no setting changes shape. Saving it is the owner's standing approval to use the value for that provider; it ends when the key is replaced or the provider is deleted, or the secret provider extension is switched off or removed.
@@ -105,7 +105,12 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   with a ticket: the hub's and other managers' calls of either are refused (`handoff_refused`). A computer this manager does
   not connect, or a node without `secret_env`, is refused before the card. Only a resident node (Persona Link, `personad node
   --attach`) announces `secret_env`: one that serves a single connection (`--stdio`) would forget what it hides when that
-  connection ends while its Agents still run.
+  connection ends while its Agents still run. The refusal says which case applies and what fixes it (`secretNodeMissing`):
+  the computer is offline; the hub's connection has not reached its resident node yet (the node announced
+  `resident_pending_v1`: nothing to install, the connection moves to it by itself once it runs, on a Mac after the desktop
+  sign-in, #24268); it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
+  `scripts/deploy/node-launchd.sh install`, then reconnect it); or its resident node is older (update it). Browser and app
+  fills answer the same way, and `machines_list` gives each computer `secret_fill`: `true`, or `false` with that reason.
 - **A one-time ticket**: the node keeps the values in memory for at most 2 minutes under a random ticket; the start carries
   only the ticket (`session.start`'s `secret_ticket`, [protocol.md](../protocol/protocol.md) "hub ↔ node"). The first start
   that names it takes it (another is refused with `secret_env_gone`), only that start's fetch gets the values, and the first
@@ -349,7 +354,7 @@ holds every answer to it before it reaches the manager:
 
 ## In the apps
 
-- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/Extensions.tsx`): the hand-off card
+- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/integrations/ExtensionConfiguration.tsx`): the hand-off card
   names each variable with its provider and item, the Agent and its computer, the directory and the start of the prompt, with
   Deny, Always allow (when the card offers it, with what it covers) and Allow; only its own buttons approve it, their request
   carrying `X-Persona-Features: secret_handoff`, while Overview's rows and the browser's notifications open the chat
@@ -424,12 +429,16 @@ Source calls require a process identity the resident node can verify (currently 
 closed. An attempted commit invalidates the provider's cached launcher values, including references spelled by names,
 so a changed credential is asked for again (quietly) at its next use.
 
-Raw provider/op error text is withheld on the write path; only safe structured error codes (`locked`, `not_signed_in`,
-`op_missing`, `offline`, `not_found`, `rate_limited`, `refused`) are mapped to fixed actionable messages. Both
-`describe` and `commit` verify desktop authorization first via non-prompting `op whoami` inside the resident node so a
-locked 1Password app or lapsed authorization fails fast without opening an unattended desktop approval prompt or
-waiting out a timeout. Audit rows (`secret_stored`, `secret_store_failed`) contain only target metadata, requesting
-machine/session and approving device, never ciphertext, plaintext, paths or templates.
+Raw provider/op error text is withheld on the write path; only safe structured error codes (`authorization_required`,
+`locked`, `not_signed_in`, `op_missing`, `offline`, `not_found`, `rate_limited`, `refused`) are mapped to fixed
+actionable messages. Both `describe` and `commit` verify desktop authorization first via non-prompting `op whoami`
+inside the resident node so a locked 1Password app or lapsed authorization fails fast without opening an unattended
+desktop approval prompt or waiting out a timeout. A cold or lapsed process lease is distinct from a concrete lock: it
+answers top-level `authorization_required` with `data {state, reason, legacy_code: "locked", action: "op.authorize"}`.
+The Hub preserves those fields, keeps the previous `locked` / `not_signed_in` / `op_missing` handling unchanged, and
+tells the owner to open **Settings › Extensions › 1Password › Connection › Check again**, approve there, and retry; it
+never says the store check already opened a desktop prompt. Audit rows (`secret_stored`, `secret_store_failed`) contain
+only target metadata, requesting machine/session and approving device, never ciphertext, plaintext, paths or templates.
 Owned byte buffers are cleared when possible; Go and JSON encoders can retain other memory copies until GC.
 
 Desktop authorization remains subject to 1Password's policy: **10 minutes idle, a hard 12-hour limit, and revocation
@@ -439,6 +448,19 @@ authorizes it only for something new (a first reference, a rotated secret, a ref
 minutes without use, discards its output, stops after a failed refresh, and stops before its locally observed 12-hour
 window. A lock or a session authorized earlier than the node observed can still require authorization. Keepalive never
 changes lock settings or approves a prompt. See [1Password's authorization model](https://developer.1password.com/docs/cli/app-integration-security/).
+
+With `onepassword` 0.4.11 or later, **Check again** is the explicit, owner-initiated recovery path: the Hub-side program
+calls the node's `op.authorize` without `quiet`, and the node returns `state` `absent`, `cold`, `awaiting_approval`,
+`authorized` or `locked` (with optional stable `code`, `reason`, `prompt` and fixed non-secret `message`). The node's
+probe is bounded by `min(25s, within_ms - 500ms)`; the Hub gives this Connection action and its `nodes.call` a 35 s
+budget, while ordinary UI actions and node calls keep their existing deadlines. The Hub also strips `quiet` from
+`op.authorize` parameters and requires package version 0.4.11 or newer. An older Hub-side package is stopped before
+its Check again action can silently take the old quiet refresh path, and an unknown method, missing state or stale
+node revision answers `extension_update_required` instead. For this method only, `plugin.node.call` carries the Hub
+package version and identity revision so a node that understands the fence refuses to route the call to a stale
+program; older nodes ignore those optional fields. Catalog upgrades still reload the Hub program and synchronize the
+selected node program through the ordinary extension-upgrade settle flow. The phone approval for a secret write is a
+separate consent step and is never skipped or replaced by desktop authorization.
 
 ## The CLI in the sessions Persona starts
 

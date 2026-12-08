@@ -219,6 +219,7 @@ private fun PersonaRootContent(
                                 reconnect = displayed.connection::reconnect,
                             )
                         }
+                        val displayedAssistant by displayed.assistant.assistant.collectAsStateWithLifecycle()
                         CompositionLocalProvider(
                             LocalConnectionDetails provides connectionDetails,
                             persona.core.designsystem.LocalPersonaDesign provides if (demo) persona.core.designsystem.PersonaDesign.Default else persona.core.designsystem.LocalPersonaDesign.current,
@@ -232,11 +233,19 @@ private fun PersonaRootContent(
                             persona.feature.inbox.LocalTranslator provides if (demo) null else persona.feature.inbox.LocalTranslator.current,
                             // A reply's ```persona-view / ```persona-card drawn with the extensions' components (#1851).
                             persona.core.designsystem.LocalViewBlocks provides persona.feature.settings.PersonaViewBlocks.blocks,
+                            persona.core.designsystem.LocalAssistantVisualSettings provides persona.core.designsystem.AssistantVisualSettings(
+                                intelligentUiV1 = displayedAssistant.intelligentUiV1Enabled,
+                                density = displayedAssistant.effectiveVisualAnswersDensity,
+                            ),
                         ) {
                             SavedPromptsHost(displayed.savedPromptsConnection) {
                                 StarredMessagesHost(displayed.savedPromptsConnection) {
                                     OverviewPreferencesHost(displayed.savedPromptsConnection, displayed.identity) {
-                                        PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                        WorkspaceBoardHost(displayed.savedPromptsConnection, displayed.identity) {
+                                            CompareRunsHost(displayed) {
+                                                PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -732,16 +741,16 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         inboxUnreadCount(shownRecords, inboxConversationList)
     }
     val badges = mapOf(AppTab.Agents to agentNeeds, AppTab.Persona to counts.personaCards(assistantRequests))
-    // "Needs you now" on the Persona home: the agents waiting (not Persona's own, not muted), then the inbox's "Needs you".
+    // "Needs you now" on the Persona home across every style (#4339 C17): single source of truth aligned with
+    // the Agents tab's badge (session-deduplicated agentRows), then the inbox's "Needs you".
     val needsMessages = remember(shownRecords) {
         shownRecords.map { persona.feature.assistant.NeedsYouMessage(it.item, lark = it.feedId != null, working = it.agentWorking) }
     }
-    val needsYou = remember(agentRequests, sessions, preferences.mutes, needsMessages) {
-        persona.feature.assistant.needsYou(agentRequests, sessions, preferences.mutes, needsMessages)
-    }
-    // On Glass over the blank page's composer (#4339 C17): the sessions the Agents tab's badge counts, then the inbox's.
     val shellNeedsYou = remember(agentRows, sessions, needsMessages) {
         persona.feature.assistant.needsYouBySession(agentRows, sessions, needsMessages)
+    }
+    val needsYou = remember(shellNeedsYou) {
+        persona.feature.assistant.needsYouFromLines(shellNeedsYou)
     }
     // The modules on for this hub (Modules.kt): carried by the build, and offered by the hub when they need a feature.
     val modules = remember(hubFeatures) { persona.android.Modules.carried.active(hubFeatures) }
@@ -792,6 +801,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             merged = merged,
             hasMetrics = session.metrics != null,
             extensionPages = extensionPages,
+            showWorkspaceBoard = session.demo == null,
         )
         val organizerPages = shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null)
         // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
@@ -1013,6 +1023,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                                 key == "starred" -> sidebarDestination(persona.core.navigation.StarredMessagesRoute)
                                 key == "messages" && showLarkMessages -> sidebarDestination(LarkMessagesRoute)
                                 key == "machines" -> sidebarDestination(MachinesRoute)
+                                key == "workspace-board" -> sidebarDestination(persona.android.navigation.WorkspaceBoardRoute)
                                 else -> extensionPages.firstOrNull { extensionRailKey(it.extension, it.id) == key }?.let { page ->
                                     sidebarDestination(ExtensionUiRoute(page.extension, page.id, page.title.ifBlank { page.id }))
                                 }
@@ -1214,6 +1225,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 terminalPanes = terminalsAvailable, listNavigator = agentsListNavigator, listOwner = agentsListOwner,
                 listReplacement = if (merged) ({ AgentsEmptyPage(null) }) else null)
             shellOverviewAndScheduleEntries(navigator, session, services, currentAssistant, sessions, todos, pending, shellNeedsYou, preferences.mutes, extensionSlots, ::showAssistantHome, ::sidebarDestination) { openWithCard(it, fromPage = true) }
+            shellWorkspaceBoardEntry(navigator, session, currentAssistant, sessions, todos, pending, preferences.mutes) { dismissSidebar(); settingsSheetStack.clear(); settingsSheetStack.add(SettingsRoute); settingsOpened = true }
             spaceEntries(navigator, agents)
             machineSpacesEntries(navigator, agents)
             chatEntries(navigator) {
@@ -1252,7 +1264,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             session.metrics?.let { machinesEntries(navigator, it, session.sessions, session.machines,
                 launcherPages = services.extensions?.takeUnless { services.demo }?.available ?: kotlinx.coroutines.flow.flowOf(false),
                 extensionSections = { id -> persona.feature.settings.rememberMachineExtensionSections(services.extensionSlots, id, onOpen = navigator::navigate) },
-                computers = session.computers, operationScope = session.identity) } ?: run {
+                computers = session.computers, operationScope = session.identity, onMachineRemoved = { if (machine == it) machine = "" }) } ?: run {
                 entry<MachinesRoute> { UnavailablePage(stringResource(R.string.app_demo_no_machines), navigator) }
                 entry<persona.core.navigation.AddComputerRoute> { UnavailablePage(stringResource(R.string.app_demo_no_machines), navigator) }
                 entry<MachineDetailRoute> { UnavailablePage(stringResource(R.string.app_demo_no_machines), navigator) }
@@ -1585,6 +1597,7 @@ internal fun ShellTopNavigationPages(
     merged: Boolean,
     hasMetrics: Boolean,
     extensionPages: List<persona.core.contracts.api.ExtensionUiPlace>,
+    showWorkspaceBoard: Boolean = false,
 ): List<NavItem> {
     val starredPages = starredState?.count?.let { count ->
         listOf(
@@ -1605,6 +1618,7 @@ internal fun ShellTopNavigationPages(
     ) else emptyList()
     return starredPages + messagePages + listOfNotNull(
         NavItem("machines", stringResource(R.string.app_machines), PhIcons.Desktop).takeIf { !merged || hasMetrics },
+        NavItem("workspace-board", stringResource(persona.feature.agents.R.string.agents_workspace_board_title), PersonaIcons.space).takeIf { showWorkspaceBoard },
     ) + extensionPages.map { page ->
         NavItem(extensionRailKey(page.extension, page.id), page.title.ifBlank { page.id }, extensionNavIcon(page.icon),
             badge = page.badge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,

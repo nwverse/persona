@@ -206,6 +206,8 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
                     ?: flowOf(ChatSnapshot(loading = false, verified = false))
             }
         override suspend fun loadOlder(session: SessionKey) = stacks.use(session) { it.repositories.chats.loadOlder(it.names.raw(session)) }
+        override suspend fun retryLatest(session: SessionKey) = stacks.use(session) { it.repositories.chats.retryLatest(it.names.raw(session)) }
+        override suspend fun confirmLatest(session: SessionKey) = stacks.use(session) { it.repositories.chats.confirmLatest(it.names.raw(session)) }
         override suspend fun earlierEnginePage(session: SessionKey, beforeSeq: Int?) =
             stacks.use(session) { it.repositories.chats.earlierEnginePage(it.names.raw(session), beforeSeq) }
         override suspend fun modeChanges(session: SessionKey): List<ModeChange> =
@@ -243,6 +245,16 @@ internal fun mergedPreferences(stacks: GroupStacks): HubPreferences = object : H
         withPreferences(GroupKeys.pathNamespace(path)) { it.toggleMute(GroupKeys.rawPath(path), space) }
     override suspend fun markSeen(session: SessionKey, version: String) =
         withPreferences(GroupKeys.namespaceOf(session.machineId)) { it.markSeen(GroupKeys.rawKey(session), version) }
+    // each hub keeps its own Manual mark as read: its own repository drops a look while that hub's switch is on
+    override suspend fun markLooked(session: SessionKey, version: String) =
+        withPreferences(GroupKeys.namespaceOf(session.machineId)) { it.markLooked(GroupKeys.rawKey(session), version) }
+    // Settings shows and changes the selected hub's switch, as its other hub-level pages
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override val readSettings: Flow<ReadSettingsState> = stacks.selected.flatMapLatest { stack ->
+        stack?.repositories?.preferences?.preferences?.map { it.read } ?: flowOf(ReadSettingsState())
+    }
+    override suspend fun setManualRead(on: Boolean) =
+        withPreferences(stacks.selected.value?.namespace) { it.setManualRead(on) }
 }
 
 /**
@@ -264,6 +276,7 @@ internal fun mergedMachineManagement(
     override suspend fun reconnect(machineId: String) = routes.on(machineId) { it.reconnect(machineId) }
     override suspend fun startLinkSwitch(machineId: String) = routes.on(machineId) { it.startLinkSwitch(machineId) }
     override suspend fun rename(machineId: String, name: String) = routes.on(machineId) { it.rename(machineId, name) }
+    override suspend fun remove(machineId: String) = routes.on(machineId) { it.remove(machineId) }
     override suspend fun deploy(machineId: String) = routes.on(machineId) { it.deploy(machineId) }
     override suspend fun herdr(machineId: String) = routes.on(machineId) { it.herdr(machineId) }
     override suspend fun startHerdr(machineId: String) = routes.on(machineId) { it.startHerdr(machineId) }
@@ -431,6 +444,8 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun directory(machineId: String, cwd: String, path: String) = of(machineId).directory(machineId, cwd, path)
     override suspend fun file(machineId: String, cwd: String, path: String) = of(machineId).file(machineId, cwd, path)
     override suspend fun filePreview(machineId: String, cwd: String, path: String) = of(machineId).filePreview(machineId, cwd, path)
+    override suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean) =
+        of(machineId).boundedFile(machineId, cwd, path, budget, preview)
     override suspend fun status(machineId: String, cwd: String) = of(machineId).status(machineId, cwd)
     override suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean) = of(machineId).diff(machineId, cwd, path, staged)
     override suspend fun log(machineId: String, cwd: String, skip: Int, limit: Int) = of(machineId).log(machineId, cwd, skip, limit)
@@ -459,6 +474,8 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
         of(machineId).move(machineId, cwd, path, directory, conflict)
     override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = of(machineId).trash(machineId, cwd, paths)
     override suspend fun restore(machineId: String, trashIds: List<String>) = of(machineId).restore(machineId, trashIds)
+    override fun reviewsChanges(machineId: String) = lookup(machineId)?.reviewsChanges(machineId) == true
+    override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) = of(machineId).review(machineId, cwd, target)
 }
 
 /**

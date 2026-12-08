@@ -220,6 +220,9 @@ func TestRestartStatusDoesNotAuthorizeUnknownStopCause(t *testing.T) {
 			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1", AppMode: "plan",
 				StartedAt: n.bootAt.Add(-time.Hour), StopCause: cause})
 			rows := []proto.Session{{SessionID: sidA, Agent: "claude", Host: proto.EngineHerdr, Status: proto.StatusOffline}}
+			if err := n.refreshHosts(context.Background()); err != nil { // herdr has answered: the pane is gone (#25955)
+				t.Fatal(err)
+			}
 			n.markInterrupted(rows, map[string]bool{})
 			n.markStopped(&rows[0])
 			if rows[0].Status != proto.StatusInterrupted || rows[0].Capabilities == nil || rows[0].Capabilities.StopCause != cause {
@@ -500,8 +503,8 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 		if c.Method != "pane.send_input" {
 			return
 		}
-		if m := startFileRE.FindStringSubmatch(str(c.Params["text"])); m != nil {
-			b, _ := os.ReadFile(m[1])
+		if path := codexStartFilePath(str(c.Params["text"])); path != "" {
+			b, _ := os.ReadFile(path)
 			mu.Lock()
 			_ = json.Unmarshal(b, &file)
 			mu.Unlock()
@@ -516,7 +519,7 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 	mu.Lock()
 	args := strings.Join(file.Argv, " ")
 	mu.Unlock()
-	if !strings.Contains(args, "--sandbox read-only") || strings.Contains(args, "--dangerously-bypass") ||
+	if !strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || strings.Contains(args, "--dangerously-bypass") ||
 		!strings.Contains(args, "--model gpt-7") || !strings.Contains(args, "resume "+startThread) {
 		t.Fatalf("guarded resume changed the original constraints: %s", args)
 	}

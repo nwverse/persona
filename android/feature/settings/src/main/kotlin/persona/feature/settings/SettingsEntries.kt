@@ -117,6 +117,12 @@ data class SettingsServices(
     val assistantManagement: AssistantManagement? = null,
     /** External source bindings and channel default policies; null resolves from Hilt when paired. */
     val externalSources: ExternalSourcesApi? = null,
+    /** Hub backup explorer & extension download mirrors; null resolves from Hilt when paired. */
+    val hubOps: HubOpsApi? = null,
+    /** Push grading, held pushes, attention mode & task attention prefs; null resolves from Hilt when paired. */
+    val pushGrading: PushGradingApi? = null,
+    /** Settings › Agents › Manual mark as read (#7356): the selected hub's switch, with the pins and mutes; null in demo mode. */
+    val readSettings: persona.core.contracts.api.HubPreferences? = null,
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {

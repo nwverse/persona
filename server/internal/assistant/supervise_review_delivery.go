@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -80,7 +81,7 @@ func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow) error {
 }
 
 // acceptedDeliveryError checks the delivery gate and returns the evidence the closure must still observe.
-func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outcome string) (note string, proof *reviewDelivery, err error) {
+func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outcome string, hasDeployArtifact bool) (note string, proof *reviewDelivery, err error) {
 	if outcome == outcomeCannot || t.DoneAt != nil {
 		return "", nil, nil
 	}
@@ -98,6 +99,9 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 	repoPRs, repoIssues, referencePRs, repoRevision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, pr)
 	if err != nil {
 		return "", nil, err
+	}
+	if taskapp.ReviewLinkIsDisplayOnly(hasDeployArtifact, t.PRURL, len(repoPRs) != 0 || len(repoIssues) != 0) {
+		link, pr, explicitLinkPR = "", "", false
 	}
 	// Older tasks can recover a missing delivery binding from a verified legacy artifact.
 	stageFallback := !explicitLinkPR && len(repoIssues) == 0 && !slices.ContainsFunc(repoPRs, func(link repository.TaskLink) bool {
@@ -151,8 +155,8 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 	for _, link := range repoPRs {
 		addPR(link.CanonicalURL)
 	}
-	if explicitLinkPR && !referencePRs[normalizePRKey(pr)] {
-		addPR(pr)
+	if (explicitLinkPR || otherReviewCandidate(link)) && !referencePRs[normalizePRKey(link)] {
+		addPR(link)
 	}
 
 	var notes []string
@@ -164,7 +168,7 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 			var refreshed *Todo
 			n, refreshed, err = s.checkGitHubPRDelivery(ctx, t, curPR, gate, allowNonPRCleanup)
 			if refreshed != nil {
-				return s.acceptedDeliveryError(ctx, *refreshed, "", outcome)
+				return s.acceptedDeliveryError(ctx, *refreshed, "", outcome, hasDeployArtifact)
 			}
 		} else {
 			n, err = s.otherHostDelivery(ctx, t, curPR, gate)
@@ -452,15 +456,22 @@ func otherReviewLink(link string) bool {
 // host of its host; a host none reads, or one that cannot answer now, only gets the reply's note. A pr that is no
 // review request at all (none recorded) holds nothing, as before.
 func (s *Service) otherHostDelivery(ctx context.Context, t Todo, pr, gate string) (string, error) {
-	if !otherReviewLink(pr) {
+	if !otherReviewCandidate(pr) {
 		return "", nil
 	}
-	wait, cancel := providerCall(withProviderBudget(ctx))
-	s.awaitProviders(wait)
-	cancel()
-	h, host := s.codeHostFor(pr)
+	ctx = s.withTaskRepoMachine(ctx, t.ID)
+	known := otherReviewLink(pr)
+	if known {
+		wait, cancel := providerCall(withProviderBudget(ctx))
+		s.awaitProviders(wait)
+		cancel()
+	}
+	h, host := s.codeHostFor(ctx, pr)
 	lang := s.lang(ctx)
 	if h == nil {
+		if !known {
+			return "", nil
+		}
 		s.logf("task %s: delivery %s not checked: no code host reads %s", t.ID, pr, host)
 		if s.repoExt == nil || s.providersListed() {
 			recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
@@ -471,6 +482,8 @@ func (s *Service) otherHostDelivery(ctx context.Context, t Todo, pr, gate string
 	status, err := h.ReviewStatus(cctx, pr)
 	cancel()
 	switch {
+	case !known && errors.Is(err, errNotReviewRequest):
+		return "", nil
 	case errors.Is(err, errReviewUnsupported):
 		s.logf("task %s: delivery %s not checked: %s cannot read its state", t.ID, pr, h.Name())
 		recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)

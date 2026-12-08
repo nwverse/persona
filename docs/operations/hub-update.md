@@ -4,6 +4,18 @@ User, 2026-11-02: "Can the phone manage the hub's version? Does the hub check fo
 Issue #284 introduced automatic installation of manually published public releases. Private Hub installations can also publish validated canonical-branch builds automatically, as described below. Both paths use the same updater and rollback mechanism.
 Implemented in 4 steps; after each step, the corresponding "Plan" is rewritten as the current state, keeping the trade-offs.
 
+## What's New API
+
+The `hub_changelog` feature advertises these routes to signed-in apps with a full credential.
+
+- `GET /api/v1/hub/changelog?since=<sha>&lang=<locale>` compares the supplied commit with the running Hub. `head_sha` identifies the running build and `since_sha` is the resolved, exclusive boundary. An omitted or unknown boundary uses the most recent 50 commits and returns an empty `since_sha` with `truncated: true`. A missing or stale deployment manifest returns the running build identity when known, an empty list and `truncated: true`. The Hub only uses a `deployed-commits.txt` whose first entry matches the build.
+- `changes` is the denoised list, grouped by `kind` (`feature`, `fix`, `performance`, `improvement`) and newest first within each group. Entries include `title` and optional `pr_number` and `pr_url`. `has_user_facing_changes` tells the client whether the list contains anything to show. Both `changes` and `highlights` are arrays, including when empty.
+- `locale` is the resolved interface locale. `summary_status` is `empty` for no visible changes, `fallback` when the grouped list is available on its own, or `cached` when the Hub has saved a summary. A cold request responds immediately with the grouped list. While the Hub is generating a summary, `summary_pending` is true and clients can check again. A missing model, invalid response or timeout leaves the grouped list available with HTTP 200. Valid summaries are cached under `cache/changelog/` in the Hub's data directory by the resolved boundary, running commit and locale.
+- Each highlight includes `title` and `description`, with `pr_number` and `pr_url` when the referenced PR matches a listed change. A `try_it` contains `setting_key` and `settings_path` from the server's Settings v2 allowlist. `action: "toggle"` is limited to local experience preferences and includes the current `enabled` boolean. For `sessions.read_settings`, use `PUT /api/v1/read-settings` with `{"manual":true}` or `{"manual":false}`. For `hub.changelog_auto_popup`, use the preference route below. `action: "open_settings"` links to the existing control so permission, communication and autonomy changes use the settings page's normal confirmation flow.
+- `GET` and `PUT /api/v1/hub/changelog/settings` read and save `{"auto_popup_enabled":true|false}`. The default is true. Settings › Hub and the What's New dialog share this Hub preference in Postgres. `auto_popup_enabled` in the changelog response reflects the same value.
+
+The [deployment script](../../scripts/deploy/deploy.sh) writes the local deployment manifest. Installations that do not ship a matching manifest return the empty, truncated response.
+
 
 ### Runner nodes and Hub self-update
 
@@ -319,8 +331,9 @@ than discard recovery evidence. The API retains the last snapshot/rotation recei
 lists available program versions. Before building, preflight checks the inventory, connection
 settings, folder, lock and coordination marker. The snapshot repeats these checks under its
 publication lock. Settings shows the failed step and a localized reason when available. Private
-phase logs are `update/development/<operation>.log`. Starting a snapshot moves its non-empty
-previous log to `update/development/backup.prev.log`.
+phase logs are `update/development/<operation>.log`. Starting a snapshot or build moves its non-empty
+current log to `update/development/backup.prev.log` or `update/development/build.prev.log`, respectively,
+replacing the previous copy. A missing or empty current log leaves that copy in place.
 
 The data archive intentionally captures the existing standalone `web/` override before it is
 set aside in the same update transaction so the new embedded UI actually serves. Failed adoption
@@ -1234,8 +1247,9 @@ Run the candidate's `personad upgrade check` on the Hub machine with the same `P
 direct start or initial database provisioning. A refusal exits 1 and prints the reason alongside `requires_controlled_update`,
 `incompatible`, `recovery_blocked`, or `unknown`. An unavailable configured database produces `unknown`.
 
-The command reads configuration, the installation journal and PostgreSQL's migration history. It creates no files and
-changes no database or configuration. `hub switch` uses the candidate's verdict before starting a standby.
+The command reads configuration, the installation journal and PostgreSQL's migration history without changing them.
+It shares the direct switch recovery check with `hub switch`. An active attempt or a retained adoption receipt
+blocks a direct switch while the same installation still has recovery or confirmation work to finish.
 `deploy.sh` runs the staged candidate in a temporary directory on the target Hub before running `db.sh` or replacing
 the rollback files. Use the Hub update flow for a candidate that requires a cutover.
 
@@ -1264,12 +1278,13 @@ show a declaration and representative input for each check. A Web development pr
 already known to the running Hub. A newly resolved candidate supplies its declaration with its pinned build
 and must pass preflight before the switch. Applying a retained program backup checks its saved declaration
 against the live installation.
-The updater selects any cutover using the active databases, then checks the candidate's read and write windows at
-their expected startup generations. A selected track uses its predecessor plus one. Other active tracks use their
-current generations, including generation one. An undeclared release uses the generation-one compatibility contract.
+The updater checks each active track's read and write windows and required ordinary migration milestones at
+its expected startup generation. A selected track uses its predecessor plus one. Other active tracks use their
+current generations, including generation one. Generation-only callers retain the window check. An undeclared release
+uses the generation-one compatibility contract.
 
 A transition can declare `hub_from_generation` or `manager_from_generation`. When the active database matches,
-the Hub refuses a legacy shared database, an Edge without controlled cutover support, a local Node sharing the Hub's
+the Hub refuses a legacy shared database, an Edge below the required controlled cutover protocol version, a local Node sharing the Hub's
 program, missing PostgreSQL client tools, or unverified backup space or restore permissions. The existing
 [built-in manager database move](../server/server.md#the-default-managers-own-database) is the way to split the
 legacy database. The installer reads the active database identities and, for a moved built-in Manager, the
@@ -1291,12 +1306,16 @@ Managers can then obtain the confirmed package and act on their local install jo
 See [Standalone Manager controlled updates](../assistant/managers.md#standalone-manager-controlled-updates).
 
 The Edge gives both a hot handoff and a cold controlled start the maintenance window. After the backup, the candidate
-checks the remaining time and verifies its read and write support for each selected target generation before acquiring
-`may_commit`, while program rollback is still available. A standalone Manager uses the same commit gate.
+checks the remaining time and applies the same ledger compatibility rules as database startup to every active track
+before acquiring `may_commit`. A standalone Manager uses the same commit gate.
 The Watchdog reads the journal before claiming the pending record. When activation times out, the Edge checks and
 claims rollback before stopping a candidate. If the commit fence denies rollback, the Edge waits for readiness or exit.
 If the confirmation timer expires and the journal refuses rollback, the Edge keeps a healthy committed slot serving
 while confirmation finishes.
+If the serving candidate restarts while the attempt is `committed`, the build bound to the attempt resumes confirmation
+without rerunning the controlled migrations. Release and Web development installs retain a confirmation receipt in
+`update/development/adopting.json` when claiming the pending record. The attempt is resolved after readiness succeeds
+and the receipt can finish package publication and history recording after another restart.
 
 The private `controlled-upgrade/backups/` directory retains the three newest complete cutover backups. Each
 snapshot has one custom-format PostgreSQL archive per affected database, the predecessor executables, the local
@@ -1330,6 +1349,7 @@ exercises the full Hub, built-in Manager, standalone Manager and Node topology w
 `legacy-backup` scenario needs the pre-#19911 revision in local Git history. It exercises the same historical
 program backup through **Apply backup** against generation 1 and a resolved generation 2. The `plain-packages`
 scenario follows the Hub's rebuilt package index through a standalone Manager's cutover. The
+`release-confirm-restart` scenario restarts a release slot before its built-in Manager confirms the committed attempt. The
 `dev-confirm-restart` scenario kills the candidate after resolution and verifies completion on restart.
 
 ## 12. API (draft)
@@ -1337,6 +1357,7 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
+| GET | `/api/v1/hub/errors/summary` | Read-only error totals and redacted groups, with full credentials. See "Running since and errors" below. |
 | POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. |
 | POST | `/api/v1/hub/update` | Start update. On Web development, `{"target": "latest"}` resolves the latest commit under reservation. `{"now": true}` is **Update Now** after the second confirmation, skipping the idle wait |
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
@@ -1384,16 +1405,27 @@ An event without the marker carries the older Hub's full view.
 
 `process` on `GET /api/v1/hub/update` (and so on `hub_update`) is the hub process itself, for the apps' Overview:
 `{started_at, errors, errors_hours}`, numbers and times only (`hub/process_status.go`). The admin console's
-`GET /api/v1/admin/overview` has `started_at` too, but answers only from the networks the admin console allows; this
-route is the apps' own, with full credentials, and adds no route to the hub.
+`GET /api/v1/admin/overview` also exposes `started_at` to the networks the admin console allows. The app reads the
+update status with full credentials.
 
 - `started_at`: when this personad process started (the admin overview's), so a restart shows as a new time.
 - `errors`: how many errors the process logged in the hour under way and the `errors_hours` − 1 hours before it, on
   the hub's clock by the hour (24 in all; since `started_at` when that is later). An error is what the hub's error
   reports take as one (`hub/error_reports.go`): a line of its log that `errreport.IsErrorLine` calls an error, and a
-  handler panic it recovered (one each, the stack included). They are counted whether or not an extension takes error
-  reports, in memory, so a new process starts at zero. What an error said is never in the answer. The managers' own
-  logs are not counted.
+  handler panic it recovered (one entry for the recovered panic and its stack). HTTP access logs count at 5xx,
+  including responses whose detail mentions a cancellation. A 499, a routine client transport disconnect and a
+  normal client WebSocket close are skipped. Hub, bus and relay failures still count. The count is in memory and
+  covers the Hub's log regardless of whether an extension takes error reports. It starts at zero on restart.
+
+`GET /api/v1/hub/errors/summary` returns `{errors, errors_hours, buckets}` from the same in-memory window.
+Each bucket has a `category` (`http_5xx`, `panic`, `relay`, `bus` or `other`), a `route` (a registered template
+such as `GET /api/v1/sessions/{mid}/{sid}/items`, or empty), an optional HTTP `status`, a `count` and a UTC
+`last_at`. Share and install requests use fixed redacted templates. The response contains structured metadata only,
+with all path values, query data and log text excluded.
+
+The Hub keeps up to 30 active groups and orders the response by count, then recency. Further distinct errors still
+contribute to the total while the slots are occupied. A group whose activity falls outside the window frees its slot.
+Full credentials are required and responses carry `Cache-Control: no-store`.
 
 ### Runtime node update policy
 

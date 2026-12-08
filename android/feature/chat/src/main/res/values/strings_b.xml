@@ -196,6 +196,7 @@
     <string name="chat_plan_feedback">Feedback (sends the plan back)</string>
     <string name="chat_plan_clear_feedback">Clear the feedback to approve</string>
     <string name="chat_question_multi">Multiple choice</string>
+    <string name="chat_question_show_full">Show full</string>
     <string name="chat_question_other">Other answer</string>
     <string name="chat_question_other_open">Other answer…</string>
     <string name="chat_screen_password_needed">The terminal needs a password</string>
@@ -244,6 +245,7 @@
     <string name="chat_link_copy">Copy link</string>
     <string name="chat_link_copied">Link copied</string>
     <string name="chat_link_reload">Reload</string>
+    <string name="chat_link_lark_app">Open in Lark</string>
     <string name="chat_link_open_browser">Open in browser</string>
     <string name="chat_link_no_browser">No browser available</string>
     <string name="chat_link_share">Share</string>

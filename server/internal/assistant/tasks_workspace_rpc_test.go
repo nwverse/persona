@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -15,18 +17,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func countDeviceCalls(f *fakeHub, device, method string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, call := range f.calls {
-		if (device == "" || call.Device == device) && call.Method == method {
-			n++
-		}
-	}
-	return n
-}
 
 func TestAssignPendingPlacementReducesWorkspaceAndRepoRPCs(t *testing.T) {
 	t.Run("writable-inferred-existing", func(t *testing.T) {

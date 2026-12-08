@@ -5,7 +5,8 @@ import { WORKFLOWS_COMMAND } from "./background-panel";
 import { canSwitchModel, isModelCommand, requestModelPicker } from "./model-switch";
 import { hasLoop, LOOP_TEXT } from "./loop-command";
 import { sessionCan, activityOf } from "./format";
-import type { Session } from "./types";
+import { parseSessionClearSupport } from "./session-clear-support-wire";
+import type { Machine, Session } from "./types";
 import { canPickPermissions, isPermissionsCommand, PERMISSIONS_COMMAND, requestPermissionPicker } from "./permissions-command";
 
 /** Handles local composer picker commands (`/model` -> model panel, `/permissions` -> permission menu) when there are
@@ -18,12 +19,34 @@ export function openPickerCommand(draftKey: string, text: string, images = 0): b
 /** Rows the "/" palette lists at most (cindy's filterSlashCommands). */
 export const SLASH_LIMIT = 25;
 
-/** Claude Code in a herdr pane: it takes `/model` and `/clear` typed into its terminal (Codex, a compatible CLI, the assistant
- *  and the read-only sources have no such commands here). */
+export const SESSION_CLEAR_FEATURE = "session_clear";
+
+type ClearTarget = Pick<Machine, "online" | "session_clear">;
+
+const CLEARABLE_TERMINAL_AGENTS = new Set(["claude", "codex", "agy"]);
+
+/** Claude Code in a herdr pane: it takes `/model` and legacy literal `/clear` typed into its terminal (Codex, a
+ *  compatible CLI, the assistant and the read-only sources have no such commands here). */
 export function paneClaude(s: Session | undefined): boolean {
   if (!s || s.assistant || s.source_kind || !s.pane_id) return false;
   if (s.agent && s.agent !== "claude") return false;
   return sessionCan(s, "send") && sessionCan(s, "terminal");
+}
+
+/** An explicitly typed /clear still uses the structured endpoint so the hub can explain a refusal. */
+export function canRequestTerminalClear(s: Session | undefined, features?: readonly string[]): boolean {
+  if (!features?.includes(SESSION_CLEAR_FEATURE)) return false;
+  if (!s || s.assistant || s.archived || s.source_kind || s.read_only_reason || !s.pane_id) return false;
+  if (s.agent && !CLEARABLE_TERMINAL_AGENTS.has(s.agent)) return false;
+  return sessionCan(s, "send") && sessionCan(s, "terminal");
+}
+
+/** An older hub with the endpoint omits session_clear from its machine inventory. */
+export function canClearTerminalSession(s: Session | undefined, features?: readonly string[], target?: ClearTarget): boolean {
+  if (!s || !target?.online || !canRequestTerminalClear(s, features)) return false;
+  if (target.session_clear !== undefined && parseSessionClearSupport(target.session_clear) !== "supported") return false;
+  const st = activityOf(s);
+  return st !== "working" && st !== "needs_you" && st !== "offline";
 }
 
 /** Claude Code's own commands typed into its terminal (`/context`): not a runtime's session or the assistant, which take
@@ -34,20 +57,32 @@ export function claudeTerminal(s: Session | undefined): boolean {
   return !s.agent || s.agent === "claude";
 }
 
-/** An agent's own `/compact`, typed into its terminal: any terminal agent, never a runtime's session or the assistant. */
+/** Writable Antigravity CLI companion runtime (handles `/compact` natively via `session.send`). */
+export function isAgyCompanion(s: Session | undefined): boolean {
+  return Boolean(s && !s.assistant && s.source_kind === "runtime" && s.agent === "agy" && !s.host && sessionCan(s, "send"));
+}
+
+/** An agent's own `/compact`: any terminal agent or writable Antigravity CLI companion, never the assistant or other runtimes. */
 function takesTypedCommands(s: Session | undefined): boolean {
-  return !s || (!s.assistant && !s.source_kind);
+  return !s || (!s.assistant && !s.source_kind) || isAgyCompanion(s);
 }
 
 /** The agent commands the "/" list shows for `s`: /model wherever the model can switch (the same rule as the model pill,
  *  any runtime that says so included), /compact and /context only where something reads them as commands, /permissions
- *  where the permission picker is (lib/permissions-command.ts), /clear for pane Claude while it
- *  neither works nor waits for you, /loop and /workflows (its Background tasks panel, #5421) for Claude Code Agents. The
- *  agent's own slash commands (`agent`) are labelled with its name, the source the palette shows on their row. */
-export function agentCommands<C extends { text: string; agent?: boolean; source?: string }>(all: C[], s: Session | undefined): C[] {
+ *  where the permission picker is (lib/permissions-command.ts), /clear for eligible idle terminal Agents when the hub
+ *  and target computer support structured clear (or legacy pane Claude while idle), /loop and /workflows (its Background tasks panel,
+ *  #5421) for Claude Code Agents. The agent's own slash commands (`agent`) are labelled with its name, the source the
+ *  palette shows on their row. */
+export function agentCommands<C extends { text: string; agent?: boolean; source?: string }>(
+  all: C[],
+  s: Session | undefined,
+  features?: readonly string[],
+  target?: ClearTarget,
+): C[] {
   const st = s ? activityOf(s) : "offline";
   const who = s ? sessionAgent(s) : undefined;
   const name = agentName(who?.agent, who?.label);
+  const hasSessionClear = Boolean(features?.includes(SESSION_CLEAR_FEATURE));
   return all
     .filter((c) => {
       const word = c.text.trim();
@@ -55,7 +90,10 @@ export function agentCommands<C extends { text: string; agent?: boolean; source?
       if (word === "/compact") return takesTypedCommands(s);
       if (word === "/context") return claudeTerminal(s);
       if (word === PERMISSIONS_COMMAND) return canPickPermissions(s);
-      if (word === "/clear") return paneClaude(s) && st !== "working" && st !== "needs_you";
+      if (word === "/clear") {
+        if (hasSessionClear) return canClearTerminalSession(s, features, target);
+        return paneClaude(s) && st !== "working" && st !== "needs_you" && st !== "offline";
+      }
       if (c.text === LOOP_TEXT) return hasLoop(s);
       if (word === WORKFLOWS_COMMAND) return hasLoop(s) && !s?.assistant;
       return true;

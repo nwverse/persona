@@ -51,6 +51,9 @@ function Dock() {
 
 let host: HTMLDivElement;
 let root: Root;
+// the card's secondary actions are in its ⋯ (#23278): open it, then its rows
+const openMore = () => act(() => host.querySelector<HTMLButtonElement>(`[data-pending-card] button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
+const menuRow = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")].find((r) => r.textContent?.trim() === label);
 
 beforeEach(() => {
   navigateMock.mockReset();
@@ -88,10 +91,14 @@ describe("conversation-reply fallback card presentation", () => {
     expect(text).toContain("Option B: Wait until tomorrow");
     expect(text).not.toContain(t("lib-elicitation.from_subagent", { agent: "Persona Direction" }));
 
-    const openLink = [...host.querySelectorAll<HTMLAnchorElement | HTMLButtonElement>("a, button")]
-      .find((el) => el.textContent?.includes(t("chat-interactions.decision_view_source")));
-    expect(openLink).toBeTruthy();
-    expect(openLink?.getAttribute("href")).toContain("/persona/lead");
+    // not on the card: in its ⋯, which goes to the conversation it came from
+    expect(text).not.toContain(t("chat-interactions.decision_view_source"));
+    openMore();
+    const open = menuRow(t("chat-interactions.decision_view_source"));
+    expect(open).toBeTruthy();
+    act(() => open!.click());
+    expect(navigateMock).toHaveBeenCalledTimes(1);
+    expect(navigateMock.mock.calls[0][0]).toMatchObject({ name: "persona", sid: "lead" });
   });
 
   it("offers View in Chat in DecisionPager for a cross-conversation fallback card", () => {
@@ -101,11 +108,63 @@ describe("conversation-reply fallback card presentation", () => {
       return <DecisionPager pager={pager} id="test-pager" conversation="main" openSource={openSource} />;
     }
     act(() => root.render(<PagerHarness />));
-    const viewBtn = [...host.querySelectorAll<HTMLButtonElement>("button")]
-      .find((el) => el.textContent?.includes(t("chat-interactions.decision_view_source")));
+    openMore();
+    const viewBtn = menuRow(t("chat-interactions.decision_view_source"));
     expect(viewBtn).toBeTruthy();
     act(() => viewBtn!.click());
     expect(openSource).toHaveBeenCalledTimes(1);
     expect(openSource.mock.calls[0][0].interaction.id).toBe("work_conv_reply");
+  });
+});
+
+// Skip wherever the request can be cancelled, as iOS offers it: a question the manager asks itself has no terminal to be
+// handed back to (#23250 marks those no_hand_back), so out of To decide Skip is how such a card is put aside.
+describe("Skip on a cancellable question, in the dock as in To decide", () => {
+  const skipLabel = t("chat-interactions.decision_skip_label");
+  const skipButton = () => {
+    if (!host.querySelector(`[aria-label="${t("chat-chatview.more_actions")}"]`)) return null;
+    if (!menuRow(skipLabel)) openMore();
+    return menuRow(skipLabel) ?? null;
+  };
+
+  it("is in the card's ⋯ in the dock, and skips it", async () => {
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      void url;
+      void init;
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      act(() => root.render(<Dock />));
+      expect(skipButton()?.textContent?.trim()).toBe(skipLabel);
+      await act(async () => {
+        skipButton()!.click();
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+      });
+      const resolve = fetcher.mock.calls.find(([url]) => String(url).endsWith(`/interactions/${fallbackCard.id}/resolve`));
+      expect(resolve).toBeDefined();
+      expect(JSON.parse(String(resolve![1]?.body))).toMatchObject({ cancel: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("is not drawn when the request cannot be cancelled", () => {
+    Object.assign(getState(), { interactions: [{ ...fallbackCard, can_cancel: false }] });
+    act(() => root.render(<Dock />));
+    expect(skipButton()).toBeNull();
+  });
+
+  it("in To decide is in the same ⋯ with View in Chat, and not on the card", () => {
+    function PagerHarness() {
+      const pager = useDecisionPager([{ interaction: fallbackCard }]);
+      return <DecisionPager pager={pager} id="test-pager" conversation="main" openSource={() => {}} />;
+    }
+    act(() => root.render(<PagerHarness />));
+    expect([...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent?.trim() === skipLabel)).toHaveLength(0);
+    expect(host.querySelector("[data-decision-actions]")).toBeNull();
+    openMore();
+    expect([...document.querySelectorAll("[role=menuitem]")].map((r) => r.textContent?.trim()))
+      .toEqual([skipLabel, t("chat-interactions.decision_view_source")]);
   });
 });

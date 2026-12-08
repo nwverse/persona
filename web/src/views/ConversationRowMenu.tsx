@@ -2,11 +2,15 @@
 import { lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
+import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
+import { useDirectionTree } from "../lib/direction-tree";
 import { CLEAR_MAIN_FEATURE, clearMainContext, useMainClearing } from "../lib/main-clear";
+import { leaderOrderAfterStep, saveLeaderOrder } from "../lib/leader-order-save";
 import { navigate, routeAt, type Route } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
 import { getState, hubHas, useStore } from "../lib/store";
-import type { Session } from "../lib/types";
+import { hue } from "../lib/extension-ui-colors";
+import type { ConversationGroup, Session } from "../lib/types";
 import { useConversationArrange } from "../lib/use-conversation-arrange";
 import { Dialog, Loading, Menu, type MenuItem, type ToastAction } from "../ui/atoms";
 import type { MenuAt } from "../ui/menu-model";
@@ -19,6 +23,7 @@ import type { NewMainDialogDeps } from "./assistant/NewMainDialog";
 
 const LazyDeleteConversationDialog = lazy(() => import("./DeleteConversationDialog").then((m) => ({ default: m.DeleteConversationDialog })));
 const LazyNewMainDialog = lazyDialog(() => import("./assistant/NewMainDialog").then((m) => m.NewMainDialog));
+const LazyMoveToDirectionDialog = lazyDialog(() => import("./MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 
 export interface MainCapabilities {
   canCompact: boolean;
@@ -40,6 +45,7 @@ export interface ConversationRowMenuViewProps {
   items: MenuItem[];
   deleting: boolean;
   startingNewMain?: boolean;
+  movingToDirection?: boolean;
   onClose: () => void;
   onNewMainClose?: () => void;
   onNavigate?: () => void;
@@ -75,6 +81,8 @@ export interface ConversationRowMenuDeps {
   subscribeScopeKey?: (listener: () => void) => () => void;
   /** Controlled delete eligibility or reader (bypasses `useCanDeleteConversation` when supplied). */
   canDelete?: boolean | ((s: Session, options: { main: boolean; builtIn?: boolean }) => boolean);
+  /** Controlled direction-filing eligibility (bypasses `useDirectionSessionsOn` / `useDirectionTree` when supplied). */
+  canMoveToDirection?: boolean;
   /** Subscribe to delete eligibility updates when `canDelete` is a reader. */
   subscribeCanDelete?: (listener: () => void) => () => void;
   /** Controlled main-chat capabilities or reader (bypasses `useStore` when supplied). */
@@ -107,6 +115,8 @@ export interface ConversationRowMenuDeps {
   deleteDialogDeps?: DeleteConversationDialogDeps;
   /** Controlled dependencies forwarded to `NewMainDialog` when confirming a new main chat. */
   newMainDialogDeps?: NewMainDialogDeps;
+  /** Optional override for saving pinned direction leader order in tests. */
+  saveLeaderOrder?: (order: string[]) => Promise<void>;
   /** Custom outer view renderer (defaults to `<ConversationRowMenuView>`). */
   renderView?: (props: ConversationRowMenuViewProps) => ReactNode;
   renderMenu?: ConversationRowMenuViewProps["renderMenu"];
@@ -125,7 +135,13 @@ export interface ConversationRowMenuProps {
   /** The ordinary conversations this one is ordered among (the sidebar's Recent): Move up / Move down / Use activity
    *  time, the keyboard's and a finger's way to what a press and hold does (hold-arrange.ts). */
   order?: readonly Session[];
-  onEditTagGroups?: () => void;
+  /** Visible pinned direction IDs when reordering a pinned direction from the menu (#25389). */
+  leaderOrder?: readonly string[];
+  /** The sidebar's groups (#25940), given when this chat may be grouped and the hub edits groups, with the group the
+   *  chat is in (""): New group… / Move to group › / Remove from group. `onGroup`'s "" takes it out of its group. */
+  groups?: readonly ConversationGroup[];
+  group?: string;
+  onGroup?: (action: { kind: "new" } | { kind: "move"; tag: string }) => void;
   onNavigate?: () => void;
   deps?: ConversationRowMenuDeps;
 }
@@ -291,6 +307,7 @@ export function ConversationRowMenuView({
   items,
   deleting,
   startingNewMain,
+  movingToDirection,
   onClose,
   onNewMainClose,
   onNavigate,
@@ -334,6 +351,9 @@ export function ConversationRowMenuView({
       />
     );
   }
+  if (movingToDirection) {
+    return <LazyMoveToDirectionDialog key={menuKey} open session={s} onClose={onClose} />;
+  }
   if (renderMenu) {
     return <>{renderMenu({ anchor: at.anchor ?? null, point: at.point, onClose, items, menuKey })}</>;
   }
@@ -369,6 +389,20 @@ function DefaultMainCapabilitiesBridge({
   return <>{render({ canCompact, canClearMain, canNewMain, clearingMain })}</>;
 }
 
+function DefaultMoveDirectionBridge({
+  s,
+  render,
+}: {
+  s: Session;
+  render: (canMove: boolean) => ReactNode;
+}) {
+  const enabled = useDirectionSessionsOn();
+  const tree = useDirectionTree();
+  const assistant = useStore((st) => st.assistant);
+  const canMove = enabled && canFileSessionToDirection(s, { tree, assistant });
+  return <>{render(canMove)}</>;
+}
+
 interface ConversationRowMenuBodyProps {
   s: Session;
   main: boolean;
@@ -376,20 +410,22 @@ interface ConversationRowMenuBodyProps {
   builtIn?: boolean;
   at: MenuAt;
   canDelete: boolean;
+  canMoveToDirection: boolean;
   mainCaps: MainCapabilities;
   deleting: boolean;
   startingNewMain: boolean;
+  movingToDirection: boolean;
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
   orderItems: MenuItem[];
-  hasEditTagGroups: boolean;
+  groupMenu?: { groups: readonly ConversationGroup[]; group: string };
   effectiveEpoch: number;
   deletingGen: number;
   newMainGen: number;
   deps?: ConversationRowMenuDeps;
   depsRef: { current?: ConversationRowMenuDeps };
   onCloseRef: { current: () => void };
-  onEditTagGroupsRef: { current?: () => void };
+  onGroupRef: { current?: ConversationRowMenuProps["onGroup"] };
   onNavigateRef: { current?: () => void };
   canDeleteRef: { current: boolean };
   mainCapsRef: { current: MainCapabilities };
@@ -400,6 +436,7 @@ interface ConversationRowMenuBodyProps {
   scopeToken: string;
   openDelete: () => void;
   openNewMain: () => void;
+  openMoveToDirection: () => void;
   canSubmitNewMain: () => boolean;
 }
 
@@ -410,20 +447,22 @@ function ConversationRowMenuBody({
   builtIn,
   at,
   canDelete,
+  canMoveToDirection,
   mainCaps,
   deleting,
   startingNewMain,
+  movingToDirection,
   hasCustomItems,
   controlledItems,
   orderItems,
-  hasEditTagGroups,
+  groupMenu,
   effectiveEpoch,
   deletingGen,
   newMainGen,
   deps,
   depsRef,
   onCloseRef,
-  onEditTagGroupsRef,
+  onGroupRef,
   onNavigateRef,
   canDeleteRef,
   mainCapsRef,
@@ -434,6 +473,7 @@ function ConversationRowMenuBody({
   scopeToken,
   openDelete,
   openNewMain,
+  openMoveToDirection,
   canSubmitNewMain,
 }: ConversationRowMenuBodyProps) {
   useLayoutEffect(() => {
@@ -518,6 +558,7 @@ function ConversationRowMenuBody({
           builtIn,
           canDelete,
           onDelete: openDelete,
+          ...(canMoveToDirection ? { onMoveToDirection: openMoveToDirection } : {}),
           canCompact: mainCaps.canCompact,
           canClearMain: mainCaps.canClearMain,
           canNewMain: mainCaps.canNewMain,
@@ -538,16 +579,33 @@ function ConversationRowMenuBody({
       },
     });
   }
-  if (hasEditTagGroups && !builtIn) {
-    baseItems.unshift({
-      key: "tag-groups",
-      label: t("sidebar.tag_groups_customize"),
-      icon: "tag",
-      onSelect: () => {
-        if (!isMenuCurrent()) return;
-        onEditTagGroupsRef.current?.();
-      },
-    });
+  if (groupMenu && !builtIn) {
+    const pick = (action: { kind: "new" } | { kind: "move"; tag: string }) => () => {
+      if (isMenuCurrent()) onGroupRef.current?.(action);
+    };
+    const groupItems: MenuItem[] = [{ key: "group-new", label: t("conversation-groups.new_group"), icon: "tag", onSelect: pick({ kind: "new" }) }];
+    if (groupMenu.groups.length > 0) {
+      groupItems.push({
+        key: "group-move",
+        label: t("conversation-groups.move_to_group"),
+        icon: "cornerDownRight",
+        onSelect: () => {},
+        children: [
+          ...groupMenu.groups.map((g): MenuItem => ({
+            key: `group:${g.tag}`,
+            label: g.tag,
+            lead: <span aria-hidden className="size-2.5 shrink-0 rounded-full" style={{ background: hue(g.color) }} />,
+            radio: true,
+            checked: g.tag === groupMenu.group,
+            onSelect: pick({ kind: "move", tag: g.tag }),
+          })),
+          { key: "group-new-sub", label: t("conversation-groups.new_group"), icon: "tag", divider: true, onSelect: pick({ kind: "new" }) },
+        ],
+      });
+    }
+    if (groupMenu.group) groupItems.push({ key: "group-out", label: t("conversation-groups.remove_from_group"), icon: "logout", onSelect: pick({ kind: "move", tag: "" }) });
+    if (baseItems[0]) baseItems[0] = { ...baseItems[0], divider: true };
+    baseItems.unshift(...groupItems);
   }
   if (orderItems.length && !builtIn) {
     // before the destructive end, set off by a hairline
@@ -563,6 +621,7 @@ function ConversationRowMenuBody({
     items,
     deleting,
     startingNewMain: startingNewMain && mainCaps.canNewMain,
+    movingToDirection,
     onClose: () => {
       if (isMenuCurrent()) onCloseRef.current();
     },
@@ -587,7 +646,7 @@ function ConversationRowMenuBody({
 }
 
 /** The menu of a row (`at`: where a right click opened it; without it, beside `anchor`). */
-export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, order, onEditTagGroups, onNavigate, deps }: ConversationRowMenuProps) {
+export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, order, leaderOrder, groups, group, onGroup, onNavigate, deps }: ConversationRowMenuProps) {
   const trackedScope = useTrackedScope(deps?.scopeKey, deps?.subscribeScopeKey);
   const rowScope = JSON.stringify([trackedScope.token, s.machine_id, s.session_id, s.manager ?? "", main, Boolean(builtIn)]);
   const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: rowScope, epoch: 1 }));
@@ -638,6 +697,12 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
     ? Boolean(deps?.startingNewMain)
     : (localNewMainState.epoch === effectiveEpoch && localNewMainState.gen === newMainGen && localNewMainState.open);
 
+  const [localMoveDirection, setLocalMoveDirection] = useState<{ epoch: number; open: boolean }>(() => ({
+    epoch: effectiveEpoch,
+    open: false,
+  }));
+  const movingToDirection = localMoveDirection.epoch === effectiveEpoch && localMoveDirection.open;
+
   const canDeleteDep = deps?.canDelete;
   const readControlledCanDelete = useCallback((): boolean | undefined => {
     if (canDeleteDep === undefined) return undefined;
@@ -672,7 +737,7 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const activeNewMainGenRef = useRef(newMainGen);
   const depsRef = useRef(deps);
   const onCloseRef = useRef(onClose);
-  const onEditTagGroupsRef = useRef(onEditTagGroups);
+  const onGroupRef = useRef(onGroup);
   const onNavigateRef = useRef(onNavigate);
   const canDeleteRef = useRef(controlledCanDelete ?? false);
   const mainCapsRef = useRef<MainCapabilities>(controlledMainCaps ?? NO_MAIN_CAPABILITIES);
@@ -686,7 +751,7 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   useLayoutEffect(() => {
     depsRef.current = deps;
     onCloseRef.current = onClose;
-    onEditTagGroupsRef.current = onEditTagGroups;
+    onGroupRef.current = onGroup;
     onNavigateRef.current = onNavigate;
     sRef.current = s;
     mainRef.current = main;
@@ -763,11 +828,18 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
     depsRef.current?.onStartingNewMainChange?.(true);
   };
 
+  const openMoveToDirection = () => {
+    if (!isMenuCurrent() || mainRef.current || builtInRef.current || leader) return;
+    setLocalMoveDirection({ epoch: capturedEpoch, open: true });
+  };
+
   const p = at ?? { anchor };
   const hasCustomItems = deps?.items !== undefined;
-  const orderItems = useOrderItems(s, order);
-  const hasEditTagGroups = Boolean(onEditTagGroups);
-  const renderBody = (canDelete: boolean, mainCaps: MainCapabilities) => (
+  const recentOrderItems = useOrderItems(s, order);
+  const pinnedOrderItems = useLeaderOrderItems(s, leader, main, builtIn, leaderOrder, () => depsRef.current?.saveLeaderOrder ?? saveLeaderOrder);
+  const orderItems = recentOrderItems.length ? recentOrderItems : pinnedOrderItems;
+  const groupMenu = groups && onGroup ? { groups, group: group ?? "" } : undefined;
+  const renderBody = (canDelete: boolean, mainCaps: MainCapabilities, canMoveToDirection: boolean) => (
     <ConversationRowMenuBody
       s={s}
       main={main}
@@ -775,20 +847,22 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       builtIn={builtIn}
       at={p}
       canDelete={canDelete}
+      canMoveToDirection={canMoveToDirection}
       mainCaps={mainCaps}
       deleting={deleting}
       startingNewMain={startingNewMain}
+      movingToDirection={movingToDirection}
       hasCustomItems={hasCustomItems}
       controlledItems={controlledItems}
       orderItems={orderItems}
-      hasEditTagGroups={hasEditTagGroups}
+      groupMenu={groupMenu}
       effectiveEpoch={effectiveEpoch}
       deletingGen={capturedGen}
       newMainGen={capturedNewMainGen}
       deps={deps}
       depsRef={depsRef}
       onCloseRef={onCloseRef}
-      onEditTagGroupsRef={onEditTagGroupsRef}
+      onGroupRef={onGroupRef}
       onNavigateRef={onNavigateRef}
       canDeleteRef={canDeleteRef}
       mainCapsRef={mainCapsRef}
@@ -799,15 +873,23 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       scopeToken={trackedScope.token}
       openDelete={openDelete}
       openNewMain={openNewMain}
+      openMoveToDirection={openMoveToDirection}
       canSubmitNewMain={() => isMenuCurrent() && mainRef.current && liveCanNewMain()}
     />
   );
 
+  const withMoveDirection = (canDelete: boolean, mainCaps: MainCapabilities) => {
+    if (!main && !builtIn && !leader && !hasCustomItems && deps?.canMoveToDirection === undefined) {
+      return <DefaultMoveDirectionBridge s={s} render={(canMove) => renderBody(canDelete, mainCaps, canMove)} />;
+    }
+    return renderBody(canDelete, mainCaps, Boolean(deps?.canMoveToDirection));
+  };
+
   const withMainCaps = (canDelete: boolean) => {
     if (main && !builtIn && !hasCustomItems && mainCapsDep === undefined) {
-      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => renderBody(canDelete, caps)} />;
+      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => withMoveDirection(canDelete, caps)} />;
     }
-    return renderBody(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
+    return withMoveDirection(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
   };
 
   if (canDeleteDep === undefined && !hasCustomItems) {
@@ -834,3 +916,26 @@ function useOrderItems(s: Session, order: readonly Session[] | undefined): MenuI
 }
 
 const NO_ROWS: readonly Session[] = [];
+
+/** Move up / Move down for pinned direction chats (#25389): keyboard and touch fallback for direct drag reordering. */
+function useLeaderOrderItems(
+  s: Session,
+  leader: boolean | undefined,
+  main: boolean,
+  builtIn: boolean | undefined,
+  leaderOrder: readonly string[] | undefined,
+  getSave: () => (order: string[]) => Promise<void>,
+): MenuItem[] {
+  if (!leader || main || builtIn || !leaderOrder || leaderOrder.length < 2) return [];
+  const index = leaderOrder.indexOf(s.session_id);
+  if (index < 0) return [];
+  const tip = t("conversation-order.drag_pinned_hint");
+  const moveBy = (by: -1 | 1) => {
+    const next = leaderOrderAfterStep(leaderOrder, getState().assistant?.leaders, s.session_id, by);
+    void getSave()(next).catch(() => {});
+  };
+  return [
+    { key: "leader-move-up", label: t("conversation-order.menu_move_up"), icon: "up", tip, disabled: index === 0, onSelect: () => moveBy(-1) },
+    { key: "leader-move-down", label: t("conversation-order.menu_move_down"), icon: "arrowDown", tip, disabled: index === leaderOrder.length - 1, onSelect: () => moveBy(1) },
+  ];
+}

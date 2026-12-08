@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/chatexport"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/kbcli"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodecmd"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -67,6 +68,9 @@ var usage = `usage:
                            read the interruption and availability north star from the databases, read-only
   personad assistant search-reindex  empty the built-in manager's chat search index: it reads its chats again from
                            the start (personad manager search-reindex for a manager made in the app)
+  personad assistant owner-utterances backfill --since RFC3339 --until RFC3339 [--dry-run] [--sample N]
+                           fill the queue of the owner's own words for a window from what the manager stores;
+                           --dry-run: read-only, print the counts (docs/assistant/owner-utterances.md)
   personad manager join|run|install|uninstall|status|search-reindex
                            another manager made in the app: trade its install code, run it, install it as a service
                            (docs/assistant/managers.md; personad manager for the details)
@@ -87,6 +91,9 @@ var usage = `usage:
 ` + chatexport.Usage + `
 ` + recordingcli.Usage + `
 ` + agentsend.Usage + `
+  personad kb put-doc --id <id> --title <title> --body <text>|--body-file <path|-> [options]
+                           write a controlled knowledge-base document as the owner through this machine's Persona node
+                           (no token; personad kb put-doc -h; docs/assistant/knowledge.md "Command line")
   personad backup create|inspect|verify|restore …
                            verified whole-install backup and staged recovery (personad backup <command> -h)
   personad release manifest|verify|check-next …
@@ -170,6 +177,8 @@ func main() {
 		err = chatexport.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "recordings":
 		err = recordingcli.Run(ctx, os.Args[2:], os.Stdout)
+	case "kb": // `personad kb put-doc`: credential-free owner KB write through the local node (internal/kbcli)
+		os.Exit(kbcli.Main(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	case "backup":
 		err = backup.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "release":

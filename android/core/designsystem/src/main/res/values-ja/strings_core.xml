@@ -448,6 +448,10 @@
     <string name="designsystem_core_todo_working">進行中</string>
     <string name="designsystem_core_todo_follow_up">フォローアップ待ち</string>
     <string name="designsystem_core_todo_not_started">未着手</string>
+    <string name="designsystem_core_hub_checking">確認中</string>
+    <string name="designsystem_core_hub_building">ビルド中…</string>
+    <string name="designsystem_core_hub_backing_up">バックアップ中…</string>
+    <string name="designsystem_core_hub_applying_backup">バックアップのプログラムを準備中…</string>
     <string name="designsystem_core_hub_downloading">ダウンロード中</string>
     <string name="designsystem_core_hub_waiting_idle">アシスタントとエージェントのアイドル待ち</string>
     <plurals name="designsystem_core_hub_waiting_busy">

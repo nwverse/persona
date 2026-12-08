@@ -4,16 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/localimage"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,6 +65,11 @@ type visualScreenshot struct {
 	MachineID   string `json:"machine_id,omitempty"`
 	PreviewURL  string `json:"preview_url,omitempty"`
 	UploadError string `json:"upload_error,omitempty"`
+	// TodoImage is the to-do image id to read from private storage and upload. It is persisted with
+	// the manager's private acceptance book for retries, but task_review validation drops it and the
+	// client view omits it; readTodoImageScreenshot requires the id on this to-do. The card carries
+	// only the resulting Feishu img_key or a text label, never the id as a local path.
+	TodoImage string `json:"todo_image,omitempty"`
 }
 
 // visualMetricRow is one before/after verification metric comparison row.
@@ -76,11 +82,7 @@ type visualMetricRow struct {
 }
 
 // visualLink is one preview, recording, dashboard, diff, or report direct link (http/https only).
-type visualLink struct {
-	Label string `json:"label"`
-	URL   string `json:"url"`
-	Kind  string `json:"kind,omitempty"`
-}
+type visualLink = proto.TodoCardLink
 
 // todoVisualEvidence is the sanitized client-facing visual evidence payload exposed on todoAsk.
 // It deliberately omits raw local filesystem paths, machine IDs, and internal upload error markers.
@@ -92,6 +94,8 @@ type todoVisualEvidence struct {
 
 // todoVisualScreenshot is one sanitized screenshot entry exposed to Web/App clients.
 type todoVisualScreenshot struct {
+	ImageURL   string `json:"image_url,omitempty"`
+	FileIndex  int    `json:"-"`
 	Label      string `json:"label,omitempty"`
 	Caption    string `json:"caption,omitempty"`
 	ImgKey     string `json:"img_key,omitempty"`
@@ -161,6 +165,11 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		if i >= visualEvidenceMaxScreenshots {
 			break
 		}
+		if ss.TodoImage != "" {
+			// To-do attachments already render from Todo.images with their private URLs. Do not
+			// add a second, URL-less visual_evidence entry (or a misleading unavailable note).
+			continue
+		}
 		var item todoVisualScreenshot
 		item.Label = clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
 		item.Caption = clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes)
@@ -170,7 +179,10 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			item.PreviewURL = u
 		}
-		if item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
+		if ss.Path != "" {
+			item.FileIndex = i + 1
+		}
+		if item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
 			out.Screenshots = append(out.Screenshots, item)
 		}
 	}
@@ -224,13 +236,12 @@ func normalizeVisualMetricStatus(raw string) string {
 	}
 }
 
-func normalizeVisualLinkKind(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "preview", "recording", "report", "dashboard", "diff":
-		return strings.ToLower(strings.TrimSpace(raw))
-	default:
-		return ""
+func normalizeVisualLinkKind(raw proto.TodoCardLinkKind) proto.TodoCardLinkKind {
+	normalized := proto.TodoCardLinkKind(strings.ToLower(strings.TrimSpace(string(raw))))
+	if normalized.Valid() {
+		return normalized
 	}
+	return ""
 }
 
 func visualLinkFallbackLabel(u string) string {
@@ -360,9 +371,9 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 		if !ok {
 			return nil, fmt.Errorf("visual_evidence.links[%d].url: must be a valid http(s) URL without whitespace or control characters", idx)
 		}
-		rawKind := strings.TrimSpace(lk.Kind)
+		rawKind := lk.Kind
 		kind := normalizeVisualLinkKind(rawKind)
-		if rawKind != "" && kind == "" {
+		if strings.TrimSpace(string(rawKind)) != "" && kind == "" {
 			return nil, fmt.Errorf("visual_evidence.links[%d].kind: must be one of preview, recording, report, dashboard, diff", idx)
 		}
 		if seenURLs[normURL] {
@@ -514,11 +525,46 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 	return false
 }
 
-// prepareVisualEvidence resolves any local/agent-machine screenshot paths in a.VisualEvidence into
-// Feishu img_keys before posting a decision card. It enforces the fail-closed privacy gate BEFORE
-// any local file read, node file.chunk RPC, or Feishu upload, operates on a deep clone to avoid
-// sharing mutable pointers across goroutines, and degrades strictly fail-open per screenshot so
-// upload or file errors NEVER block or fail sending the decision card.
+// prepareDecisionTodoImages appends images attached to the to-do itself to a decision's screenshots,
+// before upload. They are manager-private references (TodoImage); the Web/API view never receives the
+// id as a path and the card only ever shows the uploaded img_key or a text fallback. Existing
+// task_review screenshots come first, and the same four-image cap applies.
+func (s *Service) prepareDecisionTodoImages(t Todo, a *acceptAsk) {
+	if a == nil || !decideAsk(a) || len(t.Images) == 0 {
+		return
+	}
+	if a.VisualEvidence == nil {
+		a.VisualEvidence = &visualEvidence{}
+	}
+	have := len(a.VisualEvidence.Screenshots)
+	if have >= visualEvidenceMaxScreenshots {
+		return
+	}
+	existing := make(map[string]bool, have)
+	for _, ss := range a.VisualEvidence.Screenshots {
+		existing[ss.TodoImage] = true
+	}
+	for _, im := range t.Images {
+		if have >= visualEvidenceMaxScreenshots {
+			break
+		}
+		if im.ID == "" || existing[im.ID] {
+			continue
+		}
+		a.VisualEvidence.Screenshots = append(a.VisualEvidence.Screenshots, visualScreenshot{
+			Label:     clipWordSafe(oneLine(sanitizeAttachmentName(im.Name)), visualEvidenceLabelMaxRunes),
+			TodoImage: im.ID,
+		})
+		existing[im.ID] = true
+		have++
+	}
+}
+
+// prepareVisualEvidence resolves any local/agent-machine screenshot paths or to-do image references in
+// a.VisualEvidence into Feishu img_keys before posting a decision card. It enforces the fail-closed
+// privacy gate BEFORE any local file read, node file.chunk RPC, or Feishu upload, operates on a deep
+// clone to avoid sharing mutable pointers across goroutines, and degrades strictly fail-open per
+// screenshot so upload or file errors NEVER block or fail sending the decision card.
 func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAsk) bool {
 	if a == nil || a.VisualEvidence == nil || len(a.VisualEvidence.Screenshots) == 0 {
 		return false
@@ -533,7 +579,7 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 			break
 		}
 		ss := a.VisualEvidence.Screenshots[i]
-		if !botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) && strings.TrimSpace(ss.Path) != "" {
+		if !botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) && visualScreenshotNeedsUpload(ss) {
 			needsWork = true
 			break
 		}
@@ -550,7 +596,7 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 	limit := min(len(ve.Screenshots), visualEvidenceMaxScreenshots)
 	for i := 0; i < limit; i++ {
 		ss := &ve.Screenshots[i]
-		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || strings.TrimSpace(ss.Path) == "" {
+		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || !visualScreenshotNeedsUpload(*ss) {
 			continue
 		}
 		if totalCtx.Err() != nil {
@@ -595,7 +641,66 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 	return changed
 }
 
+// visualScreenshotNeedsUpload reports whether ss still has bytes the manager must read and upload.
+func visualScreenshotNeedsUpload(ss visualScreenshot) bool {
+	return strings.TrimSpace(ss.Path) != "" || strings.TrimSpace(ss.TodoImage) != ""
+}
+
+// readTodoImageScreenshot reads one image attached to the same to-do. The id must be in the
+// to-do's current image metadata, so a decision cannot use this path to read another image.
+func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID string) (string, []byte, error) {
+	imageID = strings.TrimSpace(imageID)
+	if imageID == "" || !slices.ContainsFunc(t.Images, func(im TodoImage) bool { return im.ID == imageID }) {
+		return "", nil, errors.New("image is not attached to this to-do")
+	}
+	var (
+		img db.TodoImage
+		err error
+	)
+	if st, ok := s.store().(todoImageStore); ok {
+		img, err = st.TodoImageContent(ctx, t.ID, imageID)
+	} else {
+		// The storeless book keeps the bytes privately; copyTodoLocked deliberately does not carry them.
+		s.todos.mu.RLock()
+		cur := s.todos.todos[t.ID]
+		if cur != nil {
+			img.Data = cur.imageData[imageID]
+			for _, meta := range cur.Images {
+				if meta.ID == imageID {
+					img.Mime, img.Name = meta.Mime, meta.Name
+					break
+				}
+			}
+		}
+		s.todos.mu.RUnlock()
+		if len(img.Data) == 0 {
+			err = db.ErrTodoImageNotFound
+		}
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if len(img.Data) == 0 || int64(len(img.Data)) > visualEvidenceMaxImageBytes {
+		return "", nil, errors.New("to-do image is empty or too large")
+	}
+	if _, _, ok := botcard.DetectImageMIME(img.Data); !ok {
+		return "", nil, errors.New("to-do image bytes are not a supported image")
+	}
+	name := sanitizeAttachmentName(img.Name)
+	if name == "" {
+		name = "todo-image"
+	}
+	return name, img.Data, nil
+}
+
 func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visualScreenshot) (name string, data []byte, errCode string, err error) {
+	if ss.TodoImage != "" {
+		name, data, err = s.readTodoImageScreenshot(ctx, t, ss.TodoImage)
+		if err != nil {
+			return "", nil, "todo_image_unavailable", err
+		}
+		return name, data, "", nil
+	}
 	cleanPath, syntaxErr := validateVisualImagePathSyntax(ss.Path)
 	if syntaxErr != nil {
 		return "", nil, "invalid_path", syntaxErr
@@ -608,6 +713,13 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visu
 	// containment so setting machine_id cannot bypass visualEvidenceRoot.
 	if root != "" && (reqMachine == "" || (hubMachine != "" && s.sameMachine(reqMachine, hubMachine))) {
 		return readContainedLocalImage(root, cleanPath)
+	}
+	if s.decisionScratchRoot != "" && filepath.IsAbs(cleanPath) && s.sameMachine(reqMachine, hubMachine) {
+		realRoot, rootErr := filepath.EvalSymlinks(s.decisionScratchRoot)
+		realPath, pathErr := filepath.EvalSymlinks(cleanPath)
+		if rootErr == nil && pathErr == nil && pathStrictlyUnderAny(realPath, []string{realRoot}) {
+			return readContainedLocalImage(realRoot, realPath)
+		}
 	}
 	// Never read uncontained arbitrary paths from the assistant host's filesystem or personal home
 	// directories. Remote agent artifacts require an absolute canonical path strictly inside a
@@ -714,122 +826,18 @@ func pathStrictlyUnderAny(cleanAbs string, allowedRoots []string) bool {
 	return false
 }
 
-// readContainedLocalImage reads an image strictly contained inside root using os.OpenRoot (which
-// prevents symlink TOCTOU escapes at the OS openat boundary), normalizes both relative paths and
-// macOS symlink-aliased absolute roots (e.g. /var vs /private/var), rejects non-regular files such
-// as FIFOs/directories before and after open (O_NONBLOCK on Unix), and enforces the 5 MiB byte cap
-// and PNG/JPEG/WebP/GIF magic bytes.
+// readContainedLocalImage reads an image strictly contained inside root (localimage.Read: os.OpenRoot, the root's real
+// path, regular files, the 5 MiB cap and PNG/JPEG/WebP/GIF magic bytes) and names it for an attachment.
 func readContainedLocalImage(root, relOrAbs string) (string, []byte, string, error) {
-	cleanRoot := filepath.Clean(root)
-	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	rel, data, code, err := localimage.Read(root, relOrAbs)
 	if err != nil {
-		return "", nil, "invalid_path", fmt.Errorf("artifact root unavailable: %w", err)
-	}
-	rel, ok := resolveRelUnderRoot(cleanRoot, realRoot, relOrAbs)
-	if !ok {
-		return "", nil, "invalid_path", errors.New("image path escapes artifact root")
-	}
-
-	dirRoot, err := os.OpenRoot(realRoot)
-	if err != nil {
-		return "", nil, "invalid_path", fmt.Errorf("artifact root unavailable: %w", err)
-	}
-	defer dirRoot.Close()
-
-	// Pre-open Stat inside os.Root resolves symlinks strictly within realRoot without opening
-	// FIFOs or device nodes; any symlink escaping realRoot is rejected by the kernel/stdlib.
-	fi, err := dirRoot.Stat(rel)
-	if err != nil {
-		if isRootEscapeError(err) {
-			return "", nil, "invalid_path", errors.New("symlink target escapes artifact root")
-		}
-		return "", nil, "read_failed", err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", nil, "invalid_path", errors.New("image path is not a regular file")
-	}
-	if fi.Size() <= 0 {
-		return "", nil, "invalid_format", errors.New("image file is empty")
-	}
-	if fi.Size() > visualEvidenceMaxImageBytes {
-		return "", nil, "too_large", fmt.Errorf("image exceeds %d MiB limit", visualEvidenceMaxImageBytes>>20)
-	}
-
-	f, err := openVisualRootFile(dirRoot, rel)
-	if err != nil {
-		if isRootEscapeError(err) {
-			return "", nil, "invalid_path", errors.New("symlink target escapes artifact root")
-		}
-		return "", nil, "read_failed", err
-	}
-	defer f.Close()
-
-	// Post-open fstat eliminates TOCTOU swaps to FIFOs/devices or oversize files.
-	ofi, err := f.Stat()
-	if err != nil {
-		return "", nil, "read_failed", err
-	}
-	if !ofi.Mode().IsRegular() {
-		return "", nil, "invalid_path", errors.New("image path is not a regular file")
-	}
-	if ofi.Size() <= 0 {
-		return "", nil, "invalid_format", errors.New("image file is empty")
-	}
-	if ofi.Size() > visualEvidenceMaxImageBytes {
-		return "", nil, "too_large", fmt.Errorf("image exceeds %d MiB limit", visualEvidenceMaxImageBytes>>20)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, visualEvidenceMaxImageBytes+1))
-	if err != nil {
-		return "", nil, "read_failed", err
-	}
-	if len(data) == 0 {
-		return "", nil, "invalid_format", errors.New("image file is empty")
-	}
-	if len(data) > visualEvidenceMaxImageBytes {
-		return "", nil, "too_large", fmt.Errorf("image exceeds %d MiB limit", visualEvidenceMaxImageBytes>>20)
-	}
-	if _, _, ok := botcard.DetectImageMIME(data); !ok {
-		return "", nil, "invalid_format", errors.New("file bytes are not PNG, JPEG, WebP, or GIF")
+		return "", nil, code, err
 	}
 	name := sanitizeAttachmentName(filepath.Base(rel))
 	if name == "" {
 		name = "evidence.png"
 	}
 	return name, data, "", nil
-}
-
-func resolveRelUnderRoot(cleanRoot, realRoot, relOrAbs string) (string, bool) {
-	isStrictRel := func(rel string) bool {
-		return rel != "" && rel != "." && rel != ".." &&
-			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
-			!filepath.IsAbs(rel)
-	}
-	if !filepath.IsAbs(relOrAbs) {
-		rel := filepath.Clean(filepath.FromSlash(relOrAbs))
-		return rel, isStrictRel(rel)
-	}
-	cleaned := filepath.Clean(relOrAbs)
-	if rel, err := filepath.Rel(realRoot, cleaned); err == nil && isStrictRel(rel) {
-		return rel, true
-	}
-	if cleanRoot != realRoot {
-		if rel, err := filepath.Rel(cleanRoot, cleaned); err == nil && isStrictRel(rel) {
-			return rel, true
-		}
-	}
-	return "", false
-}
-
-func isRootEscapeError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrInvalid) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "escapes from parent") || strings.Contains(msg, "path escapes")
 }
 
 // readTaskMachineImage reads a bounded image file from machine via Persona's node file.chunk RPC
@@ -934,7 +942,7 @@ func visualEvidencePanelTitle(l i18n.Lang, ve *visualEvidence, hasFollowUp bool)
 	return i18n.T(l, "assistant-reports.decision_details_visual_title", i18n.Args{"summary": summary})
 }
 
-func visualLinkKindLabel(l i18n.Lang, kind string) string {
+func visualLinkKindLabel(l i18n.Lang, kind proto.TodoCardLinkKind) string {
 	switch normalizeVisualLinkKind(kind) {
 	case "preview":
 		return i18n.T(l, "assistant-reports.decision_visual_link_kind_preview")
@@ -1055,6 +1063,75 @@ func visualMetricsBulletMarkdown(l i18n.Lang, rows []visualMetricRow) string {
 	return strings.Join(lines, "\n")
 }
 
+// visualScreenshotElements renders the labeled screenshots and their fail-open text fallbacks.
+func visualScreenshotElements(l i18n.Lang, ve *visualEvidence, withHeading bool) []map[string]any {
+	if ve == nil || len(ve.Screenshots) == 0 {
+		return nil
+	}
+	var els []map[string]any
+	limit := min(len(ve.Screenshots), visualEvidenceMaxScreenshots)
+	var pendingLines []string
+	headingAdded := false
+	ensureHeading := func() {
+		if withHeading && !headingAdded {
+			pendingLines = append(pendingLines, i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"))
+			headingAdded = true
+		}
+	}
+	flushLines := func() {
+		if len(pendingLines) > 0 {
+			els = append(els, botcard.MarkdownBlock(strings.Join(pendingLines, "\n")))
+			pendingLines = nil
+		}
+	}
+	for i := 0; i < limit; i++ {
+		ss := ve.Screenshots[i]
+		label := clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
+		if label == "" {
+			label = i18n.T(l, "assistant-reports.decision_visual_screenshot_default", i18n.Args{"n": i + 1})
+		}
+		caption := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes)
+		safePreview, hasPreview := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL))
+		imgKey := strings.TrimSpace(ss.ImgKey)
+
+		ensureHeading()
+		if botcard.ValidImageKey(imgKey) {
+			line := "**" + botcard.EscapeMarkdownSafe(label) + "**"
+			if caption != "" {
+				line += " — " + botcard.EscapeMarkdownSafe(caption)
+			}
+			if hasPreview {
+				line += " · [" + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_link_kind_preview")) + "](" + safePreview + ")"
+			}
+			pendingLines = append(pendingLines, line)
+			flushLines()
+			alt := label
+			if caption != "" {
+				alt = label + ": " + caption
+			}
+			if img := botcard.ImageBlock(imgKey, alt); img != nil {
+				els = append(els, img)
+			}
+			continue
+		}
+
+		// Graceful degradation: never expose local filesystem paths, to-do image ids or raw OS errors.
+		line := "- **" + botcard.EscapeMarkdownSafe(label) + "**"
+		if caption != "" {
+			line += " — " + botcard.EscapeMarkdownSafe(caption)
+		}
+		if hasPreview {
+			linkMD := "[" + botcard.EscapeMarkdownSafe(label) + "](" + safePreview + ")"
+			line += " · " + i18n.T(l, "assistant-reports.decision_visual_screenshot_fallback_link", i18n.Args{"link": linkMD})
+		} else {
+			line += " · " + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable"))
+		}
+		pendingLines = append(pendingLines, line)
+	}
+	flushLines()
+	return els
+}
+
 // visualEvidencePanelElements builds the Card JSON 2.0 elements placed inside the decision card's
 // bordered collapsible panel: compact before/after metric comparison rows (weighted column_set
 // rows legal inside collapsible_panel, degrading to bullet markdown when component/byte budget is
@@ -1077,68 +1154,7 @@ func visualEvidencePanelElements(l i18n.Lang, ve *visualEvidence, useColumns boo
 	}
 
 	// 2. Visual captures (screenshots with img_key or graceful fallback).
-	if len(ve.Screenshots) > 0 {
-		limit := min(len(ve.Screenshots), visualEvidenceMaxScreenshots)
-		var pendingLines []string
-		headingAdded := false
-		ensureHeading := func() {
-			if !headingAdded {
-				pendingLines = append(pendingLines, i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"))
-				headingAdded = true
-			}
-		}
-		flushLines := func() {
-			if len(pendingLines) > 0 {
-				els = append(els, botcard.MarkdownBlock(strings.Join(pendingLines, "\n")))
-				pendingLines = nil
-			}
-		}
-		for i := 0; i < limit; i++ {
-			ss := ve.Screenshots[i]
-			label := clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
-			if label == "" {
-				label = i18n.T(l, "assistant-reports.decision_visual_screenshot_default", i18n.Args{"n": i + 1})
-			}
-			caption := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes)
-			safePreview, hasPreview := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL))
-			imgKey := strings.TrimSpace(ss.ImgKey)
-
-			ensureHeading()
-			if botcard.ValidImageKey(imgKey) {
-				line := "**" + botcard.EscapeMarkdownSafe(label) + "**"
-				if caption != "" {
-					line += " — " + botcard.EscapeMarkdownSafe(caption)
-				}
-				if hasPreview {
-					line += " · [" + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_link_kind_preview")) + "](" + safePreview + ")"
-				}
-				pendingLines = append(pendingLines, line)
-				flushLines()
-				alt := label
-				if caption != "" {
-					alt = label + ": " + caption
-				}
-				if img := botcard.ImageBlock(imgKey, alt); img != nil {
-					els = append(els, img)
-				}
-				continue
-			}
-
-			// Graceful degradation: never expose local filesystem paths or raw OS errors.
-			line := "- **" + botcard.EscapeMarkdownSafe(label) + "**"
-			if caption != "" {
-				line += " — " + botcard.EscapeMarkdownSafe(caption)
-			}
-			if hasPreview {
-				linkMD := "[" + botcard.EscapeMarkdownSafe(label) + "](" + safePreview + ")"
-				line += " · " + i18n.T(l, "assistant-reports.decision_visual_screenshot_fallback_link", i18n.Args{"link": linkMD})
-			} else {
-				line += " · " + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable"))
-			}
-			pendingLines = append(pendingLines, line)
-		}
-		flushLines()
-	}
+	els = append(els, visualScreenshotElements(l, ve, true)...)
 
 	// 3. Preview / recording / report direct links (http/https only).
 	if len(ve.Links) > 0 {
@@ -1178,12 +1194,6 @@ func visualEvidencePanelElements(l i18n.Lang, ve *visualEvidence, useColumns boo
 // workbench stamp headroom) stays strictly within botcard.MaxFeishuCardComponents (200) and
 // botcard.MaxBytes (24000).
 func appendBoundedDecisionPanel(c *botcard.Card, l i18n.Lang, title string, ve *visualEvidence, detailSections []string, buildTail func(*botcard.Card)) {
-	if !ve.HasAny() {
-		if len(detailSections) > 0 {
-			c.Panel(title, false, strings.Join(detailSections, "\n\n"))
-		}
-		return
-	}
 	var tailComps, tailBytes int
 	if buildTail != nil {
 		tailProbe := botcard.NewCard("", "", "")
@@ -1198,6 +1208,35 @@ func appendBoundedDecisionPanel(c *botcard.Card, l i18n.Lang, title string, ve *
 	)
 	reserveComponents := tailComps + stampReserveComponents
 	reserveBytes := tailBytes + stampReserveBytes
+	if ve != nil && len(ve.Screenshots) > 0 {
+		// Screenshots are the evidence the owner must actually look at: give them their own
+		// expanded group below the action row. Metrics, links and long text stay in the collapsed
+		// details panel. The byte/component budget decides whether the group fits; otherwise the
+		// bounded details path keeps the labels and safe links.
+		shots := &visualEvidence{Screenshots: ve.Screenshots}
+		shotElems := visualScreenshotElements(l, shots, false)
+		shotTitle := strings.Trim(i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"), "*")
+		probe := botcard.NewCard("", "", "")
+		probe.PanelElements(shotTitle, true, shotElems...)
+		shotBytes := botcard.ElementBytes(func(tmp *botcard.Card) {
+			tmp.PanelElements(shotTitle, true, shotElems...)
+		})
+		shotComps := botcard.CountComponents(probe.Body.Elements)
+		if len(probe.Body.Elements) > 0 &&
+			botcard.CountComponents(c.Body.Elements)+shotComps+reserveComponents <= botcard.MaxFeishuCardComponents &&
+			len(c.JSON())+shotBytes+reserveBytes <= botcard.MaxBytes {
+			c.PanelElements(shotTitle, true, shotElems...)
+			veWithoutShots := ve.Clone()
+			veWithoutShots.Screenshots = nil
+			ve = veWithoutShots
+		}
+	}
+	if !ve.HasAny() {
+		if len(detailSections) > 0 {
+			c.Panel(title, false, strings.Join(detailSections, "\n\n"))
+		}
+		return
+	}
 	baseComps := botcard.CountComponents(c.Body.Elements)
 	baseBytes := len(c.JSON())
 	fits := func(elems []map[string]any) bool {
@@ -1273,25 +1312,29 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 		}
 		sections = append(sections, strings.Join(lines, "\n"))
 	}
-	if len(ve.Screenshots) > 0 {
-		limit := min(len(ve.Screenshots), visualEvidenceMaxScreenshots)
-		lines := []string{strings.Trim(i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"), "*")}
-		for i := 0; i < limit; i++ {
-			ss := ve.Screenshots[i]
-			label := clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
-			if label == "" {
-				label = i18n.T(l, "assistant-reports.decision_visual_screenshot_default", i18n.Args{"n": i + 1})
-			}
-			line := "- " + label
-			if capText := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes); capText != "" {
-				line += ": " + capText
-			}
-			if safeURL, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
-				line += " (" + safeURL + ")"
-			}
-			lines = append(lines, line)
+	limit := min(len(ve.Screenshots), visualEvidenceMaxScreenshots)
+	var lines []string
+	for i := 0; i < limit; i++ {
+		ss := ve.Screenshots[i]
+		if ss.TodoImage != "" {
+			continue // already attached to the to-do; the phone push has no image payload.
 		}
-		sections = append(sections, strings.Join(lines, "\n"))
+		label := clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
+		if label == "" {
+			label = i18n.T(l, "assistant-reports.decision_visual_screenshot_default", i18n.Args{"n": i + 1})
+		}
+		line := "- " + label
+		if capText := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes); capText != "" {
+			line += ": " + capText
+		}
+		if safeURL, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
+			line += " (" + safeURL + ")"
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) > 0 {
+		heading := strings.Trim(i18n.T(l, "assistant-reports.decision_visual_screenshots_heading"), "*")
+		sections = append(sections, heading+"\n"+strings.Join(lines, "\n"))
 	}
 	if len(ve.Links) > 0 {
 		seen := map[string]bool{}

@@ -2,20 +2,9 @@
 // (/api/v1/modules/task-workspace/*, #19908 P4-6). Kept inside src/modules/task-workspace so
 // zero bytes ship on the first screen or while the module is off.
 import type { TaskSummary } from "../../features/tasks";
-import { api, ApiError, credentialOwner, enc, onCredentialChange, pastHub } from "../../lib/api";
+import { api, ApiError, credentialOwner, enc, onCredentialChange } from "../../lib/api";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
-import {
-  BUILTIN_REPOSITORY_PROVIDERS,
-  InvalidRepositoryReply,
-  repositoryRequestOptions,
-  validRepositoryBinding,
-  type RepositoryBinding,
-  type RepositoryCatalog,
-  type RepositoryPreview,
-  type RepositoryProvider,
-  type RepositoryRequestContext,
-  type RepositorySaveInput,
-} from "../../lib/task-repositories";
+import type { RepositoryBinding } from "../../lib/task-repositories";
 import type { TodosV2DigestWindowMinutes } from "../../lib/types";
 import type {
   TodoBoardCounts,
@@ -24,18 +13,50 @@ import type {
   TodoBoardSectionKey,
   TodoChildSummary,
 } from "../../lib/todo-board-wire";
-import type { WorkspaceRules, WorkspaceRulesPatch } from "../../lib/workspace-naming";
 import type { DirectionNotesDeps, DirectionNotesEntry } from "../../views/settings/DirectionNotes";
-import type { RepositoriesTransport } from "../../views/settings/Repositories";
 
 const PREFIX = "/modules/task-workspace";
 
 export const DEFAULT_STALE_HOURS = 72;
+export const DEFAULT_HISTORY_LIMIT = 20;
+
+export type WorkspaceHistoryStatus = "done" | "cancelled";
+
+export interface WorkspaceHistoryItem {
+  id: string;
+  title: string;
+  phase: WorkspaceHistoryStatus;
+  updated_at: string;
+  direction_id: string;
+  direction_label: string;
+  part_of: string;
+  parent_title: string;
+}
+
+export interface WorkspaceHistoryPage {
+  items: WorkspaceHistoryItem[];
+  total_count: number;
+  next_cursor?: string;
+}
+
+export interface WorkspaceHistoryQuery {
+  manager?: string;
+  status?: WorkspaceHistoryStatus;
+  direction?: string;
+  repository?: string;
+  repositories?: readonly string[];
+  q?: string;
+  limit?: number;
+  cursor?: string;
+  signal?: AbortSignal;
+  owner?: string;
+}
 
 export interface WorkspaceBoardQuery {
   manager?: string;
   direction?: string;
   repository?: string;
+  repositories?: readonly string[];
   includeOpenChildren?: boolean;
   stale?: boolean;
   staleHours?: number;
@@ -51,21 +72,9 @@ export interface WorkspaceDirectionItem {
   ended_at?: string;
 }
 
-export interface WorkspaceRepositoryItem {
-  id?: string;
-  name?: string;
-  canonical_key?: string;
-  provider?: string;
-  provider_name?: string;
-  host?: string;
-  owner?: string;
-  repo?: string;
-  url?: string;
-  clone_url?: string;
-  purpose?: string;
-  task_workflow?: string;
-  verification_status?: string;
-}
+export type WorkspaceRepositoryItem = Readonly<Pick<RepositoryBinding,
+  "id" | "name" | "path" | "canonical_url" | "provider" | "provider_name"
+>>;
 
 export interface WorkspaceHierarchyLink {
   task_id: string;
@@ -479,21 +488,35 @@ export function isWorkspaceManagerOfflineError(err: unknown): boolean {
 }
 
 export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promise<TodoBoardProjection> {
-  const query: Record<string, string> = {};
+  const params = new URLSearchParams();
   const dir = opts.direction?.trim();
-  const repo = opts.repository?.trim();
+  const selectedRepos: string[] = [];
+  const seenRepos = new Set<string>();
+  const addRepo = (raw?: string) => {
+    const id = raw?.trim();
+    if (!id || seenRepos.has(id)) return;
+    seenRepos.add(id);
+    selectedRepos.push(id);
+  };
+  if (opts.repositories) {
+    for (const item of opts.repositories) addRepo(item);
+  }
+  addRepo(opts.repository);
+
   const includeOpenChildren = opts.includeOpenChildren ?? true;
-  if (dir) query.direction = dir;
-  if (repo) query.repository = repo;
-  if (includeOpenChildren) query.include_open_children = "true";
+  if (dir) params.set("direction", dir);
+  for (const repoId of selectedRepos) {
+    params.append("repository", repoId);
+  }
+  if (includeOpenChildren) params.set("include_open_children", "true");
   if (opts.stale) {
-    query.stale = "true";
+    params.set("stale", "true");
     if (opts.staleHours !== undefined && Number.isFinite(opts.staleHours) && opts.staleHours > 0) {
-      query.stale_hours = String(opts.staleHours);
+      params.set("stale_hours", String(opts.staleHours));
     }
   }
-  const raw = await api<TodoBoardProjection>(`${PREFIX}/board`, {
-    query: Object.keys(query).length ? query : undefined,
+  const qs = params.toString();
+  const raw = await api<TodoBoardProjection>(qs ? `${PREFIX}/board?${qs}` : `${PREFIX}/board`, {
     headers: managerHeaders(opts.manager),
     signal: opts.signal,
     dedupe: false,
@@ -501,10 +524,120 @@ export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promi
   });
   const board = normalizeBoard(raw);
   const owner = opts.owner ?? credentialOwner();
-  if (!dir && !repo && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
+  if (!dir && selectedRepos.length === 0 && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
     mergeSnapshot(owner, opts.manager, { board });
   }
   return board;
+}
+
+function normalizeHistoryItem(
+  raw: Partial<WorkspaceHistoryItem>,
+  fallbackPhase: WorkspaceHistoryStatus,
+): WorkspaceHistoryItem {
+  const phase: WorkspaceHistoryStatus =
+    raw.phase === "cancelled" || raw.phase === "done" ? raw.phase : fallbackPhase;
+  return {
+    id: typeof raw.id === "string" ? raw.id : "",
+    title: typeof raw.title === "string" ? raw.title : "",
+    phase,
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
+    direction_id: typeof raw.direction_id === "string" ? raw.direction_id : "",
+    direction_label: typeof raw.direction_label === "string" ? raw.direction_label : "",
+    part_of: typeof raw.part_of === "string" ? raw.part_of : "",
+    parent_title: typeof raw.parent_title === "string" ? raw.parent_title : "",
+  };
+}
+
+/** Merges a new page of history items into existing items, deduplicating by task ID. */
+export function mergeWorkspaceHistoryItems(
+  existing: readonly WorkspaceHistoryItem[],
+  incoming: readonly WorkspaceHistoryItem[],
+): WorkspaceHistoryItem[] {
+  if (incoming.length === 0) return [...existing];
+  if (existing.length === 0) {
+    const seen = new Set<string>();
+    const out: WorkspaceHistoryItem[] = [];
+    for (const item of incoming) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }
+  const indexById = new Map<string, number>();
+  const out = [...existing];
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].id) indexById.set(out[i].id, i);
+  }
+  for (const item of incoming) {
+    if (!item.id) continue;
+    const idx = indexById.get(item.id);
+    if (idx !== undefined) {
+      out[idx] = item;
+    } else {
+      indexById.set(item.id, out.length);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export async function fetchWorkspaceHistory(opts: WorkspaceHistoryQuery = {}): Promise<WorkspaceHistoryPage> {
+  const params = new URLSearchParams();
+  const status: WorkspaceHistoryStatus = opts.status === "cancelled" ? "cancelled" : "done";
+  params.set("status", status);
+
+  const dir = opts.direction?.trim();
+  if (dir) params.set("direction", dir);
+
+  const seenRepos = new Set<string>();
+  const addRepo = (raw?: string) => {
+    const id = raw?.trim();
+    if (!id || seenRepos.has(id)) return;
+    seenRepos.add(id);
+    params.append("repository", id);
+  };
+  if (opts.repositories) {
+    for (const item of opts.repositories) addRepo(item);
+  }
+  addRepo(opts.repository);
+
+  const q = opts.q?.trim();
+  if (q) params.set("q", q);
+
+  if (opts.limit !== undefined && Number.isFinite(opts.limit)) {
+    const limit = Math.floor(opts.limit);
+    if (limit >= 1 && limit <= 100) {
+      params.set("limit", String(limit));
+    }
+  }
+
+  const cursor = opts.cursor?.trim();
+  if (cursor) params.set("cursor", cursor);
+
+  const qs = params.toString();
+  const raw = await api<Partial<WorkspaceHistoryPage>>(`${PREFIX}/history?${qs}`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const items = Array.isArray(raw?.items)
+    ? raw.items.map((item) => normalizeHistoryItem(item, status)).filter((item) => Boolean(item.id))
+    : [];
+  const totalCount =
+    typeof raw?.total_count === "number" && Number.isFinite(raw.total_count) && raw.total_count >= 0
+      ? raw.total_count
+      : items.length;
+  const nextCursor =
+    typeof raw?.next_cursor === "string" && raw.next_cursor.trim()
+      ? raw.next_cursor.trim()
+      : undefined;
+  return {
+    items,
+    total_count: totalCount,
+    ...(nextCursor ? { next_cursor: nextCursor } : {}),
+  };
 }
 
 export async function fetchWorkspaceDirections(
@@ -526,11 +659,15 @@ export async function fetchWorkspaceDirections(
 export async function fetchWorkspaceRepositories(
   opts: { manager?: string; signal?: AbortSignal; owner?: string } = {},
 ): Promise<WorkspaceRepositoryItem[]> {
-  const res = await api<{ repositories?: WorkspaceRepositoryItem[] }>(`${PREFIX}/repositories`, {
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
+  // Unverified references can also be bound to tasks.
+  const res = await api<{ repositories?: WorkspaceRepositoryItem[] }>(
+    "/assistant/repositories?include_references=true",
+    {
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
   const repositories = Array.isArray(res.repositories) ? res.repositories : [];
   const owner = opts.owner ?? credentialOwner();
   if (owner === credentialOwner()) {
@@ -953,11 +1090,8 @@ export function directionDisplayName(d: WorkspaceDirectionItem): string {
   return d.name?.trim() || d.title?.trim() || d.id;
 }
 
-export function repositoryDisplayName(r: WorkspaceRepositoryItem): string {
-  const name = r.name?.trim();
-  if (name) return name;
-  if (r.owner && r.repo) return `${r.owner}/${r.repo}`;
-  return r.canonical_key?.trim() || r.url?.trim() || r.id || "";
+function repositoryDisplayName(r: WorkspaceRepositoryItem): string {
+  return r.name?.trim() || r.path || r.canonical_url || r.id;
 }
 
 /** Merges direction options from catalog and board groups without duplicates. */
@@ -989,7 +1123,7 @@ export function buildRepositoryOptions(
   for (const r of catalog) {
     const id = r.id?.trim();
     if (!id) continue;
-    byId.set(id, { id, label: repositoryDisplayName(r) || id });
+    byId.set(id, { id, label: repositoryDisplayName(r) });
   }
   for (const pg of board?.project_groups ?? []) {
     for (const r of pg.repositories ?? []) {
@@ -1180,7 +1314,7 @@ export function resolveTaskWorkspaceContext(
     }
   }
 
-  const repoCatalogById = new Map(repositories.filter((r) => r.id).map((r) => [r.id!, r]));
+  const repoCatalogById = new Map(repositories.map((r) => [r.id, r]));
   const repoMap = new Map<string, { id: string; label: string; providerName?: string; url?: string }>();
   let projectLabel: string | undefined;
   for (const pg of board.project_groups ?? []) {
@@ -1196,7 +1330,7 @@ export function resolveTaskWorkspaceContext(
         id,
         label: r.label?.trim() || (cat ? repositoryDisplayName(cat) : id),
         ...(cat?.provider_name ? { providerName: cat.provider_name } : cat?.provider ? { providerName: cat.provider } : {}),
-        ...(cat?.url ? { url: cat.url } : {}),
+        ...(cat?.canonical_url ? { url: cat.canonical_url } : {}),
       });
     }
   }
@@ -1219,22 +1353,6 @@ export function resolveTaskWorkspaceContext(
 
 // ── P4-8 Workspace Settings configuration clients ─────────────────────────────
 
-export type WorkspaceTaskPreference = "prefer-existing" | "prefer-new";
-
-export interface WorkspaceProfile {
-  manager: string;
-  workspace_rules?: WorkspaceRules;
-  effective_workspace_rules?: WorkspaceRules;
-  system_defaults?: WorkspaceRules;
-  workspace_naming_version?: string;
-  task_workspace_preference?: WorkspaceTaskPreference;
-}
-
-export interface WorkspaceProfileEdit {
-  workspace_rules?: WorkspaceRulesPatch;
-  task_workspace_preference?: WorkspaceTaskPreference;
-}
-
 export interface WorkspaceAttentionPrefs {
   manager: string;
   digest_window_minutes: TodosV2DigestWindowMinutes;
@@ -1243,30 +1361,6 @@ export interface WorkspaceAttentionPrefs {
 export interface WorkspaceDirectionConfig extends WorkspaceDirectionItem {
   notes?: string;
   notes_at?: string;
-}
-
-export async function fetchWorkspaceProfile(
-  opts: WorkspaceRequestOptions = {},
-): Promise<WorkspaceProfile> {
-  return api<WorkspaceProfile>(`${PREFIX}/workspace-profiles`, {
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    dedupe: false,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
-}
-
-export async function updateWorkspaceProfile(
-  edit: WorkspaceProfileEdit,
-  opts: WorkspaceRequestOptions = {},
-): Promise<WorkspaceProfile> {
-  return api<WorkspaceProfile>(`${PREFIX}/workspace-profiles`, {
-    method: "PUT",
-    json: edit,
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
 }
 
 export async function fetchWorkspaceAttentionPrefs(
@@ -1334,125 +1428,6 @@ export function workspaceDirectionNotesDeps(manager: string, owner?: string): Di
       });
       notesAtById.set(id, res.notes_at ?? null);
       return res.notes ?? "";
-    },
-  };
-}
-
-function isSafeRevision(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function validProviderRow(value: unknown): value is RepositoryProvider {
-  if (!value || typeof value !== "object") return false;
-  const p = value as Partial<RepositoryProvider>;
-  return typeof p.id === "string" && p.id.length > 0
-    && typeof p.name === "string" && p.name.length > 0
-    && typeof p.builtin === "boolean"
-    && Array.isArray(p.hosts) && p.hosts.every((h) => typeof h === "string")
-    && (p.state === "available" || p.state === "off");
-}
-
-/**
- * Repositories CRUD transport backed by `/api/v1/modules/task-workspace/repositories*`,
- * adapting the module's flattened preview response and receipt-only delete response to
- * match `Repositories`'s expected contracts.
- */
-export function createWorkspaceRepositoriesTransport(): RepositoriesTransport {
-  const repoPrefix = `${PREFIX}/repositories`;
-  return {
-    loadCatalog: async (context: RepositoryRequestContext): Promise<RepositoryCatalog> => {
-      const result = await api<RepositoryCatalog>(repoPrefix, repositoryRequestOptions(context));
-      if (!context.isCurrent() || result?.manager !== context.manager || !isSafeRevision(result.catalog_revision)
-        || !Array.isArray(result.repositories)
-        || !result.repositories.every((r) => validRepositoryBinding(r, true))) {
-        throw new InvalidRepositoryReply("Invalid workspace repository catalog response");
-      }
-      return {
-        ...result,
-        supports_repository_references: result.supports_repository_references ?? true,
-      };
-    },
-    loadProviders: async (context: RepositoryRequestContext): Promise<readonly RepositoryProvider[]> => {
-      let result: { manager?: string; providers?: RepositoryProvider[] };
-      try {
-        result = await api<typeof result>(`${repoPrefix}/providers`, repositoryRequestOptions(context));
-      } catch (failure) {
-        if (failure instanceof ApiError && failure.status === 404 && context.isCurrent()) {
-          return BUILTIN_REPOSITORY_PROVIDERS;
-        }
-        throw failure;
-      }
-      if (!context.isCurrent() || result.manager !== context.manager || !Array.isArray(result.providers)
-        || !result.providers.every(validProviderRow)) {
-        throw new Error("Invalid workspace repository providers response");
-      }
-      return result.providers;
-    },
-    preview: async (context: RepositoryRequestContext, input: RepositorySaveInput, signal?: AbortSignal): Promise<RepositoryPreview> => {
-      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(`${repoPrefix}/preview`, {
-        ...repositoryRequestOptions(context),
-        method: "POST",
-        json: input,
-        timeout: pastHub(8_000),
-        signal,
-      });
-      const repo = result?.repository;
-      if (!context.isCurrent() || result?.manager !== context.manager || !repo
-        || typeof repo.provider !== "string" || typeof repo.instance_url !== "string"
-        || typeof repo.path !== "string" || typeof repo.canonical_url !== "string") {
-        throw new InvalidRepositoryReply("Invalid workspace repository preview");
-      }
-      const identity = {
-        provider: repo.provider,
-        instance_url: repo.instance_url,
-        path: repo.path,
-        canonical_url: repo.canonical_url,
-      };
-      if (input.save_mode === "reference" && (identity.provider !== "reference" || typeof repo.name !== "string" || !repo.name.trim())) {
-        throw new InvalidRepositoryReply("Invalid workspace reference preview");
-      }
-      return {
-        identity,
-        name: repo.name,
-        provider_name: repo.provider_name,
-        agent_check_url: repo.agent_check_url,
-      };
-    },
-    save: async (context: RepositoryRequestContext, input: RepositorySaveInput, id?: string): Promise<RepositoryBinding> => {
-      const path = id ? `${repoPrefix}/${enc(id)}` : repoPrefix;
-      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(path, {
-        ...repositoryRequestOptions(context),
-        method: id ? "PUT" : "POST",
-        json: input,
-        timeout: pastHub(8_000),
-      });
-      const reference = input.save_mode === "reference";
-      if (!context.isCurrent() || result?.manager !== context.manager || !validRepositoryBinding(result.repository, true)
-        || (id && result.repository.id !== id) || (reference && result.repository.provider !== "reference")) {
-        throw new InvalidRepositoryReply("Invalid saved workspace repository");
-      }
-      return result.repository;
-    },
-    unbind: async (context: RepositoryRequestContext, id: string): Promise<{ receipt?: string }> => {
-      const result = await api<{ receipt?: string }>(`${repoPrefix}/${enc(id)}`, {
-        ...repositoryRequestOptions(context),
-        method: "DELETE",
-        timeout: pastHub(8_000),
-      });
-      if (!context.isCurrent()) throw new Error("The editor connection changed");
-      return { receipt: result?.receipt };
-    },
-    restore: async (context: RepositoryRequestContext, id: string, receipt: string): Promise<{ repository?: RepositoryBinding }> => {
-      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(`${repoPrefix}/${enc(id)}/restore`, {
-        ...repositoryRequestOptions(context),
-        method: "POST",
-        json: { receipt },
-        timeout: pastHub(8_000),
-      });
-      if (!context.isCurrent() || result?.manager !== context.manager) {
-        throw new InvalidRepositoryReply("Invalid restored workspace repository");
-      }
-      return { repository: result.repository };
     },
   };
 }

@@ -13,7 +13,7 @@ import { CommentBar, placeCommentBar, placePaneDockedBar, type CommentBarBounds 
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
 import { preloadCommentsPopover } from "./CommentCard";
-import { QuoteBars } from "./Quote";
+import { QuoteBars } from "./ComposerQuoteBars";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -86,6 +86,23 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     }
   });
 
+  it.each([
+    ["en", "Linux", "Side question", "Ctrl+E"],
+    ["zh-Hans", "Linux", "侧问", "Ctrl+E"],
+    ["ja", "MacIntel", "サイド質問", "⌘E"],
+  ] as const)("labels Side question and shows its desktop shortcut in %s", async (lang, platform, label, shortcut) => {
+    const previous = currentLanguage();
+    vi.stubGlobal("personaDesktop", {});
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    try {
+      await initI18n(lang);
+      await act(async () => root.render(<CommentBar selectionText="An excerpt" onSideQuestion={vi.fn()} onSave={vi.fn()} onCancel={vi.fn()} />));
+      expect(barButton(label)?.title).toBe(`${label} (${shortcut})`);
+    } finally {
+      await initI18n(previous);
+    }
+  });
+
   it("copies the original selection with feedback and hides quick actions while editing a note", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
@@ -106,6 +123,26 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     act(() => { setInputValue(input, " "); input.blur(); });
     expect(barButton(t("chat-comments.copy_selection"))).toBeNull();
     expect(barButton(t("chat-comments.translate_selection"))).toBeNull();
+  });
+
+  it("renders Share as image only when onShareImage is provided on a text selection and hides it while typing (#26108)", () => {
+    const onShareImage = vi.fn();
+    const onSave = vi.fn();
+    act(() => root.render(<CommentBar selectionText="Excerpt to share" onShareImage={onShareImage} onSave={onSave} onCancel={() => {}} />));
+    const shareBtn = barButton(t("chat-comments.share_image"));
+    expect(shareBtn).not.toBeNull();
+    act(() => shareBtn!.click());
+    expect(onShareImage).toHaveBeenCalledTimes(1);
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Hides when user focuses the comment input
+    const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    act(() => input.focus());
+    expect(barButton(t("chat-comments.share_image"))).toBeNull();
+
+    // Omitted when onShareImage is not passed (e.g. code line comments or pin edits)
+    act(() => root.render(<CommentBar selectionText="Excerpt" onSave={onSave} onCancel={() => {}} />));
+    expect(barButton(t("chat-comments.share_image"))).toBeNull();
   });
 
   it("loads, retries and copies an inline translation and repositions the taller bar", async () => {
@@ -234,10 +271,41 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(ctx.textContent).toContain("Retry with exponential backoff");
   });
 
-  it("keeps the composer to a single compact chip row even with 3+ comments, and popover supports jump and remove", () => {
+  it("shows one row for a live phone selection and restores its context when the note is focused", () => {
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    const excerpt = "Retry with exponential backoff";
+    const onSideQuestion = vi.fn();
+    act(() => root.render(
+      <CommentBar
+        anchor={{ x: 300, top: 200, bottom: 220 }}
+        number={2}
+        context={excerpt}
+        selectionText={excerpt}
+        onSideQuestion={onSideQuestion}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    ));
+
+    const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    const note = bar.querySelector("textarea")!;
+    const sideQuestion = barButton(t("side-question.action"))!;
+    expect(bar.dataset.dockMode).toBe("mobile");
+    expect(bar.children).toHaveLength(1);
+    expect(bar.firstElementChild?.contains(sideQuestion)).toBe(true);
+    expect(sideQuestion.title).toBe(t("side-question.action"));
+
+    act(() => note.focus());
+    expect(barButton(t("side-question.action"))).toBeNull();
+    expect(bar.querySelector("[data-comment-bar-context]")?.textContent).toContain(excerpt);
+    expect(barButton(t("chat-comments.cancel"))).not.toBeNull();
+  });
+
+  it("previews the first three draft comments and can jump or remove from the preview and the full list", () => {
     const id1 = addQuote(draftKey, { ...textQuote("first passage", undefined), comment: { body: "note one" } }, false);
     const id2 = addQuote(draftKey, { ...textQuote("second passage", undefined), comment: { body: "" } }, false);
     const id3 = addQuote(draftKey, { ...textQuote("third passage", undefined), comment: { body: "note three" } }, false);
+    const id4 = addQuote(draftKey, { ...textQuote("fourth passage", undefined), comment: { body: "note four" } }, false);
     const jumped: string[] = [];
     const offJump = onJumpToComment((id) => {
       jumped.push(id);
@@ -262,33 +330,36 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
 
     try {
       renderBars();
-      // Only a single compact chip row — no stacked full comment cards
       expect(host.querySelectorAll("[data-comment-chip-row]")).toHaveLength(1);
-      expect(host.querySelectorAll("[data-comment-card]")).toHaveLength(0);
+      expect([...host.querySelectorAll("[data-comment-preview-excerpt]")].map((el) => el.textContent)).toEqual(["first passage", "second passage", "third passage"]);
+      expect([...host.querySelectorAll("[data-comment-preview-note]")].map((el) => el.textContent)).toEqual(["note one", "note three"]);
       const chip = host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
-      expect(chip.textContent).toContain(t("chat-comments.count", { count: 3 }));
+      expect(chip.textContent).toContain(t("chat-comments.more", { count: 1 }));
+      act(() => host.querySelector<HTMLButtonElement>("[data-comment-preview-excerpt]")!.click());
+      expect(jumped).toEqual([id1]);
 
       // Open popover
       act(() => chip.click());
       const popover = document.querySelector<HTMLElement>("[data-comment-popover]")!;
       expect(popover).toBeTruthy();
       const items = popover.querySelectorAll("[data-comment-item]");
-      expect(items).toHaveLength(3);
+      expect(items).toHaveLength(4);
       expect(items[0].textContent).toContain("1");
       expect(items[0].textContent).toContain("first passage");
       expect(items[0].textContent).toContain("note one");
 
       // Jump to comment 2
       act(() => popover.querySelector<HTMLButtonElement>('[data-comment-jump="2"]')!.click());
-      expect(jumped).toEqual([id2]);
+      expect(jumped).toEqual([id1, id2]);
       expect(document.querySelector("[data-comment-popover]")).toBeNull();
 
       // Reopen popover and remove comment 1
       act(() => chip.click());
       act(() => document.querySelector<HTMLButtonElement>('[data-comment-remove="1"]')!.click());
-      expect(getQuotes(draftKey).list.map((q) => q.id)).toEqual([id2, id3]);
-      expect(host.querySelector<HTMLButtonElement>("[data-comment-chip]")!.textContent).toContain(t("chat-comments.count", { count: 2 }));
-      expect(id1).toBeTruthy();
+      expect(getQuotes(draftKey).list.map((q) => q.id)).toEqual([id2, id3, id4]);
+      expect(chip.textContent).toContain(t("chat-comments.list_label"));
+      act(() => host.querySelector<HTMLButtonElement>("[data-comment-preview-remove]")!.click());
+      expect(getQuotes(draftKey).list.map((q) => q.id)).toEqual([id3, id4]);
     } finally {
       offJump();
     }
@@ -713,7 +784,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(onSave).toHaveBeenCalledWith("line one\nline two");
   });
 
-  it("persists a dirty popover edit when clicking the comments chip", () => {
+  it("persists a dirty inline edit when opening the comments list", () => {
     const restored = parseCommentBlock(["Comment 1", "Selected text:", "> passage", "", "initial note"].join("\n"))!;
     const id = addQuote(draftKey, restored, false);
 
@@ -725,8 +796,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
 
     renderBars();
     const chip = host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
-    act(() => chip.click());
-    act(() => document.querySelector<HTMLButtonElement>('[data-comment-edit="1"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>("[data-comment-preview-edit]")!.click());
 
     const field = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
     act(() => setInputValue(field, "dirty note before chip click"));

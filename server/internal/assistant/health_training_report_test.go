@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -5,12 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, Task, WorkoutReport) {
+func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.Task, WorkoutReport) {
 	t.Helper()
 	needsHealthModule(t)
 	d := strengthReportTestDB(t)
@@ -54,7 +57,7 @@ func TestStrengthReportContinuesTrainingChat(t *testing.T) {
 	day := w.Start.In(s.location(t.Context())).Format("2006-01-02")
 	putTrainingReportChat(t, s, f, day, "training-source")
 	before, _ := taskByID(s, task.ID)
-	_, err := s.runTask(task, time.Now(), time.Now(), true, false)
+	_, err := s.schedule().RunTask(task, time.Now(), time.Now(), true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +90,7 @@ func TestStrengthReportStartsTrainingChat(t *testing.T) {
 				putTrainingReportChat(t, s, f, day, "gone-training")
 				f.known["gone-training"] = false
 			}
-			sess, err := s.runTask(task, time.Now(), time.Now(), true, false)
+			sess, err := s.schedule().RunTask(task, time.Now(), time.Now(), true, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +117,7 @@ func TestStrengthReportReplacesDeletedTrainingChat(t *testing.T) {
 	if w := serve(s, "DELETE", "/api/v1/assistant/conversations/deleted-training-report", `{"machine_id":"server"}`); w.Code != 200 {
 		t.Fatalf("delete: %d %s", w.Code, w.Body)
 	}
-	sess, err := s.runTask(task, time.Now(), time.Now(), true, false)
+	sess, err := s.schedule().RunTask(task, time.Now(), time.Now(), true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +158,7 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 			if got.Prompt != task.Prompt || selectedDay != "" {
 				t.Fatal("ordinary stored prompt changed")
 			}
-			if _, err := s.runTask(task, time.Now(), time.Now(), true, false); err != nil {
+			if _, err := s.schedule().RunTask(task, time.Now(), time.Now(), true, false); err != nil {
 				t.Fatal(err)
 			}
 			if p := f.lastSend(t); p["session_id"] != nil {

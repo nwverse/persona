@@ -22,6 +22,7 @@ type inboxStore interface {
 	InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
 	// StoredInboxSources names every source retained, including completed items older than InboxItems holds.
 	StoredInboxSources(ctx context.Context) ([]string, error)
+	StoredInboxSourceLabels(ctx context.Context) ([]db.InboxSourceLabel, error)
 	DoneInboxItems(ctx context.Context, q db.InboxDoneQuery) ([]db.InboxRow, error)
 	DoneInboxDays(ctx context.Context, zone string, connectors bool) ([]db.InboxDay, error)
 	DoneInboxItemsByID(ctx context.Context, ids []string) ([][]byte, error)
@@ -271,10 +272,7 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 	}
 	s.inboxChanged(ctx, told)
 	if len(events) > 0 {
-		select {
-		case b.externalWake <- struct{}{}:
-		default:
-		}
+		s.wakeExternalInbox()
 	}
 	return failed
 }
@@ -335,6 +333,13 @@ func (s *Service) putInboxRows(ctx context.Context, st inboxStore, rows []db.Inb
 		}
 	}
 	return failed
+}
+
+func (s *Service) wakeExternalInbox() {
+	select {
+	case s.inbox.externalWake <- struct{}{}:
+	default:
+	}
 }
 
 // inboxChanged tells the hub what changed (EventInboxChanged): it tells the extensions and the apps.

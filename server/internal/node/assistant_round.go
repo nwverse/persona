@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -209,7 +211,40 @@ func (n *Node) superviseRound(ctx context.Context, r *roundResult, id string, p 
 // init (readAssistant). A round goes in as before then (superviseRound), and so does a message that needs every tool
 // (assistantSend).
 func (p *assistantProc) workingLocked() bool {
-	return p.busy || len(p.tasks) > 0 || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked)
+	if p.busy || len(p.tasks) > 0 || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked) {
+		return true
+	}
+	if p.cx != nil {
+		p.cx.mu.Lock()
+		cxBusy := p.cx.turnID != "" || len(p.cx.asks) > 0
+		p.cx.mu.Unlock()
+		return cxBusy
+	}
+	return false
+}
+
+// workWord says, for a log line, what keeps p working (workingLocked): its turn, its background tasks, a compaction or
+// a message Claude Code holds.
+func (p *assistantProc) workWord() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var parts []string
+	if p.busy {
+		parts = append(parts, "a turn")
+	}
+	if len(p.tasks) > 0 {
+		parts = append(parts, strconv.Itoa(len(p.tasks))+" background task(s)")
+	}
+	if p.compacting || p.manual {
+		parts = append(parts, "a compaction")
+	}
+	if slices.ContainsFunc(p.written, p.holdsLocked) {
+		parts = append(parts, "a held message")
+	}
+	if len(parts) == 0 {
+		return "nothing now"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // holdsLocked: Claude Code may hold message w, written to p (p.mu held): it said it queued it, or says what became of
@@ -255,26 +290,32 @@ func (p *assistantProc) quiet() time.Duration {
 }
 
 // stopSettled stops p, the conversation's process, once it settled, waiting up to assistantSettle for it; the caller
-// holds the conversation's assistantLife lock, so no send starts a turn meanwhile. The last look and the stop are taken
-// under p.mu, which the reader takes to mark a turn Claude Code starts on its own (readAssistant). True when p is
-// stopped or had exited; false, with p left running, when it works by then, printed all along, is no longer the
-// conversation's process, or ctx ended.
+// holds the conversation's assistantLife lock, so no send starts a turn meanwhile. The last look and removal from
+// n.procs are taken under n.mu and p.mu, which the reader takes to mark a turn Claude Code starts on its own
+// (readAssistant), and both locks are released before p.stop() runs. True when p is stopped or had exited; false,
+// with p left running, when it works by then, printed all along, is no longer the conversation's process, or ctx ended.
 func (n *Node) stopSettled(ctx context.Context, p *assistantProc) bool {
 	deadline := time.Now().Add(assistantSettle)
 	for {
 		n.mu.Lock()
+		hookActive := n.hookFlights.active(p.id)
+		recovering := n.recoveries[p.id] != nil
 		p.mu.Lock()
 		alive, current := p.alive(), n.procs[p.id] == p
-		working, wait := alive && p.workingLocked(), assistantSettle-p.quiet()
+		working := alive && (p.workingLocked() || len(p.controls) > 0 || recovering || hookActive)
+		wait := assistantSettle - p.quiet()
 		stop := !alive || current && !working && wait <= 0
 		if stop && current {
-			delete(n.procs, p.id)
+			n.takeAssistantLocked(p.id)
+			if p.cx != nil {
+				p.invalidateUpdateTasksLocked()
+			}
 		}
+		p.mu.Unlock()
 		n.mu.Unlock()
 		if stop && alive {
 			p.stop()
 		}
-		p.mu.Unlock()
 		if wait = min(wait, time.Until(deadline)); stop || !current || working || wait <= 0 {
 			return stop
 		}
@@ -332,7 +373,11 @@ func (n *Node) roundSettled(p *assistantProc) {
 		n.mu.Unlock()
 		if current && n.stopSettled(context.Background(), p) {
 			n.rememberTasks(p.id, nil) // settled: no background task
-			n.logf("assistant %s: the supervision round's process that took a message needing every tool settled: let go, the next message starts with every tool", short(p.id))
+			if p.round {
+				n.logf("assistant %s: the supervision round's process that took a message needing every tool settled: let go, the next message starts with every tool", short(p.id))
+			} else {
+				n.logf("assistant %s: the process with a revised supervision policy settled: let go, the next message starts with the updated policy", short(p.id))
+			}
 		}
 		unlock()
 	}
@@ -450,6 +495,7 @@ func (n *Node) stopAwaited(id string) bool {
 		return false
 	}
 	p.awaitStopped = true
+	p.forgetTaskInventoryLocked()
 	p.stop()
 	return true
 }
@@ -604,6 +650,7 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 				OriginKnown:             st.OriginKnown,
 				ConfigDir:               st.ConfigDir,
 				SupervisionInstructions: st.SupervisionInstructions,
+				SupervisionRole:         st.SupervisionRole,
 				FollowsSetting:          st.FollowsSetting,
 				AppMode:                 st.AppMode,
 				AppModeExplicit:         st.AppModeExplicit,

@@ -292,6 +292,12 @@ nonisolated enum Theme {
         /// view over a lifted message's words reaches that far past them, so a knob there is in it, to be dragged (#5291),
         /// and the edit menu stays that far off them (#6005).
         static let handleReach: CGFloat = 16
+        /// A pressed link's menu under its address (#26211): about as wide as the system's context menus.
+        static let linkMenuWidth: CGFloat = 250
+        /// A pressed link's address (#26211, K3): at most this many lines, its host first and never cut.
+        static let linkAddressLines = 4
+        /// The caution line over an address whose words name another site (#26211, K4): the caution color, washed.
+        static var linkCautionWash: Color { Theme.caution.opacity(0.14) }
     }
     #endif
 
@@ -1226,6 +1232,9 @@ nonisolated enum Theme {
         /// more, so the names fit in every language (「メッセージ」 at the least scale).
         static let tabBarItemWidth: CGFloat = 56
         static let tabBarItemHeight: CGFloat = 56
+        /// The phone's tab bar along the foot (#24480, `ShellTabBar`): the row of symbols, with the home indicator's
+        /// room under it. A tap target tall and a little more, so a symbol is never against the screen's edge.
+        static let tabBarHeight: CGFloat = 52
         /// iPhone Duo's side column, where the system puts its bars down the side (both displays: an 84 pt safe-area
         /// inset): the strip at the screen's edge the system's bars keep clear of. The status bar is centred on the rest of
         /// the column (its clock 49 pt from the edge on both displays), and so is the side tab bar.
@@ -1301,7 +1310,7 @@ nonisolated enum Theme {
 }
 
 extension AgentState {
-    var label: String {
+    nonisolated var label: String {
         switch self {
         case .needsYou: StateName.needsYou.text
         case .working: StateName.working.text

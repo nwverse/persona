@@ -43,7 +43,7 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *codexListPass) string {
 		if home == "" || home == cfg.LegacyHome {
 			continue
 		}
-		if pass.homeUnavailable(home) || n.codexHomeStalled(home) {
+		if pass.homeUnavailable(home) || pass.refreshingRollouts(home) || n.codexHomeStalled(home) {
 			skippedUnavailable = true
 			continue
 		}
@@ -64,11 +64,11 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *codexListPass) string {
 	}
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range homes {
-		paths, ok := n.codices.index.probe(home, deadline, func() []string {
+		paths, failure := n.codices.index.probeWithFailure(home, deadline, func() []string {
 			var found []string
 			for _, pattern := range []string{
-				filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl"),
-				filepath.Join(home, "archived_sessions", "rollout-*.jsonl"),
+				filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl*"),
+				filepath.Join(home, "archived_sessions", "rollout-*.jsonl*"),
 			} {
 				p, err := codexTranscriptGlob(pattern)
 				if err != nil {
@@ -79,8 +79,8 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *codexListPass) string {
 			}
 			return found
 		})
-		if !ok {
-			pass.markHomeUnavailable(home)
+		if failure.reason != "" {
+			pass.markHomeUnavailable(home, failure)
 			skippedUnavailable = true
 			continue
 		}

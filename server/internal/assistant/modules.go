@@ -13,33 +13,32 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/execpoolhost"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
+	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The built-in feature modules (docs/architecture/core-and-modules.md): the assistant reaches them only through its
 // kernel (internal/assistant/kernel), which loads those compiled in (internal/modules/all) and switched on.
 
-// modulesKey is the settings row that switches built-in modules: {"disabled": ["<id>", …], "enabled": ["<id>", …]}.
-// A module switched off is not loaded at the manager's next start, as if it were not compiled in; its settings stay
-// stored, hidden. An opt-in module (modapi.OptInModules) is off unless enabled names it.
-const modulesKey = "modules"
+const modulesKey = db.ModulesSettingKey
 
 // modulesFeature marks a manager that publishes module.<id> feature flags. It is present even with every module off or
 // built out, so clients can distinguish that case from an older manager whose hello has no module flags.
 const modulesFeature = "modules"
 
 // ModuleSwitch is the value of the modules settings row.
-type ModuleSwitch struct {
-	Disabled []string `json:"disabled"`
-	// Enabled are the opt-in modules (manifest "default": "off" / modapi.OptInModules) the owner turned on.
-	Enabled []string `json:"enabled,omitempty"`
-}
+type ModuleSwitch db.ModuleSwitch
 
 // mergeOptIn merges extra opt-in module ids into modapi.OptInModules without duplicates.
 func mergeOptIn(extra []string) []string {
@@ -52,26 +51,22 @@ func mergeOptIn(extra []string) []string {
 	return out
 }
 
-// optInModuleIDs are the ids of the opt-in modules: modapi.OptInModules (known on any build, core-only included) plus
-// any module in mods whose manifest declares "default": "off".
-func optInModuleIDs(mods []modapi.Module) []string {
+// Off evaluates the saved choices against the known opt-ins and the manifests in this build.
+func (sw ModuleSwitch) Off(mods []modapi.Module) []string {
 	var extra []string
 	for _, m := range mods {
 		if info := m.Info(); info.DefaultOff() {
 			extra = append(extra, info.ID)
 		}
 	}
-	return mergeOptIn(extra)
+	return sw.off(mergeOptIn(extra))
 }
 
-// Off is the effective list of modules switched off against mods: those disabled names, and every opt-in module
-// (modapi.OptInModules and any module in mods whose manifest declares "default": "off") enabled does not.
-func (sw ModuleSwitch) Off(mods []modapi.Module) []string {
-	return sw.off(optInModuleIDs(mods))
-}
-
+// off evaluates the stored switch against the opt-in ids: the saved disabled names expanded by modapi.ImpliedOff
+// (disabling the client-only knowledge-ui flag also switches the knowledge-history importer off), plus every opt-in
+// module the owner did not enable. The startup read and the modules HTTP view share this.
 func (sw ModuleSwitch) off(optIn []string) []string {
-	off := slices.Clone(sw.Disabled)
+	off := modapi.WithImpliedOff(sw.Disabled)
 	for _, modID := range optIn {
 		if !slices.Contains(sw.Enabled, modID) && !slices.Contains(off, modID) {
 			off = append(off, modID)
@@ -103,9 +98,16 @@ func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, lo
 		}
 		return ModuleSwitch{}.Off(mods)
 	}
-	off, err := effectiveModuleOff(ctx, st, keepSavedPoolsOn(ctx, st, sw, logf), optInModuleIDs(mods))
+	var cfg Settings
+	_, err := st.Setting(ctx, settingsKey, &cfg)
 	if err != nil && logf != nil {
 		logf("modules: reading the Tasks Kernel setting: %v", err)
+	}
+	tasksKernelOn := err == nil && cfg.tasksKernelOn()
+	sw = ModuleSwitch(settings.SeedModuleSwitch(ctx, st, db.ModuleSwitch(sw), tasksKernelOn, tasksKernelOn && cfg.hasTaskWorkspaceSettings(), logf))
+	off := sw.Off(mods)
+	if !tasksKernelOn {
+		off = withTasksKernelOff(off)
 	}
 	return off
 }
@@ -114,51 +116,28 @@ func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, lo
 // startup keeps its experiments off while the HTTP view reports the read failure.
 func effectiveModuleOff(ctx context.Context, st Store, sw ModuleSwitch, optIn []string) ([]string, error) {
 	off := sw.off(optIn)
-	var experiment []string
-	for _, id := range modapi.TasksExperimentModules() {
-		if !slices.Contains(off, id) {
-			experiment = append(experiment, id)
-		}
-	}
-	if len(experiment) == 0 {
+	withoutTasksKernel := withTasksKernelOff(off)
+	if len(off) == len(withoutTasksKernel) {
 		return off, nil
 	}
-	var settings Settings
+	var cfg Settings
 	var err error
 	if st != nil {
-		_, err = st.Setting(ctx, settingsKey, &settings)
+		_, err = st.Setting(ctx, settingsKey, &cfg)
 	}
-	if err != nil || !settings.tasksKernelOn() {
-		off = append(off, experiment...)
+	if err != nil || !cfg.tasksKernelOn() {
+		return withoutTasksKernel, err
 	}
-	return off, err
+	return off, nil
 }
 
-// keepSavedPoolsOn turns the execution-pools module on, once and for good, on a hub that saved pools before the module
-// became opt-in (#18707): the switch names it in neither list and the pools row holds at least one pool. It writes the
-// enabled list back so deleting the last pool later does not turn the module off. A failed read of the pools or write
-// of the switch keeps the module on for this start only: a hub that may have saved pools never starts without them.
-func keepSavedPoolsOn(ctx context.Context, st Store, sw ModuleSwitch, logf func(format string, args ...any)) ModuleSwitch {
-	if slices.Contains(sw.Enabled, execpoolhost.ModuleID) || slices.Contains(sw.Disabled, execpoolhost.ModuleID) {
-		return sw
-	}
-	var pools []json.RawMessage
-	found, err := st.Setting(ctx, execpoolhost.PoolsSettingKey, &pools)
-	if err == nil && (!found || len(pools) == 0) {
-		return sw
-	}
-	sw.Enabled = append(slices.Clone(sw.Enabled), execpoolhost.ModuleID)
-	sw = canonicalModuleSwitch(sw)
-	if err != nil {
-		if logf != nil {
-			logf("modules: reading %s: %v; keeping %s on for this start", execpoolhost.PoolsSettingKey, err, execpoolhost.ModuleID)
+func withTasksKernelOff(off []string) []string {
+	for _, id := range modapi.TasksExperimentModules() {
+		if !slices.Contains(off, id) {
+			off = append(off, id)
 		}
-		return sw
 	}
-	if err := st.PutSetting(ctx, modulesKey, sw); err != nil && logf != nil {
-		logf("modules: keeping %s on for the saved pools: %v", execpoolhost.ModuleID, err)
-	}
-	return sw
+	return off
 }
 
 // storedModuleSwitch reads the row for persona_settings. A missing row or stored null is the default: every module on
@@ -174,17 +153,7 @@ func (s *Service) storedModuleSwitch(ctx context.Context) (ModuleSwitch, error) 
 }
 
 func canonicalModuleSwitch(sw ModuleSwitch) ModuleSwitch {
-	sw.Disabled = slices.Clone(sw.Disabled)
-	if sw.Disabled == nil {
-		sw.Disabled = []string{}
-	}
-	slices.Sort(sw.Disabled)
-	sw.Enabled = slices.Clone(sw.Enabled)
-	slices.Sort(sw.Enabled)
-	if len(sw.Enabled) == 0 {
-		sw.Enabled = nil
-	}
-	return sw
+	return ModuleSwitch(settings.CanonicalModuleSwitch(db.ModuleSwitch(sw)))
 }
 
 func (sw ModuleSwitch) equal(other ModuleSwitch) bool {
@@ -290,21 +259,16 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 		mods = kernel.Builtin()
 	}
 	coreTools := reservedCoreToolNames()
-	coreRoutes := slices.Concat(s.routes, s.routeFallbacks)
-	var acceptedRoutes []string
-	check := func(routes, tools []string) error {
+	routes := &moduleRouteCheck{core: slices.Concat(s.routes, s.routeFallbacks)}
+	check := func(proposed, tools []string) error {
 		for _, name := range tools {
 			if coreTools[name] || compat.Tool(name) != name {
 				return fmt.Errorf("tool %q is a core tool's", name)
 			}
 		}
-		if err := checkModuleRoutes(coreRoutes, acceptedRoutes, routes); err != nil {
-			return err
-		}
-		// The kernel commits this module immediately after a nil result, so these routes belong to the next check's
-		// accepted set. A failed tool or route check returns before this append and reserves nothing.
-		acceptedRoutes = append(acceptedRoutes, routes...)
-		return nil
+		// The kernel commits this module immediately after a nil result, so a passed check keeps its routes for the
+		// next one. A failed tool or route check reserves nothing.
+		return routes.check(proposed)
 	}
 	s.modulesOff = slices.Clone(off)
 	s.modules = kernel.NewWithOptions(mods, kernel.LoadOptions{
@@ -327,41 +291,66 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 // reservedCoreToolNames are names a module may not take, whether a conditional core tool is enabled now or later.
 func reservedCoreToolNames() map[string]bool {
 	out := map[string]bool{}
-	for _, name := range slices.Concat(agentKnowledgeToolNames, taskKernelToolNames) {
+	for _, name := range slices.Concat(agentKnowledgeToolNames, toolfold.TaskKernelToolNames) {
 		out[name] = true
 	}
 	for _, name := range append(slices.Clone(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "health_intake", "health_strength", "urgent_call", knowledgeSearchTool, knowledgeReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool,
-		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel") {
+		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", expandEventTool) {
+		out[name] = true
+	}
+	// Names a provider seam serves are not a kernel module's to take: the knowledge-history module's four
+	// kb_history_* tools are declared in its module.json mcp_tools and listed through knowledgeuihost.Tools. In a
+	// build without the seam the list is empty.
+	for _, name := range knowledgeuihost.Tools(moduleswitch.Set{}) {
 		out[name] = true
 	}
 	return out
 }
 
-// checkModuleRoutes applies the real ServeMux registration rules without changing the live mux. The core and accepted
-// patterns are already valid; a proposed conflict or malformed pattern returns an error for the whole module.
-func checkModuleRoutes(core, accepted, proposed []string) error {
-	mux := http.NewServeMux()
-	register := func(pattern string) (err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("%v", r)
-			}
-		}()
-		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
-		return nil
-	}
-	for _, patterns := range [][]string{core, accepted} {
-		for _, pattern := range patterns {
-			if err := register(pattern); err != nil {
-				return fmt.Errorf("existing route %q: %v", pattern, err)
+// moduleRouteCheck applies the real ServeMux registration rules to each module's routes without changing the live
+// mux. Its own mux holds the core's patterns and those of the modules accepted so far, which are valid; a proposed
+// conflict or malformed pattern refuses the whole module.
+//
+// The mux is built once per loadModules and each accepted module's patterns stay in it. Building a new one for every
+// module registered the whole core namespace again each time, about 580 patterns for each of 18 modules: 85-90% of
+// New's time, which every assistant test pays (#22060). A refused module may leave some of its patterns behind, so
+// the next check builds the mux again from the core and the accepted modules.
+type moduleRouteCheck struct {
+	core, accepted []string
+	mux            *http.ServeMux
+}
+
+func (c *moduleRouteCheck) check(proposed []string) error {
+	if c.mux == nil {
+		mux := http.NewServeMux()
+		for _, patterns := range [][]string{c.core, c.accepted} {
+			for _, pattern := range patterns {
+				if err := registerRoutePattern(mux, pattern); err != nil {
+					return fmt.Errorf("existing route %q: %v", pattern, err)
+				}
 			}
 		}
+		c.mux = mux
 	}
 	for _, pattern := range proposed {
-		if err := register(pattern); err != nil {
+		if err := registerRoutePattern(c.mux, pattern); err != nil {
+			c.mux = nil
 			return fmt.Errorf("route %q conflicts with a core or loaded module route: %v", pattern, err)
 		}
 	}
+	c.accepted = append(c.accepted, proposed...)
+	return nil
+}
+
+// registerRoutePattern adds pattern to mux, returning ServeMux's panic (a conflict or a malformed pattern) as an
+// error. A pattern that fails leaves mux as it was.
+func registerRoutePattern(mux *http.ServeMux, pattern string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
 	return nil
 }
 
@@ -379,7 +368,8 @@ func loadedModules(k *kernel.Kernel) string {
 }
 
 // moduleFeatures are the module protocol marker, the loaded modules' wire feature flags in load order, then the flags
-// of the client-only modules (modapi.ClientModules) that the modules setting leaves on. An off or excluded module
+// of the client-only modules (modapi.ClientModules) that the modules setting leaves on, less those Persona Core alone
+// does not announce (modapi.FullEditionClientModules) in a core-only build. An off or excluded module
 // announces no flag of its own; the marker remains so clients know the absence means off. An id that is also compiled
 // in as a built-in module is that module's to announce; the list never holds one (internal/modules/all tests it), since
 // a module built out is unknown to the kernel and the list would announce it.
@@ -394,6 +384,9 @@ func (s *Service) moduleFeatures() []string {
 		if slices.Contains(s.modulesOff, id) || s.modules.Loaded(id) || s.modules.Skipped(id) != "" {
 			continue
 		}
+		if update.ThisEdition == nodeproto.EditionCore && slices.Contains(modapi.FullEditionClientModules(), id) {
+			continue
+		}
 		if f := "module." + id; !slices.Contains(out, f) {
 			out = append(out, f)
 		}
@@ -401,21 +394,32 @@ func (s *Service) moduleFeatures() []string {
 	return out
 }
 
-// moduleTools are the loaded modules' MCP definitions. Off modules contribute none.
-func (s *Service) moduleTools() []proto.Tool {
+// moduleTools are the loaded modules' MCP definitions. Off modules and unavailable tools contribute none.
+func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
 	var out []proto.Tool
 	for _, tool := range s.modules.MCPTools() {
+		if tool.Available != nil && !tool.Available(ctx) {
+			continue
+		}
 		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)})
 	}
 	return out
 }
 
-// runModuleTool dispatches a loaded module's tool; ok is false for an off or unknown tool. The caller's bare machine
+func (s *Service) moduleToolIfAvailable(ctx context.Context, name string) (proto.Tool, bool) {
+	tool, ok := s.modules.MCPTool(name)
+	if !ok || (tool.Available != nil && !tool.Available(ctx)) {
+		return proto.Tool{}, false
+	}
+	return proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)}, true
+}
+
+// runModuleTool dispatches a loaded module's tool; ok is false for an off, unavailable, or unknown tool. The caller's bare machine
 // and session strings become the contract's ID types here, once, and the module's result becomes the text every
 // tool returns.
 func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (out string, err error, ok bool) {
 	tool, ok := s.modules.MCPTool(name)
-	if !ok {
+	if !ok || (tool.Available != nil && !tool.Available(ctx)) {
 		return "", nil, false
 	}
 	res, err := tool.Run(ctx, modapi.ToolCall{Machine: wireids.MachineID(machine), Session: wireids.SessionID(self), Args: modapi.ToolArgs(args)})
@@ -438,52 +442,40 @@ func (s *Service) runModuleJob(ctx context.Context, job modapi.BackgroundJob) {
 	}
 }
 
-// moduleValue is a module setting's value as the assistant's settings keep it: the JSON as stored, nil when never set.
-// A stored null reads as never set, so it is left out when the settings are written again, as the typed pointer it
-// replaces was.
-type moduleValue json.RawMessage
+type moduleValue = settings.ModuleValue
 
-func (v moduleValue) MarshalJSON() ([]byte, error) {
-	if len(v) == 0 {
-		return []byte("null"), nil
+// moduleField locates the stored value shared by reads and writes, including while its module is off.
+func moduleField(v *Settings, key string) *moduleValue {
+	switch key {
+	case "assistant.briefing_waits":
+		return &v.BriefingWaits
+	case weeklyReviewSettingKey:
+		return &v.WeeklyReview
+	case modapi.OwnerWordsProgressAwayKey:
+		return &v.ProgressAway
+	case modapi.OwnerWordsTriageEnabledKey:
+		return &v.OwnerWordsTriageEnabled
 	}
-	return json.RawMessage(v).MarshalJSON()
-}
-
-func (v *moduleValue) UnmarshalJSON(data []byte) error {
-	if string(bytes.TrimSpace(data)) == "null" {
-		*v = nil
-		return nil
-	}
-	*v = append(moduleValue(nil), data...) // a copy: never the backing array of a value another copy holds
 	return nil
 }
 
-// moduleStored is what is stored for a module setting key (nil: never set). Each module key the assistant keeps in
-// its own settings has its field here, so a switched-off module's value stays as it was.
 func moduleStored(v Settings, key string) json.RawMessage {
-	switch key {
-	case "assistant.briefing_waits":
-		return json.RawMessage(v.BriefingWaits)
-	case weeklyReviewSettingKey:
-		return json.RawMessage(v.WeeklyReview)
+	if field := moduleField(&v, key); field != nil {
+		return json.RawMessage(*field)
 	}
 	return nil
 }
 
 func moduleStore(v *Settings, key string, raw json.RawMessage) error {
+	field := moduleField(v, key)
+	if field == nil {
+		return errors.New(key + " has no place in the assistant's settings")
+	}
 	if string(bytes.TrimSpace(raw)) == "null" {
 		raw = nil
 	}
-	switch key {
-	case "assistant.briefing_waits":
-		v.BriefingWaits = moduleValue(raw)
-		return nil
-	case weeklyReviewSettingKey:
-		v.WeeklyReview = moduleValue(raw)
-		return nil
-	}
-	return errors.New(key + " has no place in the assistant's settings")
+	*field = moduleValue(raw)
+	return nil
 }
 
 func unavailableModuleSetting(key string) error {
@@ -501,10 +493,8 @@ func (s *Service) moduleSettingGet(key string) func(ctx context.Context) (string
 	}
 }
 
-// moduleSettingSet is an ordinary persona_settings change of a module setting: the tool only prepares a before/after
-// card (cardKey, in the settings tool's namespace, with before and after), and the existing approval path calls apply.
-// null restores the module's defaults. The allowlisted briefing setting also carries its raw state for the audited
-// automatic path; switch-off keeps the module's effective-value no-op behavior.
+// moduleSettingSet prepares the approval card and its save operation. Null restores the module's default.
+// The briefing setting also carries its raw state for audited automatic approval.
 func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	return func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 		m, ok := s.modules.Setting(key)
@@ -536,7 +526,7 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 			},
 			proposalDigest: settingProposalDigest(key, "set", string(beforeRaw), string(afterRaw)),
 			cardText: func(l i18n.Lang) string {
-				return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": m.Describe(before), "after": m.Describe(after)})
+				return settings.ModuleChangeText(l, cardKey, m, before, after)
 			}, apply: func(ctx context.Context) (string, error) {
 				if _, err := s.updateSettings(ctx, func(v *Settings) error { return moduleStore(v, key, next) }); err != nil {
 					return "", err

@@ -36,8 +36,10 @@ import {
 import { ModuleSettingsPage, forgetModuleSettingsPages } from "../../core/ModuleSettingsPage";
 import { forgetModuleSwitches, setModuleSwitchedOff } from "../../core/module-switch";
 import { clearTaskCache } from "../../features/tasks";
+import { t } from "../../i18n";
 import { getState, reset, subscribe } from "../../lib/store";
 import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
+import { resetTasksRailCollapsedForTest } from "../../views/tasks/tasks-split-layout";
 import { clearWorkspaceCache } from "./api";
 import { taskWorkspace } from "./module";
 
@@ -81,6 +83,7 @@ beforeEach(() => {
   forgetModuleSettingsPages();
   clearTaskCache();
   clearWorkspaceCache();
+  resetTasksRailCollapsedForTest();
   chunk.mockClear();
   catalog.mockClear();
   history.replaceState(null, "", "/tasks");
@@ -211,6 +214,7 @@ describe("the task-workspace module", () => {
   });
 
   it("lazily mounts the workspace board and detail context when enabled and allows switching back to flat list", async () => {
+    let detailFetches = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string) => {
@@ -230,6 +234,7 @@ describe("the task-workspace module", () => {
           });
         }
         if (url.pathname === "/api/v1/tasks/todo_ws_1") {
+          detailFetches++;
           return json({
             task: {
               id: "todo_ws_1",
@@ -276,7 +281,7 @@ describe("the task-workspace module", () => {
                 key: "dir_arch::repo_web",
                 direction_id: "dir_arch",
                 label: "persona-web",
-                repositories: [{ repo_id: "repo_web", label: "nwverse/persona" }],
+                repositories: [{ repo_id: "repo_web", label: "" }],
                 todo_ids: ["todo_ws_1"],
                 counts: { total: 1, open: 1, needs_you: 1 },
               },
@@ -299,10 +304,16 @@ describe("the task-workspace module", () => {
         if (url.pathname === "/api/v1/modules/task-workspace/directions") {
           return json({ manager: "default", directions: [{ id: "dir_arch", name: "Tasks Architecture" }] });
         }
-        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+        if (url.pathname === "/api/v1/assistant/repositories") {
           return json({
             manager: "default",
-            repositories: [{ id: "repo_web", name: "nwverse/persona", provider_name: "GitHub" }],
+            repositories: [{
+              id: "repo_web",
+              provider: "github",
+              instance_url: "https://github.com",
+              path: "nwverse/persona",
+              canonical_url: "https://github.com/nwverse/persona",
+            }],
             catalog_revision: 1,
           });
         }
@@ -331,20 +342,63 @@ describe("the task-workspace module", () => {
     expect(
       host.querySelector('[data-testid="tw-direction-section"][data-direction-id="dir_arch"]')?.textContent,
     ).toContain("Ship task workspace board");
-    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; repositories integrate natively.
+    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; bound repositories merge into
+    // Tier 2 External Sources, and the unified Relations & Orchestration module sits at the bottom after Tier 2.
     expect(host.querySelector('[data-testid="task-detail-breadcrumb"]')?.textContent).toContain("Tasks Architecture");
-    expect(host.querySelector('[data-testid="task-workspace-detail-context"]')?.textContent).toContain(
-      "nwverse/persona",
+    const linksEl = host.querySelector('[data-testid="task-links-section"]')!;
+    const repository = linksEl.querySelector("[data-repo-header-link]");
+    expect(repository?.textContent).toContain("nwverse/persona");
+    expect(repository?.getAttribute("href")).toBe("https://github.com/nwverse/persona");
+    const slotEl = host.querySelector('[data-testid="task-workspace-detail-context"]')!;
+    expect(slotEl).not.toBeNull();
+    expect(slotEl.querySelector('[data-testid="tw-orch-btn-hierarchy"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(Boolean(linksEl.compareDocumentPosition(slotEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Switch back to minimalist Core flat list, then return to Workspace Board via SegmentedTrack switcher.
+    // The mounted TaskDetailView node is preserved across both switches with zero detail re-fetches!
+    const detailNodeBefore = host.querySelector('[data-testid="task-detail-view"]');
+    expect(detailNodeBefore).not.toBeNull();
+    const fetchesBeforeSwitch = detailFetches;
+    expect(host.querySelector('[data-testid="tasks-view-switcher"]')?.textContent).toContain(
+      t("tasks-core.view_workspace"),
+    );
+    expect(host.querySelector('[data-testid="tasks-view-switcher"]')?.textContent).toContain(
+      t("tasks-core.view_list"),
     );
 
-    // Switch back to minimalist Core flat list, then return to Workspace Board
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-switch-basic"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="tasks-basic-page"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tasks-switch-workspace"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).toBe(detailNodeBefore);
+    expect(detailFetches).toBe(fetchesBeforeSwitch);
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-switch-workspace"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="task-workspace-board"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).toBe(detailNodeBefore);
+    expect(detailFetches).toBe(fetchesBeforeSwitch);
+
+    // Collapsing the left rail from TaskDetailView collapses TaskWorkspaceBoard's rail smoothly
+    // and stays synchronized across Workspace <-> List mode switches.
+    const detailRailToggle = host.querySelector<HTMLButtonElement>('[data-testid="tasks-toggle-rail"]')!;
+    expect(detailRailToggle).not.toBeNull();
+    expect(detailRailToggle.getAttribute("aria-pressed")).toBe("false");
+    act(() => detailRailToggle.click());
+    await flush();
+    expect(detailRailToggle.getAttribute("aria-pressed")).toBe("true");
+    const wsPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    expect(wsPane.getAttribute("data-collapsed")).toBe("true");
+    expect(wsPane.getAttribute("data-rail-animating")).toBe("true");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-switch-basic"]')!.click());
+    await flush();
+    expect(host.querySelector<HTMLElement>(".tasks-core-list-pane")?.getAttribute("data-collapsed")).toBe("true");
+    expect(host.querySelector('[data-testid="tasks-toggle-rail"]')?.getAttribute("aria-pressed")).toBe("true");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-switch-workspace"]')!.click());
+    await flush();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")?.getAttribute("data-collapsed")).toBe("true");
+    resetTasksRailCollapsedForTest();
   });
 });

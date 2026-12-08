@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -18,39 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// keepFor keeps the owner's message id with text for conv1 on "server", as the hub does after a failed send.
-func keepFor(t *testing.T, s *Service, id, text string) proto.UndeliveredMessage {
-	t.Helper()
-	kept, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "server", SessionID: "conv1",
-		Params: map[string]any{"text": text, "client_msg_id": id, "session_id": "conv1", "live_snapshot": "not kept"}, Human: true})
-	if err != nil {
-		t.Fatalf("keep %s: %v", id, err)
-	}
-	return kept
-}
-
-func undeliveredOf(t *testing.T, s *Service, sid string) []keptMessage {
-	t.Helper()
-	views, ok := s.undeliveredViews(context.Background())
-	if !ok {
-		t.Fatal("the kept messages could not be read")
-	}
-	return views[sid]
-}
-
-// ownerSends are the session.send calls that carried an owner's kept message, by client_msg_id.
-func ownerSends(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, a := range f.agentSent {
-		if id, _ := a["client_msg_id"].(string); id != "" {
-			out = append(out, id)
-		}
-	}
-	return out
-}
 
 // The conversation cannot start: the owner's message is kept (with what the app sent, not what the hub added), shown on
 // its row as waiting, tried again with backoff while it still cannot start, and sent once it can, exactly once.
@@ -138,9 +108,7 @@ func TestUndeliveredTryInDoubtIsNotSentAgainWhenItLanded(t *testing.T) {
 	s.undelivered.mu.Lock()
 	s.updateKeptLocked("conv1", "msg-1", func(m *keptMessage) { m.TriedAt = time.Now().Add(-time.Minute) })
 	s.undelivered.mu.Unlock()
-	f.mu.Lock()
-	f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello", ClientMsgID: "msg-1", TS: time.Now()}}
-	f.mu.Unlock()
+	f.setItems(proto.Item{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello", ClientMsgID: "msg-1", TS: time.Now()})
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if got := ownerSends(f); len(got) != 0 {
 		t.Fatalf("sent again: %q", got)
@@ -161,9 +129,7 @@ func TestUndeliveredUnknownFirstAttemptChecksTranscriptBeforeRetry(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.mu.Lock()
-	f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the backup job", TS: started.Add(time.Second)}}
-	f.mu.Unlock()
+	f.setItems([]proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the backup job", TS: started.Add(time.Second)}}...)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if got := ownerSends(f); len(got) != 0 {
 		t.Fatalf("sent again before checking the first attempt: %q", got)
@@ -484,26 +450,31 @@ func TestConversationSendToOneThatCannotStartIsQueued(t *testing.T) {
 }
 
 // The kept messages reach the rows the hub hands the apps (decorateInventory), and leave them once none is left.
-func TestUndeliveredReachesTheRow(t *testing.T) {
-	ft := newFleetTest(t)
-	s := ft.s
-	setSettings(t, s, func(v *Settings) { v.MachineID = "mac" })
-	row := proto.Session{SessionID: "conv9", MachineID: "mac", Assistant: true, Cwd: "/home/me/.persona/assistant", Status: proto.StatusOffline}
-	ft.d.setSessions("mac", []proto.Session{row})
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "mac", SessionID: "conv9",
-		Params: map[string]any{"text": "hello", "client_msg_id": "msg-9"}}); err != nil {
-		t.Fatal(err)
-	}
-	s.fleetTakeSnapshot(s.snapshot(context.Background()))
-	rows := s.publishList("mac")
-	if len(rows) != 1 || rows[0].Undelivered == nil || len(*rows[0].Undelivered) != 1 || (*rows[0].Undelivered)[0].ID != "msg-9" {
-		t.Fatalf("rows %+v", rows)
-	}
-	s.undeliveredDrop("conv9", "msg-9")
-	s.fleetTakeSnapshot(s.snapshot(context.Background()))
-	if rows := s.publishList("mac"); len(rows) != 1 || rows[0].Undelivered != nil {
-		t.Fatalf("still on the row: %+v", rows)
-	}
+func TestFleetUndeliveredBroadcast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTest(t)
+		s, ctx := ft.s, context.Background()
+		setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "mac", "conv9" })
+		row := proto.Session{SessionID: "conv9", MachineID: "mac", Assistant: true, Cwd: "/home/me/.persona/assistant", Status: proto.StatusOffline}
+		ft.d.setSessions("mac", []proto.Session{row})
+		s.publish(ctx)
+		synctest.Wait()
+		if _, err := s.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{MachineID: "mac", SessionID: "conv9",
+			Params: map[string]any{"text": "hello", "client_msg_id": "msg-9"}}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		rows := ft.lastList("mac")
+		if len(rows) != 1 || rows[0].Undelivered == nil || len(*rows[0].Undelivered) != 1 || (*rows[0].Undelivered)[0].ID != "msg-9" {
+			t.Fatalf("rows %+v", rows)
+		}
+		s.undeliveredDrop("conv9", "msg-9")
+		s.publish(ctx)
+		synctest.Wait()
+		if rows := ft.lastList("mac"); len(rows) != 1 || rows[0].Undelivered != nil {
+			t.Fatalf("still on the row: %+v", rows)
+		}
+	})
 }
 
 // A refusal for good (the manager's own, or a node's with a code) is no passing failure: conversation_send fails and
@@ -545,48 +516,15 @@ func sendCalls(f *fakeHub, id string) int {
 
 // copyOf is what m holds now, as a database left behind by a manager that stopped.
 func (m *memStore) copyOf() *memStore {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c := &memStore{vals: map[string][]byte{}}
-	for k, v := range m.vals {
-		c.vals[k] = slices.Clone(v)
+	c := &memStore{}
+	for k, v := range m.RawPrefix("") {
+		c.SetRaw(k, slices.Clone(v))
 	}
 	return c
 }
 
 func failPuts(st *memStore, err error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.failPut = err
-}
-
-// tryInDoubt makes one try of kept message id whose send ends without an answer (the link dropped while it went) and
-// whose line is not in the conversation when looked for right after: the message is then in doubt.
-func tryInDoubt(t *testing.T, s *Service, f *fakeHub, id string) {
-	t.Helper()
-	failSends(f, rpc.ErrDropped)
-	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
-	failSends(f, nil)
-	q := undeliveredOf(t, s, "conv1")
-	if len(q) != 1 || q[0].ID != id || q[0].State != proto.UndeliveredWaiting || !q[0].inDoubt() || q[0].LookUntil.IsZero() {
-		t.Fatalf("after a try in doubt: %+v", q)
-	}
-}
-
-// keepUnknown keeps the owner's message id as the hub does after its own first try ended with the outcome unknown.
-func keepUnknown(t *testing.T, s *Service, id, text string, started time.Time) {
-	t.Helper()
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "server", SessionID: "conv1",
-		Params: map[string]any{"text": text, "client_msg_id": id}, Human: true, Code: assistantwire.CodeDeliveryUnknown, TriedAt: started}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// endLook has the look for kept message id run out: its next look is its last.
-func endLook(s *Service, id string) {
-	s.undelivered.mu.Lock()
-	defer s.undelivered.mu.Unlock()
-	s.updateKeptLocked("conv1", id, func(m *keptMessage) { m.LookUntil = time.Now().Add(-time.Second) })
+	st.FailPuts(err)
 }
 
 // stillLooking checks kept message id is waiting to be looked for again, later, never to be sent by itself.
@@ -596,23 +534,6 @@ func stillLooking(t *testing.T, s *Service, id string) {
 	if len(q) != 1 || q[0].ID != id || q[0].State != proto.UndeliveredWaiting || !q[0].inDoubt() || !q[0].NextAt.After(time.Now()) {
 		t.Fatalf("not waiting for the next look: %+v", q)
 	}
-}
-
-// failedMaybeIn checks kept message id gave up for the owner to decide, saying it may already have gone in.
-func failedMaybeIn(t *testing.T, s *Service, id string) {
-	t.Helper()
-	q := undeliveredOf(t, s, "conv1")
-	if len(q) != 1 || q[0].ID != id || q[0].State != proto.UndeliveredFailed ||
-		q[0].Error != i18n.T(i18n.Lang(q[0].Lang), "assistant-undelivered.may_have_gone_in") {
-		t.Fatalf("want failed, may have gone in: %+v", q)
-	}
-}
-
-// ownerRetry is the owner's Retry on kept message id; its status.
-func ownerRetry(s *Service, id string) int {
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/conv1/undelivered/"+id+"/retry", nil))
-	return rec.Code
 }
 
 // The manager stops during a try. The try's mark was saved before it, so the manager that starts again only looks:
@@ -685,9 +606,7 @@ func TestUndeliveredNodeRestartedOnlyTheWordsTell(t *testing.T) {
 		s, f := newQuietServiceOn(t, &memStore{})
 		keepFor(t, s, "msg-1", "check the backup job")
 		tryInDoubt(t, s, f, "msg-1")
-		f.mu.Lock()
-		f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: line, TS: time.Now()}}
-		f.mu.Unlock()
+		f.setItems([]proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: line, TS: time.Now()}}...)
 		s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 		if line == "check the backup job" {
 			if q := undeliveredOf(t, s, "conv1"); len(q) != 0 {
@@ -735,9 +654,7 @@ func TestUndeliveredLateLineIsFoundWithinTheLook(t *testing.T) {
 	if q := undeliveredOf(t, s, "conv1"); !q[0].NextAt.Equal(next) {
 		t.Fatalf("a try in doubt was moved up to %v from %v", q[0].NextAt, next)
 	}
-	f.mu.Lock()
-	f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello", ClientMsgID: "msg-1", TS: time.Now()}}
-	f.mu.Unlock()
+	f.setItems([]proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello", ClientMsgID: "msg-1", TS: time.Now()}}...)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 0 {
 		t.Fatalf("still kept after its line came: %+v", q)
@@ -875,7 +792,7 @@ func TestUndeliveredFailureBeforeTheSendIsNoDoubt(t *testing.T) {
 	s.deletedConversations.mu.Lock()
 	s.deletedConversations.loaded, s.deletedConversations.rows = false, nil
 	s.deletedConversations.mu.Unlock()
-	st.failKey(deletedConversationsKey, context.DeadlineExceeded)
+	st.FailKey(deletedConversationsKey, context.DeadlineExceeded)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if n := sendCalls(f, "msg-1"); n != 0 {
 		t.Fatalf("session.send was reached %d times", n)
@@ -883,7 +800,7 @@ func TestUndeliveredFailureBeforeTheSendIsNoDoubt(t *testing.T) {
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 1 || q[0].State != proto.UndeliveredWaiting || q[0].inDoubt() || !q[0].TriedAt.IsZero() {
 		t.Fatalf("a failure before the send was taken as a try in doubt: %+v", q)
 	}
-	st.failKey(deletedConversationsKey, nil)
+	st.FailKey(deletedConversationsKey, nil)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if n := sendCalls(f, "msg-1"); n != 1 {
 		t.Fatalf("sent %d times, want once", n)
@@ -900,7 +817,7 @@ func failBeforeSend(s *Service, st *memStore, err error) {
 	s.deletedConversations.mu.Lock()
 	s.deletedConversations.loaded, s.deletedConversations.rows = false, nil
 	s.deletedConversations.mu.Unlock()
-	st.failKey(deletedConversationsKey, err)
+	st.FailKey(deletedConversationsKey, err)
 }
 
 // failedAfterDoubt leaves kept message id failed after a try in doubt that began at started, for the owner's Retry.
@@ -986,9 +903,7 @@ func TestUndeliveredRetryInDoubtLooksFromTheFirstTry(t *testing.T) {
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 1 || !q[0].inDoubt() || !q[0].TriedAt.Equal(first) {
 		t.Fatalf("after the Retry's try in doubt: %+v, want it looked for since %v", q, first)
 	}
-	f.mu.Lock()
-	f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the backup job", TS: first.Add(time.Second)}}
-	f.mu.Unlock()
+	f.setItems([]proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the backup job", TS: first.Add(time.Second)}}...)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 0 {
 		t.Fatalf("the first try's line is there but it is still kept: %+v", q)
@@ -1141,13 +1056,7 @@ func TestUndeliveredCompactingWaitsAndWakesOnDoneOrFailed(t *testing.T) {
 // after a refused try leave it to the backoff (#17094).
 func TestUndeliveredSettledCompactionWakesOnceWhileIdle(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv1",
-		Params: map[string]any{"text": "after compact", "client_msg_id": "msg-compact"},
-		Human:  true, Code: assistantwire.CodeConversationCompacting,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	mustKeep(t, s, "conv1", "msg-compact", "after compact", assistantwire.CodeConversationCompacting)
 	list := func(state string) DeviceSessions {
 		return DeviceSessions{MachineID: "server", Sessions: []proto.Session{{
 			SessionID: "conv1", Status: proto.StatusIdle, Compaction: &proto.Compaction{State: state},
@@ -1198,13 +1107,7 @@ func TestUndeliveredPrioritizedOverRelaysAfterCompaction(t *testing.T) {
 	f.sessions = map[string][]proto.Session{"server": {idle}}
 	f.mu.Unlock()
 
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv1",
-		Params: map[string]any{"text": "owner-first", "client_msg_id": "msg-owner"},
-		Human:  true, Code: assistantwire.CodeConversationCompacting,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	mustKeep(t, s, "conv1", "msg-owner", "owner-first", assistantwire.CodeConversationCompacting)
 	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Worker", Tool: "conversation_send", Text: "relay-second", At: time.Now().UTC()})
 
 	// SessionsChanged calls drainRelays before undeliveredSeen: drainRelays must yield while undelivered is waiting.
@@ -1239,13 +1142,7 @@ func TestUndeliveredPrioritizedOverRelaysAfterCompaction(t *testing.T) {
 // attempting DELETE while a delivery is in flight returns 409 to prevent double delivery.
 func TestUndeliveredDeleteDuringCompactionAndWhileSending(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv1",
-		Params: map[string]any{"text": "withdraw-me", "client_msg_id": "msg-del"},
-		Human:  true, Code: assistantwire.CodeConversationCompacting,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	mustKeep(t, s, "conv1", "msg-del", "withdraw-me", assistantwire.CodeConversationCompacting)
 	// DELETE while waiting on compaction succeeds.
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/assistant/conversations/conv1/undelivered/msg-del", nil))
@@ -1263,13 +1160,7 @@ func TestUndeliveredDeleteDuringCompactionAndWhileSending(t *testing.T) {
 	}
 
 	// Keep another message and block session.send so DELETE arrives while b.sending["conv1"] is true.
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv1",
-		Params: map[string]any{"text": "in-flight", "client_msg_id": "msg-flight"},
-		Human:  true, Code: assistantwire.CodeConversationCompacting,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	mustKeep(t, s, "conv1", "msg-flight", "in-flight", assistantwire.CodeConversationCompacting)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -1308,70 +1199,88 @@ func TestUndeliveredDeleteDuringCompactionAndWhileSending(t *testing.T) {
 	}
 }
 
+func mustKeep(t *testing.T, s *Service, sid, id, text, code string) proto.UndeliveredMessage {
+	t.Helper()
+	m, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
+		MachineID: "server", SessionID: sid, Params: map[string]any{"text": text, "client_msg_id": id}, Human: true, Lang: "en", Code: code,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 func TestUndeliveredQueuedFlagDistinguishesActiveQueueFromFailures(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
 	ctx := context.Background()
-
-	// Busy refusal: queued = true.
-	busyKept, err := s.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv-busy",
-		Params: map[string]any{"text": "busy msg", "client_msg_id": "msg-q-busy"},
-		Human:  true, Code: assistantwire.CodeConversationBusy, Lang: "en",
-	})
-	if err != nil {
-		t.Fatal(err)
+	if m := mustKeep(t, s, "conv-busy", "msg-q-busy", "busy msg", assistantwire.CodeConversationBusy); !m.Queued || m.State != proto.UndeliveredWaiting {
+		t.Fatalf("busy kept = %+v, want Queued=true waiting", m)
 	}
-	if !busyKept.Queued || busyKept.State != proto.UndeliveredWaiting {
-		t.Fatalf("busy kept = %+v, want Queued=true waiting", busyKept)
+	if m := mustKeep(t, s, "conv-busy", "msg-q-behind", "second msg", assistantwire.CodeUndeliveredAhead); !m.Queued || m.State != proto.UndeliveredWaiting {
+		t.Fatalf("behind kept = %+v, want Queued=true waiting", m)
 	}
-
-	// Message queued behind busy one (CodeUndeliveredAhead): queued = true.
-	behindKept, err := s.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv-busy",
-		Params: map[string]any{"text": "second msg", "client_msg_id": "msg-q-behind"},
-		Human:  true, Code: assistantwire.CodeUndeliveredAhead, Lang: "en",
-	})
-	if err != nil {
-		t.Fatal(err)
+	if m := mustKeep(t, s, "conv-comp", "msg-q-comp", "comp msg", assistantwire.CodeConversationCompacting); !m.Queued || m.State != proto.UndeliveredWaiting {
+		t.Fatalf("compacting kept = %+v, want Queued=true waiting", m)
 	}
-	if !behindKept.Queued || behindKept.State != proto.UndeliveredWaiting {
-		t.Fatalf("behind kept = %+v, want Queued=true waiting", behindKept)
+	if m := mustKeep(t, s, "conv-off", "msg-q-off", "off msg", "machine_offline"); m.Queued || m.State != proto.UndeliveredWaiting {
+		t.Fatalf("offline kept = %+v, want Queued=false waiting", m)
 	}
-
-	// Compacting refusal: queued = true.
-	compKept, err := s.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv-comp",
-		Params: map[string]any{"text": "comp msg", "client_msg_id": "msg-q-comp"},
-		Human:  true, Code: assistantwire.CodeConversationCompacting, Lang: "en",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !compKept.Queued || compKept.State != proto.UndeliveredWaiting {
-		t.Fatalf("compacting kept = %+v, want Queued=true waiting", compKept)
-	}
-
-	// Offline / startup failure: queued = false.
-	offlineKept, err := s.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
-		MachineID: "server", SessionID: "conv-off",
-		Params: map[string]any{"text": "off msg", "client_msg_id": "msg-q-off"},
-		Human:  true, Code: "machine_offline", Lang: "en",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if offlineKept.Queued || offlineKept.State != proto.UndeliveredWaiting {
-		t.Fatalf("offline kept = %+v, want Queued=false waiting", offlineKept)
-	}
-
-	// When a previously queued message retries and hits machine_offline, Queued clears to false.
 	failSends(f, &rpc.Error{Code: "machine_offline", Message: "offline"})
 	s.undeliveredPass(ctx, time.Now().Add(time.Hour))
 	q := undeliveredOf(t, s, "conv-busy")
-	if len(q) != 2 {
-		t.Fatalf("conv-busy len = %d, want 2", len(q))
+	if len(q) != 2 || q[0].wire().Queued {
+		t.Fatalf("after offline retry: %+v", q)
 	}
-	if q[0].wire().Queued {
-		t.Fatalf("after offline retry, head wire Queued = true, want false: %+v", q[0].wire())
+}
+
+func TestUndeliveredBackgroundTasksWakeAndStopAndSend(t *testing.T) {
+	ctx, started := context.Background(), time.Now().UTC().Add(-12*time.Minute).Truncate(time.Second)
+	s, f := newQuietServiceOn(t, &memStore{})
+	kept, err := s.KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
+		MachineID: "server", SessionID: "conv1", Params: map[string]any{"text": "hello", "client_msg_id": "msg-bg"},
+		Human: true, Lang: "en", Code: assistantwire.CodeConversationBusy, Blocker: proto.UndeliveredBlockerBackgroundTasks,
+		BackgroundTasks: []proto.BlockingBackgroundTask{{Description: "sleep 4200", StartedAt: started}}, BackgroundTasksCount: 1,
+	})
+	if err != nil || !kept.Queued || kept.Blocker != proto.UndeliveredBlockerBackgroundTasks || !strings.Contains(kept.Error, "sleep 4200") || !strings.Contains(kept.Error, "12 min") {
+		t.Fatalf("kept = %+v (%v)", kept, err)
+	}
+	s.undeliveredSeen(DeviceSessions{MachineID: "server", Sessions: []proto.Session{{SessionID: "conv1", Status: proto.StatusIdle, Background: []proto.BackgroundTask{{ID: "bg1", Kind: proto.BackgroundTaskKindShell, Description: "sleep 4200", StartedAt: started}}}}})
+	s.undeliveredPass(ctx, time.Now())
+	if got := ownerSends(f); len(got) != 0 {
+		t.Fatalf("sent while background task still running: %v", got)
+	}
+	// Owner stop-background-and-send calls assistant.stop_background_tasks and forwards stopped_background_tasks.
+	f.mu.Lock()
+	f.nodes = map[string]nodeAnswer{assistantwire.DeviceAssistantStopBackgroundTasks: func(string, json.RawMessage) (any, error) {
+		return assistantwire.StopBackgroundTasksResult{StoppedTasks: []string{"sleep 4200"}}, nil
+	}}
+	f.mu.Unlock()
+	roRec := httptest.NewRecorder()
+	roReq := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/conv1/undelivered/msg-bg/stop-background-and-send", nil)
+	roReq.Header.Set("X-Persona-Role", "read")
+	s.ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("read-only stop = %d, want 403", roRec.Code)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/conv1/undelivered/msg-bg/stop-background-and-send", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", rec.Code, rec.Body)
+	}
+	s.undeliveredPass(ctx, time.Now())
+	f.mu.Lock()
+	sent := f.agentSent[len(f.agentSent)-1]
+	f.mu.Unlock()
+	if got, _ := sent["stopped_background_tasks"].([]any); len(got) != 1 || got[0] != "sleep 4200" {
+		t.Fatalf("stopped_background_tasks = %#v", sent["stopped_background_tasks"])
+	}
+	// Assistant conversation with background tasks projects as StateWorking + BackgroundWorking without blocking scheduled runs.
+	decorated := s.decorateInventory("server", []proto.Session{{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle, Background: []proto.BackgroundTask{{ID: "bg1", Kind: proto.BackgroundTaskKindShell, Description: "sleep 4200", StartedAt: started}}}}, true)
+	if len(decorated) != 1 || decorated[0].State != proto.StateWorking || !decorated[0].BackgroundWorking {
+		t.Fatalf("decorated = %+v", decorated)
+	}
+	f.setSessions("server", decorated[0])
+	if s.schedule().SessionBusy(ctx, "server", "conv1") {
+		t.Fatal("background-only assistant conversation must not block scheduled runs")
 	}
 }

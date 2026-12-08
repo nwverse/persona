@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The hierarchy's members are keys of the row itself, each only when set, and come back as they went (#5120).
@@ -415,6 +418,56 @@ func TestSessionHierarchyCrossMachineWire(t *testing.T) {
 	}
 }
 
+func TestSessionExecutionMachineIDWire(t *testing.T) {
+	var switched Session
+	switched.MachineID = "origin-mac"
+	switched.SessionID = "chat-1"
+	switched.Assistant = true
+	switched.SetExecutionMachineID(wireids.MachineID("target-box"))
+
+	b, err := json.Marshal(switched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"machine_id":"origin-mac"`) || !strings.Contains(string(b), `"execution_machine_id":"target-box"`) {
+		t.Fatalf("switched session wire missing logical or execution machine: %s", b)
+	}
+	ref, err := json.Marshal(wireOf((*sessionJSON)(&switched)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, switched) {
+		t.Fatalf("round trip: got=%+v want=%+v (err=%v)", back.Hierarchy, switched.Hierarchy, err)
+	}
+
+	// Copy-on-write and zero-alloc on unchanged execution machine.
+	clone := switched
+	kept := switched.Hierarchy
+	if n := testing.AllocsPerRun(100, func() {
+		switched.SetExecutionMachineID(wireids.MachineID("target-box"))
+	}); n != 0 || switched.Hierarchy != kept {
+		t.Fatalf("unchanged SetExecutionMachineID allocated %v times", n)
+	}
+	clone.SetExecutionMachineID("")
+	if clone.ExecutionMachineID() != "" || clone.Hierarchy != nil || switched.ExecutionMachineID() != wireids.MachineID("target-box") {
+		t.Fatalf("clearing clone mutated original or left dangling hierarchy: clone=%+v orig=%+v", clone.Hierarchy, switched.Hierarchy)
+	}
+	plainBytes, err := json.Marshal(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "execution_machine_id") {
+		t.Fatalf("same-machine session must omit execution_machine_id: %s", plainBytes)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Session{}) > sessionSizeClass-mallocHeader {
+		t.Fatalf("Session exceeded size class: %d > %d", unsafe.Sizeof(Session{}), sessionSizeClass-mallocHeader)
+	}
+}
+
 func TestSessionBotmuxExternalTriggerWire(t *testing.T) {
 	var s Session
 	s.SessionID = "botmux-1"
@@ -467,5 +520,40 @@ func TestParseBotmuxOwnerUnionID(t *testing.T) {
 		if got, ok := ParseBotmuxOwnerUnionID(in); ok || got != "" {
 			t.Errorf("ParseBotmuxOwnerUnionID(%q) = %q, %v; want refused", in, got, ok)
 		}
+	}
+}
+
+// An activity's summary and the Agent's own words (#24549) are top-level wire keys kept in the row's hierarchy, so a
+// Session stays its size: the hand-written encoder writes what the reflect one does, they come back from the wire,
+// setting them copies the hierarchy rather than writing a copy's, setting the same again allocates nothing, and
+// clearing them on a row with no other rare field leaves no hierarchy.
+func TestSessionActivityPartsWire(t *testing.T) {
+	var s Session
+	s.SessionID, s.Activity = "s1", "Running Send the group message"
+	s.SetActivityParts("Running a command", "Send the group message")
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"activity_summary":"Running a command","activity_original":"Send the group message"`) {
+		t.Fatalf("wire: %s", b)
+	}
+	if ref, _ := json.Marshal(wireOf((*sessionJSON)(&s))); string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || back.ActivitySummary() != "Running a command" || back.ActivityOriginal() != "Send the group message" {
+		t.Fatalf("round trip: %+v %v", back.Hierarchy, err)
+	}
+	clone, kept := s, s.Hierarchy
+	s.SetActivityParts("Running tests", "")
+	if clone.Hierarchy != kept || clone.ActivitySummary() != "Running a command" || s.ActivitySummary() != "Running tests" {
+		t.Fatal("setting the parts wrote the copy's hierarchy")
+	}
+	if n := testing.AllocsPerRun(100, func() { s.SetActivityParts("Running tests", "") }); n != 0 {
+		t.Fatalf("setting the same parts allocated %v times", n)
+	}
+	if s.SetActivityParts("", ""); s.Hierarchy != nil {
+		t.Fatalf("no parts and no other rare field left a hierarchy: %+v", s.Hierarchy)
 	}
 }

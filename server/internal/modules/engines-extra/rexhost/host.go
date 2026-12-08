@@ -32,9 +32,9 @@ const PaneEnv = "REX_BLOCK"
 // REX_BLOCK). Spaces are Rex sessions and slots their windows (tabs).
 //
 // Listing, colored reads, typing, keys, prompts, process → session, events, starting, splitting, renaming and closing.
-// No live terminal stream and no native worktrees (Persona falls back to git). Rex does not know which agent runs in a
-// block: the node finds it from the block's foreground process (`block call process`), and its state from Claude
-// Code's sessions file, transcript and hooks, as on Tern.
+// No live terminal stream and no native worktrees (Persona falls back to git). Rex exposes OSC 7501 reports through
+// `block call program_status`. Panes without a usable report fall back to foreground detection and the node's existing
+// session, transcript and hook checks.
 type Host struct {
 	c *rexcli.Client
 
@@ -141,21 +141,20 @@ func rexInputErr(err error) error {
 	return err
 }
 
-// rexView is one snapshot of Rex: every session's layout, plus each terminal block's processes and title.
+// rexView is one snapshot of Rex: every session's layout and terminal agent rows.
 type rexView struct {
 	layout *host.Layout
 	// session maps each window id and block id to its owning session id.
 	session map[string]string
-	// procs maps block id to its process info (nil when reading it failed).
-	procs map[string]*rexcli.Process
-	// titles maps block id to its terminal title.
-	titles map[string]string
 	// views keeps each session's SessionView by session id.
 	views map[string]*rexcli.SessionView
 }
 
-// look lists all sessions, reads each session's view, and fetches every terminal block's process and title.
+// look lists all sessions, reads each session's view, and inspects its terminal blocks.
 func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	h.mu.Lock()
 	if h.failErr != nil && time.Since(h.failedAt) < time.Second {
 		err := h.failErr
@@ -172,6 +171,9 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 
 	refs, err := h.c.Sessions(ctx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		err = rexErr(err)
 		h.mu.Lock()
 		if h.gen == gen {
@@ -182,11 +184,17 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 	}
 	var views []*rexcli.SessionView
 	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if ref.SessionID() == "" {
 			continue
 		}
 		sv, err := h.c.SessionView(ctx, ref.SessionID())
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if errors.Is(err, rexcli.ErrNotFound) {
 				continue // session closed meanwhile
 			}
@@ -206,10 +214,17 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 		}
 		views = append(views, sv)
 	}
-	v := h.build(ctx, views)
+	v, err := h.build(ctx, views)
+	if err != nil {
+		return nil, err
+	}
 	h.mu.Lock()
-	h.failErr = nil
+	if err := ctx.Err(); err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
 	if h.gen == gen {
+		h.failErr = nil
 		h.view, h.viewAt = v, time.Now()
 		h.remembered = nil
 	} else if h.view == nil {
@@ -219,7 +234,7 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 	return v, nil
 }
 
-func (h *Host) build(ctx context.Context, views []*rexcli.SessionView) *rexView {
+func (h *Host) build(ctx context.Context, views []*rexcli.SessionView) (*rexView, error) {
 	v := &rexView{
 		layout:  &host.Layout{},
 		session: map[string]string{},
@@ -277,44 +292,49 @@ func (h *Host) build(ctx context.Context, views []*rexcli.SessionView) *rexView 
 		}
 	}
 
-	v.procs = make(map[string]*rexcli.Process, len(blocks))
-	v.titles = make(map[string]string, len(blocks))
+	panes := make([]host.Agent, len(blocks))
 	var (
-		mu  sync.Mutex
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, rexProcsParallel)
 	)
-	for _, p := range blocks {
+loop:
+	for i, p := range blocks {
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
-		sem <- struct{}{}
-		go func(sid, bid string) {
+		go func() {
 			defer func() { <-sem; wg.Done() }()
+			sid, bid := p.s.SessionID(), p.b.BlockID()
 			pr, err := h.c.Process(ctx, sid, bid)
 			if err != nil {
 				pr = nil
 			}
-			title, _ := h.c.Title(ctx, sid, bid)
-			mu.Lock()
-			v.procs[bid] = pr
-			v.titles[bid] = title
-			mu.Unlock()
-		}(p.s.SessionID(), p.b.BlockID())
+			if ctx.Err() != nil {
+				return
+			}
+			panes[i] = h.readAgent(ctx, sid, p.w.WindowID(), bid, p.b.Label(), pr)
+		}()
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	for _, p := range blocks {
-		title := v.titles[p.b.BlockID()]
-		if title == "" {
-			title = p.b.Label()
-		}
-		a := rexAgent(p.s.SessionID(), p.w.WindowID(), p.b.BlockID(), title, v.procs[p.b.BlockID()])
-		v.layout.Panes = append(v.layout.Panes, a)
+	v.layout.Panes = panes
+	for _, a := range panes {
 		if a.Agent != "" {
 			v.layout.Agents = append(v.layout.Agents, a)
 		}
 	}
 	nodekit.FillSpaceDirectories(v.layout.Spaces, v.layout.Panes)
-	return v
+	return v, nil
 }
 
 // rexCwd picks the best working directory reported for a block: foreground's cwd, else the nearest ancestor with a cwd.
@@ -375,8 +395,12 @@ func rexAgentKind(fg *rexcli.Proc) string {
 	return ""
 }
 
-// rexAgent builds a host.Agent row for one Rex terminal block.
-func rexAgent(sessionID, windowID, blockID, rawTitle string, p *rexcli.Process) host.Agent {
+// readAgent builds a host.Agent row for one Rex terminal block.
+func (h *Host) readAgent(ctx context.Context, sessionID, windowID, blockID, fallbackTitle string, p *rexcli.Process) host.Agent {
+	rawTitle, err := h.c.Title(ctx, sessionID, blockID)
+	if err != nil || rawTitle == "" {
+		rawTitle = fallbackTitle
+	}
 	cwd := rexCwd(p)
 	a := host.Agent{
 		Cwd:         cwd,
@@ -386,13 +410,21 @@ func rexAgent(sessionID, windowID, blockID, rawTitle string, p *rexcli.Process) 
 		Title:       nodekit.StripSpinner(rawTitle),
 		RawTitle:    rawTitle,
 	}
-	if p == nil || p.Foreground() == nil {
+	if ctx.Err() != nil || p == nil || p.Foreground() == nil {
 		return a
 	}
-	a.ForegroundCwd = p.Foreground().Cwd()
-	if k := rexAgentKind(p.Foreground()); k != "" {
+	fg := p.Foreground()
+	a.ForegroundCwd = fg.Cwd()
+	if rexShellOrHerdr(fg) {
+		return a
+	}
+	if k := rexAgentKind(fg); k != "" {
 		a.Agent, a.AgentStatus = k, proto.StatusUnknown
 	}
+	if ctx.Err() != nil {
+		return a
+	}
+	h.applyProgramStatus(ctx, sessionID, blockID, fg, &a)
 	return a
 }
 
@@ -460,13 +492,15 @@ func (h *Host) Agent(ctx context.Context, pane host.PaneRef) (*host.Agent, error
 		if a.PaneID == pane.String() {
 			p, err := h.c.Process(ctx, a.WorkspaceID, pane.ID)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				return nil, rexErr(err)
 			}
-			title, err := h.c.Title(ctx, a.WorkspaceID, pane.ID)
-			if err != nil || title == "" {
-				title = a.RawTitle
+			out := h.readAgent(ctx, a.WorkspaceID, a.TabID, pane.ID, a.RawTitle, p)
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			out := rexAgent(a.WorkspaceID, a.TabID, pane.ID, title, p)
 			return &out, nil
 		}
 	}
@@ -632,9 +666,11 @@ func (h *Host) PaneForeground(ctx context.Context, pane host.PaneRef) ([]string,
 // Watch streams server events from `rex events --all --json` (block events come only with --all) and reports those
 // that can change what the node lists (rexEventChange).
 func (h *Host) Watch(ctx context.Context, _ []host.PaneRef, changed func(urgent bool)) error {
+	status := make(rexStatusChanges)
 	return rexErr(h.c.Events(ctx, func() { changed(false) }, func(ev rexcli.Event) {
 		if refresh, urgent := rexEventChange(ev); refresh {
-			changed(urgent)
+			statusUrgent := status.urgent(ev)
+			changed(urgent || statusUrgent)
 		}
 	}))
 }
@@ -645,6 +681,7 @@ func (h *Host) Watch(ctx context.Context, _ []host.PaneRef, changed func(urgent 
 var rexBlockEvents = map[string]bool{
 	"process_changed": true, "child_exited": true, "title_changed": true, "pwd_changed": true,
 	"bell": true, "desktop_notification": true,
+	rexcli.ProgramStatusChanged: true, rexcli.ProgramStatusRemoved: true,
 }
 
 // rexEventChange tells whether a Rex event calls for a new look, and whether it is urgent. Every rex command is a

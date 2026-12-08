@@ -9,17 +9,21 @@ struct AutoConversationsRoute: Identifiable, Hashable {
 
 /// All Chats (#3264, docs/protocol/protocol.md「Sidebar」): the assistant's conversations, newest first, filtered along the top by
 /// who opened them: All, Mine (the user's own), then each source of Auto Chats that has any. The sidebar's Auto Chats opens
-/// it on a source. A tap opens one; a swipe or a long press archives it, as in the sidebar.
+/// it on a source. A tap opens one; a swipe or a long press archives it, as in the sidebar. In the user's own order once
+/// there is one (#23285, `ConversationOrder`): a row pressed and held moves, as in Recent, and its menu moves it a step.
+/// Archived ends the filters while there are any (#25970, as the web's All Chats): it lists the archived ones, which a
+/// swipe or a long press brings back.
 struct AutoConversationsView: View {
     /// What the list shows: every conversation, the user's own, or one source's.
     enum Filter: Hashable {
-        case all, mine
+        case all, mine, archived
         case source(String)
 
         var id: String {
             switch self {
             case .all: "all"
             case .mine: "mine"
+            case .archived: "archived"
             case .source(let id): id
             }
         }
@@ -30,6 +34,7 @@ struct AutoConversationsView: View {
     @State private var filter: Filter
     /// The chat whose Pin / Unpin confirmation is open (#6214): the menu asks before the hub call.
     @State private var leaderConfirm: Session?
+    @State private var deleting = ConversationDeleteController()
     private let taskChats = AssistantTaskChatsStore.shared
     var open: (SessionKey) -> Void
 
@@ -43,18 +48,28 @@ struct AutoConversationsView: View {
         let split = AutoConversations(everyone, tasks: taskChats.known(on: model.api), current: nil,
                                       hubSays: model.hubFeatures.contains(AutoConversationSource.feature))
         let groups = split.bySource(tasks: taskChats.known(on: model.api))
-        let shown = AssistantSidebarGroups.newestFirst(Self.list(filter, all: everyone, mine: split.mine, groups: groups))
+        let shown = ConversationOrder.sorted(AssistantSidebarGroups.newestFirst(Self.list(filter, all: everyone, mine: split.mine, groups: groups)),
+                                             by: model.conversationOrder)
+        let ids = shown.map(\.sessionID)
+        let archived = model.archivedConversations
         NavigationStack {
             List {
-                filters(groups, all: everyone.count, mine: split.mine.count)
+                filters(groups, all: everyone.count, mine: split.mine.count, archived: archived.count)
                     .themedRow()
                     .listRowSeparator(.hidden)
-                ForEach(shown) { s in row(s).themedRow() }
+                if filter == .archived {
+                    ForEach(archived) { s in ArchivedConversationRow(session: s, deleting: deleting, open: open).themedRow() }
+                } else {
+                    ForEach(shown) { s in row(s, among: ids).themedRow() }
+                        .onMove { model.moveConversation(in: ids, from: $0, to: $1) }
+                }
             }
             .listStyle(.plain)
             .themedPage()
             .overlay {
-                if shown.isEmpty {
+                if filter == .archived, archived.isEmpty {
+                    ArchivedConversationRow.empty
+                } else if filter != .archived, shown.isEmpty {
                     EmptyStateView(symbol: Theme.Icon.autoConversations, title: String(localized: "No Chats Here"),
                                    message: String(localized: "Chats started by the Inbox's AI twin, scheduled tasks and Lark /agent are collected here by source."))
                 }
@@ -70,6 +85,7 @@ struct AutoConversationsView: View {
                     ToolbarItem(placement: .primaryAction) { recentMenu(on) }
                 }
             }
+            .confirmPermanentDelete(deleting)
         }
     }
 
@@ -92,16 +108,20 @@ struct AutoConversationsView: View {
         switch filter {
         case .all: all
         case .mine: mine
+        case .archived: [] // its own list, the archived conversations (`body`)
         case .source(let id): groups.first { $0.source.id == id }?.sessions ?? []
         }
     }
 
-    /// All, Mine and each source, the chosen one tinted.
-    private func filters(_ groups: [AutoConversations.Group], all: Int, mine: Int) -> some View {
+    /// All, Mine and each source, the chosen one tinted; then Archived while there are any, or while it is chosen.
+    private func filters(_ groups: [AutoConversations.Group], all: Int, mine: Int, archived: Int) -> some View {
         FlowLayoutRow {
             chip(String(localized: "All"), symbol: Theme.Icon.list, count: all, filter: .all)
             chip(String(localized: "Mine"), symbol: Theme.Icon.user, count: mine, filter: .mine)
             ForEach(groups, id: \.source) { g in chip(g.source.name, symbol: g.source.symbol, count: g.sessions.count, filter: .source(g.source.id)) }
+            if archived > 0 || filter == .archived {
+                chip(String(localized: "Archived"), symbol: Theme.Icon.archive, count: archived, filter: .archived)
+            }
         }
         .padding(.vertical, Theme.Space.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -121,11 +141,12 @@ struct AutoConversationsView: View {
         .accessibilityIdentifier("auto-filter-" + f.id)
     }
 
-    private func row(_ s: Session) -> some View {
+    /// `among`: the ids the list shows, in its order, for the menu's Move Up / Move Down.
+    private func row(_ s: Session, among: [String]) -> some View {
         let title = s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title
         let from = AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
         let opener = ConversationOpener.of(s) // the extension that opened it, whose own icon its mark draws when it can (#10358)
-        let detail = [filter == .all ? from?.name : nil, [.working, .needsYou, .unread].contains(s.state) ? s.state.label : s.updatedAt.map { Fmt.relative($0) }]
+        let detail = [filter == .all ? from?.name : nil, [.working, .needsYou, .unread].contains(s.state) ? s.state.label : s.updatedAt.map { WhenText.text(of: $0) }]
             .compactMap { $0 }.joined(separator: " · ")
         // The hub's built-in background supervisor (#5083) stays listed: no Archive, no Pin.
         let builtIn = model.isBackgroundSupervisor(s.sessionID)
@@ -164,6 +185,7 @@ struct AutoConversationsView: View {
                 .tint(Theme.accent)
             }
         }
+        .moveDisabled(builtIn) // the background supervisor keeps its place (#23285)
         .contextMenu {
             if !builtIn {
                 // A direction is the hub's, for every device (#4331): a long press makes a conversation one, or ends it.
@@ -179,6 +201,16 @@ struct AutoConversationsView: View {
                 MoveToMenu(key: s.key, title: title, state: s.state)
                 Button { Task { await model.archiveConversation(s.key, true) } } label: {
                     Label("Archive", systemImage: Theme.Icon.archive)
+                }
+                ConversationOrderMenu(id: s.sessionID, shown: among)
+                if model.canDeleteAssistantConversation(s) {
+                    Divider()
+                    Button(role: .destructive) {
+                        deleting.requestConfirmation(for: s, canDelete: true)
+                    } label: {
+                        Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete)
+                    }
+                    .accessibilityIdentifier("auto-conversation-delete")
                 }
             }
         }

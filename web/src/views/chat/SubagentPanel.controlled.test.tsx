@@ -29,7 +29,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock("../../lib/use-child-sessions", () => ({ useChildRow: mocks.useChildRow }));
 vi.mock("../../lib/store", () => ({ useStore: mocks.useStore, getSession: mocks.getSession }));
-vi.mock("../../lib/panel", () => ({ useSidePanelBack: mocks.useSidePanelBack }));
+vi.mock("../../lib/panel", () => ({ useSidePanelBack: mocks.useSidePanelBack, useSidePanelHeader: () => ({}) }));
 vi.mock("./transcript-share", () => ({ useSharedTranscript: mocks.useSharedTranscript }));
 vi.mock("../../lib/background-panel", () => ({ useBackgroundChat: mocks.useBackgroundChat }));
 vi.mock("../../lib/ops", () => ({ apiOp: mocks.apiOp }));
@@ -386,7 +386,7 @@ describe("SubagentPanel default compatibility", () => {
     expect(mocks.useSharedTranscript).toHaveBeenCalledWith("host-a", "parent-1");
     expect(mocks.useSidePanelBack).toHaveBeenCalled();
     expect(mocks.useBackgroundChat).toHaveBeenCalledWith("host-a", "parent-1");
-    expect(mocks.chatView).toHaveBeenCalledWith({ mid: "host-b", sid: "child-1", embedded: true });
+    expect(mocks.chatView).toHaveBeenCalledWith({ mid: "host-b", sid: "child-1", embedded: true, embeddedPanel: "subagent" });
 
     const backBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidepanel.back")}"]`)!;
     act(() => backBtn.click());

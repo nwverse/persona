@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // ---- the turns a task's completion was handled for (#5718) ----
@@ -67,71 +68,24 @@ var (
 const (
 	turnDone        = "done"
 	turnLoopNoop    = "loop_noop"
+	turnPlaceholder = "placeholder"
 	turnInterrupted = "interrupted"
 	turnBefore      = "before"
 )
 
-// turnClose is where the runtime closed a turn in its transcript: Key names the turn (the runtime's turn id, else the
-// id of the item that ends it), At is when.
 type turnClose struct {
 	Key string
 	At  time.Time
 }
 
-// turnEndOf finds the end of the latest turn in items (a session's last turn as its node pages it); false while that
-// turn is open, or when the transcript has no end to go by. A turn ends where the runtime says so: Codex's
-// task_complete, Claude Code's turn_duration, and Antigravity's agy_turn_end (all turn_duration items), or the user's
-// stop (the interrupted notice, Codex's turn_aborted). Anything after that end that the agent wrote or that starts a
-// turn (a message, a wake, a background task's notice, an injected line) belongs to a turn still going, or to one that
-// left no end: it is not the turn that ended. A notice of the transcript's own after the end (a compaction) changes nothing.
 func turnEndOf(items []proto.Item) (turnClose, bool) {
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		switch {
-		case it.Kind == "turn_duration":
-			key := it.ID
-			if d := it.TurnDuration; d != nil && d.TurnID != "" {
-				key = d.TurnID
-			}
-			return turnClose{Key: key, At: it.TS}, key != ""
-		case it.Kind == proto.KindNotice && it.Text == userStoppedNotice:
-			return turnClose{Key: it.ID, At: it.TS}, it.ID != ""
-		case it.Kind == proto.KindText, it.Kind == proto.KindToolUse, it.Kind == proto.KindToolResult, it.Kind == proto.KindThinking,
-			it.Kind == proto.KindImage, it.Role == "user", it.Wake, it.Task != nil, it.Injected != nil:
-			return turnClose{}, false
-		}
-	}
-	return turnClose{}, false
+	key, at := transcript.LastTurnEnd(items)
+	return turnClose{Key: key, At: at}, key != ""
 }
 
-// turnEndForSession returns turnEndOf(items), or — for older non-Claude/non-Codex runtimes whose transcripts do not
-// yet include a turn_duration item — recognizes a completed assistant text reply when the runtime explicitly reports
-// StatusDone. Strict turnEndOf remains required for StatusUnknown, StatusIdle, reconnect verification, Claude Code,
-// and Codex.
 func turnEndForSession(row proto.Session, items []proto.Item) (turnClose, bool) {
-	if end, closed := turnEndOf(items); closed {
-		return end, true
-	}
-	if row.Status != proto.StatusDone || row.Agent == "" && row.Launcher == "" ||
-		row.Agent == "claude" || row.Agent == "codex" ||
-		row.Launcher == "claude" || row.Launcher == "codex" {
-		return turnClose{}, false
-	}
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		switch {
-		case it.Kind == proto.KindText && it.Role == "assistant" && !it.Narration:
-			if it.ID == "" || it.TS.IsZero() || strings.TrimSpace(it.Text) == "" {
-				return turnClose{}, false
-			}
-			return turnClose{Key: "reply:" + it.ID, At: it.TS}, true
-		case it.Kind == proto.KindNotice && it.Text != userStoppedNotice && !it.Wake && it.Task == nil && it.Injected == nil:
-			continue
-		default:
-			return turnClose{}, false
-		}
-	}
-	return turnClose{}, false
+	key, at := transcript.LastTurnEndForSession(row, items)
+	return turnClose{Key: key, At: at}, key != ""
 }
 
 // taskTurn is the latest turn of a task that completion handling took up: which session's, the turn's end (Key; ""
@@ -163,6 +117,8 @@ type taskTurn struct {
 	// Silent: the turn, taken up as interrupted, had no output at all (proto.TurnErrorNoOutput, or
 	// proto.TurnErrorStopped when Persona's Stop interrupted it): what the Agent's row says of it (silent_turns.go).
 	Silent string `json:"silent,omitempty"`
+	// Placeholder: the streak of consecutive placeholder-only turns this one continues (supervise_placeholder_resume.go).
+	Placeholder *placeholderStreak `json:"placeholder,omitempty"`
 }
 
 // turnJudged is the judgment written for a turn: the judge's check, the error when it could not say (the supervisor
@@ -387,6 +343,8 @@ type turnsState struct {
 	// closed: the sessions whose transcript showed their turn closed, at the row it was read at: an unknown status
 	// there is a stopped agent (rowsProven).
 	closed map[SessionRef]turnLook
+	// placeholderFails counts consecutive transient send failures for one placeholder turn (supervise_placeholder_resume.go).
+	placeholderFails map[placeholderFailKey]int
 }
 
 // judgmentOut counts the done judgments of a task being made, and what runs once the last one has ended.
@@ -607,6 +565,11 @@ func (s *Service) pruneTurns(ctx context.Context) {
 		delete(b.doc.Turns, id)
 		delete(b.doc.CloseDeclines, id)
 		delete(b.tries, id)
+		for key := range b.placeholderFails {
+			if key.Todo == id {
+				delete(b.placeholderFails, key)
+			}
+		}
 		for key := range b.looked {
 			if key.Todo == id {
 				delete(b.closed, SessionRef{MachineID: key.Machine, SessionID: key.Session})
@@ -701,6 +664,11 @@ func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, it
 	}
 	b.doc.Turns[t.ID] = fresh
 	delete(b.tries, t.ID)
+	for key := range b.placeholderFails {
+		if key.Todo == t.ID {
+			delete(b.placeholderFails, key)
+		}
+	}
 	s.saveTurnsLocked(ctx)
 	return fresh, false
 }
@@ -797,7 +765,7 @@ func (s *Service) discardTurnJudgment(ctx context.Context, todo string, work tim
 
 // turnSignalKind: a signal that says how a turn ended, kept on its turn.
 func turnSignalKind(g superviseSignal) bool {
-	return !g.externalPRReview() && (g.Kind == sigReview || g.Kind == sigIdle || g.Kind == sigUnjudged || g.Kind == sigInterrupted)
+	return !g.supervisorFollowUp() && !g.externalPRReview() && (g.Kind == sigReview || g.Kind == sigIdle || g.Kind == sigUnjudged || g.Kind == sigInterrupted)
 }
 
 // turnSignalled keeps on the ledger that todo's turn raised g, before it is told. told: a supervision message
@@ -974,7 +942,7 @@ func (s *Service) turnsUntold(ctx context.Context, list []superviseSignal) {
 // made now. One it has is put back, without asking the model again, when a start was heard since (a stale working row
 // that came after the turn's end): that start took the check off the todo and the review wait off the ledger, and no
 // turn followed it. What the supervisor decided since the judgment stands.
-func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.Session, text string, since time.Time, worked bool) {
+func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.Session, text string, replyAt, since time.Time, worked bool) {
 	if e.State != turnDone {
 		return
 	}
@@ -1018,7 +986,7 @@ func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.
 		return
 	}
 	s.logf("task %s: its agent's turn %s was handled already: its judgment stands", t.ID, clip(e.Key, 40))
-	s.advanceTaskReplyAt(ctx, t, last.MachineID, last.SessionID, text, last.UpdatedAt) // its stage, as its reply left it
+	s.advanceTaskReplyAt(ctx, t, last.MachineID, last.SessionID, text, replyAt) // its stage, as its reply left it
 	current, ok := s.todoNow(t.ID)
 	if !ok {
 		return

@@ -55,7 +55,11 @@ extension ChatLines {
             }
             if out == nil { out = Array(lines[..<n]) }
             for (index, part) in parts.enumerated() {
-                out?.append(.answerPart(item: item, part: part, index: index, count: parts.count))
+                var row = ChatLine.answerPart(item: item, part: part, index: index, count: parts.count)
+                #if os(iOS)
+                row.questionRead = line.questionRead
+                #endif
+                out?.append(row)
             }
         }
         return out ?? lines
@@ -92,15 +96,15 @@ struct AssistantTextPart: View, Equatable {
         let whole = last ? RowMemo.assistant(message) { _ in AssistantRowText(item.text ?? "") } : nil
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AnswerPartShown(item: item, text: text, key: key, message: message, index: index)
+                .environment(\.pressesLinks, text.pressesLinks) // #26211
                 .contentShape(.rect)
                 .messageLongPress(id: item.id, card: true, part: index) {
                     AnswerPartsLift(item: item, message: message, pressed: index)
                 }
             if let whole {
                 if let openFile {
-                    // Documents as cards with their first page (#1543), the rest as chips (`AssistantText`).
-                    FileChips(paths: whole.chips, open: openFile.open)
-                    DocumentCards(paths: whole.files.filter(DocumentCards.isDocument), open: openFile.open)
+                    // Pictures as thumbnails, the other files folded past one (#25541, `AssistantText`).
+                    ReplyFileRows(chips: whole.chips, documents: whole.files.filter(DocumentCards.isDocument), open: openFile.open)
                 }
                 PortChips(text: item.text ?? "")
             }

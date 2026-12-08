@@ -7,7 +7,8 @@ import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outgoing } from "./Composer";
-import type { Item, Machine, Session } from "../../lib/types";
+import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
+import type { AssistantInfo, Item, Machine, Session } from "../../lib/types";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -28,7 +29,8 @@ vi.mock("./ChatSearch", async load => {
 const captured = vi.hoisted(() => ({
   onSend: undefined as ((out: Outgoing) => Promise<boolean>) | undefined,
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle" } as Session | undefined,
-  composer: undefined as { placeholder?: string; disabled?: boolean; blocked?: { label: string }; onSendNow?: () => Promise<void>; top?: React.ReactNode } | undefined,
+  assistant: undefined as AssistantInfo | undefined,
+  composer: undefined as { placeholder?: string; disabled?: boolean; blocked?: { label: string }; onSendNow?: () => Promise<void>; top?: React.ReactNode; trailing?: React.ReactNode } | undefined,
   // set: the hub answers the exact-session lookup (useRuntimeSession) and the page is connected
   features: [] as string[],
   // set: the computers the page knows (an Agent's computer away, #10661)
@@ -57,7 +59,7 @@ vi.mock("../../lib/store", async (importOriginal) => {
       const [, changed] = useReducer((n: number) => n + 1, 0);
       useEffect(() => store.subscribe(changed), []);
       return select({ ...store.getState(), sessions: { hub: captured.session ? [captured.session] : [] }, ...(captured.features.length ? { features: captured.features, conn: "online" as const } : {}),
-        ...(captured.machines ? { machines: captured.machines } : {}) });
+        ...(captured.machines ? { machines: captured.machines } : {}), ...(captured.assistant && { assistant: captured.assistant }) });
     },
   };
 });
@@ -65,9 +67,10 @@ vi.mock("../../lib/panel", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/panel")>(),
   usePanel: () => null,
 }));
+const sessionRoute = { name: "session", mid: "hub", sid: "c1" } as const;
 vi.mock("../../lib/router", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/router")>(),
-  useRoute: () => ({ name: "session", mid: "hub", id: "c1" }),
+  useRoute: () => sessionRoute,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 vi.mock("../assistant/AssistantChat", () => ({
@@ -137,6 +140,7 @@ const flush = async () => {
 };
 
 beforeEach(() => {
+  openFirstScreenGateForRoute(sessionRoute);
   searchRenders.count = 0;
   localStorage.clear();
   resetMessageFeedback();
@@ -336,6 +340,7 @@ describe("the working chat's outgoing queue", () => {
   });
   afterEach(() => {
     captured.session = previousSession;
+    captured.assistant = undefined;
   });
 
   it.each(["push", "HTTP"] as const)("keeps one row when the %s arrives first", async (first) => {
@@ -364,7 +369,73 @@ describe("the working chat's outgoing queue", () => {
     if (first === "push") await finish(0, sent);
     await pushQueue([]);
     expect(rows()).toEqual([]);
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+    transcript.items = [{ id: "u-echo#0", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble][data-items="u-echo#0"]')).not.toBeNull();
+    transcript.items = [];
+  });
+
+  it.each(["codex_app_server", "codex_history"])("uses a queued receipt for %s and restores the native queue after remount", async (source_kind) => {
+    const text = "Native follow-up";
+    await open({ ...working, agent: "codex", source_kind, capabilities: { send: true, queue_edit: false, queue_send_now: false } });
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    expect(rows()).toHaveLength(0); // No guessed queue support for older turn/steer peers.
+    await finish(0, sent, json({ ok: true, queued: true }));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain(text);
     expect(host.querySelector('[data-user-bubble]')).toBeNull();
+    await open({ ...captured.session!, state: "needs_you", status: "blocked" });
+    expect(rows()).toHaveLength(1); // Queue acceptance does not become delivery when the current turn blocks.
+    await pushQueue([text]);
+    expect(rows()).toHaveLength(1);
+    act(() => root.unmount());
+    root = createRoot(host);
+    await open(captured.session!);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain(text);
+    expect(rows()[0].querySelector('[data-queue-edit]')).toBeNull();
+    transcript.items = [{ id: "native-delivered", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    await pushQueue([]);
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(bodies).toHaveLength(1);
+    transcript.items = [];
+  });
+
+  it("does not label a Codex steer receipt as queued", async () => {
+    await open({ ...working, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } });
+    const sent = sendFromBox({ text: "Steered follow-up", images: [] });
+    await flush();
+    await finish(0, sent, json({ ok: true }));
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')).not.toBeNull();
+  });
+
+  it.each([false, true])("shows an immediate Assistant send in the transcript, then reconciles queued=%s", async (queued) => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: true };
+    await open({ ...working, assistant: true, agent: "agy", capabilities: { send: true, queue_send_now: true } }, true);
+    const text = "Please check the current result";
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    expect(host.querySelector('[data-user-bubble][data-send-state="sending"]')?.textContent).toContain(text);
+    expect(rows()).toHaveLength(0);
+
+    await finish(0, sent, json(queued ? { ok: true, queued: true } : { ok: true }));
+    if (queued) {
+      expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining(text)]);
+      expect(host.querySelector('[data-user-bubble]')).toBeNull();
+      await pushQueue([text]);
+      expect(rows()).toHaveLength(1);
+    } else {
+      expect(rows()).toHaveLength(0);
+      expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    }
+    expect(bodies).toHaveLength(1);
   });
 
   it("reveals a new send past the queue's fold and keeps it visible after confirmation", async () => {
@@ -756,7 +827,9 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
   });
 
   it("shows a lookup failure, then offers a same-ID retry when the hub confirms no operation", async () => {
-    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    // Let the lazy status line start its initial usage read before swapping in the lookup responses.
+    await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
     let sending!: Promise<boolean>;
     act(() => { sending = captured.onSend!({ text: "A message interrupted during reconnect", images: [] }); });
@@ -1445,17 +1518,18 @@ describe("sending in order, and with no row yet", () => {
     }
   });
 
-  it("keeps a missing chat's own title and the still-readable notice while something of it is here", async () => {
+  it("keeps cached Assistant history readable without a model picker when the hub has no session", async () => {
     captured.session = undefined;
     captured.features = [SESSIONS_LOOKUP_FEATURE];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}))));
     const previous = transcript.items;
     transcript.items = [{ id: "u1", seq: 1, role: "user", kind: "text", text: "cached line", ts: "2026-11-12T09:00:00Z" }];
     try {
-      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
       await flush();
       expect(host.querySelector("[data-chat-not-found]")).toBeNull();
       expect(host.textContent).toContain(t("runtime-session.missing"));
+      expect(captured.composer?.trailing).toBeNull();
     } finally {
       transcript.items = previous;
       captured.features = [];

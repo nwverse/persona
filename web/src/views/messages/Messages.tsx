@@ -56,10 +56,15 @@ import {
   messagingKey, sourceFilter, sourceFilterId, type FeedFilter, type FeedItem, type MessagingSourceSlice,
 } from "./mixed-feed";
 import { useDisabledMessagingSources, useMessagesCodingMix, useMessagesMix } from "../../lib/messages-prefs";
+import { COLLAB_SOURCE_ID } from "../../lib/collab";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const SETTINGS = "/settings?tab=messaging";
 
 const MessagingThread = lazyPage(() => import("./MessagingThread").then((m) => m.MessagingThread), { listed: false });
+// A collaboration group (the first-party "collab" source, #18605) opens in its own view, and "New group" in a dialog.
+const CollabThread = lazyPage(() => import("./CollabThread").then((m) => m.CollabThread), { listed: false });
+const CollabGroupModal = lazyPage(() => import("./CollabGroupModal").then((m) => m.CollabGroupModal), { listed: false });
 
 /** The page's address in the app: the list, or a legacy Lark chat. */
 export const messagesRoute = (id?: string): Route => ({ name: "messages", path: id ? [id] : [] });
@@ -162,6 +167,8 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
     [enabledSources],
   );
   const sourceStates = useMultiSourceStates(sourceStores);
+  const collabOn = enabledSources.some((src) => src.id === COLLAB_SOURCE_ID);
+  const [newGroup, setNewGroup] = useState(false);
 
   // Legacy `/api/v1/lark` fallback when the hub exposes no `/api/v1/messaging` sources and the optional Lark module is available.
   const larkModuleAvailable = hubServes(moduleFeature("lark")) && !moduleSwitchedOff("lark");
@@ -365,8 +372,22 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           }}
           disabled={useLegacyLark ? s.loading : sourceStates.some((st) => st.loading)}
         />
+        {collabOn && <IconButton icon="users" label={t("messages.collab_new_group")} onClick={() => setNewGroup(true)} />}
         <IconButton icon="gear" label={t("messages.messages_settings")} onClick={() => navigate(SETTINGS)} />
       </header>
+      {newGroup && (
+        <Suspense fallback={null}>
+          <CollabGroupModal
+            open={newGroup}
+            onClose={() => setNewGroup(false)}
+            onCreated={(groupId) => {
+              setNewGroup(false);
+              sourceStores.find((st) => st.state.source.id === COLLAB_SOURCE_ID)?.refresh();
+              navigate(sourceMessagesRoute(COLLAB_SOURCE_ID, groupId));
+            }}
+          />
+        </Suspense>
+      )}
       <div className="flex min-h-0 flex-1">
         <section aria-label={t("messages.chat_list")} className={cx("min-h-0 w-full flex-col @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
           <ChatList
@@ -410,12 +431,19 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
               />
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <Suspense fallback={<div className="p-5"><Loading label={t("messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
-                  <MessagingThread
+                  {sourceTarget.sourceId === COLLAB_SOURCE_ID ? (
+                    <CollabThread
+                      key={`${sourceTarget.sourceId}:${sourceTarget.id}`}
+                      provider={openedSourceStore.sourceProvider}
+                      conversationId={sourceTarget.id}
+                      account={openedSourceStore.state.account}
+                    />
+                  ) : <MessagingThread
                     key={`${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
                     provider={openedSourceStore.sourceProvider}
                     conversationId={sourceTarget.id}
                     account={openedSourceStore.state.account}
-                  />
+                  />}
                 </Suspense>
               </div>
             </div>
@@ -670,6 +698,8 @@ function ChatList({
     return () => io.disconnect();
   }, [hasMoreToLoad, feed.pagesLarkMore, feed.pagesMoreSources, query, s.moreProblem, s.loading, s.rows.length, larkChats, sourceStores]);
 
+  const larkAccountRow = useSidewaysRow({ chosen: accounts.selected });
+  const sourceAccountRow = useSidewaysRow({ chosen: activeSourceStore?.state.account });
   useEffect(() => {
     if (!selected) return;
     document.querySelector(`[data-chat="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -693,7 +723,7 @@ function ChatList({
         )}
 
         {showLark && accounts.accounts.length > 1 && (
-          <div role="group" aria-label={t("messages.accounts")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
+          <div ref={larkAccountRow} role="group" aria-label={t("messages.accounts")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
             {accounts.accounts.map((a) => (
               <Chip key={a.id} on={a.id === accounts.selected} onClick={() => larkAccounts.select(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
@@ -706,7 +736,7 @@ function ChatList({
         )}
 
         {activeSourceStore && activeSourceStore.state.capabilities.hasAccounts && activeSourceStore.state.accounts.length > 1 && (
-          <div role="group" aria-label={activeSourceStore.state.source.name} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
+          <div ref={sourceAccountRow} role="group" aria-label={activeSourceStore.state.source.name} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
             {activeSourceStore.state.accounts.map((a) => (
               <Chip key={a.id} on={a.id === activeSourceStore.state.account} onClick={() => activeSourceStore.selectAccount(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
@@ -838,10 +868,11 @@ function PinnedShelf({ items, selected, account, mutes, machineMap }: {
   mutes: AgentMutes;
   machineMap: ReadonlyMap<string, Machine>;
 }) {
+  const row = useSidewaysRow();
   return (
     <section aria-label={t("messages.pinned_label")} className="mt-3">
       <p className="px-1 pb-1.5 text-label font-medium text-ink-3">{t("messages.pinned")} <span className="text-submeta tabular-nums">{items.length}</span></p>
-      <div className="flex gap-1 overflow-x-auto pb-1">
+      <div ref={row} className="flex gap-1 overflow-x-auto pb-1">
         {items.map((x) => {
           const to = itemRoute(x);
           const name = x.kind === "agent"

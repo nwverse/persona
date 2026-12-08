@@ -55,7 +55,7 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 	bash := func(kind string) (all, gated bool) {
 		pre := readSettings(t, filepath.Join(n.dir, kind+"-hooks", "hooks", "hooks.json"))["hooks"].(map[string]any)["PreToolUse"].([]any)
 		for _, m := range pre {
-			if m.(map[string]any)["matcher"] != "Bash" {
+			if m.(map[string]any)["matcher"] != "Bash" && m.(map[string]any)["matcher"] != "Bash|PowerShell" {
 				continue
 			}
 			cmd, _ := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)
@@ -269,7 +269,9 @@ func TestHerdrStartManagedWithHooksPlugin(t *testing.T) {
 	if env["ANTHROPIC_BASE_URL"] != "https://gateway.example.com" || env["ANTHROPIC_MODEL"] != "m" || s["model"] != "m" {
 		t.Fatalf("the launcher's gateway and model are missing: %v", s)
 	}
+	// Managed Claude launchers targeting a custom gateway without a classifier server default to default permissions.
 	want := inAgentEnv(dir, "HERDR_AGENT=claude /tmp/persona-test/personad launch work_gw --session-id "+startID+
+		" --permission-mode default"+
 		" --settings "+shellQuote(settings[0])+
 		" --mcp-config "+shellQuote(filepath.Join(dir, "mcp.json"))+
 		" --allowedTools "+shellQuote(pluginToolsRule(dir))+

@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
+import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import type { PanelProvider } from "../../lib/model-panel";
 import { requestModelPicker } from "../../lib/model-switch";
 import { readModels, sessionSwitches } from "../../lib/session-models";
@@ -63,6 +64,8 @@ describe("the pill's states", () => {
 
   it.each([
     ["agy", "Gemini 4 Neon (Medium)", "medium", "Gemini 4 Neon", "Medium"],
+    // a variant named for people from its id (#26534): its effort said once
+    ["agy", "Gemini 3 Pro High", "high", "Gemini 3 Pro", "High"],
     ["codex", "GPT-5.5 (Minimal) [1m]", "xhigh", "GPT-5.5 [1m]", "XHigh"],
     ["claude", "Opus 5.5 (1M context) (Max)", "max", "Opus 5.5 (1M context)", "Max"],
     ["opencode", "Example (Ultra)", "ultra", "Example", "Ultra"],
@@ -245,6 +248,7 @@ const agent = (x: Partial<Session> = {}): Session =>
   ({ machine_id: `mac-${machine}`, session_id: "s1", title: "整理发布说明", cwd: "/code", status: "idle", state: "idle", agent: "claude", launcher: "gateway", model: "claude-opus-5-5", effort: "high", pane_id: "p1", ...x }) as Session;
 
 beforeEach(() => {
+  openFirstScreenGateForRoute({ name: "agents" });
   resetManagerChoice();
   machine++;
   namedLauncher = false;

@@ -8,10 +8,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { initI18n, t } from "../i18n";
 import { chooseManager } from "../lib/manager-choice";
 import { onDraftEvent, type DraftEvent } from "../lib/drafts";
+import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import { closePanel } from "../lib/panel";
 import { timelinePosition } from "../lib/usage-popover";
 import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
-import { PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
+import { PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, resetUsagePercentScale, setUsagePercentScale, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
 import { SidePanel } from "./SidePanel";
 import { UsageBars } from "./UsageBars";
 import { compactResetText, computeUsagePopoverLayout, packedColumnHeight, POPOVER_HYSTERESIS_PX, providerHue, UsagePanel, UsagePopover, visibleTimelineTickHours } from "./UsagePopover";
@@ -2072,17 +2073,22 @@ describe("Codex historical rollout readings", () => {
       count: host.querySelector('[data-usage-provider="codex"] > header')?.textContent?.match(/\d+ 个账号/)?.[0],
       resets: [...host.querySelectorAll("[data-timeline-row]")].map(row => row.getAttribute("data-timeline-row")),
     }).toEqual({ count: "1 个账号", resets: ["verified"] });
+    // the old sample is a fold (DisclosureSection) whose facts mount when it opens: drawn live to open it
     for (const mode of ["cards", "table"] as const) {
-      const view = panel([live, old], mode);
-      const source = view.querySelector("details")!;
-      expect(source.open).toBe(false);
-      source.querySelector("summary")!.click();
-      expect(source.open).toBe(true);
-      expect(source.textContent).toContain("Machine B");
+      const view = document.createElement("div");
+      const root = createRoot(view);
+      act(() => root.render(<UsagePopover accounts={[live, old]} defaultViewMode={mode} now={NOW} defaultTimelineOpen />));
+      const source = view.querySelector<HTMLElement>("[data-usage-historical-reading]")!;
+      const header = source.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(header.textContent).toContain("Machine B");
+      act(() => header.click());
+      expect(header.getAttribute("aria-expanded")).toBe("true");
       expect(source.querySelector("time")?.dateTime).toBe(iso(-H));
       expect(source.textContent).toContain("32%");
       expect(source.querySelector("dd time")?.getAttribute("datetime")).toBe(old.windows[0].resets_at);
       if (mode === "table") expect(view.querySelectorAll("[data-usage-table-row]")).toHaveLength(1);
+      act(() => root.unmount());
     }
   });
 
@@ -2093,7 +2099,7 @@ describe("Codex historical rollout readings", () => {
     expect(sidebar.querySelector('[role="progressbar"]')).toBeNull();
     for (const mode of ["cards", "table"] as const) {
       const host = panel([old], mode);
-      expect(host.querySelector("details")?.textContent).toContain("Machine B");
+      expect(host.querySelector("[data-usage-historical-reading]")?.textContent).toContain("Machine B");
       expect(host.querySelector("[data-timeline-row], [data-usage-table-row]")).toBeNull();
     }
   });
@@ -2104,12 +2110,20 @@ describe("Codex historical rollout readings", () => {
       const host = panel([live, other]);
       expect(host.querySelector('[data-usage-provider="codex"] > header')?.textContent).toContain("2 个账号");
       expect(host.querySelectorAll("[data-timeline-row]")).toHaveLength(2);
-      expect(host.querySelector("details")).toBeNull();
+      expect(host.querySelector("[data-usage-historical-reading]")).toBeNull();
     }
   });
 });
 
 describe("browser-local Codex account aliases", () => {
+  // the pencil turns the name into an inline field (#23695): type, then Enter saves or Esc cancels
+  const typeAlias = (input: HTMLInputElement, value: string, key: "Enter" | "Escape") => {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => void input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
+  };
   it("keeps the second same-plan seat distinct in cards, table and timeline after reload, reordering and reset", () => {
     const plan = { name: "Codex Plus", plan: "plus" };
     const first = account("seat-a", 14, 20, plan);
@@ -2117,9 +2131,12 @@ describe("browser-local Codex account aliases", () => {
     const historical = account("old", 65, 72, { ...plan, reading_source: "rollout", stale: true });
     const host = document.createElement("div");
     const root = createRoot(host);
-    const prompt = vi.spyOn(window, "prompt").mockReturnValue(" 工作 ");
     const pin = () => host.querySelector<HTMLButtonElement>('[data-usage-pin="seat-b"]')!;
     const edit = () => host.querySelector<HTMLButtonElement>('[data-usage-alias="seat-b"] button');
+    const rename = (value: string) => {
+      act(() => edit()!.click());
+      typeAlias(host.querySelector<HTMLInputElement>("input[data-inline-rename]")!, value, "Enter");
+    };
     const headings = () => Array.from(host.querySelectorAll("section[aria-label] > header h3[title]"), (n) => n.textContent);
     const view = (accounts: UsageAccount[], key: number, mode: "cards" | "table") =>
       act(() => root.render(<UsagePopover key={key} accounts={accounts} now={NOW} defaultViewMode={mode} defaultTimelineOpen />));
@@ -2131,7 +2148,7 @@ describe("browser-local Codex account aliases", () => {
       expect(edit(), "the selected Codex account has a rename action").not.toBeNull();
       const resetTimes = () => Array.from(host.querySelectorAll("[data-timeline-row]"), (row) => row.getAttribute("title"));
       const beforeResetTimes = resetTimes();
-      act(() => edit()!.click());
+      rename(" 工作 ");
       expect(resetTimes()).toEqual(beforeResetTimes);
       expect(headings()).toEqual(["Codex Plus", "工作"]);
       expect(pin().getAttribute("aria-label")).toContain("工作");
@@ -2152,12 +2169,10 @@ describe("browser-local Codex account aliases", () => {
       expect(row.querySelector("[data-usage-plan]")?.textContent).toBe("Plus");
       expect(host.querySelector('[data-timeline-row="seat-b"] [data-timeline-account-name]')?.textContent).toBe("工作");
       expect(localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY)).toBe(pins);
-      prompt.mockReturnValue("  ");
-      act(() => edit()!.click());
+      rename("  ");
       expect(row.querySelector('[title="Codex Plus"]')?.textContent).toBe("Codex Plus");
       expect(host.querySelector('[data-timeline-row="seat-b"] [data-timeline-account-name]')?.textContent).toBe("Plus");
     } finally {
-      prompt.mockRestore();
       act(() => root.unmount());
       chooseManager(null);
       resetPinnedUsageAccounts();
@@ -2186,10 +2201,11 @@ describe("browser-local Codex account aliases", () => {
     const host = document.createElement("div");
     const root = createRoot(host);
     const a = account("single", 10, 20, { name: "Codex", plan: "plus" });
-    const prompt = vi.spyOn(window, "prompt");
+    // null: Esc, leaving the alias as it was
     const edit = (value: string | null) => {
-      prompt.mockReturnValue(value);
       act(() => host.querySelector<HTMLButtonElement>('[data-usage-alias="single"] button')!.click());
+      const input = host.querySelector<HTMLInputElement>("input[data-inline-rename]")!;
+      typeAlias(input, value ?? input.value, value === null ? "Escape" : "Enter");
     };
     try {
       act(() => root.render(<UsagePopover accounts={[a]} now={NOW} defaultTimelineOpen />));
@@ -2199,12 +2215,15 @@ describe("browser-local Codex account aliases", () => {
       expect(label()).toBe("Codex Studio");
       expect(host.querySelector("[data-usage-plan]")?.textContent).toBe("Plus");
       edit("a".repeat(33));
+      // refused where it is typed: the field stays, saying why
+      expect(host.querySelector("input[data-inline-rename]")?.getAttribute("aria-invalid")).toBe("true");
+      expect(host.querySelector('[role="alert"]')?.textContent).toBeTruthy();
       edit(null);
+      expect(host.querySelector("input[data-inline-rename]")).toBeNull();
       expect(label()).toBe("Codex Studio");
       edit("");
       expect(label()).toBe("Codex");
     } finally {
-      prompt.mockRestore();
       act(() => root.unmount());
     }
   });
@@ -2811,6 +2830,7 @@ it.each(["antigravity", "agy"])("offers quota checking for the unconnected %s ru
 
 
 it.each([false, true])("rechecks only AGY, re-reads its windows, and reports readback failure=%s", async (failReadback) => {
+  openFirstScreenGateForRoute({ name: "settings" });
   let checked = false;
   const calls: { path: string; method: string }[] = [];
   const before: UsageAccount = { id: "native-check", provider: "antigravity", name: "Native subscription", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW - 30 * 60_000).toISOString() };
@@ -2834,4 +2854,167 @@ it.each([false, true])("rechecks only AGY, re-reads its windows, and reports rea
     expect(host.textContent).toContain(t(failReadback ? "ui-modelpanel.quota_check_failed" : "ui-modelpanel.quota_check_done"));
     expect(host.textContent).toContain(failReadback ? "80%" : "35%");
   } finally { await act(async () => root.unmount()); fetcher.mockRestore(); }
+});
+
+describe("Remaining / Used display toggle and Claude tier display (#26051)", () => {
+  afterEach(() => {
+    resetUsagePercentScale();
+    resetUsageViewMode();
+    localStorage.clear();
+  });
+
+  it.each([
+    ["en", "Remaining (by 7d reset, soonest first)", "Used (by 7d reset, soonest first)", "Cap 95%", "pauses scheduling at 95% used", "85% used", "Remaining", "Used"],
+    ["zh-Hans", "剩余额度（按 7d 重置时间由近到远）", "已用额度（按 7d 重置时间由近到远）", "上限 95%", "已用 95% 时暂停调度", "已用 85%", "剩余", "已用"],
+    ["ja", "残り（7d リセットが早い順）", "使用済み（7d リセットが早い順）", "上限 95%", "使用済み 95% で自動一時停止", "使用済み 85%", "残り", "使用済み"],
+  ])("toggles Remaining/Used in %s with mirrored bar fill, pace tick, right-side protection zone, and preserved alert tones", async (lang, remSubtitle, usedSubtitle, capFlag, ariaCap, usedAria, remBtn, usedBtn) => {
+    await initI18n(lang);
+    const a = account("claude-ultra", 85, 96, { provider: "claude", name: "Claude Ultra", plan: "ultra", machines: ["MacBook"] });
+    // 5h window: 2h elapsed (40% expected used -> 60% expected remaining), used=85% -> remaining=15% (orange)
+    a.windows[0].resets_at = iso(3 * H);
+    // 7d window: protected at 95% used (R=5% reserve), used=96% -> remaining=4% <= 5% (paused & red)
+    a.windows[1].protect_percent = 95;
+    // Extra healthy window: used=10% -> remaining=90% (green)
+    a.windows.push({ label: "30d", window_minutes: 30 * 24 * 60, used_percent: 10, resets_at: iso(10 * 24 * H) });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<UsagePopover accounts={[a]} now={NOW} />));
+
+      const pop = () => host.querySelector<HTMLElement>("[data-usage-popover]")!;
+      expect(pop().getAttribute("data-scale")).toBe("remaining");
+      expect(host.querySelector("[data-usage-sort-subtitle]")?.textContent).toBe(remSubtitle);
+      expect(host.querySelector('[data-usage-scale="remaining"]')?.textContent).toBe(remBtn);
+      expect(host.querySelector('[data-usage-scale="used"]')?.textContent).toBe(usedBtn);
+      expect(host.textContent).toContain("Claude Ultra");
+      // Claude Ultra already includes the tier in its name, so planNote does not duplicate a separate badge
+      expect(host.querySelector("[data-usage-plan]")).toBeNull();
+
+      // Switch to Used mode via header segmented toggle and verify persistence
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-usage-scale="used"]')!.click());
+      expect(pop().getAttribute("data-scale")).toBe("used");
+      expect(localStorage.getItem(USAGE_PERCENT_SCALE_KEY)).toBe("used");
+      expect(host.querySelector("[data-usage-sort-subtitle]")?.textContent).toBe(usedSubtitle);
+
+      // 5h: used=85%, orange tone preserved, bar width 85%, pace tick mirrored from 60% to 40%
+      const row5 = host.querySelector('[data-window-row="5h"]')!;
+      expect(row5.querySelector("[data-usage-percent]")?.textContent).toBe("85%");
+      expect(row5.querySelector("[data-usage-percent]")?.classList.contains("text-orange")).toBe(true);
+      const bar5 = row5.querySelector<HTMLElement>('[role="progressbar"] > div')!;
+      expect(bar5.style.width).toBe("85%");
+      expect(bar5.classList.contains("bg-orange")).toBe(true);
+      expect(row5.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("85");
+      expect(row5.querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain(usedAria);
+      expect(row5.querySelector<HTMLElement>("[data-pace-tick]")?.style.left).toBe("40%");
+
+      // 7d: used=96%, red tone & paused preserved, bar width 96%, protection zone mirrored to right [95%, 100%]
+      const row7 = host.querySelector('[data-window-row="7d"]')!;
+      expect(row7.getAttribute("data-window-paused")).toBe("true");
+      expect(row7.querySelector("[data-usage-percent]")?.textContent).toBe("96%");
+      expect(row7.querySelector("[data-usage-percent]")?.classList.contains("text-red")).toBe(true);
+      const bar7 = row7.querySelector<HTMLElement>('[role="progressbar"] > div')!;
+      expect(bar7.style.width).toBe("96%");
+      expect(bar7.classList.contains("bg-red")).toBe(true);
+      const zone7 = row7.querySelector<HTMLElement>("[data-protect-zone]")!;
+      const line7 = row7.querySelector<HTMLElement>("[data-protect-line]")!;
+      const flag7 = row7.querySelector<HTMLElement>("[data-protect-flag]")!;
+      expect(zone7.classList.contains("right-0")).toBe(true);
+      expect(zone7.style.width).toBe("5%");
+      expect(line7.style.left).toBe("95%");
+      expect(flag7.textContent).toBe(capFlag);
+      expect(flag7.classList.contains("right-0")).toBe(true);
+      expect(row7.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("96");
+      expect(row7.querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain(ariaCap);
+
+      // 30d: healthy window used=10%, green tone preserved, bar width 10%
+      const row30 = host.querySelector('[data-window-row="30d"]')!;
+      expect(row30.querySelector("[data-usage-percent]")?.textContent).toBe("10%");
+      expect(row30.querySelector("[data-usage-percent]")?.classList.contains("text-green")).toBe(true);
+      expect(row30.querySelector<HTMLElement>('[role="progressbar"] > div')?.style.width).toBe("10%");
+      expect(row30.querySelector<HTMLElement>('[role="progressbar"] > div')?.classList.contains("bg-green")).toBe(true);
+
+      // Switch back to Remaining -> clears localStorage key
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-usage-scale="remaining"]')!.click());
+      expect(pop().getAttribute("data-scale")).toBe("remaining");
+      expect(localStorage.getItem(USAGE_PERCENT_SCALE_KEY)).toBeNull();
+      expect(host.querySelector('[data-window-row="5h"] [data-usage-percent]')?.textContent).toBe("15%");
+      expect(host.querySelector<HTMLElement>('[data-window-row="5h"] [data-pace-tick]')?.style.left).toBe("60%");
+      expect(host.querySelector<HTMLElement>('[data-window-row="7d"] [data-protect-line]')?.style.left).toBe("5%");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it("syncs Remaining/Used across Table view, flush-anchor Cards, UsagePanel, and the collapsed sidebar strip", async () => {
+    await initI18n("en");
+    const claude = account("claude-ultra", 78, 91, { provider: "claude", name: "Claude Ultra", plan: "ultra", machines: ["MacBook"] });
+    claude.windows[0].resets_at = iso(3 * H); // 40% elapsed
+    claude.windows[1].protect_percent = 90; // R=10 -> used=91% is paused & red
+    const codex = account("codex-plus", 0, 0, { provider: "codex", name: "Codex Plus", plan: "plus", machines: ["MacBook"] });
+    const full = account("claude-full", 100, 100, { provider: "claude", name: "Claude Max", plan: "max", machines: ["MacBook"] });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      setUsagePercentScale("used");
+      await act(async () => root.render(
+        <>
+          <UsageBars accounts={[claude, codex]} now={NOW} />
+          <UsagePopover accounts={[claude, codex]} now={NOW} defaultViewMode="table" />
+          <UsagePopover accounts={[claude]} now={NOW} fitAnchor />
+          <UsagePanel accounts={[claude]} now={NOW} onClose={() => {}} />
+        </>,
+      ));
+
+      // Sidebar strip shows used % with headroom tones: Claude Ultra 91% (red), Codex Plus 0% (green)
+      const stripItems = [...host.querySelectorAll<HTMLElement>('[data-usage-bars] [data-usage-item="quota"]')];
+      expect(stripItems).toHaveLength(2);
+      expect(stripItems[0].textContent).toContain("Claude Ultra");
+      expect(stripItems[0].textContent).toContain("91%");
+      expect(stripItems[0].getAttribute("title")).toContain("91% used");
+      expect(stripItems[0].querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("91");
+      expect(stripItems[0].querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("91% used");
+      expect(stripItems[0].querySelector('[role="progressbar"]')?.getAttribute("data-tone")).toBe("red");
+      expect(stripItems[1].textContent).toContain("Codex Plus");
+      expect(stripItems[1].textContent).toContain("0%");
+      expect(stripItems[1].querySelector('[role="progressbar"]')?.getAttribute("data-tone")).toBe("green");
+      // 0% used with green tone keeps neutral track (not red tint)
+      const zeroRingFill = stripItems[1].querySelector<HTMLElement>('[role="progressbar"] > span')!;
+      expect(zeroRingFill.style.background).toContain("var(--line-strong)");
+
+      // Table view shows used % with mirrored pace tick (40%) and right-side protection zone (90%)
+      const tableRow = host.querySelector('[data-usage-table-row="claude-ultra"]')!;
+      expect(tableRow.textContent).toContain("Claude Ultra");
+      expect(tableRow.querySelector('[data-window-row="5h"] [data-usage-percent]')?.textContent).toBe("78%");
+      expect(tableRow.querySelector<HTMLElement>('[data-window-row="5h"] [data-pace-tick]')?.style.left).toBe("40%");
+      expect(tableRow.querySelector('[data-window-row="7d"] [data-usage-percent]')?.textContent).toBe("91%");
+      expect(tableRow.querySelector<HTMLElement>('[data-window-row="7d"] [data-protect-zone]')?.classList.contains("right-0")).toBe(true);
+      expect(tableRow.querySelector<HTMLElement>('[data-window-row="7d"] [data-protect-line]')?.style.left).toBe("90%");
+      expect(tableRow.querySelector('[data-window-row="7d"] [data-protect-flag]')?.textContent).toBe("Cap 90%");
+
+      // Flush-anchor popover and UsagePanel both render the toggle and reflect Used mode
+      const flushPop = host.querySelector('[data-usage-popover][data-fit-anchor="true"]')!;
+      expect(flushPop.getAttribute("data-scale")).toBe("used");
+      expect(flushPop.querySelector("[data-usage-scale-toggle]")).not.toBeNull();
+      const panel = host.querySelector("[data-usage-panel]")!;
+      expect(panel.getAttribute("data-scale")).toBe("used");
+      expect(panel.querySelector("[data-usage-scale-toggle]")).not.toBeNull();
+
+      // 100% used renders full 100% red ring in sidebar strip
+      await act(async () => root.render(<UsageBars accounts={[full]} now={NOW} />));
+      const fullItem = host.querySelector<HTMLElement>('[data-usage-bars] [data-usage-item="quota"]')!;
+      expect(fullItem.textContent).toContain("100%");
+      expect(fullItem.querySelector('[role="progressbar"]')?.getAttribute("data-tone")).toBe("red");
+      expect(fullItem.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("100");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      await initI18n("zh-Hans");
+    }
+  });
 });

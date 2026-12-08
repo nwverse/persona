@@ -61,8 +61,11 @@ export interface RunningStatusProps {
   working: boolean;
   /** Once it is not working: the turn finished (ChatView turnDone), so the bar says ✓ Done; otherwise its last words. */
   done?: boolean;
+  /** Claude Code took the message back before answering it (#24231): there is no turn to linger over. The bar goes at
+   *  once instead of keeping its last words for a second, so nothing says "Thinking" over a message the chat dropped. */
+  withdrawn?: boolean;
   startedAt?: string;
-  /** No live work line ticks in the chat: only an older hub's guess at a background workflow reads it (inBackground). */
+  /** Whether the dock owns the foreground clock. Background work has its own clock. */
   clock?: boolean;
   /** The Persona conversation: plain words and the time, no tokens and no speed. */
   plain?: boolean;
@@ -167,8 +170,8 @@ type Phase = "on" | "linger" | "fading" | "off";
 
 /** The bar for a given status line (RunningStatusBar subscribes; tests render this). `speedKey`: the conversation its
  *  speed history is kept for while the page is open. */
-export function RunningStatusView({ live, working, done: finished, startedAt, clock = true, plain, step, background, subtasks, command, hideForegroundVerb, onStop, onShown, offline, speedKey = "" }: RunningStatusProps & { live: SessionLive | null; offline?: boolean; speedKey?: string }) {
-  const phase = usePhase(working);
+export function RunningStatusView({ live, working, done: finished, withdrawn, startedAt, clock = true, plain, step, background, subtasks, command, hideForegroundVerb, onStop, onShown, offline, speedKey = "" }: RunningStatusProps & { live: SessionLive | null; offline?: boolean; speedKey?: string }) {
+  const phase = usePhase(working, withdrawn);
   const [pinned, setPinned] = useState(false);
   const drawn = phase !== "off" || pinned;
   useEffect(() => {
@@ -229,10 +232,10 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
       <span data-running-tokens>{t("chat-runningstatusbar.token_count", { tokens: formatTokens(tokens) })}</span>
     </>
   ) : null;
-  const time = <span data-running-elapsed>{elapsedText(elapsed)}</span>;
+  const time = !working || kept.clock || behind || task ? <span data-running-elapsed>{elapsedText(elapsed)}</span> : null;
   const hideLeft = Boolean(hideForegroundVerb && working && !retry && !offline && !done && !behind && !usage && !task && !compacting);
-  // nothing on the right (a subagent's line, an untimed command, no Interrupt): no empty card either
-  const cardless = Boolean((usage || (task && !commandTimed)) && !(working && onStop));
+  // The dock needs no metrics card when the in-stream clock has taken over and there are no tokens to show.
+  const cardless = (!time && !count) || (Boolean(usage || (task && !commandTimed)) && !(working && onStop));
   const offlineOnly = Boolean(hideForegroundVerb && working && offline && !retry && !done && !behind && !usage && !task && !compacting);
   return (
     <div
@@ -261,7 +264,7 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
         ) : (
           <>
             {time}
-            {count && <span aria-hidden>·</span>}
+            {time && count && <span aria-hidden>·</span>}
             {count}
           </>
         )}
@@ -291,12 +294,17 @@ function useMoves(key: string): number {
   return moves.current.n;
 }
 
-/** on while working; after it, a second as it was, then the fade, then gone. */
-function usePhase(working: boolean): Phase {
+/** on while working; after it, a second as it was, then the fade, then gone. A withdrawn turn skips all of that: there
+ *  is nothing left of it to show. */
+function usePhase(working: boolean, withdrawn?: boolean): Phase {
   const [phase, setPhase] = useState<Phase>(working ? "on" : "off");
   useEffect(() => {
     if (working) {
       setPhase("on");
+      return;
+    }
+    if (withdrawn) {
+      setPhase("off");
       return;
     }
     if (phase === "off") return;
@@ -307,7 +315,8 @@ function usePhase(working: boolean): Phase {
       clearTimeout(b);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [working]);
+  }, [working, withdrawn]);
+  if (withdrawn && !working) return "off";
   return working ? "on" : phase === "on" ? "linger" : phase;
 }
 

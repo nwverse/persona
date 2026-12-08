@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -55,6 +57,7 @@ var TaskWriteRoutes = []string{
 }
 
 func init() {
+	TaskWriteRoutes = append(TaskWriteRoutes, TaskInboxRoutes...)
 	Routes = append(Routes, TaskWriteRoutes...)
 }
 
@@ -82,6 +85,8 @@ type TaskWritten struct {
 
 type TaskWriteReply struct {
 	Task TaskWritten `json:"task"`
+	// What the task's Agent still runs when the owner closed it from an app (#25811); absent for nothing.
+	StillRunning *TodoStillRunning `json:"still_running,omitempty"`
 }
 
 type TaskWriteOK struct {
@@ -148,6 +153,7 @@ type TaskLinkRecord struct {
 	Label           string                `json:"label,omitempty"`
 	URL             string                `json:"url,omitempty"`
 	Meta            TaskLinkMetadata      `json:"meta,omitempty"`
+	InboxItemIDs    []ExternalInboxItemID `json:"inbox_item_ids,omitempty"` // Origins of a grouped code link.
 	CreatedAt       time.Time             `json:"created_at"`
 	UpdatedAt       time.Time             `json:"updated_at"`
 }
@@ -174,4 +180,13 @@ type TaskLinksReply struct {
 type TaskExternalRunReply struct {
 	Task    TaskWritten `json:"task"`
 	Changed bool        `json:"changed"`
+}
+
+// NewTodoStillRunning is what a reply says the task's Agent still runs as the owner closes it (#25811): kinds are the
+// TodoStillRunningKind values comma-joined, in TodoStillRunningKinds' order; nil when there are none.
+func NewTodoStillRunning(machine, session, agent, kinds string, wakeAt time.Time) *TodoStillRunning {
+	if kinds == "" {
+		return nil
+	}
+	return &TodoStillRunning{MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), Agent: agent, Kinds: strings.Split(kinds, ","), WakeAt: wakeAt.UTC()}
 }

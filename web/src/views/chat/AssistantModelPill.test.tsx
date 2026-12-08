@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
 import { NEW_CONVERSATION, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickEffort, pickLauncher, pickModel, pickServiceTier } from "../../lib/assistant-chat";
+import { BUILTIN_MANAGER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { panelSections } from "../../lib/model-panel";
 import { parseAPIError } from "../../lib/api-errors";
 import { requestModelPicker } from "../../lib/model-switch";
@@ -23,13 +24,17 @@ vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
-const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null }));
-vi.mock("../../ui/model-panel/ModelPanel", () => ({
-  ModelPanel: (p: ModelPanelProps) => {
-    panel.props = p;
-    return <div data-testid="panel">{p.header}</div>;
-  },
-}));
+const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null, renderRows: false }));
+vi.mock("../../ui/model-panel/ModelPanel", async (importOriginal) => {
+  const { ModelPanel } = await importOriginal<typeof import("../../ui/model-panel/ModelPanel")>();
+  return {
+    ModelPanel: (p: ModelPanelProps) => {
+      panel.props = p;
+      if (panel.renderRows) return <ModelPanel {...p} />;
+      return <div data-testid="panel">{p.header}</div>;
+    },
+  };
+});
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 
@@ -70,6 +75,7 @@ const chat = (x: Partial<Session> = {}): Session =>
 
 beforeEach(() => {
   machine++;
+  setRosterDefault(BUILTIN_MANAGER);
   panel.props = null;
   toast.mockClear();
   calls = [];
@@ -119,12 +125,14 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  panel.renderRows = false;
   host.remove();
   vi.unstubAllGlobals();
   pickLauncher(`${mid()}/c1`, undefined);
   pickLauncher(NEW_CONVERSATION, undefined);
   pickEffort(NEW_CONVERSATION, undefined);
   pickServiceTier(undefined);
+  resetManagerChoice();
 });
 
 async function show(s?: Session) {
@@ -142,6 +150,16 @@ const strip = () => document.querySelector<HTMLElement>("[data-pick-strip]");
 const sent = (method: string) => calls.filter((c) => c.method === method && c.url.includes("/assistant/conversations/c1/model")).map((c) => c.body ?? null);
 
 describe("a Persona chat's pill on a hub that keeps picks", () => {
+  it("saves an explicit main-chat pick even when it matches the displayed default", async () => {
+    panel.renderRows = true;
+    await show(chat({ model: "claude-haiku-5-5", requested_model: "haiku" }));
+    await open();
+    const row = document.querySelector<HTMLElement>("[data-panel-row][data-current]");
+    expect(row?.textContent).toContain("Opus 5.5");
+    await act(async () => row!.click());
+    expect(sent("PUT")).toEqual([{ launcher: "claude", model: "opus", effort: "high", machine_id: mid() }]);
+  });
+
   it("keeps an Inbox conversation's model and effort when its launcher is absent from the Assistant picker", async () => {
     Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
     const original = fetch;
@@ -179,20 +197,34 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     expect(strip()!.textContent).toBe(t("chat-modelpill.header_default", { setup: "Claude Code · Opus 5.5" }));
   });
 
+  it("shows requested_model before the first reply arrives instead of the launcher default", async () => {
+    await show(chat({
+      session_id: "c2",
+      origin: "lark_agent",
+      model: "",
+      requested_model: "haiku",
+      effort: "low",
+    }));
+    expect(pill().textContent).toContain("Haiku 5.5");
+    expect(pill().textContent).not.toContain("Opus 5.5");
+    await open();
+    expect(panel.props!.state.current).toEqual({ provider: "claude", model: "haiku", effort: "low" });
+  });
+
   it("a default that names no model: the strip names the model Claude Code's default entry runs, as the pill; a pick of the entry says it follows", async () => {
     defaultSetup = { provider: "claude", model: "", effort: "high" };
     await show(chat({ model: undefined }));
     await open();
     expect(panel.props!.state.current).toMatchObject({ provider: "claude", model: "default" });
-    // the entry reads as New Agent's Default row
-    expect(panel.props!.providers[0].models![0]).toMatchObject({ id: "default", name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5", providerDefault: true });
+    // the entry reads in plain words, the model it runs now on its second line (#26534)
+    expect(panel.props!.providers[0].models![0]).toMatchObject({ id: "default", name: t("ui-modelpanel.default_row"), description: t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" }), providerDefault: true });
     expect(pill().textContent).toContain("Opus 5.5");
     expect(strip()!.textContent).toBe(t("chat-modelpill.header_default", { setup: "Claude Code · Opus 5.5" }));
     act(() => root.render(<></>));
     await flush();
     await show(chat({ model_pick: { launcher: "claude" } }));
     await open();
-    expect(strip()!.querySelector("span")!.textContent).toBe(t("chat-modelpill.header_picked", { setup: `Claude Code · ${t("lib-new-agent-panel.follow_launcher")}` }));
+    expect(strip()!.querySelector("span")!.textContent).toBe(t("chat-modelpill.header_picked", { setup: `Claude Code · ${t("ui-modelpanel.default_row")}` }));
   });
 
   it("keeps a pick for the conversation (PUT), drawn at once, and follows the default again (DELETE)", async () => {
@@ -388,18 +420,13 @@ describe("an older hub and the new-conversation page", () => {
     expect(toast).toHaveBeenCalledWith(t("chat-modelpill.pick_dropped", { launcher: "gone-gw" }), "info");
   });
 
-  it("the new-conversation page drops such a pick whole, its model and effort too, so none of it goes with the start", async () => {
+  it("the new-conversation page keeps the selected model when its launcher is gone", async () => {
     pickLauncher(NEW_CONVERSATION, "gone-gw");
     pickModel(NEW_CONVERSATION, "glm-5");
     pickEffort(NEW_CONVERSATION, "max");
     await show(undefined);
-    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual([undefined, undefined, undefined]);
-    expect(toast).toHaveBeenCalledWith(t("chat-modelpill.pick_dropped", { launcher: "gone-gw" }), "info");
-    // what it says now is the default's, effort included
-    expect(pill().textContent).toContain("Opus 5.5");
-    await open();
-    expect(strip()!.textContent).toBe(t("chat-modelpill.header_new", { setup: "Claude Code · Opus 5.5" }));
-    expect(panel.props!.state.current).toEqual({ provider: "claude", model: "opus", effort: "high" });
+    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["gone-gw", "glm-5", "max"]);
+    expect(pill().textContent).toContain("GLM 5");
   });
 
   it("the new-conversation page offers Fast only for a model whose catalog advertises it, independently of effort", async () => {
@@ -704,6 +731,21 @@ describe("a model error's Fix it", () => {
 
 
 describe("main-only model defaults", () => {
+  it("refreshes the main and assistant launcher catalogs and the current model list on panel open", async () => {
+    await show(chat());
+    const urls = () => calls.map((call) => call.url);
+    const beforeOpen = calls.length;
+    await open();
+    const refreshed = urls().slice(beforeOpen);
+    const launchers = `/api/v1/machines/${mid()}/launchers`;
+    for (const url of [
+      `${launchers}?purpose=assistant`, `${launchers}?purpose=assistant.main`, `${launchers}/claude/models?purpose=assistant`,
+    ]) {
+      expect(urls().slice(0, beforeOpen).filter((read) => read === url)).toHaveLength(1);
+      expect(refreshed.filter((read) => read === url)).toHaveLength(1);
+    }
+  });
+
   it("shows the main binding and its next-message effort without changing a new side conversation", async () => {
     mainSetup = { provider: "relay", model: "haiku", effort: "low" };
     await show(chat({ effort: "high" }));
@@ -882,4 +924,142 @@ it("never fetches /launchers/execution:... models or quota when a session holds 
   });
   await flush();
   expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+});
+
+describe("the model pill on a cold main conversation", () => {
+  let gate: typeof import("../../lib/first-screen-gate");
+  let ColdPill: typeof AssistantModelPill;
+  const launcherReads = () => calls.filter((c) => /\/machines\/[^/]+\/launchers/.test(c.url)).map((c) => c.url);
+  const catalogReads = () => launcherReads().filter((url) => /\/launchers\?purpose=assistant(?:\.main)?$/.test(url));
+  const catalogURLs = (machine = mid()) => [
+    `/api/v1/machines/${machine}/launchers?purpose=assistant`,
+    `/api/v1/machines/${machine}/launchers?purpose=assistant.main`,
+  ];
+  const release = () => act(async () => gate.openFirstScreenGate());
+  const draw = (session = chat()) => act(async () => root.render(<ColdPill session={session} />));
+
+  beforeEach(async () => {
+    vi.resetModules();
+    await import("../../i18n/test-setup");
+    gate = await import("../../lib/first-screen-gate");
+    const store = await import("../../lib/store");
+    const managers = await import("../../lib/manager-choice");
+    ({ AssistantModelPill: ColdPill } = await import("./ModelPill"));
+    Object.assign(store.getState(), { assistant: getState().assistant, features: getState().features });
+    managers.setRosterDefault(BUILTIN_MANAGER);
+    gate.openFirstScreenGateForRoute({ name: "persona" });
+  });
+
+  afterEach(async () => {
+    act(() => root.render(null));
+    await release();
+  });
+
+  it("waits for the first messages before reading the launchers, default and model list", async () => {
+    await draw();
+    expect(launcherReads()).toEqual([]);
+
+    await release();
+    expect(launcherReads()).toEqual(expect.arrayContaining([
+      expect.stringMatching(/\/launchers\?purpose=assistant$/),
+      expect.stringContaining("/launchers?purpose=assistant.main"),
+      expect.stringContaining("/launchers/claude/models"),
+    ]));
+  });
+
+  it("folds revisions received during startup into one request per catalog", async () => {
+    const session = chat();
+    await draw(session);
+    await draw({ ...session, rev: 7 });
+    await draw({ ...session, rev: 8 });
+    expect(launcherReads()).toEqual([]);
+
+    await release();
+    expect(catalogReads()).toEqual(catalogURLs());
+  });
+
+  it("refreshes the catalogs on gate release when the panel already filled the cache before a revision", async () => {
+    const session = chat();
+    await draw(session);
+    await open();
+    expect(catalogReads().sort()).toEqual(catalogURLs());
+
+    mainSetup = { provider: "relay", model: "haiku", effort: "low" };
+    await draw({ ...session, rev: 7 });
+    expect(catalogReads().sort()).toEqual(catalogURLs());
+    expect(panel.props!.state.current).toEqual(defaultSetup);
+
+    await release();
+    expect(catalogReads().sort()).toEqual([...catalogURLs(), ...catalogURLs()].sort());
+    expect(panel.props!.state.current).toEqual(mainSetup);
+  });
+
+  it.each<[string, boolean]>([
+    ["refreshes the launcher catalog after an in-flight panel read settles", false],
+    ["skips the trailing launcher read after the pill unmounts", true],
+  ])("%s", async (_name, unmount) => {
+    const [launchersURL] = catalogURLs();
+    const launcherCatalogReads = () => calls.filter((c) => c.url === launchersURL);
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const original = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === launchersURL && launcherCatalogReads().length === 0) {
+        calls.push({ method: "GET", url: launchersURL });
+        return pending;
+      }
+      return original(input, init);
+    });
+
+    const session = chat();
+    await draw(session);
+    await open();
+    expect(launcherCatalogReads()).toHaveLength(1);
+    await draw({ ...session, rev: 7 });
+    expect(gate.isMainFirstScreenPending()).toBe(true);
+
+    await release();
+    expect(launcherCatalogReads()).toHaveLength(1);
+    if (unmount) act(() => root.render(null));
+    await act(async () => finish(json({ launchers: [{ name: "claude", source: "builtin" }], default: defaultSetup })));
+
+    expect(launcherCatalogReads()).toHaveLength(unmount ? 1 : 2);
+    if (!unmount) expect(panel.props!.providers.map((p) => p.id)).toContain("relay");
+  });
+
+  it("reads only for the latest execution machine when it changes twice before the gate opens", async () => {
+    const session = chat();
+    await draw(session);
+    await draw({ ...session, rev: 7 });
+    await draw({ ...session, rev: 7, execution_machine_id: "node-2" });
+    await draw({ ...session, rev: 7, execution_machine_id: "node-3" });
+    expect(launcherReads()).toEqual([]);
+
+    await release();
+    expect(catalogReads()).toEqual(catalogURLs("node-3"));
+    expect(launcherReads().filter((url) => url.includes("/launchers/"))).toEqual([
+      "/api/v1/machines/node-3/launchers/claude/models?purpose=assistant",
+    ]);
+  });
+
+  it("reads the launchers immediately when the user opens the panel", async () => {
+    await draw();
+    expect(launcherReads()).toEqual([]);
+
+    await act(() => pill().click());
+    expect(gate.isMainFirstScreenPending()).toBe(true);
+    expect(launcherReads()).toContainEqual(expect.stringMatching(/\/launchers\?purpose=assistant$/));
+    await act(async () => vi.dynamicImportSettled());
+  });
+
+  it("cancels pending reads when the pill unmounts", async () => {
+    const session = chat();
+    await draw(session);
+    await draw({ ...session, rev: 7 });
+    expect(launcherReads()).toEqual([]);
+
+    act(() => root.render(null));
+    await release();
+    expect(launcherReads()).toEqual([]);
+  });
 });

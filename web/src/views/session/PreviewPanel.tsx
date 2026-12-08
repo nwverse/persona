@@ -3,7 +3,7 @@
 // another port), use the page (pointer, wheel, keys, the address bar, back / forward / reload, desktop or phone size),
 // take a screenshot into the message box, or pick an element and comment on it for the agent. Logic in lib/preview.ts.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, enc, errorText } from "../../lib/api";
+import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { readElementBounds, sameBounds, type PaneBounds } from "../../lib/comment-marks";
 import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
@@ -16,6 +16,7 @@ import {
 } from "../../lib/preview";
 import { sessionCan } from "../../lib/format";
 import { hasFinePointer } from "../../lib/viewport";
+import { keepPreview, keptPreview } from "../../lib/panel-memory";
 import { navigate } from "../../lib/router";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
@@ -27,25 +28,15 @@ import { PanelHeader } from "../../ui/PanelHeader";
 import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
 
-const KEEP = "persona.preview.";
 const MAX_DPR = 2;
 
-/** The server last shown for a session, so the panel opens on it again. */
+/** The server last shown for a session, so the panel opens on it again (lib/panel-memory.ts, kept in this browser). */
 function remembered(mid: string, sid: string): { port: number; path: string } | null {
-  try {
-    const v = JSON.parse(sessionStorage.getItem(KEEP + `${mid}/${sid}`) ?? "null");
-    return v && typeof v.port === "number" ? { port: v.port, path: typeof v.path === "string" ? v.path : "/" } : null;
-  } catch {
-    return null;
-  }
+  return keptPreview(mid, sid);
 }
 
 function remember(mid: string, sid: string, port: number, path: string) {
-  try {
-    sessionStorage.setItem(KEEP + `${mid}/${sid}`, JSON.stringify({ port, path }));
-  } catch {
-    // private mode: it opens on the first server next time
-  }
+  keepPreview(mid, sid, { port, path });
 }
 
 type Phase =
@@ -75,23 +66,33 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
   const [manualModes, setManualModes] = useState<Record<string, PreviewMode>>({});
   const options = useMemo(() => previewOptions(servers, ports ?? []), [servers, ports]);
   const menu = useMenu();
+  const closeMenu = useRef(menu.close);
+  closeMenu.current = menu.close;
+  const portsRef = useRef(ports);
+  portsRef.current = ports;
   const scopeGen = useRef(0);
   const loadSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
 
   // `current` says whether the caller still wants the reply: one that comes back after the panel moved on changes nothing.
   const load = useCallback(async (current: () => boolean = () => true) => {
     const seq = ++loadSeq.current;
     const active = () => seq === loadSeq.current && current();
+    loadAbort.current?.abort();
+    const ac = new AbortController();
+    loadAbort.current = ac;
     try {
-      const res = await api<PreviewServers>(`/machines/${enc(mid)}/preview/servers?cwd=${enc(cwd)}`);
+      const res = await api<PreviewServers>(`/machines/${enc(mid)}/preview/servers?cwd=${enc(cwd)}`, { signal: ac.signal });
       if (!active()) return null;
       setServers(res);
       return res;
     } catch (e) {
-      if (!active()) return null;
+      if (!active() || isAbort(e)) return null;
       if (e instanceof ApiError && e.code === "node_outdated") setPhase({ kind: "old" });
       else setPhase({ kind: "failed", error: errorText(e) });
       return null;
+    } finally {
+      if (loadAbort.current === ac) loadAbort.current = null;
     }
   }, [mid, cwd]);
 
@@ -110,22 +111,38 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
     setPhase({ kind: "loading" });
     setConfirm(null);
     setStarting(false);
+    setOther(false);
+    closeMenu.current();
     void load(() => !gone).then((res) => {
       if (gone || !res) return;
-      const opts = previewOptions(res, ports ?? []);
+      const opts = previewOptions(res, portsRef.current ?? []);
+      // a server kept from before that no longer runs gives way to the first one that does (#25359); one a link asks
+      // for is tried even when the list does not have it
       const want = port ? { port, path: path ?? "/" } : remembered(mid, sid);
-      const pick = want ? opts.find((o) => o.port === want.port) : opts.find((o) => o.listening);
-      if (want && (pick?.listening ?? true)) show({ port: want.port, path: want.path, name: pick?.name ?? `:${want.port}` });
-      else if (pick?.listening) show({ port: pick.port, path: pick.path, name: pick.name });
+      const pick = want ? opts.find((o) => o.port === want.port) : undefined;
+      const first = opts.find((o) => o.listening);
+      if (want && (pick?.listening ?? Boolean(port))) show({ port: want.port, path: want.path, name: pick?.name ?? `:${want.port}` });
+      else if (first && !(port && pick)) show({ port: first.port, path: first.path, name: first.name });
       else setPhase({ kind: "choose" });
     });
     return () => {
       gone = true;
       scopeGen.current++;
       loadSeq.current++;
+      loadAbort.current?.abort();
+      loadAbort.current = null;
     };
     // the session's ports change as it runs: only the first look picks
   }, [load, mid, sid, port, path, show]);
+
+  // If session.ports already reports the started server's port, open it immediately instead of waiting for the next poll.
+  useEffect(() => {
+    if (phase.kind !== "starting") return;
+    const o = phase.option;
+    if ((ports ?? []).some((p) => p.port === o.port)) {
+      show({ port: o.port, path: o.path, name: o.name });
+    }
+  }, [phase, ports, show]);
 
   // waiting for a started server: its port, every 1.5 s, for 90 s. One read at a time and none while the tab is hidden;
   // a reply that comes back after Cancel (or any other phase) is dropped, so it can't open the page or fail the panel.
@@ -141,7 +158,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       reading = false;
       // no reply: load already moved the panel to failed or old
       if (stopped || !res) return;
-      const now = previewOptions(res, ports ?? []).find((x) => x.port === o.port);
+      const now = previewOptions(res, portsRef.current ?? []).find((x) => x.port === o.port);
       if (now?.listening) show({ port: o.port, path: o.path, name: o.name });
       else if (Date.now() - phase.since > 90_000) {
         toast(t("preview.start_slow", { name: o.name, port: o.port }), "error");
@@ -151,8 +168,9 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
     return () => {
       stopped = true;
       clearInterval(timer);
+      if (reading) loadAbort.current?.abort();
     };
-  }, [phase, load, ports, show]);
+  }, [phase, load, show]);
 
   const start = async (o: PreviewOption) => {
     if (!startable || !session) return;
@@ -284,6 +302,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
               icon="retry"
               onClick={() => {
                 const gen = scopeGen.current;
+                setPhase({ kind: "loading" });
                 void load(() => scopeGen.current === gen).then((r) => r && scopeGen.current === gen && setPhase({ kind: "choose" }));
               }}
             >
@@ -524,7 +543,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [page, setPage] = useState({ url: "", title: "", loading: true, back: false, forward: false });
   const [address, setAddress] = useState(path);
   const [editing, setEditing] = useState(false);
-  const [phone, setPhone] = useState(false);
+  const [phone, setPhone] = useState(() => keptPreview(mid, sid)?.phone === true);
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<PickedElement | null>(null);
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
@@ -647,16 +666,18 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       return;
     }
     let gone = false;
+    const ac = new AbortController();
     setGrant(null);
     setIframeSrc(null);
     setIframeLoaded(false);
     const openDirect = async () => {
-      await api(`/machines/${enc(mid)}/ports/${port}/open`, { method: "POST" }).catch(() => undefined);
+      await api(`/machines/${enc(mid)}/ports/${port}/open`, { method: "POST", signal: ac.signal }).catch(() => undefined);
       if (gone) return;
       try {
         const raw = await api<unknown>(`/machines/${enc(mid)}/preview/grant`, {
           method: "POST",
           json: { port, path: at.current || "/" },
+          signal: ac.signal,
         });
         if (gone) return;
         const parsed = parsePreviewGrant(raw);
@@ -668,14 +689,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         setIframeSrc(parsed.url);
         setIframeKey((k) => k + 1);
         setLoadGen((n) => n + 1);
-      } catch {
-        if (gone) return;
+      } catch (e) {
+        if (gone || isAbort(e)) return;
         triggerFallback();
       }
     };
     void openDirect();
     return () => {
       gone = true;
+      ac.abort();
     };
   }, [direct, mid, port, grantSeq, triggerFallback]);
 
@@ -1253,7 +1275,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           />
         </form>
         {(direct ? !iframeLoaded : page.loading && conn.kind === "open") && <Spinner />}
-        <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone((p) => !p); }} />
+        <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone(!phone); keepPreview(mid, sid, { port, phone: !phone }); }} />
         <IconButton icon="target" label={t("preview.pick")} active={!direct && picking} onClick={() => togglePick(!picking)} disabled={!direct && (conn.kind !== "open" || (temporaryAction !== null && !picking))} />
         <IconButton icon="image" label={t("preview.screenshot")} onClick={shotMenu.open} disabled={temporaryAction !== null || (!direct && conn.kind !== "open")} />
         {shotMenu.anchor && (

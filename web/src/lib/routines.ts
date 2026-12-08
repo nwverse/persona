@@ -4,6 +4,7 @@
 // Pure functions of their arguments (`now` passed in), so they are tested without a DOM.
 import { formatDate, t } from "../i18n";
 import { agentName } from "./agent-kind";
+import { shortPath } from "./format";
 import { launcherTitle, type Named } from "./provider-names";
 import { splitSkillDraft } from "./skill-mentions";
 
@@ -17,6 +18,7 @@ export type InboxMode = "" | "worthy" | "every";
 
 /** The hub feature that says it takes Task.inbox; without it the editor leaves the setting out. */
 export const TASK_INBOX_FEATURE = "task_inbox";
+export const INBOX_SOURCE_LABELS_FEATURE = "inbox_source_labels";
 
 /** The hub feature that says it takes Task.push; without it the editor leaves the setting out. */
 export const TASK_PUSH_FEATURE = "task_push";
@@ -94,6 +96,8 @@ export interface Task {
   push?: Push;
   /** "When done, put it in the Inbox" (hubs with the task_inbox feature); independent of push (docs/assistant/assistant.md "Put it in the Inbox when done"). */
   inbox?: InboxMode;
+  inbox_source?: string;
+  inbox_folder?: string;
   /** Optional end time (RFC 3339). After it, a daily or interval task turns itself off. Ignored for once; omitted when unset. */
   until?: string;
   created_by?: string;
@@ -118,6 +122,10 @@ export interface Task {
    *  ("machine|folder|read" or "…|edit", as Settings › Assistant's remembered rules). Only the owner adds to it, by
    *  ticking it on one of its runs' cards; the editor shows it and removes kinds (DELETE …/start-grant), never saves it. */
   start_grant?: StartGrant | null;
+  /** The domain space (track slug) the task runs in (#13529): "" is the assistant's own space, "health" the health
+   *  space, any other slug a track with a directory. Sent on POST/PUT as `space`; `topic_policy` (`new`/`continue`) is
+   *  the write-only name for `fresh_each_run`. */
+  space?: string;
 }
 
 export interface StartGrant {
@@ -376,6 +384,18 @@ export function taskExecutionSummary(ex: Pick<TaskExecution, "launcher" | "agent
   return [title || fallback, named ? "" : agent, ex.model || fallback, ex.effort || fallback].filter(Boolean).join(" · ");
 }
 
+/** What a run ran with, for its Details fold (DESIGN_SYSTEM 3.10.1, the original as the second layer): `plain` in
+ *  words — the launcher or engine by its display name with the model (or the provider's default) and effort, the
+ *  computer by its name with the folder shortened, the permission mode by its name when not the default — and `raw`,
+ *  the values as recorded (machine id, full path, mode id) for its Original fold. */
+export function runExecutionLines(ex: TaskExecution, names: readonly TaskLauncherName[] | undefined, machineName: string): { plain: string[]; raw: string } {
+  const runs = taskExecutionSummary({ launcher: ex.launcher, agent: ex.agent, model: ex.model || t("settings-modelconfiguration.provider_default"), effort: effortLabel(ex.effort) }, names, "");
+  const where = [machineName, shortPath(ex.cwd)].filter(Boolean).join(" · ");
+  const plain = [runs, where, modeLabel(ex.permission_mode)].filter(Boolean);
+  const raw = [ex.agent, ex.launcher, ex.model, ex.effort, ex.machine_id, ex.cwd, ex.permission_mode].filter(Boolean).join(" · ");
+  return { plain, raw };
+}
+
 /** The effective execution context, or a legacy task's explicit settings; `danger` for "Allow all".
  *  The launcher by its display name from `names` (#5029). */
 export function runsWith(task: Pick<Task, "launcher" | "model" | "permission_mode" | "effort" | "execution">, names?: readonly TaskLauncherName[]): { text: string; danger: boolean } | null {
@@ -451,6 +471,8 @@ export function sameTask(a: Task, b: Task): boolean {
   if ((a.permission_mode ?? "") !== (b.permission_mode ?? "")) return false;
   if ((a.push ?? "") !== (b.push ?? "")) return false;
   if ((a.inbox ?? "") !== (b.inbox ?? "")) return false;
+  if ((a.inbox_source ?? "").trim() !== (b.inbox_source ?? "").trim() ||
+      (a.inbox_folder ?? "").trim() !== (b.inbox_folder ?? "").trim()) return false;
   if (a.repeat !== "once" && (
     !sameInstant(a.until, b.until) ||
     Boolean(a.fresh_each_run) !== Boolean(b.fresh_each_run) ||
@@ -528,6 +550,10 @@ export function taskBody(d: Task, saved?: Task | null): Record<string, unknown> 
   if (until !== undefined) body.until = until;
   // Only when changed: an older hub never receives the optional setting.
   if ((d.inbox ?? "") !== (saved?.inbox ?? "")) body.inbox = d.inbox ?? "";
+  for (const key of ["inbox_source", "inbox_folder"] as const) {
+    const value = (d[key] ?? "").trim();
+    if (value !== (saved?.[key] ?? "").trim()) body[key] = value;
+  }
   if (d.repeat !== "once") {
     if ((d.state_note?.text ?? "") !== (saved?.state_note?.text ?? "")) {
       body.state_text = d.state_note?.text ?? "";

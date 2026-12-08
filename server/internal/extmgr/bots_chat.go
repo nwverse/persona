@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -112,8 +113,141 @@ func (h *Manager) botEventFrom(ctx context.Context, payload []byte, api botport.
 		if json.Unmarshal(env.Event, &ev) == nil {
 			go h.botWelcome(ev.OperatorID.OpenID, ev.ChatID)
 		}
+	case botcard.EventMeetingInvited:
+		h.botMeetingInvited(api, env.Header.AppID, env.Header.EventID, payload)
+	case botcard.EventMeetingEnded:
+		h.botMeetingEnded(api, env.Header.AppID, env.Header.EventID, payload)
 	}
 	return nil, nil
+}
+
+// botMeetingInvited gates, deduplicates, authenticates, and hands off a vc.bot.meeting_invited_v1 event
+// without blocking the long-connection event handler.
+func (h *Manager) botMeetingInvited(api botport.Client, appID, headerEventID string, payload []byte) {
+	b := &h.bots
+	b.mu.Lock()
+	if !b.acceptBotEventLocked(api, appID) {
+		b.mu.Unlock()
+		return
+	}
+	if !b.set.Features.Meetings {
+		logOnce := !b.meetingOffLogged
+		b.meetingOffLogged = true
+		b.mu.Unlock()
+		if logOnce {
+			h.logf("bots: meeting invite ignored because features.meetings is off")
+		}
+		return
+	}
+	eventID := strings.TrimSpace(headerEventID)
+	if eventID != "" && !b.claimBotEventLocked(eventID) {
+		b.mu.Unlock()
+		return
+	}
+	owner := b.set.Owner
+	if owner == nil {
+		b.mu.Unlock()
+		return
+	}
+	ownerOpenID, ownerChatID := owner.OpenID, owner.ChatID
+	runCtx := h.meetingRunContextLocked()
+	b.mu.Unlock()
+
+	inv, ok := larkmeetingwire.DecodeInvite(payload)
+	if !ok {
+		h.logf("bots: ignoring undecodable meeting invite (shape=%s)", larkmeetingwire.PayloadShape(payload))
+		return
+	}
+	if inv.EventID == "" && eventID != "" {
+		inv.EventID = larkmeetingwire.EventID(eventID)
+	} else if eventID == "" && inv.EventID != "" {
+		b.mu.Lock()
+		claimed := b.claimBotEventLocked(string(inv.EventID))
+		b.mu.Unlock()
+		if !claimed {
+			return
+		}
+	}
+
+	if string(inv.InviterOpenID) != ownerOpenID {
+		go h.notifyMeetingInviteDeclined(runCtx, api, ownerChatID, inv)
+		return
+	}
+	svc := h.larkMeeting()
+	go svc.OnInvite(runCtx, inv)
+}
+
+// botMeetingEnded gates, deduplicates, and hands off a vc.bot.meeting_ended_v1 event asynchronously.
+func (h *Manager) botMeetingEnded(api botport.Client, appID, headerEventID string, payload []byte) {
+	b := &h.bots
+	b.mu.Lock()
+	if !b.acceptBotEventLocked(api, appID) || !b.set.Features.Meetings || b.set.Owner == nil {
+		b.mu.Unlock()
+		return
+	}
+	eventID := strings.TrimSpace(headerEventID)
+	if eventID != "" && !b.claimBotEventLocked(eventID) {
+		b.mu.Unlock()
+		return
+	}
+	runCtx := h.meetingRunContextLocked()
+	b.mu.Unlock()
+
+	ended, ok := larkmeetingwire.DecodeEnded(payload)
+	if !ok {
+		h.logf("bots: ignoring undecodable meeting ended event (shape=%s)", larkmeetingwire.PayloadShape(payload))
+		return
+	}
+	if ended.EventID == "" && eventID != "" {
+		ended.EventID = larkmeetingwire.EventID(eventID)
+	} else if eventID == "" && ended.EventID != "" {
+		b.mu.Lock()
+		claimed := b.claimBotEventLocked(string(ended.EventID))
+		b.mu.Unlock()
+		if !claimed {
+			return
+		}
+	}
+	svc := h.larkMeeting()
+	go svc.OnEnded(runCtx, ended)
+}
+
+func (h *Manager) notifyMeetingInviteDeclined(ctx context.Context, api botport.Client, ownerChatID string, inv larkmeetingwire.Invite) {
+	if api == nil || ownerChatID == "" {
+		return
+	}
+	lang := h.userLang()
+	who := h.resolveMeetingInviterName(ctx, api, inv, lang)
+	var note string
+	if topic := strings.TrimSpace(inv.Topic); topic != "" {
+		note = i18n.T(lang, "hub-bots_chat.meeting_invite_declined_topic", i18n.Args{"who": who, "topic": topic})
+	} else {
+		note = i18n.T(lang, "hub-bots_chat.meeting_invite_declined", i18n.Args{"who": who})
+	}
+	h.botSendNote(api, ownerChatID, note)
+	detail := map[string]any{}
+	if inv.MeetingID != "" {
+		detail["meeting_id"] = string(inv.MeetingID)
+	}
+	if inv.InviterOpenID != "" {
+		detail["inviter_open_id"] = string(inv.InviterOpenID)
+	}
+	h.auditBot(ctx, botRecord{action: auditBotMeetingInviteDeclined, detail: detail})
+}
+
+func (h *Manager) resolveMeetingInviterName(ctx context.Context, api botport.Client, inv larkmeetingwire.Invite, lang i18n.Lang) string {
+	if name := strings.TrimSpace(inv.InviterName); name != "" {
+		return name
+	}
+	if openID := string(inv.InviterOpenID); openID != "" {
+		nameCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		name, err := api.UserName(nameCtx, openID)
+		cancel()
+		if err == nil && strings.TrimSpace(name) != "" {
+			return strings.TrimSpace(name)
+		}
+	}
+	return i18n.T(lang, "hub-bots_chat.meeting_someone")
 }
 
 // botRecalled cancels a queued owner message locally, or tells the assistant
@@ -179,6 +313,22 @@ func (b *botHub) claimBotMessageLocked(ev botcard.MessageEvent) (*botQueuedMessa
 	}
 	b.rememberBotMessageLocked(id)
 	return b.queueMessageLocked(ev), true
+}
+
+// claimBotEventLocked deduplicates schema-2.0 event ids (for example, meeting invite and ended events)
+// in a bounded memory ring. Empty event ids are not rejected.
+func (b *botHub) claimBotEventLocked(eventID string) bool {
+	if eventID == "" {
+		return true
+	}
+	if slices.Contains(b.seenEvents, eventID) {
+		return false
+	}
+	b.seenEvents = append(b.seenEvents, eventID)
+	if len(b.seenEvents) > botSeenKeep {
+		b.seenEvents = b.seenEvents[len(b.seenEvents)-botSeenKeep:]
+	}
+	return true
 }
 
 // Refreshing a completed pending id gives immediate redelivery the same bounded
@@ -405,8 +555,17 @@ func (h *Manager) handToAssistant(api botport.Client, ev botcard.MessageEvent, r
 	h.botNoteIn(ctx, api, msg.ChatID, msg.MessageID, text, inThread)
 }
 
+var (
+	// feishuCardCallbackBudget is the total callback budget for Feishu's 3 s card.action.trigger hard limit,
+	// shared across cardChat lookup and the assistant RPC so they can never add up past 3 s.
+	feishuCardCallbackBudget = 2500 * time.Millisecond
+	// feishuCardCallPer is the per-attempt RPC timeout inside feishuCardCallbackBudget.
+	feishuCardCallPer = 2 * time.Second
+)
+
 // botCardAction answers a press on one of the bot's cards: only the owner's count, and the assistant answers them.
 func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appID string, a *botcard.CardAction, raw json.RawMessage) any {
+	callbackDeadline := time.Now().Add(feishuCardCallbackBudget)
 	api, set := h.botAPI()
 	if api == nil || api != source || set.Owner == nil || a.Operator.OpenID == "" || a.Operator.OpenID != set.Owner.OpenID {
 		return toast("error", i18n.T(h.userLang(), "hub-bots_chat.owner_only_action"))
@@ -417,7 +576,9 @@ func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appI
 	// told is refused rather than let through.
 	chat := a.Context.ChatID
 	if chat == "" {
-		chat = h.cardChat(ctx, api, a.Context.MessageID)
+		chatCtx, cancel := context.WithDeadline(ctx, callbackDeadline)
+		chat = h.cardChat(chatCtx, api, a.Context.MessageID)
+		cancel()
 	}
 	if !botChatAllowed(set, chat) {
 		key := "hub-bots_chat.chat_not_enabled"
@@ -426,27 +587,33 @@ func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appI
 		}
 		return toast("error", i18n.T(h.userLang(), key))
 	}
+	if err := ctx.Err(); err != nil {
+		return toast("error", clip(oneLine(err.Error()), 80))
+	}
 	// The owner pressed it (checked here): the assistant answers the card with this, once (interactions.resolve).
 	action := ""
 	if a.Str("a") == "ix" && a.Str("id") != "" {
 		action = h.issueOwnerAction(channel.Feishu, a.Str("id"))
 	}
 	var out json.RawMessage
-	// Feishu waits 3 s: a moment for an assistant that is reconnecting, then the call itself.
+	// Feishu waits 3 s: share one callbackDeadline across cardChat and the assistant call.
 	press := assistantwire.FeishuAction{Event: raw, Action: action,
 		VerifiedOwnerButton: a.Str("a") == "accept" && appID != "" && appID == api.AppID() &&
 			ctx.Err() == nil && botcard.FromOfficialConnection(ctx)}
-	err := h.callAssistantWaiting(assistantwire.MethodFeishuAction, press, &out,
-		time.Now().Add(2500*time.Millisecond), 2*time.Second)
+	err := h.callAssistantWaitingCtx(ctx, assistantwire.MethodFeishuAction, press, &out, callbackDeadline, feishuCardCallPer)
 	switch {
 	case errors.Is(err, errAssistantOffline):
 		return toast("error", errAssistantOffline.Error())
+	case errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten):
+		return toast("info", i18n.T(h.userLang(), "assistant-feishu_cards.working_on_it"))
 	case err != nil:
 		return toast("error", clip(oneLine(err.Error()), 80))
 	case len(out) == 0 || string(out) == "null":
 		return nil
 	}
-	return h.decorateFeishuDMCardResponse(ctx, set, chat, out)
+	decorateCtx, cancel := context.WithDeadline(ctx, callbackDeadline)
+	defer cancel()
+	return h.decorateFeishuDMCardResponse(decorateCtx, set, chat, out)
 }
 
 // cardChat is the chat of the message a card press names when the callback does not say: what the hub remembers of the

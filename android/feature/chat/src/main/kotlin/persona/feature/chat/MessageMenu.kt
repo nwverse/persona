@@ -13,6 +13,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -58,6 +59,8 @@ internal data class MessageTarget(
     val starItem: persona.core.contracts.Item? = null,
     val hasImages: Boolean = false,
     val imageOnly: Boolean = false,
+    val canonicalId: String = id,
+    val selectionRowKey: String? = null,
 )
 
 /** Which message the long-press menu is open for (iOS `MessageMenu`); the page shows the menu, rows open it. */
@@ -143,34 +146,48 @@ internal class MessageMenuState {
  */
 @Composable
 internal fun Modifier.messageMenu(target: MessageTarget?): Modifier {
-    val menu = LocalChatRowActions.current?.menu
-    if (menu == null || target == null || (target.text.isBlank() && !target.imageOnly) || rememberSelecting(menu, target.id)) return this
+    if (target == null || (target.text.isBlank() && !target.imageOnly)) return this
+    val latest by rememberUpdatedState(target)
+    return messageMenu(target.id, target.pending == null) { latest }
+}
+
+/** Resolve the full target when a virtual block's action runs so a new tail need not recompose every settled block. */
+@Composable
+internal fun Modifier.messageMenu(id: String, canQuote: Boolean, target: () -> MessageTarget?): Modifier {
+    val menu = LocalChatRowActions.current?.menu ?: return this
+    if (rememberSelecting(menu, id)) return this
     val haptics = LocalHapticFeedback.current
     val largeWindow = LocalLargeWindowInput.current
     val linkMenu = LocalChatLinkMenu.current
-    val open = remember(menu, target, linkMenu) {
+    val latest by rememberUpdatedState(target)
+    val open = remember(menu, id, linkMenu, haptics) {
         {
             if (linkMenu?.isPressingLink != true && linkMenu?.target == null) {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                menu.open(target)
+                latest()?.let {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    menu.open(it)
+                }
             }
         }
     }
-    val openSecondary = remember(menu, target, largeWindow, linkMenu) {
+    val openSecondary = remember(menu, id, largeWindow, linkMenu, haptics) {
         { anchor: Offset ->
             if (linkMenu?.isPressingLink != true && linkMenu?.target == null) {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                if (largeWindow) menu.openAt(target, anchor) else menu.open(target)
+                latest()?.let {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (largeWindow) menu.openAt(it, anchor) else menu.open(it)
+                }
             }
         }
     }
     val quote = menu.quote
     val label = stringResource(R.string.chat_menu_quote)
-    return this.stableAlpha(if (menu.target?.id == target.id) 0.6f else 1f)
+    return this.stableAlpha(if (menu.target?.id == id) 0.6f else 1f)
         .onSecondaryClickAt(openSecondary)
         .onLongPress(open, stringResource(R.string.chat_chrome_more), open)
-        // Drag it left to quote it (iOS #1058); accessibility services get "Quote" as an action of the message.
-        .then(if (quote != null && target.pending == null) Modifier.swipeToReply(label) { menu.close(); quote(target) } else Modifier)
+        .then(if (quote != null && canQuote) Modifier.swipeToReply(label) {
+            latest()?.let { menu.close(); quote(it) }
+        } else Modifier)
 }
 
 /**
@@ -206,7 +223,9 @@ internal fun MessageMenuSheet(
     rewind: RewindMenu? = null,
     /** "Delete" / "Cancel send" on a message only on this phone ([MessageTarget.pending]). */
     onDelete: ((MessageTarget) -> Unit)? = null,
-    /** Who answers here and where: on Glass "Share" opens the message's picture (iOS `MessageShareSheet`); without, it shares the text. */
+    /** "Edit" on an unsent message only on this phone ([MessageTarget.pending]): pulls it out of the outbox into the composer. */
+    onEditPending: ((MessageTarget) -> Unit)? = null,
+    /** Who answers here and where: "Share" opens the message's picture across every style (iOS `MessageShareSheet`); without, it shares the text. */
     share: ShareCardSource? = null,
     /** Star state for the currently opened message: null = unavailable, false = offer Star, true = offer Unstar. */
     star: Boolean? = null,
@@ -220,7 +239,7 @@ internal fun MessageMenuSheet(
     viewingHistory: Boolean = false,
 ) {
     var sharing by remember { mutableStateOf<MessagePicture?>(null) }
-    val pictures = share?.takeIf { PersonaTheme.style == AppStyle.Glass }
+    val pictures = share
     var rewinding by remember { mutableStateOf<MessageTarget?>(null) }
     var confirmCode by remember { mutableStateOf<MessageTarget?>(null) }
     val context = LocalContext.current
@@ -233,6 +252,7 @@ internal fun MessageMenuSheet(
         rewind = rewind != null,
         rewindBlock = rewind?.block,
         delete = onDelete != null,
+        editPending = onEditPending != null,
         dontSend = PersonaTheme.style == AppStyle.Glass,
         star = if (onStar != null) star else null,
         eligibility = eligibility,
@@ -240,7 +260,7 @@ internal fun MessageMenuSheet(
     )
     // The modules' message actions (#13847), last, while a message's menu is open.
     val moduleActions = if (target == null || target.text.isBlank()) emptyList() else persona.core.moduleapi.LocalModuleActions.current.actions(
-        persona.core.moduleapi.MenuSlot.MessageActions, persona.core.moduleapi.ModuleActionTarget(messageId = target.id, text = target.text))
+        persona.core.moduleapi.MenuSlot.MessageActions, persona.core.moduleapi.ModuleActionTarget(messageId = target.canonicalId, text = target.text))
     val resolvedActions = if (target != null) {
         messageMenuActions(target, writes, onForward != null, resources, extras) { action ->
             when (action) {
@@ -255,9 +275,10 @@ internal fun MessageMenuSheet(
                 MessageAction.Unstar -> onStar?.invoke(target, true)
                 MessageAction.Forward -> onForward?.invoke(target)
                 MessageAction.Context -> onContext(target.text)
-                MessageAction.Edit -> onEditTarget?.invoke(target) ?: onEdit(target.editText)
+                MessageAction.Edit -> if (target.pending != null && onEditPending != null) onEditPending(target)
+                    else onEditTarget?.invoke(target) ?: onEdit(target.editText)
                 MessageAction.EditAsNew -> onEdit(target.editText)
-                MessageAction.Fork -> onFork?.invoke(target.id)
+                MessageAction.Fork -> onFork?.invoke(target.canonicalId)
                 MessageAction.Rewind -> rewinding = target
                 MessageAction.Delete -> onDelete?.invoke(target)
             }
@@ -320,6 +341,8 @@ internal data class MessageExtras(
     val rewind: Boolean = false,
     val rewindBlock: String? = null,
     val delete: Boolean = false,
+    /** Editing a message still in the local outbox pulls it back into the composer instead of duplicating it. */
+    val editPending: Boolean = false,
     /** Deleting one still waiting reads "Don't send", the word of its mark's menu on Glass ([OutboxBubble], iOS); else "Cancel send". */
     val dontSend: Boolean = false,
     /** Starred messages state: null = unavailable, false = offer Star, true = offer Unstar. */
@@ -335,6 +358,7 @@ internal fun messageActions(target: MessageTarget, writes: Boolean, forward: Boo
     extras: MessageExtras = MessageExtras()): List<MessageAction> = buildList {
     target.pending?.let { state ->
         addAll(listOf(MessageAction.Copy, MessageAction.Select, MessageAction.Share))
+        if (writes && extras.editPending && state.allows(DeliveryAction.Edit, canSend = writes)) add(MessageAction.Edit)
         if (writes && extras.delete && (state.allows(DeliveryAction.Cancel) || state.allows(DeliveryAction.Delete))) add(MessageAction.Delete)
         return@buildList
     }
@@ -359,14 +383,14 @@ internal fun messageActions(target: MessageTarget, writes: Boolean, forward: Boo
                     EditActionLabel.None -> Unit
                 }
             }
-            if (extras.fork && !target.user && Rewind.forkable(target.id)) add(MessageAction.Fork)
+            if (extras.fork && !target.user && Rewind.forkable(target.canonicalId)) add(MessageAction.Fork)
             if (extras.rewind && target.user && (eligibility.canRewind || (eligibility.isTransientBlock && !target.imageOnly))) {
                 add(MessageAction.Rewind)
             }
         } else {
             if (writes && target.user && target.text.isNotBlank()) add(MessageAction.Edit)
             // "Branch to new chat" on a reply that is a transcript line of its own; "Rewind to here" on your messages.
-            if (extras.fork && !target.user && Rewind.forkable(target.id)) add(MessageAction.Fork)
+            if (extras.fork && !target.user && Rewind.forkable(target.canonicalId)) add(MessageAction.Fork)
             if (extras.rewind && writes && target.user) add(MessageAction.Rewind)
         }
     }
@@ -375,7 +399,7 @@ internal fun messageActions(target: MessageTarget, writes: Boolean, forward: Boo
 internal fun messageMenuActions(target: MessageTarget, writes: Boolean, forward: Boolean, resources: Resources,
     extras: MessageExtras, run: (MessageAction) -> Unit): List<JAction> {
     val eligibility = extras.eligibility
-    val editBlockText = eligibility?.takeIf { it.isEditDisabled }?.blockReason?.let { editBlockLabel(it, resources) }
+    val editBlockText = if (target.pending != null) null else eligibility?.takeIf { it.isEditDisabled }?.blockReason?.let { editBlockLabel(it, resources) }
     val rewindBlockText = if (eligibility != null) {
         eligibility.takeIf { !it.canRewind }?.blockReason?.let { editBlockLabel(it, resources) }
     } else extras.rewindBlock

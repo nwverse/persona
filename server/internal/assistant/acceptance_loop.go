@@ -7,16 +7,19 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// acceptMorningHour is when, in the user's zone, the cards not accepted the day before are posted again, when the
-// morning briefing (the "Morning briefing" routine) is off or gone; while it is on, its own time.
+// acceptMorningHour is the fallback hour when the morning briefing routine is off or absent.
 const acceptMorningHour = 9
 
-// acceptLoop posts the cards that did not go out when their ask was made (retryAcceptance), and again, each morning, the
-// cards not accepted by then (once a day each); every minute it handles the decisions past their deadline.
+// acceptLoop retries acceptance cards and handles due decisions and held-task deploys.
 func (s *Service) acceptLoop(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Minute)
 	defer tick.Stop()
@@ -26,12 +29,16 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	deploys := time.NewTicker(time.Minute)
 	defer deploys.Stop()
 	s.verifySupervisedAsks(ctx) // the asks its supervisor passed while this hub was older (#3240)
+	s.replayPendingDecisionAnswers(ctx, 2*decisionSweepEvery)
+	go lifecycle.RunRootLoop(ctx, s.store(), func(ctx context.Context) bool { return s.hello(ctx).Assistant.Standby }, s.askTodoDecided, s.logf,
+		lifecycle.WithReconciler(s.reconciler().Reconcile))
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-due.C:
 			s.goSweepDecisionDeadlines(time.Now())
+			s.replayPendingDecisionAnswers(ctx, 2*decisionSweepEvery) // and tells the hub how the last ones went (#25289)
 		case <-deploys.C:
 			s.sweepDeploys(time.Now()) // held tasks whose deploy landed (deploy_check.go)
 		case <-tick.C:
@@ -44,12 +51,81 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	}
 }
 
-// retryAcceptance posts the card of each ask still waiting for one (acceptCardDue, one its supervisor passed included,
-// #9253), under the round's key, so a try that landed unseen is not posted twice. The round guards are a reminder's: an
-// ask whose todo is gone or ended without the hub's auto-judge, that is from before its latest reopen, or whose
-// supervisor's pass no longer stands, is dropped, never posted. With the bot off or its reports off no card is due, and
-// past acceptPostWindow none is tried: either way the ask stays card-less (NoCard), still listed while it waits for the
-// owner. A status that cannot be read, or a send that fails, waits for the next tick.
+func (s *Service) reconciler() *reconcile.Reconciler {
+	return reconcile.NewRoot(s.store(), s.reconcileSnapshot, func(ctx context.Context, id, reason string, work time.Time, guard db.TodoProtectionGuard) (bool, error) {
+		return s.autoDoneTodoWithGuard(ctx, id, reason, work, guard)
+	})
+}
+
+// reconcileSnapshot only copies existing state. Merge/dedup and every close/protection decision live in reconcile.
+func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconcile.Snapshot, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return reconcile.Snapshot{}, err
+	}
+	t, ok := s.todoNow(row.ID)
+	if !ok {
+		return reconcile.Snapshot{}, db.ErrTodoNotFound
+	}
+	out := reconcile.Snapshot{LifecycleProtected: row.LifecycleProtected}
+	if v := t.Supervision; v != nil {
+		out.ReviewState = assistantwire.ReconcileReviewState(v.State)
+		out.UnverifiedCriteria = len(v.Criteria) != len(v.DoneWhen) || slices.ContainsFunc(v.Criteria, func(c db.TodoCriterion) bool {
+			return c.State != "met" || slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
+		})
+	}
+	ask, readable, ok := s.askCopyReadable(row.ID)
+	if !readable {
+		return reconcile.Snapshot{}, errAcceptStore
+	}
+	out.WhyOwner = ask.WhyOwner
+	out.PendingAccept = ok && ask.AcceptedAt.IsZero()
+	out.OutsidePending = ok && ask.OutsideID != "" && ask.AcceptedAt.IsZero() && ask.WithdrawnAt.IsZero()
+	s.todos.mu.RLock()
+	for id := range s.todos.childrenByTodo[row.ID] {
+		if child := s.todos.todos[id]; child != nil && child.DoneAt == nil {
+			out.OpenChildren = true
+			break
+		}
+	}
+	s.todos.mu.RUnlock()
+	statuses := slices.Clone(t.OtherPRs)
+	if t.PRStatus != nil {
+		statuses = append(statuses, *t.PRStatus)
+	}
+	for _, status := range statuses {
+		out.PR = append(out.PR, reconcile.PRFact{URL: status.URL, State: assistantwire.ReconcilePRState(status.State), Merged: status.State == "merged", ObservedAt: status.CheckedAt})
+	}
+	for _, ref := range append(slices.Clone(t.PRs), t.PRURL) {
+		fact := reconcile.PRFact{URL: ref}
+		if cached, found := s.blockerReconcile.prs.lookup(normalizeTodoBlockerPRRef(ref), time.Now()); found {
+			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State), cached.merged(), cached.CheckedAt
+		}
+		out.PR = append(out.PR, fact)
+	}
+	return out, nil
+}
+
+// ReconcileExternalAttestation is the generic internal adapter seam; the server reads the policy, not the caller.
+func (s *Service) ReconcileExternalAttestation(ctx context.Context, in reconcile.ExternalAttestation) (*reconcile.Proposal, error) {
+	mode, auto, err := lifecycle.ReadReconcilePolicy(ctx, s.store())
+	if err != nil {
+		return nil, err
+	}
+	return s.reconciler().ExternalAttestation(ctx, mode, auto, in)
+}
+
+func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string, code int) {
+	mode, _, err := lifecycle.ReadReconcilePolicy(ctx, s.store())
+	if err == nil {
+		err = s.reconciler().RecipientInvalid(ctx, todoID, mode, code)
+	}
+	if err != nil {
+		s.logf("todo %s: recipient_invalid report: %v", todoID, err)
+	}
+}
+
+// retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended,
+// offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
 func (s *Service) retryAcceptance(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -123,6 +199,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 		}
 		cp := copyAcceptAsk(a)
 		b.mu.Unlock()
+		s.prepareDecisionTodoImages(t, &cp)
 		visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 		if err != nil {
@@ -254,16 +331,16 @@ func (s *Service) remindAcceptance(now time.Time) {
 // briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the
 // reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
 func (s *Service) briefingClock(ctx context.Context) (int, int) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return acceptMorningHour, 0
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
-		if t.ID != "morning" || !t.Enabled || t.Repeat != repeatDaily {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
+		if t.ID != "morning" || !t.Enabled || t.Repeat != schedule.RepeatDaily {
 			continue
 		}
-		if m := hhmm.FindStringSubmatch(t.Time); m != nil {
+		if m := schedule.Hhmm.FindStringSubmatch(t.Time); m != nil {
 			hh, _ := strconv.Atoi(m[1])
 			mm, _ := strconv.Atoi(m[2])
 			return hh, mm

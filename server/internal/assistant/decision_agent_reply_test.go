@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -10,18 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	presenceTimes(t, 0, 0)
-	ownerTurnTimes(t, 0, 0)
-	s, f, todo := newSupervisedService(t)
-	waitsForReview(t, s, f, todo.ID, "The agent needs a choice between two rollout options.")
-	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
-		t.Fatal(err)
-	}
-	return s, f, todo
-}
 
 func TestUserSpokePausesPendingAgentDecision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
@@ -70,6 +60,36 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 	waitFor(t, "the decision reply signal", func() bool { return signalled(s, f, todo.ID, sigDecisionReply, "task_decided") })
 	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser || askOf(s, todo.ID).Chosen != "" {
 		t.Fatal("hook guessed an option or ended the pending decision")
+	}
+}
+
+// A prompt reaches the transcript after its hook; a long relayed or scripted one reaches the hook as a paste, its source
+// block unseen there (#26600). Read once it lands: a source block (a script's, Persona's) leaves the default alone,
+// the owner's own words still pause it.
+func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
+	for _, tc := range []struct {
+		text  string
+		pause bool
+	}{
+		{prompts.MessageSourceText(strings.Repeat("canary: main is red. ", 40), &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "canary"}), false},
+		{prompts.MessageSourceText("go on", prompts.SentSource("conv-other", "go on")), false},
+		{"先别动，等我看完", true},
+	} {
+		s, f, todo := decisionAgentReplyService(t)
+		a, at := askOf(s, todo.ID), time.Now()
+		f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, TS: at.Add(-time.Minute), Text: "earlier"})
+		params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
+		if !s.NodeEvent(a.MachineID, "hook.event", params) {
+			t.Fatal("hook event was not accepted")
+		}
+		time.AfterFunc(600*time.Millisecond, func() { // read after the first look: the retry finds it
+			f.setItems(proto.Item{Seq: 2, Role: "user", Kind: proto.KindText, TS: at.Add(time.Second), Text: tc.text})
+		})
+		time.Sleep(hookPromptSyncWait + 1500*time.Millisecond) // sleep-ok: past the read-again window, then the queue
+		waitFleetOrder(t, s)
+		if got := askOf(s, todo.ID); (got.AgentReply != nil) != tc.pause {
+			t.Fatalf("%.40q: paused %v, want %v", tc.text, got.AgentReply != nil, tc.pause)
+		}
 	}
 }
 
@@ -195,7 +215,7 @@ func TestDecisionAgentReplyDoesNotAffectAnsweredOrNextRound(t *testing.T) {
 	}
 }
 
-func TestGoldenDecisionAgentReply(t *testing.T) {
+func TestGoldenSuperviseDecisionAgentReply(t *testing.T) {
 	for _, language := range []struct{ locale, name string }{
 		{"en", "English"}, {"zh-Hans", ""}, {"ja", "Japanese"},
 	} {

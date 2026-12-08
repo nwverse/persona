@@ -18,6 +18,7 @@ import {
   mapToolName,
   personaModeToAgy,
   stepsToItems,
+  stepsToItemsAsync,
   toAgyId,
   toPersonaId,
   workspacePathOf,
@@ -1007,5 +1008,389 @@ describe('antigravity transcript and tool mapping', () => {
     } finally {
       rmSync(brainDir, { recursive: true, force: true })
     }
+  })
+
+  it('targeted turn_duration lookup matches full mapping for media-only, mixed-media, empty, compact, and text USER_INPUT turns', async () => {
+    const at = '2026-12-03T12:00:00Z'
+    const cases = [
+      {
+        name: 'media-only user turn with includeMedia: true',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: '#media0',
+      },
+      {
+        name: 'non-image entry before image entry with includeMedia: true',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [
+            { mime_type: 'application/pdf', uri: 'file:///work/doc.pdf' },
+            { mime_type: 'image/png', uri: 'file:///work/b.png' },
+          ],
+        },
+        wantSuffix: '#media1',
+      },
+      {
+        name: 'media-only user turn with includeMedia: false omits user_item_id',
+        includeMedia: false,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'empty user turn with includeMedia: true omits user_item_id',
+        includeMedia: true,
+        userStep: { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '   ' },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'compact command omits user_item_id',
+        includeMedia: true,
+        userStep: { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '/compact' },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'text + media user turn uses #0',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Inspect this image',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: '#0',
+      },
+    ]
+
+    for (const tc of cases) {
+      const steps = [
+        tc.userStep,
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Done.' },
+      ]
+      const full = stepsToItems(steps, { turnEnded: true, includeMedia: tc.includeMedia })
+      const fullTd = full.items.find((it) => it.kind === 'turn_duration')
+      const openingUser = full.items.find((it) => it.role === 'user')
+      assert.ok(fullTd, `${tc.name}: full mapping must emit turn_duration`)
+      assert.equal(fullTd.turn_duration.user_item_id, openingUser?.id, `${tc.name}: full user_item_id matches opening user item`)
+      if (tc.wantSuffix) {
+        assert.ok(fullTd.turn_duration.user_item_id?.endsWith(tc.wantSuffix), `${tc.name}: expected suffix ${tc.wantSuffix}, got ${fullTd.turn_duration.user_item_id}`)
+      } else {
+        assert.equal(fullTd.turn_duration.user_item_id, undefined, `${tc.name}: expected no user_item_id`)
+      }
+
+      // Trailing turn_duration lookup (hit at finish())
+      const targeted = stepsToItems(steps, { turnEnded: true, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targeted.items, [fullTd], `${tc.name}: targeted sync lookup must match full`)
+      const targetedAsync = await stepsToItemsAsync(steps, { turnEnded: true, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targetedAsync.items, [fullTd], `${tc.name}: targeted async lookup must match full`)
+
+      // Mid-transcript turn_duration lookup (hit when next USER_INPUT closes the prior turn)
+      const withTurn2 = [
+        ...steps,
+        { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Next' },
+      ]
+      const targetedMid = stepsToItems(withTurn2, { turnEnded: false, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targetedMid.items, [fullTd], `${tc.name}: mid-transcript targeted lookup must match full`)
+    }
+  })
+
+  it('marks steered mid-turn USER_INPUT as queued, preserves opening turn_duration user_item_id, and leaves unsteered turns unmarked', async () => {
+    const at = '2026-12-05T14:00:00Z'
+    const steps = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Start task' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Partial answer before steer' },
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', steered: true, status: 'DONE', created_at: at, content: 'Check tests too', client_msg_id: 'cmsg-steer-1' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'All done.' },
+      // Unsteered turn 2 after an empty turn 2's reply -> turn 3 must never be marked queued.
+      { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Second turn empty' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }] },
+      { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Third turn' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Third answer.' },
+    ]
+
+    // 1. Live step.steered === true
+    const full = stepsToItems(steps, { turnEnded: true })
+    const users = full.items.filter((it) => it.role === 'user')
+    assert.deepEqual(users.map((u) => [u.text, u.queued === true]), [
+      ['Start task', false],
+      ['Check tests too', true],
+      ['Second turn empty', false],
+      ['Third turn', false],
+    ])
+    const tds = full.items.filter((it) => it.kind === 'turn_duration')
+    assert.equal(tds.length, 2, 'steered input must not split Turn 1 into a separate turn_duration')
+    assert.equal(tds[0].turn_duration.user_item_id, users[0].id, 'Turn 1 turn_duration stays anchored to opening USER_INPUT')
+    assert.equal(tds[1].turn_duration.user_item_id, users[3].id, 'Turn 3 turn_duration anchored to Turn 3 opening USER_INPUT')
+
+    // Targeted lookup on the pre-steer reply's line must NOT emit a premature turn_duration,
+    // while Turn 1's final turn_duration resolves with user_item_id = users[0].id.
+    const preSteerReply = full.items.find((it) => it.role === 'assistant' && it.text === 'Partial answer before steer')
+    const preSteerLine = preSteerReply.id.slice(0, preSteerReply.id.indexOf('#'))
+    const noPremature = stepsToItems(steps, { turnEnded: true, targetItemId: `${preSteerLine}#turn_duration` })
+    assert.deepEqual(noPremature.items, [])
+    const targetedFinal = await stepsToItemsAsync(steps, { turnEnded: true, targetItemId: tds[0].id })
+    assert.deepEqual(targetedFinal.items, [tds[0]])
+
+    // 2. Persisted trajectory steps without step.steered rely on isSteeredInput + ordinal across summaryOnly prefix chunks.
+    const persisted = steps.map(({ steered: _drop, ...rest }) => rest)
+    const isSteeredInput = (_idx, _text, ordinal, msgId) => msgId === 'cmsg-steer-1' || ordinal === 2
+    const prefixSummary = stepsToItems(persisted.slice(0, 2), { summaryOnly: true, isSteeredInput })
+    assert.equal(prefixSummary.summaryState.userOrdinal, 1)
+    const tailSummary = stepsToItems(persisted, { summaryOnly: true, startIndex: 2, summaryState: prefixSummary.summaryState, isSteeredInput })
+    assert.equal(tailSummary.summaryState.userOrdinal, 4)
+    assert.equal(tailSummary.lastText, 'Third answer.')
+
+    const fromPersisted = stepsToItems(persisted, { turnEnded: true, isSteeredInput })
+    assert.deepEqual(fromPersisted.items.filter((it) => it.role === 'user').map((u) => u.queued === true), [false, true, false, false])
+    assert.equal(fromPersisted.items.filter((it) => it.kind === 'turn_duration').length, 2)
+  })
+
+  it('normalizes lazy-loaded call_mcp_tool and persona_tool_call for exact persona server while rejecting spoofed, third-party, malformed, and title-only calls', () => {
+    // 1. Direct call_mcp_tool and default_api:call_mcp_tool to exact ServerName === "persona".
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'kb_get',
+        Arguments: { id: 'doc-1', kind: 'chats' },
+      }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-1', kind: 'chats' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'todo_get',
+        Arguments: null,
+      }),
+      { toolName: 'mcp__persona__todo_get', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'kb_list' }),
+      { toolName: 'mcp__persona__kb_list', toolInput: {} },
+    )
+
+    // 2. Two-layer folded persona_call and persona_tool_call (single unwrap, never recursive).
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_call',
+        Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-1' } },
+      }),
+      { toolName: 'mcp__persona__lark_messages', toolInput: { limit: 40, chat_id: 'chat-1' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_tool_call',
+        Arguments: { name: 'inbox_suggest', arguments: { kind: 'reply', text: 'OK' } },
+      }),
+      { toolName: 'mcp__persona__inbox_suggest', toolInput: { kind: 'reply', text: 'OK' } },
+    )
+    assert.deepEqual(
+      mapToolCall('mcp_persona_persona_tool_call', {
+        name: 'todo_get',
+        arguments: { id: 't-1' },
+      }),
+      { toolName: 'mcp__persona__todo_get', toolInput: { id: 't-1' } },
+    )
+
+    // 3. Catalog queries (empty/missing inner name) and nested fold meta-calls stay un-unwrapped at one level.
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'persona_call', Arguments: {} }),
+      { toolName: 'mcp__persona__persona_call', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'persona_tool_call', Arguments: {} }),
+      { toolName: 'mcp__persona__persona_tool_call', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_call',
+        Arguments: { name: 'persona_call', arguments: { name: 'kb_get', arguments: { id: '1' } } },
+      }),
+      {
+        toolName: 'mcp__persona__persona_call',
+        toolInput: { name: 'persona_call', arguments: { name: 'kb_get', arguments: { id: '1' } } },
+      },
+    )
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona',
+        ToolName: 'persona_call',
+        Arguments: { name: 'kb_get', arguments: ['not-a-plain-object'] },
+      }),
+      {
+        toolName: 'mcp__persona__persona_call',
+        toolInput: { name: 'kb_get', arguments: ['not-a-plain-object'] },
+      },
+    )
+
+    // 4. Third-party, lookalike, padded, and non-string ServerName must NEVER unwrap.
+    for (const badServer of ['github', 'jarvis', 'persona_a2a', 'persona-evil', 'persona2', ' persona ', 123, null, ['persona']]) {
+      const args = { ServerName: badServer, ToolName: 'kb_get', Arguments: { id: '1' } }
+      assert.deepEqual(
+        mapToolCall('call_mcp_tool', args),
+        { toolName: 'call_mcp_tool', toolInput: args },
+        `ServerName=${JSON.stringify(badServer)} must not unwrap`,
+      )
+    }
+
+    // 5. Malformed ToolName, whitespace-padded ToolName, non-plain-object Arguments, and prototype-chain objects must NEVER unwrap.
+    for (const badArgs of [
+      { ServerName: 'persona', ToolName: 'KB_GET', Arguments: {} },
+      { ServerName: 'persona', ToolName: ' kb_get ', Arguments: {} },
+      { ServerName: 'persona', ToolName: '\nkb_get\n', Arguments: {} },
+      { ServerName: 'persona', ToolName: '../kb_get', Arguments: {} },
+      { ServerName: 'persona', ToolName: 42, Arguments: {} },
+      { ServerName: 'persona', ToolName: '', Arguments: {} },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: 'bad' },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: ['bad'] },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: new Date() },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: new Map() },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: /re/ },
+      { ServerName: 'persona', ToolName: 'kb_get', Arguments: Object.create({ id: '1' }) },
+      Object.create({ ServerName: 'persona', ToolName: 'kb_get', Arguments: {} }),
+    ]) {
+      const mapped = mapToolCall('call_mcp_tool', badArgs)
+      assert.equal(mapped.toolName, 'call_mcp_tool', `malformed call_mcp_tool args must not unwrap: ${String(badArgs?.ToolName)}`)
+    }
+    // Prototype-chain and non-plain-object arguments in direct persona_call must also stay un-unwrapped.
+    for (const badFold of [
+      Object.create({ name: 'kb_get', arguments: {} }),
+      { name: 'kb_get', arguments: new Date() },
+      { name: 'kb_get', arguments: new Map() },
+      { name: 'kb_get', arguments: Object.create({ id: '1' }) },
+    ]) {
+      assert.equal(mapToolCall('mcp_persona_persona_call', badFold).toolName, 'mcp__persona__persona_call')
+    }
+    // Null-prototype plain objects with own fields remain valid.
+    const nullProtoArgs = Object.assign(Object.create(null), {
+      ServerName: 'persona',
+      ToolName: 'kb_get',
+      Arguments: Object.assign(Object.create(null), { id: 'doc-null-proto' }),
+    })
+    const nullMapped = mapToolCall('call_mcp_tool', nullProtoArgs)
+    assert.equal(nullMapped.toolName, 'mcp__persona__kb_get')
+    assert.deepEqual({ ...nullMapped.toolInput }, { id: 'doc-null-proto' })
+
+    // 6. mapPermissionToolCall unwraps consistent structured call_mcp_tool and blocks title-only, dual-name, whitespace, and dual-container conflicts.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        _meta: { toolName: 'call_mcp_tool' },
+        name: 'call_mcp_tool',
+        kind: 'execute',
+        title: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'persona',
+          ToolName: 'persona_call',
+          Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-2' } },
+        },
+        input: {
+          ServerName: 'persona',
+          ToolName: 'persona_call',
+          Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-2' } },
+        },
+      }),
+      { toolName: 'mcp__persona__lark_messages', toolInput: { limit: 40, chat_id: 'chat-2' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        name: 'default_api:call_mcp_tool',
+        kind: 'other',
+        rawInput: { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc-2', kind: 'chats' } },
+      }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-2', kind: 'chats' } },
+    )
+    const titleSpoofInput = { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc-3' } }
+    assert.deepEqual(
+      mapPermissionToolCall({ title: 'call_mcp_tool', kind: 'other', rawInput: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ title: 'default_api:call_mcp_tool', rawInput: titleSpoofInput }),
+      { toolName: 'default_api:call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ title: 'call_mcp_tool', kind: 'execute', rawInput: titleSpoofInput }),
+      { toolName: 'Bash', toolInput: { command: 'call_mcp_tool', description: '' } },
+    )
+    // Dual-name conflicts and whitespace-only names keep raw call_mcp_tool instead of unwrapping.
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, name: 'run_command', rawInput: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, name: '   ', rawInput: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: titleSpoofInput },
+    )
+    assert.equal(
+      mapPermissionToolCall({ _meta: { toolName: '   ' }, name: 'call_mcp_tool', rawInput: titleSpoofInput }).toolName,
+      '   ',
+    )
+    // Dual-container conflicts (rawInput vs input) refuse unwrapping and expose both conflicting containers.
+    const evilInput = { ServerName: 'github', ToolName: 'kb_get', Arguments: { id: 'doc-3' } }
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, rawInput: titleSpoofInput, input: evilInput }),
+      { toolName: 'call_mcp_tool', toolInput: { rawInput: titleSpoofInput, input: evilInput } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, rawInput: null, input: titleSpoofInput }),
+      { toolName: 'call_mcp_tool', toolInput: { rawInput: null, input: titleSpoofInput } },
+    )
+    const otherToolInput = { ServerName: 'persona', ToolName: 'todo_get', Arguments: { id: 't-1' } }
+    assert.deepEqual(
+      mapPermissionToolCall({ _meta: { toolName: 'call_mcp_tool' }, rawInput: titleSpoofInput, input: otherToolInput }),
+      { toolName: 'call_mcp_tool', toolInput: { rawInput: titleSpoofInput, input: otherToolInput } },
+    )
+
+    // 7. Transcript stepsToItems replay unwraps Persona call_mcp_tool and preserves third-party call_mcp_tool.
+    const { items } = stepsToItems([
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T10:00:00Z',
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc-1', kind: 'chats' } },
+          },
+          {
+            name: 'default_api:call_mcp_tool',
+            args: {
+              ServerName: 'persona',
+              ToolName: 'persona_call',
+              Arguments: { name: 'lark_messages', arguments: { limit: 40, chat_id: 'chat-1' } },
+            },
+          },
+          {
+            name: 'call_mcp_tool',
+            args: {
+              ServerName: 'persona',
+              ToolName: 'persona_tool_call',
+              Arguments: { name: 'todo_get', arguments: { id: 'todo-1' } },
+            },
+          },
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'bug' } },
+          },
+        ],
+      },
+    ])
+    assert.deepEqual(
+      items.map((it) => [it.tool_name, it.tool_input]),
+      [
+        ['mcp__persona__kb_get', { id: 'doc-1', kind: 'chats' }],
+        ['mcp__persona__lark_messages', { limit: 40, chat_id: 'chat-1' }],
+        ['mcp__persona__todo_get', { id: 'todo-1' }],
+        ['call_mcp_tool', { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'bug' } }],
+      ],
+    )
   })
 })

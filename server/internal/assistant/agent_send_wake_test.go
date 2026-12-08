@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -10,36 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func pendingAgentSendWakes(s *Service) []superviseSignal {
-	s.supervise.mu.Lock()
-	defer s.supervise.mu.Unlock()
-	var wakes []superviseSignal
-	for _, g := range s.supervise.pending {
-		if g.Kind == sigAgentSendReplies {
-			wakes = append(wakes, g)
-		}
-	}
-	return wakes
-}
-
-func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
-	t.Helper()
-	wakes := pendingAgentSendWakes(s)
-	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {
-		t.Fatalf("reply wakes = %+v, want one for %q on to-do %q", wakes, self, todo)
-	}
-	for _, detail := range details {
-		if !strings.Contains(wakes[0].Detail, detail) {
-			t.Errorf("wake detail %q does not contain %q", wakes[0].Detail, detail)
-		}
-	}
-	return wakes[0]
-}
-
-func agentSendWakeSession(id, title string) proto.Session {
-	return proto.Session{SessionID: id, Title: title, Cwd: "/code/app", Status: proto.StatusIdle, Rev: 1}
-}
 
 func TestAgentSendReplyBatchWaitsForEveryTarget(t *testing.T) {
 	s, f := newQuietService(t)
@@ -70,7 +42,7 @@ func TestAgentSendReplyBatchWaitsForEveryTarget(t *testing.T) {
 		}
 	}
 	g := expectAgentSendWake(t, s, "conv1", todo.ID, "Auditor (box/agent-a): replied", "Builder (box/agent-b): replied", "Checker (box/agent-c): replied")
-	if !g.userLevel() || !g.urgent() || !supervisionBatchImmediate(g) {
+	if !g.userLevel() || !g.immediate() {
 		t.Fatalf("reply wake did not bypass routine batching: %+v", g)
 	}
 	s.noteAgentSendReplyObserved("box", rows[2], sentAt.Add(time.Minute))
@@ -235,8 +207,10 @@ func TestAgentSendReplySweepUsesCachedOfflineRow(t *testing.T) {
 
 func TestAgentSendReplyWakeUsesInlineObservation(t *testing.T) {
 	for _, state := range []string{"completed", "timeout"} {
-		t.Run(state, func(t *testing.T) {
-			s, f := newQuietService(t)
+		runBubble(t, state, func(t *testing.T) { // the inline wait's second passes on the bubble's clock
+			f := newFakeHub() // newQuietService's, with no fake model: its server's listener would hold the bubble's clock
+			f.ownModels, f.sessions["box"], f.settings = true, nil, &Settings{Timezone: "Asia/Shanghai"}
+			s := newQuietServiceOnHub(t, f, nil, shortSuperviseTimings, Options{})
 			s.stopSuperviseTimers()
 			row := agentSendWakeSession("agent-a", "Auditor")
 			f.setSessions("box", row)

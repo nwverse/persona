@@ -3,9 +3,12 @@ package proto
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Interaction kinds.
@@ -27,6 +30,12 @@ const AnsweredByTerminal = "terminal"
 // be undone, its recommended options were taken by default (Resolution.AnsweredBy; docs/protocol/protocol.md "Who
 // answered a card"). Only the history carries it, on a card that expired first (Resolution.Late).
 const AnsweredByDefault = "default"
+
+// AnsweredByTimeout marks a resolution nobody gave either: an Agent's question waited the owner's question timeout
+// (assistant.question_timeout_minutes) unanswered, and the manager told the Agent to go on with its best judgment and
+// state the assumption it made (Resolution.AnsweredBy; docs/assistant/agent-work.md "Unanswered questions: go on with
+// best judgment"). Reason says how long it waited.
+const AnsweredByTimeout = "timeout"
 
 // DismissedInChat is the Reason of a Dismiss for an assistant question taken back because the user wrote in the
 // conversation instead of answering it (#9): channels say "replied in the chat" on its card, not "dismissed".
@@ -53,17 +62,33 @@ const DismissedCleared = "cleared"
 func (ix Interaction) AskedWithoutWaiting() bool { return ix.ToolName == "ask_user" && ix.Resumable }
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
-// options, a to-do's row): a question card with exactly one question, options to choose from and no fields to fill in,
+// options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
 // not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
 // cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
 // is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
 // checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		ix.Private || ix.cannotUndo() {
+		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
+}
+
+// HasQuestionBody reports whether the card carries a non-blank preview to read before answering.
+func (ix Interaction) HasQuestionBody() bool {
+	return slices.ContainsFunc(ix.Questions, func(q Question) bool { return strings.TrimSpace(q.Body) != "" })
+}
+
+// WithoutQuestionBodies removes manager-owned previews at an untrusted interaction ingress.
+func (ix Interaction) WithoutQuestionBodies() Interaction {
+	if slices.ContainsFunc(ix.Questions, func(q Question) bool { return q.Body != "" || q.BodyFormat != "" }) {
+		ix.Questions = slices.Clone(ix.Questions)
+		for i := range ix.Questions {
+			ix.Questions[i].Body, ix.Questions[i].BodyFormat = "", ""
+		}
+	}
+	return ix
 }
 
 // cannotUndo: ix's asker said going ahead cannot be undone (an ask_user's reversible false), the card's twin of a
@@ -85,9 +110,24 @@ type Question struct {
 	Header      string           `json:"header,omitempty"`
 	MultiSelect bool             `json:"multi_select"`
 	Options     []QuestionOption `json:"options"`
+	// Body is optional manager-owned context displayed before the options. Question alone keys Resolution.Answers.
+	Body string `json:"body,omitempty"`
+	// BodyFormat opts Body into "markdown"; absent or unrecognized means literal text.
+	BodyFormat string `json:"body_format,omitempty"`
 	// Recommend is the label of the option the asker recommends (the assistant's ask_user recommend, always one of
 	// Options' labels); absent when it recommended none.
 	Recommend string `json:"recommend,omitempty"`
+}
+
+// QuestionBodyMaxBytes bounds a decoded ask_user body in UTF-8 bytes.
+const QuestionBodyMaxBytes = 16 * 1024
+
+// NormalizeQuestionBodyFormat retains the Markdown opt-in and defaults every other format to plain text.
+func NormalizeQuestionBodyFormat(format string) string {
+	if strings.TrimSpace(format) == "markdown" {
+		return "markdown"
+	}
+	return ""
 }
 
 const (
@@ -95,6 +135,15 @@ const (
 	CodexAnswerGone   = "codex_answer_gone"
 	AnswerQueued      = "queued"
 	AnswerUnconfirmed = "unconfirmed"
+)
+
+// ReviewKind distinguishes independent code review cards from plan and decision second-opinion cards.
+type ReviewKind string
+
+const (
+	ReviewKindCode     ReviewKind = "code"
+	ReviewKindPlan     ReviewKind = "plan"
+	ReviewKindDecision ReviewKind = "decision"
 )
 
 // GatedCommandRisk is the node's static assessment for display on a permission card.
@@ -118,6 +167,10 @@ type GatedCommandSummary struct {
 }
 
 type Interaction struct {
+	TerminalOnly              bool            `json:"terminal_only,omitempty"`
+	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
+	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
+	QuestionSourceUnavailable bool            `json:"question_source_unavailable,omitempty"`
 	// CanQueueAnswer is advertised by a node that can defer a terminal question without typing.
 	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
 	// CanAnswerWorking advertises native question or protocol in-turn delivery.
@@ -137,15 +190,18 @@ type Interaction struct {
 	MirrorOf string `json:"mirror_of,omitempty"`
 	// MirrorMain is manager-owned intent on the authoritative card: it has a main-conversation display copy.
 	// It lets reconnects preserve that copy after the preference changes. Nodes cannot declare either mirror field.
-	MirrorMain   bool      `json:"mirror_main,omitempty"`
-	MachineID    string    `json:"machine_id"`
-	SessionID    string    `json:"session_id"`
-	SessionTitle string    `json:"session_title,omitempty"`
-	TaskTitle    string    `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
-	Cwd          string    `json:"cwd,omitempty"`
-	Kind         string    `json:"kind"`
-	CreatedAt    time.Time `json:"created_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	MirrorMain   bool   `json:"mirror_main,omitempty"`
+	MachineID    string `json:"machine_id"`
+	SessionID    string `json:"session_id"`
+	SessionTitle string `json:"session_title,omitempty"`
+	TaskTitle    string `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
+	// TodoID is the manager-owned binding of this interaction's creation to a todo. It never follows a later
+	// session reassignment; empty on legacy interactions, whose answers cannot be attributed to a todo.
+	TodoID    wireids.TodoID `json:"todo_id,omitempty"`
+	Cwd       string         `json:"cwd,omitempty"`
+	Kind      string         `json:"kind"`
+	CreatedAt time.Time      `json:"created_at"`
+	ExpiresAt time.Time      `json:"expires_at"`
 	// SeenAt is when the user first viewed an owner-only timed card in an app; nil while unseen.
 	SeenAt *time.Time `json:"seen_at,omitempty"`
 	// SeenTTLSeconds is the countdown length (in seconds) that starts once SeenAt is recorded.
@@ -154,12 +210,20 @@ type Interaction struct {
 	ToolUseID      string     `json:"tool_use_id,omitempty"`
 	Questions      []Question `json:"questions,omitempty"`
 	Plan           string     `json:"plan,omitempty"`
+	// ContextView is optional read-only UI v14 evidence validated and attached by the manager's ask_user tool.
+	// Older clients ignore it and still decode the ordinary question and its options.
+	ContextView wire.ContextViewJSON `json:"context_view,omitempty"`
 	// An explicit independent session review (tool persona_session_review) keeps the report beside its ordinary
 	// question-card fallback. Older clients ignore these additive fields and retain every other card's decoding.
-	ReviewReport      string          `json:"review_report,omitempty"`
-	ReviewCount       *int            `json:"review_count,omitempty"`
-	ReviewerSessionID string          `json:"reviewer_session_id,omitempty"`
-	ToolInput         json.RawMessage `json:"tool_input,omitempty"`
+	ReviewReport        string          `json:"review_report,omitempty"`
+	ReviewCount         *int            `json:"review_count,omitempty"`
+	ReviewBlockingCount *int            `json:"blocking_count,omitempty"`
+	ReviewerSessionID   string          `json:"reviewer_session_id,omitempty"`
+	ReviewerLauncher    string          `json:"reviewer_launcher,omitempty"`
+	ReviewerModel       string          `json:"reviewer_model,omitempty"`
+	ReviewKind          ReviewKind      `json:"review_kind,omitempty"`
+	ReviewContentHash   string          `json:"review_content_hash,omitempty"`
+	ToolInput           json.RawMessage `json:"tool_input,omitempty"`
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
 	// PlanThen is the permission mode recorded at a plan-mode start to use after approval; empty on legacy cards.
@@ -306,12 +370,13 @@ type Interaction struct {
 // Delegate is the assistant's context on a question it left to the user (Interaction.Delegate): it is a red line or
 // about the goal itself, or the assistant could not tell.
 type Delegate struct {
-	What      string     `json:"what,omitempty"`      // what this is about, in a line
-	WhyNow    string     `json:"why_now,omitempty"`   // why the agent asks now
-	Recommend string     `json:"recommend,omitempty"` // the answer it recommends (an option's label when there is one)
-	Cost      string     `json:"cost,omitempty"`      // what not taking the recommendation costs
-	Reason    string     `json:"reason,omitempty"`    // why it is the user's to answer
-	Deadline  *time.Time `json:"deadline,omitempty"`  // by when: 24 hours, or the card's expiry when that is sooner
+	Links     []TodoCardLink `json:"links,omitempty"`
+	What      string         `json:"what,omitempty"`      // what this is about, in a line
+	WhyNow    string         `json:"why_now,omitempty"`   // why the agent asks now
+	Recommend string         `json:"recommend,omitempty"` // the answer it recommends (an option's label when there is one)
+	Cost      string         `json:"cost,omitempty"`      // what not taking the recommendation costs
+	Reason    string         `json:"reason,omitempty"`    // why it is the user's to answer
+	Deadline  *time.Time     `json:"deadline,omitempty"`  // by when: 24 hours, or the card's expiry when that is sooner
 }
 
 // Field is one input of a card (Interaction.Fields).
@@ -393,8 +458,14 @@ type Resolution struct {
 	Mode     string            `json:"mode,omitempty"`
 	Feedback string            `json:"feedback,omitempty"`
 	Allow    *bool             `json:"allow,omitempty"`
-	Always   bool              `json:"always,omitempty"`
-	Message  string            `json:"message,omitempty"`
+	// ReceiptMessage is the complete, localized, actor-attributed tool-error text the node hook feeds the child
+	// Agent when a plan or permission outcome is a denial: it names the actual settler (owner, dispatching
+	// conversation, upper custody level, or capability policy). The manager renders it through
+	// assistant/cardreceipt; a node that receives it uses it verbatim instead of composing its own prefix.
+	// Absent on resolutions from older managers; newer nodes fall back to their legacy composition.
+	ReceiptMessage string `json:"receipt_message,omitempty"`
+	Always         bool   `json:"always,omitempty"`
+	Message        string `json:"message,omitempty"`
 	// EditedText is the replacement body text on a plain Allow of an editable_text card, and nothing else in the
 	// answer: no route, target, recipients, tool or other arguments can be changed from the card.
 	EditedText string `json:"edited_text,omitempty"`

@@ -1,5 +1,6 @@
 import BeautifulUI
 import SwiftUI
+import UIKit
 
 /// The shell's composer (docs/apple/ios.md「New shell」), ChatGPT's: one line — [+] Ask Persona… [mic] — that grows into a card
 /// while typing, the field on top and a row under it: [+] … [model · effort] [mic] [send]. With Voice Chat offered
@@ -45,6 +46,8 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
     /// The visible new-assistant starter takes this control request before entering the mic's own start path below.
     var dictationRequest: DictationRequest? = nil
     var takeDictation: ((DictationRequest) -> Bool)? = nil
+    /// Attaches an image pasted from the inline clipboard placeholder prompt.
+    var pasteImage: ((UIImage) -> Void)? = nil
     var send: () -> Void
     @ViewBuilder var attach: () -> Attach
     @ViewBuilder var modes: () -> Modes
@@ -160,6 +163,19 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
         false
         #endif
     }
+
+    /// The field takes a press as a hold (`ComposerFieldHoldCatcher`, iOS): unfocused, and neither the dictation bar nor
+    /// capsule mode holds the bar. A draft or attachments too: a hold adds to them, a cancel leaves them as they were.
+    private var holdCatches: Bool {
+        #if os(iOS)
+        !focused.wrappedValue && !barOn && !talkMode
+        #else
+        false
+        #endif
+    }
+
+    /// The unfocused, empty field reads "Hold to transcribe" in a well (`ComposerHoldHint`) instead of the placeholder.
+    private var showsHoldHint: Bool { holdCatches && text.isEmpty }
 
     /// Persistent WeChat-style hold-to-transcribe capsule mode is active on iOS.
     private var talkMode: Bool {
@@ -293,8 +309,19 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
             #if os(iOS)
             .overlay { ComposerTalkHoldBarOverlay(model: talkCapsule, meter: dictation.meter, queued: stop != nil) }
             #endif
-            .contentShape(.rect(cornerRadius: Theme.Shell.composerRadius))
-            .onTapGesture { if !barOn && !talkMode { focused.wrappedValue = true } }
+            .background {
+                // Keep the card's focus tap behind the composer controls so it never steals touches from UIKit-backed
+                // controls inside the field (e.g. `PasteButton` in `ComposerPastePlaceholder`).
+                Color.clear
+                    .contentShape(.rect(cornerRadius: Theme.Shell.composerRadius))
+                    .onTapGesture {
+                        #if os(iOS)
+                        // A hold on the field ends as the finger lifts: that lift is not a tap that raises the keyboard.
+                        guard !talkCapsule.isActive else { return }
+                        #endif
+                        if !barOn && !talkMode { focused.wrappedValue = true }
+                    }
+            }
         VStack(alignment: .leading, spacing: 0) {
             top()
                 .clipShape(
@@ -405,13 +432,25 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
             // first (#8002).
             .accessibilityLabel(placeholder)
             .accessibilityIdentifier("shell-composer-field")
+            .accessibilityHint(holdCatches ? String(localized: "Tap to type, or touch and hold to transcribe.") : "")
             .readingContent() // what is typed grows past the interface's cap, as in Messages
             .font(Theme.Font.body)
             .overlay(alignment: .leading) {
-                // The placeholder is interface text: capped with it, one line, shrunk before it is cut ("Ask Per…").
-                if text.isEmpty {
-                    Text(placeholder).font(Theme.Font.body).foregroundStyle(.tertiary)
-                        .lineLimit(1).minimumScaleFactor(0.5).allowsHitTesting(false).accessibilityHidden(true)
+                // The placeholder stays at the leading edge (unobscured by the insertion caret), capped as interface
+                // text and shrunk before truncation ("Ask Per…"). While focused and empty with unconsumed clipboard
+                // content, `ComposerPastePlaceholder` adds a trailing paste capsule inside `fieldRightInset`, staying
+                // clear of the top-trailing expand button.
+                if text.isEmpty, !showsHoldHint {
+                    ComposerPastePlaceholder(
+                        placeholder: placeholder,
+                        focused: focused.wrappedValue && !barOn && !talkMode,
+                        pasteText: { pasted in
+                            text = text.isEmpty ? pasted : text + pasted
+                            selection = TextSelection(insertionPoint: text.endIndex)
+                            focused.wrappedValue = true
+                        },
+                        pasteImage: pasteImage
+                    )
                 }
             }
             .lineLimit(expanded ? 1...maximumLines : 1...1)
@@ -438,16 +477,20 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
             .background(alignment: .topLeading) {
                 if !enlarged { measuring }
             }
-            .overlay(alignment: .topTrailing) {
-                if offersEnlarge {
-                    enlargeButton
-                        .padding(.trailing, Theme.Space.s)
-                        .padding(.top, Theme.Space.xs)
+            // Unfocused and empty: a well with "Hold to transcribe" centered in it, across the field's whole box.
+            .overlay {
+                if showsHoldHint {
+                    ComposerHoldHint(model: talkCapsule, queued: stop != nil)
+                        .padding(.top, expanded ? Theme.Space.s : 0)
+                        .padding(.horizontal, expanded ? Theme.Space.s : 0)
+                        .transition(.opacity)
                 }
             }
+            // The whole field, its padding included, takes the press while unfocused, a draft or attachments too; the
+            // outer padding of the line is the bar's, so the catcher reaches over it to the box's edge.
             .overlay {
                 ComposerFieldHoldCatcher(
-                    enabled: !expanded && !barOn && !talkMode,
+                    enabled: holdCatches,
                     model: talkCapsule,
                     dictation: dictation,
                     text: $text,
@@ -456,6 +499,15 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
                     send: sendDictated,
                     edit: focusForEditedTranscript
                 )
+                .padding(.vertical, expanded ? 0 : -Theme.Space.xxs)
+            }
+            // Over the catcher: a long unfocused draft's expand button stays a button.
+            .overlay(alignment: .topTrailing) {
+                if offersEnlarge {
+                    enlargeButton
+                        .padding(.trailing, Theme.Space.s)
+                        .padding(.top, Theme.Space.xs)
+                }
             }
             #endif
     }
@@ -776,6 +828,7 @@ extension ShellComposerBar where Top == EmptyView {
          openAttach: ((CGRect) -> Void)? = nil, glows: Bool = false,
          dictationHints: @escaping () -> [String] = { [] },
          dictationRequest: DictationRequest? = nil, takeDictation: ((DictationRequest) -> Bool)? = nil,
+         pasteImage: ((UIImage) -> Void)? = nil,
          send: @escaping () -> Void,
          @ViewBuilder attach: @escaping () -> Attach,
          @ViewBuilder modes: @escaping () -> Modes) {
@@ -783,7 +836,7 @@ extension ShellComposerBar where Top == EmptyView {
                   hasAttachments: hasAttachments, stop: stop, voice: voice, voiceLabel: voiceLabel,
                   modesTitle: modesTitle, modesDisclosure: modesDisclosure, quotes: quotes, gate: gate,
                   openAttach: openAttach, glows: glows, dictationHints: dictationHints,
-                  dictationRequest: dictationRequest, takeDictation: takeDictation, send: send,
+                  dictationRequest: dictationRequest, takeDictation: takeDictation, pasteImage: pasteImage, send: send,
                   attach: attach, modes: modes, top: { EmptyView() })
     }
 }

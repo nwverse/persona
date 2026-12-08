@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -31,7 +33,7 @@ func snapshotFollowingTestItem(id, state string, checkAt *time.Time) *InboxItem 
 }
 
 func snapshotFollowingTestService(items ...*InboxItem) *Service {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.inbox.init()
 	s.inbox.loaded.Store(true)
 	for _, it := range items {
@@ -227,9 +229,9 @@ func TestSnapshotFollowingClipsFreeText(t *testing.T) {
 // The inbox section has its own omission step before scheduled follow-ups: its heading and total stay within budget.
 func TestFitSnapshotFollowingOmitsBeforeFollowups(t *testing.T) {
 	var omitted prompts.SnapshotOmit
-	snapshotOmits[3](&omitted)
+	snapshotOmits[4](&omitted)
 	if !omitted.Following || omitted.Followups {
-		t.Fatalf("the fourth omission = %+v, want Following alone", omitted)
+		t.Fatalf("the fifth omission = %+v, want Following alone", omitted)
 	}
 	now := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
 	following := make([]prompts.SnapshotFollowing, 5)
@@ -277,7 +279,7 @@ func TestSnapshotCutNamesOnlyRegisteredTools(t *testing.T) {
 		declared[name] = true
 	}
 	offered := map[string]bool{}
-	for _, tool := range (&Service{}).Tools(context.Background()) {
+	for _, tool := range withKnowledge(&Service{}).Tools(context.Background()) {
 		offered[tool.Name] = true
 	}
 	for _, name := range names {

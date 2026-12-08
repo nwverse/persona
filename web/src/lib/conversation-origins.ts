@@ -41,6 +41,19 @@ export function autoOrigin(s: Pick<Session, "origin"> & { session_id?: string },
 
 export const isAutoConversation = (s: Pick<Session, "origin"> & { session_id?: string }, background?: string) => autoOrigin(s, background) !== undefined;
 
+export function isContinuation(s: Pick<Session, "continued_from" | "title">): boolean {
+  // Older hubs only identify these chats by their generated titles.
+  return Boolean(s.continued_from) || /^(接上旧主对话|旧主对话(?:\s*·|$))/.test(s.title?.trim() ?? ""); // i18n-ignore
+}
+
+export const PRIMARY_ORIGIN_FILTERS = ["mine", "task", "all"] as const;
+
+export function primaryOriginLabel(filter: (typeof PRIMARY_ORIGIN_FILTERS)[number]): string {
+  if (filter === "mine") return t("assistant-conversations.origin_mine");
+  if (filter === "task") return t("assistant-conversations.origin_task");
+  return t("assistant-conversations.origin_all");
+}
+
 export function originLabel(o: AutoOrigin): string {
   return t(`assistant-conversations.origin_${o}`);
 }
@@ -101,11 +114,11 @@ export function parseOriginFilter(v: string | undefined): OriginFilter {
   return v === "mine" || v === "external" || (AUTO_ORIGINS as readonly string[]).includes(v ?? "") ? (v as OriginFilter) : "all";
 }
 
-export function matchesOrigin(s: Pick<Session, "origin"> & { session_id?: string }, filter: OriginFilter, background?: string): boolean {
+export function matchesOrigin(s: Pick<Session, "origin"> & Partial<Pick<Session, "session_id" | "title" | "continued_from">>, filter: OriginFilter, background?: string): boolean {
   if (filter === "all") return true;
   const o = autoOrigin(s, background);
   if (filter === "external") return (EXTERNAL_ORIGINS as readonly string[]).includes(o ?? "");
-  return filter === "mine" ? o === undefined : o === filter;
+  return filter === "mine" ? o === undefined && !isContinuation({ title: s.title ?? "", continued_from: s.continued_from }) : o === filter;
 }
 
 const working = (s: Session) => s.state === "working" || s.status === "working" || !!s.starting;
@@ -152,9 +165,19 @@ export function recentConversations(conversations: readonly Session[], main: str
  *  replaced since (#5082). Not the main conversation or the named background supervisor, and none the answer leaves out
  *  anyway (archived, deleted, another space's). Only reading the answer again brings such a conversation into Recent
  *  and All chats with everything it gives one (lib/store.ts does, once for each). */
-export function unlistedConversations(assistant: Pick<AssistantInfo, "main" | "background_supervisor" | "conversations">, rows: readonly Session[]): string[] {
-  const candidates = rows.filter((s) => s.assistant && !s.archived && !s.deleted && !s.space && !isAside(s));
+export function unlistedConversations(
+  assistant: Pick<AssistantInfo, "main" | "background_supervisor" | "conversations"> & Partial<Pick<AssistantInfo, "machine_id">>,
+  rows: readonly Session[],
+): string[] {
+  const candidates = rows.filter((s) => s.assistant && !s.archived && !s.deleted && !s.space && !s.agent_introduced && !s.is_subagent && !isAside(s));
   if (!candidates.length) return [];
-  const listed = new Set([assistant.main, assistant.background_supervisor, ...assistant.conversations.map((c) => c.session_id)]);
-  return candidates.filter((s) => !listed.has(s.session_id)).map((s) => s.session_id);
+  const host = assistant.machine_id?.trim() ?? "";
+  const machineOf = (row: Session) => row.machine_id?.trim() || host;
+  const key = (machine: string, id: string) => `${machine}\u0000${id}`;
+  const listed = new Set(assistant.conversations.map((c) => key(machineOf(c), c.session_id)));
+  return candidates.filter((s) => {
+    const machine = machineOf(s);
+    return (!host || machine === host) && s.session_id !== assistant.main && s.session_id !== assistant.background_supervisor &&
+      !listed.has(key(machine, s.session_id));
+  }).map((s) => s.session_id);
 }

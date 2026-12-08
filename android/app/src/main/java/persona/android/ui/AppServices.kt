@@ -75,6 +75,8 @@ class ShellSession(
     val countsViews: CountsViewStore? = null,
     /** Selected hub group assistant management API (`GET`/`PUT /api/v1/assistant`); null in demo mode. */
     val assistantManagement: AssistantManagement? = null,
+    /** Selected hub group review & second-opinion API; null in demo mode. */
+    val review: ReviewApi? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -151,15 +153,8 @@ class AppServices @Inject constructor(
                 val knowledgeConnection = object : KnowledgeConnection { override val current = knowledgeState.asStateFlow() }
                 fun current() = app.hub.value === hub
                 // Each carried module's part of this pairing (Modules.kt); its calls follow the live route with the pairing's
-                // pinned client and token, like metrics.
-                val moduleServices = persona.android.Modules.carried.services(object : persona.core.moduleapi.ModuleHub {
-                    override val identity = data.scope.path
-                    override val features = socket.serverFeatures
-                    override val token = hub.api.token
-                    override val http = socket.http.client
-                    override fun address() = socket.route.value?.endpoint?.url
-                    override fun isCurrent() = current()
-                })
+                // pinned client and active route's token, like metrics.
+                val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current))
                 val phoneTransport = data.credentials.deviceId?.let { HubPhoneToolsTransport(socket) }
                 val phone = phoneTransport?.let {
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
@@ -198,7 +193,8 @@ class AppServices @Inject constructor(
                     hubAddresses = { listOf(data.credentials.hubAddress) + data.credentials.candidateAddresses + socket.knownAddresses() },
                     computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
                     savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
-                    countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement)
+                    countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
+                    review = stack.bindings.review)
                 try {
                     coroutineScope {
                         launch {
@@ -215,6 +211,9 @@ class AppServices @Inject constructor(
                                 phone?.setForeground(it.isAtLeast(Lifecycle.State.STARTED))
                             }
                         }
+                        // The assistant overlay stops MainActivity while the user talks to Persona in it: foreground-only
+                        // tools may run there, but confirmations still follow the activities alone (PhoneToolsRuntime).
+                        launch { persona.android.assist.AssistOverlayPresence.visible.collect { phone?.setOverlayForeground(it) } }
                         launch { HubService.runningState.collect { phone?.setResidentConnection(it) } }
                         awaitCancellation()
                     }
@@ -319,6 +318,23 @@ class AppServices @Inject constructor(
         override suspend fun screen(key: SessionKey) = routed(key).let { (terminal, plain) -> terminal.screen(plain) }
         override suspend fun keys(key: SessionKey, keys: List<String>, text: String) =
             routed(key).let { (terminal, plain) -> terminal.keys(plain, keys, text) }
+    }
+}
+
+/** Builds the [persona.core.moduleapi.ModuleHub] view passed to carried modules for a hub pairing. */
+internal fun moduleHubFor(
+    identity: String,
+    hub: persona.android.data.Hub,
+    isCurrent: () -> Boolean,
+): persona.core.moduleapi.ModuleHub {
+    val socket = hub.connection
+    return object : persona.core.moduleapi.ModuleHub {
+        override val identity = identity
+        override val features = socket.serverFeatures
+        override val token: String get() = socket.token
+        override val http = socket.http.client
+        override fun address() = socket.route.value?.endpoint?.url
+        override fun isCurrent() = isCurrent()
     }
 }
 

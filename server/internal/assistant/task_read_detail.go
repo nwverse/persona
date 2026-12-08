@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,6 +43,8 @@ type taskDetailRow struct {
 	ReopenedAt      *time.Time                     `json:"reopened_at,omitempty"`
 	SeenAt          *time.Time                     `json:"seen_at,omitempty"`
 	StartError      string                         `json:"start_error,omitempty"`
+	StartFailure    *startfailure.Failure          `json:"start_failure,omitempty"`
+	RetryWith       []string                       `json:"retry_with,omitempty"`
 	Quiet           bool                           `json:"quiet"`
 	Agents          []TodoAgent                    `json:"agents"`
 	Images          []TodoImage                    `json:"images,omitempty"`
@@ -52,9 +55,24 @@ type taskDetailRow struct {
 	Delivery        *TodoDelivery                  `json:"delivery,omitempty"`
 	Check           *TodoCheck                     `json:"check,omitempty"`
 	ResultReport    *taskResultReport              `json:"result_report,omitempty"`
+	Stage           string                         `json:"stage,omitempty"`
+	StageKind       string                         `json:"stage_kind,omitempty"`
 	RuntimePhase    assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
 	WaitState       *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
 	ExternalRun     *assistantwire.TaskExternalRun `json:"external_run,omitempty"`
+}
+
+// taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
+func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure.Failure, []string) {
+	if t.StartError == "" {
+		return nil, nil
+	}
+	var pt PlanTask
+	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil && p != nil && i >= 0 && i < len(p.Tasks) {
+		pt = p.Tasks[i]
+	}
+	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.failedStart(), t.Origin != "")
+	return f.SignedInAgain(ctx, s.models(), pt.Machine, t.DoneAt), with // Retry once signed in there again (#24471)
 }
 
 func writeTaskNotFound(w http.ResponseWriter) {
@@ -99,6 +117,10 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 		Task: taskDetailOf(t, ext), Rounds: nonNilSlice(history.Rounds), Results: history.Results, Recap: history.Recap,
 		Decisions: nonNilSlice(decisions), Criteria: taskCriteria(t.Todo),
 	}
+	if !ext {
+		// why its Agent did not start, by code, and what Retry can do (#24265): the task page's card
+		result.Task.StartFailure, result.Task.RetryWith = s.taskStartFailureOf(ctx, t.Todo)
+	}
 	if fullRole(r) {
 		if err := s.readTaskRecords(ctx, id, &result); err != nil {
 			s.logf("task %s: attached records: %v", id, err)
@@ -129,7 +151,8 @@ func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 		TaskSummary: *t.taskSummary, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID, DoneAt: t.DoneAt,
 		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason,
 		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
-		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision, RuntimePhase: t.Phase, WaitState: t.WaitState,
+		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
+		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: t.Phase, WaitState: t.WaitState,
 		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
 	if !ext {

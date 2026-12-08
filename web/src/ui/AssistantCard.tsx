@@ -6,7 +6,7 @@
 // ExtensionChart stay registered for the idle preload (#3614) and Rollup keeps ExtensionChart out of the admin chunk
 // with zero impact on IDLE_TIER_BUDGET.
 import { createContext, Suspense } from "react";
-import { openTarget, type OpenTarget } from "../lib/assistant-blocks";
+import { assistantCardSummary, cardTooLarge, openTarget, type AssistantBlock, type OpenTarget } from "../lib/assistant-blocks";
 import type { AssistantView } from "../lib/extension-wire";
 import { openTask } from "../lib/handoff";
 import { lazyPage } from "../lib/lazy-page";
@@ -30,20 +30,38 @@ export const CardItem = createContext<{ id: string; text: string } | null>(null)
 
 /** Whether html components run here: matches WEB_HTML_RUNTIME_VERIFIED (dev pages and tests may set it for themselves). */
 export const HtmlRuntime = createContext<boolean>(true);
+/** Export / Share as Image mode: renders UI v14 live `View.model` state directly as static visuals without interactive chrome. */
+export const CardExportMode = createContext<boolean>(false);
 
 const AssistantCardBody = lazyPage(() => import("./AssistantCardBody").then((m) => m.AssistantCardBody));
 const LiveCardBody = lazyPage(() => import("./AssistantCardBody").then((m) => m.LiveCardBody));
 
-export function AssistantCard(props: { lang: string; code: string; fallback: React.ReactNode }) {
+function CardSummary({ lang, code }: { lang: string; code: string }) {
+  return <p className="whitespace-pre-wrap">{assistantCardSummary(lang, code) || t("ui-assistantcard.unavailable")}</p>;
+}
+
+export type AssistantCardProps = {
+  lang: string;
+  code: string;
+  fallback: React.ReactNode;
+  block?: AssistantBlock;
+  preview?: boolean;
+};
+
+export function AssistantCard(props: AssistantCardProps) {
+  if (props.preview && !cardTooLarge(props.code)) return props.fallback;
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<CardSummary lang={props.lang} code={props.code} />}>
       <AssistantCardBody {...props} />
     </Suspense>
   );
 }
 
-/** A live card of the feed (kind view): the newest version the hub sent, drawn in place. */
-export function LiveCard(props: { conversation: string; id: string; first?: AssistantView }) {
+/** A live card of the feed (kind view): the newest version the hub sent, drawn in place. `pinned`: the conversation's
+ *  progress summary in the Summary entry's tray (#25535, views/assistant/AssistantTrayContents.tsx), whose header and
+ *  status line say the title and the status, so the first page leaves them out, drawn in the pinned look
+ *  (views/extensions/pinned-look.ts). */
+export function LiveCard(props: { conversation: string; id: string; first?: AssistantView; pinned?: boolean }) {
   return (
     <Suspense fallback={null}>
       <LiveCardBody {...props} />
@@ -63,7 +81,7 @@ export function openTargetOf(target: string, manager?: string) {
       navigate({ name: "session", mid: to.mid, sid: to.sid });
       return;
     case "task":
-      openTask(to.id);
+      openTask(to.id, manager);
       return;
     case "kb":
       navigate({ name: "kb", kind: to.path[0], id: to.path.slice(1).join("/") || undefined });

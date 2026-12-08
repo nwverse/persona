@@ -98,7 +98,7 @@ func taskRepositoriesError(w http.ResponseWriter, err error) {
 		status, code = 404, "not_found"
 	} else if errors.As(err, &provider) {
 		code = providerCode(provider)
-		apierr.WriteCode(w, http.StatusConflict, "task_repositories_"+code, i18n.Err("task-repositories."+code, providerArgs(provider)))
+		apierr.WriteCode(w, http.StatusConflict, "task_repositories_"+code, i18n.Err("task-repositories."+providerMessageCode(provider, code), providerArgs(provider)))
 		return
 	} else if errors.As(err, &problem) {
 		code = string(problem)
@@ -176,7 +176,7 @@ func (s *Service) describeTodoRepositories(ctx context.Context, set repository.T
 				row.Links[j].Role = repository.LinkRoleDelivery
 			}
 		}
-		s.describeProviderRow(&row)
+		s.describeProviderRow(ctx, &row)
 		set.Repositories[i] = row
 	}
 	return set, nil
@@ -310,7 +310,7 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 		Repositories            []repository.TaskInput `json:"repositories,omitempty"`
 		Links                   []repository.LinkInput `json:"links,omitempty"`
 	}
-	if err := checkToolRepositoryRows(args, ""); err != nil {
+	if err := repository.CheckToolRows(args, ""); err != nil {
 		return "", err
 	}
 	if err := decodeTaskRepositoryInput(args, &in); err != nil {

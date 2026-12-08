@@ -43,6 +43,10 @@ type agyTitleBook struct {
 // Persona's own sourced agent-start-*.sh shell title is always cleared, and a Persona-started pane falls back to its
 // start's first prompt while agy has not provided a companion, metadata or transcript title yet.
 func (n *Node) agyPaneTitle(s *proto.Session, conversation string) {
+	n.agyPaneTitleIn(s, conversation, nil)
+}
+
+func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *codexListPass) {
 	if isStartScriptTitle(s.Title) {
 		s.Title = ""
 	}
@@ -55,7 +59,7 @@ func (n *Node) agyPaneTitle(s *proto.Session, conversation string) {
 			s.Title, s.TitleManual, s.TitleSource = title, false, proto.TitleSourceUnknown
 			return
 		}
-		if u, ok := n.agyTranscriptMeta(conversation); ok {
+		if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 			if title := promptTitle(u.first); title != "" {
 				s.Title, s.TitleManual, s.TitleSource = title, false, proto.TitleSourcePrompt
 				return
@@ -79,13 +83,13 @@ func agyStandInTitle(r proto.Session) bool {
 // agyNativeTitle is agy's own title for conversation, "" while it has none or its metadata cannot be read. agy rewrites
 // the file as its conversations go on and the list is built every second, so it is parsed again only when it changed.
 func (n *Node) agyNativeTitle(conversation string) string {
-	path := filepath.Join(n.agyDataRoot(), agyMetadataFile)
+	path := filepath.Join(n.agyRootKnownFor(conversation), agyMetadataFile)
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
 	n.mu.Lock()
-	book := n.agyTitles
+	book := n.agyTitles[path]
 	n.mu.Unlock()
 	// A file rewritten within the last second can keep its size and time through another write: read it again.
 	if book == nil || book.path != path || !sameAgyFile(info, book.file) || time.Since(info.ModTime()) <= time.Second {
@@ -93,7 +97,10 @@ func (n *Node) agyNativeTitle(conversation string) string {
 			return ""
 		}
 		n.mu.Lock()
-		n.agyTitles = book
+		if n.agyTitles == nil {
+			n.agyTitles = map[string]*agyTitleBook{}
+		}
+		n.agyTitles[path] = book
 		n.mu.Unlock()
 	}
 	return book.titles[conversation]

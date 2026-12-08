@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -20,16 +21,18 @@ type sourceSyncReader interface {
 // sourceSyncFacts reads live state outside the cached conversation snapshot.
 // A source that recovered should never be present in the next turn's context.
 func (s *Service) sourceSyncFacts(ctx context.Context, now time.Time, lang i18n.Lang, brief bool) []string {
+	lines, _ := s.readSourceSyncFacts(ctx, now, lang, brief)
+	return lines
+}
+
+func (s *Service) readSourceSyncFacts(ctx context.Context, now time.Time, lang i18n.Lang, brief bool) ([]string, error) {
 	source, ok := s.ext.(sourceSyncReader)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	incidents, err := source.SourceSyncIncidents(ctx)
-	if err != nil && len(incidents) == 0 {
-		return nil
-	}
 	var lines []string
 	for _, incident := range incidents {
 		if !incident.Health.AlertableAt(now) || brief && incident.Health.State != connectorwire.SyncReconnect && !incident.SustainedFor(now, time.Hour) {
@@ -38,7 +41,7 @@ func (s *Service) sourceSyncFacts(ctx context.Context, now time.Time, lang i18n.
 		lines = append(lines, sourceSyncCopy(lang, incident))
 	}
 	slices.Sort(lines)
-	return slices.Compact(lines)
+	return slices.Compact(lines), err
 }
 
 func (s *Service) addSourceSyncToSnapshot(ctx context.Context, snapshot *prompts.Snapshot) {
@@ -85,6 +88,7 @@ type sourceSyncCleanup interface {
 // Sweep on its own clock so an hour or day threshold can elapse between source
 // runs. The briefing can be off and cannot change the push thresholds.
 func (s *Service) sourceSyncLoop(ctx context.Context) {
+	ctx = db.Background(ctx)
 	b, ok := s.currentHub().(*BusHub)
 	if !ok || b.out == nil {
 		return

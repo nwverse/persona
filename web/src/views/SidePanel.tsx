@@ -1,18 +1,21 @@
-// The right-hand panel next to the page (docs/web/web.md "Side panel"): one at a time, chosen in lib/panel.ts. (A session's
-// terminal is not one: it is the agent page's own view, lib/session-view.ts.)
+// The right-hand panel next to the page (docs/web/web.md "Side panels"): one at a time, chosen in lib/panel.ts.
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
-import { closePanel, directoryPanelKey, panelOpener, popPanel, SidePanelBackContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
+import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
+import { ComposerSurfaceContext } from "../lib/composer-collapse";
 import { activeComposer } from "../lib/links";
 import { returnFocus } from "../ui/overlay";
 import { CHAT_MIN, PANEL_MIN, useLayout } from "../lib/layout";
+import { navigate } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
-import { cx, EASE, Loading } from "../ui/atoms";
+import { cx, IconButton, Loading } from "../ui/atoms";
+import { usePanelMotion } from "../ui/use-panel-motion";
 import { ResizeHandle } from "../ui/ResizeHandle";
 import { useCloseOnBack } from "../lib/back-close";
 import { mediaMatches, NARROW, PHONE, useMedia } from "../lib/viewport";
 import { t } from "../i18n";
 import { PageBoundary } from "./PageBoundary";
+import "./SidePanel.css";
 
 // Files, Git, the file viewer and a link load when one is first opened (#2673): with their viewers (sheets, Office,
 // compare, documents) they are a large part of the main bundle no first screen needs. So do a task's and an Agent's
@@ -24,13 +27,15 @@ const PreviewPanel = lazy(() => import("./session/PreviewPanel").then((m) => ({ 
 const ReviewPanel = lazy(() => import("./session/ReviewPanel").then((m) => ({ default: m.ReviewPanel })));
 const ChangesPanel = lazy(() => import("./session/ChangesPanel").then((m) => ({ default: m.ChangesPanel })));
 const LinkPanel = lazy(() => import("./link/LinkPanel").then((m) => ({ default: m.LinkPanel })));
+const ScreenPanel = lazy(() => import("./machines/ScreenPanel").then((m) => ({ default: m.ScreenPanel })));
 const ConversationTasksPanel = lazy(() => import("./chat/ConversationTasksPanel").then((m) => ({ default: m.ConversationTasksPanel })));
 const TaskPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ default: m.TaskPanel })));
 const AgentPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ default: m.AgentPanel })));
+const TerminalPanel = lazy(() => import("./session/TerminalPanel").then((m) => ({ default: m.TerminalPanel })));
 // a lead's Team (#5180): only on a lead's page, outside the first screen
 const TeamPanel = lazy(() => import("./chat/TeamPanel").then((m) => ({ default: m.TeamPanel })));
 // a session's Side sessions (#7944): the Team panel's layout, in the same chunk
-const SidesPanel = lazy(() => import("./chat/TeamPanel").then((m) => ({ default: m.SidesPanel })));
+const SidesPanel = lazy(() => import("./chat/SideQuestionPanel").then((m) => ({ default: m.SidesPanel })));
 // an Agent's Background tasks (#5421): opened by hand, outside the first screen
 const BackgroundPanel = lazy(() => import("./chat/BackgroundPanel").then((m) => ({ default: m.BackgroundPanel })));
 // a subagent's full conversation (#14323): shares SessionOverview's lazy chunk so overview -> detail needs no extra load
@@ -39,6 +44,9 @@ const SubagentPanel = lazy(() => import("./chat/SessionOverview").then((m) => ({
 const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m.UsagePanel })));
 // an Inbox chat item's conversation, beside the item (views/inbox/chat-panel.ts)
 const InboxChatPanel = lazy(() => import("./inbox/InboxChatPanel").then((m) => ({ default: m.InboxChatPanel })));
+const CardDetailsPanel = lazy(() => import("./chat/CardDetailsPanel").then((m) => ({ default: m.CardDetailsPanel })));
+// a pinned or referenced message opened beside the chat for side-by-side reading (#25420)
+const PinnedMessagePanel = lazy(() => import("./chat/PinnedMessagePanel"));
 
 const WIDTH_KEY = "persona.panelWidth";
 const DEFAULT_WIDTH = 600;
@@ -58,6 +66,9 @@ export interface SidePanelViewProps {
   width: number;
   minWidth?: number;
   maxWidth: number;
+  expandedRoom?: number;
+  onToggleExpanded?: () => void;
+  onOpenTerminal?: (mid: string, sid: string) => void;
   asideId?: string;
   asideRef?: Ref<HTMLElement>;
   pageKey?: string;
@@ -70,6 +81,36 @@ export interface SidePanelViewProps {
   onKeyDown?: KeyboardEventHandler<HTMLElement>;
   renderPanel?: (panel: Panel, actions: SidePanelRenderActions) => ReactNode;
   fallback?: ReactNode;
+  /** Over the page instead of beside it, while it opens or closes (ui/panel-motion.ts): the page keeps its layout. */
+  floating?: boolean;
+  /** It is closing: drawn as it goes, nothing in it takes the focus or a click. */
+  leaving?: boolean;
+}
+
+/** A wide screen's panel over the page while it moves: where its place beside the page is (the shell's padding and
+ *  the panel's own margins), with the gap to the page drawn around it, since it now covers the page's edge. */
+const FLOAT: CSSProperties = { position: "absolute", top: "var(--panel-gap)", bottom: "var(--panel-gap)", right: "var(--panel-gap)", margin: 0, zIndex: 20, boxShadow: "0 0 0 var(--panel-gap) var(--canvas)" };
+
+/** The page beside the panel: `<main>`, its sibling in the shell (App.tsx). */
+const pageBeside = (el: HTMLElement) => el.parentElement?.querySelector<HTMLElement>(":scope > main") ?? null;
+
+/** Resolves once what the panel shows is in, when it is still loading (its part's first use); nothing when it is. */
+function loaded(el: HTMLElement): Promise<void> | undefined {
+  const loading = () => Boolean(el.querySelector("[data-panel-loading]"));
+  if (!loading()) return undefined;
+  return new Promise((done) => {
+    const watch = new MutationObserver(() => {
+      if (loading()) return;
+      watch.disconnect();
+      done();
+    });
+    watch.observe(el, { childList: true, subtree: true });
+  });
+}
+
+/** Puts the panel over the page (or back beside it) at once, outside React: what the motion reads layouts around. */
+function floatAside(el: HTMLElement, over: boolean) {
+  for (const [k, v] of Object.entries(FLOAT)) el.style.setProperty(k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), over ? String(v) : "");
 }
 
 export interface SidePanelDeps {
@@ -242,7 +283,6 @@ function DefaultNarrowBridge({ render }: { render: (narrow: boolean) => ReactNod
   return <>{render(useMedia(NARROW))}</>;
 }
 
-/** Pure presentational view for the right-hand side panel. */
 const NON_TEXT_INPUT = new Set(["checkbox", "radio", "button", "submit", "reset", "range", "file", "image", "color"]);
 
 function isTextField(target: EventTarget | null): boolean {
@@ -253,6 +293,21 @@ function isTextField(target: EventTarget | null): boolean {
   return ce ? ce.getAttribute("contenteditable") !== "false" : Boolean((target as HTMLElement).isContentEditable);
 }
 
+function dismissOnEscape(e: KeyboardEvent | ReactKeyboardEvent<HTMLElement>, aside: HTMLElement, dismiss: () => void) {
+  const native = "nativeEvent" in e ? e.nativeEvent : e;
+  if (e.key !== "Escape" || e.defaultPrevented || native.isComposing || native.keyCode === 229) return;
+  if ([...document.querySelectorAll("[role=menu],[role=dialog],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+  // Keep the panel open in fields and keep the conversation's global Escape from interrupting an Agent.
+  e.stopPropagation();
+  if (isTextField(e.target)) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  const unsaved = aside.querySelector("[data-unsaved-edit]");
+  if (unsaved && !unsaved.dispatchEvent(new CustomEvent("persona:escape-unsaved", { cancelable: true }))) return;
+  dismiss();
+}
+
+/** Pure presentational view for the right-hand side panel. */
 export function SidePanelView({
   panel,
   maximized = false,
@@ -260,6 +315,9 @@ export function SidePanelView({
   width,
   minWidth = PANEL_MIN,
   maxWidth,
+  expandedRoom,
+  onToggleExpanded,
+  onOpenTerminal,
   asideId,
   asideRef,
   pageKey,
@@ -272,37 +330,30 @@ export function SidePanelView({
   onKeyDown,
   renderPanel,
   fallback,
+  floating,
+  leaving,
 }: SidePanelViewProps) {
   if (!panel) return null;
   const back = canGoBack ? onBack : undefined;
-  const handleKeyDown: KeyboardEventHandler<HTMLElement> = onKeyDown ?? ((e) => {
-    // Esc closes the panel from inside it, unless something in it (a field, a menu) or a dialog over it took the key
-    if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-    if ([...document.querySelectorAll("[role=menu],[role=dialog],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
-    if (isTextField(e.target)) {
-      // Keep the panel open while editing a text field, and stop propagation so ChatView's window Esc never interrupts a working agent.
-      e.stopPropagation();
-      return;
-    }
-    const unsaved = e.currentTarget.querySelector("[data-unsaved-edit]");
-    if (unsaved && !unsaved.dispatchEvent(new CustomEvent("persona:escape-unsaved", { cancelable: true }))) {
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    e.preventDefault();
-    // not also the conversation's Esc (it stops a running agent, ChatView)
-    e.stopPropagation();
-    // the focus goes back to the panel's button, or the message box (the close effect in SidePanel, #5155)
-    onClose();
-  });
+  const expanded = expandedRoom !== undefined;
+  const expandButton = onToggleExpanded && (
+    <IconButton
+      icon={expanded ? "collapse" : "expand"}
+      label={t(expanded ? "sidepanel.restore_split" : "sidepanel.expand_fullscreen")}
+      pressed={expanded}
+      onClick={onToggleExpanded}
+    />
+  );
   return (
     <aside
       ref={asideRef}
       id={asideId}
       data-side-panel=""
+      data-panel-expanded={expanded || undefined}
       aria-label={panelLabel(panel)}
-      onKeyDown={handleKeyDown}
+      inert={leaving || undefined}
+      tabIndex={-1}
+      onKeyDown={onKeyDown ?? ((e) => dismissOnEscape(e, e.currentTarget, expanded && onToggleExpanded ? onToggleExpanded : onClose))}
       // narrow: over the visible part of the page (--kb-top / --kb-h, lib/viewport.ts), so on iOS the terminal's key
       // bar sits on the keyboard instead of under it; fixed, it is outside #root's safe-area padding, so it keeps clear
       // of a landscape notch itself, as the drawer does
@@ -310,10 +361,10 @@ export function SidePanelView({
         "fixed inset-x-0 top-(--kb-top) z-30 flex h-(--kb-h) flex-col bg-page shadow-overlay max-lg:pr-[env(safe-area-inset-right)] max-lg:pl-[env(safe-area-inset-left)] lg:relative lg:inset-auto lg:top-auto lg:z-auto lg:h-auto lg:w-(--panel-w) lg:shrink-0 lg:border-l lg:border-line lg:shadow-none",
         maximized && "lg:hidden",
       )}
-      style={{ "--panel-w": `${width}px`, animation: `slide-in-right 260ms ${EASE} backwards` } as React.CSSProperties}
+      style={{ "--panel-w": `${width}px`, "--panel-room": expanded ? `${expandedRoom}px` : undefined, ...(floating ? FLOAT : null) } as CSSProperties}
     >
       {/* the panel is on the right: dragging its left edge left (or ArrowLeft) widens it */}
-      <ResizeHandle
+      {!expanded && <ResizeHandle
         edge="left"
         value={width}
         min={minWidth}
@@ -325,16 +376,24 @@ export function SidePanelView({
         title={t("sidepanel.resize_title")}
         controls={asideId}
         className="hidden lg:flex"
-      />
+      />}
       <div className="flex min-h-0 flex-1 flex-col">
         {/* a chunk gone after a hub redeploy reloads once, else shows a retry; never a blank panel */}
-        <SidePanelBackContext.Provider value={back}>
-          <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
-            <Suspense fallback={fallback ?? <div className="flex flex-1 items-center justify-center"><Loading /></div>}>
-              {renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
-            </Suspense>
-          </PageBoundary>
-        </SidePanelBackContext.Provider>
+        <ComposerSurfaceContext.Provider value="side-panel">
+          <SidePanelHeaderContext.Provider value={{
+            back,
+            backButton: back && <IconButton icon="arrowLeft" label={t("sidepanel.back")} onClick={back} />,
+            expandButton,
+            closeButton: <IconButton icon="x" label={t("sidepanel.close")} onClick={onClose} />,
+            openTerminal: onOpenTerminal,
+          }}>
+            <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
+              <Suspense fallback={fallback ?? <div data-panel-loading className="flex flex-1 items-center justify-center"><Loading /></div>}>
+                {renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
+              </Suspense>
+            </PageBoundary>
+          </SidePanelHeaderContext.Provider>
+        </ComposerSurfaceContext.Provider>
       </div>
     </aside>
   );
@@ -417,6 +476,23 @@ function SidePanelBody({
   const aside = useRef<HTMLElement>(null);
   const open = Boolean(panel);
 
+  const canExpand = !narrow && !maximized;
+  const [expandedEpoch, setExpandedEpoch] = useState<number | null>(null);
+  const expanded = canExpand && expandedEpoch === scopeEpoch;
+
+  // Opening and closing move (ui/panel-motion.ts): a closed panel stays drawn while it goes, and a new one is drawn
+  // over the page first, so nothing on the page is laid out before it moves. Without Web Animations (tests) or with
+  // reduced motion, it comes and goes at once. Closing from the expanded layout reveals the chat in one step.
+  const presence = usePanelMotion(panel, { enabled: !maximized && !expanded, side: "right", push: !narrow, page: pageBeside, float: floatAside, ready: loaded });
+  const drawn = presence.shown;
+  if (expandedEpoch !== null && (!drawn || !expanded)) setExpandedEpoch(null);
+  const leaving = presence.leaving;
+  const motionRef = presence.ref;
+  const setAside = useCallback((el: HTMLElement | null) => {
+    aside.current = el;
+    motionRef(el);
+  }, [motionRef]);
+
   const activeEpochRef = useRef(scopeEpoch);
   const minValidEpochRef = useRef(scopeEpoch);
   const activeWidthGenRef = useRef(widthGen);
@@ -429,9 +505,39 @@ function SidePanelBody({
   const capturedScopeToken = outerScopeToken;
   const isCurrent = () => activeEpochRef.current === capturedEpoch && readScopeTokenRef.current() === capturedScopeToken;
 
+  const toggleExpanded = () => {
+    if (isCurrent()) setExpandedEpoch(expanded ? null : scopeEpoch);
+  };
+
+  // Clicking a non-focusable part of the expanded panel can leave focus on the document. Listen after inner handlers
+  // and before the chat's window listener, then return focus to the panel so the next press uses its ordinary close.
+  useEffect(() => {
+    if (!expanded) return;
+    const onEscape = (e: KeyboardEvent) => {
+      const el = aside.current;
+      if (!el || !(e.target instanceof Node) || el.contains(e.target)) return;
+      dismissOnEscape(e, el, () => {
+        setExpandedEpoch(null);
+        el.focus({ preventScroll: true });
+      });
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [expanded]);
+
   const handleClose = () => {
     if (!isCurrent()) return;
     (depsRef.current?.closePanel ?? closePanel)();
+  };
+
+  const handleOpenTerminal = (mid: string, sid: string) => {
+    if (!isCurrent()) return;
+    if (narrow) {
+      navigate({ name: "session", mid, sid, view: "term" });
+      handleClose();
+    } else {
+      openPanel({ kind: "terminal", mid, sid }, { push: true });
+    }
   };
 
   const handleContextBack = () => {
@@ -538,7 +644,16 @@ function SidePanelBody({
       setMeasuredRoom({ gen: roomGen, value: fallbackRoom() });
       return;
     }
-    const measure = () => setMeasuredRoom({ gen: roomGen, value: main.getBoundingClientRect().width + el.getBoundingClientRect().width });
+    // over the page while it moves, the page has the whole room (less the gap the panel keeps from it)
+    // (the same room again draws nothing again: the page widening as a panel closes would redraw what is in it)
+    const measure = () => {
+      const style = getComputedStyle(el);
+      const gap = parseFloat(style.getPropertyValue("--panel-gap")) || 0;
+      // Include the margin: while expanded, its negative margin cancels out the width added over the chat.
+      const taken = el.style.position === "absolute" ? 0 : el.getBoundingClientRect().width + (parseFloat(style.marginLeft) || 0);
+      const value = main.getBoundingClientRect().width + taken - gap;
+      setMeasuredRoom((was) => (was.gen === roomGen && Math.abs(was.value - value) < 0.5 ? was : { gen: roomGen, value }));
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
@@ -596,16 +711,21 @@ function SidePanelBody({
     }
   };
 
-  const pageKey = panel ? (hasScope ? JSON.stringify([scopeEpoch, panel]) : JSON.stringify(panel)) : undefined;
+  const pageKey = drawn ? (hasScope ? JSON.stringify([scopeEpoch, drawn]) : JSON.stringify(drawn)) : undefined;
   const viewProps: SidePanelViewProps = {
-    panel,
+    panel: drawn,
+    floating: presence.floating,
+    leaving,
     maximized,
     canGoBack,
     width: shown,
     minWidth: PANEL_MIN,
     maxWidth: panelWidth(Infinity, room),
+    expandedRoom: expanded ? room : undefined,
+    onToggleExpanded: canExpand && open ? toggleExpanded : undefined,
+    onOpenTerminal: open ? handleOpenTerminal : undefined,
     asideId: id,
-    asideRef: aside,
+    asideRef: setAside,
     pageKey,
     contentKey: hasScope ? scopeEpoch : undefined,
     onClose: handleClose,
@@ -686,13 +806,17 @@ function panelLabel(p: Panel) {
   if (p.kind === "subagent") return t("sidepanel.subagent");
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
+  if (p.kind === "card-details") return t("ui-disclosure.details");
+  if (p.kind === "message") return t("chat-messagepins.panel_title");
+  if (p.kind === "screen") return t("sidepanel.screen");
+  if (p.kind === "terminal") return t("session-terminalpanel.title");
   return p.kind === "files" ? t("sidepanel.files") : p.kind === "git" ? "Git" : p.kind === "review" ? t("sidepanel.review") : p.kind === "changes" ? t("sidepanel.changes") : p.kind === "file" ? t("sidepanel.files") : p.kind === "preview" ? t("sidepanel.preview") : p.kind === "team" ? t("sidepanel.team") : p.kind === "sides" ? t("sidepanel.sides") : p.kind === "background" ? t("sidepanel.background") : p.kind === "task" ? t("sidepanel.task") : p.kind === "agent" ? t("sidepanel.agent") : t("sidepanel.link");
 }
 
 function body(p: Panel, onClose: () => void) {
   switch (p.kind) {
     case "files":
-      return <FilesPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} path={p.path} file={p.file} highlight={p.highlight} onClose={onClose} />;
+      return <FilesPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} path={p.path} file={p.file} highlight={p.highlight} kept={p.kept} onClose={onClose} />;
     case "git":
       return <GitPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} at={p.at} onClose={onClose} />;
     case "review":
@@ -700,16 +824,18 @@ function body(p: Panel, onClose: () => void) {
     case "changes":
       return <ChangesPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} opened={p} onClose={onClose} />;
     case "file":
-      return <FileViewerPanel key={`${p.mid}:${p.path}:${p.line ?? ""}-${p.to ?? ""}${p.readOnly ? ":ro" : ""}:${p.navigationId ?? ""}`} mid={p.mid} sid={p.sid} path={p.path} cwd={p.cwd} line={p.line} to={p.to} readOnly={p.readOnly} onClose={onClose} />;
+      return <FileViewerPanel key={`${p.mid}:${p.path}:${p.line ?? ""}-${p.to ?? ""}${p.readOnly ? ":ro" : ""}:${p.navigationId ?? ""}`} mid={p.mid} sid={p.sid} path={p.path} cwd={p.cwd} line={p.line} to={p.to} markdown={p.markdown} readOnly={p.readOnly} onClose={onClose} />;
     case "link":
       return <LinkPanel key={`${p.manager ?? ""} ${p.url}`} url={p.url} title={p.title} manager={p.manager} onClose={onClose} />;
     case "conversation-tasks":
       return <ConversationTasksPanel key={JSON.stringify([p.manager, p.mid, p.sid])} sid={p.sid} manager={p.manager} onClose={onClose} />;
     case "task":
-      return <TaskPanel key={p.todo} todoId={p.todo} onClose={onClose} />;
+      return <TaskPanel key={`${p.manager ?? ""}:${p.todo}`} todoId={p.todo} manager={p.manager} agent={p.agent} onClose={onClose} />;
     case "agent":
       // never a subagent's own conversation: openPanel opens its parent's instead (#5030, lib/subagent-link.ts)
       return <AgentPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} onClose={onClose} />;
+    case "terminal":
+      return <TerminalPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} onClose={onClose} />;
     case "team":
       return <TeamPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} worker={p.worker} at={p.at} onClose={onClose} />;
     case "sides":
@@ -722,9 +848,16 @@ function body(p: Panel, onClose: () => void) {
       return <SubagentPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} parentMid={p.parentMid} parentSid={p.parentSid} call={p.call} from={p.from} onClose={onClose} />;
     case "inbox-chat":
       return <InboxChatPanel key={p.key} chatKey={p.key} onClose={onClose} />;
+    case "card-details":
+      return <CardDetailsPanel key={p.key} detailsKey={p.key} onClose={onClose} />;
+    case "message":
+      // keyed by the conversation, not the message: switching pinned anchors keeps the panel mounted without remounting
+      return <PinnedMessagePanel key={`${p.mid}/${p.sid}`} panel={p} onClose={onClose} />;
     case "preview":
       return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} onClose={onClose} />;
     case "usage":
       return <UsagePanel key="usage" onClose={onClose} />;
+    case "screen":
+      return <ScreenPanel key={p.mid} mid={p.mid} onClose={onClose} />;
   }
 }

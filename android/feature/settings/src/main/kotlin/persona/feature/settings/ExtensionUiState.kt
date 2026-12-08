@@ -23,6 +23,7 @@ import persona.core.designsystem.JChartKind
 import persona.core.designsystem.JChartSeries
 import persona.core.designsystem.JStat
 import persona.core.designsystem.LocalizedFormats
+import persona.core.designsystem.PersonaGfmFlavourDescriptor
 import persona.core.designsystem.Tone
 import persona.core.designsystem.UiText
 import persona.core.designsystem.failureReasonText
@@ -36,12 +37,14 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import persona.core.domain.views.ViewExpr
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
-import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.html.entities.EntityConverter
 import org.intellij.markdown.parser.LinkMap
@@ -54,8 +57,8 @@ import kotlin.math.roundToLong
 // An extension's declarative UI (docs/extensions/extensions.md "Declarative UI"): drawing a view, its fields' values, its buttons. The
 // renderer is in ExtensionViewContent.kt; the pages that hold one are in ExtensionUiScreen.kt.
 
-/** Whether [ExtensionViewAction] triggers a server callback, a pushed page, or a validated local open target. */
-internal fun ExtensionViewAction.hasTarget(): Boolean = id.isNotEmpty() || push != null || !open.isNullOrEmpty()
+/** Whether [ExtensionViewAction] triggers a server callback, a pushed page, a validated local open target, or a local v14 `set`. */
+internal fun ExtensionViewAction.hasTarget(): Boolean = id.isNotEmpty() || push != null || !open.isNullOrEmpty() || !set.isNullOrEmpty()
 
 internal object ExtensionViewText {
     /** The four tones an extension may give, as the app's role colours; anything else is neutral. */
@@ -366,6 +369,12 @@ internal object ExtensionViewText {
         "scene" -> !item.alt.isNullOrBlank()
         // UI version 12: a map needs a viewport, markers, routes, or a text fallback.
         "map" -> item.viewport != null || !item.markers.isNullOrEmpty() || !item.routes.isNullOrEmpty() || !item.alt.isNullOrBlank()
+        // UI version 14: declarative visual primitives and reactive local controls.
+        "cell_strip" -> !item.cellStrip?.cells.isNullOrEmpty()
+        "matrix_grid" -> (item.matrixGrid?.columns ?: 0) in 1..16 && !item.matrixGrid?.cells.isNullOrEmpty()
+        "diagram" -> item.diagram != null && item.diagram!!.viewBox.size == 4 && item.diagram!!.nodes.isNotEmpty()
+        "formula" -> !item.formula?.terms.isNullOrEmpty()
+        "control_bar" -> item.controlBar != null && item.controlBar!!.bind.isNotBlank()
         else -> false
     }
 
@@ -399,7 +408,8 @@ internal object ExtensionViewText {
      * quotes and https links. Pictures become their words, other links their words; HTML is drawn as the text it is
      * (the renderer has no HTML).
      */
-    fun safeMarkdown(text: String): String = SafeMarkdown.sanitize(text.take(20_000), ::isHttps)
+    fun safeMarkdown(text: String, allowLinks: Boolean = true): String =
+        SafeMarkdown.sanitize(text.take(20_000)) { allowLinks && isHttps(it) }
 
     /**
      * AST-based sanitizer using the exact `org.intellij.markdown` GFM parser that `Markdown(...)` renders with:
@@ -409,7 +419,7 @@ internal object ExtensionViewText {
      */
     private object SafeMarkdown {
         private const val MAX_PASSES = 8
-        private val flavour = GFMFlavourDescriptor()
+        private val flavour = PersonaGfmFlavourDescriptor()
 
         fun sanitize(input: String, allowedUrl: (String?) -> Boolean): String {
             if (input.isEmpty()) return input
@@ -858,7 +868,11 @@ internal object ExtensionViewText {
     }
 
     /** Fields aren't drawn on a card (the hub refuses them there too): it opens a page for that. */
-    fun drawableOnCard(item: ExtensionViewItem): Boolean = item.type != "field" && item.type != "table" && item.type != "html" && drawable(item)
+    fun drawableOnCard(item: ExtensionViewItem): Boolean = when (item.type) {
+        "field", "html" -> false
+        "table" -> (item.sortable == true || !item.cellStyles.isNullOrEmpty()) && drawable(item)
+        else -> drawable(item)
+    }
 
     /** How deep pages pushed on each other may go (docs/extensions/extensions.md "Page navigation"). */
     const val MaxDepth = 8
@@ -1000,7 +1014,15 @@ internal data class ExtensionViewState(
     val controls: Map<String, String> = emptyMap(),
     /** The controls whose change is on its way (one request each at a time). */
     val sending: Set<String> = emptySet(),
+    /** Some hosts keep view bindings separate from the wire page. */
+    val visibilityModel: Map<String, JsonElement>? = null,
 ) {
+    val viewModel: Map<String, JsonElement> get() = visibilityModel ?: view?.model.orEmpty()
+    fun isVisible(visible: JsonElement?): Boolean = visible == null || ViewExpr.evalBoolean(visible, viewModel)
+
+    fun visibleItems(section: ExtensionViewSection): List<ExtensionViewItem> =
+        section.items.filter { isVisible(it.visible) }
+
     val busy: Boolean get() = loading || acting != null
 }
 
@@ -1123,6 +1145,11 @@ internal class ExtensionViewModel(
     }
 
     fun edit(name: String, value: String) = mutable.update { it.copy(values = it.values + (name to value)) }
+
+    fun bind(name: String, value: JsonElement) = mutable.update { state ->
+        val view = state.view ?: return@update state
+        state.copy(view = view.copy(model = JsonObject(ViewExpr.applyControlBind(state.viewModel, name, value))))
+    }
 
     /** The latest value waiting for a control whose change is on its way (sent once that one is back). */
     private val queued = HashMap<String, Pair<persona.core.contracts.api.ExtensionRowControl, String>>()

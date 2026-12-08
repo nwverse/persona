@@ -1,11 +1,15 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,14 +33,14 @@ func routedRoute(t *testing.T, e *routeEnv, id string) askRoute {
 func scheduledRoutineRouteEnv(t *testing.T) (*routeEnv, proto.Interaction) {
 	t.Helper()
 	e, ix := unattendedPermissionEnv(t, "")
-	sc := e.s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = append(sc.tasks, Task{
+	sc := e.s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	sc.Tasks = append(sc.Tasks, schedule.Task{
 		ID: "task_daily_report", Title: "Daily report", Prompt: "inspect status",
-		Repeat: repeatInterval, EveryMinutes: 30, Enabled: true,
+		Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true,
 		RunMachineID: "server", RunSessionID: ix.SessionID,
 	})
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	return e, ix
 }
 
@@ -127,12 +131,12 @@ func TestRoutedScheduledPermissionToMainAllows(t *testing.T) {
 	e.f.items = []proto.Item{{ID: "routine-input", Role: "user", Kind: proto.KindText,
 		Text: "Inspect the daily report", Source: &proto.MessageSource{Kind: proto.SourcePatrol}}}
 	e.f.mu.Unlock()
-	sc := e.s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = append(sc.tasks, Task{ID: "task_routine", Title: "Daily report", Prompt: "inspect status",
-		Repeat: repeatInterval, EveryMinutes: 30, Enabled: true,
+	sc := e.s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_routine", Title: "Daily report", Prompt: "inspect status",
+		Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true,
 		RunMachineID: "server", RunSessionID: "routine-run"})
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 
 	ix := askPermission("ix_routine_main", "routine-run")
 	ix.MachineID, ix.SessionTitle = "server", "assistant"
@@ -429,18 +433,14 @@ func TestRoutedSupervisorPermissionReportsUserResolution(t *testing.T) {
 	}
 }
 
-// TestScheduleBoundSupervisorOwnerPermissionStillRefused pins the #18719 boundary
-// against the route-backed admission. A schedule created from a supervising
-// conversation keeps that conversation as Task.SessionID unless the run asks
-// for a fresh conversation (schedule.go: the one-shot follow-up binding), so
-// unattendedAssistantConversation matches a supervisor source too. A permission
-// raised in that supervisor's background round is durably routed to main (an
-// internal reviewer never sends a supervisor's own card downwards); when the
-// owner messages the supervisor conversation before main answers, the latest
-// turn is owner-started and the card is the owner's under #18719. Main's
-// Allow must then fall through to the assistant-conversation refusal, never be
-// admitted by the schedule-binding disjunct with the supervisor unattended
-// proof skipped.
+// TestScheduleBoundSupervisorOwnerPermissionStillRefused pins the #18719 boundary against the route-backed admission. A
+// schedule created from a supervising conversation keeps that conversation as Task.SessionID unless the run asks for a
+// fresh conversation (schedule.go: the one-shot follow-up binding), so unattendedAssistantConversation matches a
+// supervisor source too. A permission raised in that supervisor's background round is durably routed to main (an
+// internal reviewer never sends a supervisor's own card downwards); when the owner messages the supervisor conversation
+// before main answers, the latest turn is owner-started and the card is the owner's under #18719. Main's Allow must
+// then fall through to the assistant-conversation refusal, never be admitted by the schedule-binding disjunct with the
+// supervisor unattended proof skipped.
 func TestScheduleBoundSupervisorOwnerPermissionStillRefused(t *testing.T) {
 	e := newRouteEnv(t, nil, true) // conv1 = main; the default env also has the short-id lead1
 	// Use a real-shape leader conversation id (the answer path resolves session ids
@@ -460,14 +460,14 @@ func TestScheduleBoundSupervisorOwnerPermissionStillRefused(t *testing.T) {
 
 	// The schedule is bound to the leader conversation itself (the
 	// Task.SessionID binding a follow-up created from that conversation keeps).
-	sc := e.s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = append(sc.tasks, Task{
+	sc := e.s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	sc.Tasks = append(sc.Tasks, schedule.Task{
 		ID: "task_lead_followup", Title: "Leader follow-up", Prompt: "continue the review",
-		Repeat: repeatInterval, EveryMinutes: 30, Enabled: true,
+		Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true,
 		MachineID: "server", SessionID: leadSID,
 	})
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 
 	// The raising turn is a background supervision round: at routing time the
 	// card is not owner-started, so the #18719 owner shortcut does not fire and
@@ -553,8 +553,13 @@ func TestRoutedRoutineNonPermissionCardOwnerFlipRefused(t *testing.T) {
 				"Daily report", assistantHome, "claude"); err != nil {
 				t.Fatal(err)
 			}
+			settleOriginsBackfill(t, e.s) // the link's publication follows up before the agent blocks on its card
 			// The env's current turn is the patrol round (unattended) at routing time.
 			ix := tc.ix()
+			// Its agent waits on the card, so its row says blocked; a screen card of a working agent is dropped.
+			list, _ := e.d.Sessions("server")
+			list[slices.IndexFunc(list, func(s proto.Session) bool { return s.SessionID == ix.SessionID })].Status = proto.StatusBlocked
+			e.d.setSessions("server", list)
 			done := e.raise(ix)
 			e.noticeWith("lead1", "interaction_id="+ix.ID)
 			if route := routedRoute(t, e, ix.ID); len(route.ladder) == 0 || route.ladder[0] != "lead1" {

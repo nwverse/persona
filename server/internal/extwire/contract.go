@@ -40,10 +40,12 @@ const (
 	// ScopeDecisionsRaise lets an explicitly authorized caller raise, poll and
 	// withdraw its own pending owner decisions. It never grants owner answers.
 	ScopeDecisionsRaise = "decisions.raise"
-	// ScopeLeadersRead: being told of directions (leader.changed) and what they report (leader.report), and listing
-	// them (GET /api/v1/assistant/leaders); #3484. A direction need not have a Persona conversation (#8236).
+	// ScopeLeadersRead: being told of directions (leader.changed) and what they report (leader.report), listing them
+	// (GET /api/v1/assistant/leaders), and reading one direction's details and filed sessions
+	// (GET /api/v1/assistant/directions/{id}); #3484, #22440. A direction need not have a Persona conversation (#8236).
 	ScopeLeadersRead = "leaders.read"
-	// ScopeLeadersWrite: creating a conversationless direction and reporting any current direction's progress.
+	// ScopeLeadersWrite: creating a conversationless direction, reporting any current direction's progress, and filing
+	// sessions under a direction (PUT /api/v1/assistant/sessions/{mid}/{sid}/direction); #8236, #22440.
 	// It does not imply ScopeLeadersRead.
 	ScopeLeadersWrite = "leaders.write"
 	// ScopeAssistantDispatchPolicy: reading and writing the assistant's dispatch policy
@@ -88,6 +90,10 @@ const (
 	ScopeAgentsAttention = "agents.attention"
 	// ScopeCallPrefix and an extension's id: calling that extension's own HTTP (/api/v1/extensions/<id>/…).
 	ScopeCallPrefix = "extensions.call:"
+	// ScopeDeviceRelayPrefix and a channel name: discovering and calling paired full-access devices that
+	// advertised that named relay channel over /api/v1/ws. Granted by exact channel name only; never covered
+	// by legacy hub_api / InEveryScope.
+	ScopeDeviceRelayPrefix = "device.relay:"
 )
 
 // ProviderModel is one model of a provider.

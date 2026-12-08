@@ -3,13 +3,16 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -23,15 +26,22 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 	var out any
 	var err error
 	switch p.AppID + " " + p.Method {
-	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
-		list := []assistantwire.Setting{}
-		for _, s := range h.selfSettings() {
-			list = append(list, assistantwire.Setting{Key: s.key, Title: s.title, About: s.about, Value: s.value, Actions: s.actions()})
+	case assistantwire.AppSettings + " " + assistantwire.AppSettingsCopyTarget:
+		var req assistantwire.SettingsCopyRelay
+		if err := json.Unmarshal(p.Params, &req); err != nil {
+			return nil, true, err
 		}
+		out = h.forwardSettingsCopyTarget(ctx, from, req)
+	case assistantwire.AppSettings + " " + assistantwire.SettingsListFiltered:
+		// The hub's own settings as they are, whatever the filter: the manager matches and trims them with its own
+		// (settingscatalog). That is the manager's logic; the hub links none of it (#23437).
+		out = assistantwire.SettingsCatalog{Settings: h.selfCatalog()}
+	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
+		list := h.selfCatalog()
 		for _, s := range h.managerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
 			list = append(list, assistantwire.Setting{Key: s.Key, Title: s.Title, About: s.About, Value: s.Value, Actions: s.Actions})
 		}
-		out = map[string]any{"settings": list}
+		out = assistantwire.SettingsCatalog{Settings: list}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyQuietGet:
 		out = map[string]bool{"quiet": h.push.quietNow()}
 	case assistantwire.AppDevices + " " + assistantwire.DevicesDescribeMethod:
@@ -54,6 +64,24 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 			return nil, true, fmt.Errorf("Agents display settings returned HTTP %d", res.Status)
 		}
 		return res.Body, true, nil
+	case assistantwire.AppReviews + " " + assistantwire.ReviewsList:
+		var req assistantwire.ReviewsListParams
+		if len(p.Params) > 0 {
+			if err := json.Unmarshal(p.Params, &req); err != nil {
+				return nil, true, err
+			}
+		}
+		out, err = h.assistantReviewsList(ctx, from, req)
+	case assistantwire.AppReviews + " " + assistantwire.ReviewsGet:
+		var req assistantwire.ReviewsGetParams
+		if err := json.Unmarshal(p.Params, &req); err != nil || strings.TrimSpace(string(req.ID)) == "" {
+			return nil, true, errors.New("reviews.get requires id")
+		}
+		out, err = h.assistantReviewsGet(ctx, from, req)
+	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePrefTargets:
+		out = h.devicePrefTargets()
+	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePref:
+		out, err = h.relayDevicePref(ctx, p.Params)
 	default:
 		return nil, false, nil
 	}
@@ -66,6 +94,144 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 
 // devicesDescribeMost is how many devices one devices.describe names.
 const devicesDescribeMost = 16
+
+func derefTime(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
+}
+
+func (h *Hub) assistantReviewsList(ctx context.Context, from string, req assistantwire.ReviewsListParams) (assistantwire.ReviewsListResult, error) {
+	store := h.reviewStore()
+	if store == nil {
+		return assistantwire.ReviewsListResult{}, errors.New("review store unavailable")
+	}
+	sourceMachine := strings.TrimSpace(req.SourceMachine)
+	sourceSession := strings.TrimSpace(req.SourceSession)
+	if sourceMachine != "" && !h.reviewOwnedBy(ctx, from, sourceMachine) {
+		return assistantwire.ReviewsListResult{}, noDevice(sourceMachine)
+	}
+	allowed, excluded, restrict := h.reviewMachineScope(ctx, from)
+	snaps, err := store.ListReviewSnapshotsScoped(ctx, sourceMachine, sourceSession, db.ReviewSnapshotListScope{
+		AllowedMachines:   allowed,
+		ExcludedMachines:  excluded,
+		RestrictToAllowed: restrict,
+	})
+	if err != nil {
+		return assistantwire.ReviewsListResult{}, err
+	}
+	now := time.Now().UTC()
+	out := assistantwire.ReviewsListResult{
+		Reviews: make([]assistantwire.ReviewShareSummary, 0, len(snaps)),
+	}
+	for _, s := range snaps {
+		if !req.IncludeRevoked && s.RevokedAt != nil {
+			continue
+		}
+		if !h.reviewOwnedBy(ctx, from, s.SourceMachine) {
+			continue
+		}
+		out.Reviews = append(out.Reviews, reviewShareSummaryWire(s, now))
+	}
+	return out, nil
+}
+
+func (h *Hub) assistantReviewsGet(ctx context.Context, from string, req assistantwire.ReviewsGetParams) (assistantwire.ReviewsGetResult, error) {
+	store := h.reviewStore()
+	if store == nil {
+		return assistantwire.ReviewsGetResult{}, errors.New("review store unavailable")
+	}
+	snap, _, comments, err := store.ReviewSnapshotByID(ctx, strings.TrimSpace(string(req.ID)))
+	if err != nil {
+		return assistantwire.ReviewsGetResult{}, err
+	}
+	if !h.reviewOwnedBy(ctx, from, snap.SourceMachine) {
+		return assistantwire.ReviewsGetResult{}, db.ErrReviewNotFound
+	}
+	now := time.Now().UTC()
+	sectionTitles := reviewSectionLabels(snap.Markdown)
+	enriched := enrichCommentsSectionLabels(comments, snap.Markdown)
+	sectionKey := strings.TrimSpace(req.SectionKey)
+	wireComments := make([]assistantwire.ReviewShareComment, 0)
+	if req.IncludeComments || sectionKey != "" {
+		for _, c := range enriched {
+			if sectionKey != "" && c.SectionKey != sectionKey {
+				continue
+			}
+			wireComments = append(wireComments, assistantwire.ReviewShareComment{
+				ID:                   assistantwire.ReviewShareCommentID(c.ID),
+				ParentID:             c.ParentID,
+				SectionKey:           c.SectionKey,
+				SectionLabel:         c.SectionLabel,
+				AuthorName:           c.AuthorName,
+				AuthorRole:           assistantwire.ReviewAuthorRole(c.AuthorRole),
+				Visibility:           c.Visibility,
+				InviteLabel:          c.InviteLabel,
+				QuoteText:            c.QuoteText,
+				QuoteStart:           c.QuoteStart,
+				QuoteEnd:             c.QuoteEnd,
+				ResolutionStatus:     assistantwire.ReviewResolutionStatus(c.ResolutionStatus),
+				ResolutionNote:       c.ResolutionNote,
+				ResolvedBy:           c.ResolvedBy,
+				ResolvedAt:           derefTime(c.ResolvedAt),
+				ResolvedInSnapshotID: assistantwire.ReviewShareID(c.ResolvedInSnapshotID),
+				Body:                 c.Body,
+				CreatedAt:            c.CreatedAt,
+			})
+		}
+	}
+	events, err := store.ReviewCommentEvents(ctx, snap.ID)
+	if err != nil {
+		events = nil
+	}
+	wireEvents := make([]assistantwire.ReviewShareCommentEvent, 0, len(events))
+	for _, ev := range events {
+		wireEvents = append(wireEvents, assistantwire.ReviewShareCommentEvent{
+			ID:            assistantwire.ReviewShareCommentEventID(ev.ID),
+			CommentID:     assistantwire.ReviewShareCommentID(ev.CommentID),
+			ActorRole:     assistantwire.ReviewAuthorRole(ev.ActorRole),
+			ActorName:     ev.ActorName,
+			EventKind:     assistantwire.ReviewCommentEventKind(ev.EventKind),
+			FromStatus:    assistantwire.ReviewResolutionStatus(ev.FromStatus),
+			ToStatus:      assistantwire.ReviewResolutionStatus(ev.ToStatus),
+			Note:          ev.Note,
+			RefSnapshotID: assistantwire.ReviewShareID(ev.RefSnapshotID),
+			RefSessionID:  assistantwire.ReviewShareSessionID(ev.RefSessionID),
+			CreatedAt:     ev.CreatedAt,
+		})
+	}
+	return assistantwire.ReviewsGetResult{
+		Review:        reviewShareSummaryWire(*snap, now),
+		Comments:      wireComments,
+		Events:        wireEvents,
+		SectionTitles: sectionTitles,
+	}, nil
+}
+
+func reviewShareSummaryWire(s db.ReviewSnapshot, now time.Time) assistantwire.ReviewShareSummary {
+	return assistantwire.ReviewShareSummary{
+		ID:                   assistantwire.ReviewShareID(s.ID),
+		TokenPreview:         s.TokenPreview,
+		Title:                s.Title,
+		Status:               assistantwire.ReviewShareStatus(reviewSnapshotStatus(s, now)),
+		Locked:               s.Locked,
+		HasPasscode:          s.HasPasscode,
+		SourceMachine:        s.SourceMachine,
+		SourceSession:        s.SourceSession,
+		SourceItemID:         assistantwire.ReviewShareSourceItemID(s.SourceItemID),
+		SupersedesSnapshotID: assistantwire.ReviewShareID(s.SupersedesSnapshotID),
+		CommentCount:         s.CommentCount,
+		UnreadCommentCount:   s.UnreadCommentCount,
+		OpenCommentCount:     s.OpenCommentCount,
+		ResolvedCommentCount: s.ResolvedCommentCount,
+		AssetCount:           s.AssetCount,
+		ExpiresAt:            derefTime(s.ExpiresAt),
+		RevokedAt:            derefTime(s.RevokedAt),
+		CreatedAt:            s.CreatedAt,
+		UpdatedAt:            s.UpdatedAt,
+	}
+}
 
 // describeDevices names those of ids that are the owner's signed-in devices at now (#21320): a full or read-only
 // credential that is neither revoked nor expired, and not a computer's Persona Link. What it was made for is its

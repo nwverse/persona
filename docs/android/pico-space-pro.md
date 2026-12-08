@@ -42,6 +42,34 @@ Connect the headset to your computer with ADB, start the Persona hub and run
 runtimes available on that computer. To switch hubs or recover a connection, open **Settings → Connection**.
 For hands-free input, grant microphone access when you open voice input.
 
+## Connecting through an SSH tunnel
+
+A headset that cannot reach the hub's addresses (another network, no VPN) can go through an SSH server that can, the
+same way the phone apps do (`docs/operations/network.md` "Connecting to hub through SSH (fallback when direct access
+fails)"; #25397). **Settings › Connection › SSH tunnel** holds one route for the headset: host, port, user, tunnel target,
+the pinned server key and **Always use SSH**.
+
+- **Set it up before pairing** when the headset has no other way to the hub. Pairing first asks the link's addresses
+  (they are the hub's own, so a headset on the hub's network never needs the tunnel), then, when none of them answered,
+  redeems the code through the tunnel; with **Always use SSH** it goes through the tunnel first. A code that reached the
+  hub is never sent again through the tunnel (it is used up), and an `adb reverse` link (`http://127.0.0.1`) never takes
+  it. The hub is saved under the link's addresses and the ones it lists, never the tunnel's loopback port.
+- **The live connection** passes the route to `OkHttpHubConnection` as its tunnel, so it picks its way in the phone's
+  order (`HubWay`): direct first, the tunnel when no address answers (direct is asked again every 2 minutes), or the
+  tunnel first with **Always use SSH**. While it goes through the tunnel, the connection, the hub's web pages and Remote
+  Screen use `http://127.0.0.1:<port>`, which the WebViews accept as an explicit loopback tunnel.
+- **Device key**: one Ed25519 key per headset, made the first time the section opens, its seed encrypted with Space
+  Pro's Android Keystore key (`SpaceProTunnelStore`, beside `SecureHubStore`; the app allows no backups). The section shows
+  the restricted line for the server (`restrict,port-forwarding,permitopen="<target>" ssh-ed25519 … persona-PICO-Space-Pro`)
+  with a copy button. An unreadable key is reported, never replaced.
+- **Server key**: **Test connection and save** signs in and opens one forward to the target; a server key not pinned yet,
+  or another one, is shown for the user to confirm before anything is saved.
+- The route and key stay when the hub is disconnected: they are how this headset reaches its hub, not part of a pairing.
+  Deleting the tunnel leaves the server's `authorized_keys` line to the user.
+
+The code is in `android/spacepro/src/main/kotlin/persona/spacepro/tunnel/`; the tunnels themselves are the phone's
+(`android/core/hub/src/main/kotlin/persona/core/hub/tunnel/`). There is no local SOCKS5 proxy or in-app tunnel on Space Pro.
+
 ## Native module architecture (`android/spacepro`)
 
 `:spacepro` reuses Persona's pure-Kotlin and shared core modules instead of duplicating protocol or domain rules:
@@ -162,6 +190,12 @@ What ships, what needs a headset to confirm, and what is still deferred. Nothing
 - **App Functions**: `BasePersonaAppFunctionService` declares the seven entry functions with `androidx.appfunctions` 1.0.0; its compiler generates `PersonaAppFunctionService` and the function XML, and the manifest registers the service with `BIND_APP_FUNCTION_SERVICE`. Each function only starts `LaunchActivity` with the same intent action and extras as the `am start` examples (`android/spacepro/src/main/kotlin/persona/spacepro/hooks/AppFunctionDispatcher.kt`). The one difference is `enterDemo`: it replaces the workspace (it disconnects the hub and drops an unsent draft and photos), so while Persona is connected to a hub the App Function returns `accepted=false` with a "connected to a hub" detail and leaves that switch to the person. The `ACTION_ENTER_DEMO` intent has no such check and still switches, as it did before App Functions. `openAgentWindow`'s ids and `openRemoteScreen`'s `machineId` default to null, so the function XML publishes them as optional and a caller can leave them out. Without a `machineId`, `openRemoteScreen` shows the computer already chosen, else an online computer with Screen Sharing on, then any online computer. Identifiers are `persona.spacepro.hooks.BasePersonaAppFunctionService#<method>`, so renaming a method is a public change. Callers today are `adb` only (the platform also lets Persona's own package call them); a system assistant needs `EXECUTE_APP_FUNCTIONS`, and PICO does not document one that calls App Functions, so the functions are ready for system assistants and testable with adb. Settings and the Agents hooks panel show whether App Functions are available on the system; that check reads the API level and the App Functions manager, not whether the system has indexed Persona's functions. A function returns `accepted=true` / "requested" once Android has the start request, which a background-start block can still stop without telling the caller. Device-gated and unverified on a device: PICO OS 6 must report API 36 or later, and indexing on API 36 (as opposed to 37) has not been checked.
 - **Photo attachments**: the composer's Take photo button asks the system camera app (`ACTION_IMAGE_CAPTURE`) for a picture through `android/spacepro/src/main/kotlin/persona/spacepro/photo/PhotoCaptureActivity.kt`, scales it on the phone composer's size ladder (`android/spacepro/src/main/kotlin/persona/spacepro/photo/PhotoSizingPolicy.kt`) within the hub's image limits for the session's agent, uploads it to the computer's attachments and sends it in an `<attached_images>` block as the phone does. Each missing piece degrades to a plain message: no camera, no camera app, refused access, cancelled (silent), offline, too large, an older hub. A message that fails keeps its words and the uploaded photo, so retrying does not upload again. The camera button sits next to the text field in the Assistant and session composers; Demo Mode hides it. The manifest declares `android.hardware.camera.any` as not required, so a headset without a camera can still install the app. Device-gated: whether PICO OS ships a camera app that answers the intent.
 - **Deferred**: a native RFB client in place of the hub `/screen` page, in-app camera capture (waits for device evidence that `CameraManager.getCameraIdList()` is non-empty on a Space Pro), CameraX scanning, and a new-conversation button.
+
+## Overview glance window (#21529)
+
+A small window (`persona_overview_window`, 440 × 640 dp) with the web Overview's morning glance, to read with a head turn while working in other windows: what needs you (with Review, which opens the cockpit's reviewer), what to follow up (overdue marked, at most three of the last week, then due today and in the next three days, then those waiting on someone; older or extra overdue ones are counted in one line), what was done yesterday, the computers online with their CPU and memory (75 % and 90 % raise the colour, as on the web), and today's and yesterday's tokens. `android/spacepro/src/main/kotlin/persona/spacepro/state/OverviewGlance.kt` builds it from what the cockpit already reads (to-dos, machines, pending interactions, `/usage/days`) plus each computer's latest `/metrics` sample, following `web/src/lib/morning.ts`; it is pinned by JVM tests. The window reads the hub again every minute while it is open. "Done yesterday" counts to-dos closed yesterday in the headset's time zone, not the briefing routine's `brief`, which this client does not read.
+
+**No head-locked or follow window on PICO OS 6.** PICO Spatial SDK 6.3.4 (checked with `javap` on the BOM's `ui-foundation`, `ui-platform` and `core` artifacts) gives a `WindowContainer` only a default size, form, world scale and a `Placement` beside another container (top, bottom, left or right); `SpatialNavigator` can open, close, minimize and restore one, and `SpatialContainerRecenterManager` only reports the system Recenter. Nothing moves an open window or keeps it in front of the head. Head anchoring exists only for ECS entities (`AnchorEntity` / `AnchorComponent` with `AnchorTarget.createCameraTarget()`), and PICO documents `AnchorEntity` as effective only in Full Space, which would hide every other window. So the Overview is an ordinary world-fixed window the user can drag anywhere, and the cockpit title bar's **Overview** button opens it; while it is open the same button reads **Bring overview here** and closes and reopens it, so the system places it again where the user looks. The system Recenter (hold the Home button) also brings every window back. Device-gated: where PICO OS 6 places a reopened window has not been checked on a headset.
 
 ## Installing and launching on PICO Space Pro
 

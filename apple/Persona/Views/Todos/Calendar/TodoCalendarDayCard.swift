@@ -8,7 +8,7 @@ import SwiftUI
 /// Show Day opens the day's time axis, as a tap on the day did before.
 struct TodoCalendarDayCard: View {
     var day: Date
-    /// The day's to-dos and events, in the month's order.
+    /// The day's to-dos and events, in the card's order (`TodoCalendar.cardOrder`: open first, the most urgent on top).
     var entries: [CalendarEntry]
     /// The to-dos they come from: a row's project and Agent.
     var todos: [TodoItem]
@@ -17,6 +17,11 @@ struct TodoCalendarDayCard: View {
     var tick: ((CalendarEntry) -> Void)?
     /// "Change Due Date…" for VoiceOver and Switch Control (#2045); nil where nothing is moved.
     var reschedules: Bool
+    /// The page's own save and New To-Do sheet (`TodoCalendarView.host`); nil for the to-dos store's.
+    var host: TodoCalendarHost? = nil
+    /// A to-do of a page that opens it on its own page (`TodoCalendarView.host`): the card closes first. Nil opens it
+    /// in the card.
+    var openOutside: ((String) -> Void)? = nil
     var showDay: () -> Void
     var close: () -> Void
     /// An Agent opened from a to-do's page in the card: the card goes first. Not `openAgent`: a stored property's name
@@ -25,6 +30,7 @@ struct TodoCalendarDayCard: View {
     @Binding var detent: PresentationDetent
     /// The page's "+" while the card is up: New To-Do due on its day, over it.
     @Binding var adding: TodoCalendarSlot?
+    var onCreated: ((TodoItem) -> Void)?
     /// The card's top in the window, measured once it is up (the months keep the picked week above it).
     var top: (CGFloat) -> Void
 
@@ -74,10 +80,10 @@ struct TodoCalendarDayCard: View {
             CalendarEventSheet(event: event)
         }
         .sheet(item: $rescheduling) { todo in
-            TodoRescheduleSheet(todo: todo)
+            TodoRescheduleSheet(todo: todo, write: host?.write)
         }
         .sheet(item: $adding) { slot in
-            TodoQuickAddSheet(slot: slot)
+            if let host { host.newToDo(slot) } else { TodoQuickAddSheet(slot: slot, onCreated: onCreated) }
         }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top($0) } // perf-ok: only y, taken once per card (TodoCalendarView.cardTop)
         .accessibilityIdentifier("todo.calendar.dayCard")
@@ -124,7 +130,7 @@ struct TodoCalendarDayCard: View {
 
     private func open(_ entry: CalendarEntry) {
         switch entry.source {
-        case .todo(let id): path.append(TodoDetailRoute(id: id))
+        case .todo(let id): if let openOutside { openOutside(id) } else { path.append(TodoDetailRoute(id: id)) }
         case .event: shownEvent = entry
         }
     }

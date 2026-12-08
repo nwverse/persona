@@ -10,18 +10,20 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The settings are the assistant's: hub.json's (the hello) are their defaults, a saved machine the hub no longer has
-// is not used, and the hub gets what its features need in every snapshot (the profile, with the conversations its
-// nodes keep listing).
+// Assistant settings: hub defaults, a vanished saved machine is ignored, and every snapshot carries the profile.
 func TestSettingsAndTheProfile(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -52,8 +54,7 @@ func TestSettingsAndTheProfile(t *testing.T) {
 	}
 }
 
-// PUT /api/v1/assistant checks what it is given (a machine the hub has, a time zone, a launcher that runs Claude
-// Code, Codex or an assistant runtime), puts a launcher into Model configuration › Main chat too, and answers the view.
+// PUT validates machine/timezone/launcher, mirrors the main-chat model choice and answers the view.
 func TestPutSettings(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -61,19 +62,19 @@ func TestPutSettings(t *testing.T) {
 	s := newTestService(t, f)
 	put := func(body string) (int, map[string]any) {
 		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant?manager=assistant", strings.NewReader(body)))
 		out := map[string]any{}
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
-	for _, bad := range []string{`{"machine_id":"nowhere"}`, `{"timezone":"Mars/Base"}`, `{"launcher":"gemini-l"}`} {
+	for _, bad := range []string{`{"machine_id":"nowhere"}`, `{"timezone":"Mars/Base"}`, `{"launcher":"gemini-l"}`, `{"approval_plain_explain":"true"}`, `{"memory_entity_non_main":"yes"}`, `{"memory_applicability":"yes"}`} {
 		if code, out := put(bad); code != http.StatusBadRequest {
 			t.Fatalf("%s: %d %v", bad, code, out)
 		}
 	}
-	code, out := put(`{"launcher":"codex-l","timezone":"Asia/Shanghai","main":"m1","main_tasks_quiet":false,"approval_mirror_main":false,"notes":"关于我"}`)
+	code, out := put(`{"launcher":"codex-l","timezone":"Asia/Shanghai","main":"m1","main_tasks_quiet":false,"approval_mirror_main":false,"memory_entity_non_main":true,"memory_applicability":true,"notes":"关于我"}`)
 	if code != http.StatusOK || out["launcher"] != "codex-l" || out["timezone"] != "Asia/Shanghai" || out["main"] != "m1" ||
-		out["main_tasks_quiet"] != false || out["approval_mirror_main"] != false || out["notes_effective"] != "关于我" || out["cwd"] != "/home/me/.persona/assistant" {
+		out["main_tasks_quiet"] != false || out["approval_mirror_main"] != false || out["memory_entity_non_main"] != true || out["memory_applicability"] != true || out["notes_effective"] != "关于我" || out["cwd"] != "/home/me/.persona/assistant" {
 		t.Fatalf("PUT: %d %v", code, out)
 	}
 	if r := modelRecordOf(t, s, "assistant"); r.Binding.Provider != "launcher.codex-l" {
@@ -88,19 +89,19 @@ func TestPutSettings(t *testing.T) {
 	if code, out := put(`{"main_background_folded":false}`); code != http.StatusOK || out["main_background_folded"] != false {
 		t.Fatalf("main_background_folded off: %d %v", code, out["main_background_folded"])
 	}
-	// The sidebar's Recent leaves the scheduled tasks' chats out until the user says otherwise (#8324); the answer says
-	// what is in effect, a write the field is missing from keeps it.
-	if code, out := put(`{}`); code != http.StatusOK || out["recent_task_chats"] != false {
-		t.Fatalf("recent_task_chats default: %d %v", code, out["recent_task_chats"])
+	// Unset opt-ins default off. Patching another setting keeps both opted-in values.
+	const explainKey = "approval_plain_explain"
+	if code, out := put(`{}`); code != http.StatusOK || out["recent_task_chats"] != false || out[explainKey] != false {
+		t.Fatalf("assistant opt-ins default: %d %v", code, out)
 	}
-	if code, out := put(`{"recent_task_chats":true}`); code != http.StatusOK || out["recent_task_chats"] != true {
-		t.Fatalf("recent_task_chats on: %d %v", code, out["recent_task_chats"])
+	if code, out := put(`{"recent_task_chats":true,"approval_plain_explain":true}`); code != http.StatusOK || out["recent_task_chats"] != true || out[explainKey] != true {
+		t.Fatalf("assistant opt-ins on: %d %v", code, out)
 	}
-	if code, out := put(`{"main_background_folded":true}`); code != http.StatusOK || out["recent_task_chats"] != true {
-		t.Fatalf("recent_task_chats kept by another write: %d %v", code, out["recent_task_chats"])
+	if code, out := put(`{"main_background_folded":true}`); code != http.StatusOK || out["recent_task_chats"] != true || out[explainKey] != true {
+		t.Fatalf("assistant opt-ins kept by another write: %d %v", code, out)
 	}
-	if code, out := put(`{"recent_task_chats":false}`); code != http.StatusOK || out["recent_task_chats"] != false {
-		t.Fatalf("recent_task_chats off: %d %v", code, out["recent_task_chats"])
+	if code, out := put(`{"recent_task_chats":false,"approval_plain_explain":false}`); code != http.StatusOK || out["recent_task_chats"] != false || out[explainKey] != false {
+		t.Fatalf("assistant opt-ins off: %d %v", code, out)
 	}
 	if code, out := put(`{"main":"-"}`); code != http.StatusOK || out["main"] != nil {
 		t.Fatalf("clear main: %d %v", code, out)
@@ -132,9 +133,7 @@ func TestPutApprovalMirrorTools(t *testing.T) {
 	}
 }
 
-// A zone picked by hand stays (#1855): before any pick every write lands, as before; once a zone is picked, a
-// device's own sync (a zone without timezone_picked, as every app sent before) leaves it and the answer still says
-// it, while a new pick or going back to the devices' zone (false) lands; the hub's own reading follows.
+// A hand-picked zone stays against older device syncs; a new pick or returning to the device zone lands (#1855).
 func TestPickedTimezoneStays(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -174,9 +173,7 @@ func TestPickedTimezoneStays(t *testing.T) {
 	}
 }
 
-// Read-only devices (an answer-only watch) may view the assistant but cannot change its settings or write/delete
-// memory: the three mutating routes answer 403 before touching anything. No role (a test's own request) and "full"
-// keep working, and GET stays open.
+// Read-only devices may GET but every settings/memory mutation answers 403; no-role and full requests still work.
 func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -199,8 +196,7 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 		{http.MethodPatch, "/api/v1/assistant/memory/note-1", `{"revision":"rev","title":"Travel"}`},
 		{http.MethodDelete, "/api/v1/assistant/memory/note-1", ``},
 	} {
-		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all
-		// requests, so they answer 200 rather than failing somewhere past the gate).
+		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all requests, so they answer 200 rather than failing somewhere past the gate).
 		for _, role := range []string{"answer", roleExtension} {
 			if code := do(tc.method, tc.path, role, tc.body); code != http.StatusForbidden {
 				t.Fatalf("%s %s as %s: %d, want 403", tc.method, tc.path, role, code)
@@ -222,9 +218,7 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	}
 }
 
-// A transient settings read failure keeps serving the settings read last instead of the defaults: one locked-database
-// round must not silently turn a 365-day recording retention into 14 days and let the next KB prune delete recordings.
-// Only settings never successfully read fall back to the default.
+// A transient read failure keeps the last good settings; only never-read settings use defaults.
 func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -239,7 +233,7 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 
 	// Never successfully read, and the read fails: there is no good value to keep.
 	expire()
-	st.setFailSetting(errors.New("database locked"))
+	st.FailSettings(errors.New("database locked"))
 	if _, ok := s.settingsLastGood(ctx); ok {
 		t.Fatal("never read + failure: want !ok")
 	}
@@ -251,10 +245,10 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 
 	// The user picked 365; a failure past the 5s freshness keeps serving 365 instead of falling back to 14.
-	st.setFailSetting(nil)
+	st.FailSettings(nil)
 	setSettings(t, s, func(v *Settings) { v.RecordingDays = days(365) })
 	expire()
-	st.setFailSetting(errors.New("database locked"))
+	st.FailSettings(errors.New("database locked"))
 	if v, ok := s.settingsLastGood(ctx); !ok || v.RecordingDays == nil || *v.RecordingDays != 365 {
 		t.Fatalf("failure with last-good: ok=%v days=%v", ok, v.RecordingDays)
 	}
@@ -268,7 +262,7 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 
 	// A successful refresh still picks up a value another hub wrote (the 5s freshness behaviour is unchanged).
-	st.setFailSetting(nil)
+	st.FailSettings(nil)
 	if err := st.PutSetting(ctx, settingsKey, Settings{RecordingDays: days(30)}); err != nil {
 		t.Fatal(err)
 	}
@@ -279,21 +273,18 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 
 	// Failing again serves the new last-good value (30); once the database recovers the read works again.
 	expire()
-	st.setFailSetting(errors.New("database busy"))
+	st.FailSettings(errors.New("database busy"))
 	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("failure after refresh: days=%d, want 30", d)
 	}
-	st.setFailSetting(nil)
+	st.FailSettings(nil)
 	expire()
 	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("recovered: days=%d, want 30", d)
 	}
 }
 
-// A message for one of its conversations: one the machine does not list (and not the main one) keeps what it runs
-// on; the main one runs on the main chat's, a gone launcher is refused without an implicit substitute, a dropped model
-// falls back to the launcher's default; the first message to a new main conversation started empty carries what the
-// old one left, once.
+// Conversation launcher/model resolution: unknown non-main keeps its runtime, main follows main, a gone launcher is refused, a dropped model falls back, and a fresh main carries the old runtime once.
 func TestSendParams(t *testing.T) {
 	fastLauncherRecovery(t)
 	ctx := context.Background()
@@ -368,13 +359,13 @@ func TestRename(t *testing.T) {
 	}
 }
 
-// persona_settings: the list has the assistant's settings and the hub's; the assistant's own are read, and changed
-// once the user approves on the phone (its own card); the hub's go to the hub.
+// The legacy persona_settings list includes assistant and hub settings. The assistant changes its own settings after phone approval and forwards the hub's settings to the hub.
 func TestSettingsTool(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
 	s := newTestService(t, f)
+	setSettings(t, s, func(v *Settings) { v.SettingsV2.state = labsOff })
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "chosen", Effort: "high"})
 	tool := func(args string) string {
 		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
@@ -423,10 +414,21 @@ func TestSettingsTool(t *testing.T) {
 	if out := tool(`{"action":"get","key":"assistant.main_tasks_quiet"}`); out != "true" {
 		t.Fatalf("quiet: %s", out)
 	}
+	if key := modapi.OwnerWordsTriageEnabledKey; slices.Contains(ownSettingKeys(s), key) {
+		get := `{"action":"get","key":"` + key + `"}`
+		if out := tool(get); out != "false" {
+			t.Fatalf("triage default: %s", out)
+		}
+		for _, step := range []struct{ proposed, want string }{{"true", "true"}, {"null", "false"}} {
+			go answer(true)
+			if out := tool(`{"action":"set","key":"` + key + `","value":` + step.proposed + `}`); !strings.Contains(out, "updated") || tool(get) != step.want {
+				t.Fatalf("triage setting %s: %s", step.proposed, out)
+			}
+		}
+	}
 }
 
-// persona_settings' on/off settings (setBoolSetting): the same value changes nothing and asks nothing; another
-// asks on the phone with the setting's own card, and only an approval saves it; a value that is not a bool is refused.
+// persona_settings bool switches: same value is a no-op; a change asks on the phone and saves after approval; non-bool is refused.
 func TestBoolSettingsSet(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
@@ -454,7 +456,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"approval_mirror_main", true}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}} {
+	}{{"main_tasks_quiet", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}, {"memory_entity_non_main", false}, {"memory_applicability", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {
@@ -479,8 +481,7 @@ func TestBoolSettingsSet(t *testing.T) {
 			t.Fatalf("%s approved: %s", key, out)
 		}
 	}
-	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default
-	// merged tier, setting false disables the gate to off instead of reporting unchanged.
+	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default merged tier, setting false disables the gate to off instead of reporting unchanged.
 	{
 		const key = "assistant.done_needs_delivery"
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
@@ -519,8 +520,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	}
 }
 
-// The approval card names the new relay preference in the owner's language, rather than falling back to the English
-// description shown to the assistant. Declining each card leaves the setting ready for the next language case.
+// The approval card names the new relay preference in the owner's language, rather than falling back to the English description shown to the assistant. Declining each card leaves the setting ready for the next language case.
 func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -575,9 +575,7 @@ func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	}
 }
 
-// The agents of open todos are kept listed however long they have been quiet (#4510): a busy machine's newest
-// transcripts crowded a finished, exited task agent out of the list and its task showed "Starting Agent" for ever. A
-// done todo's or a released agent is not kept.
+// Open-todo agents stay listed despite quietness; done-todo and released agents do not (#4510).
 func TestProfileKeepsOpenTodoAgents(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -598,4 +596,107 @@ func TestProfileKeepsOpenTodoAgents(t *testing.T) {
 	if p == nil || !slices.Equal(p.Keep, want) {
 		t.Fatalf("keep: %+v", p)
 	}
+}
+
+type labsSeenHub struct {
+	*fakeHub
+	events chan json.RawMessage
+}
+
+func (h labsSeenHub) Broadcast(ctx context.Context, b Broadcast) {
+	h.fakeHub.Broadcast(ctx, b)
+	h.events <- b.Message
+}
+
+func readLabsSeen(t *testing.T, w *httptest.ResponseRecorder) []string {
+	t.Helper()
+	var view struct {
+		Seen []string `json:"labs_seen"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &view); w.Code != http.StatusOK || err != nil || view.Seen == nil {
+		t.Fatalf("want a successful view with a labs_seen array, got %d %s", w.Code, w.Body)
+	}
+	return view.Seen
+}
+
+func TestLabsSeenSettingsRouteAndBroadcast(t *testing.T) {
+	f := newFakeHub().withMachine()
+	h := labsSeenHub{f, make(chan json.RawMessage, 8)}
+	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	e := &todoEnv{t: t, s: s, f: f}
+	const path = "/api/v1/assistant"
+	w, view := permissionSettingsRequest(t, s, "GET", path, s.managerIdentity(), "full", "")
+	if seen := readLabsSeen(t, w); len(seen) != 0 {
+		t.Fatalf("initial seen IDs = %v", seen)
+	}
+	if !view.WorkGuide || !view.TodosV2 {
+		t.Fatalf("expected both graduated Labs on before any receipts: work guide=%t, to-dos=%t", view.WorkGuide, view.TodosV2)
+	}
+	if w := e.doAs(roleAnswer, "PUT", path, `{"labs_seen":["terminal"]}`); w.Code != http.StatusForbidden {
+		t.Fatalf("answer role: %d %s", w.Code, w.Body)
+	}
+	for _, body := range []string{`{"labs_seen":"terminal"}`, `{"labs_seen":[42]}`, `{"labs_seen":[null]}`} {
+		if w := e.do("PUT", path, body); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid receipt %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	want := []string{"terminal", "work_guide"}
+	for _, body := range []string{`{"labs_seen":[" work_guide ","terminal","work_guide"]}`, `{"labs_seen":["terminal"]}`, `{"labs_seen":[]}`} {
+		if got := readLabsSeen(t, e.doAs(roleFull, "PUT", path, body)); !slices.Equal(got, want) {
+			t.Fatalf("PUT %s: %v, want %v", body, got, want)
+		}
+	}
+	select {
+	case raw := <-h.events:
+		var event assistantwire.LabsSeenEvent
+		if err := json.Unmarshal(raw, &event); err != nil || event.Type != assistantwire.LabsSeenEventType || !slices.Equal(event.LabsSeen, want) {
+			t.Fatalf("broadcast = %s", raw)
+		}
+	default:
+		t.Fatal("receipt was not broadcast")
+	}
+	if len(h.events) != 0 || len(f.pushed()) != 0 || len(f.lastSnapshot().Interactions) != 0 {
+		t.Fatal("duplicate receipts broadcast or marking seen asked for approval")
+	}
+	want = []string{"terminal", "todos_v2", "work_guide"}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"labs_seen":["todos_v2"],"recent_task_chats":true}`)); !slices.Equal(got, want) {
+		t.Fatalf("mixed settings update: %v, want %v", got, want)
+	}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"main_tasks_quiet":false}`)); !slices.Equal(got, want) {
+		t.Fatalf("unrelated settings update lost receipts: %v, want %v", got, want)
+	}
+	if v := s.settings(context.Background()); v.RecentTaskChats == nil || !*v.RecentTaskChats {
+		t.Fatal("mixed update did not apply the other setting")
+	}
+}
+
+func TestLabsSeenConcurrentUnionAndPersistence(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
+		const path = "/api/v1/assistant"
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var want []string
+		for i := range 12 {
+			id := fmt.Sprintf("trial-%02d", i)
+			want = append(want, id)
+			wg.Go(func() {
+				<-start
+				body := fmt.Sprintf(`{"labs_seen":[%q]}`, id)
+				if w := e.do("PUT", path, body); w.Code != http.StatusOK {
+					t.Errorf("PUT %s: %d %s", body, w.Code, w.Body)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		if got := readLabsSeen(t, e.do("GET", path, "")); !slices.Equal(got, want) {
+			t.Fatalf("concurrent writes: %v, want %v", got, want)
+		}
+		if database != nil {
+			reloaded := newTodoEnv(t, database)
+			if got := readLabsSeen(t, reloaded.do("GET", path, "")); !slices.Equal(got, want) {
+				t.Fatalf("on a restarted manager: %v, want %v", got, want)
+			}
+		}
+	})
 }

@@ -1,35 +1,23 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// runTool runs one of the assistant's tools for conversation self on machine mac: its text, or the error it said.
-func runTool(s *Service, self, name string, args any) (string, error) {
-	raw, _ := json.Marshal(args)
-	r := s.Tool(context.Background(), ToolCall{Name: name, Arguments: raw, MachineID: "mac", SessionID: self})
-	var b strings.Builder
-	for _, c := range r.Content {
-		b.WriteString(c.Text)
-	}
-	if r.IsError {
-		return "", errors.New(b.String())
-	}
-	return b.String(), nil
-}
 
 // ---- kb_* ----
 
@@ -159,6 +147,15 @@ func TestKBToolsFormatTheData(t *testing.T) {
 		out != "知识库里还没有内容。" || strings.Contains(out, dir) {
 		t.Fatalf("list, empty: %q %v", out, err)
 	}
+	// Unscored people omit the misleading "[- 相关0]" badge while scored people display their importance/relevance.
+	_ = e.Store.PutPerson(&kb.Person{ID: "lark-u-unscored", Name: "Unscored Person"})
+	_ = e.Store.PutPerson(&kb.Person{ID: "lark-u-scored", Name: "Scored Person", Tagging: kb.Tagging{Importance: "P1", Relevance: 80}})
+	if out, err := runTool(s, "c1", "kb_list", map[string]any{"kind": "people"}); err != nil ||
+		!strings.Contains(out, "- lark-u-scored · Scored Person [P1 相关80]") ||
+		!strings.Contains(out, "- lark-u-unscored · Unscored Person ") ||
+		strings.Contains(out, "Unscored Person [- 相关0]") {
+		t.Fatalf("list people: %q %v", out, err)
+	}
 
 	// A project's Moments (company feed) posts, dated in the user's zone (20:00 UTC is the next day in Shanghai).
 	if err := e.Store.PutMomentPost(&kb.MomentPost{ID: "p1", Author: "王五", Text: "发布了", CommentCount: 2,
@@ -172,7 +169,7 @@ func TestKBToolsFormatTheData(t *testing.T) {
 	out, err = runTool(s, "c1", "kb_get", map[string]any{"kind": "projects", "id": "Persona 发布"})
 	if err != nil || !strings.HasPrefix(out, "Path: "+dir+"/projects/persona-发布\n\nmeta.json:\n{\n  \"") ||
 		!strings.Contains(out, "}\n\n\nsummary.md:\n在推发布\n") || !strings.Contains(out, "\nlog.md (latest):\n- ") || !strings.Contains(out, "定了周五灰度") ||
-		!strings.Contains(out, "\n公司圈 posts about it (full text: moments/posts/<id>.md):\n- p1 2026-11-04 · 2 comments · 讲发布 — 发布了\n") {
+		!strings.Contains(out, "\n公司圈里关于它的帖子（全文：moments/posts/<id>.md）：\n- p1 2026-11-04 · 2 comments · 讲发布 — 发布了\n") {
 		t.Fatalf("get:\n%s (%v)", out, err)
 	}
 	// A chat's latest messages; meta.json as the file has it.
@@ -239,47 +236,19 @@ func TestKBToolsEmptyAnswersAreLocalizedAndPathFree(t *testing.T) {
 func TestKBToolsKnowledgeBaseOff(t *testing.T) {
 	f := newFakeHub()
 	f.hello.KB = &KBSettings{Off: true}
-	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
+	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
 	for _, name := range []string{"kb_search", "kb_list", "kb_get", "kb_update"} {
 		if _, err := runTool(s, "c1", name, map[string]any{"kind": "projects", "id": "x", "query": "x"}); err == nil ||
 			err.Error() != "the knowledge base is off (manager.json kb.enabled)" {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	if s.kbReady(context.Background()) || s.kb.dir == "" {
+	if s.kbReady(context.Background()) || s.knowledge.Dir() == "" {
 		t.Fatal("off, yet ready; or its directory forgotten (CLAUDE.md names it)")
 	}
 }
 
 // ---- interaction_answer ----
-
-// answerService is an assistant whose hub has machine mac with an agent (abcdef12-agent) whose question "Send?" waits,
-// and the assistant's own conversation conv-assistant there.
-func answerService(t *testing.T) (*Service, *fakeHub, *fakeQueue, proto.Interaction) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["mac"] = []proto.Session{
-		{SessionID: "abcdef12-agent", MachineID: "mac", Title: "修登录", Cwd: "/code/app", Status: proto.StatusWorking, UpdatedAt: time.Now().UTC()},
-		{SessionID: "conv-assistant", MachineID: "mac", Title: "Persona", Assistant: true, UpdatedAt: time.Now().UTC()},
-	}
-	ix := askOn("ix_ask1", "发吗？", false, "发", "不发")
-	q := f.withQueue(ix)
-	return newTestService(t, f), f, q, ix
-}
-
-// askOn is abcdef12-agent's question on mac, waiting for an hour.
-func askOn(id, text string, multi bool, options ...string) proto.Interaction {
-	q := proto.Question{Question: text, MultiSelect: multi}
-	for _, o := range options {
-		q.Options = append(q.Options, proto.QuestionOption{Label: o})
-	}
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "abcdef12-agent", Kind: proto.IxQuestion, Questions: []proto.Question{q},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-func answerArgs(id string, answers any) map[string]any {
-	return map[string]any{"machine": "mac", "session_id": "abcdef12", "interaction_id": id, "answers": answers}
-}
 
 // A question another agent asks is answered for the user: the hub gets the answers by the question's wording.
 func TestInteractionAnswerAnswersAQuestion(t *testing.T) {
@@ -454,10 +423,10 @@ func TestInboxDraftRules(t *testing.T) {
 	doc := &InboxItem{ID: "doc:1", Source: "lark", Kind: KindDoc, Last: "1", UpdatedAt: time.Now(),
 		Doc:   &InboxDoc{NoticeID: "n1", Rows: []DocRow{{Ref: "r1", Status: []DocStatus{{Field: "状态", Options: []DocOption{{Name: "完成"}}}}}}},
 		Agent: &InboxAgent{State: AgentRunning, SessionID: "s1"}}
-	h.inboxReady(context.Background())
-	h.inbox.mu.Lock()
-	h.inbox.items[doc.ID] = doc
-	h.inbox.mu.Unlock()
+	h.Service.inboxReady(context.Background())
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.items[doc.ID] = doc
+	h.Service.inbox.mu.Unlock()
 	s := h.Service
 
 	for _, args := range []map[string]any{{"text": "  "}, {"note": "n"}, {"text": "hi", "changes": "x"}} {
@@ -495,75 +464,5 @@ func TestInboxDraftRules(t *testing.T) {
 	if _, err := runTool(s, "s1", "inbox_draft", map[string]any{"text": "hi", "changes": []map[string]string{{"ref": "r1", "field": "状态", "value": "作废"}}}); err == nil ||
 		err.Error() != "change {Ref:r1 Field:状态 Value:作废} is not one the item lists (ref, field and one of its values)" {
 		t.Fatalf("a change the item does not offer: %v", err)
-	}
-}
-
-// An answer that writes out exactly one option, its label then that option's own description ("label：description" as
-// the delegation input lists it, or ":", a dash, the description in brackets, with quotes or padding), is that option's
-// label (#3929). Anything else stays refused: another description or the model's own words after the label, a
-// description alone, two options, a separator with nothing after it, or text that fits two options at once.
-func TestInteractionAnswersTakeAnOptionWrittenOut(t *testing.T) {
-	style := proto.Question{Question: "测试用哪种写法？", Options: []proto.QuestionOption{
-		{Label: "表驱动", Description: "和这个包现有的测试一致"},
-		{Label: "每个用例一个函数", Description: "失败时更好定位"},
-		{Label: "不写"}}}
-	twoReadings := proto.Question{Question: "哪个？", Options: []proto.QuestionOption{
-		{Label: "A", Description: "B：C"}, {Label: "A：B", Description: "C"}}}
-	commas := proto.Question{Question: "缓存策略？", Options: []proto.QuestionOption{
-		{Label: "LRU", Description: "简单, 够用"}, {Label: "TTL"}}}
-	pick := proto.Question{Question: "改哪些？", MultiSelect: true, Options: []proto.QuestionOption{
-		{Label: "iOS", Description: "先修崩溃"}, {Label: "Android", Description: "再修列表"}, {Label: "Web"}}}
-	ask := func(q proto.Question) proto.Interaction {
-		return proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{q}}
-	}
-	for _, tc := range []struct {
-		q    proto.Question
-		in   any
-		want string // "": refused
-	}{
-		{style, "表驱动", "表驱动"},
-		{style, "表驱动：和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动: 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动:和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动 - 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动 —— 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动 — 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动（和这个包现有的测试一致）", "表驱动"},
-		{style, "表驱动 (和这个包现有的测试一致)", "表驱动"},
-		{style, "  表驱动：和这个包现有的测试一致\n", "表驱动"},
-		{style, "表驱动：和这个包现有的测试一致。", "表驱动"},
-		{style, "「表驱动」：和这个包现有的测试一致", "表驱动"},
-		{style, `"表驱动": 和这个包现有的测试一致`, "表驱动"},
-		{style, "“表驱动：和这个包现有的测试一致”", "表驱动"},
-		{style, " 「表驱动」 ", "表驱动"},
-		{style, "每个用例一个函数：失败时更好定位", "每个用例一个函数"},
-		{commas, "LRU：简单, 够用", "LRU"},
-		{pick, []string{"iOS：先修崩溃", "Web"}, "iOS, Web"},
-		{pick, "Android（再修列表）", "Android"},
-
-		{style, "表驱动：更好维护", ""},
-		{style, "表驱动：失败时更好定位", ""},
-		{style, "表驱动和这个包现有的测试一致", ""},
-		{style, "表驱动：", ""},
-		{style, "不写：", ""},
-		{style, "不写：没必要", ""},
-		{style, "和这个包现有的测试一致", ""},
-		{style, "表驱", ""},
-		{style, "表驱动：和这个包现有的测试一致；每个用例一个函数：失败时更好定位", ""},
-		{style, "表驱动（和这个包现有的测试一致", ""},
-		{twoReadings, "A：B：C", ""},
-		{pick, []string{"iOS：先修崩溃", "Web：顺手"}, ""},
-	} {
-		raw, _ := json.Marshal(map[string]any{tc.q.Question: tc.in})
-		got, err := interactionAnswers(ask(tc.q), raw)
-		if tc.want == "" {
-			if err == nil {
-				t.Errorf("%q: answered %q, want it refused", tc.in, got[tc.q.Question])
-			}
-			continue
-		}
-		if err != nil || got[tc.q.Question] != tc.want {
-			t.Errorf("%q: got %q %v, want %q", tc.in, got[tc.q.Question], err, tc.want)
-		}
 	}
 }

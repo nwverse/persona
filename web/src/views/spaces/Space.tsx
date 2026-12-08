@@ -28,11 +28,12 @@ import { Empty, SectionTitle, Tag } from "../assistant/parts";
 import { spaceEntry } from "./entry";
 import { useSpaceConversations } from "./conversations";
 import { HEALTH_TRACK, healthReadOnly } from "../../lib/health-archive";
-import { healthArchiveTrack } from "../../lib/health-archive-track";
+import { healthReadOnlyTrack } from "../../lib/health-archive-track";
 import { HealthReadOnlyData } from "./HealthReadOnlyData";
 import { ConversationCategories } from "./ConversationCategories";
 import { categoryLabel } from "./labels";
 import { SpaceMdEditor } from "./SpaceMdEditor";
+import { SpaceEntriesSection } from "./entries/SpaceEntriesSection";
 import { t } from "../../i18n";
 
 const trackIcon = (track?: Track): IconName => track?.slug === HEALTH_TRACK ? "heart" : spaceIcon(track);
@@ -40,7 +41,7 @@ const trackIcon = (track?: Track): IconName => track?.slug === HEALTH_TRACK ? "h
 export function Space({ slug, sid, fresh, at, onToggleSidebar }: { slug: string; sid?: string; fresh?: boolean; at?: string; onToggleSidebar: () => void }) {
   const readOnly = healthReadOnly(slug);
   const { tracks, supported } = useTracks();
-  const track = readOnly ? tracks?.find((x) => x.slug === slug) ?? healthArchiveTrack() : tracks?.find((x) => x.slug === slug);
+  const track = readOnly ? healthReadOnlyTrack(tracks?.find((x) => x.slug === slug)) : tracks?.find((x) => x.slug === slug);
   // known once the tracks are read: an unknown or archived space says so, with the way back. Health predates that
   // optional API and keeps its built-in archive metadata instead.
   if (!readOnly && tracks && (!track || track.archived) && !sid) return <SpaceGone slug={slug} archived={track?.archived === true} onToggleSidebar={onToggleSidebar} />;
@@ -230,6 +231,15 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
               </p>
             </>
           )}
+
+          <SpaceEntriesSection
+            slug={slug}
+            spaceTitle={track.title || slug}
+            readOnly={readOnly}
+            // Mirrors the server's captureTarget (captures.go): never the health space or an archived track, and only
+            // a kind/config that takes captures; otherwise the panel omits space_hint to avoid a 400.
+            captureTarget={!track.archived && slug !== HEALTH_TRACK && track.config.capture_target}
+          />
 
           <section className="mt-7">
             <SectionTitle>{t("spaces.recent")}</SectionTitle>

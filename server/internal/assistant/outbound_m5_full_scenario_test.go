@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -30,21 +32,15 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:1",
-						Label:          "Me (Example Work)",
-						Detail:         "1:1 direct chat with Alice",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      connector.OutboundChatScopeOwnerDM,
-						ResolvedTarget: "741234567890001",
-						ResolvedName:   "Alice",
+						OptionKey: "acct:1", Label: "Me (Example Work)", Detail: "1:1 direct chat with Alice",
+						Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeOwnerDM,
+						ResolvedTarget: "741234567890001", ResolvedName: "Alice",
 					}},
 				}, nil
 			},
 			sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
 				return connector.OutboundSendResult{
-					Outcome:      connector.OutboundOutcomeSent,
-					MessageRef:   "74900001",
-					RecallAction: "outbound_send",
+					Outcome: connector.OutboundOutcomeSent, MessageRef: "74900001", RecallAction: "outbound_send",
 					Target: map[string]string{
 						"conversation": req.ResolvedTarget,
 						"account":      "1",
@@ -60,7 +56,7 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 				err error
 			}, 1)
 			go func(tgt string) {
-				out, err := h.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
+				out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
 					"channel":         "lark",
 					"target":          tgt,
 					"text":            "Quick sync at 3pm?",
@@ -95,22 +91,18 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 
 			// Omitting selected_sender fails closed (no silent user send).
 			yes := true
-			if _, err := h.Action(context.Background(), Action{
-				Op:            "answer",
-				InteractionID: card.ID,
-				Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),
+			if _, err := h.Service.Action(context.Background(), Action{
+				Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes}),
 			}); !errors.Is(err, errInvalidSenderSelection) {
 				t.Fatalf("omitted selected_sender on DM = %v, want errInvalidSenderSelection", err)
 			}
 
 			// Explicit sender + edited text succeeds and settles recall metadata.
-			if _, err := h.Action(context.Background(), Action{
+			if _, err := h.Service.Action(context.Background(), Action{
 				Op:            "answer",
 				InteractionID: card.ID,
 				Answer: standingJSON(t, proto.Resolution{
-					Allow:          &yes,
-					SelectedSender: "extim:acct:1",
-					EditedText:     "Quick sync at 4pm?",
+					Allow: &yes, SelectedSender: "extim:acct:1", EditedText: "Quick sync at 4pm?",
 				}),
 			}); err != nil {
 				t.Fatalf("DM approve failed: %v", err)
@@ -163,21 +155,15 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:2",
-						Label:          "Me (Example Sec)",
-						Detail:         "Encrypted group “Secret Release Room”",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: secretFeedID,
-						ResolvedName:   "Secret Release Room",
+						OptionKey: "acct:2", Label: "Me (Example Sec)", Detail: "Encrypted group “Secret Release Room”",
+						Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup,
+						ResolvedTarget: secretFeedID, ResolvedName: "Secret Release Room",
 					}},
 				}, nil
 			},
 			sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
 				return connector.OutboundSendResult{
-					Outcome:      connector.OutboundOutcomeSent,
-					MessageRef:   "74999901",
-					RecallAction: "outbound_send",
+					Outcome: connector.OutboundOutcomeSent, MessageRef: "74999901", RecallAction: "outbound_send",
 					Target: map[string]string{
 						"conversation": req.ResolvedTarget,
 						"account":      "2",
@@ -189,7 +175,7 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
 				"channel":         "lark",
 				"target":          secretFeedID,
 				"text":            "Key rotation done.",
@@ -210,10 +196,9 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 			t.Fatalf("secret feed summary = %q", card.Summary)
 		}
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "extim:acct:2"}),
+		if _, err := h.Service.Action(context.Background(), Action{
+			Op: "answer", InteractionID: card.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "extim:acct:2"}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -247,22 +232,16 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 					Supported:    true,
 					ReplyPreview: "\x1b[31mBob\x1b[0m: Ship\r\nSender: Me\u202e today?",
 					Options: []connector.OutboundOption{{
-						OptionKey:      "bot",
-						Label:          "Bot (lark-cli)",
-						Detail:         "Group “Release Ops”",
-						Identity:       connector.OutboundIdentityBot,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Release Ops",
+						OptionKey: "bot", Label: "Bot (lark-cli)", Detail: "Group “Release Ops”",
+						Identity: connector.OutboundIdentityBot, ChatScope: connector.OutboundChatScopeGroup,
+						ResolvedTarget: req.Target, ResolvedName: "Release Ops",
 					}},
 				}, nil
 			},
 			sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
 				return connector.OutboundSendResult{
-					Outcome:      connector.OutboundOutcomeSent,
-					MessageRef:   "om_reply_sent_1",
-					RecallAction: "message_send",
-					Target:       map[string]string{"chat": req.Target, "identity": "bot"},
+					Outcome: connector.OutboundOutcomeSent, MessageRef: "om_reply_sent_1", RecallAction: "message_send",
+					Target: map[string]string{"chat": req.Target, "identity": "bot"},
 				}, nil
 			},
 		}
@@ -277,7 +256,7 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 			}
 			done := make(chan error, 1)
 			go func(thread bool, k string) {
-				_, err := h.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
+				_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
 					"channel":         "larkcli",
 					"target":          "oc_example_group",
 					"text":            "On it.",
@@ -299,10 +278,9 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 				t.Fatalf("card summary missing %q:\n%s", wantPrefix, card.Summary)
 			}
 			yes := true
-			if _, err := h.Action(context.Background(), Action{
-				Op:            "answer",
-				InteractionID: card.ID,
-				Answer:        standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
+			if _, err := h.Service.Action(context.Background(), Action{
+				Op: "answer", InteractionID: card.ID,
+				Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -331,17 +309,11 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 			id: "extim", name: "External IM",
 			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 				return connector.OutboundPrepareResult{
-					Supported:       true,
-					CanonicalTarget: "oc_example_group",
-					ReplyPreview:    "Carol: Ready for cutover?",
+					Supported: true, CanonicalTarget: "oc_example_group", ReplyPreview: "Carol: Ready for cutover?",
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:1",
-						Label:          "Me (External)",
-						Detail:         "Group “Eng”",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Eng",
+						OptionKey: "acct:1", Label: "Me (External)", Detail: "Group “Eng”",
+						Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup,
+						ResolvedTarget: req.Target, ResolvedName: "Eng",
 					}},
 				}, nil
 			},
@@ -356,25 +328,18 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 					return connector.OutboundPrepareResult{
 						Supported: true,
 						Options: []connector.OutboundOption{{
-							OptionKey:         "bot",
-							Label:             "Bot (lark-cli)",
-							Identity:          connector.OutboundIdentityBot,
-							Disabled:          true,
-							UnavailableReason: "needs oc_",
+							OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+							Disabled: true, UnavailableReason: "needs oc_",
 						}},
 					}, nil
 				}
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "bot",
-						Label:          "Bot (lark-cli)",
-						Detail:         "Group “Eng”",
-						Identity:       connector.OutboundIdentityBot,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: "oc_example_group",
-						ResolvedName:   "Eng",
-						Hint:           "Will post as a new message in this chat without quoting the original message.",
+						OptionKey: "bot", Label: "Bot (lark-cli)", Detail: "Group “Eng”",
+						Identity: connector.OutboundIdentityBot, ChatScope: connector.OutboundChatScopeGroup,
+						ResolvedTarget: "oc_example_group", ResolvedName: "Eng",
+						Hint: "Will post as a new message in this chat without quoting the original message.",
 					}},
 				}, nil
 			},
@@ -387,7 +352,7 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 		// 1) Plain quote-reply: picking phase-2 larkcli:bot clears foreign reply_to before transport.
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
 				"channel":         "lark",
 				"target":          "741234567890",
 				"text":            "Posting via bot instead.",
@@ -404,10 +369,9 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 			t.Fatalf("missing phase-1 preview on cross-channel quote card:\n%s", card.Summary)
 		}
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
+		if _, err := h.Service.Action(context.Background(), Action{
+			Op: "answer", InteractionID: card.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -421,7 +385,7 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 		// 2) Thread reply: phase-2 larkcli:bot is disabled; picking extim:acct:1 forwards ReplyTo + ReplyInThread.
 		done2 := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", standingJSON(t, map[string]any{
 				"channel":         "lark",
 				"target":          "741234567890",
 				"text":            "In-thread confirmation.",
@@ -444,17 +408,15 @@ func TestMessageSendM5ReplyAndThreadPreviewAndCrossChannelIsolation(t *testing.T
 		if larkOpt == nil || !larkOpt.Disabled {
 			t.Fatalf("phase-2 larkcli:bot must be disabled on reply_in_thread: %+v", card2.SenderOptions)
 		}
-		if _, err := h.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card2.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
+		if _, err := h.Service.Action(context.Background(), Action{
+			Op: "answer", InteractionID: card2.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
 		}); !errors.Is(err, errInvalidSenderSelection) {
 			t.Fatalf("disabled phase-2 larkcli allow = %v, want errInvalidSenderSelection", err)
 		}
-		if _, err := h.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card2.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "extim:acct:1"}),
+		if _, err := h.Service.Action(context.Background(), Action{
+			Op: "answer", InteractionID: card2.ID,
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "extim:acct:1"}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -487,11 +449,11 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 			{"source_account with control char", `{"channel":"lark","target":"741234567890","text":"hi","source_account":"1\t2","idempotency_key":"k10"}`},
 		}
 		for _, tc := range badPayloads {
-			if _, err := h.toolMessageSend(context.Background(), "server", "s1", json.RawMessage(tc.raw)); err == nil {
+			if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", json.RawMessage(tc.raw)); err == nil {
 				t.Errorf("%s: expected validation error, got nil", tc.name)
 			}
 		}
-		if pending := h.pendingInteractions(); len(pending) != 0 {
+		if pending := h.Service.pendingInteractions(); len(pending) != 0 {
 			t.Fatalf("invalid inputs created cards: %+v", pending)
 		}
 	})
@@ -518,12 +480,9 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 							return connector.OutboundPrepareResult{
 								Supported: true,
 								Options: []connector.OutboundOption{{
-									OptionKey:      "acct:1",
-									Label:          "Me",
-									Identity:       connector.OutboundIdentityUser,
-									ChatScope:      connector.OutboundChatScopeOwnerDM,
-									ResolvedTarget: req.Target,
-									ResolvedName:   "", // missing human-readable name
+									OptionKey: "acct:1", Label: "Me", Identity: connector.OutboundIdentityUser,
+									ChatScope: connector.OutboundChatScopeOwnerDM, ResolvedTarget: req.Target,
+									ResolvedName: "", // missing human-readable name
 								}},
 							}, nil
 						},
@@ -542,12 +501,9 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 							return connector.OutboundPrepareResult{
 								Supported: true,
 								Options: []connector.OutboundOption{{
-									OptionKey:      "acct:1",
-									Label:          "Me",
-									Identity:       connector.OutboundIdentityUser,
-									ChatScope:      connector.OutboundChatScopeGroup,
-									ResolvedTarget: req.Target,
-									ResolvedName:   req.Target, // raw ID echoed as title
+									OptionKey: "acct:1", Label: "Me", Identity: connector.OutboundIdentityUser,
+									ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+									ResolvedName: req.Target, // raw ID echoed as title
 								}},
 							}, nil
 						},
@@ -566,11 +522,8 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 							return connector.OutboundPrepareResult{
 								Supported: true,
 								Options: []connector.OutboundOption{{
-									OptionKey:         "bot",
-									Label:             "Bot (lark-cli)",
-									Identity:          connector.OutboundIdentityBot,
-									ChatScope:         connector.OutboundChatScopeGroup,
-									Disabled:          true,
+									OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+									ChatScope: connector.OutboundChatScopeGroup, Disabled: true,
 									UnavailableReason: "The replied-to message does not belong to the selected chat.",
 								}},
 							}, nil
@@ -590,12 +543,9 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 							return connector.OutboundPrepareResult{
 								Supported: true,
 								Options: []connector.OutboundOption{{
-									OptionKey:      "bot",
-									Label:          "Bot (lark-cli)",
-									Identity:       connector.OutboundIdentityBot,
-									ChatScope:      connector.OutboundChatScopeGroup,
-									ResolvedTarget: req.Target,
-									ResolvedName:   "Example Group",
+									OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+									ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+									ResolvedName: "Example Group",
 								}},
 							}, nil
 						},
@@ -616,11 +566,8 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 									Supported:       true,
 									CanonicalTarget: "oc_example_group",
 									Options: []connector.OutboundOption{{
-										OptionKey:         "acct:1",
-										Label:             "Me",
-										Identity:          connector.OutboundIdentityUser,
-										Disabled:          true,
-										UnavailableReason: "replied message not in this chat",
+										OptionKey: "acct:1", Label: "Me", Identity: connector.OutboundIdentityUser,
+										Disabled: true, UnavailableReason: "replied message not in this chat",
 									}},
 								}, nil
 							},
@@ -636,12 +583,10 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 								return connector.OutboundPrepareResult{
 									Supported: true,
 									Options: []connector.OutboundOption{{
-										OptionKey:      "bot",
-										Label:          "Bot (lark-cli)",
-										Identity:       connector.OutboundIdentityBot,
-										ChatScope:      connector.OutboundChatScopeGroup,
-										ResolvedTarget: "oc_example_group",
-										ResolvedName:   "Example Group",
+										OptionKey: "bot", Label: "Bot (lark-cli)",
+										Identity:  connector.OutboundIdentityBot,
+										ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: "oc_example_group",
+										ResolvedName: "Example Group",
 									}},
 								}, nil
 							},
@@ -659,10 +604,10 @@ func TestMessageSendM5InputValidationAndFailClosedBlindRawID(t *testing.T) {
 				h, _, _, _ := outboundTestHub(t)
 				h.f.hello.Locale = string(i18n.En)
 				h.in.conns = tc.conns()
-				if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, tc.payload)); err == nil {
+				if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, tc.payload)); err == nil {
 					t.Fatalf("%s: expected fail-closed refusal, got nil", tc.name)
 				}
-				if pending := h.pendingInteractions(); len(pending) != 0 {
+				if pending := h.Service.pendingInteractions(); len(pending) != 0 {
 					t.Fatalf("%s: showed blind approval card: %+v", tc.name, pending)
 				}
 			})
@@ -701,12 +646,8 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 					return connector.OutboundPrepareResult{
 						Supported: true,
 						Options: []connector.OutboundOption{{
-							OptionKey:      "bot",
-							Label:          "Bot (lark-cli)",
-							Identity:       connector.OutboundIdentityBot,
-							ChatScope:      scope,
-							ResolvedTarget: req.Target,
-							ResolvedName:   "Alice DM",
+							OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+							ChatScope: scope, ResolvedTarget: req.Target, ResolvedName: "Alice DM",
 						}},
 					}, nil
 				}
@@ -718,20 +659,14 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 					ReplyPreview: "Parent message",
 					Options: []connector.OutboundOption{
 						{
-							OptionKey:      "bot",
-							Label:          "Bot (lark-cli)",
-							Identity:       connector.OutboundIdentityBot,
-							ChatScope:      connector.OutboundChatScopeGroup,
-							ResolvedTarget: req.Target,
-							ResolvedName:   "Example Group",
+							OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+							ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+							ResolvedName: "Example Group",
 						},
 						{
-							OptionKey:      "user",
-							Label:          "Me (lark-cli)",
-							Identity:       connector.OutboundIdentityUser,
-							ChatScope:      connector.OutboundChatScopeGroup,
-							ResolvedTarget: req.Target,
-							ResolvedName:   "Example Group",
+							OptionKey: "user", Label: "Me (lark-cli)", Identity: connector.OutboundIdentityUser,
+							ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+							ResolvedName: "Example Group",
 						},
 					},
 				}, nil
@@ -747,12 +682,9 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:1",
-						Label:          "Me (External)",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      connector.OutboundChatScopeOwnerDM,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Alice",
+						OptionKey: "acct:1", Label: "Me (External)", Identity: connector.OutboundIdentityUser,
+						ChatScope: connector.OutboundChatScopeOwnerDM, ResolvedTarget: req.Target,
+						ResolvedName: "Alice",
 					}},
 				}, nil
 			},
@@ -760,7 +692,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		h.in.conns = []connector.Connector{botConn, extPlug}
 
 		// Positive control: plain larkcli oc_ verified group auto-sends via bot WITHOUT touching extPlug.
-		if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 			"channel": "larkcli", "target": "oc_example_group", "text": "Plain group update.", "idempotency_key": "grant-pos-1",
 		})); err != nil {
 			t.Fatalf("plain group standing grant failed: %v", err)
@@ -794,18 +726,18 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 				beforeSends := len(botConn.sentList()) + len(extPlug.sentList())
 				done := make(chan error, 1)
 				go func() {
-					_, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, tc.payload))
+					_, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, tc.payload))
 					done <- err
 				}()
 				card, ok := awaitCard(h.Service)
-				if !ok || card.ToolName != "message_send" {
-					t.Fatalf("%s bypassed manual approval card", tc.name)
+				if sent := len(botConn.sentList()) + len(extPlug.sentList()) - beforeSends; !ok || card.ToolName != "message_send" || sent != 0 {
+					t.Fatalf("%s: one pending message_send card=%v (tool %q), messages sent=%d; want the card and nothing sent", tc.name, ok, card.ToolName, sent)
 				}
 				if gotSends := len(botConn.sentList()) + len(extPlug.sentList()); gotSends != beforeSends {
 					t.Fatalf("%s sent without owner approval", tc.name)
 				}
 				no := false
-				_, _ = h.Action(context.Background(), Action{
+				_, _ = h.Service.Action(context.Background(), Action{
 					Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no}),
 				})
 				<-done
@@ -874,7 +806,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				h, baseStore, _, _ := outboundTestHub(t)
 				st := &outboundRuleStore{outboundMemoryStore: baseStore}
-				h.setStore(func() Store { return st })
+				h.Service.setStore(func() Store { return st })
 
 				extPlug := &stubSenderConnector{
 					id: "extim", name: "External IM",
@@ -890,12 +822,8 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 							Supported:       true,
 							CanonicalTarget: canonical,
 							Options: []connector.OutboundOption{{
-								OptionKey:      "acct:1",
-								Label:          "Me (External)",
-								Identity:       connector.OutboundIdentityUser,
-								ChatScope:      scope,
-								ResolvedTarget: req.Target,
-								ResolvedName:   "Verified Name",
+								OptionKey: "acct:1", Label: "Me (External)", Identity: connector.OutboundIdentityUser,
+								ChatScope: scope, ResolvedTarget: req.Target, ResolvedName: "Verified Name",
 							}},
 						}, nil
 					},
@@ -914,12 +842,9 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 						return connector.OutboundPrepareResult{
 							Supported: true,
 							Options: []connector.OutboundOption{{
-								OptionKey:      "bot",
-								Label:          "Bot (lark-cli)",
-								Identity:       connector.OutboundIdentityBot,
-								ChatScope:      connector.OutboundChatScopeGroup,
-								ResolvedTarget: req.Target,
-								ResolvedName:   "Verified Group",
+								OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+								ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+								ResolvedName: "Verified Group",
 							}},
 						}, nil
 					},
@@ -933,7 +858,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 				for i := 1; i <= 4; i++ {
 					done := make(chan error, 1)
 					go func(idx int) {
-						_, err := h.toolMessageSend(ctx, "server", "s1", standingJSON(t, tc.payload(idx)))
+						_, err := h.Service.toolMessageSend(ctx, "server", "s1", standingJSON(t, tc.payload(idx)))
 						done <- err
 					}(i)
 					card, ok := awaitCard(h.Service)
@@ -948,7 +873,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 					if allow {
 						res.SelectedSender = tc.sender
 					}
-					if _, err := h.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, res)}); err != nil {
+					if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, res)}); err != nil {
 						t.Fatalf("%s: answer %d failed: %v", tc.name, i, err)
 					}
 					err := <-done
@@ -974,7 +899,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 				if tc.name != "external user sender on oc_ group" && recordedAll != 0 {
 					t.Fatalf("%s: recorded %d %s events (including decline), want 0", tc.name, recordedAll, ruleMessageSendEvent)
 				}
-				if cands, err := h.ruleCandidates(ctx, true); err != nil || len(cands) != 0 {
+				if cands, err := h.Service.ruleCandidates(ctx, true); err != nil || len(cands) != 0 {
 					t.Fatalf("%s: earned rule candidates %+v err=%v", tc.name, cands, err)
 				}
 			})
@@ -999,12 +924,8 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 					Supported:       true,
 					CanonicalTarget: canonical,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:1",
-						Label:          "Me (External)",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      scope,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Verified Target",
+						OptionKey: "acct:1", Label: "Me (External)", Identity: connector.OutboundIdentityUser,
+						ChatScope: scope, ResolvedTarget: req.Target, ResolvedName: "Verified Target",
 					}},
 				}, nil
 			},
@@ -1020,12 +941,9 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "bot",
-						Label:          "Bot (lark-cli)",
-						Identity:       connector.OutboundIdentityBot,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Release Group",
+						OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+						ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+						ResolvedName: "Release Group",
 					}},
 				}, nil
 			},
@@ -1036,35 +954,26 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		h.in.conns = []connector.Connector{botConn, extPlug}
 
 		// Mint one active todo + exact composite one-shot grant on the service.
-		h.todos.mu.Lock()
-		if h.todos.todos == nil {
-			h.todos.todos = map[string]*Todo{}
+		h.Service.todos.mu.Lock()
+		if h.Service.todos.todos == nil {
+			h.Service.todos.todos = map[string]*Todo{}
 		}
-		h.todos.todos["td_1"] = &Todo{
-			ID:     "td_1",
-			Title:  "Release follow-up",
-			Origin: "s1",
+		h.Service.todos.todos["td_1"] = &Todo{
+			ID: "td_1", Title: "Release follow-up", Origin: "s1",
 		}
-		h.todos.mu.Unlock()
-		now := h.oneShotNow()
-		h.oneShot.mu.Lock()
-		if h.oneShot.grants == nil {
-			h.oneShot.grants = map[string]*compositeOneShotGrant{}
+		h.Service.todos.mu.Unlock()
+		now := h.Service.oneShotNow()
+		h.Service.oneShot.mu.Lock()
+		if h.Service.oneShot.grants == nil {
+			h.Service.oneShot.grants = map[string]*compositeOneShotGrant{}
 		}
-		h.oneShot.grants["os_m5_guard"] = &compositeOneShotGrant{
-			ID:             "os_m5_guard",
-			TodoID:         "td_1",
-			DecisionID:     "dec_1",
-			HubMachine:     "server",
-			OriginSession:  "s1",
-			Channel:        "larkcli",
-			Identity:       "bot",
-			Target:         targetGroup,
-			NormalizedText: normalizeCompositeMessageText(exactText),
-			IssuedAt:       now,
-			ExpiresAt:      now.Add(compositeOneShotTTL),
+		h.Service.oneShot.grants["os_m5_guard"] = &compositeOneShotGrant{
+			ID: "os_m5_guard", TodoID: "td_1", DecisionID: "dec_1", HubMachine: "server", OriginSession: "s1",
+			Channel: "larkcli", Identity: "bot", Target: targetGroup,
+			NormalizedText: normalizeCompositeMessageText(exactText), IssuedAt: now,
+			ExpiresAt: now.Add(compositeOneShotTTL),
 		}
-		h.oneShot.mu.Unlock()
+		h.Service.oneShot.mu.Unlock()
 
 		blockedPayloads := []map[string]any{
 			{"channel": "larkcli", "target": targetGroup, "text": exactText, "reply_to": "om_example_parent_1", "idempotency_key": "os-rep-1"},
@@ -1077,28 +986,28 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		for i, payload := range blockedPayloads {
 			done := make(chan error, 1)
 			go func(p map[string]any) {
-				_, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, p))
+				_, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, p))
 				done <- err
 			}(payload)
 			card, ok := awaitCard(h.Service)
-			if !ok {
-				t.Fatalf("case %d: composite one-shot unexpectedly auto-sent", i)
+			if sent := len(botConn.sentList()) + len(extPlug.sentList()); !ok || sent != 0 {
+				t.Fatalf("case %d: one pending card=%v, messages sent=%d; want the card and nothing sent", i, ok, sent)
 			}
 			no := false
-			_, _ = h.Action(context.Background(), Action{
+			_, _ = h.Service.Action(context.Background(), Action{
 				Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no}),
 			})
 			<-done
 		}
 		// Grant MUST still be intact and unconsumed!
-		if _, ok := h.hasCompositeOneShot("server", "s1", "larkcli", "bot", targetGroup, exactText); !ok {
+		if _, ok := h.Service.hasCompositeOneShot("server", "s1", "larkcli", "bot", targetGroup, exactText); !ok {
 			t.Fatal("composite one-shot was prematurely consumed by non-plain-group request")
 		}
 		if len(botConn.sentList()) != 0 || len(extPlug.sentList()) != 0 {
 			t.Fatalf("blocked cases sent messages: bot=%d ext=%d", len(botConn.sentList()), len(extPlug.sentList()))
 		}
 		// Positive control: exact plain oc_ bot-group send DOES consume the grant automatically.
-		if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 			"channel": "larkcli", "target": targetGroup, "text": exactText, "idempotency_key": "os-plain-ok",
 		})); err != nil {
 			t.Fatalf("positive control plain oc_ group composite one-shot failed: %v", err)
@@ -1112,14 +1021,14 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 	t.Run("OriginInbox refuses message_send for DM, feedId, and replies", func(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
-		h.originSet(context.Background(), "server", "inbox_s1", OriginInbox, "lark:f1:100", "")
+		h.Service.originSet(context.Background(), "server", "inbox_s1", OriginInbox, "lark:f1:100", "")
 
 		for _, raw := range []string{
 			`{"channel":"lark","target":"ou_example_alice","text":"Hi","idempotency_key":"oi-1"}`,
 			`{"channel":"lark","target":"741234567890","text":"Hi","idempotency_key":"oi-2"}`,
 			`{"channel":"larkcli","target":"oc_example_group","text":"Hi","reply_to":"om_example_parent_1","idempotency_key":"oi-3"}`,
 		} {
-			res := h.tool(context.Background(), ToolCall{
+			res := h.Service.tool(context.Background(), ToolCall{
 				MachineID: "server", SessionID: "inbox_s1", Name: "message_send", Arguments: json.RawMessage(raw),
 			})
 			if !res.IsError || !strings.Contains(res.Content[0].Text, "Inbox conversations cannot call message_send") {
@@ -1130,23 +1039,21 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 
 	t.Run("todoPolicyBlocked stops outward send for agent on isolated todo", func(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
-		h.todos.mu.Lock()
-		if h.todos.todos == nil {
-			h.todos.todos = map[string]*Todo{}
+		h.Service.todos.mu.Lock()
+		if h.Service.todos.todos == nil {
+			h.Service.todos.todos = map[string]*Todo{}
 		}
-		if h.todos.activeBySession == nil {
-			h.todos.activeBySession = map[[2]string]string{}
+		if h.Service.todos.activeBySession == nil {
+			h.Service.todos.activeBySession = map[[2]string]string{}
 		}
-		h.todos.todos["td_iso"] = &Todo{
-			ID:     "td_iso",
-			Title:  "Isolated health work",
-			Spaces: []TodoSpace{{Space: SpaceHealth}},
+		h.Service.todos.todos["td_iso"] = &Todo{
+			ID: "td_iso", Title: "Isolated health work", Spaces: []TodoSpace{{Space: SpaceHealth}},
 			Agents: []TodoAgent{{MachineID: "server", SessionID: "worker_iso"}},
 		}
-		h.todos.activeBySession[[2]string{"server", "worker_iso"}] = "td_iso"
-		h.todos.mu.Unlock()
+		h.Service.todos.activeBySession[[2]string{"server", "worker_iso"}] = "td_iso"
+		h.Service.todos.mu.Unlock()
 
-		_, err := h.toolMessageSend(context.Background(), "server", "worker_iso", standingJSON(t, map[string]any{
+		_, err := h.Service.toolMessageSend(context.Background(), "server", "worker_iso", standingJSON(t, map[string]any{
 			"channel": "lark", "target": "ou_example_alice", "text": "Leaking health info", "idempotency_key": "iso-1",
 		}))
 		if err == nil || !strings.Contains(err.Error(), "this conversation cannot send outward messages") {
@@ -1169,16 +1076,10 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 					scope = connector.OutboundChatScopeOwnerDM
 				}
 				return connector.OutboundPrepareResult{
-					Supported:       true,
-					CanonicalTarget: canonical,
-					ReplyPreview:    "Secret preview text",
+					Supported: true, CanonicalTarget: canonical, ReplyPreview: "Secret preview text",
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:1",
-						Label:          "Me (External)",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      scope,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Private Room",
+						OptionKey: "acct:1", Label: "Me (External)", Identity: connector.OutboundIdentityUser,
+						ChatScope: scope, ResolvedTarget: req.Target, ResolvedName: "Private Room",
 					}},
 				}, nil
 			},
@@ -1197,12 +1098,9 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 				return connector.OutboundPrepareResult{
 					Supported: true,
 					Options: []connector.OutboundOption{{
-						OptionKey:      "bot",
-						Label:          "Bot (lark-cli)",
-						Identity:       connector.OutboundIdentityBot,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Private Room",
+						OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot,
+						ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+						ResolvedName: "Private Room",
 					}},
 				}, nil
 			},
@@ -1221,7 +1119,7 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 				Chats:   []string{"oc_example_excluded_alias"},
 			}
 		})
-		if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 			"channel": "lark", "target": "741234567890", "text": "Hi", "reply_to": "7499991", "idempotency_key": "vis-alias-1",
 		})); !isExcludedErr(err) {
 			t.Fatalf("cross-alias visibility exclusion err = %v, want larkcli_chat_excluded", err)
@@ -1234,7 +1132,7 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 				DirectChats: true,
 			}
 		})
-		if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 			"channel": "lark", "target": "ou_example_alice", "text": "DM blocked", "idempotency_key": "vis-dm-1",
 		})); !isExcludedErr(err) {
 			t.Fatalf("DirectChats DM exclusion err = %v, want larkcli_chat_excluded", err)
@@ -1246,7 +1144,7 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 		})
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+			_, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 				"channel": "lark", "target": "741234567890", "text": "TOCTOU test", "idempotency_key": "vis-toctou-1",
 			}))
 			done <- err
@@ -1262,7 +1160,7 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 			}
 		})
 		yes := true
-		_, _ = h.Action(context.Background(), Action{
+		_, _ = h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "extim:acct:1"}),
 		})
 		if err := <-done; !isExcludedErr(err) {
@@ -1352,8 +1250,8 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			done <- err
 		}()
 		card, ok := awaitCard(s)
-		if !ok {
-			t.Fatal("standing auth with botPrepErr bypassed manual approval card")
+		if !ok || replyCalls.Load() != 0 {
+			t.Fatalf("standing auth with botPrepErr: one pending card=%v, connector replies=%d; want the card and no reply", ok, replyCalls.Load())
 		}
 		if replyCalls.Load() != 0 {
 			t.Fatalf("standing auth auto-sent via connectorReply on botPrepErr: calls=%d", replyCalls.Load())
@@ -1416,19 +1314,19 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		h.in.conns = []connector.Connector{capEmptyConn}
 		doneC := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+			_, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 				"channel": "larkcli", "target": "oc_example_group", "text": "Empty options standing", "idempotency_key": "c1-empty-cap",
 			}))
 			doneC <- err
 		}()
 		cardC, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("CapOutboundSend returning empty Options bypassed manual approval card")
+		if sent := len(legacyC.got) + len(capEmptyConn.sentList()); !ok || sent != 0 {
+			t.Fatalf("CapOutboundSend returning empty Options: one pending card=%v, messages sent=%d; want the card and nothing sent", ok, sent)
 		}
 		if len(legacyC.got) != 0 || len(capEmptyConn.sentList()) != 0 {
 			t.Fatalf("empty options standing grant sent unexpectedly")
 		}
-		_, _ = h.Action(context.Background(), Action{Op: "answer", InteractionID: cardC.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardC.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-doneC
 	})
 
@@ -1444,12 +1342,9 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 					Supported:       true,
 					CanonicalTarget: "oc_secret_group_only",
 					Options: []connector.OutboundOption{{
-						OptionKey:      "acct:1",
-						Label:          "Me (External)",
-						Identity:       connector.OutboundIdentityUser,
-						ChatScope:      connector.OutboundChatScopeGroup,
-						ResolvedTarget: req.Target,
-						ResolvedName:   "Secret Group",
+						OptionKey: "acct:1", Label: "Me (External)", Identity: connector.OutboundIdentityUser,
+						ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target,
+						ResolvedName: "Secret Group",
 					}},
 				}, nil
 			},
@@ -1464,13 +1359,13 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 					Chats:   []string{"oc_secret_group_only"},
 				}
 			})
-			if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+			if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 				"channel": "lark", "target": "741234567890", "text": "Must be blocked", "idempotency_key": "c2-no-larkcli-" + sources[0],
 			})); !isMsgKey(err, "assistant-outbound.larkcli_chat_excluded") {
 				t.Fatalf("CanonicalTargets alias exclusion (sources=%v) err = %v, want larkcli_chat_excluded", sources, err)
 			}
 		}
-		if len(h.pendingInteractions()) != 0 {
+		if len(h.Service.pendingInteractions()) != 0 {
 			t.Fatal("excluded alias showed approval card")
 		}
 
@@ -1480,7 +1375,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		})
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+			_, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 				"channel": "lark", "target": "741234567890", "text": "TOCTOU alias", "idempotency_key": "c2-no-larkcli-toctou",
 			}))
 			done <- err
@@ -1496,7 +1391,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			}
 		})
 		yes := true
-		_, _ = h.Action(context.Background(), Action{
+		_, _ = h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "extim:acct:1"}),
 		})
 		if err := <-done; !isMsgKey(err, "assistant-outbound.larkcli_chat_excluded") {
@@ -1536,12 +1431,12 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 						}, nil
 					},
 				}}
-				if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+				if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 					"channel": "lark", "target": tc.target, "text": "Hi", "idempotency_key": "m1-" + tc.name,
 				})); err == nil {
 					t.Fatalf("%s: expected blind raw-ID refusal, got nil", tc.name)
 				}
-				if len(h.pendingInteractions()) != 0 {
+				if len(h.Service.pendingInteractions()) != 0 {
 					t.Fatalf("%s: showed blind approval card", tc.name)
 				}
 			})
@@ -1563,9 +1458,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 					scope = connector.OutboundChatScopeOwnerDM
 				}
 				return connector.OutboundPrepareResult{
-					Supported:       true,
-					CanonicalTarget: canonical,
-					ReplyPreview:    "Parent text",
+					Supported: true, CanonicalTarget: canonical, ReplyPreview: "Parent text",
 					Options: []connector.OutboundOption{{
 						OptionKey: "acct:1", Label: "Me (External)", Identity: connector.OutboundIdentityUser,
 						ChatScope: scope, ResolvedTarget: req.Target, ResolvedName: "Verified Target",
@@ -1620,7 +1513,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				done := make(chan error, 1)
 				go func() {
-					_, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, tc.payload))
+					_, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, tc.payload))
 					done <- err
 				}()
 				card, ok := awaitCard(h.Service)
@@ -1631,7 +1524,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 					t.Fatalf("%s: DefaultSender = %q, want empty", tc.name, card.DefaultSender)
 				}
 				no := false
-				_, _ = h.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+				_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 				<-done
 			})
 		}
@@ -1645,7 +1538,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			{"channel": "larkcli", "target": "oc_example_group", "text": "hi", "reply_to": "--all", "idempotency_key": "m3-3"},
 			{"channel": "lark", "target": "741234567890", "text": "hi", "source_account": "--profile=prod", "idempotency_key": "m3-4"},
 		} {
-			if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, payload)); err == nil {
+			if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, payload)); err == nil {
 				t.Fatalf("leading-dash payload accepted: %+v", payload)
 			}
 		}
@@ -1687,7 +1580,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 				},
 			},
 		}
-		if _, err := h1.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+		if _, err := h1.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 			"channel": "lark", "target": "oc_example_split_dm", "text": "Must refuse DM split", "idempotency_key": "m4-split",
 		})); !isMsgKey(err, "assistant-outbound.larkcli_chat_excluded") {
 			t.Fatalf("cross-connector DM split err = %v, want larkcli_chat_excluded", err)
@@ -1731,7 +1624,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		}
 		done2 := make(chan error, 1)
 		go func() {
-			_, err := h2.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+			_, err := h2.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 				"channel": "lark", "target": "741234567890", "text": "Group message", "idempotency_key": "m4-feed-group",
 			}))
 			done2 <- err
@@ -1750,7 +1643,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			t.Fatalf("disabled larkcli reason overwritten under DirectChats:true: %+v", larkOpt)
 		}
 		no := false
-		_, _ = h2.Action(context.Background(), Action{Op: "answer", InteractionID: card2.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h2.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card2.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-done2
 
 		// 3) When excludedCount > 0, lookupInboxReplyPreview must NEVER refill replyPreview.
@@ -1762,13 +1655,12 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 				DirectChats: true,
 			}
 		})
-		h3.inbox.mu.Lock()
-		h3.inbox.items["custom:1"] = &InboxItem{
-			ID: "custom:1", Source: "customim", Last: "msg_secret_1",
-			Summary: "Cached preview that must not refill",
-			Lark:    &InboxLark{FeedID: "741234567890", ReplyTo: "msg_secret_1", IsGroup: true},
+		h3.Service.inbox.mu.Lock()
+		h3.Service.inbox.items["custom:1"] = &InboxItem{
+			ID: "custom:1", Source: "customim", Last: "msg_secret_1", Summary: "Cached preview that must not refill",
+			Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "msg_secret_1", IsGroup: true},
 		}
-		h3.inbox.mu.Unlock()
+		h3.Service.inbox.mu.Unlock()
 		h3.in.conns = []connector.Connector{
 			&stubSenderConnector{
 				id: "larkcli", name: "Lark CLI",
@@ -1798,7 +1690,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		}
 		done3 := make(chan error, 1)
 		go func() {
-			_, err := h3.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
+			_, err := h3.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, map[string]any{
 				"channel": "customim", "target": "741234567890", "text": "Reply", "reply_to": "msg_secret_1", "idempotency_key": "m4-norefill",
 			}))
 			done3 <- err
@@ -1811,7 +1703,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 			strings.Contains(card3.Summary, "Phase1 preview cleared by exclusion") {
 			t.Fatalf("excludedCount > 0 refilled or leaked reply preview:\n%s", card3.Summary)
 		}
-		_, _ = h3.Action(context.Background(), Action{Op: "answer", InteractionID: card3.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h3.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card3.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-done3
 	})
 
@@ -1819,32 +1711,32 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
 		tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		tNew := tOld.Add(time.Minute)
-		h.inbox.mu.Lock()
-		h.inbox.items["other_ch"] = &InboxItem{
+		h.Service.inbox.mu.Lock()
+		h.Service.inbox.items["other_ch"] = &InboxItem{
 			ID: "other_ch", Source: "slack", Last: "m_tie", Summary: "Wrong channel family",
 			UpdatedAt: tNew.Add(time.Hour), Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.inbox.items["lark_old"] = &InboxItem{
+		h.Service.inbox.items["lark_old"] = &InboxItem{
 			ID: "lark_old", Source: "lark", Last: "m_tie", Summary: "Older preview",
 			UpdatedAt: tOld, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.inbox.items["lark_tie_b"] = &InboxItem{
+		h.Service.inbox.items["lark_tie_b"] = &InboxItem{
 			ID: "lark_tie_b", Source: "lark", Last: "m_tie", Summary: "Tie B preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.inbox.items["lark_tie_a"] = &InboxItem{
+		h.Service.inbox.items["lark_tie_a"] = &InboxItem{
 			ID: "lark_tie_a", Source: "lark", Last: "m_tie", Summary: "Tie A preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.inbox.mu.Unlock()
+		h.Service.inbox.mu.Unlock()
 
 		for range 20 {
-			got := h.lookupInboxReplyPreview("larkcli", "741234567890", "m_tie", nil)
+			got := h.Service.lookupInboxReplyPreview("larkcli", "741234567890", "m_tie", nil)
 			if got != "Tie A preview" {
 				t.Fatalf("lookupInboxReplyPreview = %q, want deterministic %q", got, "Tie A preview")
 			}
 		}
-		if gotOther := h.lookupInboxReplyPreview("mail", "741234567890", "m_tie", nil); gotOther != "" {
+		if gotOther := h.Service.lookupInboxReplyPreview("mail", "741234567890", "m_tie", nil); gotOther != "" {
 			t.Fatalf("different channel family leaked preview: %q", gotOther)
 		}
 	})

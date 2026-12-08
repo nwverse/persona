@@ -97,7 +97,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	for _, row := range rows {
 		summary := *row.taskSummary
 		taskview.Count(&counts, summary.Phase)
-		if page.Matches(summary.Phase) {
+		if page.Shows(summary.Phase, row.Title, row.Notes) {
 			tasks = append(tasks, summary)
 		}
 	}
@@ -115,6 +115,7 @@ func (s *Service) readTaskGateWaits(ctx context.Context, ids []string) map[strin
 	edges, err := st.ListTodoReadinessBlockers(ctx, ids)
 	waits := make(map[string]*assistantwire.CoreTaskWait)
 	if err != nil {
+		rejectTodoListCache(ctx)
 		s.logf("task projection: read prerequisites: %v", err)
 		checking := &assistantwire.CoreTaskWait{Kind: assistantwire.TaskWaitKindExternal,
 			Reason: assistantwire.TaskWaitReason(s.checkingTodoPrerequisites(ctx).WaitingOn)}

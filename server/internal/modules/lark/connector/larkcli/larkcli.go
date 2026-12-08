@@ -4,8 +4,8 @@ package larkcli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -38,7 +38,9 @@ type Connector struct {
 
 	inboxMu            sync.Mutex
 	inboxThings        map[string]connectorwire.InboxThing
+	inboxVisibleThings map[string]connectorwire.InboxThing // previous view while a round has unsaved thread changes
 	inboxSeen          map[string]struct{}
+	inboxSeenOrder     []string // oldest first, with the same keys as inboxSeen
 	inboxTopics        map[string]struct{}
 	inboxAllChats      map[string]struct{}
 	ownerPromiseGroups map[string]struct{}
@@ -52,10 +54,15 @@ type Connector struct {
 	managedInboxVisibilityInvalid  bool
 	// triageRules are the user's triage rules for lark-cli's Inbox items, in their words (options.triage_rules): the
 	// Inbox's triage reads them instead of the global inbox.rules.
+	releaseCardRules  []ReleaseCardRule
 	triageRules       string
 	inboxState        persistedInboxState
 	inboxStateLoaded  bool
 	inboxCollecting   bool
+	inboxPendingMove  bool
+	inboxSavedThings  [sha256.Size]byte
+	inboxSavedState   [sha256.Size]byte
+	inboxLegacyState  *persistedInboxState // fallback until the first separate progress write
 	inboxStore        StateStore
 	inboxPrefer       string
 	gatewayAvailable  func(context.Context) bool
@@ -224,10 +231,6 @@ func (c *Connector) chats(ctx context.Context, args json.RawMessage) (string, er
 		}
 		return marshal(page, err)
 	case "at_me":
-		if c.replyVisibilityEnabled() {
-			// ListChatsAtMe is implemented by a body-returning message search, not a metadata chat-list endpoint.
-			return "", errReplyVisibilityDenied
-		}
 		page, err := c.runner.ListChatsAtMe(ctx, a.Limit)
 		if err == nil {
 			page = c.filterReplyChats(page)
@@ -275,14 +278,11 @@ func (c *Connector) search(ctx context.Context, args json.RawMessage) (string, e
 	if strings.TrimSpace(a.Query) == "" {
 		return "", fmt.Errorf("query is required")
 	}
-	if c.replyVisibilityEnabled() && (a.Kind == "" || a.Kind == "messages" || a.Kind == "chats") {
-		return "", errors.New("lark-cli: global chat and message search is unavailable while private-chat visibility controls are enabled")
-	}
 	raw, err := c.runner.Search(ctx, a.Kind, a.Query)
 	if err != nil {
 		return "", err
 	}
-	return string(raw), nil
+	return c.filterReplySearch(a.Kind, raw)
 }
 
 func marshal(value any, err error) (string, error) {

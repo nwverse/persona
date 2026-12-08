@@ -275,9 +275,11 @@ describe("Collapse", () => {
     }
   });
 
-  it("an open unclipped one drops its clip, a closed one keeps it", () => {
-    expect(renderToStaticMarkup(<Collapse open unclipped><div>x</div></Collapse>)).not.toContain("overflow-hidden");
-    expect(renderToStaticMarkup(<Collapse open={false}><div>x</div></Collapse>)).toContain("overflow-hidden");
+  it("an open unclipped one drops its clip, a closed one keeps it (#25169 clip is overflow-clip)", () => {
+    expect(renderToStaticMarkup(<Collapse open unclipped><div>x</div></Collapse>)).not.toContain("overflow-clip");
+    const closed = renderToStaticMarkup(<Collapse open={false}><div>x</div></Collapse>);
+    expect(closed).toContain("overflow-clip [contain:layout_paint]");
+    expect(closed).not.toContain("overflow-hidden");
   });
 });
 
@@ -308,5 +310,14 @@ describe("copyText", () => {
     const ta = insecurePage(false);
     expect(await copyText("ABCD-1234", { failed: "复制失败" })).toBe(false);
     expect(ta.remove).toHaveBeenCalled();
+  });
+});
+
+describe("Button dark-mode disabled tones", () => {
+  it("subdues disabled primary buttons in dark mode using design-system tokens", () => {
+    const html = renderToStaticMarkup(<Button tone="primary" disabled>Sign in</Button>);
+    expect(html).toContain("dark:disabled:bg-hover-2");
+    expect(html).toContain("dark:disabled:text-ink-3");
+    expect(html).toContain("dark:disabled:shadow-hairline");
   });
 });

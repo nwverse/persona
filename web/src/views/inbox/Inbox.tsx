@@ -2,17 +2,23 @@
 // with the agents waiting on you at the head of "Needs you". Wide: the list (380px) and the opened item side by side;
 // narrow: the opened item takes the list's place, with a way back. "Select" (top right) picks several items to mark them
 // done at once (#2059). J / K open the next and previous item, ? lists the page's single keys (lib/inbox-keys.ts); the
-// hand-offs' toasts sit over the pane the page shows (InboxHandOff.tsx).
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+// hand-offs' toasts sit over the pane the page shows (InboxHandOff.tsx). The header's Inbox | History switch (#22964)
+// shows instead the History tab (InboxHistory.tsx, `/inbox?view=history`): what Persona told you, which had a page of its
+// own (Notifications) before.
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { TodoDialogHost } from "./InboxTodoDialog";
-import { useInbox, refreshInbox, loadRoutedItem, type InboxItem } from "../../lib/inbox";
+import { InboxTaskDialogsHost } from "./InboxTaskDialogsHost";
+import { useInbox, refreshInbox, loadRoutedItem, needFullInbox, type InboxItem } from "../../lib/inbox";
 import { useScope } from "../../lib/current-assistant";
 import { ItemManager, otherManager, sameManager } from "../../lib/manager-choice";
 import { useMailbox, useMailAccounts } from "../../lib/mail";
 import { backToInboxList } from "../../lib/inbox-nav";
+import { canAddInboxTodo, useInboxWorkScope } from "../../lib/inbox-work";
 import { InboxViewMemoryContext, useInboxViewMemory } from "../../lib/inbox-view-memory";
 import { t } from "../../i18n";
-import { Button, cx, IconButton, Spinner } from "../../ui/atoms";
+import { Button, cx, IconButton, PageLoading, Spinner } from "../../ui/atoms";
+import { Segmented } from "../assistant/parts";
+import { navigate } from "../../lib/router";
 import { DetailPlaceholder, InboxDetail } from "./InboxDetail";
 import { LarkWriteGate } from "./lark-write-gate";
 import { InboxList } from "./InboxList";
@@ -28,6 +34,25 @@ import { reloadScoped, useInboxScopePolling } from "../../lib/inbox-scopes";
 import { ScopeMenu, useScopeSessionPick } from "./InboxScopes";
 
 const BackgroundActivity = lazyDialog(() => import("../chat/BackgroundActivity").then((m) => m.default));
+// The History tab: a chunk of its own, fetched when it is opened
+const InboxHistory = lazy(() => import("./InboxHistory"));
+
+/** The header's switch between the Inbox's list and its History tab. Each is an address of its own (`/inbox`,
+ *  `/inbox?view=history`), so Back goes from one to the other. */
+function InboxViews({ history }: { history: boolean }) {
+  return (
+    <Segmented<"inbox" | "history">
+      compact
+      label={t("inbox-inbox.views")}
+      value={history ? "history" : "inbox"}
+      onChange={(v) => navigate(v === "history" ? { name: "inbox", view: "history" } : { name: "inbox" })}
+      options={[
+        { v: "inbox", label: t("inbox-inbox.view_inbox") },
+        { v: "history", label: t("inbox-inbox.view_history") },
+      ]}
+    />
+  );
+}
 
 /** The item a route opens: its id of its manager (none: the default's). A link that names no manager (from before
  *  several managers, or written by hand) opens the default's copy, else the one manager that has it. */
@@ -37,7 +62,12 @@ export function routedItem(items: InboxItem[], id: string | undefined, manager: 
   return same.find((x) => sameManager(x.manager, manager)) ?? (manager ? undefined : same[0]);
 }
 
-export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?: string; onToggleSidebar: () => void }) {
+export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?: string; manager?: string; view?: "history"; focus?: string; onToggleSidebar: () => void }) {
+  useLayoutEffect(needFullInbox, []);
+  // the History tab: never with an item open (an item's address is the list's)
+  const history = tab === "history" && !id;
+  // its refresh, from the header's button
+  const [historyReload, setHistoryReload] = useState(0);
   const view = useInboxViewMemory(id, manager);
   // the list's copy, else Done's history's: the list carries only the newest done items (#5549)
   const item = useInbox((s) => routedItem(s.items, id, manager) ?? routedItem(s.history, id, manager));
@@ -46,10 +76,11 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
   // neither has it (a link to an item done past what the list carries): the hub's copy, once
   const routing = useInbox((s) => s.routing.length > 0);
   useEffect(() => {
-    if (id && loaded && !item) loadRoutedItem(id, manager);
+    if (id && loaded && !item) void loadRoutedItem(id, manager);
   }, [id, manager, loaded, item]);
   // a new mail is the current assistant's (docs/assistant/managers.md "Clients"): its own mail accounts, sent through it
-  const scope = useScope();
+  const scope = useScope("installed");
+  const showTodoShortcut = canAddInboxTodo(useInboxWorkScope()(item ? item.manager : manager ?? scope.id));
   const composer = scope.several ? otherManager(scope.id) : undefined;
   // Inbox scopes (#21259, lib/inbox-scopes.ts): the current assistant's, read here rather than in the list, which is drawn
   // anew with each returned history entry; `/inbox?session=` picks the one that stands for that Agent session, under the
@@ -109,10 +140,10 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [id]);
-  // J / K: the next and previous row of the list as drawn (folded sections and groups have none); with nothing open,
-  // the first. ?: the keys. Not while selecting.
+  // J / K: the next and previous row of the list as drawn. A folded chat stack is a stop for its disclosure button.
+  // With nothing open, start at the first row. ?: the keys. Not while selecting.
   useEffect(() => {
-    if (picking) return;
+    if (picking || history) return;
     const onKey = (e: KeyboardEvent) => {
       const does = inboxKey(e);
       if (does === "help") {
@@ -121,18 +152,28 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
         return;
       }
       if (does !== "next" && does !== "previous") return;
-      const rows = [...(listBox.current?.querySelectorAll<HTMLElement>("[data-item]") ?? [])].filter((r) => r.querySelector(":scope > a"));
+      const disclosure = "[data-inbox-chat-toggle]";
+      const rows = [...(listBox.current?.querySelectorAll<HTMLElement>(`[data-item], ${disclosure}`) ?? [])].filter((r) =>
+        !r.closest("[inert]") && (r.matches(disclosure) ? r === document.activeElement || r.getAttribute("aria-expanded") === "false" : r.querySelector(":scope > a")));
       if (!rows.length) return;
       e.preventDefault();
-      const at = id ? rows.findIndex((r) => r.dataset.item === id && sameManager(r.dataset.manager, manager)) : -1;
+      const focused = rows.findIndex((r) => r === document.activeElement && r.matches(disclosure));
+      const at = focused >= 0 ? focused : id ? rows.findIndex((r) =>
+        (r.dataset.item === id && sameManager(r.dataset.manager, manager)) || r.hasAttribute("data-contains-selection")) : -1;
       const row = at < 0 ? rows[0] : rows[does === "next" ? Math.min(at + 1, rows.length - 1) : Math.max(at - 1, 0)];
       if (row === rows[at]) return;
-      row.querySelector<HTMLAnchorElement>(":scope > a")?.click();
+      if (row.matches(disclosure)) row.focus({ preventScroll: true });
+      else {
+        const link = row.querySelector<HTMLAnchorElement>(":scope > a");
+        // A disclosure can have held the focus even when the detail pane didn't move with it.
+        if (focused >= 0) link?.focus({ preventScroll: true });
+        link?.click();
+      }
       row.scrollIntoView?.({ block: "nearest" });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [picking, id, manager]);
+  }, [picking, history, id, manager]);
   return (
     <LarkWriteGate>
     <InboxViewMemoryContext.Provider value={view}>
@@ -142,26 +183,41 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
         {id && <IconButton icon="chevronLeft" label={t("inbox-inbox.back_to_inbox")} onClick={backToInboxList} className="@3xl:hidden" />}
         {/* the title, then what the list shows when an extension offers scopes (the list's: not over an opened item that
             has the list's place) */}
+        {/* the page's name for assistive technology and the tab bar; on screen, the Inbox | History switch says it (not
+            over an opened item that has the list's place, which has its own title and ‹) */}
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <h1 className="min-w-0 shrink-0 truncate text-[14px] font-semibold text-ink">{t("inbox-inbox.title")}</h1>
-          <ScopeMenu className={cx(id && "@max-3xl:hidden")} />
+          <h1 className="sr-only">{t("inbox-inbox.title")}</h1>
+          {!picking && <div className={cx("shrink-0", id && "@max-3xl:hidden")}><InboxViews history={history} /></div>}
+          {!history && <ScopeMenu className={cx(id && "@max-3xl:hidden")} />}
         </div>
-        {loading && loaded && <Spinner />}
-        {/* the list's: not over an opened item that has the list's place */}
-        <Button ref={selectButton} tone="quiet" onClick={() => setPicked(picking ? null : new Set())} className={cx(!picking && id && "@max-3xl:hidden")}>
-          {picking ? t("inbox-inbox.select_done") : t("inbox-inbox.select")}
-        </Button>
-        {!picking && (
+        {history ? (
+          <IconButton icon="retry" label={t("inbox-inbox.refresh_history")} onClick={() => setHistoryReload((n) => n + 1)} />
+        ) : (
           <>
-            {main && <IconButton icon="list" label={t("chat-chatview.background_activity")} onClick={() => setActivityOpen(true)} />}
-            {mailbox && <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />}
-            <IconButton icon="retry" label={t("inbox-inbox.refresh")} onClick={() => {
-              void refreshInbox();
-              void reloadScoped(); // the scope picked, if any: its rows too
-            }} disabled={loading} />
+            {loading && loaded && <Spinner />}
+            {/* the list's: not over an opened item that has the list's place */}
+            <Button ref={selectButton} tone="quiet" onClick={() => setPicked(picking ? null : new Set())} className={cx(!picking && id && "@max-3xl:hidden")}>
+              {picking ? t("inbox-inbox.select_done") : t("inbox-inbox.select")}
+            </Button>
+            {!picking && (
+              <>
+                {main && <IconButton icon="list" label={t("chat-chatview.background_activity")} onClick={() => setActivityOpen(true)} />}
+                {mailbox && <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />}
+                <IconButton icon="retry" label={t("inbox-inbox.refresh")} onClick={() => {
+                  void refreshInbox();
+                  void reloadScoped(); // the scope picked, if any: its rows too
+                }} disabled={loading} />
+              </>
+            )}
           </>
         )}
       </header>
+      {/* while the History tab's code loads: the page loading, after 250 ms so a quick load does not flash it (#23823) */}
+      {history ? (
+        <Suspense fallback={<PageLoading className="min-h-0 flex-1" />}>
+          <InboxHistory focus={focus} reload={historyReload} />
+        </Suspense>
+      ) : (
       <div className="flex min-h-0 flex-1">
         <section ref={listBox} aria-label={t("inbox-inbox.list")} className={cx("relative min-h-0 w-full flex-col @3xl:flex @3xl:w-[380px] @3xl:shrink-0 @3xl:border-r @3xl:border-line", id ? "hidden" : "flex")}>
           <InboxSourceBanner />
@@ -174,11 +230,13 @@ export function Inbox({ id, manager, onToggleSidebar }: { id?: string; manager?:
           <HandOffToasts />
         </section>
       </div>
+      )}
       {main && <BackgroundActivity open={activityOpen} onClose={() => setActivityOpen(false)} mid={main.mid} sid={main.sid} updatedAt={main.updatedAt} rev={main.rev} live={main.live} />}
       <PolicyDialogHost />
       <FolderDialogHost />
       <TodoDialogHost />
-      <InboxShortcutsHost />
+      <InboxTaskDialogsHost />
+      <InboxShortcutsHost showTodo={showTodoShortcut} />
       {mailbox && composing && (
         <ItemManager.Provider value={composer}>
           <mailbox.Compose accounts={accounts} onClose={() => setComposing(false)} />

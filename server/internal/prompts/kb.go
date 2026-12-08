@@ -11,9 +11,12 @@ import (
 // choose the recording's language first; other calls use the owner's current language.
 // Original source content and existing names remain in their recorded language.
 type KBOwner struct {
-	Owner    string
-	Language string
-	Speakers bool
+	Owner     string
+	Language  string
+	Speakers  bool
+	MeSpeaker string // anonymous speaker id (for example "S2") marked as the owner, when known
+	Artifacts bool
+	Online    bool
 }
 
 func RenderKBCompress(o KBOwner) string { return render("kb/compress", o) }
@@ -218,7 +221,7 @@ func RenderKBMinutesInput(in KBMinutesInput) string { return render("kb/minutes_
 // By and DueDate as the part said; Topic the title of the part's topic a point or decision is in ("" none, #6563);
 // Speaker is the anonymous speaker marker of Line when a timeline is present ("" otherwise, #17674).
 type KBMinutesNote struct {
-	Line, Photo                            int
+	Line, Photo, Artifact                  int
 	Text, Who, By, DueDate, Topic, Speaker string
 }
 

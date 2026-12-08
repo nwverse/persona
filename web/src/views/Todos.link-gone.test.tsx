@@ -16,7 +16,7 @@ vi.mock("../lib/api", async (orig) => ({ ...(await orig<typeof import("../lib/ap
 const toast = vi.fn();
 vi.mock("../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../ui/atoms")>()), toast: (...a: unknown[]) => toast(...a) }));
 
-const { getState } = await import("../lib/store");
+const { getState, reset } = await import("../lib/store");
 const { TodosView } = await import("./Todos");
 const { initI18n, t } = await import("../i18n");
 const { navigate, useRoute } = await import("../lib/router");
@@ -54,6 +54,7 @@ function Page() {
 
 beforeEach(async () => {
   await initI18n("en");
+  reset();
   api.mockReset();
   api.mockImplementation(async (path: string) => (path.endsWith("/launchers") ? { launchers: [] } : path === "/managers" && roster.list ? roster.list : {}));
   toast.mockReset();
@@ -74,21 +75,21 @@ afterEach(async () => {
 });
 
 describe("to-do detail links", () => {
-  it("opens the 51st closed to-do without fetching another list page", async () => {
-    const recent = Array.from({ length: 50 }, (_, i) => ({
+  it("opens the 21st closed to-do without fetching another list page", async () => {
+    const recent = Array.from({ length: 20 }, (_, i) => ({
       ...todo(`closed-${i + 1}`, `Recent to-do ${i + 1}`), done_at: iso(i * 60_000),
     }));
-    const older = { ...todo("closed-51", "Older completed task"), done_at: iso(50 * 60_000) };
+    const older = { ...todo("closed-21", "Older completed task"), done_at: iso(20 * 60_000) };
     seed({ todos: recent });
-    api.mockImplementation(async (path) => path === "/todos/closed-51" ? { todo: older } : {});
+    api.mockImplementation(async (path) => path === "/todos/closed-21" ? { todo: older } : {});
 
-    const url = "/todos/closed-51";
+    const url = "/todos/closed-21";
     await open(url);
 
     expect(title()).toBe(older.title);
     expect(address()).toBe(url);
     expect(gone()).toHaveLength(0);
-    expect(api.mock.calls.filter(([path]) => path === "/todos/closed-51")).toHaveLength(1);
+    expect(api.mock.calls.filter(([path]) => path === url)).toHaveLength(1);
     expect(api.mock.calls.some(([path]) => path.startsWith("/todos?") && path.includes("cursor="))).toBe(false);
     expect(getState().todos).toEqual(recent);
   });
@@ -206,12 +207,13 @@ describe("to-do detail links", () => {
     expect(gone()).toHaveLength(0);
   });
 
-  it("opens a listed to-do without a single-item read", async () => {
+  it("opens a listed to-do while its single-item read is pending", async () => {
+    api.mockImplementation(async (path) => path === "/todos/t2" ? new Promise(() => {}) : {});
     const url = "/todos?id=t2";
     await open(url);
 
     expect(title()).toBe("deploy web");
-    expect(api.mock.calls.some(([path]) => path === "/todos/t2")).toBe(false);
+    expect(api.mock.calls.filter(([path]) => path === "/todos/t2")).toHaveLength(1);
     expect(address()).toBe(url);
     expect(gone()).toHaveLength(0);
   });

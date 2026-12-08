@@ -2,6 +2,7 @@ package persona.android.di
 
 import persona.android.AppText
 import persona.android.R
+import persona.android.assist.AssistOverlayPresence
 import android.app.Application
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -11,6 +12,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
+import androidx.datastore.core.CorruptionException
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -113,13 +115,21 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     /** The desktop apps (the Mac app) signed in to the selected group's hub now. */
     val desktops: StateFlow<List<HubDesktop>> = groupDesktops.selected
     override val lastHello: Hello? get() = selected.value?.hello?.value
+    private val mutableCurrentHello = MutableStateFlow<SocketHello?>(null)
+    override val currentHello: StateFlow<SocketHello?> = mutableCurrentHello.asStateFlow()
     override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
     private var started = false
     @Volatile private var startup: Job? = null
-    /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */
+    /**
+     * Live cadence: the app is in front, the floating capsule is usable on an unlocked screen, or the digital assistant
+     * overlay is open over an unlocked screen.
+     */
     @Volatile private var foreground = false
     @Volatile private var appForeground = false
     @Volatile private var capsuleAttention = false
+    @Volatile private var assistAttention = false
+    /** Whether the connection keeps the live (foreground) cadence now. */
+    internal val liveCadence: Boolean get() = foreground
     /** The last group went away because no hub accepts this phone any more. */
     @Volatile private var lastRevoked = false
 
@@ -154,10 +164,12 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
             selected.collectLatest { group ->
                 if (group == null) {
                     mutableDiagnostics.value = ConnectionDiagnostics()
+                    mutableCurrentHello.value = null
                     mutableState.value = if (lastRevoked) ConnectionState.Revoked else ConnectionState.WaitingForNetwork
                     return@collectLatest
                 }
                 launch { group.diagnostics.collect { mutableDiagnostics.value = it } }
+                launch { group.currentHello.collect { mutableCurrentHello.value = it } }
                 group.state.collect { mutableState.value = it }
             }
         }
@@ -260,7 +272,8 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         started = true
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
         appForeground = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        foreground = appForeground || capsuleAttention
+        foreground = appForeground || capsuleAttention || assistAttention
+        scope.launch(Dispatchers.Main) { AssistOverlayPresence.visible.collect(::setAssistAttention) }
         manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = refreshNetwork()
             override fun onLost(network: Network) = refreshNetwork()
@@ -311,8 +324,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
      * Cloudflare Access service token the pairing was made with.
      */
     suspend fun pair(credentials: HubCredentials, access: HubAccess? = null) = gate.withLock {
-        cleanupLocked()
-        addLocked(credentials, access = access)
+        addLocked(credentials, access = access, replaceAll = true)
         app.pairings.clear()
     }
 
@@ -327,14 +339,37 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         // Old hubs lack an identity; isolate their local-only data without trusting a new pin.
         val hubId = identity.hubId ?: "legacy-" + MessageDigest.getInstance("SHA-256")
             .digest(pairing.url.toByteArray()).joinToString("") { "%02x".format(it) }
-        cleanupLocked()
-        addLocked(HubCredentials(pairing.url, hubId, pairing.fp, pairing.alt, pairing.token), identity.hubName)
+        addLocked(HubCredentials(pairing.url, hubId, pairing.fp, pairing.alt, pairing.token), identity.hubName, replaceAll = true)
         app.pairings.clear()
     }
 
-    private suspend fun addLocked(credentials: HubCredentials, hubName: String? = null, access: HubAccess? = null): String? {
+    private suspend fun addLocked(
+        credentials: HubCredentials, hubName: String? = null, access: HubAccess? = null, replaceAll: Boolean = false,
+    ): String? {
         require(credentials.hubAddress.isNotBlank() && credentials.deviceToken.isNotBlank())
-        val stored = dataStore.storeHub(credentials, access)
+        val saved = try {
+            dataStore.registry()
+        } catch (error: CorruptionException) {
+            if (!replaceAll) throw error
+            GroupsDocument()
+        }
+        val previousScope = saved.groupOfHub(credentials.hubId)?.hubs
+            ?.firstOrNull { it.hubId == credentials.hubId }?.pairing?.scope
+        val previous = previousScope?.let { scope ->
+            try {
+                dataStore.credentials(scope)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Previous routes are optional when re-pairing to recover an unreadable credential.
+                null
+            }
+        }
+        val overrides = previousScope?.let { dataStore.endpoints(it) } ?: EndpointOverrides()
+        val addresses = (pairingEndpoints(credentials) + previous?.let(::pairingEndpoints).orEmpty())
+            .distinctBy { endpointKey(it.url) }.map { it.url }
+        if (replaceAll) cleanupLocked()
+        val stored = dataStore.storeHub(credentials.copy(candidateAddresses = addresses), access, overrides)
         val change = dataStore.change { it.addPairedHub(StoredScope.of(stored), hubName, System.currentTimeMillis()) }
         lastRevoked = false
         applyLocked(change.document, change.erase)
@@ -777,6 +812,10 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
 
     override fun send(message: JsonObject): Boolean = selected.value?.connectionOrNull?.send(message) ?: false
 
+    override fun acknowledgeNotify(deliveryId: String): Boolean = acknowledgeGroupNotify(deliveryId) { namespace ->
+        groups.value.firstOrNull { it.namespace == namespace }?.connectionOrNull
+    }
+
     override fun onStart(owner: LifecycleOwner) {
         appForeground = true
         applyForeground(wake = true)
@@ -799,11 +838,21 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         applyForeground(wake = value)
     }
 
+    /**
+     * The digital assistant overlay covers the app, which stops, while the user talks to Persona in it: keep the live
+     * cadence, and validate the connection as soon as it opens so a socket that died meanwhile reconnects at once.
+     */
+    fun setAssistAttention(value: Boolean) {
+        if (assistAttention == value) return
+        assistAttention = value
+        applyForeground(wake = value)
+    }
+
     /** Validates every open connection now, as coming to the front does; a dead socket reconnects. */
     fun wake() { groups.value.forEach { it.onWake() } }
 
     private fun applyForeground(wake: Boolean) {
-        foreground = appForeground || capsuleAttention
+        foreground = appForeground || capsuleAttention || assistAttention
         groups.value.forEach { group ->
             group.setForeground(foreground)
             if (wake) group.onWake()

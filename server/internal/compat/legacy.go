@@ -1,10 +1,11 @@
-// Package compat contains only the pre-cutover runtime identities required for
-// rolling upgrades. Do not use these names for product copy or rewrite user data.
+// Package compat contains legacy runtime identities and saved text for rolling
+// upgrades. Do not use these values for product copy or rewrite user data.
 //
 //persona:layer library
 package compat
 
 import (
+	_ "embed"
 	"net/http"
 	"regexp"
 	"strings"
@@ -13,6 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+//go:embed routine_morning_former4.md
+var morningRoutineFormer4 string
+
+// FormerMorningRoutine4 returns the saved default before meeting prep became opt-in.
+func FormerMorningRoutine4() string {
+	return strings.TrimSuffix(morningRoutineFormer4, "\n") // The renderer omitted the file's final newline.
+}
 
 const (
 	Feature             = nodeproto.PersonaContracts
@@ -39,6 +48,9 @@ const (
 	DBName              = "jarvis"
 	DaemonBinary        = "jarvisd"
 	ConnectorBinary     = "jarvis-link"
+	// ProductName is the product's name before the cutover, as the prompts of the time wrote it into the
+	// conversations' own text. Only for reading such text back (prompts.ParseRelaySource); never product copy.
+	ProductName = "Jarvis"
 )
 
 // EnvNames preserves canonical precedence, including explicitly empty values.
@@ -158,9 +170,15 @@ func Header(h http.Header, name string) string {
 	}
 	return h.Get(legacy)
 }
+
+// AdminCookieNames returns admin session cookie names in precedence order.
+// Over TLS the canonical name uses the __Host- prefix (Secure, Path=/, host-only)
+// so a sibling subdomain under the same registrable domain cannot toss a matching
+// parent-domain cookie; legacy names are read only when the canonical name is absent
+// and are cleared on sign-out.
 func AdminCookieNames(secure bool) []string {
 	if secure {
-		return []string{"persona_admin_tls", "jarvis_admin_tls"}
+		return []string{"__Host-persona_admin", "persona_admin_tls", "jarvis_admin_tls"}
 	}
 	return []string{"persona_admin", "jarvis_admin"}
 }

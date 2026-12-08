@@ -37,6 +37,17 @@ func RuntimeSocketPath() string {
 // runtimeCallTimeout bounds one node → runtime call; a history page of a long session is the slow one.
 var runtimeCallTimeout = 30 * time.Second
 
+// agyRuntimeColdCallTimeout bounds node → Antigravity companion calls (session.send, /compact, session.modes)
+// that may cold-start an agy acp worker through agy_cold_start_gate, initialize, origin attestation, and loadSession.
+var agyRuntimeColdCallTimeout = 2 * time.Minute
+
+func runtimeSendCallTimeout(h *runtimeConn) time.Duration {
+	if h != nil && h.agent() == agyAgent {
+		return agyRuntimeColdCallTimeout
+	}
+	return runtimeCallTimeout
+}
+
 // runtimeIDRe: runtime ids and the session ids a runtime may use. Wider than validID (DSH names them session-<uuid>), never a path.
 var runtimeIDRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
@@ -73,8 +84,10 @@ type runtimeHello struct {
 		Hash string `json:"hash"`
 	} `json:"package,omitempty"`
 	Caps struct {
-		Start        bool `json:"start"`
-		Send         bool `json:"send"`
+		Start bool `json:"start"`
+		Send  bool `json:"send"`
+		// Steer: session.send accepts steer: true to steer a running turn mid-turn instead of queueing.
+		Steer        bool `json:"steer"`
 		Interrupt    bool `json:"interrupt"`
 		Rename       bool `json:"rename"`
 		Close        bool `json:"close"`
@@ -145,6 +158,12 @@ type runtimeHello struct {
 		// BinaryUpdate: runtime.binary_update updates the companion's CLI binary path in place so new sessions
 		// spawn on the updated binary immediately while active turns finish on their existing workers (#21106).
 		BinaryUpdate bool `json:"binary_update,omitempty"`
+		// VerifySession: session.verify checks on demand whether a session is currently active in the runtime
+		// (closing the Turn-1 polling gap and revoking archived/deleted sessions immediately).
+		VerifySession bool `json:"verify_session,omitempty"`
+		// ResolveCall: session.resolve_call correlates an active tool call to a single live session when MCP
+		// _meta or OS process environment is unavailable; fails closed on zero or multiple matches.
+		ResolveCall bool `json:"resolve_call,omitempty"`
 	} `json:"caps"`
 	// CodexClaims are the Codex app-server instances the runtime serves itself, which the node leaves to it
 	// (codex_instance_claims.go): a runtime on the socket's, never a daemon's.
@@ -153,8 +172,9 @@ type runtimeHello struct {
 
 // runtimeConn is one connected runtime.
 type runtimeConn struct {
-	serial int
-	peer   *rpc.Peer
+	serial    int
+	peer      *rpc.Peer
+	readSched runtimeReadGate // per-runtime foreground read/watch priority over bulk backfill
 
 	mu sync.Mutex
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.
@@ -169,10 +189,11 @@ type runtimeConn struct {
 	watched        map[string]bool // sessions this connection was asked to watch, including an attempt still pending
 	// watchTokens identifies the current attempt for each watched session. The counter is per connection and is never
 	// reset while it can have an RPC outstanding, so a late error cannot clear a newer attempt or a later hub watch.
-	watchTokens    map[string]uint64
-	nextWatchToken uint64
-	assistantPIDs  map[string]int
-	attestedPIDs   map[string]attestedWorker
+	watchTokens      map[string]uint64
+	nextWatchToken   uint64
+	assistantPIDs    map[string]int
+	assistantProcIDs map[string]osproc.ProcIdentity
+	attestedPIDs     map[string]attestedWorker
 	// onWatchFailed is nil in production and used by concurrency tests to observe completion after locks are released.
 	onWatchFailed func()
 	// drivenTold: sessions this connection was told the hub started through another runtime (runtime.driven).
@@ -181,26 +202,36 @@ type runtimeConn struct {
 	// pi in a herdr pane, pi.go), how the terminal engine resumes one it lists offline (resume_argv), the Claude
 	// session whose transcript holds a session's conversation (transcript: a runtime running Claude Code through its
 	// SDK, Paseo; runtimetranscript.go), and the Codex thread a session's conversation is (codex_thread: a runtime
-	// running Codex, Paseo; runtimecodex.go).
+	// running Codex, Paseo; runtimecodex.go), and the Claude sessions that conversation ran in before it
+	// (earlier_transcripts: a T3 Code thread whose provider thread was replaced; runtimetranscript.go).
 	panes       map[string]string
 	resume      map[string][]string
 	transcripts map[string]string
+	earlier     map[string][]string
 	// stopCauses are stop causes observed for runtime-owned sessions Persona did not start. They stay on this
 	// connection: such sessions have no node session record (see stateFile), and a reconnect loses this observation.
-	stopCauses   map[string]proto.StopCause
-	codexThreads map[string]string
+	stopCauses map[string]proto.StopCause
+	// closed tracks sessions whose session.close RPC already succeeded on this connection until a post-close
+	// runtime.sessions snapshot removes or marks them offline/archived (bridging debounced or in-flight pre-close lists).
+	closed map[string]bool
+	// pendingPlanModes records approved plan target modes awaiting post-apply mode.set confirmation from the runtime.
+	pendingPlanModes map[string]pendingPlanMode
+	codexThreads     map[string]string
 	// agyPaneBackground holds running tasks projected for a live terminal when the ACP row hides them.
 	agyPaneBackground map[string][]proto.BackgroundTask
 	// agyNative: the rows whose conversation Persona neither started nor continued, as the last list said
 	// (agy_native, agyexited.go). An older companion says nothing, and none is.
-	agyNative   map[string]bool
-	agyPreviews map[string]agyPreview
+	agyNative    map[string]bool
+	agyACPActive map[string]bool
+	agyPreviews  map[string]agyPreview
 	// inputWaits is bound to this connection, guarded by runtimeRegistry.mu.
 	inputWaits map[runtimeInputKey]*runtimeInputWait
 	// workspaces are its own workspaces, as its last runtime.workspaces said (caps.workspaces, runtimeworkspaces.go);
 	// workspacesSaid: it said them on this connection (a workspace missing from them is gone).
 	workspaces     []runtimeWorkspace
 	workspacesSaid bool
+	// pools are its worker pools as its last runtime.pools said (runtime_pools.go).
+	pools []runtimePoolReport
 	// daemon is its id in daemons.json when the node dialed it (daemons.go), "" for a runtime on the socket.
 	daemon string
 	// builtinAgy is true only when RuntimeHost.registerRuntime verified this connection matches the built-in
@@ -215,8 +246,10 @@ type runtimeConn struct {
 	// pid is the process at the other end of the runtime socket; 0 when not known (a daemon's link, the Orca bridge,
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
 	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
-	pid      int
-	hostPIDs []int
+	pid         int
+	procID      osproc.ProcIdentity
+	hostPIDs    []int
+	hostProcIDs map[int]osproc.ProcIdentity
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -225,14 +258,18 @@ type runtimeConn struct {
 	// and completion of the runtime.hello reply write (rpc.AfterReply), ensuring runtime.hub events
 	// never precede the hello reply on the wire even across duplicate or concurrent hellos.
 	hubHolders       int
-	hubNotifying     bool   // true while this connection's drainHubNotifications goroutine is active
-	hubStateInit     bool   // true once hello reply or a runtime.hub push recorded hubLastConnected/hubLastEpoch
-	hubLastConnected bool   // last connected state delivered to this runtime (hello reply or runtime.hub)
-	hubLastEpoch     uint64 // RuntimeHost.hubEpoch of that last delivered state
-	hubTargetSeq     uint64 // highest RuntimeHost.hubSeq applied to this connection
-	hubTargetEpoch   uint64 // RuntimeHost.hubEpoch of hubTargetSeq
-	hubTargetConn    bool   // RuntimeHost connected state of hubTargetSeq
-	hubClosed        bool   // connection closed/removed; stop delivering runtime.hub
+	hubNotifying     bool     // true while this connection's drainHubNotifications goroutine is active
+	hubStateInit     bool     // true once hello reply or a runtime.hub push recorded hubLastConnected/hubLastEpoch
+	hubLastConnected bool     // last connected state delivered to this runtime (hello reply or runtime.hub)
+	hubLastEpoch     uint64   // RuntimeHost.hubEpoch of that last delivered state
+	hubTargetSeq     uint64   // highest RuntimeHost.hubSeq applied to this connection
+	hubTargetEpoch   uint64   // RuntimeHost.hubEpoch of hubTargetSeq
+	hubTargetConn    bool     // RuntimeHost connected state of hubTargetSeq
+	hubClosed        bool     // connection closed/removed; stop delivering runtime.hub
+	keepNotifying    bool     // true while this connection's drainKeepNotifications goroutine is active
+	keepLastSeq      uint64   // last keepSeq delivered to this runtime (hello reply or runtime.keep)
+	keepTargetSeq    uint64   // highest keepSeq queued for this connection
+	keepTarget       []string // kept session list for keepTargetSeq
 }
 
 // isDaemon: the node dialed it (a daemon in daemons.json), it did not connect to the socket.
@@ -281,6 +318,26 @@ func (h *runtimeConn) supportsBinaryUpdate() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.BinaryUpdate
+}
+
+// supportsVerifySession reports whether the runtime answers session.verify for on-demand liveness checks.
+func (h *runtimeConn) supportsVerifySession() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready && h.daemon == "" && h.hello.Caps.VerifySession
+}
+
+// supportsResolveCall reports whether the runtime answers session.resolve_call for live-step attribution.
+func (h *runtimeConn) supportsResolveCall() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready && h.daemon == "" && h.hello.Caps.ResolveCall
 }
 
 // agent is the agent its sessions run.
@@ -643,6 +700,67 @@ func (h *runtimeConn) clearStopCause(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.stopCauses, id)
+}
+
+func (h *runtimeConn) isClosed(id string) bool {
+	if h == nil || id == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed[id]
+}
+
+func (h *runtimeConn) clearClosed(id string) {
+	if h == nil || id == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.closed, id)
+}
+
+type pendingPlanMode struct {
+	requested string
+	actor     *proto.ModeActor
+	at        time.Time
+}
+
+const pendingPlanModeTTL = 5 * time.Minute
+
+func (h *runtimeConn) notePendingPlanMode(id, requested string, actor *proto.ModeActor) {
+	if h == nil || id == "" || requested == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pendingPlanModes == nil {
+		h.pendingPlanModes = map[string]pendingPlanMode{}
+	}
+	h.pendingPlanModes[id] = pendingPlanMode{requested: requested, actor: actor, at: time.Now()}
+}
+
+func (h *runtimeConn) takePendingPlanMode(id string) (pendingPlanMode, bool) {
+	if h == nil || id == "" {
+		return pendingPlanMode{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p, ok := h.pendingPlanModes[id]
+	delete(h.pendingPlanModes, id)
+	if !ok || time.Since(p.at) > pendingPlanModeTTL {
+		return pendingPlanMode{}, false
+	}
+	return p, true
+}
+
+func (h *runtimeConn) clearPendingPlanMode(id string) {
+	if h == nil || id == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.pendingPlanModes, id)
 }
 
 // rowLocked looks up a session while the caller holds h.mu.

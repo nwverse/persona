@@ -34,10 +34,20 @@ final class ConnectionStatus {
     /// connected counts as connected for its grace (8 s, 30 s for a hub restart: LiveConnection.inGrace); when that
     /// runs out the titles change at once.
     private(set) var shown: Phase = .online {
-        didSet { if shown != oldValue { onShown?(shown) } }
+        didSet {
+            guard shown != oldValue else { return }
+            onShown?(shown)
+            #if DEBUG
+            traceShown?(shown)
+            #endif
+        }
     }
     /// Told of each new `shown` as it is set (the iPhone shell's floating link pill: docs/apple/shell.md「Connection status and toasts」).
     @ObservationIgnored var onShown: ((Phase) -> Void)?
+    #if DEBUG
+    /// Told of each new `shown` too, for the open chats' traces in DEBUG and UI test builds (`AppModel.traceLink`, #25684).
+    @ObservationIgnored var traceShown: ((Phase) -> Void)?
+    #endif
     private(set) var networkUp = true
     private(set) var catchingUp = false
     /// The last time everything was fine (for the details: 「上次连上 3 分钟前」).
@@ -54,6 +64,8 @@ final class ConnectionStatus {
     /// The network is up on another path (Wi-Fi, cellular, a VPN on or off): sockets on a fallback address try the
     /// preferred one again (AppModel.recheckRoutes).
     @ObservationIgnored var onPathChange: (() -> Void)?
+    @ObservationIgnored private(set) var routeTransport: HubRoute.Transport = .other
+    @ObservationIgnored private(set) var pathGeneration = 0
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var due: Task<Void, Never>?
     /// What each group is still fetching after its reconnect.
@@ -102,7 +114,14 @@ final class ConnectionStatus {
         #endif
         monitor.pathUpdateHandler = { [weak self] path in
             let up = path.status == .satisfied
-            Task { @MainActor in self?.pathChanged(up) }
+            let interface = path.availableInterfaces.first(where: { path.usesInterfaceType($0.type) })?.type
+            let transport: HubRoute.Transport = switch interface {
+            case .wifi: .wifi
+            case .cellular: .cellular
+            case .wiredEthernet: .wired
+            default: .other
+            }
+            Task { @MainActor in self?.pathChanged(up, transport: transport) }
         }
         monitor.start(queue: .main)
     }
@@ -179,20 +198,22 @@ final class ConnectionStatus {
         }
     }
 
-    private func pathChanged(_ up: Bool) {
+    private func pathChanged(_ up: Bool, transport: HubRoute.Transport) {
         #if DEBUG
         if offline { return }
         #endif
         let was = networkUp
+        routeTransport = transport
+        pathGeneration += 1
         networkUp = up
         for live in lives() {
-            if up && !was {
+            if up && (!was || (live.route != nil && live.state == .connecting && pathGeneration > 1)) {
                 live.reconnectNow() // the backoff may be at 20 s: Telegram reconnects the moment the network is back
             } else if up {
                 live.probe() // another interface: the old socket may be dead without knowing it
             }
         }
-        if up && was { onPathChange?() }
+        onPathChange?()
         update()
     }
 

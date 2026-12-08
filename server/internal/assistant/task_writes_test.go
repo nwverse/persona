@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -15,17 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func decodeTaskReply[T any](t *testing.T, w *httptest.ResponseRecorder) T {
-	t.Helper()
-	var out T
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-		t.Fatalf("decode Task reply: %d %s (%v)", w.Code, w.Body, err)
-	}
-	return out
-}
-
 func TestCoreTaskWritesShareTheTodoLedger(t *testing.T) {
 	e, st := topologyPostgres(t)
+	setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
 	const tasks = "/api/v1/tasks"
 	if w := e.do(http.MethodPost, tasks, `{"title":"Disabled task"}`); w.Code != http.StatusConflict {
 		t.Fatalf("disabled create: %d %s", w.Code, w.Body)
@@ -78,6 +71,7 @@ func TestCoreTaskWritesShareTheTodoLedger(t *testing.T) {
 
 func TestCoreTaskWriteRoutesRequireTheKernel(t *testing.T) {
 	e := newTodoEnv(t, nil)
+	setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
 	for _, pattern := range assistantwire.TaskWriteRoutes {
 		method, path, _ := strings.Cut(pattern, " ")
 		path = strings.NewReplacer("{id}", "todo_example", "{ask}", "ask", "{did}", "dec_example",
@@ -89,7 +83,7 @@ func TestCoreTaskWriteRoutesRequireTheKernel(t *testing.T) {
 	}
 }
 
-func TestCoreTaskCompletionUsesTheActiveWorkConfirmation(t *testing.T) {
+func TestCoreTaskCompletionClosesAtOnceAndSaysWhatRuns(t *testing.T) {
 	st := repositorystore.New(todoTestDB(t))
 	e := newRouteEnv(t, st, false)
 	enableCoreTaskReads(t, e.s)
@@ -97,12 +91,11 @@ func TestCoreTaskCompletionUsesTheActiveWorkConfirmation(t *testing.T) {
 	agent.Loop = closeTestLoop(t, time.Now(), "cron")
 	e.d.setSessions("mac", []proto.Session{agent})
 	todo := todoNow(e.s, e.todo.ID)
-	confirmActiveTaskClose(t, e.s, todo, http.MethodPatch, "/api/v1/todos/"+todo.ID, `{"done":true}`, agent.Title, false)
-	w := confirmActiveTaskClose(t, e.s, todo, http.MethodPatch, "/api/v1/tasks/"+todo.ID, `{"done":true}`, agent.Title, true)
+	w := ownerClosesActiveTask(t, e.s, todo, http.MethodPatch, "/api/v1/tasks/"+todo.ID, `{"done":true}`, agent.Title, assistantwire.TodoStillRunningKindLoop)
 	reply := decodeTaskReply[assistantwire.TaskWriteReply](t, w).Task
 	row, err := st.GetTodo(t.Context(), todo.ID)
 	if err != nil || row.DoneAt == nil || reply.DoneAt.IsZero() || !row.DoneAt.Equal(reply.DoneAt.Truncate(time.Microsecond)) {
-		t.Fatalf("completion was not committed after confirmation: %+v, %+v (%v)", reply, row, err)
+		t.Fatalf("completion was not committed at the press: %+v, %+v (%v)", reply, row, err)
 	}
 }
 

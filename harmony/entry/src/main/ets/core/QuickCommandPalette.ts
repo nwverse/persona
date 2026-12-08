@@ -58,6 +58,7 @@ export interface QuickCommandLabels {
   readonly knowledge?: string;
   readonly health?: string;
   readonly machines?: string;
+  readonly resources?: string;
   readonly settings?: string;
   readonly toggleWorkbench?: string;
   readonly workbenchCode?: string;
@@ -74,6 +75,7 @@ export interface QuickCommandLabels {
   readonly allChats?: string;
   readonly openSpaces?: string;
   readonly openDirections?: string;
+  readonly openNotifications?: string;
   readonly openPushIntercepts?: string;
   readonly openOwnerApproval?: string;
   readonly openStorageMap?: string;
@@ -100,6 +102,8 @@ export interface QuickCommandBuildOptions {
   readonly showAllChats?: boolean;
   readonly showSpaces?: boolean;
   readonly showDirections?: boolean;
+  readonly showNotifications?: boolean;
+  readonly unhandledNotificationCount?: number;
   readonly showPushIntercepts?: boolean;
   readonly showOwnerApproval?: boolean;
   readonly showStorageMap?: boolean;
@@ -335,13 +339,13 @@ function buildWorkspaceEntries(
     {
       id: 'workspace:machines',
       category: 'workspaces',
-      title: labels?.machines || 'Machines',
+      title: labels?.resources || labels?.machines || 'Resources',
       subtitle: '',
       badge: '',
       tone: 'neutral',
       iconKey: 'machines',
-      workspaceKind: 'devices',
-      keywords: ['machines', 'devices', 'hosts', 'cpu', '设备', 'マシン']
+      workspaceKind: 'resources',
+      keywords: ['resources', 'machines', 'devices', 'usage', 'quotas', 'hosts', 'cpu', '资源', '设备', 'マシン']
     },
     {
       id: 'workspace:settings',
@@ -566,6 +570,20 @@ function buildActionEntries(
       iconKey: 'directions',
       actionId: 'open_directions',
       keywords: ['directions', 'pinned', 'tree', 'filed', '方向', '常驻', 'ディレクション']
+    });
+  }
+
+  if (options.showNotifications === true) {
+    candidates.push({
+      id: 'action:open_notifications',
+      category: 'actions',
+      title: labels?.openNotifications || 'Inbox › History',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'notifications',
+      actionId: 'open_notifications',
+      keywords: ['notifications', 'alerts', 'briefing', 'silent', 'held', 'history', 'inbox', '通知', '提醒', '记录', '收件箱', '通知センター', '履歴']
     });
   }
 

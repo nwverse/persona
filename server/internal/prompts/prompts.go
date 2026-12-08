@@ -120,6 +120,8 @@ var funcs = template.FuncMap{
 	"hasPrefix": strings.HasPrefix,
 	// ctx is text for inside a context block, unable to close it (ContextBody).
 	"ctx": ContextBody,
+	// quote is untrusted one-line text as a JSON string with no '<', '>' or line break left in it (QuoteUntrusted).
+	"quote": QuoteUntrusted,
 	// output is an agent's words for inside an <agent_output> block, unable to open or close one (AgentOutput).
 	"output": AgentOutput,
 	// styleSample makes an untrusted owner style sample safe inside an isolated delimiter block (StyleSampleBody).

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -67,28 +69,6 @@ func TestLeadPlanStartsAtOnce(t *testing.T) {
 	}
 }
 
-func planArgsWithOverrides(t *testing.T, overrides map[string]any) json.RawMessage {
-	t.Helper()
-	task := map[string]any{
-		"title":      "Fix login crash",
-		"prompt":     "Fix the crash and add a regression test",
-		"machine":    "box",
-		"cwd":        "/code/app",
-		"role":       "worker",
-		"readonly":   false,
-		"why":        "repository is on box",
-		"permission": "bypassPermissions",
-	}
-	for k, v := range overrides {
-		task[k] = v
-	}
-	raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-
 func setupScheduledTurn(f *fakeHub, s *Service, machine, session, sourceKind string, noteActiveRound bool) {
 	now := time.Now().UTC()
 	src := &proto.MessageSource{Kind: sourceKind, ConversationID: session, Title: "Scheduled check-in"}
@@ -103,7 +83,7 @@ func setupScheduledTurn(f *fakeHub, s *Service, machine, session, sourceKind str
 		return map[string]any{"items": []proto.Item{item}, "has_more": false}, nil
 	})
 	if noteActiveRound {
-		s.noteRound(machine, session, "fu_checkin", "", now)
+		s.schedule().NoteRound(machine, session, "fu_checkin", "", now)
 	}
 }
 
@@ -206,7 +186,7 @@ func TestSupervisorPlanStartsAtOnceInScheduledFollowup(t *testing.T) {
 			f.known[tc.session] = true
 			f.mu.Unlock()
 			setupScheduledTurn(f, s, "server", tc.session, tc.sourceKind, tc.noteActiveRound)
-			if !s.inScheduledTurn(ctx, "server", tc.session) {
+			if !s.schedule().InScheduledTurn(ctx, "server", tc.session) {
 				t.Fatalf("expected %s to be recognized as inScheduledTurn", tc.session)
 			}
 
@@ -280,7 +260,7 @@ func TestSupervisorFollowupPlanPreservesGuardrails(t *testing.T) {
 				f.known["lead1"] = true
 				f.mu.Unlock()
 				setupScheduledTurn(f, s, "server", self, proto.SourceFollowup, true)
-				if !s.inScheduledTurn(ctx, "server", self) {
+				if !s.schedule().InScheduledTurn(ctx, "server", self) {
 					t.Fatalf("%s %s: expected inScheduledTurn", self, step)
 				}
 

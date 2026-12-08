@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -51,8 +52,13 @@ type AssistantMachine struct {
 
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
+	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects the runtime-neutral form when slim.
+	PromptRuntimeSlim bool
+	NonClaude         bool
+
 	WorkGuide    bool
 	ModelLed     bool
+	Autonomous   bool
 	Owner        string // "" is "user"
 	Machines     []AssistantMachine
 	Notes        string // Settings › Assistant › About me, trimmed
@@ -82,6 +88,9 @@ type AssistantClaudeMD struct {
 	// FullViewGuide retains the complete rich-view procedure for older nodes and nodes where the managed
 	// persona-views skill is not ready. The default is the compact, on-demand form.
 	FullViewGuide bool
+	// VisualAnswersDensity controls how proactively the assistant renders inline visual cards:
+	// "" or "auto" (default), "compact", or "text_only".
+	VisualAnswersDensity string
 	// UrgentCall: the owner turned urgent calls on (docs/assistant/urgent-call.md): when to call and the "what counts
 	// as urgent" rules. nil adds nothing.
 	UrgentCall *UrgentCall
@@ -415,6 +424,9 @@ type Snapshot struct {
 	// title: so it does not tell the same thing again in other words (assistant/notified_snapshot.go).
 	Notified      []SnapshotNotified
 	NotifiedTotal int // all of them in the window (Notified is the newest few)
+	// NotifiedUnavailable: the log could not be read just now. The line says so instead of leaving it out, which the
+	// node would report as "no longer there" (an empty window is the same, no line).
+	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
 	// oldest first.
 	Asked []SnapshotAsked
@@ -438,7 +450,7 @@ type Snapshot struct {
 // and count with where to see the rows (a tool, or the App for Inbox follow-ups), never as empty: the node sends only
 // what changed, so a section that went missing would read as gone, and one rendered without its items as "none".
 type SnapshotOmit struct {
-	Notified, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
+	Notified, NotifiedAll, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
 }
 
 // SnapshotCut is the line a snapshot cut short ends with (assistant/snapshot_cut).
@@ -507,6 +519,7 @@ func RenderSnapshotWorkflow(w SnapshotWorkflow) string {
 type AssistantContext struct {
 	ScheduledWorkPlan bool // Inline instructions for a granted scheduled round when the manager uses persona-work.
 	ModelLed          bool
+	Autonomous        bool
 	Main              bool
 	Leader            bool // a direction lead supervises its planned tasks and explicitly assigned Agents
 	Owner             string
@@ -608,11 +621,15 @@ func RenderNorthStarFacts(lines []string) string { return render("assistant/nort
 func RenderMorningRoutine() string { return render("assistant/routine_morning", nil) }
 func RenderEveningRoutine() string { return render("assistant/routine_evening", nil) }
 
-// FormerMorningRoutines and FormerEveningRoutines are the earlier defaults of those prompts, oldest first: a hub that
-// saved one unchanged gets the current default (assistant: upgradeDefaultRoutines). Never edited: each is what a hub
-// may hold byte for byte.
+// FormerMorningRoutines and FormerEveningRoutines list the earlier defaults, oldest first.
+// Schedule upgrades match the saved prompts byte for byte.
 func FormerMorningRoutines() []string {
-	return []string{render("assistant/routine_morning_former1", nil), render("assistant/routine_morning_former2", nil), render("assistant/routine_morning_former3", nil)}
+	return []string{
+		render("assistant/routine_morning_former1", nil),
+		render("assistant/routine_morning_former2", nil),
+		render("assistant/routine_morning_former3", nil),
+		compat.FormerMorningRoutine4(),
+	}
 }
 func FormerEveningRoutines() []string {
 	return []string{render("assistant/routine_evening_former1", nil), render("assistant/routine_evening_former2", nil)}
@@ -681,12 +698,15 @@ type SpawnNotice struct {
 
 func RenderSpawnNotice(n SpawnNotice) string { return render("assistant/spawn_notice", n) }
 
-// TaskEnded tells a conversation that is not the main one that a task it handed out with task_plan, supervised by the
-// main conversation, ended (#4669): accepted or cancelled, with the task's link (or its id without one).
+// TaskEnded tells a conversation that a task it handed out with task_plan, supervised by another conversation, ended
+// (#4669): accepted or cancelled, with the task's link (or its id without one). Supervisor is that conversation's name
+// ("" for the main conversation, which the text names itself); Language is the owner's.
 type TaskEnded struct {
 	ID, Title, Link string
 	Verdict         string // accepted | cancelled
 	Note            string
+	Supervisor      string
+	Language        string
 }
 
 func RenderTaskEnded(n TaskEnded) string { return render("assistant/task_ended", n) }
@@ -706,7 +726,8 @@ func RenderPRFollowupNotice(n PRFollowupNotice) string { return render("assistan
 
 // RelayRefused tells a conversation that the message it sent another with conversation_send or conversation_new (Tool)
 // was refused for good by that conversation (Title, ID) with a refusal Code, and is not tried again (#11393). Excerpt
-// is how the message began. Language is the owner's (answerLanguage: "" Chinese, "English", "日本語").
+// is how the message began. Language is the owner's (answerLanguage: "" Chinese, "English", "日本語"). Code
+// owner_declined is an agent_send to an outside Claude that held it for approval, declined on its card (#25941).
 type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
@@ -722,9 +743,11 @@ type RelayLater struct {
 	Items    []RelayLaterItem
 }
 
-// RelayLaterItem is one kept message: the sending conversation, when it was sent (the owner's local time) and its words.
+// RelayLaterItem is one kept message: the sending conversation (or external source when External is true),
+// when it was sent (the owner's local time) and its words.
 type RelayLaterItem struct {
 	FromID, FromTitle, At, Text string
+	External                    bool
 }
 
 func RenderRelayLater(d RelayLater) string { return render("assistant/relay_later", d) }
@@ -790,6 +813,8 @@ func RenderAskLater(a AskLater) string { return render("assistant/ask_later", a)
 type Supervise struct {
 	Level   string
 	Entries []SuperviseEntry
+	// PromptContextDedup groups signals that share a to-do in the same rendered wakeup.
+	PromptContextDedup bool
 	// Leader: it goes to a leader conversation, for a manual Agent explicitly assigned to it (#5732); Escalated: an
 	// entry is a leader's needs_user, told the main conversation.
 	Leader, Escalated bool
@@ -847,6 +872,8 @@ type SuperviseEntry struct {
 	Session         string              // its agent's session id (short)
 	AgentID         string              // full id for durable deduplication; not rendered
 	Last            string              // what its agent said last
+	LastAt          time.Time           // when the session supplying Last or Closeout was last updated
+	LastFromTurn    bool                // Last or Closeout came from the full turn answer rather than the session preview
 	Closeout        *SuperviseCloseout  // the closeout its agent ended the turn with (#3612), nil when it wrote none
 	Link            string              // the task's page ("" when the hub has no public_url)
 	// Origin conversation that dispatched the task, preserved across hand-overs (#13657).
@@ -997,7 +1024,12 @@ type SuperviseAsk struct {
 	Reminded bool
 }
 
-func RenderSupervise(s Supervise) string { return render("assistant/supervise", s) }
+func RenderSupervise(s Supervise) string {
+	return render("assistant/supervise", struct {
+		Supervise
+		Tasks [][]SuperviseEntry
+	}{s, superviseTasks(s.Entries, s.PromptContextDedup)})
+}
 
 type DraftPR struct {
 	Language, URL, Head string
@@ -1060,22 +1092,30 @@ func RenderTaskGoal(criteria []string) string {
 
 // Relay is a message one assistant conversation sends another (conversation_send / conversation_new): what was
 // written, behind a note saying where it comes from and how many hops it is from the user's own message.
+// Language is the owner's (answerLanguage: "" Chinese, "English", "日本語") and only the owner-request block follows
+// it: the context block is matched verbatim by every client to hide it, so it is never translated
+// (docs/protocol/rolling-upgrade-compatibility.md).
 type Relay struct {
 	FromID, FromTitle string
 	Tool              string // conversation_send | conversation_new
 	Hop, MaxHops      int
+	Language          string
 	Text              string
 	// Quote: the owner's own message the sender carried, as the hub verified it (#3822); nil sends none.
 	Quote *RelayQuote
 }
 
-// RelayQuote is the owner's message a relay carries: its id, when and in which conversation they wrote it, the
-// conversations that passed it on after that one (oldest first), and the text verbatim. ParseRelayQuoteID reads the id back.
+// RelayQuote is the owner's message a relay carries: its id, when they wrote it (in their own zone, written out by
+// the template in their own language) and where — Main for the main conversation, which each language names itself,
+// else the conversation's own name, empty when Persona has no name for it, which leaves the place unsaid rather than
+// print an id whoever reads that chat can do nothing with. The text is verbatim. ParseRelayQuoteID reads the id back
+// from the block's attribute.
 type RelayQuote struct {
-	Part                 bool // the text is an excerpt from the source message
-	ID, At, Conversation string
-	Via                  []string
-	Text                 string
+	Part             bool // the text is an excerpt from the source message
+	Main             bool // the owner wrote it in the main conversation
+	ID, Conversation string
+	At               time.Time // in the owner's zone
+	Text             string
 }
 
 // RenderRelay is the message the other conversation gets (assistant/relay).
@@ -1346,6 +1386,7 @@ type SegmentHandoff struct {
 	FromModel    string
 	Summary      string
 	Recent       []HandoffTurn
+	OpenTodos    string
 	Text         string
 	Partial      bool
 }

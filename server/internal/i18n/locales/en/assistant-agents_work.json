@@ -1,5 +1,6 @@
 {
   "answer_delivery_failed": "An answer to question card {card} for {session} could not be confirmed as delivered: {error}. The answer has not been marked as delivered. Check delivery before resending; do not assume the Agent received the answer.",
+  "question_timed_out": "Nobody answered within {minutes} minutes; the agent was told to go on with its best judgment and state its assumption.",
   "tool_loop_question": "This agent seems stuck in a loop.",
   "tool_loop_interrupt": "Interrupt",
   "tool_loop_continue": "Let it run",
@@ -21,6 +22,10 @@
   "rate_limit_stopped": "Too many requests. Automatic retries stopped.",
   "rate_limit_switch_launcher": "Stopped by rate limits. Switch launchers to resume.",
   "rate_limit_recovery": "Choose a healthy alternative, such as the current Coding default if it is different and available.",
+  "capacity_queued": "Queued for model capacity, retrying automatically",
+  "capacity_queued_until": "Queued for model capacity, retrying around {time}",
+  "capacity_queued_stopped": "Model capacity is still unavailable. Automatic retries stopped.",
+  "capacity_queued_switch_launcher": "Model capacity is still unavailable. Switch accounts or models to resume.",
   "upstream_unavailable_retrying": "Model service unavailable, retrying: {error}",
   "upstream_unavailable_stopped": "Model service unavailable, stopped: {error}",
   "runtime_step_desync_retrying": "The agent runtime cancelled its own tool steps, continuing once",
@@ -63,8 +68,5 @@
   "relay_why_not_in_session": "\n(None of its own commands printed this link: Persona doesn't authorize it for you)",
   "relay_why_failed": "\n(Persona tried to authorize it for you and couldn't)",
   "relay_why_done": "\n(Persona authorized it but couldn't tell the agent: tap “Authorized, go on”)",
-  "conversation_invalid": "Conversation invalid: its compacted context belongs to another account. Start a new conversation to continue.",
-  "conversation_reply": "Waiting for your reply in the conversation",
-  "conversation_reply_from": "From “{source}”",
-  "conversation_reply_question": "Waiting for your reply in the conversation:\n{question}"
+  "conversation_invalid": "Conversation invalid: its compacted context belongs to another account. Start a new conversation to continue."
 }

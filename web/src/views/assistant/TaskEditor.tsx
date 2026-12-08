@@ -11,10 +11,11 @@ import { navigate } from "../../lib/router";
 import {
   BYPASS, DAY_NAMES, everyLabel, fromLocalInput, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
   parseTime, PERMISSION_MODES, repeatsLabel, sameTask, taskBody, taskStartsFresh, taskTitle, toLocalInput, untilLabel, validateTask,
-  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
+  INBOX_SOURCE_LABELS_FEATURE, TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
 } from "../../lib/routines";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Spinner, toast, useNow } from "../../ui/atoms";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { Field, inputClass, Segmented, SectionTitle, Switch, textareaClass } from "./parts";
@@ -64,6 +65,7 @@ export function TaskEditor({
   const hasPush = useStore((s) => hubHas(s.features, TASK_PUSH_FEATURE)) || task.push === "asked";
   /** "When done, put it in the Inbox" shows when the hub takes it (task_inbox), or the task already has it. */
   const hasInbox = useStore((s) => hubHas(s.features, TASK_INBOX_FEATURE)) || !!task.inbox;
+  const hasInboxDestination = useStore((s) => hubHas(s.features, INBOX_SOURCE_LABELS_FEATURE));
   const hasInput = useStore((s) => hubHas(s.features, "task_input"));
   const hasExecution = useStore((s) => hubHas(s.features, "task_execution")) || !!task.execution || !!task.cwd || !!task.launcher || !!task.model;
   /** "Cron" shows when the hub runs cron tasks (task_cron), or the task already is one. */
@@ -318,8 +320,7 @@ export function TaskEditor({
           <section>
             <SectionTitle>{t("assistant-taskeditor.section_run")}</SectionTitle>
             {draft.repeat !== "once" && (
-              <details className="mb-3">
-                <summary className="cursor-pointer">{t("assistant-taskeditor.continuity")}</summary>
+              <DisclosureSection data-task-continuity className="mb-3" headerClassName="touch-hit flex w-full min-w-0 items-center gap-2" header={t("assistant-taskeditor.continuity")}>
                 <label className="mt-2 flex min-h-11 items-center gap-2">
                   <input
                     type="checkbox"
@@ -340,7 +341,7 @@ export function TaskEditor({
                   />
                 </Field>
                 <p className={HINT}>{t("assistant-taskeditor.state_note_hint")}</p>
-              </details>
+              </DisclosureSection>
             )}
             <div>
               <Field label={t("assistant-taskeditor.permission_label")}>
@@ -443,6 +444,20 @@ export function TaskEditor({
                     ? t("assistant-taskeditor.inbox_hint_worthy")
                     : t("assistant-taskeditor.inbox_hint_off")}
               </p>
+              {hasInboxDestination && draft.inbox && (
+                <div className="mt-2 grid gap-2">
+                  <Field label={t("assistant-taskeditor.inbox_source")}>
+                    <input className={inputClass} value={draft.inbox_source ?? ""}
+                      placeholder={t("assistant-taskeditor.inbox_source_default")}
+                      onChange={(e) => set({ inbox_source: Array.from(e.target.value).slice(0, 24).join("") })} />
+                  </Field>
+                  <Field label={t("assistant-taskeditor.inbox_folder")}>
+                    <input className={inputClass} value={draft.inbox_folder ?? ""}
+                      placeholder={t("assistant-taskeditor.inbox_folder_default")}
+                      onChange={(e) => set({ inbox_folder: e.target.value })} />
+                  </Field>
+                </div>
+              )}
             </section>
           )}
 

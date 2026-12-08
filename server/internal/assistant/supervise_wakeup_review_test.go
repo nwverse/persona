@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -5,28 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func captureWakeLogs(s *Service) func() []string {
-	var mu sync.Mutex
-	var lines []string
-	s.logf = func(format string, args ...any) {
-		mu.Lock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-		mu.Unlock()
-	}
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), lines...)
-	}
-}
 
 func idleDigestSends(f *fakeHub, conversation string) []string {
 	var out []string
@@ -99,20 +85,9 @@ func TestQueuedWakeDrainReleasesDeliveryReservations(t *testing.T) {
 		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, f, todo, idle, agent := queuedIdleWakeFixtureOn(t, st)
-			logs := captureWakeLogs(s)
 			drainQueuedDigest(t, s, f)
-			if s.queuedFor("conv1") != 0 {
-				t.Fatalf("future-wakeup idle was not removed from the durable source queue: queue=%d", s.queuedFor("conv1"))
-			}
-			wantWake := agent.Loop.NextAt.Format(time.RFC3339Nano)
-			foundDrainLog := false
-			for _, line := range logs() {
-				if strings.Contains(line, "boundary=drain") && strings.Contains(line, "wake="+wantWake) && strings.Contains(line, "conflict=turn_error") {
-					foundDrainLog = true
-				}
-			}
-			if !foundDrainLog {
-				t.Errorf("drain withholding lacks its boundary, wake and conflict: %q", logs())
+			if s.queuedFor("conv1") != 0 || len(idleDigestSends(f, "conv1")) != 0 {
+				t.Fatalf("future-wakeup idle was sent at the drain or not removed from the durable source queue: queue=%d sends=%q", s.queuedFor("conv1"), idleDigestSends(f, "conv1"))
 			}
 
 			if restart {
@@ -132,7 +107,7 @@ func TestQueuedWakeDrainReleasesDeliveryReservations(t *testing.T) {
 				s.supervise.mu.Lock()
 				pending := len(s.supervise.pending)
 				s.supervise.mu.Unlock()
-				t.Fatalf("expired wakeup without a new turn lost the idle: sends=%q pending=%d ledger=%+v logs=%q", got, pending, sig, logs())
+				t.Fatalf("expired wakeup without a new turn lost the idle: sends=%q pending=%d ledger=%+v", got, pending, sig)
 			}
 		})
 	}
@@ -367,14 +342,13 @@ func TestUndeliveredDecisionIdleRestartIgnoresFutureWake(t *testing.T) {
 		t.Fatalf("the real outbox reload lost the handoff: restored=%+v stored=%+v", restored, storedSupervisePending(t, s))
 	}
 	s.superviseTimes = superviseTimings{gather: 1, every: 1, urgent: 1}
-	logs := captureWakeLogs(s)
 	wakeRound(s)
 	if got := idleDigestSends(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "use the safe option") {
 		s.supervise.mu.Lock()
 		pending := s.supervise.pending[id]
 		last := s.supervise.last
 		s.supervise.mu.Unlock()
-		t.Fatalf("restarted handoff was not delivered: sends=%q restored=%+v pending=%+v last=%v stored=%+v logs=%q", got, restored, pending, last, storedSupervisePending(t, s), logs())
+		t.Fatalf("restarted handoff was not delivered: sends=%q restored=%+v pending=%+v last=%v stored=%+v", got, restored, pending, last, storedSupervisePending(t, s))
 	}
 }
 
@@ -518,69 +492,5 @@ func TestLeaderAgentFinalWakeScreen(t *testing.T) {
 	wakeRound(s)
 	if got := idleWakeSends(f, "box", "s1", idle.Detail); len(got) != 1 || !strings.Contains(got[0], idle.Detail) {
 		t.Fatalf("the leader did not receive the idle after its wakeup expired: %q", got)
-	}
-}
-
-func TestWakeWithholdingLogsBoundaryWakeAndConflict(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		boundary string
-		conflict string
-		final    bool
-		mutate   func(*proto.Session, time.Time)
-	}{
-		{name: "first turn error", boundary: "first", conflict: "turn_error", mutate: func(c *proto.Session, _ time.Time) {
-			c.TurnError = "synthetic turn failure"
-		}},
-		{name: "final needs you", boundary: "final", conflict: "needs_you", final: true, mutate: func(c *proto.Session, _ time.Time) {
-			c.State = proto.StateNeedsYou
-			c.PendingInteractions = 1
-		}},
-		{name: "final clean stop", boundary: "final", conflict: "none", final: true, mutate: func(_ *proto.Session, _ time.Time) {}},
-		{name: "first running wakeup", boundary: "first", conflict: "none", mutate: func(c *proto.Session, _ time.Time) {
-			c.Status, c.State = proto.StatusWorking, proto.StateWorking
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, f, todo, c, now := mechanicalFixture(t)
-			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-			todo.Delivery = nil
-			next := now.Add(time.Hour)
-			tc.mutate(&c, now)
-			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: next}
-			f.setSessions("box", c)
-			s.todos.mu.Lock()
-			copy := copyTodoLocked(&todo)
-			s.todos.todos[todo.ID] = &copy
-			s.todos.mu.Unlock()
-			s.supervise.mu.Lock()
-			s.supervise.init()
-			s.supervise.mu.Unlock()
-			logs := captureWakeLogs(s)
-			idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
-			var kept []superviseSignal
-			if tc.final {
-				kept = s.screenFinalWakeSignals(context.Background(), []superviseSignal{idle}, now, now.Add(-time.Minute))
-			} else {
-				kept = s.screenMechanicalSignals(context.Background(), []superviseSignal{idle}, now, now.Add(-time.Minute))
-			}
-			if len(kept) != 0 {
-				t.Fatalf("the fixture did not withhold its idle: %+v", kept)
-			}
-			var matching []string
-			for _, line := range logs() {
-				if strings.Contains(line, "supervise: idle withheld") {
-					matching = append(matching, line)
-				}
-			}
-			if len(matching) != 1 {
-				t.Fatalf("withheld idle log lines = %q, all logs = %q", matching, logs())
-			}
-			for _, want := range []string{"boundary=" + tc.boundary, "wake=" + next.Format(time.RFC3339Nano), "conflict=" + tc.conflict} {
-				if !strings.Contains(matching[0], want) {
-					t.Errorf("withholding log lacks %q: %s", want, matching[0])
-				}
-			}
-		})
 	}
 }

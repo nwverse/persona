@@ -257,7 +257,10 @@ func TestLarkLiteralLoopCommandAssignments(t *testing.T) {
 		cards         int
 	}{
 		{"literal loop executable", `QUERY=/opt/example/metric; for psm in dev host; do timeout 90 $QUERY --json apm metric query "sum{job=$psm}" > /tmp/metric-$psm.json 2>/tmp/metric-$psm.err; done`, 0},
-		{"conditional literal loop assignment stays unknown", `cd /tmp && QUERY=/opt/example/metric; for psm in dev host; do timeout 90 $QUERY --json apm metric query "sum{job=$psm}" > /tmp/metric-$psm.json; echo "$psm rc=$?"; done`, 1},
+		// Leading `cd /tmp &&` always succeeds (matching larkLiteralConstants), so the assignment feeds the loop;
+		// conditional assignments after any other directory remain unknown.
+		{"leading cd /tmp && literal loop assignment resolves", `cd /tmp && QUERY=/opt/example/metric; for psm in dev host; do timeout 90 $QUERY --json apm metric query "sum{job=$psm}" > /tmp/metric-$psm.json; echo "$psm rc=$?"; done`, 0},
+		{"conditional literal loop assignment stays unknown", `cd /usr && QUERY=/opt/example/metric; for psm in dev host; do timeout 90 $QUERY --json apm metric query "sum{job=$psm}" > /tmp/metric-$psm.json; echo "$psm rc=$?"; done`, 1},
 		{"conditional assignment cannot hide a deletion route", `action=delete; false && action=read; for i in one; do ex GET "/documents/$action"; done`, 1},
 		{"conditional gated write assignment", `cd /tmp && QUERY=ex; for id in one; do $QUERY POST /messages/$id/recall; done`, 1},
 		{"literal loop with environment", `QUERY=/opt/example/metric; for id in one two; do TOKEN="$(auth token)" timeout 60 $QUERY query --id $id > /tmp/query-$id.json; done`, 0},
@@ -374,13 +377,17 @@ func TestLarkLiteralQuotedAndConditionalVariables(t *testing.T) {
 		{"quoted source dynamic payload", `V=source; "$V" "$PAYLOAD"`, 1},
 		{"&& gated write", `V=ex && "$V" POST /messages/example/recall`, 1},
 		{"|| gated write", `V=ex; false || "$V" POST /messages/example/recall`, 1},
-		{"conditional assignment in && right arm does not leak past ;", `cd /tmp && V=/opt/venv/bin/python; "$V" -I -m unittest`, 1},
+		// Leading `cd /tmp &&` always succeeds (matching larkLiteralConstants), while other directories stay conditional.
+		{"leading cd /tmp && assignment propagates past ;", `cd /tmp && V=/opt/venv/bin/python; "$V" -I -m unittest`, 0},
+		{"conditional assignment in && right arm does not leak past ;", `cd /usr && V=/opt/venv/bin/python; "$V" -I -m unittest`, 1},
 		{"false && assignment does not leak past ;", `false && V=/opt/venv/bin/python; $V -I -m unittest`, 1},
 		{"conditional reassignment in && invalidates prior binding", `V=/opt/venv/bin/python; false && V=lark-cli; "$V" im +messages-send --text hello`, 1},
 		{"conditional reassignment in || invalidates prior binding", `V=/opt/venv/bin/python; true || V=lark-cli; "$V" im +messages-send --text hello`, 1},
 		{"conditional cd in && invalidates relative path after ;", `READER=./reader.sh; true && cd /tmp; "$READER" list`, 1},
 		{"failed cd on left of || does not resolve relative path on right", `READER=./reader.sh; cd /tmp || "$READER" list`, 1},
-		{"export assignment stays opaque", `export V=/opt/venv/bin/python; "$V" -I -m unittest`, 1},
+		// Safe literal `export KEY=literal` updates bindings; dynamic or executable-env exports remain opaque.
+		{"safe literal export assignment resolves", `export V=/opt/venv/bin/python; "$V" -I -m unittest`, 0},
+		{"dynamic export assignment stays opaque", `export V=$(choose_py); "$V" -I -m unittest`, 1},
 		{"invocation before assignment stays opaque", `"$V" -V; V=/opt/venv/bin/python`, 1},
 		{"parameter assignment in argument stays blocked", `V=/opt/venv/bin/python; "$V" "${V:=lark-cli}"`, 1},
 		{"command substitution in argument stays blocked", `V=/opt/venv/bin/python; "$V" "$(choose_arg)"`, 1},
@@ -516,7 +523,8 @@ func TestLarkLiteralConcatSubshellAndExternalFileCommands(t *testing.T) {
 		{"subshell neighboring lark-cli read does not shift resolved provenance", `READER="python3 /opt/example/reader.py"; $READER list; (echo ok); python3 /opt/example/reader.py; lark-cli docs +fetch --doc-id example`, 1},
 		{"subshell resolved program before opaque script and lark-cli read stays blocked", `WT=/opt/worktree; (cd "$WT" && "$WT/.venv/bin/python" -m pytest); python3 /opt/example/reader.py; lark-cli docs +fetch --doc-id example`, 1},
 		{"lark-cli read piped into subshell resolved script stays blocked", `WT=/opt/worktree; lark-cli docs +fetch --doc-id example | (cd "$WT" && "$WT/.venv/bin/python" /opt/example/reader.py)`, 1},
-		{"export variable before subshell stays blocked", `export WT=/opt/worktree; (cd "$WT" && "$WT/.venv/bin/python" -m pytest)`, 1},
+		{"safe literal export variable before subshell resolves", `export WT=/opt/worktree; (cd "$WT" && "$WT/.venv/bin/python" -m pytest)`, 0},
+		{"dynamic export variable before subshell stays blocked", `export WT=$(choose_wt); (cd "$WT" && "$WT/.venv/bin/python" -m pytest)`, 1},
 		{"export PATH before subshell stays blocked", `WT=/opt/worktree; export PATH="$WT/.venv/bin:$PATH"; (cd "$WT" && "$WT/.venv/bin/python" -m pytest)`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) { assertAssistantBypassClassification(t, tc.command, tc.cards, gate) })
@@ -574,6 +582,25 @@ func TestLarkLiteralFileOutput(t *testing.T) {
 	}{
 		{"three redirected fetches", batch, 0},
 		{"three redirected fetches and inline JSON parsing", batch + "\npython3 -c 'import json; print(len(json.load(open(\"/tmp/example/one.json\"))))'", 0},
+		// Literal $/backtick inside a SINGLE-quoted -c word are Python string data, not shell expansions: the outer
+		// single quotes protect them, so the inert inline program must stay allowed (quote-aware AST detection).
+		{"single-quoted Python data with a literal backtick stays inert", batch + "\npython3 -c 's=\"see `lark-cli` docs\"; print(s)'", 0},
+		{"single-quoted Python data with a literal dollar stays inert", batch + "\npython3 -c 'print(\"cost $5\")'", 0},
+		{"single-quoted Python data with both expansion marks stays inert", batch + "\npython3 -c 'print(\"cost $5 and `x`\")'", 0},
+		// The same marks inside DOUBLE quotes are real shell expansions and stay conservative.
+		{"double-quoted Python code with a dollar expansion stays blocked", batch + "\npython3 -c \"print('cost $5')\"", 1},
+		// ARK P1 on #23571: the `time` keyword wraps the call as a TimeClause; the AST walk must still see the
+		// expansion in the double-quoted code word and keep asking.
+		{"time-wrapped inline python from a variable stays blocked", batch + "\ntime python3 -c \"$CODE\"", 1},
+		{"time-wrapped braced variable stays blocked", batch + "\ntime python3 -c \"import json; ${CODE}\"", 1},
+		{"time-wrapped command substitution stays blocked", batch + "\ntime python3 -c \"$(cat /tmp/example/payload)\"", 1},
+		// ARK P2 on #23571 r2: $((…)) arithmetic expansion is a standalone ArithmExp word part.
+		{"arithmetic expansion in inline python stays blocked", batch + "\npython3 -c \"print($((1+2)))\"", 1},
+		{"time-wrapped arithmetic expansion stays blocked", batch + "\ntime python3 -c \"print($((x+1)))\"", 1},
+		// The same arithmetic text inside single quotes is literal Python-ish data to the shell.
+		{"single-quoted arithmetic text stays inert", batch + "\npython3 -c 'print($((1+2)))'", 0},
+		// The same time wrapper with single-quoted literal data stays inert.
+		{"time-wrapped single-quoted Python data stays inert", batch + "\ntime python3 -c 'print(\"cost $5 and `x`\")'", 0},
 		{"append and stderr file", bind + fetch + " >> /tmp/example/one.json 2> /tmp/example/err.log; " + fetch, 0},
 		{"stdout file and stderr merge", bind + fetch + " > /tmp/example/one.json 2>&1 && " + fetch, 0},
 		{"both streams to a file", bind + fetch + " &> /tmp/example/one.json; " + fetch + " &>> /tmp/example/one.json", 0},

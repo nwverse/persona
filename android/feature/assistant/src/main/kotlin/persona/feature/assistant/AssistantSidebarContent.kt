@@ -12,7 +12,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagerChoice
@@ -156,19 +158,54 @@ fun AssistantSidebarContent(
         if (fullWindowSearch) query = "" else fullSearchOpen = false
     }
     var ended by remember(management) { mutableStateOf(emptySet<SessionKey>()) }
-    var archived by remember(management) { mutableStateOf(emptySet<SessionKey>()) }
     // Rename… and Archived (N) (iOS `AssistantSidebar`): titles given here and the archived conversations.
     val history = rememberConversationHistory(management?.takeUnless { demo }, repository)
-    val openKeys = remember(received.conversations) { openKeys(received.conversations) }
+    val archived = history.archiving
+    val deleteSupported = management != null && !demo && ConversationDeleteFeature in LocalHubFeatures.current
+    val openKeys = remember(received.conversations, history.deleted) {
+        openKeys(received.conversations.filterNot { it.deleted || it.key in history.deleted })
+    }
     var ending by remember { mutableStateOf<Pair<Session, AssistantManagement>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var leaderBusy by remember { mutableStateOf(false) }
     // The 设为常驻 / 取消常驻 menu asks before the hub call (#6214).
     var leaderConfirm by remember { mutableStateOf<Session?>(null) }
+    var leaderArchiveConfirm by remember(management, demo) { mutableStateOf<Session?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun failed(error: Exception) {
         failure = operationFeedback(error).text.resolve(resources)
         feedback?.failure(error)
+    }
+    fun performArchive(session: Session) {
+        val target = management?.takeUnless { demo } ?: return
+        if (session.key in history.archiving) return
+        history.beginArchiving(session.key)
+        // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
+        haptics(persona.core.designsystem.Haptic.Tap)
+        operationScope.launch {
+            var finishArchive: suspend (Boolean) -> Unit = {}
+            val wrote = try {
+                finishArchive = repository.beginConversationArchive(session.key, archived = true)
+                target.archiveConversation(session.key)
+                finishArchive(true)
+                feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
+                true
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable) { finishArchive(false) }
+                history.rollbackArchiving(session.key)
+                throw cancelled
+            } catch (error: Exception) {
+                finishArchive(false)
+                history.rollbackArchiving(session.key)
+                failed(error)
+                false
+            }
+            if (wrote) {
+                // Archiving only hides the row; End below is what retires an open conversation.
+                assistantAttempt { repository.refresh() }
+                history.commitArchiving(session.key)
+            }
+        }
     }
     // A chat is made a leader (常驻) or stops being one on the hub, for every device (#4331).
     fun setLeader(session: Session) {
@@ -188,8 +225,10 @@ fun AssistantSidebarContent(
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         received.copy(conversationOrder = conversationArrangeUi.order)
     } else received
-    val groups = remember(orderedSnapshot, query, ended, archived, words, history.titles, history.tagEdits, history.activeTag) {
-        conversationGroups(orderedSnapshot.copy(conversations = history.tagged(orderedSnapshot.conversations.filter { it.key !in archived }.map {
+    val groups = remember(orderedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
+        conversationGroups(orderedSnapshot.copy(conversations = history.tagged(orderedSnapshot.conversations.filter {
+            !it.deleted && it.key !in archived && it.key !in history.deleted
+        }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         })), query, words, activeTag = history.activeTag)
     }
@@ -220,13 +259,13 @@ fun AssistantSidebarContent(
         }
     }
     val searchOn = management != null && !demo && AssistantSearchFeature in LocalHubFeatures.current
-    val openChats = remember(received.conversations, ended, archived, history.titles, history.tagEdits) {
-        history.tagged(received.conversations.filter { !it.archived && it.key !in archived }.map {
+    val openChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits) {
+        history.tagged(received.conversations.filter { !it.deleted && !it.archived && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         })
     }
-    val knownChats = remember(received.conversations, ended, archived, history.titles, history.tagEdits, history.archived, history.restoring) {
-        val listed = received.conversations.filter { it.key !in archived }.map {
+    val knownChats = remember(received.conversations, ended, archived, history.deleted, history.titles, history.tagEdits, history.archived, history.restoring) {
+        val listed = received.conversations.filter { !it.deleted && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         }
         history.tagged((listed + history.shownArchived(openKeys(openChats))).distinctBy { it.sessionId })
@@ -264,21 +303,14 @@ fun AssistantSidebarContent(
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,
                 onCopy = { copy(it.sessionId, resources.getString(R.string.assistant_copied_session_id)) },
-                onArchive = management?.takeUnless { demo }?.let { target -> { session: Session ->
-                    archived = archived + session.key
-                    // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
-                    haptics(persona.core.designsystem.Haptic.Tap)
-                    operationScope.launch {
-                        try {
-                            target.archiveConversation(session.key)
-                            feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
-                            // Archiving only hides the row; End below is what retires an open conversation.
-                            repository.refresh()
-                            archived = archived - session.key
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { archived = archived - session.key; failed(error) }
+                onArchive = if (management != null && !demo) ({ session: Session ->
+                    if (session.key !in archived) {
+                        if (isLeaderArchiveTarget(session, received)) leaderArchiveConfirm = session
+                        else performArchive(session)
                     }
-                } },
+                }) else null,
+                onDelete = if (deleteSupported) ({ session: Session -> history.requestDelete(session) }) else null,
+                canDelete = { session -> conversationDeleteAllowed(session, deleteSupported, received.mainSession, received.backgroundSupervisor) },
                 onLeader = if (management != null && !demo) ({ session: Session ->
                     // Open the confirmation first; setLeader runs only on the second choice.
                     leaderConfirm = session
@@ -357,6 +389,10 @@ fun AssistantSidebarContent(
     }
     ConversationHistoryDialogs(history, received.conversations, operationScope, onOpen = onOpen,
         customizedTagFilters = received.conversationTagFilters.customized,
+        mainSession = received.mainSession,
+        builtInSupervisor = received.backgroundSupervisor,
+        deleteSupported = deleteSupported,
+        onDeleted = onRetired,
         notice = { feedback?.notice(it, persona.core.designsystem.FeedbackStyle.Success) }, failure = ::failed)
     ending?.let { (session, target) ->
         JDialog(onDismiss = { if (!busy) ending = null }, title = stringResource(R.string.assistant_end_title),
@@ -392,4 +428,21 @@ fun AssistantSidebarContent(
                 leaderConfirm = null
             }, dismiss = stringResource(R.string.assistant_cancel) to { if (!leaderBusy) leaderConfirm = null })
     }
+    LeaderArchiveConfirmDialog(
+        pending = leaderArchiveConfirm,
+        snapshot = received,
+        archiving = archived,
+        words = words,
+        enabled = management != null && !demo,
+        active = active,
+        scopeKey = management,
+        drawerOpen = sidebarHost?.opened?.value,
+        onDismiss = { leaderArchiveConfirm = null },
+        onConfirm = { session ->
+            if (leaderArchiveConfirm?.key == session.key) {
+                leaderArchiveConfirm = null
+                performArchive(session)
+            }
+        },
+    )
 }

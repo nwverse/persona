@@ -1,0 +1,181 @@
+package webpublishing_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/modapi"
+	webpublishing "github.com/nwverse/persona/server/internal/modules/web-publishing"
+	"github.com/nwverse/persona/server/internal/wireids"
+)
+
+type stubWebPublishPort struct {
+	available  bool
+	lastCaller modapi.WebPublishCaller
+	lastReq    modapi.WebPublishRequest
+	res        modapi.WebPublishResult
+	err        error
+}
+
+func (s *stubWebPublishPort) Available(context.Context) bool { return s.available }
+func (s *stubWebPublishPort) CanDraft(context.Context, modapi.WebPublishCaller) bool {
+	return s.available
+}
+func (s *stubWebPublishPort) Execute(_ context.Context, caller modapi.WebPublishCaller, req modapi.WebPublishRequest) (modapi.WebPublishResult, error) {
+	s.lastCaller = caller
+	s.lastReq = req
+	return s.res, s.err
+}
+func (s *stubWebPublishPort) OnDraftSettled(assistantwire.ArtifactDraftSettledEvent) {}
+
+type stubReviewSharesPort struct {
+	listReq     assistantwire.ReviewsListParams
+	commentsReq modapi.ReviewCommentsGetRequest
+	out         string
+	err         error
+}
+
+func (s *stubReviewSharesPort) ListShares(_ context.Context, req assistantwire.ReviewsListParams) (string, error) {
+	s.listReq = req
+	return s.out, s.err
+}
+
+func (s *stubReviewSharesPort) GetComments(_ context.Context, req modapi.ReviewCommentsGetRequest) (string, error) {
+	s.commentsReq = req
+	return s.out, s.err
+}
+
+type fakeHost struct {
+	port    modapi.WebPublishPort
+	reviews modapi.ReviewSharesPort
+	tools   map[string]modapi.MCPTool
+}
+
+func (h *fakeHost) Logf(string, ...any)                                        {}
+func (h *fakeHost) AddSetting(modapi.Setting) error                            { return nil }
+func (h *fakeHost) AddScheduleFacts(modapi.ScheduleFacts) error                { return nil }
+func (h *fakeHost) AddHubRoute(string, http.HandlerFunc) error                 { return nil }
+func (h *fakeHost) AddBackgroundJob(string, func(context.Context) error) error { return nil }
+func (h *fakeHost) AddMCPTool(t modapi.MCPTool) error {
+	if h.tools == nil {
+		h.tools = map[string]modapi.MCPTool{}
+	}
+	h.tools[t.Name] = t
+	return nil
+}
+func (h *fakeHost) Tasks() modapi.TaskPort                     { return nil }
+func (h *fakeHost) Todos() modapi.TodoPort                     { return nil }
+func (h *fakeHost) Inbox() modapi.InboxPort                    { return nil }
+func (h *fakeHost) Later() modapi.LaterPort                    { return nil }
+func (h *fakeHost) Schedule() modapi.SchedulePort              { return nil }
+func (h *fakeHost) Feed() modapi.FeedPort                      { return nil }
+func (h *fakeHost) Delivery() modapi.DeliveryPort              { return nil }
+func (h *fakeHost) DayRecap() modapi.DayRecapPort              { return nil }
+func (h *fakeHost) Prompts() modapi.PromptPort                 { return nil }
+func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort      { return nil }
+func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort { return nil }
+func (h *fakeHost) SecondOpinion() modapi.SecondOpinionPort    { return nil }
+func (h *fakeHost) WebPublish() modapi.WebPublishPort          { return h.port }
+func (h *fakeHost) ReviewShares() modapi.ReviewSharesPort      { return h.reviews }
+
+func TestModuleManifestRegistrationAndStrictToolDecode(t *testing.T) {
+	info := (webpublishing.Module{}).Info()
+	if info.ID != "web-publishing" || info.Feature != "module.web-publishing" {
+		t.Fatalf("unexpected manifest info: %+v", info)
+	}
+	wantTools := []string{modapi.WebPublishToolName, modapi.ReviewSharesListToolName, modapi.ReviewCommentsGetToolName}
+	if !slices.Equal(info.MCPTools, wantTools) {
+		t.Fatalf("unexpected mcp_tools: %+v", info.MCPTools)
+	}
+
+	port := &stubWebPublishPort{
+		available: true,
+		res: modapi.WebPublishResult{
+			Status:     modapi.WebPublishOutcomePublished,
+			ArtifactID: "art_1",
+			Version:    1,
+			URL:        "https://pages.example.com/s/tok1/",
+		},
+	}
+	reviews := &stubReviewSharesPort{out: "<untrusted_external_data/>"}
+	host := &fakeHost{port: port, reviews: reviews}
+	if err := (webpublishing.Module{}).Register(host); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	tool, ok := host.tools[modapi.WebPublishToolName]
+	if !ok {
+		t.Fatal("web_publish tool not registered")
+	}
+	if tool.Available == nil || !tool.Available(context.Background()) {
+		t.Fatal("expected tool.Available == true when port available")
+	}
+
+	// Strict unknown field rejection.
+	if _, err := tool.Run(context.Background(), modapi.ToolCall{
+		Machine: wireids.MachineID("m1"),
+		Session: wireids.SessionID("c1"),
+		Args:    modapi.ToolArgs(`{"html":"<p>hi</p>","auto_approve":true}`),
+	}); err == nil {
+		t.Fatal("expected unknown field auto_approve to be rejected")
+	}
+
+	// Valid publish call dispatches to port.
+	res, err := tool.Run(context.Background(), modapi.ToolCall{
+		Machine: wireids.MachineID("m1"),
+		Session: wireids.SessionID("c1"),
+		Args:    modapi.ToolArgs(`{"title":"Demo","html":"<p>hi</p>","network_level":"offline"}`),
+	})
+	if err != nil {
+		t.Fatalf("tool.Run: %v", err)
+	}
+	if port.lastCaller.MachineID != "m1" || port.lastCaller.SessionID != "c1" {
+		t.Fatalf("caller = %+v", port.lastCaller)
+	}
+	if port.lastReq.Title != "Demo" || port.lastReq.NetworkLevel != modapi.WebPublishNetworkOffline {
+		t.Fatalf("req = %+v", port.lastReq)
+	}
+	var decoded modapi.WebPublishResult
+	if err := json.Unmarshal([]byte(res.Text), &decoded); err != nil {
+		t.Fatalf("unmarshal tool output: %v (raw=%s)", err, res.Text)
+	}
+	if decoded.Status != modapi.WebPublishOutcomePublished || !strings.Contains(decoded.URL, "pages.example.com") {
+		t.Fatalf("unexpected tool output: %+v", decoded)
+	}
+
+	// Available returns false when port unavailable.
+	port.available = false
+	if tool.Available(context.Background()) {
+		t.Fatal("expected tool.Available == false when port unavailable")
+	}
+
+	// Review tools strict decode and default include_comments=true.
+	listTool := host.tools[modapi.ReviewSharesListToolName]
+	if _, err := listTool.Run(context.Background(), modapi.ToolCall{Args: modapi.ToolArgs(`{"unknown":true}`)}); err == nil {
+		t.Fatal("expected unknown field in review_shares_list to be rejected")
+	}
+	if _, err := listTool.Run(context.Background(), modapi.ToolCall{Args: modapi.ToolArgs(`{"source_machine":"m1","include_revoked":true}`)}); err != nil {
+		t.Fatalf("review_shares_list Run: %v", err)
+	}
+	if reviews.listReq.SourceMachine != "m1" || !reviews.listReq.IncludeRevoked {
+		t.Fatalf("unexpected listReq: %+v", reviews.listReq)
+	}
+
+	commentsTool := host.tools[modapi.ReviewCommentsGetToolName]
+	if _, err := commentsTool.Run(context.Background(), modapi.ToolCall{Args: modapi.ToolArgs(`{"id":"rev_1","section_key":"sec-1"}`)}); err != nil {
+		t.Fatalf("review_comments_get Run: %v", err)
+	}
+	if reviews.commentsReq.ID != "rev_1" || reviews.commentsReq.SectionKey != "sec-1" || !reviews.commentsReq.IncludeComments {
+		t.Fatalf("unexpected commentsReq: %+v", reviews.commentsReq)
+	}
+	if _, err := commentsTool.Run(context.Background(), modapi.ToolCall{Args: modapi.ToolArgs(`{"id":"rev_1","include_comments":false}`)}); err != nil {
+		t.Fatalf("review_comments_get include_comments=false Run: %v", err)
+	}
+	if reviews.commentsReq.IncludeComments {
+		t.Fatal("expected IncludeComments=false")
+	}
+}

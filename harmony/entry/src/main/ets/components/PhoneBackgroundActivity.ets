@@ -1,8 +1,10 @@
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
+import type { BackgroundStallPresentation } from '../core/HomeTerminal';
+import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -21,6 +23,7 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
+import { Disclosure, DisclosureChevron } from './Disclosure';
 
 @ComponentV2
 export struct PhoneBackgroundActivity {
@@ -31,6 +34,7 @@ export struct PhoneBackgroundActivity {
   @Event onOpen: (row: ResourceRow) => void = (_row: ResourceRow) => {};
 
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
   @Event onCreateAgent: (todo: ResourceRow) => void = (_todo: ResourceRow) => {};
   @Local taskSheet: boolean = false;
   @Local detailTask: ResourceRow | undefined = undefined;
@@ -46,12 +50,14 @@ export struct PhoneBackgroundActivity {
   @Local cursor: string = '';
   @Local busy: boolean = true;
   @Local error: string = '';
+  @Local private stallTickNow: number = Date.now();
 
   private transcript: TranscriptModel | undefined = undefined;
   private ticket: number = 0;
   private generation: number = -1;
   private scope: string = '';
   private target: string = '';
+  private stallTimer: number = -1;
 
   private current(ticket: number): boolean {
     const main = this.model.mainActivityRow();
@@ -62,8 +68,38 @@ export struct PhoneBackgroundActivity {
   @Monitor('model.profile', 'model.connected', 'model.mainId', 'model.mainMachineId')
   accountChanged(): void { if (!this.current(this.ticket)) this.onClose(); }
 
-  aboutToAppear(): void { this.load(); }
-  aboutToDisappear(): void { this.ticket++; this.transcript?.close(); this.transcript = undefined; }
+  aboutToAppear(): void {
+    this.stallTickNow = Date.now();
+    if (this.stallTimer !== -1) clearInterval(this.stallTimer);
+    this.stallTimer = setInterval(() => {
+      if (!this.model.isAppInForeground()) return;
+      const now = Date.now();
+      let needsSecondTick = false;
+      let needsMinuteTick = false;
+      for (const entry of this.feed) {
+        if (!this.isActiveDispatchStage(entry)) continue;
+        for (const ag of this.agents(entry)) {
+          const pres = this.dispatchStallPresentation(entry, ag);
+          if (!pres) continue;
+          if (!pres.stalled && pres.activeElapsed) needsSecondTick = true;
+          else if (pres.stalled) needsMinuteTick = true;
+        }
+      }
+      if (needsSecondTick || (needsMinuteTick && now - this.stallTickNow >= 60000)) {
+        this.stallTickNow = now;
+      }
+    }, 1000);
+    this.load();
+  }
+  aboutToDisappear(): void {
+    this.ticket++;
+    this.transcript?.close();
+    this.transcript = undefined;
+    if (this.stallTimer !== -1) {
+      clearInterval(this.stallTimer);
+      this.stallTimer = -1;
+    }
+  }
 
   private async load(): Promise<void> {
     const ticket = ++this.ticket;
@@ -230,26 +266,48 @@ export struct PhoneBackgroundActivity {
   private activityTime(agent: TodoWorkspaceAgent): string {
     const row = this.listed(agent);
     const data = row?.data() || {};
-    const at = Date.parse(Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at'));
+    const at = Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at');
     const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
-    return relativeActivityDate(at, Date.now(), locale, tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday')) || tr('activity_no_motion');
+    return phoneWhenText(at, Date.now(), locale) || tr('activity_no_motion');
+  }
+
+  private isActiveDispatchStage(item: Record<string, Object>): boolean {
+    const task = this.task(item);
+    if (!task) return false;
+    const todo = new TodoWorkspaceItem(task.data(), task.manager);
+    if (todo.doneAt) return false;
+    const stage = todoWorkspaceStatus(todo, this.model.sessions);
+    return stage !== 'done' && stage !== 'cancelled';
+  }
+
+  private dispatchStallPresentation(item: Record<string, Object>, agent?: TodoWorkspaceAgent): BackgroundStallPresentation | undefined {
+    if (!agent || !this.isActiveDispatchStage(item)) return undefined;
+    const row = this.listed(agent);
+    if (!row) return undefined;
+    const pres = resolveBackgroundStallPresentation(row.data(), this.stallTickNow);
+    if (!pres.stalled && !pres.activeElapsed) return undefined;
+    return pres;
+  }
+
+  private dispatchStallText(item: Record<string, Object>, agent?: TodoWorkspaceAgent): string {
+    const pres = this.dispatchStallPresentation(item, agent);
+    if (!pres) return '';
+    if (pres.stalled && pres.quiet) {
+      return tr(pres.quiet.key).replace('{n}', String(pres.quiet.value));
+    }
+    return pres.activeElapsed;
   }
 
   @Builder disclosure(label: string, key: string, identity: string) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 8 }) {
-        SymbolGlyph(Symbols.down).fontSize('11vp').fontColor([Colors.secondary])
-          .rotate({ angle: this.opened.includes(key) ? 0 : -90 })
-          .animation(Motion.state(this.env.reduceMotion))
-        Text(label)
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.secondary).textAlign(TextAlign.Start)
-      }.width('100%').padding({ top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
-    }.width('100%').padding(0).backgroundColor(Color.Transparent)
-      .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
-      .accessibilityText(label).accessibilitySelected(this.opened.includes(key)).onClick(() => this.toggle(key)).id(identity)
+    Disclosure({
+      open: this.opened.includes(key),
+      label: label,
+      tint: Colors.secondary,
+      compact: false,
+      fullWidth: true,
+      viewId: identity,
+      onToggle: () => this.toggle(key)
+    })
   }
 
   @Builder dispatch(item: Record<string, Object>, agent?: TodoWorkspaceAgent, disambiguate: boolean = false) {
@@ -291,6 +349,15 @@ export struct PhoneBackgroundActivity {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary).maxLines(2)
           }
+          if (this.dispatchStallText(item, agent)) {
+            Text(this.dispatchStallText(item, agent))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(this.dispatchStallPresentation(item, agent)?.stalled ? Colors.working : Colors.secondary)
+              .maxLines(1)
+              .id('dispatch.stall.' + Wire.text(item, 'ref'))
+          }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.task(item)) { SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('13vp').fontColor([Colors.secondary]).accessibilityLevel('no') }
       }.width('100%').padding(12).constraintSize({ minHeight: 64 })
@@ -303,6 +370,7 @@ export struct PhoneBackgroundActivity {
     Column({ space: 6 }) {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: 6 }) {
+          DisclosureChevron({ open: this.opened.includes(Wire.text(item, 'id')), tint: Colors.secondary, chevronSize: '10vp' })
           SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.secondary])
           Text(this.taskTitle(item) + ' · ' + (Wire.text(Wire.object(item, 'body'), 'answer') || tr('activity_answered')))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -310,7 +378,6 @@ export struct PhoneBackgroundActivity {
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-          SymbolGlyph(this.opened.includes(Wire.text(item,'id')) ? Symbols.down : Symbols.expand).fontSize('10vp').fontColor([Colors.secondary])
         }.padding({ left: 11, right: 11, top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
       }.padding(0).backgroundColor($r('app.color.activity_answer_chip')).constraintSize({ maxWidth: '100%' })
         .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
@@ -430,6 +497,7 @@ export struct PhoneBackgroundActivity {
           onOpen: (row: ResourceRow) => { this.taskSheet = false; this.onOpen(row); },
           onOpenResource: (row: ResourceRow) => { this.taskSheet = false; this.onOpen(row); },
           onLink: (address: string) => this.onLink(address),
+          onScopedLink: (address: string, manager: string) => { if (this.onScopedLink) { this.onScopedLink(address, manager); } else { this.onLink(address); } },
           onCreateAgent: (row: ResourceRow) => { this.taskSheet = false; this.onCreateAgent(row); } })
       }.width('100%').height('100%').backgroundColor(Colors.sheetBackground).id('activity.task.page')
     }

@@ -8,10 +8,95 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+const (
+	// cardDecisionDefaultTTL bounds interactive question-card decisions unless superseded earlier.
+	cardDecisionDefaultTTL  = 14 * 24 * time.Hour
+	entryTagTodoPrefix      = "todo:"
+	entryTagDirectionPrefix = "direction:"
+)
+
+func interactionTodoID(ix proto.Interaction) string {
+	if id := strings.TrimSpace(string(ix.TodoID)); id != "" {
+		return id
+	}
+	if len(ix.ToolInput) > 0 {
+		var raw struct {
+			TodoID string `json:"todo_id"`
+		}
+		if json.Unmarshal(ix.ToolInput, &raw) == nil {
+			if id := strings.TrimSpace(raw.TodoID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Service) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time) {
+	addProject := func(slug string) {
+		slug = strings.TrimSpace(slug)
+		if slug != "" && !slices.Contains(projects, slug) {
+			projects = append(projects, slug)
+		}
+	}
+	addTag := func(tag string) {
+		tag = strings.TrimSpace(tag)
+		if tag != "" && !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
+	}
+
+	todoID := interactionTodoID(ix)
+	if todoID == "" && ix.MachineID != "" && ix.SessionID != "" {
+		s.todos.mu.RLock()
+		todoID = strings.TrimSpace(s.todos.activeBySession[[2]string{ix.MachineID, ix.SessionID}])
+		s.todos.mu.RUnlock()
+	}
+	if todoID != "" {
+		addTag(entryTagTodoPrefix + todoID)
+		if s.todoDB() != nil {
+			_ = s.ensureTodosLoaded(ctx)
+		}
+		if todo, ok := s.todoNow(todoID); ok {
+			addProject(todo.Project)
+			sup := ""
+			if todo.Supervision != nil {
+				sup = strings.TrimSpace(todo.Supervision.Supervisor)
+			}
+			if sup != "" && s.isLeader(ctx, sup) {
+				addTag(entryTagDirectionPrefix + sup)
+				if len(projects) == 0 {
+					slug, _ := s.leaderBoundProject(ctx, sup)
+					addProject(slug)
+				}
+			} else if d := strings.TrimSpace(todo.DirectionID); d != "" {
+				addTag(entryTagDirectionPrefix + d)
+			}
+		}
+	}
+	if s.isLeader(ctx, ix.SessionID) {
+		addTag(entryTagDirectionPrefix + ix.SessionID)
+		if len(projects) == 0 {
+			slug, _ := s.leaderBoundProject(ctx, ix.SessionID)
+			addProject(slug)
+		}
+	}
+	// Derive TTL deterministically from card timestamps so idempotent replays produce identical immutable content.
+	baseAt := ix.CreatedAt
+	if baseAt.IsZero() {
+		baseAt = ix.ExpiresAt
+	}
+	if !baseAt.IsZero() {
+		expiresAt = baseAt.UTC().Truncate(time.Microsecond).Add(cardDecisionDefaultTTL)
+	}
+	return projects, tags, expiresAt
+}
 
 // These are trusted card resolutions. Model-supplied quotes enter as inferred
 // until H1b verifies them against their source messages.
@@ -47,8 +132,10 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 				}
 			}
 		}
-		e := proto.AssistantEntry{ID: entrySourceID("card", ix.MachineID, ix.ID, q.Question), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
-			OriginSpace: s.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: ix.ID}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Personal: true},
+		projects, tags, expiresAt := s.cardDecisionScopeAndMeta(ctx, ix)
+		e := proto.AssistantEntry{ID: proto.AssistantEntryID(entrySourceID("card", ix.MachineID, ix.ID, q.Question)), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
+			OriginSpace: s.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: proto.AssistantEntryCardID(ix.ID)}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Project: projects, Personal: true},
+			ExpiresAt: expiresAt, Tag: tags,
 			Trust: "user_verbatim", By: "user", Status: "active", Decision: &proto.AssistantEntryDecision{Options: options, Selected: selected, Rejected: rejected, Reason: r.Reason, Reversible: ix.Reversible}}
 		if _, err := st.AppendAssistantEntry(ctx, e); err != nil {
 			return err
@@ -97,8 +184,15 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				project := s.resolveRecallProject(ctx, session, p.Project)
-				memory = s.recallExtensionMemory(ctx, session, p.Tag, project)
+				projectSlug, projectName := s.resolveRecallProject(ctx, session, p.Project)
+				memory = s.recallExtensionMemoryFor(ctx, session, p.Tag, projectSlug, projectName)
+			}
+			if len(memory) > 0 {
+				delivered := make([]proto.AssistantEntry, 0, len(memory))
+				for _, m := range memory {
+					delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(m.ID), MemoryExtension: m.Extension})
+				}
+				s.journalMemory(ctx, session, "", "recall", delivered)
 			}
 		}
 		b, err := json.Marshal(struct {
@@ -109,17 +203,36 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 		return string(b), err
 	}
 	var in struct {
-		Entry      proto.AssistantEntry   `json:"entry"`
-		UserQuotes []proto.AssistantEntry `json:"user_quotes"`
+		Entry      json.RawMessage   `json:"entry"`
+		UserQuotes []json.RawMessage `json:"user_quotes"`
 	}
 	if err := strictParams(name, args, &in); err != nil {
 		return "", err
+	}
+	// The outer decoder's DisallowUnknownFields stops at AssistantEntry's
+	// custom UnmarshalJSON, so the envelope keeps the raw entry bytes and each
+	// one is decoded strictly here: a misspelt field inside entry or a nested
+	// user quote must fail the call, never be silently dropped. The ledger's
+	// storage read path still uses the lenient decoder.
+	var entry proto.AssistantEntry
+	if len(in.Entry) > 0 {
+		if err := entry.UnmarshalJSONStrict(in.Entry); err != nil {
+			return "", conversationsInvalid(name, err.Error())
+		}
+	}
+	quotes := make([]proto.AssistantEntry, 0, len(in.UserQuotes))
+	for _, raw := range in.UserQuotes {
+		var q proto.AssistantEntry
+		if err := q.UnmarshalJSONStrict(raw); err != nil {
+			return "", conversationsInvalid(name, err.Error())
+		}
+		quotes = append(quotes, q)
 	}
 	st := s.entriesDB()
 	if st == nil {
 		return "", errors.New("entries require the manager database")
 	}
-	e := in.Entry
+	e := entry
 	e.ID = "entry_pending"
 	e.Type = "decision"
 	e.By = "agent"
@@ -144,12 +257,12 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 	}
 	// Validate every quote before making any writes. user_quotes is a bounded
 	// source inlet; it cannot publish verified user trust or invoke I6.
-	if len(in.UserQuotes) > 20 {
+	if len(quotes) > 20 {
 		return "", errors.New("at most 20 user_quotes")
 	}
-	for i := range in.UserQuotes {
-		q := &in.UserQuotes[i]
-		q.ID = entrySourceID("quote", q.Source.Machine, q.Source.Session, q.Source.Message, q.Quote)
+	for i := range quotes {
+		q := &quotes[i]
+		q.ID = proto.AssistantEntryID(entrySourceID("quote", q.Source.Machine, q.Source.Session, q.Source.Message, q.Quote))
 		q.By = "user"
 		q.Trust = "inferred"
 		q.Status = "active"
@@ -188,12 +301,12 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 	// Bind replays to the complete normalized request, before the server assigns at.
 	db.NormalizeAssistantEntry(&e)
 	rawEntry, _ := json.Marshal(e)
-	e.ID = entrySourceID("decision", machine, session, string(rawEntry))
+	e.ID = proto.AssistantEntryID(entrySourceID("decision", machine, session, string(rawEntry)))
 	e, err = st.AppendAssistantEntry(ctx, e)
 	if err != nil {
 		return "", err
 	}
-	for _, q := range in.UserQuotes {
+	for _, q := range quotes {
 		if _, err := st.AppendAssistantEntry(ctx, q); err != nil {
 			return "", err
 		}

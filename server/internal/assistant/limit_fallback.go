@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -114,17 +117,7 @@ func limitFallbackReturnAt(reset, now time.Time, repeats int) time.Time {
 
 // limitFallbacksOf is assistant.limit_fallbacks as it applies: trimmed, without repeats or blanks, in order.
 func limitFallbacksOf(v Settings) []string {
-	return cleanLimitFallbacks(v.LimitFallbacks)
-}
-
-func cleanLimitFallbacks(names []string) []string {
-	var out []string
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	return out
+	return models.CleanLimitFallbacks(v.LimitFallbacks)
 }
 
 // limitFallbackModelRoute reports a model this launcher cannot run, not an upstream outage that may recover on retry.
@@ -140,7 +133,7 @@ func limitFallbackModelRoute(sess proto.Session) bool {
 // launcher cannot repair it. An eligible conversation moves to a backup launcher (limitFallbackStart). Every other
 // turn, and every turn while assistant.limit_fallbacks is empty, returns at once.
 func (s *Service) limitFallbackTurnSettled(ctx context.Context, machine, sid string) {
-	if len(limitFallbacksOf(s.settings(ctx))) == 0 || s.store() == nil {
+	if v := s.settings(ctx); !autonomy.LimitFallbacksOn(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks) || s.store() == nil {
 		return
 	}
 	// As the node lists it, when the fleet is here (launcherLimitTurnSettled): session.get costs a pass over the list.
@@ -176,7 +169,7 @@ func (s *Service) limitFallbackTurnSettled(ctx context.Context, machine, sid str
 
 // tryGatewayFallback is called after the transient wake was cleared and the stopped work state was stored.
 func (s *Service) tryGatewayFallback(ctx context.Context, machine string, c proto.Session) {
-	if c.UpdatedAt.IsZero() || len(limitFallbacksOf(s.settings(ctx))) == 0 {
+	if v := s.settings(ctx); c.UpdatedAt.IsZero() || !autonomy.LimitFallbacksOn(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, limitFallbackStartTimeout)
@@ -218,7 +211,7 @@ func (s *Service) limitFallbackEligible(ctx context.Context, machine, sid string
 		return true
 	}
 	round, ok := s.availLastRound(machine, sid)
-	return ok && round.source == roundOwner
+	return ok && round.source == availability.RoundOwner
 }
 
 // limitFallbackBlocked says why machine's conversation sid does not fall back now: a fallback of it is not over yet
@@ -244,19 +237,30 @@ func limitFallbackBlocked(state conversationSwitchState, machine, sid string, no
 // limitFallbackTarget is the first launcher of assistant.limit_fallbacks machine's conversation sid, running on
 // current, may go on with: not the one it runs on, not unusable by its launcher health there, and one the switch
 // takes for it (a registered engine; a supervision role's policy). passed says what was passed over, for the log.
-func (s *Service) limitFallbackTarget(ctx context.Context, machine, sid string, current conversationExecution) (launcher, passed string) {
+func (s *Service) limitFallbackTarget(ctx context.Context, machine, sid string, current models.ConversationExecution) (launcher, passed string) {
 	role, err := s.logicalRoleRequired(ctx, machine, sid)
 	if err != nil {
 		return "", err.Error()
 	}
 	var skipped []string
-	for _, name := range limitFallbacksOf(s.settings(ctx)) {
+	names := limitFallbacksOf(s.settings(ctx))
+	if v := s.settings(ctx); autonomy.LimitFallbacksAuto(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks) {
+		ls, _ := s.launchers(ctx) // the autonomous default: the machine's other launchers, in its order
+		names = autonomy.LimitFallbackOrder(ls, current.Launcher, maxLimitFallbacks)
+	}
+	for _, name := range names {
 		if name == current.Launcher {
 			continue
 		}
-		if h, found := s.launcherHealth(ctx, current.Machine, name); found && h.unusable() {
+		if h, found := s.models().LauncherHealth(ctx, current.Machine, name); found && h.Unusable() {
 			skipped = append(skipped, name+": "+cmp.Or(h.Kind, h.State))
 			continue
+		}
+		if current.Model != "" {
+			if until, cooling := s.models().ModelCapacityCooldown(ctx, current.Machine, name, "", current.Model, time.Now()); cooling {
+				skipped = append(skipped, name+": capacity_cooldown until "+until.UTC().Format(time.RFC3339))
+				continue
+			}
 		}
 		target, err := s.logicalTarget(ctx, current.Machine, name)
 		if err != nil {
@@ -319,7 +323,7 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 	}
 	// Launcher default model and effort, as an explicit switch to it would be; the permission mode goes with it as
 	// the switch carries it, so the restore's fence finds the target as it was prepared.
-	target := conversationExecution{Launcher: launcher, PermissionMode: cmp.Or(current.PermissionMode, "default")}
+	target := models.ConversationExecution{Launcher: launcher, PermissionMode: cmp.Or(current.PermissionMode, "default")}
 	item := s.planConversationSwitchItem(ctx, state, st, machine, sid, target, false, nil, resolve)
 	if item.Outcome == conversationSwitchRefused {
 		s.logf("limit fallback %s/%s: not switched to %s: %s", machine, short(sid), launcher, item.Reason)
@@ -471,9 +475,9 @@ func (s *Service) limitFallbackRestore(ctx context.Context, state *conversationS
 			return true
 		}
 	}
-	if h, found := s.launcherHealth(ctx, item.Before.Machine, item.Before.Launcher); found && h.unusable() {
+	if h, found := s.models().LauncherHealth(ctx, item.Before.Machine, item.Before.Launcher); found && h.Unusable() {
 		next := now.Add(limitFallbackRecheck)
-		if reset, ok := h.limitReset(); ok && reset.After(now) {
+		if reset, ok := h.LimitReset(); ok && reset.After(now) {
 			next = limitFallbackReturnAt(reset, now, fb.ReturnRepeats)
 		}
 		s.logf("limit fallback %s/%s: %s still unusable (%s): back about %s", item.Machine, short(item.ConversationID),
@@ -602,7 +606,9 @@ func limitFallbackDue(state conversationSwitchState) time.Time {
 // getLimitFallbacks says assistant.limit_fallbacks and the launchers it can name.
 func (s *Service) getLimitFallbacks(ctx context.Context) (string, error) {
 	var b strings.Builder
-	if now := limitFallbacksOf(s.settings(ctx)); len(now) == 0 {
+	if v := s.settings(ctx); autonomy.LimitFallbacksAuto(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks) {
+		b.WriteString("now: unset, autonomous default: the machine's other launchers below, in order ([] turns it off)\n")
+	} else if now := limitFallbacksOf(v); len(now) == 0 {
 		b.WriteString("now: [] (off: a conversation a usage limit stopped waits for the reset)\n")
 	} else {
 		raw, _ := json.Marshal(now)
@@ -627,7 +633,7 @@ func (s *Service) setLimitFallbacks(ctx context.Context, raw json.RawMessage) (*
 	if err := json.Unmarshal(raw, &names); err != nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_limit_fallbacks")
 	}
-	value := cleanLimitFallbacks(names)
+	value := models.CleanLimitFallbacks(names)
 	if len(value) > maxLimitFallbacks {
 		return nil, i18n.Err("assistant-settings_tool.bad_limit_fallbacks")
 	}
@@ -646,7 +652,7 @@ func (s *Service) setLimitFallbacks(ctx context.Context, raw json.RawMessage) (*
 		}
 	}
 	before := limitFallbacksOf(s.settings(ctx))
-	if slices.Equal(before, value) {
+	if slices.Equal(before, value) && (len(value) > 0 || !autonomy.LimitFallbacksAuto(s.settings(ctx).OrchestrationPolicy, s.settings(ctx).LimitFallbacksOff, nil)) { // [] over the autonomous default turns it off
 		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.limit_fallbacks_unchanged")}, nil
 	}
 	if s.store() == nil {
@@ -661,10 +667,20 @@ func (s *Service) setLimitFallbacks(ctx context.Context, raw json.RawMessage) (*
 	return &ownChange{cardText: func(l i18n.Lang) string {
 		return i18n.T(l, "assistant-settings_tool.change_limit_fallbacks", i18n.Args{"before": list(l, before), "after": list(l, value)})
 	}, apply: func(ctx context.Context) (string, error) {
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.LimitFallbacks = value; return nil }); err != nil {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.LimitFallbacks, v.LimitFallbacksOff = value, len(value) == 0; return nil }); err != nil {
 			return "", err
 		}
 		s.settingsChanged(ctx)
 		return i18n.T(s.lang(ctx), "assistant-settings_tool.limit_fallbacks_saved", i18n.Args{"value": list(s.lang(ctx), value)}), nil
 	}}, nil
+}
+
+// limitOfTurn is sess's latest turn error decorated with what it says of a usage limit (decorateLimit): the node's
+// word, else Claude Code's last words when they are the error. Whatever sess's state now, unlike the lists'
+// turnError: a background task wakes an agent its limit stopped again and again, and it counts as working meanwhile.
+func limitOfTurn(sess proto.Session) proto.Session {
+	out := proto.Session{TurnErrorResetsAt: sess.TurnErrorResetsAt, UpdatedAt: sess.UpdatedAt}
+	out.TurnError, out.TurnErrorKind = latestTurnError(sess)
+	decorateLimit(&out)
+	return out
 }

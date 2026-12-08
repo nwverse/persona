@@ -193,6 +193,8 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 
 ## Lark Open Platform bots (`docs/extensions/bots.md`)
 
+- A card tap can receive a queue receipt while Codex is still working. Keep the card's message ID until the terminal event so a slow delivery or a second tap cannot publish a premature answer.
+
 - A retry retains the original authority and privacy decision (#12609). Bind a reminder to the first ready owner's pairing generation and enforce it at the actual private-chat route, using the same snapshot for identity validation and recipient selection; checking status only in the assistant leaves a re-pairing gap. Health masking is sticky, unknown sources are hidden, and a bot attempt pins that route even if a companion appears later. The provider's one-hour UUID rule is at-most-once delivery, not a promise to return an old message ID: a fake that returns one tests only that fixture's receipt behavior. Treat definitive pre-transport refusal, no attempt and unknown acceptance as different outcomes.
 - A claimed to-do reminder and delivery of each channel copy are separate outcomes (#12609). Retrying the whole reminder would repeat the phone notification; recover only the failed Feishu copy with the existing finite retry policy. Key every card by the original reminder occurrence and index, so replaying a long reminder also covers an accepted continuation whose receipt was lost. Treat unknown status as temporary without sending, and stop on a confirmed disabled channel, refusal or obsolete reminder. Process-local retries do not survive restart; the durable reminder claim remains consumed.
 - A settings setter must return a failed write before reporting success or recording an audit. Restore only its own previous field while holding the same settings lock; this preserves an unset default and other successful saves. A fake store must reject the intended write, since one settings request can make several separate commits (#12666).
@@ -330,3 +332,17 @@ Deferring native create/append until after the first card still holds the progre
 `BotFeatures` and `assistantwire.FeishuFeatures` are converted by struct conversion: add a switch to both, at the same position, or the flags silently land on the wrong fields. Settings saved before the switch have no key and read as the zero value, so a new switch that must default on needs the same defaulting the older ones use; one that defaults off does not.
 
 An agent message's route (the worker, or the older synchronous cursor) must not change mid-turn. The two cursors do not share a position, so handing a message the worker already opened to the other path appends the same events twice. Switching the feature off, or a hub restart that rebuilds the run, keeps the run on the path that opened the message.
+
+## A PATH shim is not a credential boundary (#22473)
+
+Classify actual argv at execution time to avoid asking about opaque scripts that merely read data. Keep the session
+and mandatory space/remote context in a node lease, not a shared wrapper's file or caller-supplied session ID.
+Test with an actual interpreter subprocess resolving the generated wrapper: directly testing a classifier cannot
+prove that a send is stopped before the real CLI starts. Also keep explicit absolute-path and replaced-PATH controls:
+a user-identity PATH shim is bypassable and cannot justify a claim of credential isolation. File/stdin snapshots,
+API-level mediation and a credential-holding broker are separate work, not properties of an argv approval.
+
+A prepared process environment does not prove that Claude Bash resolves the shim. Interactive startup files can
+replace PATH, and Claude restores a separate shell snapshot before each command. Restore PATH after startup and
+persist the prefix through SessionStart `CLAUDE_ENV_FILE`; test both with real bash/zsh subprocesses and a competing
+raw CLI. Never persist the approval capability or dump shell snapshots while diagnosing this.

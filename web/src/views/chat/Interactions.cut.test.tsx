@@ -30,6 +30,7 @@ vi.hoisted(() => {
 import { PendingCards } from "./Interactions";
 import { cutBelow } from "./card-cut";
 import { getState, reset, upsertSession } from "../../lib/store";
+import * as ops from "../../lib/ops";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
 import { loadPages } from "../../lib/lazy-page";
@@ -70,6 +71,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
+  vi.restoreAllMocks();
 });
 
 describe("a waiting card cut off below the dock's box", () => {
@@ -86,7 +88,8 @@ describe("a waiting card cut off below the dock's box", () => {
     say("p_1", true);
     const line = card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!;
     expect(line.closest("[data-card-actions]")).not.toBeNull();
-    expect(line.textContent).toBe(`${t("chat-interactions.permission_title", { tool: "Bash" })} · swift test`);
+    const title = t("approval-action.sentence", { actions: t("approval-action.action_run_tests") });
+    expect(line.textContent).toBe(`${title} · swift test`);
     // a pointer reads the whole of it, however much the line truncates
     expect(line.title).toBe(line.textContent);
     expect(line.getAttribute("aria-label")).toBe(`${t("chat-interactions.show_card")}: ${line.textContent}`);
@@ -107,6 +110,106 @@ describe("a waiting card cut off below the dock's box", () => {
     act(() => card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!.click());
     expect(scrolled).toHaveBeenCalledWith({ block: "nearest" });
     expect(document.activeElement).toBe(whole);
+  });
+
+  it("only previews the current question when scrolling hides its title", () => {
+    const second = "Where should the reports go?";
+    draw([{ ...question, questions: [...question.questions!, { question: second }] }], true);
+    const next = card(question.id).querySelector<HTMLButtonElement>(`[role="group"] button[aria-label="${t("chat-interactions.next_question")}"]`)!;
+    act(() => next.click());
+    say(question.id, true);
+    expect(card(question.id).querySelector("[data-card-answers]")).toBeNull();
+    say(question.id, true, false);
+    expect(card(question.id).querySelector("[data-card-answers]")?.textContent).toBe(second);
+  });
+
+  it("keeps the permission action group in the trailing flex item across clipping and confirmation", () => {
+    draw([{ ...permission, tool_name: "persona_settings", summary: "Change the default model profile", decision_class: "money" }]);
+    const footer = card("p_1").querySelector("[data-card-actions]")!;
+    const trailing = footer.lastElementChild!;
+    const button = (label: string) => [...footer.querySelectorAll("button")].find((b) => b.textContent === label)!;
+    const preview = () => footer.querySelector("[data-card-answers]");
+    const expectTrailing = (label: string) => {
+      expect(footer.lastElementChild).toBe(trailing);
+      expect(trailing.classList.contains("flex")).toBe(true);
+      expect(trailing.classList.contains("ml-auto")).toBe(true);
+      expect(trailing.contains(button(label))).toBe(true);
+    };
+    const allow = t("chat-interactions.allow");
+    const confirm = t("approval-impact.confirm");
+
+    say("p_1", true);
+    expect(preview()).not.toBeNull();
+    expect(footer.classList.contains("[&>:last-child]:order-2")).toBe(true);
+    expectTrailing(allow);
+
+    say("p_1", false);
+    expect(preview()).toBeNull();
+    expectTrailing(allow);
+    act(() => button(allow).click());
+    expectTrailing(confirm);
+    expect(trailing.contains(button(t("common.cancel")))).toBe(true);
+    expect(button(confirm).parentElement?.style.transformOrigin).toBe("right");
+
+    say("p_1", true);
+    expect(preview()).not.toBeNull();
+    expectTrailing(confirm);
+  });
+
+  it("requires a fresh confirmation when a settings card's decision class changes", () => {
+    const settings = { ...permission, tool_name: "persona_settings", decision_class: "outward" };
+    draw([settings]);
+    const footer = card("p_1").querySelector("[data-card-actions]")!;
+    const button = (label: string) => [...footer.querySelectorAll("button")].find((b) => b.textContent === label);
+    act(() => button(t("chat-interactions.allow"))!.click());
+    expect(button(t("approval-impact.confirm"))).toBeDefined();
+
+    draw([{ ...settings, decision_class: "irreversible" }]);
+    expect(button(t("approval-impact.confirm"))).toBeUndefined();
+    expect(button(t("chat-interactions.allow"))).toBeDefined();
+  });
+
+  it("allows direction-classified built-in tools in one click and resets open confirmation on class change", async () => {
+    const apiOpSpy = vi.spyOn(ops, "apiOp").mockResolvedValue({});
+    const routine: Interaction = {
+      ...permission,
+      tool_name: "schedule_routine",
+      tool_input: { cron: "0 9 * * *" },
+      summary: "Check daily summary at 09:00",
+      decision_class: "direction",
+    };
+    draw([routine]);
+    const el = card("p_1");
+    const footer = el.querySelector("[data-card-actions]")!;
+    const button = (label: string) => [...footer.querySelectorAll("button")].find((b) => b.textContent === label);
+    expect(el.textContent).toContain(t("approval-action.local_change"));
+    expect(el.textContent).not.toContain(t("approval-impact.unknown"));
+    expect(el.textContent).not.toContain(t("approval-action.action_unknown"));
+    await act(async () => { button(t("chat-interactions.allow"))!.click(); });
+    expect(button(t("approval-impact.confirm"))).toBeUndefined();
+    expect(apiOpSpy).toHaveBeenCalledTimes(1);
+    expect(apiOpSpy).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ json: { allow: true } }));
+
+    const archive: Interaction = {
+      ...permission,
+      id: "p_2",
+      tool_name: "agent_archive",
+      tool_input: { close: true },
+      summary: "Archive and close agent session",
+      decision_class: "outward",
+    };
+    draw([archive]);
+    const archiveCard = card("p_2");
+    const archiveFooter = archiveCard.querySelector("[data-card-actions]")!;
+    const archiveButton = (label: string) => [...archiveFooter.querySelectorAll("button")].find((b) => b.textContent === label);
+    expect(archiveCard.textContent).toContain(t("approval-impact.external"));
+    act(() => archiveButton(t("chat-interactions.allow"))!.click());
+    expect(archiveButton(t("approval-impact.confirm"))).toBeDefined();
+
+    draw([{ ...archive, decision_class: "irreversible" }]);
+    expect(archiveCard.textContent).toContain(t("approval-impact.irreversible"));
+    expect(archiveButton(t("approval-impact.confirm"))).toBeUndefined();
+    expect(archiveButton(t("chat-interactions.allow"))).toBeDefined();
   });
 
   it("uses the gated risk and tool reference in the sticky footer", () => {

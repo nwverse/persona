@@ -6,14 +6,23 @@ import Observation
 /// triage).
 nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     case current, defaultAssistant
+    /// Manager `id`'s, whichever assistant is current: what runs on that manager (its voice extension's use, #21994).
+    case manager(String)
 
     /// The client a page of this owner's sends with, made from the app's: the current assistant's as that client names
-    /// it (none for the default's), or the default assistant's, naming none.
+    /// it (none for the default's), the default assistant's, naming none, or the named manager's.
     func client(_ api: APIClient) -> APIClient {
         switch self {
         case .current: api.manager(api.managerID ?? api.shownManager)
         case .defaultAssistant: api.manager(nil)
+        case .manager(let id): api.manager(id)
         }
+    }
+
+    /// The voice model's use (`plugin.<id>`) of the voice extension on `manager` (`VoiceAvailability.manager(of:defaultID:)`),
+    /// as its calls read it: the default assistant's for nil, else that manager's.
+    static func voice(_ manager: String?) -> ModelSettingsOwner {
+        manager.flatMap { $0.isEmpty ? nil : .manager($0) } ?? .defaultAssistant
     }
 }
 
@@ -184,9 +193,16 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         return SessionModes.assistantModes.first { $0.id == mode }?.detail
     }
 
-    /// A use of Agents the hub lets the user set apart (Lark /agent, the Inbox's AI twin): fields of its own, following
-    /// Agents while they are empty. An older hub sends no fields for it, and it stays a read-only use of Agents.
-    static func followsAgents(_ p: ModelPurpose) -> Bool { p.parent == "agent.new" && p.hasWritableFields }
+    /// A use of Agents the hub lets the user set apart: fields of its own, following Agents while empty. That is the
+    /// Inbox's AI twin, and Lark /agent on a hub from before #25947, whose catalog still lists it under agent.new; a
+    /// current hub lists Lark /agent under Conversation defaults (`followsConversationDefaults`).
+    static func followsAgents(_ p: ModelPurpose) -> Bool {
+        p.parent == "agent.new" && p.hasWritableFields
+    }
+
+    static func followsConversationDefaults(_ p: ModelPurpose) -> Bool {
+        p.id == "lark.agent" && p.parent == "assistant" && p.hasWritableFields
+    }
 
     var isAgentsOverride: Bool { purpose.map(Self.followsAgents) ?? false }
 
@@ -204,16 +220,18 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     var isMainChatOverride: Bool { purpose.map(Self.followsMainChat) ?? false }
 
     /// A use set apart from its category (Agents or Main Chat), which it follows while its own fields are empty.
-    static func followsCategory(_ p: ModelPurpose) -> Bool { followsAgents(p) || followsMainChat(p) }
+    static func followsCategory(_ p: ModelPurpose) -> Bool { followsAgents(p) || followsMainChat(p) || followsConversationDefaults(p) }
 
-    /// 「Follow Agents」 or 「Follow Main Chat」: what the shown use follows while its fields are empty; nil for a category.
+    /// What the shown use follows while its fields are empty; nil for a category.
     var followLabel: String? {
         if isMainChatOverride { return String(localized: "Follow Main Chat") }
+        if let purpose, Self.followsConversationDefaults(purpose) { return String(localized: "Follow Conversation defaults") }
         return isAgentsOverride ? String(localized: "Follow Agents") : nil
     }
 
     func inheritanceStatus(_ p: ModelPurpose) -> String {
         guard p.override.isEmpty else { return String(localized: "Separately configured") }
+        if Self.followsConversationDefaults(p) { return String(localized: "Follow Conversation defaults") }
         return Self.followsMainChat(p) ? String(localized: "Follow Main Chat") : String(localized: "Follow Agents")
     }
 
@@ -417,7 +435,8 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         in list: LauncherModels?,
         resolved: ResolvedBinding?,
         currentEffort: String?,
-        allowOff: Bool = false
+        allowOff: Bool = false,
+        fallbackEfforts: [String]? = nil
     ) -> [String] {
         var base: [String]? = nil
         let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -435,7 +454,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         if base == nil, let fallback = resolved?.modelEfforts, !fallback.isEmpty {
             base = fallback
         }
-        var levels = base ?? SessionModes.startEffortLevels.map(\.id)
+        var levels = base ?? fallbackEfforts ?? SessionModes.startEffortLevels.map(\.id)
         if allowOff && !levels.contains("off") {
             levels.insert("off", at: 0)
         }

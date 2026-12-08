@@ -6,8 +6,27 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import persona.core.contracts.GitReview
+import persona.core.contracts.GitReviewTargetSpec
 import java.io.File
 import java.io.OutputStream
+
+class InlineFileTooLarge : Exception()
+
+class InlineFileBudget(val maxBytes: Int, metadataBytes: Int = 16 * 1024) {
+    init { require(maxBytes >= 0 && metadataBytes >= 0) }
+    val maxEncodedChars = (maxBytes + 2L) / 3 * 4
+    val maxResponseBytes = maxEncodedChars + metadataBytes
+
+    fun check(content: SessionFileContent): SessionFileContent {
+        if ((content.data?.length ?: 0) > maxEncodedChars) throw InlineFileTooLarge()
+        return content
+    }
+
+    companion object {
+        val MarkdownImage = InlineFileBudget(20 shl 20)
+    }
+}
 
 /** Access to the machine hosting a session: reads and file changes where the hub offers them. */
 interface SessionFiles {
@@ -19,6 +38,8 @@ interface SessionFiles {
      * from [download]. An older hub ignores the flag and sends the base64 as before; transports without it read [file].
      */
     suspend fun filePreview(machineId: String, cwd: String, path: String): SessionFileContent = file(machineId, cwd, path)
+    suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean): SessionFileContent =
+        budget.check(if (preview) filePreview(machineId, cwd, path) else file(machineId, cwd, path))
     suspend fun status(machineId: String, cwd: String): SessionGitStatus
     suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean): SessionGitDiff
     suspend fun log(machineId: String, cwd: String, skip: Int, limit: Int = 50): SessionGitLog
@@ -133,6 +154,14 @@ interface SessionFiles {
         throw UnsupportedOperationException("trash")
     /** `POST …/files/restore` (Undo): what [trash] took put back where it was; the paths it is at again. */
     suspend fun restore(machineId: String, trashIds: List<String>): List<String> = throw UnsupportedOperationException("restore")
+    /** Whether [review] works for [machineId] (its hub's `git_review` feature): Compare Runs and Branch review. */
+    fun reviewsChanges(machineId: String): Boolean = false
+    /**
+     * `GET /api/v1/machines/{id}/git/review` (docs/web/review.md, #151): every file changed in [target]'s scope
+     * (`uncommitted`, `branch`, `commit`, `turn`), with its hunks.
+     */
+    suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec = GitReviewTargetSpec()): GitReview =
+        throw UnsupportedOperationException("review")
 }
 
 /** `POST …/files/rename` and each of `…/files/restore`'s answers: where the file is now. */

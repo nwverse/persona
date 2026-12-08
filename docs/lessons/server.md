@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A manager without a memory limit takes its extensions down first (2026-12-05, #23433)
+
+- In a container with one memory limit, the extensions carry a 512 MiB `GOMEMLIMIT` and a higher OOM priority, and the
+  manager had neither: when the manager's heap ran away, the kernel killed every extension (each hit its crash breaker)
+  before it killed the manager, which came back and filled the cgroup again within minutes. `memguard` now gives the
+  manager a soft limit from the cgroup's at start; a soft limit only adds collection work, so a real leak still ends in
+  an OOM kill, just without the extensions as its first victims.
+- A process that was OOM-killed leaves nothing to profile, and attaching to a live one breaks a read-only investigation.
+  Evidence has to be written by the process itself before it dies: `memguard` writes a heap profile and goroutine
+  stacks past a threshold, rate-limited and capped in number.
+- A shared source read that hands every waiting reader the raw bytes still costs one full decode per reader; share the
+  decoded value and give each reader its own copy of only what it changes (`histguard.Reads`). Background writes that
+  retry against a database already timing out make it slower for the readers: hold them while the timeouts last.
+
 ## The usage poller shares the extension manager's startup (2026-12-02, #19908)
 
 The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
@@ -17,8 +31,11 @@ the startup and shutdown concurrently under the race detector.
 - A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
   the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
   `io.ReadAll(r.Body)` first.
-- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
-  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+- `assistantwire.DeviceIDHeader` previously used the non-canonical spelling `X-Persona-Device-ID` while `bus_forward`
+  wrote raw map keys and manager `serveHTTP` cast `HTTPRequest.Header` directly to `http.Header`, making `r.Header.Get`
+  miss the value. `DeviceIDHeader` is now canonical (`X-Persona-Device-Id`) and both hub and manager canonicalize bus
+  HTTP headers via `assistantwire.CanonicalizeHeader`, so routes read `r.Header.Get(assistantwire.DeviceIDHeader)`
+  directly without per-route workarounds.
 
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
@@ -679,6 +696,12 @@ own say to each other (`relayproto` with the push relay, `shareproof` with the s
 `depguard.HubOwn`, which also keeps it out of the manager; `Shared` is for what both programs link. After adding an
 import to a shared package or a new package the hub links, run `go test ./cmd/persona-hub` (a few seconds).
 
+The same thing happened twice on 2026-12-07. `internal/db`'s `NodeGraphStore` imported the graph kernel
+(`internal/nodegraph`, application) for its checks and sentinel errors, and `extwire` gained two collaboration results
+built on `collabwire`. The checks and errors moved into the stdlib-only contract `nodegraphwire`, which the kernel
+re-exports, and the store's port assertion moved to a test. The results moved into `collabwire`. A response type built
+on a manager-only contract belongs in that contract or in `extmgr`, never in a shared wire package.
+
 ## Receipt integration fixtures need independent identities (#4433)
 
 A registered manager bus connection is not the same as its normal device-state
@@ -717,6 +740,8 @@ Reject nonpublic paths before proxying and pin the upstream sharing authority;
 strip credentials in both directions and protect local gateway errors too.
 Changing `sharing.public_origin` on disk does not hot-reload the running hub.
 Use its normal release/configuration lifecycle, not an unrelated reload endpoint.
+The sharing site set in the app (#26515) is the live path: it is checked against the
+same rules and handed to the managers at once (docs/server/agent-sharing.md).
 A loopback proxy also shares the upstream's aggregate IP budget unless a separately
 reviewed trusted-address protocol is in place; do not silently trust X-Forwarded-For.
 
@@ -1180,7 +1205,7 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 
 ## A fixed name in the temp folder is shared on Linux (2026-11-07, #66)
 
-`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Keep such files under `privateCacheDir` (`internal/node/cachedir.go`: the user's cache folder, checked to be a private folder of this user; a per-process `os.MkdirTemp` folder when there is none).
+`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Use `privateCacheDir` (`internal/node/cachedir.go`) or `os.MkdirTemp`; `TestNoFixedNamesUnderTempDir` (`internal/archguard`) rejects new fixed names and lists the remaining ones.
 
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
@@ -1530,7 +1555,7 @@ with stale inputs.
 - User instances have no `network-online.target`; `After=/Wants=network-online.target` in a user unit waits for nothing. The program must retry itself.
 - With nonpersistent journals (`/run/log/journal`), ordinary users' `journalctl --user` can't see their services' logs: persona-link writes and rotates its own files,
   and `persona-link logs` reads them; journal is only a fallback.
-- To check whether resident node exists, **don't** connect to `~/.persona/node-attach.sock`: each connection is a new attach and displaces the hub's active one. Use only hub reports.
+- To check whether resident node exists, **don't** connect to `~/.persona/node-attach.sock`: each connection that says a first line is a new attach and displaces the hub's active one. Use only hub reports. (A dial closed before its first line is dropped since #10663; that is how a stdio node looks for one, #24268.)
 - For a systemd container in Docker Desktop (Mac): `--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`,
   with `/lib/systemd/systemd` as PID 1. The image needs `libpam-systemd`, or `user@<uid>.service` won't start (log:
   `Trying to run as user instance, but $XDG_RUNTIME_DIR is not set`). A host service listening only on 127.0.0.1 is reachable through `host.docker.internal`,
@@ -1898,7 +1923,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## File preview foundations (2026-11-04, #1292)
 
-- **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail; re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version, but clients must reach that validator: revalidate persisted disk thumbnails once per launch even when a listing's size/time match, and give browser thumbnail URLs a new page-load identity. Test both upgrade orders with a seeded old image; a new client may see an old node first. Unupdated clients can retain their private caches until they refresh or upgrade.
+- **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail. Re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version. Revalidate persisted disk thumbnails once per launch even when a listing's size and modification time match, and change the browser URL when the node upgrades so a fresh cache entry cannot hide a processing change. The web Files panel keys the URL by file version and node version. A version read from browser storage may predate an upgrade. Replace it once on the current page when a different version arrives, and keep the last known version for offline machines still on the list. Callers with only the path, and machines without a known node version, still use a page-load identity. Test both upgrade orders with a seeded old image. A new client may see an old node first, and unupdated clients can retain their private caches until they refresh or upgrade.
 - **Go `mime.TypeByExtension` varies by machine**: it reads `/etc/mime.types` and other system files; docx / xlsx / ipynb / heic may be known on one machine and empty on another, making MIME-selected viewers differ for the same file. Keep a fixed preview-type table in node (`node/filemime.go`); outside it, consult the system, then sniff initial bytes.
 - **An extension can name two formats** (#7974): `.ts` is TypeScript and MPEG transport stream, `.mts` TypeScript and AVCHD video. The system tables pick one (a Mac's `/etc/apache2/mime.types` says `video/mp2t`, Linux shared-mime-info lists `text/vnd.qt.linguist` first), so a fixed table entry would be wrong half the time too: such names are typed by their first bytes (`proto.ScriptOrStream`: sync byte `0x47` every 188 bytes, binary; else text). Older nodes keep answering by the name until their computer updates, so the hub's `file.read` relay re-checks a streamed `video/mp2t` through `file.chunk`; a type fix that lives only in the node reaches nobody whose files are on another computer.
 - **`qlmanage -t` hangs on locked Macs** (still running after 30 seconds measured), without errors. System thumbnail tools need timeouts, cooldown after a timeout, and one concurrent execution: a file list may request dozens, otherwise node fills with stuck processes waiting on every thumbnail.
@@ -2575,6 +2600,12 @@ install journal lock and persist either the rollback claim or `may_commit` befor
 can resume the winning transition by attempt ID. Record the local recovery instructions in the same atomic write
 as the rollback fence. Inspection can then report the last durable phase without touching the journal.
 
+## Preserve the confirmation record across resolution (#21947)
+
+A controlled Hub restart can come between the database commit and the built-in Manager's ready handshake.
+Keep the matching candidate's pending record while it waits. Claim it by renaming it to the adoption receipt
+before resolving the attempt, so a restart during finalization can still publish the packages and record history.
+
 ## Notification choices must bind to complete, current options (#5113)
 
 - Display text is not answer data: an alert may clip labels that a runtime would silently accept as a custom answer. Carry complete labels separately, submit indexes with a revision, and map them to the current card's labels before forwarding through resolve. Hash an unambiguous encoding such as JSON; NUL-separated labels collide structurally when a label contains NUL.
@@ -2842,6 +2873,7 @@ A regular Git HEAD can block in open despite stat succeeding. Keep project label
 
 ## Hot paths: a merged list decoded to stamp one field, a whole inbox localized again on every GET (2026-11-10, #2807)
 
+- Capture Inbox association inputs only for rows that carry a source path or a task pointer. Read saved associations for the page by ID, add only rows with a projection, then hash the completed response for the delta. A full projection array for an unchanged page exceeded the allocation budget even when every projection was empty (`TestInboxListUnchangedAllocations`, #22810).
 - Go 1.27's `encoding/json` is built on json/v2 (`GOEXPERIMENT=jsonv2` is on by default), and its rules for raw bytes are not the classic ones: an `Encoder` with `SetEscapeHTML(false)` still escapes U+2028 and U+2029 inside a `json.RawMessage`, which the v1 encoder copied as they were. A hand-written JSON fast path therefore copies only what `encoding/json` itself would write unchanged (compact, no `<`, `>`, `&`, U+2028 or U+2029 in a string) and hands everything else to `encoding/json`, never escaping by hand. Pin it with a differential test against a copy of the old code over every edge (`TestWriteMergedMatchesDecoding`) and a short fuzz target (`FuzzWriteMerged`).
 - `writeMerged` decoded every manager's answer into a map, decoded each item into a map only to look for `manager`, and encoded everything again: 13 ms and 7 MB for 400 inbox items on every refetch. One `json.Valid`, then a structural scan that cuts out the top-level members and the items, writes the same bytes in 3 ms and 0.5 MB (`merged_scan.go`). Anything the scan cannot read the way decoding does goes to the old decoding, kept as `writeDecoded`: a top-level key that is escaped, non-ASCII or repeated (how a map keeps and sorts such keys is decoding's to say), a list that is neither an array nor null. Do the same for any other reader the scan replaces: `mergeList` takes the todos' ids from the scan only where a key cannot fold to `todos` or `id` (`encoding/json` matches struct fields regardless of case) and the id is plain ASCII, and decodes otherwise (`TestTodoOwnersMatchDecoding`).
 - `i18n.InboxJSON` decoded and marshaled the whole inbox list on every GET to change a few labels (17-22 ms, 4-7 MB for 400 items). What it does to a value depends on that value alone, so the hub localizes each item on its own and keeps the result by a 128-bit hash of the item's bytes, per list route, manager and language, for the items of the latest answer only (`inbox_forms.go`). Byte identity with the whole-body pass needs one more step: when anything in an answer changes, the whole answer is marshaled again, so every unchanged item and the top level are then written as `InboxReencoded` (decode with `UseNumber`, marshal) gives them. An answer whose top level is itself an item is localized whole, since `InboxJSON` then visits none of its list. Equal bytes do not show the per-item path ran, so the relay test also counts the slots kept (`TestInboxListsLocalizedAsWhole`).
@@ -2867,6 +2899,22 @@ An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`,
 - Equal bytes in a test do not show the memo is right in every state the package reaches. The package's tests list every kept item against a fresh encoding (`inboxMemoVerify` in `TestMain`), so any test that changes an item and lists the inbox again catches a missed invalidation; it found the early return above on its first run. Count the items encoded too (`TestInboxListEncodesOnlyChangedItems`), and remove each invalidation once to check a test fails.
 - A writer that knows the answer's size grows the bus recorder once (`recorder.Grow`) instead of letting the buffer double as the pieces come: at 400 items the GET allocates 594 KB for a 542 KB answer.
 - `BusHub.request` built `fleetHandler(d.Handler(s))`, two ServeMuxes with twenty routes, for every relayed request: 0.13 ms and 43 KB each. Route registration that only stores closures can be done once per service (`BusHub.httpHandler`); rebuild when the service changes and test that the new service is the one answering.
+
+## Hot paths: parsing the same Inbox task refs on every pass (2026-12-09, #26352)
+
+- A 60-second profile of an idle manager attributed about 670 ms of CPU (23%) to `linkInboxTaskURLs`. Parsing closing
+  claims took about 320 ms, and matching item refs took about 180 ms. String concatenation and copying accounted for
+  about 250 ms in that profile. On the devbox, `BenchmarkInboxTaskLinkPass` used 2,000 items and 200 tasks (`-count=5`).
+  The uncached pass took about 555 ms/op, 13.0 MB/op, and 23,636 allocs/op. The warm-cache pass took about
+  0.45 ms/op, 99 KB/op, and 667 allocs/op.
+- Keep parsed refs by item ID. Compare the original title, preview, context, URL, source, thread, and tags by value
+  before joining text. Parse from the saved inputs and keep an owned tag copy, since connector updates can edit tags
+  in place. On a hit, retain the current equal strings so the next comparison can share their backing bytes. Prune
+  deleted IDs on the next pass.
+- Build the task and closes indexes from current state. A PR's cached claims contribute only while the current
+  visibility check admits it. Manual rechecks also validate closing claims against the current items. The warm
+  lookup allocation test exercises both parsed results, and the pass benchmark builds the task index before timing
+  closes and matching.
 
 ## Embedded code: stored raw, copied per package, read whole on first use (2026-11-10, #3455)
 
@@ -3116,12 +3164,12 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
 
 ## A seal anywhere in the server is counted by the key rotation guard (2026-11-15, #7984)
 
-`internal/assistant`'s `TestPlacesThatSealAreKnown` (`keyrotate_guard_test.go`) counts every `.Seal(`, `sealKey(`,
+`internal/archguard`'s `TestPlacesThatSealAreKnown` (`seal_locations_test.go`) counts every `.Seal(`, `sealKey(` (or `SealKey(`),
 `.encrypt(`, `SealWith(` and `secretkey.New` per file under `internal/` and `cmd/`, so nothing new seals with the
 manager's `secret.key` without the key rotation re-sealing it. It counts AEADs with keys of their own too, in packages
 that have nothing to do with the assistant: #7954 sealed the live screen's UDP packets in `internal/modules/screen-share/screenlink`, its
 tests and its importers passed, and the hub deploy failed on this guard. When code under `internal/` or `cmd/` seals,
-run `go test -run TestPlacesThatSealAreKnown ./internal/assistant` (no database needed) and record the file there:
+run `go test -run TestPlacesThatSealAreKnown ./internal/archguard` (no database needed) and record the file there:
 with `secret.key`, after putting where it keeps the sealed value into `db.sealedTables` or `db.sealedSettings`; with
 any other key, under "other keys" with where the key comes from. Never loosen the guard.
 
@@ -3507,3 +3555,104 @@ journal's verdict before restoring any bytes, even if the new program failed bef
 message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
 material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
 rollback path.
+
+## Deployment wake receipts and notification cooldowns (#22488)
+
+A phone notification cooldown can hide a task wake before the manager sees it. Report structured deployment failures
+before that early return, using the same local node socket with `--deployment-only` during the phone cooldown.
+Admit the task-scoped fingerprint and wake relay in one durable write; include the new map in relay CAS merging.
+A `queued` receipt proves admission, not execution: serving acceptance must also observe the supervisor's message and
+turn. A phone `sent` receipt from an older node cannot stand in for a missing deployment-wake receipt.
+
+## Relay head identity across CAS snapshots (#22713)
+
+A successful revision-CAS save JSON-clones relay state, including quoted requests and chat payloads. Compare relay
+values rather than nested pointer addresses, and compare timestamps as instants. Attempt progress is ignored only
+when deciding whether a delivered content generation still owns the head; attempt writes require the full value.
+Keep replacement-head retries delayed and distinguish transcript confirmation from a saved queue retirement. Test
+with a revision-CAS store: a PutSetting-only fake does not exercise the successful-save clone. On retirement write
+failure, reload before selecting again because a lost commit reply may already have removed the durable head.
+
+## A hot exit's handover never returns from its spawn stage (#22770)
+
+On Unix the next node replaces the old one by exec, so `handover.Coordinator.Run` called at the exit never gets past
+`Spawn`. Run it beside the exit and let the exit go on once `Spawn` is entered (`runnerHooks`); the stage's limit only
+matters for a process that went on, which then takes its sessions back from the same snapshot. Two more traps in the
+same path: build a session's adapter state after letting go of it at its exact cursor, never before (the answer being
+generated moves on meanwhile, and the next node would resume from a cursor the state does not match); and forget a
+conversation's input watermark before the runner's cleanup frees the conversation: forgotten after a new runner for it
+started, the numbering restarts under that runner, which drops every input up to its own watermark as already written.
+
+## A cancelled context does not end a read on stdin (#23087)
+
+`main` cancels a context on SIGTERM, and `personad node --stdio` handed it to `rpc.Peer.Serve`, whose loop ends only
+when its read does. Stdin from sshd is a blocking descriptor: Go's `Close` does not interrupt a read on it and it takes
+no read deadline. So a node sent SIGTERM stopped its background loops and its conversations, went on answering the hub,
+and never ran `Serve`'s cleanup; only a kill ended it, and a kill skips that cleanup. Where a descriptor cannot be
+interrupted, read it in a goroutine of its own and hand the bytes on through a reader that also fails when the context
+ends (`readUntilDone`, `server/internal/node/stdio_stop.go`): the read loop then sees the usual end of a connection, and
+the goroutine is left in its read until the process exits. Test it with a reader that has no `Close` and whose read
+does not return, cancelling once the node has answered a call, not after a sleep.
+
+## A node the hub started before the resident node never moved to it (#24268)
+
+`node --stdio` looked for the resident node once, when it started (`node.Relay`, waiting up to 8 s while the socket
+refused), and otherwise served the connection itself for as long as that connection lasted. On a Mac the resident
+node is a LaunchAgent, which runs only once someone signs in to the desktop: after a restart nobody signed in to for
+most of a day, the hub's ssh nodes served themselves, the resident node started at the sign-in, and the ssh node then
+serving never moved to it. Its connection had no `node_resume_v1`, `secret_env` or `browser_secret_fill_v1`, and the
+assistant read that as "no resident node", so every fill told the user to install Persona Link, which was installed
+and running. Killing the ssh node fixed it, which is what a node that starts after the hub connected needs to do by
+itself: a stdio node serving itself now keeps looking and, once a resident node listens and nothing would be cut,
+ends its connection as a planned restart (`node.restarting` and the restart barrier, so the hub holds calls rather
+than failing them); it announces `resident_pending_v1` while a resident node's socket file is there
+(`server/internal/node/attach_watch.go`). Two things to read before blaming a deploy for such an order: the hub's
+connect line says `resume=off` for a stdio node serving itself and `resume=on` for one relayed to a resident node, and
+on the Mac `last` shows the boot and the console sign-in (LaunchAgents start at the latter). Waiting in Redeploy for
+the resident node would not have helped: it can start hours later. And a Redeploy while it is not running replaces
+`personad` only, so the resident node comes up on its older build and `node_mismatch` returns after the move.
+That record of a success then kept automatic updates away from the machine: `updateOnConnect` skipped any record
+for the hub's build, a succeeded one too, so the machine waited for a person. A record says what an update did,
+not what the machine runs now; since #24544 a succeeded build the machine no longer answers on is sent once more.
+
+## A block checked after authentication must reach every failed credential (#25632)
+
+#25557 moved the source's failure block from before authentication into the auth middleware's failure branches, so a
+valid credential works from a blocked source. A pairing code already traded is still a valid credential for its
+two-minute grace, so it passes the middleware; trading it again fails only in `POST /api/v1/auth/tokens`, which counted
+the failure but never checked the block. A blocked source then got 401 forever, never 429, and ran a redemption
+transaction per attempt. Every failed credential now goes through one function (`authFailure`, `server/internal/hub/http.go`):
+the block once the credential has failed, then the source's count and the proxy's total. A code the lookup saw as
+traded fails without the transaction. When a limiter check moves, search for every caller of the limiter
+(`failures.fail(`), not only the middleware, and test a credential the middleware accepts but the handler refuses.
+
+## Resume multi-repository workspace cleanup from the Node receipt (2026-12-08, #25963)
+
+Scheduled cleanup and cross-machine dispatch both need a fresh identity and occupancy check. Dispatch needs a
+complete checkout. A cleanup retry can use the same operation after the Node records `Removed` for one member and
+a later removal fails. Check the remaining worktrees and send the original operation back to the Node. A test that
+calls Node cleanup directly misses the Manager gate that can prevent the retry from reaching the Node.
+
+## Searching a paged list, across managers that may not all search (2026-12-08, #25673)
+
+A client that filters the rows it has loaded misses everything on later pages: the Tasks list comes 50 a page, and a
+search over the loaded rows found almost nothing in Closed. The search went to the server (`GET /api/v1/tasks?q=`), and
+three choices kept it honest during rolling upgrades:
+
+- **A cursor names its search.** The page cursor carries a short digest of `q`, and a cursor read with other words is
+  `400 invalid_task_cursor`, so the pages of two searches never mix.
+- **A merged read refuses what it cannot answer whole.** An older manager ignores `q` and answers its whole list; merged
+  with a newer manager's filtered page, the client would show a page half searched. The hub checks every manager it would
+  ask and answers `409 task_search_unavailable` before asking any, and the clients fall back to searching the loaded rows
+  and say so. A roster read moments earlier does not rule this out: a manager can connect in between.
+- **Clients decide from the roster entries, not the hello.** An older hub forwards the default manager's hello features,
+  so its hello can name a capability its merge does not handle; its roster has no such field, so a client reading the
+  roster entries of the managers it reads stays on the safe side.
+
+## One rule on both sides of the module boundary: one fixture both tests read (2026-12-08, #25695)
+
+Personal To-dos needed the To-dos board's due buckets (overdue, due today, later) for its own list, but a module reaches
+the core only through `modapi` and cannot import `assistant/todo/duegroups`. The rule was written a second time in the
+module, and the board's table tests moved into `spec/fixtures/due-groups/cases.json`, which both packages' tests read
+(two time zones, the steps across a boundary, the machine's own zone, the empty answer's exact JSON). A change to either
+copy that the other does not make fails a test, which a note saying "keep these in step" would not do.

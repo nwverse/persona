@@ -131,6 +131,36 @@ data class ItemsResponse(
     val more: Boolean = false,
     /** Detached read-only branches from pure rewinds with no replacement message yet (#18238); empty on older hubs. */
     @SerialName("tail_branches") val tailBranches: List<TailBranch> = emptyList(),
+    /** True when the hub returned a degraded fallback page instead of an authoritative tail. */
+    val fallback: Boolean = false,
+    /** Stable persisted watermark when a live synthetic projection inflated [toSeq] past durable history. */
+    @SerialName("committed_to_seq") val committedToSeq: Int? = null,
+)
+
+/** Response of `GET /api/v1/inbox/{id}/senders` and `GET /api/v1/messaging/{source}/conversations/{id}/senders`. */
+@Serializable
+data class OutboundSendersResponse(
+    val options: List<SenderOption> = emptyList(),
+    @SerialName("default_sender") val defaultSender: String = "",
+)
+
+/** Structured mention entry for `POST /api/v1/messaging/{source}/conversations/{id}/outbound`. */
+@Serializable
+data class OutboundMention(
+    val ref: String,
+    val name: String,
+)
+
+/** Request body for `POST /api/v1/messaging/{source}/conversations/{id}/outbound`. */
+@Serializable
+data class MessagingOutboundRequest(
+    @SerialName("selected_sender") val selectedSender: String,
+    val text: String,
+    @SerialName("client_id") val clientId: String,
+    val account: String? = null,
+    @SerialName("reply_to") val replyTo: String? = null,
+    val thread: Boolean? = null,
+    val mentions: List<OutboundMention>? = null,
 )
 
 @KeepGeneratedSerializer
@@ -196,6 +226,7 @@ data class InboxItem(
     @WireTime @SerialName("done_at") val doneAt: String? = null,
     @SerialName("done_by") val doneBy: String? = null,
     val lark: InboxLark? = null, val mail: InboxMail? = null, val moment: InboxMoment? = null,
+    val connector: InboxConnector? = null,
     val agent: InboxAgent? = null,
     val context: String? = null,
     // Inbox phase 1 (InboxEvents.kt); the app reads them with inboxEventFields, which keeps the good entries of a chain.
@@ -209,6 +240,20 @@ data class InboxItem(
     val where: String? = null,
     val follow: InboxFollow? = null,
     val now: String? = null,
+    @SerialName("linked_tasks") val linkedTasks: List<InboxLinkedTask> = emptyList(),
+)
+
+@KeepGeneratedSerializer
+@Serializable(with = InboxConnectorSerializer::class)
+data class InboxConnector(
+    val thread: String = "",
+    val label: String? = null,
+    val url: String? = null,
+    @SerialName("thread_state") val threadState: String? = null,
+    @SerialName("open_url") val openUrl: String? = null,
+    @SerialName("reply_to") val replyTo: String? = null,
+    @SerialName("can_reply") val canReply: Boolean = false,
+    @SerialName("avatar_url") val avatarUrl: String? = null,
 )
 
 @KeepGeneratedSerializer
@@ -535,6 +580,7 @@ object FleetStatsSerializer : WireSerializer<FleetStats>(FleetStats.generatedSer
 object FleetLoadSerializer : WireSerializer<FleetLoad>(FleetLoad.generatedSerializer())
 object InboxResponseSerializer : WireSerializer<InboxResponse>(InboxResponse.generatedSerializer())
 object InboxItemSerializer : WireSerializer<InboxItem>(InboxItem.generatedSerializer())
+object InboxConnectorSerializer : WireSerializer<InboxConnector>(InboxConnector.generatedSerializer())
 object InboxMomentSerializer : WireSerializer<InboxMoment>(InboxMoment.generatedSerializer())
 object InboxLarkSerializer : WireSerializer<InboxLark>(InboxLark.generatedSerializer())
 object InboxMailSerializer : WireSerializer<InboxMail>(InboxMail.generatedSerializer())

@@ -16,6 +16,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { WorkingArcSpinner } from './StatusMotionMarks';
+import { Disclosure } from './Disclosure';
 
 function iconForToolRole(role: ToolIconRole): Resource {
   if (role === 'read') return Symbols.document;
@@ -292,6 +293,8 @@ export struct WorkStepTimeline {
 export struct TurnChangesCard {
   @Require @Param changes: TurnChangeSet;
   @Event onOpenFile: (path: string) => void = () => {};
+  @Event onReview?: (changes: TurnChangeSet) => void;
+  @Event onReviewFile?: (file: TurnChangedFile, changes: TurnChangeSet) => void;
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private expanded: boolean = false;
   private lastChangesSignature: string = '';
@@ -383,7 +386,8 @@ export struct TurnChangesCard {
             .backgroundColor(Colors.selection)
             .onClick(() => {
               Haptics.tap();
-              this.onOpenFile(this.changes.files[0].path);
+              if (this.onReview) this.onReview(this.changes);
+              else this.onOpenFile(this.changes.files[0].path);
             })
             .id('turn_changes.review')
         }
@@ -435,39 +439,29 @@ export struct TurnChangesCard {
           .backgroundColor(Color.Transparent)
           .onClick(() => {
             Haptics.tap();
-            this.onOpenFile(file.path);
+            if (this.onReviewFile) this.onReviewFile(file, this.changes);
+            else this.onOpenFile(file.path);
           })
           .id('turn_changes.file.' + file.shown)
         }, (file: TurnChangedFile) => file.path + ':' + String(file.additions) + ':' + String(file.deletions))
 
         if (this.changes.files.length > TURN_CHANGES_INITIAL_VISIBLE) {
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: Tokens.spaceSm }) {
-              Text(this.expanded
-                ? tr('bubble_show_less')
-                : tr('turn_changes_more').replace('{count}', String(this.changes.files.length - TURN_CHANGES_INITIAL_VISIBLE)))
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontFeature(Tokens.tabularNumerals)
-                .fontColor(Colors.link)
-              SymbolGlyph(Symbols.down)
-                .fontSize('11vp')
-                .fontColor([Colors.link])
-                .rotate({ angle: this.expanded ? 180 : 0 })
-                .animation(Motion.state(this.env.reduceMotion))
-            }.padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceS })
-          }
-          .width('100%')
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .onClick(() => {
-            Haptics.tap();
-            Motion.run(this.getUIContext(), Motion.state(this.env.reduceMotion), () => {
-              this.expanded = !this.expanded;
-            });
+          Disclosure({
+            open: this.expanded,
+            kind: 'all',
+            unit: 'files',
+            count: this.changes.files.length,
+            tint: Colors.link,
+            compact: false,
+            fullWidth: true,
+            horizontalPadding: Tokens.spaceM,
+            viewId: 'turn_changes.toggle',
+            onToggle: () => {
+              Motion.run(this.getUIContext(), Motion.state(this.env.reduceMotion), () => {
+                this.expanded = !this.expanded;
+              });
+            }
           })
-          .id('turn_changes.toggle')
         }
       }.width('100%').padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
     }

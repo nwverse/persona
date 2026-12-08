@@ -121,6 +121,15 @@ func (n *Node) send(ctx context.Context, id, text string, images []proto.Image, 
 
 // sendLocked sends to the agent with its input lock held.
 func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.Image, opts sendOpts) error {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
+	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		if isRoom {
+			return errRoomRecord
+		}
+		return errGuestAgent
+	}
 	if err := n.a2aSendReady(ctx, id); err != nil {
 		return err
 	}
@@ -206,6 +215,21 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return err
 			}
 		}
+		if kind == "codex" {
+			// On the default terminal route a modern Codex still runs its thread on the shared
+			// app-server daemon (codex_daemon.go). While a turn is active, queue the follow-up
+			// through thread/queue/add so session.send answers {queued:true} at once and the
+			// projected queue renders the row + Send now; typing it into the TUI would block the
+			// echo until turn end (#21867 real-UI acceptance). An idle session keeps the terminal
+			// path below, and a route whose pane lease is gone stays route_unavailable (#18551).
+			useQueue, derr := n.codexTerminalQueueDispatch(ctx, id, kind)
+			if derr != nil {
+				return derr
+			}
+			if useQueue {
+				return n.sendCodexQueuedAppServer(ctx, id, text, images)
+			}
+		}
 		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
 			return n.sendCodex(ctx, id, text, images)
@@ -281,8 +305,12 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			return n.stoppedRefusal(id)
 		}
 		r := n.resumeWith(id, opts)
+		fresh := n.freshFork(id)
 		s, err := n.start(ctx, r.cwd, r.launcher, "", id, r.workspaceID, r.mode, r.effort, r.tab, "", "", r.execution)
 		if err != nil {
+			if fresh {
+				return forkResumeFailed(ctx, id, err) // the branch's chat says why its first message did not go (#22976)
+			}
 			return err
 		}
 		n.forkStarted(id)
@@ -346,10 +374,16 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		wasWorking = current.AgentStatus == proto.StatusWorking
 	}
 	typedAt := time.Now()
-	err = n.prompt(ctx, pane, text)
-	if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
-		// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
-		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || codexPasted(draft, text) })
+	if kind == "codex" && codexWaitsForPaste() && host.ParsePane(pane).Kind != host.Botmux {
+		// On Windows the paste reaches Codex as key presses and a timed Enter can land among them: Enter only once the
+		// box shows the whole message (codex_windows_send.go, #19710).
+		err = n.codexPasteSubmit(ctx, pane, text)
+	} else {
+		err = n.prompt(ctx, pane, text)
+		if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
+			// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
+			err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || codexPasted(draft, text) })
+		}
 	}
 	if errors.Is(err, errTerminalFinished) {
 		n.refreshFinishedHerdrPane(pane)

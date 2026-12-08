@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,6 +94,9 @@ type Engine struct {
 	HandleKey []byte
 	// TopicsOn says whether the knowledge points curation runs (topics.go; assistant.kb_topics). nil: it does.
 	TopicsOn func() bool
+	// ProjectsExistingOnly enables top-down project governance: when true, automatic chat compression only classifies
+	// into existing projects and never auto-creates new standalone top-level projects.
+	ProjectsExistingOnly func() bool
 	// TranscriptionReady says whether the manager can transcribe on the hub now (meeting_transcription_ready): asked
 	// only when the first upload naming a mode names hub, so it must answer at once (a cached value). nil: never
 	// ready, and such an upload is device mode with TranscriptionUnavailable.
@@ -109,6 +114,10 @@ type Engine struct {
 	// TextDays: older messages are not written at all (365). Prune deletes such days, and anything that wrote them
 	// again (a chat's first page, a mailbox's first read, imported history) would bring them back after every prune.
 	TextDays int
+	// TrashDays: soft-deleted project batches in .trash/ older than this are permanently removed during Prune (30).
+	TrashDays int
+	// SelectDays: inactive mine-rule staging files in select/ older than this are removed during Prune (14).
+	SelectDays int
 	// Selection is the selection document (selection.go) that decides what daily ingestion, the history import and
 	// pruning keep, read each time it is needed (nil result: Defaults; KeepEverything when the document cannot be
 	// read now, under which nothing is pruned). A nil func means no selection at all: everything is kept for
@@ -120,6 +129,9 @@ type Engine struct {
 	failed atomic.Int32
 
 	find findCache // what Find read last time, kept while the files are unchanged (find_cache.go)
+
+	extraDirProbeMu sync.Mutex
+	extraDirProbes  map[string]*extraDirProbe // probes still reading, keyed by directory path
 
 	// Retries are the steps' backoffs, shared by the engines a caller builds over the same store one after another (the
 	// hub's settings changed), so they carry over (#4247); nil: the engine's own.
@@ -247,9 +259,14 @@ func (e *Engine) Prune(now time.Time) (removed int) {
 		if sel.Stopgap() {
 			return 0
 		}
-		return e.Store.PruneSelected(now, sel, e.Retention()) + e.pruneDocs(now, sel)
+		removed = e.Store.PruneSelected(now, sel, e.Retention()) + e.pruneDocs(now, sel)
+	} else {
+		removed = e.Store.PruneBySource(now, or(e.TextDays, 365), e.AttachmentDaysFor)
 	}
-	return e.Store.PruneBySource(now, or(e.TextDays, 365), e.AttachmentDaysFor)
+	removed += e.Store.PruneTrash(now, e.TrashDays)
+	removed += e.Store.PruneSelect(now, e.SelectDays)
+	e.Store.syncIndexIfRelevant()
+	return removed
 }
 
 // ChatID is the knowledge-base id of a source chat.
@@ -473,21 +490,30 @@ func (e *Engine) buildLine(ctx context.Context, download DownloadFunc, c *Chat, 
 // attachmentPlaceholder stands for an attachment that is not saved (too old, not downloaded, or failed).
 const attachmentPlaceholder = "[附件]" // i18n-ignore: archive data
 
-// attach saves a message's i-th media under attachments/<day>/messages/ and returns the link the line gets, or the
+// attach saves a message's i-th media into the content-addressed pool (attachments/by-hash/<sha256[:2]>/<sha256><ext>),
+// deduplicating identical payloads across chats and days, and returns the markdown link the line gets or the
 // placeholder when it is not saved.
 func (e *Engine) attach(ctx context.Context, download DownloadFunc, c *Chat, m SourceMessage, i int, media, day string, recent bool) string {
 	if !recent || download == nil {
 		return attachmentPlaceholder
 	}
-	name := attachmentName(m.ID, i, media, m.Type)
-	dst := e.Store.path(KindChat, c.ID, "attachments", day, "messages", name)
-	if err := download(ctx, media, dst); err != nil {
+	tmp, err := e.Store.attachmentTempFile()
+	if err != nil {
+		e.failed.Add(1)
+		return attachmentPlaceholder
+	}
+	defer os.Remove(tmp)
+	if err := download(ctx, media, tmp); err != nil {
 		if !errors.Is(err, ErrDownloadAborted) { // an aborted write keeps nothing of the line anyway
 			e.failed.Add(1)
 		}
 		return attachmentPlaceholder
 	}
-	rel, _ := filepath.Rel(e.Store.path(KindChat, c.ID), dst)
+	rel, err := e.Store.storeAttachmentFromTemp(tmp, media, m.Type)
+	if err != nil {
+		e.failed.Add(1)
+		return attachmentPlaceholder
+	}
 	return fmt.Sprintf("%s(%s)", attachmentPlaceholder, rel)
 }
 

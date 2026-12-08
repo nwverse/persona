@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import type { LauncherModels } from "./launcher-models";
-import { currentModelRow, defaultRunsName, forgetModel, modelLabel, modelList, pillView, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, forgetModel, mainDefault, modelLabel, modelList, pillView, readAssistantLaunchers, readMainDefault, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
 import { pickPlan, sessionPanel, speedStep } from "./session-panel";
 import type { Launcher, Session } from "./types";
 
@@ -48,12 +48,12 @@ describe("the providers of an Agent's chat", () => {
     const { providers } = sessionPanel(session(), launchers, lists({ gateway: { list: claudeList } }));
     const own = providers.find((p) => p.id === "gateway")!;
     expect(own.models).toEqual([
-      // Claude Code's own default entry reads as New Agent's Default row: what it follows, and the model it runs
-      { id: "default", name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5", runs: "Opus 5.5", providerDefault: true, resolved: "claude-opus-5-5", efforts: ALL, defaultEffort: "high" },
+      // Claude Code's own default entry in plain words: Default model, and the model it runs now (#26534)
+      { id: "default", name: t("ui-modelpanel.default_row"), description: t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" }), runs: "Opus 5.5", providerDefault: true, resolved: "claude-opus-5-5", efforts: ALL, defaultEffort: "high" },
       { id: "opus", name: "Opus 5.5", resolved: "claude-opus-5-5", efforts: ALL, defaultEffort: "high", description: "Most capable", context: 200000, price: { input: 4, output: 20, cache_read: 0.2 } },
       { id: "haiku", name: "Haiku 5.5", resolved: "claude-haiku-5-5", efforts: ["low", "high"] },
       // a typed ID's efforts aren't known: Claude Code takes any
-      { id: "vendor/model-x", name: "vendor/model-x", efforts: ALL, custom: true },
+      { id: "vendor/model-x", name: "Model X", efforts: ALL, custom: true },
     ]);
   });
 
@@ -66,8 +66,9 @@ describe("the providers of an Agent's chat", () => {
     const { providers } = sessionPanel(session(), launchers, lists({ gateway: { list: fixedList } }));
     const own = providers.find((p) => p.id === "gateway")!;
     expect(own.models!.map((m) => [m.id, m.name, m.description, m.providerDefault])).toEqual([
-      ["default", t("lib-new-agent-panel.follow_launcher"), "Fable", true],
-      ["claude-fable-5-2[1m]", "Fable", undefined, undefined],
+      ["default", t("ui-modelpanel.default_row"), t("ui-modelpanel.default_row_runs", { model: "Fable" }), true],
+      // the context window its id carries is the row's line (its name no longer says it)
+      ["claude-fable-5-2[1m]", "Fable", t("ui-modelpanel.context", { value: "1M" }), undefined],
     ]);
     // the launcher's summary names the same model
     expect(own.defaultModel).toBe("Fable");
@@ -79,7 +80,7 @@ describe("the providers of an Agent's chat", () => {
       ...claudeList.models.slice(1),
     ] };
     const own = sessionPanel(session(), launchers, lists({ gateway: { list: described } })).providers.find((p) => p.id === "gateway")!;
-    expect(own.models![0]).toMatchObject({ id: "default", description: "Opus 5.5 · Most capable for complex work", runs: "Opus 5.5" });
+    expect(own.models![0]).toMatchObject({ id: "default", description: `${t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" })} · Most capable for complex work`, runs: "Opus 5.5" });
     expect(own.defaultModel).toBe("Opus 5.5");
   });
 
@@ -101,9 +102,9 @@ describe("the providers of an Agent's chat", () => {
     expect(sonnet.models!.at(-1)).toEqual({ id: "claude-sonnet-4-9", name: "Sonnet 4.9", efforts: ALL, context: 200000 });
     // an older hub has no list: the model still has its row
     expect(own(session(), { list: null }).models).toEqual([{ id: "claude-opus-5-5", name: "Opus 5.5", efforts: ALL, context: 200000 }]);
-    // no reply yet: the default entry is what runs
-    expect(sessionPanel(session({ model: undefined }), [], lists({ gateway: { list: claudeList } })).state.current?.model).toBe("default");
-    expect(sessionPanel(session({ model: undefined }), [], lists({})).state.current).toBeNull();
+    // no reply and no requested model yet: no row is claimed to be the running one, even when the catalog has a default
+    expect(sessionPanel(session({ model: undefined, requested_model: undefined }), [], lists({ gateway: { list: claudeList } })).state.current).toBeNull();
+    expect(sessionPanel(session({ model: undefined, requested_model: undefined }), [], lists({})).state.current).toBeNull();
   });
 
   it("says why when the launcher fixes its model, and takes no typed ID then", () => {
@@ -157,10 +158,13 @@ describe("what a pick sends", () => {
     expect(pickPlan(session(), { provider: "gateway", model: "haiku", effort: "low" }, () => claudeList)).toEqual([{ model: "haiku" }, { effort: "low" }]);
     expect(pickPlan(session(), { provider: "gateway", model: "opus", effort: "max" }, () => claudeList)).toEqual([{ effort: "max" }]);
     expect(pickPlan(session(), { provider: "gateway", model: "opus", effort: "high" }, () => claudeList)).toEqual([]);
-    // the default entry goes by its id, as the popover sent it; while nothing is reported it is what runs
+    // the default entry goes by its id, as the popover sent it; without a reported or requested model it is a change
     expect(pickPlan(session(), { provider: "gateway", model: "default" }, () => claudeList)).toEqual([]);
     expect(pickPlan(session({ model: "claude-haiku-5-5" }), { provider: "gateway", model: "default" }, () => claudeList)).toEqual([{ model: "default" }]);
-    expect(pickPlan(session({ model: undefined }), { provider: "gateway", model: "default" }, () => claudeList)).toEqual([]);
+    expect(pickPlan(session({ model: undefined, requested_model: undefined }), { provider: "gateway", model: "default" }, () => claudeList)).toEqual([{ model: "default" }]);
+    // the requested start model avoids sending the same pick again before the transcript confirms it
+    expect(pickPlan(session({ model: undefined, requested_model: "claude-opus-5-5" }), { provider: "gateway", model: "opus" }, () => claudeList)).toEqual([]);
+    expect(pickPlan(session({ model: undefined, requested_model: "relay/ark/kuka-t[1m]" }), { provider: "gateway", model: "relay/ark/kuka-t[1m]" }, () => claudeList)).toEqual([]);
   });
 
   it("a model ID typed by hand goes as it is (#1644); one the hub would refuse doesn't go", () => {
@@ -208,6 +212,11 @@ describe("what a pick sends", () => {
       efforts: ["low", "medium", "high"],
     });
     expect(sessionModelHost(agyTerm)).toBeUndefined();
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "agy" }))).toBe("agy");
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "agy-work" }))).toBe("agy");
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "agy-remote" }))).toBe("agy");
+    expect(sessionModelHost(session({ agent: "agy", source_kind: "runtime", source_instance_id: "orca", host: "orca" }))).toBeUndefined();
+    expect(sessionModelHost(session({ agent: "antigravity-desktop", source_kind: "runtime", source_instance_id: "antigravity-desktop" }))).toBeUndefined();
     expect(sessionSwitches(agyTerm)).toEqual({ model: true, effort: true });
     expect(pickPlan(agyTerm, { provider: "agy", model: "future-high" }, () => list)).toEqual([{ model: "future-high" }]);
     expect(pickPlan(agyTerm, { provider: "agy", model: "future-high", effort: "low" }, () => list)).toEqual([{ model: "future-high" }, { effort: "low" }]);
@@ -255,15 +264,46 @@ describe("what the pill says", () => {
     expect(currentModelRow(list.models, "gemini-4-neon-low")?.id).toBe("gemini-4-neon");
   });
 
-  it("loading or failed only while there is no list; no model before one is known, the model the default entry runs once read", () => {
-    expect(pillView(session({ model: undefined }), { loading: true })).toMatchObject({ loading: true, failed: false });
-    expect(pillView(session({ model: undefined }), { loading: true }).model).toBeUndefined();
+  it("does not impersonate the catalog default before any model is known; requested and launch-advertised models still show", () => {
+    const unreported = { model: undefined, requested_model: undefined };
+    expect(pillView(session(unreported), { loading: true })).toMatchObject({ loading: true, failed: false });
+    expect(pillView(session(unreported), { loading: true }).model).toBeUndefined();
     expect(pillView(session(), { list: claudeList, loading: true }).loading).toBe(false);
-    expect(pillView(session(), { error: "x" })).toMatchObject({ failed: true, model: "Opus 5.5" });
-    // never Claude Code's "Default (recommended)": the list's name for the model it runs
-    expect(pillView(session({ model: undefined }), { list: claudeList })).toMatchObject({ model: "Opus 5.5", effort: "high" });
-    // nothing says what the entry runs: its own name still
-    expect(pillView(session({ model: undefined }), { list: { agent: "claude", models: [{ id: "default", name: "Default (recommended)", default: true }] } }).model).toBe("Default (recommended)");
+    expect(pillView(session(unreported), { error: "x" })).toMatchObject({ failed: true });
+    expect(pillView(session(unreported), { error: "x" }).model).toBeUndefined();
+    // no transcript model, no requested model: no catalog default claim
+    expect(pillView(session(unreported), { list: claudeList }).model).toBeUndefined();
+    expect(pillView(session(unreported), { list: claudeList }).effort).toBe("high");
+    expect(pillView(session(unreported), { list: { agent: "claude", models: [{ id: "default", name: "Default (recommended)", default: true }] } }).model).toBeUndefined();
+
+    const requested = session({ ...unreported, requested_model: "relay/ark/kuka-t[1m]" });
+    expect(pillView(requested, { list: claudeList }, "stale-local-model")).toMatchObject({ model: "Kuka T" });
+    expect(pillView(requested, {}).model).toBe("Kuka T");
+    expect(pillView(session({ model: "relay/ark/kuka-t", requested_model: "relay/ark/kuka-t[1m]" }), {})).toMatchObject({ model: "Kuka T" });
+
+    // An absent field is an older node / not observed yet, so this browser's optimistic launch value may fill in.
+    expect(pillView(session(unreported), { list: claudeList }, "relay/ark/kuka-t[1m]").model).toBe("Kuka T");
+    // An explicit empty string means launcher default and is authoritative over a stale local launch value.
+    const defaultRequested = session({ ...unreported, requested_model: "" });
+    expect(pillView(defaultRequested, { list: claudeList }, "stale-model")).toMatchObject({ model: "Opus 5.5", effort: "high" });
+    expect(pillView(defaultRequested, {}).model).toBeUndefined();
+    expect(pillView(defaultRequested, { list: { agent: "claude", models: [{ id: "default", name: "Default (recommended)", default: true }] } }).model).toBe("Default (recommended)");
+    // A reported model wins over both the request and the local launch value.
+    expect(pillView(session({ model: "claude-haiku-5-5", requested_model: "relay/ark/kuka-t[1m]" }), { list: claudeList }, "stale-model").model).toBe("Haiku 5.5");
+  });
+
+  it("shows the requested model as the panel's current row without treating it as transcript-confirmed", () => {
+    const requested = session({ model: undefined, requested_model: "relay/ark/kuka-t[1m]" });
+    const panel = sessionPanel(requested, [], lists({ gateway: { list: claudeList } }));
+    expect(panel.state.current).toMatchObject({ provider: "gateway", model: "relay/ark/kuka-t[1m]" });
+    expect(panel.providers[0].models!.at(-1)).toMatchObject({ id: "relay/ark/kuka-t[1m]", name: "Kuka T" });
+    expect(pickPlan(requested, { provider: "gateway", model: "relay/ark/kuka-t[1m]", effort: "high" }, () => claudeList)).toEqual([]);
+
+    const absent = session({ model: undefined, requested_model: undefined });
+    expect(sessionPanel(absent, [], lists({ gateway: { list: claudeList } }), { displayModel: "relay/ark/kuka-t[1m]" }).state.current?.model).toBe("relay/ark/kuka-t[1m]");
+    const explicitDefault = session({ model: undefined, requested_model: "" });
+    expect(sessionPanel(explicitDefault, [], lists({ gateway: { list: claudeList } }), { displayModel: "stale-model" }).state.current?.model).toBe("default");
+    expect(sessionPanel(explicitDefault, [], lists({}), { displayModel: "stale-model" }).state.current).toBeNull();
   });
 
   it("names what a start with no model runs: the list's name for the default entry's model, else a short form of its id", () => {
@@ -282,7 +322,7 @@ describe("what the pill says", () => {
     // a launcher that fixes its own --model, or whose list marks no default: the launcher's model
     expect(defaultRunsName({ ...claudeList, locked: "--model" }, "claude-haiku-5-5")).toBe("Haiku 5.5");
     expect(defaultRunsName({ ...claudeList, locked: "--model" })).toBe("");
-    expect(defaultRunsName({ agent: "claude", models: [{ id: "opus", name: "Opus 5.5" }] }, "glm-5.3")).toBe("glm-5.3");
+    expect(defaultRunsName({ agent: "claude", models: [{ id: "opus", name: "Opus 5.5" }] }, "glm-5.3")).toBe("GLM 5.3");
     // Model settings name a model on it: that one, by the list's name, even where the entry resolves to it too; a launcher
     // that fixes its own --model still runs that
     expect(defaultRunsName(claudeList, undefined, "haiku")).toBe("Haiku 5.5");
@@ -290,27 +330,27 @@ describe("what the pill says", () => {
     expect(defaultRunsName({ ...claudeList, locked: "--model" }, "claude-haiku-5-5", "opus")).toBe("Haiku 5.5");
   });
 
-  it("names ids briefly where no list does, keeping gateway routing prefixes intact", () => {
+  it("names ids by their names for people where no list does: no gateway route, no context-window marker (#26534)", () => {
     expect(modelLabel("claude-opus-5-5")).toBe("Opus 5.5");
-    expect(modelLabel("anthropic/claude-opus-5-5")).toBe("anthropic/claude-opus-5-5");
-    expect(modelLabel("claude-opus-5-5[1m]")).toBe("Opus 5.5 1M");
-    expect(modelLabel("claude-fable-5-2[1m]")).toBe("Fable 5.2 1M");
-    expect(modelLabel("claude-sonnet-5-5[1m]")).toBe("Sonnet 5.5 1M");
+    expect(modelLabel("anthropic/claude-opus-5-5")).toBe("Opus 5.5");
+    expect(modelLabel("claude-opus-5-5[1m]")).toBe("Opus 5.5");
+    expect(modelLabel("claude-fable-5-2[1m]")).toBe("Fable 5.2");
+    expect(modelLabel("claude-sonnet-5-5[1m]")).toBe("Sonnet 5.5");
     expect(modelLabel("claude-opus-5-5-20260101")).toBe("Opus 5.5");
     expect(modelLabel("claude-haiku-5-5")).toBe("Haiku 5.5");
     expect(modelLabel("gpt-5.5-codex")).toBe("GPT-5.5 Codex");
-    expect(modelLabel("vendor/model-x")).toBe("vendor/model-x");
-    expect(modelLabel("route-a/gemini-4-carbon")).toBe("route-a/gemini-4-carbon");
-    expect(modelLabel("acme/gpt-5-pro")).toBe("acme/gpt-5-pro");
+    expect(modelLabel("vendor/model-x")).toBe("Model X");
+    expect(modelLabel("route-a/gemini-4-carbon")).toBe("Gemini 4 Carbon");
+    expect(modelLabel("acme/gpt-5-pro")).toBe("GPT-5 Pro");
     expect(currentModelRow(claudeList.models, "CLAUDE-HAIKU-5-5")?.id).toBe("haiku");
     expect(currentModelRow(claudeList.models, "nothing")).toBeUndefined();
   });
 
-  it("keeps a gateway's echoed route on the pill while still matching the declared row in the panel", () => {
+  it("names a gateway's echoed route by its model on the pill (the route is in the reply's details) while still matching the declared row in the panel", () => {
     const carbonList: LauncherModels = { agent: "claude", models: [{ id: "gemini-4-carbon", name: "Gemini 4 Carbon" }] };
     const routed = session({ model: "route-a/gemini-4-carbon" });
-    expect(pillView(routed, { loading: true }).model).toBe("route-a/gemini-4-carbon");
-    expect(pillView(routed, { list: carbonList }).model).toBe("route-a/gemini-4-carbon");
+    expect(pillView(routed, { loading: true }).model).toBe("Gemini 4 Carbon");
+    expect(pillView(routed, { list: carbonList }).model).toBe("Gemini 4 Carbon");
     const { state } = sessionPanel(routed, launchers, lists({ gateway: { list: carbonList } }));
     expect(state.current).toEqual({ provider: "gateway", model: "gemini-4-carbon", effort: "high" });
     expect(pickPlan(routed, { provider: "gateway", model: "gemini-4-carbon", effort: "high" }, () => carbonList)).toEqual([]);
@@ -333,7 +373,8 @@ describe("what the pill says", () => {
 
 // ── the lists kept for the page's life ──
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+// One macrotask, not a fixed number of microtasks: api() resolves through a few promise steps of its own (#23003).
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe("reading the lists", () => {
   let waiting: { url: string; answer: (r: Response) => void }[];
@@ -353,6 +394,82 @@ describe("reading the lists", () => {
     waiting.splice(at, 1)[0].answer(r);
     await flush();
   };
+
+  describe("reading the main chat's default", () => {
+    const assistantRequest = /\/launchers\?purpose=assistant$/;
+    const mainRequest = "/launchers?purpose=assistant.main";
+    const purposes = () => calls.map(({ url }) => new URL(url, location.href).searchParams.get("purpose"));
+    const main = { provider: "claude", model: "opus" };
+
+    it("shares the assistant launcher request when it includes the main default", async () => {
+      const mid = "m-main-merged";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await flush();
+      expect(purposes()).toEqual(["assistant"]);
+      await answer(assistantRequest, json({ launchers, main_default: main }));
+      await Promise.all(reads);
+      expect(purposes()).toEqual(["assistant"]);
+      expect(mainDefault(mid)).toEqual(main);
+    });
+
+    it("reads the main purpose after an older manager omits the field", async () => {
+      const mid = "m-main-legacy";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await flush();
+      expect(purposes()).toEqual(["assistant"]);
+      await answer(assistantRequest, json({ launchers }));
+      expect(purposes()).toEqual(["assistant", "assistant.main"]);
+      await answer(mainRequest, json({ default: main }));
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toEqual(main);
+    });
+
+    it("treats an explicit null main default as a complete answer", async () => {
+      const mid = "m-main-null";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await answer(assistantRequest, json({ launchers, default: main, main_default: null }));
+      expect(purposes()).toEqual(["assistant"]);
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toBeUndefined();
+    });
+
+    it("refreshes the main default with one launcher request when the panel asks for it first", async () => {
+      const mid = "m-main-refresh";
+      const initial = readAssistantLaunchers(mid);
+      await answer(assistantRequest, json({ launchers, main_default: main }));
+      await initial;
+      expect(mainDefault(mid)).toEqual(main);
+
+      const reads = [readMainDefault(mid, { again: true }), readAssistantLaunchers(mid, { again: true })];
+      const updated = { ...main, model: "sonnet" };
+      await answer(assistantRequest, json({ launchers, main_default: updated }));
+      expect(purposes()).toEqual(["assistant", "assistant"]);
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toEqual(updated);
+    });
+
+    it("falls back to the main purpose after a failed launcher read", async () => {
+      const mid = "m-main-failed";
+      const reads = [readAssistantLaunchers(mid), readMainDefault(mid)];
+      await flush();
+      expect(purposes()).toEqual(["assistant"]);
+      await answer(assistantRequest, json({ error: "offline" }, 500));
+      expect(purposes()).toEqual(["assistant", "assistant.main"]);
+      await answer(mainRequest, json({ default: main }));
+      await Promise.all(reads);
+      expect(mainDefault(mid)).toEqual(main);
+    });
+
+    it("reads the main purpose directly without a pending or merged launcher read", async () => {
+      const mid = "m-main-only";
+      const read = readMainDefault(mid);
+      await flush();
+      expect(purposes()).toEqual(["assistant.main"]);
+      await answer(mainRequest, json({ default: main }));
+      await read;
+      expect(mainDefault(mid)).toEqual(main);
+    });
+  });
 
   it("reads once, then shows the last list at once and reads it again behind it", async () => {
     void readModels("m-once", "gateway");

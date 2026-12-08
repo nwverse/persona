@@ -34,7 +34,7 @@ import (
 // progress/failure summary — never raw transcripts) when objective thresholds hold.
 //
 // Key invariants:
-//   - Active ONLY when assistant.orchestration_policy == "model_led".
+//   - Active ONLY when assistant.orchestration_policy is "model_led" or "autonomous".
 //   - Complete privacy & policy isolation: blocks sensitive/Health/isolated tasks, recipients,
 //     workers (Cwd, live session, noted space), and payload exitPolicy before any model call.
 //   - Strictly read-only: direct API single-shot Chat completion only (MaxTokens=512,
@@ -712,7 +712,7 @@ func countCurrentStretchReviews(t Todo) int {
 
 func isNonCodeOrNoDiffPhase(t Todo, brief *TaskBrief) bool {
 	v := t.Supervision
-	if v != nil && v.AutoReview != nil && v.AutoReview.State == autoFailed && v.AutoReview.Error == whyNoChange {
+	if v != nil && v.AutoReview != nil && (v.AutoReview.State == autoSkipped || v.AutoReview.State == autoFailed && v.AutoReview.Error == whyNoChange) {
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(t.StageKind), "code") {
@@ -729,7 +729,7 @@ func isNonCodeOrNoDiffPhase(t Todo, brief *TaskBrief) bool {
 	if strings.EqualFold(strings.TrimSpace(t.StageKind), "general") {
 		return true
 	}
-	if t.PRURL == "" && len(t.PRs) == 0 && (v == nil || v.AutoReview == nil || v.AutoReview.State == autoFailed) {
+	if t.PRURL == "" && len(t.PRs) == 0 && (v == nil || v.AutoReview == nil || v.AutoReview.State == autoFailed || v.AutoReview.State == autoSkipped) {
 		return true
 	}
 	return false
@@ -1214,7 +1214,7 @@ func (s *Service) resolveDriftCheckModel(ctx context.Context) (driftChatModel, b
 	if s.driftCheckModel != nil {
 		return s.driftCheckModel, true
 	}
-	client, cfg, err := s.resolveDirectPurposeClient(ctx, driftCheckPurpose, driftCheckOperation)
+	client, cfg, err := s.models().ResolveDirectPurposeClient(ctx, driftCheckPurpose, driftCheckOperation)
 	if err != nil || client == nil || !cfg.Configured() || cfg.RunLauncher != "" {
 		return nil, false
 	}

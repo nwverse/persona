@@ -319,7 +319,11 @@ func packageProcessIdentity(pid int) string {
 	args := []string{"-o", "lstart=", "-p", strconv.Itoa(pid)}
 	command := "ps"
 	if runtime.GOOS == "windows" {
-		command = "powershell.exe"
+		var err error
+		command, err = windowsLoginShell()
+		if err != nil {
+			return ""
+		}
 		args = []string{"-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(`(Get-Process -Id %d).StartTime.ToUniversalTime().ToString("o")`, pid)}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -563,20 +567,14 @@ var paseoBridgeConnectWait = 30 * time.Second
 // setPaseoBridge runs the bridge (on) or stops it (off) for this runtime host. Called whenever a hub connection says
 // which engine the machine uses.
 func (rh *RuntimeHost) setPaseoBridge(on bool) {
+	if !on {
+		rh.stopPaseoBridge("the engine is not Paseo any more")
+		return
+	}
 	b := &rh.paseo
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
-		return
-	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("paseo bridge: stopped (the engine is not Paseo any more)")
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -586,6 +584,24 @@ func (rh *RuntimeHost) setPaseoBridge(on bool) {
 	ctx, cancel := context.WithCancel(base)
 	b.cancel, b.done, b.status, b.since, b.tail = cancel, make(chan struct{}), "", time.Time{}, nil
 	go rh.paseoBridgeLoop(ctx, b.done)
+}
+
+func (rh *RuntimeHost) stopPaseoBridge(reason string) {
+	b := &rh.paseo
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("paseo bridge: stopped (%s)", reason)
+	}
 }
 
 // paseoBridgeNote is node.info's note on a Paseo that answers while its bridge is not connected, "" while the bridge

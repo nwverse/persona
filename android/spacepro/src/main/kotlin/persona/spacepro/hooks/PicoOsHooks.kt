@@ -4,8 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import com.pico.spatial.ui.platform.containers.closeWindowContainer
 import com.pico.spatial.ui.platform.containers.openWindowContainer
 import persona.spacepro.AGENT_WINDOW_ID
+import persona.spacepro.OVERVIEW_WINDOW_ID
 import persona.spacepro.REMOTE_SCREEN_WINDOW_ID
 import persona.spacepro.VOICE_ORB_WINDOW_ID
 
@@ -24,6 +28,7 @@ object PicoOsHooks {
     const val ACTION_OPEN_AGENT_WINDOW = "persona.spacepro.ACTION_OPEN_AGENT_WINDOW"
     const val ACTION_OPEN_REMOTE_SCREEN = "persona.spacepro.ACTION_OPEN_REMOTE_SCREEN"
     const val ACTION_START_QR_PAIRING = "persona.spacepro.ACTION_START_QR_PAIRING"
+    const val ACTION_START_VOICE = "persona.spacepro.ACTION_START_VOICE"
     const val ACTION_ENTER_DEMO = "persona.spacepro.ACTION_ENTER_DEMO"
 
     const val EXTRA_MACHINE_ID = "machine_id"
@@ -51,6 +56,7 @@ object PicoOsHooks {
         AppFunctionSpec("persona.open_agent_window", ACTION_OPEN_AGENT_WINDOW, "navigation"),
         AppFunctionSpec("persona.open_remote_screen", ACTION_OPEN_REMOTE_SCREEN, "navigation"),
         AppFunctionSpec("persona.start_qr_pairing", ACTION_START_QR_PAIRING, "navigation"),
+        AppFunctionSpec("persona.start_voice_input", ACTION_START_VOICE, "navigation"),
         AppFunctionSpec("persona.enter_demo", ACTION_ENTER_DEMO, "local_demo"),
     )
 
@@ -61,6 +67,7 @@ object PicoOsHooks {
         data class OpenAgentWindow(val machineId: String?, val sessionId: String?) : ResolvedIntentCommand
         data class OpenRemoteScreen(val machineId: String?) : ResolvedIntentCommand
         data object StartQrPairing : ResolvedIntentCommand
+        data object StartVoiceInput : ResolvedIntentCommand
         data object EnterDemo : ResolvedIntentCommand
         data class PairLink(val link: String) : ResolvedIntentCommand
     }
@@ -74,6 +81,7 @@ object PicoOsHooks {
                 "pair" -> ResolvedIntentCommand.PairLink(full)
                 "agents" -> ResolvedIntentCommand.OpenAgents
                 "needs-you" -> ResolvedIntentCommand.ReviewNeedsYou
+                "voice" -> ResolvedIntentCommand.StartVoiceInput
                 "demo" -> ResolvedIntentCommand.EnterDemo
                 "screen" -> ResolvedIntentCommand.OpenRemoteScreen(dataUri.pathSegments.firstOrNull())
                 else -> ResolvedIntentCommand.OpenAssistant
@@ -90,6 +98,7 @@ object PicoOsHooks {
         ACTION_OPEN_AGENT_WINDOW -> ResolvedIntentCommand.OpenAgentWindow(machineId = machineId, sessionId = sessionId)
         ACTION_OPEN_REMOTE_SCREEN -> ResolvedIntentCommand.OpenRemoteScreen(machineId = machineId)
         ACTION_START_QR_PAIRING -> ResolvedIntentCommand.StartQrPairing
+        ACTION_START_VOICE -> ResolvedIntentCommand.StartVoiceInput
         ACTION_ENTER_DEMO -> ResolvedIntentCommand.EnterDemo
         else -> null
     }
@@ -134,6 +143,37 @@ object PicoOsHooks {
         } catch (_: RuntimeException) {
             // Non-spatial Android preview environments do not host the PICO window container manager.
         }
+    }
+
+    const val OVERVIEW_WINDOW_TAG = "overview"
+
+    /** How long a recall waits between closing the Overview window and opening it again, so the close lands first. */
+    const val OVERVIEW_RECALL_REOPEN_DELAY_MS = 280L
+
+    /** Opens the Overview glance window; PICO OS 6 brings an already open one forward rather than opening a second. */
+    fun openOverviewWindow(context: Context) {
+        try {
+            context.openWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG)
+        } catch (_: RuntimeException) {
+            // Non-spatial Android preview environments do not host the PICO window container manager.
+        }
+    }
+
+    /**
+     * Brings the Overview window back in front of the user. PICO Spatial SDK 6.3.4 has no head-locked or follow window
+     * and no call that moves an open WindowContainer (`openWindowContainer`, `closeWindowContainer`,
+     * `minimizeWindowContainer` and `restoreWindowContainer` are all it offers), so a recall closes the window and opens
+     * it again, which lets the system place it anew where the user is looking. System Recenter (holding the Home button)
+     * moves every window back too.
+     */
+    fun recallOverviewWindow(context: Context) {
+        try {
+            context.closeWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG)
+        } catch (_: RuntimeException) {
+            // Not open, or no window container manager here; opening below still applies.
+        }
+        // The calling window's context, as every other open here uses; held only for the short delay.
+        Handler(Looper.getMainLooper()).postDelayed({ openOverviewWindow(context) }, OVERVIEW_RECALL_REOPEN_DELAY_MS)
     }
 
     /** Safely invokes PICO OS 6's system QR launcher when installed; returns false on non-PICO hosts. */

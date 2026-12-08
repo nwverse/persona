@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,32 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func queuedDigestFixture(t *testing.T, titles ...string) (*Service, *fakeHub, []Todo) {
-	t.Helper()
-	s, f := newQuietService(t)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
-	var tasks []Todo
-	var signals []superviseSignal
-	for _, title := range titles {
-		task, err := s.createTodo(context.Background(), title, "Check the example", "conv1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.superviseTodo(context.Background(), task.ID, "conv1", []string{"Verified"}, 0)
-		tasks = append(tasks, task)
-		signals = append(signals, superviseSignal{Todo: task.ID, Kind: sigInterrupted, Key: "interrupted", Detail: "Capacity unavailable"}, superviseSignal{Todo: task.ID, Kind: sigUnjudged, Key: "unjudged", Detail: "Needs review"})
-	}
-	if !s.deliverDigest(context.Background(), s.settings(context.Background()), "conv1", signals, "", time.Now(), time.Time{}) {
-		t.Fatal("digest not queued")
-	}
-	if s.queuedFor("conv1") != 1 {
-		t.Fatal("expected one digest")
-	}
-	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
-	return s, f, tasks
-}
 
 func TestQueuedRoutineSignalsStayQuietWhenTaskWaitsForUser(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Waiting for owner", "Still active")
@@ -54,24 +30,107 @@ func TestQueuedRoutineSignalsStayQuietWhenTaskWaitsForUser(t *testing.T) {
 	}
 }
 
-func drainQueuedDigest(t *testing.T, s *Service, f *fakeHub) {
-	t.Helper()
-	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	f.setSessions("server", idle)
-	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "drain completed", func() bool {
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		return !s.relays.draining["conv1"]
-	})
-}
-
 func TestQueuedDigestDropsAcceptedTasks(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Accepted example")
 	closeTodo(t, s, tasks[0].ID)
 	drainQueuedDigest(t, s, f)
 	if len(f.notices()) != 0 || s.queuedFor("conv1") != 0 {
 		t.Fatalf("obsolete digest sent or retained: sends=%q queue=%d", f.notices(), s.queuedFor("conv1"))
+	}
+}
+
+func TestReportWakeAfterReview(t *testing.T) {
+	for _, tc := range []struct {
+		name, verdict, report string
+		fresh, mergeLateOld   bool
+		wantReport            bool
+	}{
+		{name: "accepted old report", verdict: reviewAccepted, report: upReportDone},
+		{name: "parked old report", verdict: reviewParked, report: upReportDone},
+		{name: "parked old blocked status", verdict: reviewParked, report: upReportBlocked},
+		{name: "parked blocking question", verdict: reviewParked, report: upReportQuestion, wantReport: true},
+		{name: "parked new report", verdict: reviewParked, report: upReportDone, fresh: true, wantReport: true},
+		{name: "parked new report followed by an older one", verdict: reviewParked, report: upReportDone, fresh: true, mergeLateOld: true, wantReport: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			s.stopSuperviseTimers()
+			setSuperviseTimings(s, superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond})
+			ctx := t.Context()
+			todo, err := s.createTodo(ctx, "Check the release", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.superviseTodo(ctx, todo.ID, "conv1", nil, 0); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().UTC().Add(-time.Minute)
+			s.signal(superviseSignal{Todo: todo.ID, Kind: sigAgentSendReplies, Key: "reply", At: at, To: "conv1", Detail: "The Agent replied"})
+			s.sendDigest(ctx)
+			if got := f.noticesTo("conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigAgentSendReplies) {
+				t.Fatalf("expected the reply in the first batch: %q", got)
+			}
+			review := map[string]any{"todo_id": todo.ID, "verdict": tc.verdict}
+			if tc.verdict == reviewParked {
+				review = waitingPark()
+				review["todo_id"] = todo.ID
+			}
+			if _, err := runJSON(t, s, "conv1", "task_review", review); err != nil {
+				t.Fatal(err)
+			}
+			old := superviseSignal{Todo: todo.ID, Kind: sigReport, Report: tc.report, Key: at.Format(time.RFC3339Nano), At: at, Detail: "Earlier Agent report"}
+			wantDetail := old.Detail
+			if tc.fresh {
+				fresh := old
+				fresh.At = time.Now().UTC()
+				fresh.Key = fresh.At.Format(time.RFC3339Nano)
+				fresh.Detail = "New verification evidence from the Agent"
+				s.signal(fresh)
+				wantDetail = fresh.Detail
+			}
+			if !tc.fresh || tc.mergeLateOld {
+				s.signal(old)
+			}
+			s.sendDigest(ctx)
+			got := f.noticesTo("conv1")
+			if tc.wantReport {
+				if len(got) != 2 || !strings.Contains(got[1], "signal="+sigReport) || !strings.Contains(got[1], wantDetail) {
+					t.Fatalf("expected a second batch with the actionable report: %q", got)
+				}
+			} else if len(got) != 1 {
+				t.Fatalf("stale report woke the supervisor: %q", got)
+			}
+		})
+	}
+}
+
+func TestQueuedReportRecheckedAfterParking(t *testing.T) {
+	s, f := newQuietService(t)
+	s.stopSuperviseTimers()
+	ctx := t.Context()
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
+	todo, err := s.createTodo(ctx, "Check the release", "", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, todo.ID, "conv1", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Add(-time.Minute)
+	g := superviseSignal{Todo: todo.ID, Kind: sigReport, Report: upReportDone, Key: at.Format(time.RFC3339Nano), At: at, Detail: "Earlier Agent report"}
+	s.signal(g)
+	s.sendDigest(ctx)
+	if s.queuedFor("conv1") != 1 {
+		t.Fatal("the busy supervisor did not queue the report")
+	}
+	review := waitingPark()
+	review["todo_id"] = todo.ID
+	if _, err := runJSON(t, s, "conv1", "task_review", review); err != nil {
+		t.Fatal(err)
+	}
+	drainQueuedDigest(t, s, f)
+	if got := f.noticesTo("conv1"); len(got) != 0 || s.queuedFor("conv1") != 0 {
+		t.Fatalf("old report remained actionable after parking: sends=%q queue=%d", got, s.queuedFor("conv1"))
 	}
 }
 
@@ -172,7 +231,8 @@ func TestQueuedDigestKeepsUnreadableTasks(t *testing.T) {
 func TestQueuedDigestKeepsFailedCheckpoint(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Accepted example", "Recoverable example")
 	closeTodo(t, s, tasks[0].ID)
-	st := &memStore{failPut: errors.New("synthetic checkpoint failure")}
+	st := &memStore{}
+	st.FailPuts(errors.New("synthetic checkpoint failure"))
 	oldStore := s.storeAccessor()
 	s.setStore(func() Store { return st })
 	drainQueuedDigest(t, s, f)
@@ -257,9 +317,7 @@ func TestQueuedDigestUncertainDeliveryKeepsIdentity(t *testing.T) {
 			s.relays.st.Queue["conv1"][0] = msg
 			s.relays.mu.Unlock()
 			if landed {
-				f.mu.Lock()
-				f.items = append(f.items, proto.Item{Role: "user", Kind: proto.KindText, Text: msg.Text, TS: time.Now()})
-				f.mu.Unlock()
+				f.setItems(append(f.items, proto.Item{Role: "user", Kind: proto.KindText, Text: msg.Text, TS: time.Now()})...)
 			}
 			closeTodo(t, s, tasks[0].ID)
 			drainQueuedDigest(t, s, f)

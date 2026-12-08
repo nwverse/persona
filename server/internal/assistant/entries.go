@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -111,6 +112,29 @@ func (s *Service) listEntriesForExtension(ctx context.Context, p proto.Assistant
 	return out, nil
 }
 
+// listMemoryDeliveries answers assistant.memory_deliveries.list for the authenticated extension in ctx. The id is
+// transport identity, never a request field; memoryapp owns validation and retention.
+func (s *Service) listMemoryDeliveries(ctx context.Context, raw json.RawMessage) (proto.AssistantMemoryDeliveriesResult, error) {
+	method := assistantwire.MethodAssistantMemoryDeliveriesList
+	var p proto.AssistantMemoryDeliveriesParams
+	if err := strictParams(method, raw, &p); err != nil {
+		return proto.AssistantMemoryDeliveriesResult{}, err
+	}
+	if err := memoryapp.ValidateDeliveryParams(&p); err != nil {
+		return proto.AssistantMemoryDeliveriesResult{}, conversationsInvalid(method, err.Error())
+	}
+	extID := assistantwire.EntriesReader(ctx)
+	if extID == "" {
+		data, _ := json.Marshal(map[string]string{"scope": extwire.ScopeAssistantEntriesRead})
+		return proto.AssistantMemoryDeliveriesResult{}, &rpc.Error{Code: "permission_denied", Message: method + ": requires assistant.entries.read", Data: data}
+	}
+	st, ok := s.store().(memoryapp.DeliveryStore)
+	if !ok {
+		return proto.AssistantMemoryDeliveriesResult{}, errors.New("memory delivery journal requires the manager database")
+	}
+	return memoryapp.QueryDeliveries(ctx, st, extID, p)
+}
+
 func (s *Service) entriesRoutes() {
 	s.handle("GET /api/v1/assistant/entries", func(w http.ResponseWriter, r *http.Request) {
 		p, err := entriesQuery(r)
@@ -183,11 +207,11 @@ func entriesQuery(r *http.Request) (proto.AssistantEntriesParams, error) {
 		case "trust":
 			p.Trust = v
 		case "status":
-			p.Status = v
+			p.Status = proto.AssistantEntryStatus(v)
 		case "tag":
 			p.Tag = v
 		case "type":
-			p.Type = v
+			p.Type = proto.AssistantEntryType(v)
 		case "scope":
 			if err := strictParams("scope", json.RawMessage(v), &p.Scope); err != nil {
 				return p, err
@@ -210,7 +234,7 @@ func (s *Service) markEntryWrong(ctx context.Context, id string) (proto.Assistan
 	if err != nil {
 		return e, err
 	}
-	e.ID = "entry_wrong_" + id
+	e.ID = proto.AssistantEntryID("entry_wrong_" + id)
 	e.Supersedes = id
 	e.Status = "wrong"
 	e.At = time.Time{}
@@ -219,7 +243,7 @@ func (s *Service) markEntryWrong(ctx context.Context, id string) (proto.Assistan
 		return e, err
 	}
 	if publisher, ok := s.hub.(entriesEventPublisher); ok {
-		if err := publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, assistantwire.AssistantEntriesChanged{ID: id, RecordID: e.ID, Status: "wrong", Personal: e.Scope.Personal}); err != nil {
+		if err := publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, assistantwire.AssistantEntriesChanged{ID: id, RecordID: string(e.ID), Status: "wrong", Personal: e.Scope.Personal}); err != nil {
 			s.logf("entries: change notification could not be delivered")
 		}
 	}

@@ -28,6 +28,7 @@ import { t } from "../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector } from "./QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "./queue-entries";
 import { restoreQueued, type QueuedImage } from "./queue-restore";
+import "./QueuePanel.css";
 
 export interface QueueEditResult {
   queue?: string[];
@@ -44,6 +45,8 @@ export interface QueuePanelProps {
   optimistic?: QueueEntry[];
   memory?: RefObject<QueueSnapshot | undefined>;
   onAccepted?: (ids: string[]) => void;
+  onQueueRemoving?: (id: string, active: boolean) => void;
+  onQueueRemoved?: (ids: string[]) => void;
   cancelQueued?: (id: string) => boolean;
   /** A phone on its side: one line, "N queued", in the line of the run's status (outside the composer), that opens the
    *  same rows under it. */
@@ -138,6 +141,8 @@ function QueuePanelBody({
   optimistic: local = [],
   memory,
   onAccepted,
+  onQueueRemoving,
+  onQueueRemoved,
   cancelQueued,
   compact,
   onEditQueue,
@@ -164,8 +169,10 @@ function QueuePanelBody({
   const runtimeSource = session.source_kind === "runtime";
   const runtime = persona === undefined && runtimeSource;
   const editable = canEdit && (session.capabilities?.queue_edit ?? (!runtime && session.agent !== "agy"));
-  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so does a Persona chat's (#4342)
-  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || (persona !== undefined && own > 0))));
+  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so can a
+  // pane-driven Codex with a live app-server route (#21867); so does a Persona chat's (#4342). An explicit
+  // queue_send_now:false (external Codex owner, Codex Desktop) overrides this fallback.
+  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || session.agent === "codex" || (persona !== undefined && own > 0))));
   const listId = useId();
   const explainId = useId();
   const inspectorId = useId();
@@ -331,7 +338,10 @@ function QueuePanelBody({
       try {
         const result = targetEdit
           ? ((await targetEdit(keep)) ?? undefined)
-          : await api<QueueEditResult>(`${sessionPath(targetMid, targetSid)}/queue`, { method: "POST", json: { keep } });
+          : await api<QueueEditResult>(`${sessionPath(targetMid, targetSid)}/queue`, {
+              method: "POST",
+              json: { keep, ...(session.agent === "codex" ? { expected_queue: ownRows.map((row) => row.raw) } : {}) },
+            });
         // Return the accepted edit result even if a queue-emptying push unmounted QueuePanel before HTTP resolved.
         matched = result?.queue !== undefined
           ? result.queue.length === own && result.queue.every((raw, i) => raw === ownRows[i].raw)
@@ -358,22 +368,31 @@ function QueuePanelBody({
     const targetDraftKey = draftKey;
     const targetRestore = onRestoreQueued;
     const targetEdit = onEditQueue;
+    const targetQueueRemoving = onQueueRemoving;
+    const targetQueueRemoved = onQueueRemoved;
     const targetIndex = row.i;
     const targetRaw = row.raw;
     const targetImages = row.images;
     const keep = !local ? keepAllBut(own, targetIndex) : null;
     const mine = keep ? { order: keep, queue: queueKey } : null;
     if (del && mine) setHeld(mine);
+    let removed = false;
+    if (!local && keep) targetQueueRemoving?.(row.id, true);
     void run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
       if (!local && keep) {
         const edited = await editQueue(keep, ctx.isMountedRun);
         if (!edited.sent) return false;
+        removed = true;
+        targetQueueRemoved?.([row.id]);
         r = edited.result;
         if (!del && mine && ctx.isMountedRun()) {
           setHeld(mine);
           holdFor(mine);
         }
+      } else if (local) {
+        removed = true;
+        targetQueueRemoved?.([row.id]);
       }
       const raw = local
         ? targetRaw
@@ -396,6 +415,8 @@ function QueuePanelBody({
         else setHeld((h) => (h === mine ? null : h));
       }
       if (ok) toBox(!del);
+    }).finally(() => {
+      if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
     });
   };
   useEffect(() => {
@@ -518,7 +539,13 @@ function QueuePanelBody({
       cwd={session.cwd}
       editable={editable}
       movable={editable && own > 1 && row.i >= 0}
-      takesNow={takesNow && row.i >= 0}
+      // A default /t Codex keeps the row optimistic until the session push
+      // projects session.queued; the POST has already answered {queued:true}
+      // and the app-server holds the entry (#21867 real-UI round 4). Let that
+      // Codex optimistic row offer Send now too; the node resolves the first
+      // queue entry itself when the click carries no projected text. Other
+      // agents keep the confirmed-row-only behaviour.
+      takesNow={takesNow && (row.i >= 0 || session.agent === "codex")}
       sendNowTip={sendNowTip}
       explain={explain}
       explainId={explainId}
@@ -547,6 +574,8 @@ function QueuePanelBody({
   // The messages other conversations sent in: one line while collapsed, their read-only rows when opened (#6394).
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
+  const compacting = session.compaction?.state === "running";
+  const showRelayTiming = !compacting && !mixedRelays;
   const relayedLine = relayedRows.length > 0 && (
     <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <button
@@ -554,27 +583,28 @@ function QueuePanelBody({
         aria-expanded={relayedOpen}
         data-queue-relayed-summary
         onClick={() => setRelayedOpen((o) => !o)}
-        className="touch-hit flex h-8 w-full items-center gap-1.5 px-3 text-label leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+        className={cx("touch-hit flex h-8 w-full items-center gap-1.5 pr-3 pl-[15px] leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink",
+          compacting ? "text-submeta" : "text-label")}
       >
-        {/* in the rows' 20 px handle column, so the summary's words line up with every row's */}
+        {/* in the rows' 20 px handle column (ROW_COLUMN), so the summary's words line up with every row's */}
         <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
           <Icon name="chat" size={13} stroke={2} />
         </span>
         <span className="min-w-0 flex-1 truncate text-left">
-          <span className="font-medium text-ink-2">{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
-          {!mixedRelays && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
+          <span className={compacting ? undefined : "font-medium text-ink-2"}>{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
+          {showRelayTiming && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
         </span>
         <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
       </button>
       {relayedOpen && (
-        <div role="list" data-queue-relayed-list className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1 pb-1">
+        <div role="list" data-queue-relayed-list className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1.5 pb-1.5">
           {relayedRows.map(({ row, source }, pos) => (
             <RelayedRow
               key={row.id}
               raw={source?.text ?? row.raw}
               from={source?.from}
               note={relayNote(source?.noWake ?? false)}
-              showNote={mixedRelays}
+              showNote={!showRelayTiming}
               n={own + pos + 1}
               mid={session.machine_id}
               cwd={session.cwd}
@@ -606,15 +636,18 @@ function QueuePanelBody({
   ) : null;
   const rowsAndFold = (
     <>
-      {shown.length > 0 && (!compact || hasWait) && (
+      {shown.length > 0 && (hasWait || (!compact && !compacting)) && (
         <div
           data-queue-header
           className={cx(
-            "flex min-w-0 items-center gap-1.5 px-3 pt-2 text-submeta leading-none text-ink-2",
+            "flex min-w-0 items-center gap-1.5 pt-2 pr-3 pl-[15px] text-submeta leading-none text-ink-2",
             hasWait && waitOpen ? "pb-2" : "pb-0.5",
           )}
         >
-          <Icon name="clock" size={12} stroke={2} className="shrink-0 text-ink-3" />
+          {/* the clock in the rows' 20 px handle column (ROW_COLUMN), so the header's words start where every row's do */}
+          <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
+            <Icon name="clock" size={12} stroke={2} className="text-ink-3" />
+          </span>
           <span className="shrink-0 font-medium whitespace-nowrap">
             {hasWait ? t("chat-queuepanel.status_short") : t("chat-queuepanel.status")}
           </span>
@@ -647,7 +680,7 @@ function QueuePanelBody({
       )}
       {!(compact && shownTotal === 0) && waitInspector}
       {shown.length > 0 && (
-        <div ref={list} id={listId} role="list" className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1 pt-1.5 pb-1">
+        <div ref={list} id={listId} role="list" className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1.5 pt-1.5 pb-1.5">
           {visible.map((row, pos) => rowFor(row, pos))}
         </div>
       )}
@@ -1114,7 +1147,7 @@ function RelayedRow({ raw, from, note, showNote, n, mid, cwd, resolveThumbURL, r
       data-queue-relayed
       onClick={() => opens && !window.getSelection()?.toString() && toggle()}
       className={cx(
-        "group flex gap-1.5 rounded-[8px] px-2 py-0.5 text-meta leading-[1.25] transition-colors",
+        "group flex gap-1.5 rounded-[8px] border-x border-transparent px-2 py-0.5 text-meta leading-[1.25] transition-colors",
         open || showNote ? "items-start" : "items-center",
         opens && "cursor-pointer hover:bg-hover focus-within:bg-hover",
       )}

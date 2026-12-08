@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,9 +62,9 @@ func TestInboxSuggestMentionsValidation(t *testing.T) {
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"@Alice @Bob looks good","mentions":[{"id":"101","name":"Alice"},{"id":"101","name":"Alice"},{"id":"202","name":"Bob"}]}`); err != nil {
 		t.Fatalf("valid mentions rejected: %v", err)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	listed := it.listed()
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	want := []InboxMention{{ID: "101", Name: "Alice"}, {ID: "202", Name: "Bob"}}
 	if listed.Suggestion == nil || !slices.Equal(listed.Suggestion.Mentions, want) {
 		t.Fatalf("listed mentions = %+v, want %+v", listed.Suggestion, want)
@@ -83,11 +86,11 @@ func TestInboxSuggestionConfirmForwardsAndPrunesMentions(t *testing.T) {
 		h.addConnector(c, true)
 		h.collectInbox(ctx, roundPoll)
 		it := openItem(t, h)
-		h.inbox.mu.Lock()
+		h.Service.inbox.mu.Lock()
 		it.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "s1"}
-		h.inbox.noteHandling(it, "server", "s1")
-		h.inbox.setHandling(it, HandlingLooking, "", time.Now())
-		h.inbox.mu.Unlock()
+		h.Service.inbox.noteHandling(it, "server", "s1")
+		h.Service.inbox.setHandling(it, HandlingLooking, "", time.Now())
+		h.Service.inbox.mu.Unlock()
 
 		if _, err := suggestTool(t, h, `{"kind":"reply","text":"@Alice done, @Bob @Carol please review","mentions":[{"id":"101","name":"Alice"},{"id":"202","name":"Bob"},{"id":"303","name":"Carol"}]}`); err != nil {
 			t.Fatalf("suggest: %v", err)
@@ -101,9 +104,9 @@ func TestInboxSuggestionConfirmForwardsAndPrunesMentions(t *testing.T) {
 		if len(c.replies) != 1 || !slices.Equal(c.replies[0].Mentions, want) {
 			t.Fatalf("connector replies = %+v, want mentions %+v", c.replies, want)
 		}
-		h.inbox.mu.Lock()
+		h.Service.inbox.mu.Lock()
 		attempts := listedSuggestionAttempts(it.SuggestionAttempts)
-		h.inbox.mu.Unlock()
+		h.Service.inbox.mu.Unlock()
 		if len(attempts) != 1 || !slices.Equal(attempts[0].Mentions, want) {
 			t.Fatalf("listed attempt mentions = %+v, want %+v", attempts, want)
 		}
@@ -199,7 +202,7 @@ func TestInboxReplyPolicyConfigReadRetryPreservesMentions(t *testing.T) {
 			if tc.text != draft {
 				request.Text = &tc.text
 			}
-			_, err := h.actOnSuggestion(t.Context(), it.ID, request, true)
+			_, err := h.Service.actOnSuggestion(t.Context(), it.ID, request, true)
 			var rpcErr *rpc.Error
 			if !errors.As(err, &rpcErr) || rpcErr.Code != assistantwire.CodeInboxSendFailed || rpcErr.Message != "reply policy configuration unavailable" {
 				t.Fatalf("first confirmation error = %v, want a reply-policy configuration failure", err)
@@ -219,7 +222,7 @@ func TestInboxReplyPolicyConfigReadRetryPreservesMentions(t *testing.T) {
 			h.in.configErr, h.in.configHook = nil, nil
 			h.in.mu.Unlock()
 			request.ClientID, request.Text = recoveryFreshID, nil
-			if _, err := h.actOnSuggestion(t.Context(), it.ID, request, true); err != nil {
+			if _, err := h.Service.actOnSuggestion(t.Context(), it.ID, request, true); err != nil {
 				t.Fatalf("retry after configuration recovery failed: %v", err)
 			}
 			if len(lark.got) != 1 || lark.got[0].Text != tc.text || !slices.Equal(lark.got[0].Mentions, tc.mentions) {
@@ -231,9 +234,9 @@ func TestInboxReplyPolicyConfigReadRetryPreservesMentions(t *testing.T) {
 
 func TestInboxHandoffCardIncludesMentions(t *testing.T) {
 	h, lark, it := handledHub(t)
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	it.Handoffs = []InboxHandoff{{MachineID: "server", SessionID: "main"}}
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 
 	args, _ := json.Marshal(map[string]any{
 		"item":     it.ID,
@@ -242,13 +245,13 @@ func TestInboxHandoffCardIncludesMentions(t *testing.T) {
 		"text":     "@Alice looks good",
 		"mentions": []InboxMention{{ID: "101", Name: "Alice"}},
 	})
-	if _, err := h.runTool(context.Background(), "server", "main", "inbox_suggest", args); err != nil {
+	if _, err := h.Service.runTool(context.Background(), "server", "main", "inbox_suggest", args); err != nil {
 		t.Fatalf("handoff suggest: %v", err)
 	}
 
 	var card handoffCard
 	found := false
-	items, err := h.feedItems(context.Background(), "main", time.Time{})
+	items, err := h.Service.feedItems(context.Background(), "main", time.Time{})
 	if err != nil {
 		t.Fatalf("feedItems: %v", err)
 	}
@@ -275,4 +278,111 @@ func TestInboxHandoffCardIncludesMentions(t *testing.T) {
 	if len(lark.got) != 1 || !slices.Equal(lark.got[0].Mentions, want) {
 		t.Fatalf("lark got = %+v, want mentions %+v", lark.got, want)
 	}
+}
+
+func TestInboxSuggestAndSendBoundaryParity(t *testing.T) {
+	t.Run("inbox_suggest rejects invalid leading boundaries, bare URLs, overlapping names, raw at tags, and Cf runes", func(t *testing.T) {
+		h, _, _ := handledHub(t)
+		for _, tc := range []struct {
+			name string
+			args string
+		}{
+			{"cc prefix", `{"kind":"reply","text":"cc@Alice please check","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"email address", `{"kind":"reply","text":"mail user@Alice.example.com","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"dot prefix", `{"kind":"reply","text":"1.@Alice please check","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"non-CJK letter prefix", `{"kind":"reply","text":"café@Alice please check","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"NFD combining mark prefix", "{\"kind\":\"reply\",\"text\":\"cafe\u0301@Alice please check\",\"mentions\":[{\"id\":\"7000000000000000001\",\"name\":\"Alice\"}]}"},
+			{"bare URL userinfo", `{"kind":"reply","text":"see https://u@Alice/path","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"bare URL path", `{"kind":"reply","text":"see https://example.com/@Alice","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"markdown link nested brackets", `{"kind":"reply","text":"[见 [1] @Alice](https://example.com)","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"markdown link balanced URL parens", `{"kind":"reply","text":"[ping @Alice](https://en.wikipedia.org/wiki/Foo_(bar))","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"tilde fenced code only", `{"kind":"reply","text":"~~~\n@Alice\n~~~","mentions":[{"id":"7000000000000000001","name":"Alice"}]}`},
+			{"single line triple backtick inline code", "{\"kind\":\"reply\",\"text\":\"```@Alice```\",\"mentions\":[{\"id\":\"7000000000000000001\",\"name\":\"Alice\"}]}"},
+			{"raw at tag alongside mentions", `{"kind":"reply","text":"<at user_id=\"ou_synthetic_1\">Alice</at> @Alice","mentions":[{"id":"ou_synthetic_1","name":"Alice"}]}`},
+			{"unicode Cf in name", `{"kind":"reply","text":"Hi @Ali\u200bce","mentions":[{"id":"ou_synthetic_1","name":"Ali\u200bce"}]}`},
+			{"all case-fold conflict", `{"kind":"reply","text":"@all @ALL hi","mentions":[{"id":"all","name":"all"},{"id":"ALL","name":"ALL"}]}`},
+			{"longer name consumes shorter prefix", `{"kind":"reply","text":"@Alice Chen please check","mentions":[{"id":"ou_synthetic_1","name":"Alice"},{"id":"ou_synthetic_2","name":"Alice Chen"}]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := suggestTool(t, h, tc.args); err == nil {
+					t.Fatalf("%s: expected error, got nil", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("every mention accepted by inbox_suggest is guaranteed bindable on send path", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		for _, tc := range []struct {
+			name     string
+			text     string
+			mentions []InboxMention
+		}{
+			{
+				name:     "CJK leading and trailing prose with numeric user_id",
+				text:     "请@Alice今天看下，抄送@Bob确认",
+				mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice"}, {ID: "ou_synthetic_2", Name: "Bob"}},
+			},
+			{
+				name:     "CJK punctuation leading boundaries",
+				text:     "（@Alice）确认下：@Bob、@all",
+				mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice"}, {ID: "ou_synthetic_2", Name: "Bob"}, {ID: "all", Name: "all"}},
+			},
+			{
+				name:     "ASCII parens and overlapping names both present",
+				text:     "(@Alice Chen) and @Alice please review",
+				mentions: []InboxMention{{ID: "ou_synthetic_1", Name: "Alice"}, {ID: "7000000000000000001", Name: "Alice Chen"}},
+			},
+			{
+				name:     "bare URL before Chinese punctuation and comma releases mention",
+				text:     "文档看 https://example.com/doc，@Alice看下；另见 https://example.com/doc,@Bob",
+				mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice"}, {ID: "ou_synthetic_2", Name: "Bob"}},
+			},
+			{
+				name:     "circled digits, single-line triple-backtick code, and non-at tag release prose mentions",
+				text:     "①@Alice ②@Bob\n```@Bob```\n<at-foo> @Carol </at-foo>",
+				mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice"}, {ID: "ou_synthetic_2", Name: "Bob"}, {ID: "ou_synthetic_3", Name: "Carol"}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, _ := json.Marshal(map[string]any{
+					"kind":     "reply",
+					"text":     tc.text,
+					"mentions": tc.mentions,
+				})
+				if _, err := suggestTool(t, h, string(raw)); err != nil {
+					t.Fatalf("suggestTool rejected valid draft %q: %v", tc.text, err)
+				}
+				h.Service.inbox.mu.Lock()
+				stored := it.Suggestion
+				h.Service.inbox.mu.Unlock()
+				validated, err := validateInboxMentions(stored.Mentions)
+				if err != nil {
+					t.Fatalf("validateInboxMentions failed after suggest accept: %v", err)
+				}
+				// External lark connector path: ALL accepted mentions MUST bind with zero silent drops.
+				plugText, plugMentions, plugErr := scanInboxProseMentions(stored.Text, validated, false)
+				if plugErr != nil || plugText != stored.Text || len(plugMentions) != len(stored.Mentions) {
+					t.Fatalf("send path dropped accepted mentions: got %+v err=%v (text=%q), want %d mentions", plugMentions, plugErr, plugText, len(stored.Mentions))
+				}
+				// larkcli path: numeric user_id MUST NEVER produce <at user_id="700..."> XML,
+				// while surviving numeric refs are forwarded to larkcli for exact-unique group lookup.
+				cliText, cliMentions, cliErr := scanInboxProseMentions(stored.Text, validated, true)
+				if cliErr != nil {
+					t.Fatalf("larkcli scanInboxProseMentions err=%v", cliErr)
+				}
+				for _, m := range stored.Mentions {
+					idStr := string(m.ID)
+					if isNumericMentionUserID(idStr) {
+						if gotTag := `<at user_id="` + idStr + `">`; strings.Contains(cliText, gotTag) {
+							t.Fatalf("larkcli emitted illegal numeric <at> XML %q in %q", gotTag, cliText)
+						}
+						if !slices.ContainsFunc(cliMentions, func(cm connector.OutboundMention) bool { return cm.Ref == idStr }) {
+							t.Fatalf("larkcli bound mentions dropped surviving numeric Ref %q: %+v", idStr, cliMentions)
+						}
+					}
+				}
+			})
+		}
+	})
 }

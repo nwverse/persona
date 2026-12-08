@@ -2,7 +2,7 @@ Start a development Agent with a directory and first prompt. Check machines_list
 
 Send to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).
 
-The launcher decides the agent: Claude Code's starts Claude Code; pi or cursor (or one listed as that agent) starts pi or the Cursor CLI in a herdr pane with the model you give; agy starts the Antigravity CLI on the computer's companion when connected, else in a pane. Those three take no permission mode and no ultracode; their effort is their own.
+Pick `runtime`/`channel` (or legacy `launcher`) with optional `model`, `effort`, `speed`, `capability`, or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.
 
 For parallel work, worktree.branch uses the machine engine to create a visible checkout. Never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, and a branch checked out elsewhere is refused.
 
@@ -54,27 +54,41 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "skip_project_memory": {
       "type": "boolean",
-      "description": "default false; true skips project/direction memory; prompt unchanged"
+      "description": "default false; true skips project/direction memory in prompt"
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+      "description": "abs paths of chat files/images; copied and appended with mentions updated; others refused"
+    },
+    "runtime": {
+      "type": "string",
+      "description": "runtime (claude, codex, agy, etc.)"
+    },
+    "channel": {
+      "type": "string"
+    },
+    "capability": {
+      "type": "string",
+      "enum": ["readonly", "plan", "workspace", "full"]
     },
     "launcher": {
       "type": "string",
-      "description": "listed launcher (Claude Code, agy, pi, cursor); unknown refused with choices; omit for Coding default, answer says which"
+      "description": "legacy alias"
     },
     "secret_env": {
       "type": "object",
       "maxProperties": 8,
-      "additionalProperties": { "type": "string" },
-      "description": "NAME → secret-provider reference (op://vault/item/field), never a value; card approval first"
+      "additionalProperties": { "type": "string" }
     },
     "ultracode": {
-      "type": "boolean",
-      "description": "multi-agent workflows; default false"
+      "type": "boolean"
+    },
+    "agy_mode": {
+      "type": "string",
+      "enum": ["boost", "goal", "teamwork"],
+      "description": "agy only; empty: none"
     },
     "worktree": {
       "type": "object",
@@ -85,31 +99,30 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
       "properties": {
         "branch": {
           "type": "string",
-          "description": "the branch to check out (made from the workspace's HEAD when it does not exist)"
+          "description": "branch to check out"
         }
       }
     },
     "tier": {
       "type": "string",
-      "description": "Agent preset from the 模型档位 line, by kind of work (old names work); picked before approval, shown on the card; explicit launcher/model/effort/speed overrides"
+      "description": "optional preset shortcut; explicit launcher/model/effort/speed override"
     },
     "host": {
       "type": "string",
-      "description": "agy (Antigravity companion) or an enabled engine"
+      "description": "agy (companion) or enabled engine"
     },
     "speed": {
       "type": "string",
       "enum": ["standard", "fast", "ultrafast"],
-      "description": "new-start speed; explicit choice overrides the tier. standard/omitted: launcher default. Codex: fast, ultrafast; Claude Code: fast only"
+      "description": "standard default; Codex fast/ultrafast, Claude fast"
     },
     "effort": {
-      "type": "string",
-      "description": "Explicit effort; omit for tier/purpose default."
+      "type": "string"
     },
     "model_aliases": {"type":"object","description":"New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.","additionalProperties":{"type":"string"}},
     "model": {
       "type": "string",
-      "description": "Explicit model id or alias the agent takes; omit for the tier or purpose default."
+      "description": "id or alias"
     }
   }
 }

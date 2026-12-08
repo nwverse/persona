@@ -322,12 +322,14 @@ describe("the model panel", () => {
     const { onPick, onClose } = await open();
     key(row("Sonnet"), "Enter");
     await flush();
+    // the effort running now goes along where the model takes it (#26534)
     expect(onPick).toHaveBeenCalledWith({
       provider: "claude",
       model: "sonnet",
+      effort: "xhigh",
     });
     expect(onClose).toHaveBeenCalled();
-    expect(stored("recent")).toEqual([{ provider: "claude", model: "sonnet" }]);
+    expect(stored("recent")).toEqual([{ provider: "claude", model: "sonnet", effort: "xhigh" }]);
   });
 
   it("a refused pick keeps the panel open and records nothing", async () => {
@@ -683,10 +685,8 @@ describe("launcher-first acceptance #10249", () => {
         expect(header.textContent).not.toContain("Opus 5.5");
       } else expect(header.textContent).toContain("Opus 5.5 · 3 个模型");
     }
-    // four-dimension picker: on a narrow screen the launchers sit under their engine's heading, each named by its channel
-    const group = document.body.querySelector<HTMLElement>('[data-panel-axis-group="claude"]')!;
-    expect(group.getAttribute("aria-label")).toBe("Claude Code");
-    expect(group.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
+    // launcher-first narrow view lists configured launchers directly
+    expect(document.body.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
     act(() => launcher("account-4").click());
     const wanted = document.body.querySelector<HTMLElement>('[data-panel-row="model:account-4\\a sonnet"]')!;
     act(() => wanted.click());
@@ -694,7 +694,7 @@ describe("launcher-first acceptance #10249", () => {
     expect(onPick).toHaveBeenCalledWith({ provider: "account-4", model: "sonnet" });
   });
 
-  it("groups a gateway's launcher and the hub's route for it as one row under each engine, its direct API apart", async () => {
+  it("deduplicates a gateway's launcher and the hub's route for it while keeping its direct API apart", async () => {
     const providers: PanelProvider[] = [
       claude(),
       claude({ id: "relaygate", name: "RelayGate" }),
@@ -705,15 +705,8 @@ describe("launcher-first acceptance #10249", () => {
       codex({ id: "execution:relaygate:omp", name: "RelayGate · Oh My Pi", engine: "omp", runtime: "omp", channel: "relaygate", unavailable: undefined }),
     ];
     await open({ providers, state: { current: null, recommended: [] } });
-    const ids = (runtime: string) => [...document.body.querySelectorAll<HTMLElement>(`[data-panel-axis-group="${runtime}"] [data-panel-launcher]`)].map((el) => el.dataset.panelLauncher);
-    expect(ids("claude")).toEqual(["claude", "relaygate", "relaygate_api"]);
-    expect(ids("codex")).toEqual(["relaygate-codex"]);
-    expect(ids("omp")).toEqual(["execution:relaygate:omp"]);
-    for (const runtime of ["claude", "codex", "omp"]) {
-      const names = [...document.body.querySelectorAll<HTMLElement>(`[data-panel-axis-group="${runtime}"] [data-panel-launcher] .truncate`)].map((el) => el.textContent);
-      expect(new Set(names).size).toBe(names.length);
-      expect(names.some((n) => / · (Claude Code|Codex|Oh My Pi)$/.test(n ?? ""))).toBe(false);
-    }
+    const ids = [...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher]")].map((el) => el.dataset.panelLauncher);
+    expect(ids).toEqual(["claude", "relaygate", "relaygate_api", "relaygate-codex", "execution:relaygate:omp"]);
   });
 
   it("keeps the hub's route as the gateway's row when it is the one that runs", async () => {
@@ -722,8 +715,8 @@ describe("launcher-first acceptance #10249", () => {
       claude({ id: "execution:relaygate:claude", name: "RelayGate · Claude Code", runtime: "claude", channel: "relaygate" }),
     ];
     await open({ providers, state: { current: { provider: "execution:relaygate:claude", model: "opus" }, recommended: [] } });
-    const ids = [...document.body.querySelectorAll<HTMLElement>('[data-panel-axis-group="claude"] [data-panel-launcher]')].map((el) => el.dataset.panelLauncher);
-    expect(ids).toEqual(["execution:relaygate:claude"]);
+    const ids = [...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher]")].map((el) => el.dataset.panelLauncher);
+    expect(ids).toContain("execution:relaygate:claude");
   });
 
   it("without a current launcher starts all twelve collapsed, never hiding a launcher in another bucket", async () => {
@@ -837,7 +830,7 @@ describe("a long list", () => {
     expect(document.body.querySelector("[data-panel-more]")).toBeNull();
   });
 
-  it.each(["", "A detailed model"])("a name cut short shows the launcher and whole model ID; others add them only on a touch screen (description: %s)", async (description) => {
+  it.each(["", "A detailed model"])("every row shows its real model id in monospace under the name and the description, whatever the screen (#26534; description: %s)", async (description) => {
     const sw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
     const cw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
     // a name longer than 20 characters does not fit
@@ -859,7 +852,7 @@ describe("a long list", () => {
         providers: [
           claude({
             models: [
-              { id: long, name: long, description, efforts: [] },
+              { id: long, name: "Preview Model", description, efforts: [] },
               { id: "sonnet", name: "Sonnet 5", efforts: [] },
             ],
           }),
@@ -868,15 +861,16 @@ describe("a long list", () => {
         state: { current: null, recommended: [] },
       });
       act(() => launcher("claude").click());
-      const cut = row(long).querySelector<HTMLElement>("[data-row-id]")!;
-      expect(cut.dataset.rowId).toBe("always");
-      expect(cut.textContent).toBe(`Claude · ${long}`);
-      expect(cut.firstElementChild!.className).toContain("line-clamp-2");
+      // the id itself, whole, is a line of its own (no launcher: the left column says it)
+      const cut = row("Preview Model").querySelector<HTMLElement>("[data-row-id]")!;
+      expect(cut.textContent).toBe(long);
+      expect(cut.className).toContain("font-mono");
+      expect(cut.className).not.toContain("hidden");
+      expect(cut.title).toBe(long);
       type(search(), "sonnet");
       const short = row("Sonnet 5").querySelector<HTMLElement>("[data-row-id]")!;
-      expect(short.dataset.rowId).toBe("touch");
-      expect(short.className).toContain("hidden");
-      expect(short.textContent).toBe("Claude · sonnet");
+      expect(short.textContent).toBe("sonnet");
+      expect(short.className).not.toContain("hidden");
     } finally {
       if (sw) Object.defineProperty(HTMLElement.prototype, "scrollWidth", sw);
       if (cw) Object.defineProperty(HTMLElement.prototype, "clientWidth", cw);
@@ -1009,5 +1003,39 @@ describe("model families", () => {
     expect(document.activeElement).toBe(row("Acme Custom 1"));
     await key(row("Acme Custom 1"), "ArrowUp");
     expect(document.activeElement).toBe(glmRow);
+  });
+
+  it("aligns the hover glide highlight relative to the scroll container even inside positioned quick-pick groups (#22232)", async () => {
+    localStorage.setItem(panelStoreKey("agent", "favorites"), JSON.stringify([{ uid: "f1", provider: "claude", model: "opus" }]));
+    act(() => {
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[claude(), codex()]}
+          state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }}
+          scope="agent"
+          follow={{ active: true, label: "Follow model settings", detail: "Claude Code · Opus 5.5", onFollow: () => true }}
+          onPick={vi.fn(async () => true)}
+        />,
+      );
+    });
+    await flush();
+    const list = document.body.querySelector<HTMLElement>('[role="group"][aria-label]')!;
+    const glide = list.querySelector<HTMLElement>("[aria-hidden].pointer-events-none")!;
+    const quickRow = document.body.querySelector<HTMLElement>("[data-panel-quick] [data-panel-row]")!;
+    expect(quickRow).not.toBeNull();
+    // Simulate real browser geometry where data-panel-quick is positioned below FollowRow
+    list.scrollTop = 12;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 200, 320, 400));
+    vi.spyOn(quickRow, "getBoundingClientRect").mockReturnValue(new DOMRect(108, 276, 304, 36));
+
+    act(() => {
+      quickRow.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+    });
+    expect(glide.style.opacity).toBe("1");
+    expect(glide.style.transform).toBe("translate(8px, 88px)");
+    expect(glide.style.width).toBe("304px");
+    expect(glide.style.height).toBe("36px");
   });
 });

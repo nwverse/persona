@@ -106,6 +106,7 @@ The hub is transport: it passes each manager's view on as the manager wrote it a
   while that manager is online and its hello named the capability. A client takes a manager as absent, and draws the
   surfaces whose scope holds it from its fallback, when the hello lacks the feature, the manager's entry is online
   without the flag, or it never kept a view of that manager; offline and `view: null` are not absence.
+  On the web, navigation badges use already loaded data while the roster or an online capable manager's first view is due.
 - **What a client keeps (D13).** The last view per hub and manager, persisted, through `view: null`, going offline and a
   hub restart; a new epoch replaces it whatever its rev, and a lower rev within an epoch loses. It is dropped when the
   roster no longer lists the manager, at sign-out and on D10's explicit absence. `spec/fixtures/counts/views.json`
@@ -205,8 +206,9 @@ for cards omitted from `keys`, and excluded cards have no `held` entries. A mana
 its line here. `surfaces.json` lists their rules until then. Until the Inbox has a
 core of its own, its count comes into the view as one more input of `Fleet.View`: the number package assistant works
 out today (the Inbox items' `status()` fold), never a record made for it, as the to-dos' did (`todos_needs_you`). Once
-the view's schema carries an id, its row in `surfaces.json` names its `producer`, and the guard fails until it does. The composer's Needs you is not a count id: it stays the `assistant_needs` payload of
-`docs/design/proposals/todos-redesign.md`.
+the view's schema carries an id, its row in `surfaces.json` names its `producer`, and the guard fails until it does. The composer's Needs you is not a count id: it is the conversation's tray
+([protocol.md](protocol.md), "Conversation tray"), which replaced the `assistant_needs` payload of
+`docs/design/proposals/todos-redesign.md` (`docs/design/DECISIONS.md`, 12-08).
 
 ## Changing a count
 
@@ -246,6 +248,26 @@ rules. The fallbacks are deleted at step 13 on conditions, not a date (D14):
 - A manager absent from a surface's scope leaves that surface without a number, and the switcher marks the manager as
   needing an update or offline: never a sum that silently leaves it out.
 - `count_skew` stays for good; `counts_shadow` and `count_fallback` go with the fallbacks.
+
+## Apple projection foundation
+
+The first Apple change for #18022 adds `CountsViewMessage` and `CountsViewStore` to PersonaWire. The app owner
+restores the snapshot for its pairing and credential before processing socket frames. The full-role socket asks
+for `counts_view` and feeds the store each authenticated hello and ordered `counts` message. A successful full roster
+read sets the installed managers in scope and removes views that D10 and D13 discard. Save the changed snapshot
+through the app's background state cache and clear it on sign-out or credential replacement. Discard frames and
+roster responses from superseded connections.
+
+A surface passes its count IDs and manager scope per hub to `resolve`. For this Apple rollout, `number(legacy:)`
+calls the existing whole-surface fallback only when every hub in scope has sent a hello without `counts_view`.
+On a hub that advertises the feature, an absent manager or count ID leaves its surface unknown. A combined
+number needs every requested ID, including Inbox IDs once the manager publishes them. Counts outside the current
+view, such as the Inbox's own number, keep their existing carrier.
+
+On iPhone and iPad, the Agents and Persona navigation badges follow the current assistant and include the other
+paired groups, as the app's shell does. The To-dos drawer and sidebar follow the current hub and assistant. The
+app icon needs the three IDs across its paired hubs. The assistant switcher needs the same three IDs for each
+assistant it shows. Both hide the total on a counts-capable hub until the Inbox ID is available.
 
 ## Checks
 

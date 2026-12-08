@@ -7,7 +7,7 @@ import { parse as parseRoute, type Route } from "./router";
 // (docs/extensions/extensions.md "UI slots") adds the slots (nav_page, overview_card, machine_section), chart, stat_grid, segmented,
 // refresh_after and the render context; an item type the web does not know is skipped, never a white page. An
 // inbox_item (docs/extensions/extensions.md "Inbox items") draws the body of an inbox item from the extension's own connector.
-import { api, ApiError, enc } from "./api";
+import { api, ApiError, CLIENT_PLATFORM, enc } from "./api";
 import { stampedHeaders } from "./manager-choice";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { extRoot } from "./extension-api";
@@ -21,19 +21,19 @@ import type { Comment, Hunk, Thread, TreeEntry } from "./code-view";
 import type { UIColor, UIImageSource, UIRowAction, UIRowControl, UISpark, UITile } from "./extension-ui-v6";
 import { HEALTH_INTAKE_UI } from "./health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "./subscriptions-ui";
-import type { SceneCamera, SceneLabel, ScenePin, SceneShape } from "./extension-wire";
+import type { BindableBoolean, GraphEdge, GraphStep, SceneCamera, SceneLabel, ScenePin, SceneShape, TableComponent } from "./extension-wire";
 import type { UITone } from "./extension-ui-slots";
 import { TONES, toneOf } from "./extension-ui-presentation";
+import { isExprCall } from "./view-expr";
 
 export * from "./extension-ui-slots";
 export * from "./extension-ui-presentation";
 
 /**
- * The UI version the web draws (context.ui_version): all of 13, including a code's navigate (CodeViews.tsx), the map
- * canvas (ViewBody12.tsx), the lazy 3D scene (ViewBody11.tsx), the graph canvas (ViewBody10.tsx), the columns layout
- * (ViewBody8.tsx) and a tile's gauge (ViewBody9.tsx).
+ * The UI version the web advertises for HTTP extension views, including v15 visibility,
+ * graph annotations and steps, and sortable tables with cell styles.
  */
-export const UI_VERSION = 13;
+export const UI_VERSION = 15;
 
 export interface UIAction {
   id: string;
@@ -47,6 +47,8 @@ export interface UIAction {
   push?: UIPush;
   /** UI version 4: values the action carries, sent with the fields' and the component's (these win on a name). */
   values?: Record<string, string>;
+  /** UI version 14: local DataModel mutation map (zero Hub roundtrip). */
+  set?: Record<string, unknown>;
 }
 
 /** A page pushed on the navigation stack (docs/extensions/extensions.md "Page navigation"): drawn with this state, by this ui (the same one
@@ -65,6 +67,7 @@ export interface UIChoice {
 /** One item of a section; which fields it has depends on `type`. */
 export interface UIItem {
   type: "text" | "metric" | "progress" | "row" | "button" | "link" | "field" | "divider" | "chart" | "stat_grid" | "segmented" | "graph" | "map" | string;
+  visible?: BindableBoolean;
   text?: string;
   /** text: body | secondary | caption | code */
   style?: string;
@@ -102,6 +105,8 @@ export interface UIItem {
   columns?: { title: string; align?: "start" | "end" | string }[];
   rows?: string[][];
   caption?: string;
+  sortable?: TableComponent["sortable"];
+  cell_styles?: TableComponent["cell_styles"];
   /** empty: a button to do something about it */
   button?: { title: string; action: UIAction };
   /** UI version 4 (#2951): header */
@@ -174,7 +179,8 @@ export interface UIItem {
   latest?: string;
   /** UI version 10 (#9727), graph: its nodes, edges, folds, layout, direction and the node drawn as selected (its id) */
   nodes?: UIGraphNode[];
-  edges?: { from: string; to: string }[];
+  edges?: GraphEdge[];
+  steps?: GraphStep[];
   folded?: string[];
   layout?: UIGraph["layout"];
   direction?: UIGraph["direction"];
@@ -303,7 +309,8 @@ export interface UIGraph {
   /** Keeps the person's pan, zoom and folding across redraws of the page. */
   key?: string;
   nodes: UIGraphNode[];
-  edges: { from: string; to: string }[];
+  edges: GraphEdge[];
+  steps?: GraphStep[];
   layout?: "tree" | "layered" | string;
   direction?: "right" | "down" | string;
   /** A node's id: drawn as selected, and the canvas opens centred on it. */
@@ -385,6 +392,7 @@ export interface UIMap {
 export interface UISection {
   title?: string;
   footer?: string;
+  visible?: BindableBoolean;
   items: UIItem[];
   key?: string;
   more?: UIMore;
@@ -407,6 +415,12 @@ export interface UISectionLink {
   action: UIAction;
 }
 
+/** A card's page without its leading section keyed `status`: the line a pinned card's count row says instead (#23000).
+ *  A `status` section anywhere else stays. */
+export function withoutLeadingStatus(view: UIView): UIView {
+  return view.sections[0]?.key === "status" ? { ...view, sections: view.sections.slice(1) } : view;
+}
+
 export interface UIView {
   title?: string;
   sections: UISection[];
@@ -422,6 +436,10 @@ export interface UIView {
   layout?: "stack" | "split" | "columns" | string;
   /** UI version 5: the pending review's bar */
   review?: UIReview;
+  /** UI version 14: bounded client-local reactive DataModel. */
+  model?: Record<string, unknown>;
+  /** UI version 14: preferred display mode ("inline" | "side_panel" | "fullscreen"). */
+  display_mode?: "inline" | "side_panel" | "fullscreen" | string;
 }
 
 /** The pending review (UI version 5): how many drafts, a summary sent as name with the button pressed, discard. */
@@ -478,7 +496,9 @@ export function uiContext(context?: UIContext): UIContextSent {
     tz = undefined;
   }
   const locale = typeof navigator !== "undefined" ? navigator.language || undefined : undefined;
-  const platform = typeof window !== "undefined" && window.personaDesktop ? "desktop" : "web";
+  // REST headers identify the Web renderer. Keep the desktop surface hint in
+  // the existing render context for compatibility with older hubs and pages.
+  const platform = typeof window !== "undefined" && window.personaDesktop ? "desktop" : CLIENT_PLATFORM;
   const out: UIContextSent = { platform, ui_version: UI_VERSION };
   if (tz) out.tz = tz;
   if (locale) out.locale = locale;
@@ -535,10 +555,11 @@ export const actUI = (extension: string, ui: string, action: string, opts: {
   }));
 
 /**
- * The extension said this is not its gateway (a launcher_section without `hosts` is listed on every launcher; docs/extensions/extensions.md
- * "Declarative UI"): 404 {code: "unsupported"}. The section is hidden, not an error.
+ * A section declined this gateway, or the hub found no view for this client.
+ * Embedded sections are hidden and full pages show the reason.
  */
-export const isUnsupported = (e: unknown) => e instanceof ApiError && e.status === 404 && e.code === "unsupported";
+export const isUnsupported = (e: unknown): e is ApiError & { status: 404; code: "unsupported" | "unsupported_client" } =>
+  e instanceof ApiError && e.status === 404 && (e.code === "unsupported" || e.code === "unsupported_client");
 
 // ── reading a view ──────────────────────────────────────
 
@@ -588,6 +609,7 @@ export function outcome(
   const track = r.open_url ? extensionTrackRoute(r.open_url) : undefined;
   const source = !!item && !!r.open_url && inboxSourceItem(r.open_url) === item;
   const settings = r.open_url && extension ? extensionSettingsIntent(r.open_url, extension) : undefined;
+  const phone = !!r.open_url && isPhoneSettingsURL(r.open_url);
   const ask = extension === SUBSCRIPTIONS_UI && r.open_url ? askText(r.open_url) : undefined;
   const compose = r.open_url ? composeText(r.open_url) : undefined;
   const push = readPush(r.push);
@@ -597,7 +619,8 @@ export function outcome(
     ...(r.items?.length ? { items: r.items } : {}),
     // UI version 5: lines for a diff, or components in place, say enough
     reload: !r.view && !r.toast && !r.open_url && !push && !pop && !r.items?.length && !r.lines,
-    toast: r.toast || undefined,
+    // The web has no phone settings page: say where it is instead of the extension's own toast.
+    toast: phone ? phoneSettingsNote() : r.toast || undefined,
     url,
     ...(source ? { source: true as const } : {}),
     ...(settings ? { settings } : {}),
@@ -680,6 +703,19 @@ export function inboxSourceItem(url: string): string | undefined {
 
 export type ExtensionSettingsIntent = { prefill?: string };
 
+/** The phone's own settings (extension.PhoneSettingsURL on the hub), matched exactly as the hub allows it. */
+export const PHONE_SETTINGS_URL = "persona://settings/connectors/phone";
+
+/** Whether an action's link is the phone's own settings. Any look-alike (a slash, query, other case) is not. */
+export function isPhoneSettingsURL(url: string): boolean {
+  return url === PHONE_SETTINGS_URL;
+}
+
+/** What the web says for that link: the page is on the Android phone, not here. */
+export function phoneSettingsNote(): string {
+  return t("lib-extension-ui.phone_settings_on_android");
+}
+
 /** The extension can propose values for its own settings. The workbench supplies its assistant and extension IDs. */
 export function extensionSettingsIntent(url: string, extension: string): ExtensionSettingsIntent | undefined {
   const m = /^persona:\/\/settings\/extensions\/([^/?#]+)(?:\?([^#]*))?$/.exec(canonicalAppURL(url));
@@ -708,6 +744,7 @@ export const KNOWN_ITEMS: readonly string[] = [
   "graph", // UI version 10
   "scene", // UI version 11
   "map", // UI version 12
+  "cell_strip", "matrix_grid", "diagram", "formula", "control_bar", // UI version 14
 ];
 
 /** An item the web can draw: a known type with what it needs to be drawn at all (a chart with points, a grid with stats). */
@@ -756,6 +793,17 @@ function drawable(it: unknown): it is UIItem {
     // UI version 12: an interactive map with required alt text and valid geometry
     case "map":
       return Boolean(readMap(it));
+    // UI version 14: reactive visual primitives & local controls
+    case "cell_strip":
+      return Array.isArray(it.cells) && it.cells.length > 0 && it.cells.every(isObject);
+    case "matrix_grid":
+      return typeof it.columns === "number" && it.columns >= 1 && Array.isArray(it.cells) && it.cells.length > 0;
+    case "diagram":
+      return typeof it.alt === "string" && !!it.alt && Array.isArray(it.view_box) && it.view_box.length === 4 && Array.isArray(it.nodes) && it.nodes.length > 0;
+    case "formula":
+      return Array.isArray(it.terms) && it.terms.length > 0;
+    case "control_bar":
+      return (it.kind === "pills" || it.kind === "slider") && typeof it.bind === "string" && !!it.bind;
     default:
       return true;
   }
@@ -781,6 +829,7 @@ export function readView(raw: unknown, opts: { html?: boolean } = {}): UIView {
     sections.push({
       ...(typeof s.title === "string" ? { title: s.title } : {}),
       ...(footer ? { footer } : {}),
+      ...(typeof s.visible === "boolean" || isExprCall(s.visible) ? { visible: s.visible } : {}),
       items: kept,
       ...(typeof s.key === "string" && s.key ? { key: s.key } : {}),
       ...(more ? { more } : {}),
@@ -792,6 +841,10 @@ export function readView(raw: unknown, opts: { html?: boolean } = {}): UIView {
   if (typeof raw.title === "string") view.title = raw.title;
   if (typeof raw.state === "string") view.state = raw.state;
   if (typeof raw.refresh_after === "number") view.refresh_after = raw.refresh_after;
+  if (isObject(raw.model)) view.model = raw.model;
+  if (raw.display_mode === "inline" || raw.display_mode === "side_panel" || raw.display_mode === "fullscreen") {
+    view.display_mode = raw.display_mode;
+  }
   if (isObject(raw.search) && readAction(raw.search.action)) {
     view.search = {
       action: readAction(raw.search.action)!,
@@ -901,14 +954,42 @@ export function readGraph(raw: unknown): UIGraph | undefined {
     byId.set(node.id, node);
   }
   if (!byId.size) return undefined;
-  const edges: { from: string; to: string }[] = [];
+  const edges: GraphEdge[] = [];
   for (const e of Array.isArray(raw.edges) ? raw.edges : []) {
     if (!isObject(e) || typeof e.from !== "string" || typeof e.to !== "string") continue;
     if (e.from === e.to || !byId.has(e.from) || !byId.has(e.to)) continue;
     if (edges.some((x) => x.from === e.from && x.to === e.to)) continue;
-    edges.push({ from: e.from, to: e.to });
+    edges.push({
+      from: e.from,
+      to: e.to,
+      ...(typeof e.label === "string" && e.label.trim() && { label: Array.from(e.label).slice(0, 40).join("") }),
+      ...(typeof e.tone === "string" && TONES.includes(e.tone) && { tone: toneOf(e.tone) }),
+    });
   }
   const out: UIGraph = { nodes: [...byId.values()], edges };
+  if (Array.isArray(raw.steps)) {
+    const steps: GraphStep[] = [];
+    for (const step of raw.steps.slice(0, 20)) {
+      if (!isObject(step) || typeof step.title !== "string" || !step.title.trim()) continue;
+      const nodes = Array.isArray(step.nodes)
+        ? step.nodes.slice(0, 60).filter((id): id is string => typeof id === "string" && byId.has(id))
+        : undefined;
+      const stepEdges = Array.isArray(step.edges)
+        ? step.edges.slice(0, 120)
+          .flatMap((ref) => {
+            if (!isObject(ref) || typeof ref.from !== "string" || typeof ref.to !== "string") return [];
+            return edges.some((edge) => edge.from === ref.from && edge.to === ref.to) ? [{ from: ref.from, to: ref.to }] : [];
+          })
+        : undefined;
+      steps.push({
+        title: Array.from(step.title).slice(0, 120).join(""),
+        ...(typeof step.detail === "string" && { detail: Array.from(step.detail).slice(0, 500).join("") }),
+        nodes,
+        edges: stepEdges,
+      });
+    }
+    if (steps.length) out.steps = steps;
+  }
   if (typeof raw.key === "string" && raw.key) out.key = raw.key;
   if (raw.layout === "tree" || raw.layout === "layered") out.layout = raw.layout;
   if (raw.direction === "right" || raw.direction === "down") out.direction = raw.direction;
@@ -1046,7 +1127,8 @@ function readItem(it: UIItem): UIItem {
     const graph = readGraph(raw);
     if (graph) out.nodes = graph.nodes as unknown as UIItem["nodes"];
     else delete out.nodes;
-    out.edges = graph?.edges as unknown as UIItem["edges"];
+    out.edges = graph?.edges;
+    out.steps = graph?.steps;
     out.folded = graph?.folded as unknown as UIItem["folded"];
     if (graph?.layout) out.layout = graph.layout as UIItem["layout"];
     else delete out.layout;

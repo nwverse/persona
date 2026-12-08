@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -119,6 +119,50 @@ describe('MCP proxy (#7333)', { timeout: 15_000 }, () => {
     assert.match(list.result.content[0].text, /todo_create, agents_list/)
     const unknown = await call('tools/call', { name: 'persona_call', arguments: { name: 'nope' } })
     assert.match(unknown.error.message, /unknown tool nope/)
+  })
+
+  it('keeps an oversized catalog within 8 KB and can find a deferred tool by query', async (t) => {
+    const neighbors = Array.from({ length: 300 }, (_, i) => ({
+      name: `extension_tool_${i}`,
+      description: 'Look up an item.',
+      inputSchema: { type: 'object', properties: {} },
+    }))
+    const tool = { name: 'mail_search', description: 'Search mail', inputSchema: {
+      type: 'object', required: ['query'], properties: { query: { type: 'string' } },
+    } }
+    const { call } = proxied(t, [...neighbors, tool])
+    await call('tools/list', {})
+    const catalog = (await call('tools/call', { name: 'persona_call', arguments: {} })).result.content[0].text
+    const bytes = Buffer.byteLength(catalog)
+    assert.ok(bytes <= 8000, `${bytes} bytes`)
+    t.diagnostic(`301-tool catalog: ${bytes} bytes`)
+    assert.match(catalog, /extension: extension_tool_0/)
+    assert.match(catalog, /Use query/)
+    const result = await call('tools/call', { name: 'persona_call', arguments: { query: 'MAIL_SEARCH' } })
+    const text = result.result.content[0].text
+    assert.ok(text.includes(`- mail_search: Search mail Arguments: ${JSON.stringify(tool.inputSchema)}`), text)
+    assert.doesNotMatch(text, /extension_tool_/)
+  })
+
+  it('adds a schema signature to deferred tool errors and leaves direct calls alone', async (t) => {
+    const { call } = proxied(t, [{
+      name: 'agent_send', inputSchema: {
+        type: 'object', required: ['machine', 'session_id', 'text'],
+        properties: { machine: { type: 'string' }, session_id: { type: 'string' }, text: { type: 'string' }, resume: { type: 'boolean' } },
+      },
+    }])
+    await call('tools/list', {})
+    const missing = await call('tools/call', { name: 'persona_call', arguments: { name: 'agent_send', arguments: {} } })
+    assert.equal(missing.result.isError, true)
+    assert.equal(missing.result.content[0].text, 'text is empty\nparams: machine*, session_id*, text*, resume')
+    const wrongType = await call('tools/call', { name: 'persona_call', arguments: { name: 'agent_send', arguments: [] } })
+    assert.equal(wrongType.error.code, -32602)
+    assert.equal(wrongType.error.message, 'arguments must be a JSON object\nparams: machine*, session_id*, text*, resume')
+    const direct = await call('tools/call', { name: 'agent_send', arguments: {} })
+    assert.equal(direct.result.content[0].text, 'text is empty')
+    const input = { text: 'Send a message' }
+    const success = await call('tools/call', { name: 'persona_call', arguments: { name: 'agent_send', arguments: input } })
+    assert.deepEqual(JSON.parse(success.result.content[0].text), { name: 'agent_send', args: input })
   })
 
   it('runs as a self-contained entry after its source generation loses every other file', async (t) => {
@@ -440,6 +484,56 @@ describe('MCP proxy assistant alwaysLoad filtering', { timeout: 15_000 }, () => 
     const via = await call('tools/call', { name: 'persona_call', arguments: { name: 'kb_get', arguments: {} } })
     assert.deepEqual(JSON.parse(via.result.content[0].text), { name: 'kb_get', args: {} })
   })
+
+  it('caps assistant alwaysLoad declarations to stay within agy eager budget and keeps command gates + core tools eager', async (t) => {
+    const goldenDir = fileURLToPath(new URL('../../../server/internal/hub/testdata/prompts/mcp_tools/assistant', import.meta.url))
+    const coreNames = new Set([
+      'agent_archive', 'agent_interrupt', 'agent_read', 'agent_send', 'agent_start', 'agent_supervise', 'agents_list',
+      'ask_user', 'cancel_followup', 'conversation_read', 'conversation_send', 'conversations_list', 'interaction_answer',
+      'kb_get', 'kb_list', 'kb_search', 'kb_update', 'list_followups', 'machines_list', 'model_profiles_list', 'notify_user',
+      'persona_settings', 'schedule_followup', 'schedule_routine', 'supervision_finish', 'task_plan', 'task_review',
+      'task_scope', 'todo_get', 'todo_list', 'todo_update',
+    ])
+    const catalog = readdirSync(goldenDir).filter((f) => f.endsWith('.golden')).sort().map((file) => {
+      const parsed = JSON.parse(readFileSync(join(goldenDir, file), 'utf8'))
+      return {
+        name: parsed.name,
+        description: parsed.description,
+        inputSchema: parsed.input_schema,
+        ...(coreNames.has(parsed.name) ? { _meta: { 'anthropic/alwaysLoad': true } } : {}),
+      }
+    })
+    catalog.push({
+      name: 'chat_api',
+      description: 'Run the `ex` helper of the chat skill: `args` are the words after `ex`, e.g. ["GET", "/me"], ["GET", "/conversations?scope=group&limit=100"], ["POST", "/conversations/FEED_ID/messages", "{\\"text\\":\\"hi\\"}"]. Reads run at once; writes other people see are confirmed on the phone first, and a refusal comes back as the result. Returns what ex prints.',
+      inputSchema: { type: 'object', required: ['args'], properties: { args: { type: 'array', items: { type: 'string' }, description: 'The words after ex: METHOD PATH [JSON body] and its flags, one per item' } } },
+      _meta: { 'anthropic/alwaysLoad': true },
+    })
+
+    const { call } = proxied(t, catalog)
+    const listed = await call('tools/list', {})
+    const declared = listed.result.tools
+    const names = declared.map((x) => x.name)
+    const weightedBytes = declared.reduce((sum, x) => sum + toolBytes(x) + 256, 0)
+    assert.ok(weightedBytes <= 16_000, `assistant declarations (${weightedBytes} B) must stay under 16 KB weighted budget`)
+    for (const eager of ['chat_api', 'ask_user', 'notify_user', 'agents_list', 'agent_read', 'todo_list', 'todo_get', 'kb_search', 'kb_get', 'conversations_list', 'persona_call']) {
+      assert.ok(names.includes(eager), `expected eager assistant tool ${eager}, got ${names}`)
+    }
+    const dispatch = declared.find((x) => x.name === 'persona_call')
+    assert.ok(declared.every((x) => x === dispatch || toolBytes(x) > toolBytes(dispatch)), 'persona_call stays strictly smallest')
+
+    // Bulky overflow tools (e.g., task_plan, task_review) stay discoverable and callable through persona_call.
+    assert.ok(!names.includes('task_review'), 'bulky task_review stays behind persona_call instead of overflowing eager budget')
+    const summary = (await call('tools/call', { name: 'persona_call', arguments: {} })).result.content[0].text
+    assert.ok(Buffer.byteLength(summary) <= 8000)
+    assert.match(summary, /\btask_review\b/)
+    assert.match(summary, /\btask_plan\b/)
+    const forwarded = await call('tools/call', {
+      name: 'persona_call',
+      arguments: { name: 'task_plan', arguments: { tasks: [] } },
+    })
+    assert.deepEqual(JSON.parse(forwarded.result.content[0].text), { name: 'task_plan', args: { tasks: [] } })
+  })
 })
 
 describe('MCP proxy --agent mode (#15822)', { timeout: 15_000 }, () => {
@@ -504,8 +598,8 @@ describe('MCP proxy --agent mode (#15822)', { timeout: 15_000 }, () => {
     const planCall = await call('tools/call', { name: 'task_plan', arguments: { tasks: [] } })
     assert.deepEqual(JSON.parse(planCall.result.content[0].text), { name: 'task_plan', args: { tasks: [] } })
     const summary = (await call('tools/call', { name: 'persona_call', arguments: {} })).result.content[0].text
-    assert.match(summary, /- mail_tool_4:/)
-    assert.match(summary, /- todo_repositories_get:/)
+    assert.match(summary, /\bmail_tool_4\b/)
+    assert.match(summary, /\btodo_repositories_get\b/)
     assert.doesNotMatch(summary, /- task_plan:/)
     const overflowCall = await call('tools/call', { name: 'persona_call', arguments: { name: 'mail_tool_4', arguments: { id: 'p1' } } })
     assert.deepEqual(JSON.parse(overflowCall.result.content[0].text), { name: 'mail_tool_4', args: { id: 'p1' } })
@@ -531,6 +625,27 @@ describe('MCP proxy --agent mode (#15822)', { timeout: 15_000 }, () => {
       const via = await call('tools/call', { name: 'persona_call', arguments: { name: forbidden, arguments: {} } })
       assert.match(via.error.message, new RegExp(`unknown tool ${forbidden}`))
     }
+  })
+
+  it('does not greedily backfill secondary phone/mail tools when agent core tools are present', async (t) => {
+    const workerCatalog = [...bulkSecondary, reportTool, smallCore, bigCore, spawnTool]
+    const { call } = proxied(t, workerCatalog, { proxyArgs: ['--agent'] })
+    const listed = await call('tools/list', {})
+    const declared = listed.result.tools
+    const names = declared.map((x) => x.name)
+    assert.deepEqual(names, ['report_to_supervisor', 'file_transfer', 'task_spawn', 'persona_call'])
+    const summary = (await call('tools/call', { name: 'persona_call', arguments: {} })).result.content[0].text
+    assert.match(summary, /\bphone_tool_0\b/)
+    assert.match(summary, /\bmail_tool_0\b/)
+    const via = await call('tools/call', { name: 'persona_call', arguments: { name: 'phone_tool_0', arguments: { id: 'p0' } } })
+    assert.deepEqual(JSON.parse(via.result.content[0].text), { name: 'phone_tool_0', args: { id: 'p0' } })
+  })
+
+  it('falls back to budgeting non-core tools in --agent mode when no core tools exist', async (t) => {
+    const { call } = proxied(t, bulkSecondary.slice(0, 3), { proxyArgs: ['--agent'] })
+    const listed = await call('tools/list', {})
+    const names = listed.result.tools.map((x) => x.name)
+    assert.deepEqual(names, ['phone_tool_0', 'phone_tool_1', 'phone_tool_2', 'persona_call'])
   })
 })
 

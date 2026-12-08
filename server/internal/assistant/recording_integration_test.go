@@ -18,6 +18,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,9 +43,9 @@ func TestDayRecapClockIsTheEveningRoutines(t *testing.T) {
 	if h, m := s.eveningClock(); h != 19 || m != 15 {
 		t.Fatalf("off %d:%d", h, m)
 	}
-	sc, _ := s.lockedSchedule(context.Background())
-	sc.tasks = slices.DeleteFunc(sc.tasks, func(t Task) bool { return t.ID == "evening" })
-	sc.mu.Unlock()
+	sc, _ := s.schedule().LockedSchedule(context.Background())
+	sc.Tasks = slices.DeleteFunc(sc.Tasks, func(t schedule.Task) bool { return t.ID == "evening" })
+	sc.Mu.Unlock()
 	if h, m := s.eveningClock(); h != -1 || m != -1 {
 		t.Fatalf("without one %d:%d", h, m)
 	}
@@ -968,11 +970,11 @@ func TestMeetingRoomTools(t *testing.T) {
 func TestMeetingRoomRunsOnTheCLI(t *testing.T) {
 	r := newRoomFixture(t)
 	ctx := context.Background()
-	if err := r.s.store().PutSetting(ctx, modelRecordKey("assistant"), json.RawMessage(`{"revision":1,"binding":{"runtime":"agentsdk"}}`)); err != nil {
+	if err := r.s.store().PutSetting(ctx, models.ModelRecordKey("assistant"), json.RawMessage(`{"revision":1,"binding":{"runtime":"agentsdk"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	main := map[string]any{}
-	if err := r.s.applyModel(ctx, "assistant", main); err != nil || main["runtime"] != nil {
+	if err := r.s.models().ApplyModel(ctx, "assistant", main); err != nil || main["runtime"] != nil {
 		t.Fatalf("the main chat %v %v", main, err)
 	}
 	r.roomUp(meetingRec, "participant")
@@ -985,7 +987,7 @@ func TestMeetingRoomRunsOnTheCLI(t *testing.T) {
 // A room's row in the lists the apps and the extensions read (GET /api/v1/sessions) is the assistant's (its
 // guest-meeting/<recording id> directory counts as the assistant's since #6077) and says its origin meeting, its
 // recording and its title, so that the voice extension refuses an ordinary call bound to it (meeting_room) and the apps
-// leave its voice button out. Another row the book has an origin for is not an assistant's conversation and says none.
+// leave its voice button out. Another row the book has an origin for stays an Agent's row and says it too (#21779).
 func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	ft := newFleetTest(t)
 	machine, _ := ft.s.fleetMachine("mac")
@@ -1000,14 +1002,15 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	ft.s.titleFixed("mac", sid, started, titleMeeting, "Design review")
 	ft.s.originSet(ctx, "mac", "agent", OriginTask, "task1", "")
 	rows := map[string]proto.Session{}
-	for _, sess := range ft.s.decoratedUnarchived("mac") {
+	list, _ := ft.s.decoratedUnarchived("mac", true)
+	for _, sess := range list {
 		rows[sess.SessionID] = sess
 	}
 	if r := rows[sid]; !r.Assistant || r.Origin != OriginMeeting || r.OriginRef != meetingRec || !strings.Contains(r.Title, "Design review") {
 		t.Fatalf("the room's row: assistant %v, origin %q %q, title %q", r.Assistant, r.Origin, r.OriginRef, r.Title)
 	}
-	if r := rows["agent"]; r.Origin != "" || r.OriginRef != "" || r.Title != "Fix the build" {
-		t.Fatalf("an agent's row: origin %q %q, title %q", r.Origin, r.OriginRef, r.Title)
+	if r := rows["agent"]; r.Assistant || r.Origin != OriginTask || r.OriginRef != "task1" || r.Title != "Fix the build" {
+		t.Fatalf("an agent's row: assistant %v, origin %q %q, title %q", r.Assistant, r.Origin, r.OriginRef, r.Title)
 	}
 	if r, ok := ft.s.decoratedSession("mac", sid); !ok || r.Origin != OriginMeeting || r.OriginRef != meetingRec {
 		t.Fatalf("the room's row alone: %v %q %q", ok, r.Origin, r.OriginRef)

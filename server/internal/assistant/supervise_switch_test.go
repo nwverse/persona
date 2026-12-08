@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -36,17 +38,6 @@ func putAutoSupervision(t *testing.T, s *Service, on bool) map[string]any {
 	return view
 }
 
-func getAssistantView(t *testing.T, s *Service) map[string]any {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
-	var view map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || rec.Code != http.StatusOK {
-		t.Fatalf("GET: %d %v %s", rec.Code, err, rec.Body.String())
-	}
-	return view
-}
-
 // setAutoSupervisionQuietly saves the switch without the settings-changed hook: what a timer, a drain or a restart finds
 // when the switch was turned off a moment before they run.
 func setAutoSupervisionQuietly(t *testing.T, s *Service, on bool) {
@@ -68,20 +59,6 @@ func setSupervisionModeQuietly(t *testing.T, s *Service, mode string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// restartedService is a new manager on the database st that keeps the saved settings (a restart does not rewrite them
-// the way the other fixtures do) and finds the main conversation where it was.
-func restartedService(t *testing.T, st Store) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	s := newServiceOn(t, f, st)
-	shortSupervise(t, s)
-	f.hello.Assistant.MachineID = "server"
-	f.known["conv1"] = true
-	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	return s, f
 }
 
 // queuedSupervise counts the supervision messages in conversation to's saved relay queue.
@@ -147,50 +124,52 @@ func TestAutoSupervisionSwitchDefaultsOnAndSurvivesRestart(t *testing.T) {
 }
 
 func TestAutoSupervisionOffGathersAndSchedulesNothing(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
-	putAutoSupervision(t, s, false)
-	before := len(f.notices())
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "off-1", Minutes: 50})
-	s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "off-2"})
-	s.restoreDigest([]superviseSignal{{Todo: todo.ID, Kind: sigInterrupted, Key: "off-3"}}, time.Now(), time.Time{})
-	if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
-		t.Fatalf("gathered while off: memory=%d durable=%d timer=%v", mem, durable, timer)
-	}
-	time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check, nothing must go out over a window several digest ticks long; there is no event to wait for
-	if got := len(f.notices()) - before; got != 0 {
-		t.Fatalf("%d supervision message(s) went out while off", got)
-	}
-	// The ledger is still kept: the task and its supervision are there.
-	if now := todoNow(s, todo.ID); now.Supervision == nil || now.DoneAt != nil {
-		t.Fatalf("the task ledger changed: %+v", now)
-	}
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+		putAutoSupervision(t, s, false)
+		before := len(f.notices())
+		s.signal(superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "off-1", Minutes: 50})
+		s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "off-2"})
+		s.restoreDigest([]superviseSignal{{Todo: todo.ID, Kind: sigInterrupted, Key: "off-3"}}, time.Now(), time.Time{})
+		if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
+			t.Fatalf("gathered while off: memory=%d durable=%d timer=%v", mem, durable, timer)
+		}
+		time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check, nothing must go out over a window several digest ticks long; there is no event to wait for
+		if got := len(f.notices()) - before; got != 0 {
+			t.Fatalf("%d supervision message(s) went out while off", got)
+		}
+		// The ledger is still kept: the task and its supervision are there.
+		if now := todoNow(s, todo.ID); now.Supervision == nil || now.DoneAt != nil {
+			t.Fatalf("the task ledger changed: %+v", now)
+		}
+	})
 }
 
 // Turned back on, only what happens afterwards is told: what was gathered or queued while on, and withdrawn when it was
 // turned off, is not replayed.
 func TestAutoSupervisionOnAgainTakesOnlyNewEvents(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour} // gathered, not yet sent
-	old := superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "before-off", Detail: "cut off"}
-	s.signal(old)
-	if mem, durable, _ := gatheredSignals(s); mem != 1 || durable != 1 {
-		t.Fatalf("not gathered before the switch was turned off: memory=%d durable=%d", mem, durable)
-	}
-	putAutoSupervision(t, s, false)
-	if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
-		t.Fatalf("not withdrawn: memory=%d durable=%d timer=%v", mem, durable, timer)
-	}
-	s.superviseTimes = shortSuperviseTimings
-	putAutoSupervision(t, s, true)
-	time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
-	if n := f.notices(); len(n) != 0 {
-		t.Fatalf("a withdrawn signal was replayed after the switch was turned on: %q", n)
-	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "after-on", Detail: "cut off again"})
-	waitFor(t, "the new event's message", func() bool { return len(f.notices()) == 1 })
-	if n := f.notices()[0]; strings.Contains(n, "before-off") || !strings.Contains(n, "cut off again") {
-		t.Fatalf("message: %s", n)
-	}
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour} // gathered, not yet sent
+		old := superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "before-off", Detail: "cut off"}
+		s.signal(old)
+		if mem, durable, _ := gatheredSignals(s); mem != 1 || durable != 1 {
+			t.Fatalf("not gathered before the switch was turned off: memory=%d durable=%d", mem, durable)
+		}
+		putAutoSupervision(t, s, false)
+		if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
+			t.Fatalf("not withdrawn: memory=%d durable=%d timer=%v", mem, durable, timer)
+		}
+		s.superviseTimes = shortSuperviseTimings
+		putAutoSupervision(t, s, true)
+		time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
+		if n := f.notices(); len(n) != 0 {
+			t.Fatalf("a withdrawn signal was replayed after the switch was turned on: %q", n)
+		}
+		s.signal(superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "after-on", Detail: "cut off again"})
+		waitFor(t, "the new event's message", func() bool { return len(f.notices()) == 1 })
+		if n := f.notices()[0]; strings.Contains(n, "before-off") || !strings.Contains(n, "cut off again") {
+			t.Fatalf("message: %s", n)
+		}
+	})
 }
 
 // Hub queueing: a digest waiting behind a working conversation is taken off the queue and its outbox entry with it; the
@@ -234,25 +213,26 @@ func TestAutoSupervisionOffWithdrawsQueuedDigest(t *testing.T) {
 
 // A timer that was already running when the switch went off sends nothing, and what it held is withdrawn.
 func TestAutoSupervisionOffStopsARunningDigestTimer(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "timer", Detail: "cut off"})
-	if mem, _, timer := gatheredSignals(s); mem != 1 || !timer {
-		t.Fatalf("fixture: memory=%d timer=%v", mem, timer)
-	}
-	setAutoSupervisionQuietly(t, s, false)      // no hook: the timer fires into the off switch
-	time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
-	if n := f.notices(); len(n) != 0 {
-		t.Fatalf("the timer sent %q", n)
-	}
-	s.supervise.mu.Lock()
-	last := s.supervise.last
-	s.supervise.mu.Unlock()
-	if !last.IsZero() {
-		t.Fatalf("a digest pass was counted while off: last message at %v", last)
-	}
-	if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
-		t.Fatalf("after the timer: memory=%d durable=%d timer=%v", mem, durable, timer)
-	}
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+		s.signal(superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "timer", Detail: "cut off"})
+		if mem, _, timer := gatheredSignals(s); mem != 1 || !timer {
+			t.Fatalf("fixture: memory=%d timer=%v", mem, timer)
+		}
+		setAutoSupervisionQuietly(t, s, false)      // no hook: the timer fires into the off switch
+		time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
+		if n := f.notices(); len(n) != 0 {
+			t.Fatalf("the timer sent %q", n)
+		}
+		s.supervise.mu.Lock()
+		last := s.supervise.last
+		s.supervise.mu.Unlock()
+		if !last.IsZero() {
+			t.Fatalf("a digest pass was counted while off: last message at %v", last)
+		}
+		if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
+			t.Fatalf("after the timer: memory=%d durable=%d timer=%v", mem, durable, timer)
+		}
+	})
 }
 
 // The digest that waits for its turn: it was started while the switch was on (a timer fired, another digest was still being
@@ -718,25 +698,6 @@ func TestAutoSupervisionPersonaSettingsToolSwitchesAtOnce(t *testing.T) {
 
 // ---- the three modes: all, outcomes, off (#16417) ----
 
-// putAssistant writes body to PUT /api/v1/assistant and answers the status and the view.
-func putAssistant(t *testing.T, s *Service, body string) (int, map[string]any) {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
-	var view map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &view)
-	return rec.Code, view
-}
-
-func putSupervisionMode(t *testing.T, s *Service, mode string) map[string]any {
-	t.Helper()
-	code, view := putAssistant(t, s, `{"auto_supervision_mode":"`+mode+`"}`)
-	if code != http.StatusOK {
-		t.Fatalf("PUT mode %s: %d %v", mode, code, view)
-	}
-	return view
-}
-
 func savedSupervision(t *testing.T, s *Service) (string, *bool) {
 	t.Helper()
 	v := s.settings(context.Background())
@@ -870,24 +831,25 @@ func TestAutoSupervisionModeAPIKeepsTheSwitchCompatible(t *testing.T) {
 
 // outcomes gathers and sends a task's stop, and gathers nothing of the routine checks while it runs.
 func TestAutoSupervisionOutcomesSendsOutcomesOnly(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
-	putSupervisionMode(t, s, "outcomes")
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "o-stalled", Minutes: 50})
-	s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: "o-noprogress"})
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReport, Report: upReportProgress, Key: "o-progress"})
-	s.restoreDigest([]superviseSignal{{Todo: todo.ID, Kind: sigEstimateDue, Key: "o-estimate"}}, time.Now(), time.Time{})
-	if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
-		t.Fatalf("outcomes gathered a routine check: memory=%d durable=%d timer=%v", mem, durable, timer)
-	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "o-interrupted", Detail: "cut off in outcomes"})
-	waitFor(t, "the stop's message", func() bool { return len(f.notices()) == 1 })
-	if n := f.notices()[0]; !strings.Contains(n, "cut off in outcomes") {
-		t.Fatalf("message: %s", n)
-	}
-	time.Sleep(3 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
-	if n := f.notices(); len(n) != 1 {
-		t.Fatalf("outcomes sent %d message(s), want only the stop: %q", len(n), n)
-	}
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+		putSupervisionMode(t, s, "outcomes")
+		s.signal(superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "o-stalled", Minutes: 50})
+		s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: "o-noprogress"})
+		s.signal(superviseSignal{Todo: todo.ID, Kind: sigReport, Report: upReportProgress, Key: "o-progress"})
+		s.restoreDigest([]superviseSignal{{Todo: todo.ID, Kind: sigEstimateDue, Key: "o-estimate"}}, time.Now(), time.Time{})
+		if mem, durable, timer := gatheredSignals(s); mem != 0 || durable != 0 || timer {
+			t.Fatalf("outcomes gathered a routine check: memory=%d durable=%d timer=%v", mem, durable, timer)
+		}
+		s.signal(superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "o-interrupted", Detail: "cut off in outcomes"})
+		waitFor(t, "the stop's message", func() bool { return len(f.notices()) == 1 })
+		if n := f.notices()[0]; !strings.Contains(n, "cut off in outcomes") {
+			t.Fatalf("message: %s", n)
+		}
+		time.Sleep(3 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
+		if n := f.notices(); len(n) != 1 {
+			t.Fatalf("outcomes sent %d message(s), want only the stop: %q", len(n), n)
+		}
+	})
 }
 
 // queueRoutineOnly puts a supervision message made only of routine checks in conversation to's saved queue.

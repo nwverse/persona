@@ -4,6 +4,7 @@ import persona.core.contracts.CoreText.Key
 import persona.core.contracts.CoreText
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.domain.sort.ownQueued
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -74,14 +75,23 @@ class HttpChatActions internal constructor(
                 }
                 is ChatAction.Rename -> buildJsonObject { put("title", action.title.trim()) }
                 is ChatAction.Modes -> buildJsonObject {
-                    action.launcher?.let { put("launcher", it) }
-                    action.from?.let { put("from", it) }
-                    action.model?.let { put("model", it) }
-                    action.permissionMode?.let { put("permission_mode", it) }
-                    action.effort?.let { put("effort", it) }
-                    action.ultracode?.let { put("ultracode", it) }
-                    action.dismissUltracodeLost?.let { put("ultracode_dismiss_lost", it) }
-                    action.serviceTier?.takeIf(String::isNotBlank)?.let { put("service_tier", it) }
+                    action.serviceTier?.let { tier ->
+                        require(tier.isNotBlank()) { "service_tier must be non-empty" }
+                        require(
+                            action.launcher == null && action.from == null && action.model == null &&
+                                action.permissionMode == null && action.effort == null &&
+                                action.ultracode == null && action.dismissUltracodeLost == null
+                        ) { "service_tier must be sent alone in its own request" }
+                        put("service_tier", tier)
+                    } ?: run {
+                        action.launcher?.let { put("launcher", it) }
+                        action.from?.let { put("from", it) }
+                        action.model?.let { put("model", it) }
+                        action.permissionMode?.let { put("permission_mode", it) }
+                        action.effort?.let { put("effort", it) }
+                        action.ultracode?.let { put("ultracode", it) }
+                        action.dismissUltracodeLost?.let { put("ultracode_dismiss_lost", it) }
+                    }
                 }
                 else -> buildJsonObject { }
             }
@@ -91,8 +101,9 @@ class HttpChatActions internal constructor(
                 else -> api("sessions", session.machineId, session.sessionId, kind(action))
             }
             val method = when (action) { is ChatAction.Mute -> "PUT"; ChatAction.Delete -> "DELETE"; else -> "POST" }
+            val send = if (action is ChatAction.Modes && action.serviceTier != null) slow else request
             sent = true
-            request(path, method,
+            send(path, method,
                 if (action == ChatAction.Delete) null else payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use {
                 if (!it.isSuccessful) throw HubFailure.from(it)
             }
@@ -123,7 +134,12 @@ class HttpChatActions internal constructor(
 
     override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit {
         // An empty keep list is meaningful (delete the only queued message), so the body is written out explicitly.
-        val body = buildJsonObject { put("keep", JsonArray(keep.map(::JsonPrimitive))) }
+        val body = buildJsonObject {
+            put("keep", JsonArray(keep.map(::JsonPrimitive)))
+            if (session.agent == "codex") {
+                put("expected_queue", JsonArray(session.queued.orEmpty().take(session.ownQueued).map(::JsonPrimitive)))
+            }
+        }
         return request(api("sessions", session.machineId, session.sessionId, "queue"), "POST",
             body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use {
             if (!it.isSuccessful) throw HubFailure.from(it)

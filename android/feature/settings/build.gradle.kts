@@ -62,6 +62,7 @@ dependencies {
     testImplementation(platform(libs.compose.bom))
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("androidx.compose.ui:ui-test-manifest")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("org.robolectric:robolectric:4.17")
     testImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation(platform(libs.compose.bom))
@@ -75,6 +76,8 @@ dependencies {
     implementation(project(":core:designsystem"))
     implementation(project(":core:navigation"))
     implementation(project(":core:moduleapi"))
+    // #13402: the Settings › Notifications Extension alerts load syncs the per-category notification channels (T16).
+    implementation(project(":platform:notify"))
     // The link card for the welcome page's public guide (PairingScreen.kt); feature:chat does not depend on this module.
     implementation(project(":feature:chat"))
 }

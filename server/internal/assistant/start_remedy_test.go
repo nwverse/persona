@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -13,83 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// keptRefusal is a node's refusal of a start whose new tab's shell stopped on oh-my-zsh's update question, the tab
-// kept for 10 minutes (node/shellsettle.go).
-func keptRefusal(code string) error {
-	data, _ := json.Marshal(map[string]any{"line": "[oh-my-zsh] Would you like to update? [Y/n]",
-		"screen": "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n]", "pane": "w1:p2",
-		"kept_until": time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339), "delivered": "none"})
-	return &rpc.Error{Code: code, Message: "the new tab's shell is waiting for an answer", Data: data}
-}
-
-// remedyingTask is a task of the main conversation conv1, supervised, on box, whose start failed with failure.
-func remedyingTask(t *testing.T, s *Service, f *fakeHub, failure error) (Todo, *TaskPlan) {
-	t.Helper()
-	return remedyingTaskAs(t, s, f, failure, "conv1", "plan_r")
-}
-
-func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, supervisor, planID string) (Todo, *TaskPlan) {
-	t.Helper()
-	return remedyingTaskFrom(t, s, f, failure, supervisor, supervisor, planID)
-}
-
-// remedyingTaskFrom starts a task from origin's plan under an explicitly assigned supervisor. Keeping those two facts
-// separate models a main-created task later put under a manual leader without rewriting its persisted plan (#5732).
-func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (Todo, *TaskPlan) {
-	t.Helper()
-	ctx := context.Background()
-	f.mu.Lock()
-	f.failStart = failure
-	f.mu.Unlock()
-	todo, err := s.createTodo(ctx, "修登录", "修登录", origin, planID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.superviseTodo(ctx, todo.ID, supervisor, []string{"PR 合并"}, 0)
-	task := PlanTask{Title: "修登录", Prompt: "修登录", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions", TodoID: todo.ID}
-	p := &TaskPlan{ID: planID, Conversation: origin, State: planStarted, Tasks: []PlanTask{task}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
-	s.startPlanTask(p.ID, p.Conversation, 0, task, false)
-	return todoNow(s, todo.ID), p
-}
-
-// remedyState is the plan task's start remedy as stored.
-func remedyState(t *testing.T, s *Service, planID string) *StartRemedy {
-	t.Helper()
-	p, err := s.loadPlan(context.Background(), planID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p.Tasks[0].Start
-}
-
-// remedyHistory is conv1's feed items for todo, as kind or kind/action.
-func remedyHistory(t *testing.T, s *Service, todo string) []string {
-	t.Helper()
-	items, err := s.feedItems(context.Background(), "conv1", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, it := range items {
-		if it.Ref != todo && it.Kind != feedNotice {
-			continue
-		}
-		k := it.Kind
-		var b struct {
-			Action, By string
-		}
-		_ = json.Unmarshal(it.Body, &b)
-		if b.Action != "" {
-			k += "/" + b.Action + "/" + b.By
-		}
-		out = append(out, k)
-	}
-	return out
-}
 
 // A supervised task whose new tab's shell stopped on a question, the tab kept (#2570), is not failed yet: the
 // supervisor hears of it with the question, the tab's last lines, until when it is kept and the retries left.
@@ -307,14 +232,14 @@ func TestARetryThatFailsWithoutATabFailsForGood(t *testing.T) {
 	ctx := context.Background()
 	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
 	waitFor(t, "the supervision message", func() bool { return len(f.notices()) == 1 })
-	f.mu.Lock()
-	f.failStart = &rpc.Error{Code: proto.CodeStartLineRejected, Message: "the new tab's shell did not take the start line, twice"}
-	f.mu.Unlock()
+	f.setFailStart(&rpc.Error{Code: proto.CodeStartLineRejected, Message: "the new tab's shell did not take the start line, twice"})
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
 	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the failure", func() bool { return todoNow(s, todo.ID).DoneAt != nil })
+	waitFor(t, "the failure", func() bool {
+		return !s.taskStartOnWay(todo.ID) && todoNow(s, todo.ID).DoneAt != nil
+	})
 	if r := remedyState(t, s, p.ID); r == nil || r.State != remedyFailed || r.Attempt != 1 {
 		t.Errorf("start %+v", r)
 	}
@@ -490,9 +415,7 @@ func TestSideSupervisorRemediesItsOwnStart(t *testing.T) {
 	if result := sideRemedyTool(t, s, "side1", "task_start_keys", task.ID); result.IsError || typed != 1 {
 		t.Fatalf("supervisor's keys = %q, sent %d times", toolText(result), typed)
 	}
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	checkTaskRetried(t, s, "side1", task.ID, "the same tab")
 }
 
@@ -543,9 +466,7 @@ func TestMainRetriesAnotherConversationsTask(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			s, f := sideRemedyService(t)
-			f.mu.Lock()
-			f.failStart = errors.New("the Agent could not start")
-			f.mu.Unlock()
+			f.setFailStart(errors.New("the Agent could not start"))
 			task := startSideTask(t, s)
 			waitFor(t, "a failed start", func() bool { return todoNow(s, task.ID).failedStart() })
 			if archive {
@@ -557,9 +478,7 @@ func TestMainRetriesAnotherConversationsTask(t *testing.T) {
 				}
 				checkRemedyRefused(t, s, "side1", "task_retry", task.ID, "Ask the main conversation")
 			}
-			f.mu.Lock()
-			f.failStart = nil
-			f.mu.Unlock()
+			f.setFailStart(nil)
 			checkTaskRetried(t, s, "conv1", task.ID, "a new tab")
 		})
 	}
@@ -567,9 +486,7 @@ func TestMainRetriesAnotherConversationsTask(t *testing.T) {
 
 func TestFormerSideSupervisorCannotRemedy(t *testing.T) {
 	s, f := sideRemedyService(t)
-	f.mu.Lock()
-	f.failStart = keptRefusal(proto.CodeShellWaiting)
-	f.mu.Unlock()
+	f.setFailStart(keptRefusal(proto.CodeShellWaiting))
 	task := startSideTask(t, s)
 	waitFor(t, "the kept start told to its supervising conversation", func() bool {
 		return len(supervisionTo(f, "side1", sigFailed)) == 1

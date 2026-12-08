@@ -56,7 +56,16 @@ let host: HTMLDivElement;
 let root: Root;
 let rootResponses: Record<string, { body: unknown; status?: number; defer?: boolean }>;
 let deferredRoots: Array<(response: Response) => void>;
-const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+/** Advanced options are a fold whose fields mount when it opens: the folder field is in it. */
+async function openAdvanced() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="new-agent-advanced"] > button[aria-expanded]');
+  if (header?.getAttribute("aria-expanded") === "false") await act(async () => header.click());
+}
+// each step leaves Advanced options open, as these tests work in its folder field
+const tick = async (ms = 0) => {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  await openAdvanced();
+};
 const field = () => [...host.querySelectorAll<HTMLInputElement>("input")].find((i) =>
   i.placeholder === t("newagent.folder_placeholder") || i.placeholder === t("newagent.folder_placeholder_windows"))!;
 async function typeFolder(value: string) {
@@ -70,7 +79,7 @@ const rows = () => folderRows().map((b) => b.querySelector("span")?.textContent 
 const breadcrumbButtons = () => [...host.querySelectorAll<HTMLButtonElement>("button[data-breadcrumb-path]")];
 const breadcrumbLabels = () => breadcrumbButtons().map((b) => b.textContent?.trim() ?? "");
 const toggle = () => host.querySelector<HTMLElement>('[data-testid="folder-view-toggle"]');
-const tab = (label: string) => [...(toggle()?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])].find((b) => b.textContent?.trim() === label);
+const tab = (label: string) => [...(toggle()?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? [])].find((b) => b.textContent?.trim() === label);
 const upButton = () => host.querySelector<HTMLButtonElement>(`[aria-label="${t("newagent.parent_folder")}"]`);
 const clearButton = () => host.querySelector<HTMLButtonElement>(`[aria-label="${t("newagent.clear_folder")}"]`);
 let opening = 0;
@@ -139,19 +148,19 @@ describe("NewAgent breadcrumb path picker and Browse/Recent views (#14595)", () 
     expect(host.querySelector(`select[aria-label="${t("newagent.drive_selector")}"]`)).toBeNull();
     expect(breadcrumbLabels()).toEqual(["~"]);
     expect(rows()).toEqual(["notes", "code"]);
-    expect(tab(t("newagent.browse"))?.getAttribute("aria-selected")).toBe("true");
-    expect(tab(t("newagent.recent"))?.getAttribute("aria-selected")).toBe("false");
+    expect(tab(t("newagent.browse"))?.getAttribute("aria-checked")).toBe("true");
+    expect(tab(t("newagent.recent"))?.getAttribute("aria-checked")).toBe("false");
 
     // Switching to Recent shows primary folders ahead of worktree paths.
     await act(async () => tab(t("newagent.recent"))!.click());
-    expect(tab(t("newagent.recent"))?.getAttribute("aria-selected")).toBe("true");
+    expect(tab(t("newagent.recent"))?.getAttribute("aria-checked")).toBe("true");
     expect(rows()).toEqual(["recent-repo", "feat-1"]);
 
     // Clicking a recent row selects it and switches back to Browse at that folder.
     await act(async () => folderRows().find((b) => b.title === "/srv/work/recent-repo")!.click());
     await tick();
     expect(field().value).toBe("/srv/work/recent-repo");
-    expect(tab(t("newagent.browse"))?.getAttribute("aria-selected")).toBe("true");
+    expect(tab(t("newagent.browse"))?.getAttribute("aria-checked")).toBe("true");
     expect(breadcrumbLabels()).toEqual(["/", "srv", "work", "recent-repo"]);
     expect(rows()).toEqual(["docs"]);
   });
@@ -205,10 +214,10 @@ describe("NewAgent breadcrumb path picker and Browse/Recent views (#14595)", () 
 
   it("switches back to Browse when typing in the path input and clears cleanly with the clear button", async () => {
     await act(async () => tab(t("newagent.recent"))!.click());
-    expect(tab(t("newagent.recent"))?.getAttribute("aria-selected")).toBe("true");
+    expect(tab(t("newagent.recent"))?.getAttribute("aria-checked")).toBe("true");
 
     await typeFolder("/srv/work/");
-    expect(tab(t("newagent.browse"))?.getAttribute("aria-selected")).toBe("true");
+    expect(tab(t("newagent.browse"))?.getAttribute("aria-checked")).toBe("true");
     await tick(100);
     expect(asked).not.toContain("/srv/work/"); // not on every keystroke
     await tick(200);

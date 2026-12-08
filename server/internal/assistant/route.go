@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -65,7 +66,7 @@ func (s *Service) askRouteModel(ctx context.Context, system, input string, out a
 	if ask := s.offers.ask; ask != nil {
 		return ask(ctx, system, input, out)
 	}
-	return s.purposeModel("assistant.route").JSONMax(ctx, system, input, routeMaxTokens, out)
+	return s.models().PurposeModel("assistant.route").JSONMax(ctx, system, input, routeMaxTokens, out)
 }
 
 // routeLeaders lists the conversation-backed directions a new Agent can be assigned to.
@@ -205,7 +206,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		s.settingsChanged(ctx)
 	}
 	if project == "" && newProject != "" {
-		if e, err := s.kbGet(ctx); err == nil && e != nil {
+		if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
 			slug, err := e.Apply(kb.KindProject, newProject, kb.Update{Name: newProject, Kind: "long"})
 			if err != nil {
 				s.logf("direction %s: project %q: %v (filed under none)", short(id), newProject, err)
@@ -244,6 +245,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	view := leaderView{By: d.By, At: d.At}
 	view.ID, view.Project = id, d.Project
 	b.mu.Unlock()
+	s.directionTreeSoon()
 	if title = strings.TrimSpace(title); title != "" {
 		if by, _ := s.titleOf(id); by != titleByUser {
 			s.titleSet(c.MachineID, id, title, titleByAssistant)
@@ -253,7 +255,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		view.Title = titles[id].title
 	}
 	if d := s.directionOf(id); d != nil {
-		pn, pok := s.projectNames(ctx)
+		pn, pok := s.projectNames(ctx, d.Project)
 		view.Name = nameOf(d, view.Title, pn, pok)
 	}
 	_, _ = s.takeRouteOffer(ctx, id)
@@ -328,6 +330,7 @@ func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 	}
 	if err := s.transferTarget(ctx, cfg, main); err != nil {
 		s.logf("direction %s ended: its open tasks keep it as supervisor: %v", short(id), err)
+		s.clearEndedDirectionLabels(ctx, id)
 		return 0
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -357,7 +360,31 @@ func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 	if moved > 0 {
 		s.logf("direction %s ended: %d open tasks are supervised by the main conversation now", short(id), moved)
 	}
+	s.clearEndedDirectionLabels(ctx, id)
 	return moved
+}
+
+func (s *Service) clearEndedDirectionLabels(ctx context.Context, id string) {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return
+	}
+	var ids []string
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t != nil && !isAskTodo(t.ID) && !t.closedForGood() && supervisorOf(*t) == "" && t.DirectionID == id {
+			ids = append(ids, t.ID)
+		}
+	}
+	s.todos.mu.RUnlock()
+	none := ""
+	for _, tid := range ids {
+		if cur, ok := s.todoNow(tid); !ok || cur.closedForGood() || supervisorOf(cur) != "" || cur.DirectionID != id {
+			continue
+		}
+		if _, err := s.editTodo(ctx, tid, db.TodoEdit{DirectionID: &none}); err != nil {
+			s.logf("direction %s ended: to-do %s keeps its label: %v", short(id), tid, err)
+		}
+	}
 }
 
 // routeRoutes are the owner's taps on a direction (docs/protocol/protocol.md "REST (App → hub)").

@@ -7,6 +7,20 @@ import { sessionLoadError } from "./session-link";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("readable hub errors", () => {
+  it("keeps the original CLI failure identifier visible with its readable reason", () => {
+    const message = "The source application rejected the reply text before sending.";
+    const error = new ApiError(502, message, { code: "inbox_send_failed", error: message, delivered: "none", retryable: true,
+      source_error: { type: "validation", subtype: "invalid_argument", param: "--text", reason: message, stderr: "private diagnostic" } });
+    expect(errorText(error)).toBe(`${message} [invalid_argument]`);
+    expect(errorText(error)).not.toContain("private diagnostic");
+  });
+
+  it("does not duplicate a CLI failure identifier already present in the hub sentence", () => {
+    const message = "The source application rejected the reply text. [invalid_argument]";
+    expect(errorText(new ApiError(502, message, { code: "inbox_send_failed", error: message, delivered: "none",
+      source_error: { subtype: "invalid_argument" } }))).toBe(message);
+  });
+
   it.each([
     [503, "kb_disabled", "lib-api.knowledge_disabled"],
     [503, "kb_unavailable", "lib-api.knowledge_unavailable"],
@@ -62,6 +76,7 @@ describe("readable hub errors", () => {
     expect(CLIENT_FEATURES).toContain("counts_view");
     expect(CLIENT_FEATURES).toContain("tool_views");
     expect(CLIENT_FEATURES).toContain("urgent_call_ring"); // the hub rings this page and this browser for urgent calls (#20818)
+    expect(CLIENT_FEATURES).toContain("feed_full"); // this page clips the feed to its loaded history, so a cold read gets all of it (#23048)
     const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
     vi.stubGlobal("fetch", fetch);
     await api("/sessions/m/s/items", { token: "test-token" });

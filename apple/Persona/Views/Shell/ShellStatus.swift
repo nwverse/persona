@@ -179,7 +179,8 @@ struct ShellWindowHooks: UIViewRepresentable {
         window = nil
     }
 
-    /// Where a touch is taken: the toast's button (Undo), a little around it; nowhere when it has none.
+    /// Where a touch is taken: the toast's buttons (Undo, and View beside it), a little around them; nowhere when it has
+    /// none.
     final class Touchable {
         var rect = CGRect.null
     }
@@ -259,6 +260,16 @@ struct ToastWindowHook: UIViewRepresentable {
     }
 }
 
+/// Top clearance calculation for the floating toast window (`ToastWindowRoot`, #22225).
+enum ToastWindowLayout {
+    /// When system bars run horizontally across the top, reserve `ShellNavigationClearance` so toasts sit below top
+    /// navigation buttons; when bars run down the side (iPhone Duo outer display / open landscape), the top edge has
+    /// no horizontal bar to clear, so use `Theme.Space.s`.
+    static func topPadding(size: DynamicTypeSize, verticalBars: Bool) -> CGFloat {
+        verticalBars ? Theme.Space.s : ShellNavigationClearance.needed(at: size)
+    }
+}
+
 /// The toast window's content: the hub's link (when it is not reached) and the app's toast just below the top bars, in
 /// the app's text size and look. Right under the status bar it lay on the switch (Assistant / Agents unreadable while it
 /// showed) and on the drawer's title and search. Where a page in front asks (the Inbox list, `ToastDock`), the toast sits
@@ -273,6 +284,8 @@ private struct ToastWindowRoot: View {
     /// The part of the window the toast may use (its safe area), in the window's coordinates.
     @State private var area = CGRect.zero
     @State private var place = ToastPlace()
+    /// Edge where iOS presents bars vertically (iPhone Duo); nil when horizontal across the top.
+    @State private var barEdge: HorizontalEdge?
 
     private struct Placing: Equatable {
         var toast: UUID?
@@ -299,7 +312,8 @@ private struct ToastWindowRoot: View {
         }
             .animation(Theme.Motion.standard, value: notices?.pill)
             .animation(Theme.Motion.standard, value: spot)
-            .padding(.top, ShellNavigationClearance.needed(at: size))
+            .padding(.top, ToastWindowLayout.topPadding(size: size, verticalBars: barEdge != nil))
+            .readsVerticalBarEdge($barEdge)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             // Its own window's space: the root fills the toast window, which no page's scroll or slide moves (only a turn,
             // the keyboard or the call bar's room), and it sets the toast's paddings, never its own frame.

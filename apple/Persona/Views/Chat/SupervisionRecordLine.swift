@@ -20,8 +20,7 @@ struct SupervisionRecordLine: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: Theme.Space.s) {
-                ThemedIcon(Theme.Icon.disclosure)
-                    .rotationEffect(.degrees(open ? 90 : 0))
+                DisclosureChevron(open: open)
                     .accessibilityHidden(true)
                 Text(verbatim: title)
                     .lineLimit(1)
@@ -46,12 +45,23 @@ struct SupervisionInputLine: View {
     @State private var full: String?
     @State private var showFull = false
 
+    /// What the round was asked, without the envelope written for the model (the head and the line that says this is
+    /// Persona's own message, #24154): what a relayed message shows, by the same rule (`MessageSource.body`).
+    private var asked: String {
+        guard let full else { return MessageSource.body(item) }
+        var whole = item
+        whole.text = full
+        whole.fullSize = nil
+        whole.injected = nil
+        return MessageSource.body(whole)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             Text("Supervision input")
                 .font(Theme.Font.caption)
                 .foregroundStyle(.secondary)
-            Text(full ?? item.cutText)
+            Text(asked)
                 .font(Theme.Font.secondary)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -75,20 +76,14 @@ func (rh *RuntimeHost) orcaBridgeInstance() string {
 // setOrcaBridge runs the bridge (on) or stops it (off). Called whenever a hub connection says which engine the
 // machine uses.
 func (rh *RuntimeHost) setOrcaBridge(on bool) {
+	if !on {
+		rh.stopOrcaBridge("the engine is not Orca any more")
+		return
+	}
 	b := &rh.orca
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
-		return
-	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("orca bridge: stopped (the engine is not Orca any more)")
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -98,6 +93,24 @@ func (rh *RuntimeHost) setOrcaBridge(on bool) {
 	ctx, cancel := context.WithCancel(base)
 	b.cancel, b.done = cancel, make(chan struct{})
 	go rh.orcaBridgeLoop(ctx, b.done)
+}
+
+func (rh *RuntimeHost) stopOrcaBridge(reason string) {
+	b := &rh.orca
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("orca bridge: stopped (%s)", reason)
+	}
 }
 
 // orcaBridgeLoop runs the bridge until ctx ends, again after its connection ends.
@@ -129,6 +142,8 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcart.Client) erro
 	b := newOrcaBridge(c, bridgeEnd, rh.logger.Printf)
 	b.onBotHomes = rh.setOrcaBotHomes
 	defer rh.setOrcaBotHomes(nil) // the bridge's connection ended: nothing folds until it reads the bots again
+	b.onChats = rh.setOrcaChats
+	defer rh.setOrcaChats(nil) // and no worker folds under a chat until it lists them again
 	rh.orca.mu.Lock()
 	rh.orca.instance = b.instance
 	rh.orca.mu.Unlock()
@@ -183,6 +198,9 @@ type orcaBridge struct {
 	// onBotHomes hears of a fold that changed (nil: nobody listens).
 	bots       orcaBotsState
 	onBotHomes func(*orcaBotHomes)
+	// onChats hears of the chats listed, Orca session id → Persona session id, after every refresh: the workers they
+	// dispatched fold under them (orcaworkers.go). nil: nobody listens.
+	onChats func(map[string]string)
 }
 
 // orcaHead is what the bridge knows of one Orca session beyond its worktree.ps row.
@@ -322,6 +340,16 @@ func (b *orcaBridge) refresh(ctx context.Context) {
 		closed[e.Persona] = true
 	}
 	b.book.flush(now, false)
+	b.mu.Lock()
+	changed := !maps.Equal(b.orcaOf, orcaOf)
+	b.mu.Unlock()
+	if changed && b.onChats != nil {
+		chats := make(map[string]string, len(orcaOf))
+		for persona, orca := range orcaOf {
+			chats[orca] = persona
+		}
+		b.onChats(chats)
+	}
 	b.mu.Lock()
 	b.orcaOf, b.closed = orcaOf, closed
 	if b.repush {

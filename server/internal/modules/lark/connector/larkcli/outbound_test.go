@@ -60,10 +60,10 @@ if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
       printf '%s\n' '{"code":230002,"msg":"Bot not in the chat"}' >&2
       exit 1
       ;;
-    user:oc_example_owner_dm)
+    user:oc_example_owner_dm|:oc_example_owner_dm)
       printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_example_owner_dm","name":"Example Peer","chat_mode":"p2p","chat_type":"p2p"}}'
       ;;
-    bot:oc_example_bot_dm)
+    bot:oc_example_bot_dm|user:oc_example_bot_dm|:oc_example_bot_dm)
       printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_example_bot_dm","name":"Example Peer","chat_mode":"p2p","chat_type":"p2p"}}'
       ;;
     *:oc_example_excluded)
@@ -134,6 +134,12 @@ if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-mget" ]; then
       ;;
     om_example_other_chat)
       printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_other_chat","chat_id":"oc_example_other","msg_type":"text","sender":{"name":"Other Peer"},"content":"{\"text\":\"Wrong chat\"}"}]}}'
+      ;;
+    om_example_bot_dm)
+      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_bot_dm","chat_id":"oc_example_bot_dm","msg_type":"text","sender":{"name":"Example Peer"},"content":"{\"text\":\"Bot DM msg\"}"}]}}'
+      ;;
+    om_example_owner_dm)
+      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_owner_dm","chat_id":"oc_example_owner_dm","msg_type":"text","sender":{"name":"Example Peer"},"content":"{\"text\":\"Owner DM msg\"}"}]}}'
       ;;
     om_example_missing)
       printf '%s\n' '{"ok":true,"data":{"messages":[]}}'
@@ -822,5 +828,442 @@ func TestLarkCLIOutboundPrepareReplyVerificationAndPreview(t *testing.T) {
 	afterLog, _ := os.ReadFile(logPath)
 	if string(afterLog) != string(beforeLog) {
 		t.Fatalf("excluded reply PrepareOutbound invoked CLI: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
+	}
+}
+
+func TestLarkCLIMessageChatReaderStrictFailClosed(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "message-chat.log")
+	bin := writeFakeOutboundCLI(t, logPath)
+	r := adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 2 * time.Second})
+	c := NewWithRunner(r)
+
+	if _, ok := connectorwire.MessageChatReaderOf(c); !ok {
+		t.Fatal("larkcli connector must implement connectorwire.MessageChatReader")
+	}
+
+	// 1. Positive bot lookup resolves owning chat_id via MessageChatIDAs.
+	chatID, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1")
+	if err != nil || !found || chatID != "oc_example_group" {
+		t.Fatalf("bot lookup = (%q, %v, %v), want (oc_example_group, true, nil)", chatID, found, err)
+	}
+
+	// 2. Cross-chat message resolves its real owning chat_id (oc_example_other).
+	otherChat, found, err := c.MessageChat(context.Background(), "bot", "om_example_other_chat")
+	if err != nil || !found || otherChat != "oc_example_other" {
+		t.Fatalf("cross-chat lookup = (%q, %v, %v), want (oc_example_other, true, nil)", otherChat, found, err)
+	}
+
+	// 3. Missing message fails closed (found=false).
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_missing"); err != nil || found || cid != "" {
+		t.Fatalf("missing message = (%q, %v, %v), want empty/false", cid, found, err)
+	}
+
+	// 4. Invalid identity, non-om message ID, CLI flag injection, and nil runner fail closed with error.
+	if _, _, err := c.MessageChat(context.Background(), "admin", "om_example_parent_1"); err == nil {
+		t.Fatal("invalid identity accepted")
+	}
+	for _, badMsg := range []string{"", "7499991", "--flag", "om_", "om_bad id"} {
+		if _, _, err := c.MessageChat(context.Background(), "bot", badMsg); err == nil {
+			t.Fatalf("invalid message id %q accepted", badMsg)
+		}
+	}
+	nilRunnerConn := NewWithRunner(nil)
+	if _, _, err := nilRunnerConn.MessageChat(context.Background(), "bot", "om_example_parent_1"); err == nil {
+		t.Fatal("nil runner accepted")
+	}
+
+	// 5. Bot missing_scope + user readable succeeds read-only; bot missing_scope + user unreadable STRICTLY FAILS CLOSED.
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "missing_scope")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "ok")
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1"); err != nil || !found || cid != "oc_example_group" {
+		t.Fatalf("bot missing_scope + user ok = (%q, %v, %v), want oc_example_group", cid, found, err)
+	}
+	for _, userMode := range []string{"not_logged_in", "missing_scope", "expired", "forbidden"} {
+		t.Setenv("LARKCLI_OUTBOUND_MGET_USER", userMode)
+		if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1"); err == nil || found || cid != "" {
+			t.Fatalf("bot missing_scope + user %s MUST fail closed, got (%q, %v, %v)", userMode, cid, found, err)
+		}
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "forbidden")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "ok")
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1"); err == nil || found || cid != "" {
+		t.Fatalf("bot forbidden MUST fail closed without user fallback, got (%q, %v, %v)", cid, found, err)
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "")
+
+	// 6. In-memory inboxThings hit returns chat_id with zero CLI calls, and visibility-excluded chats fail closed.
+	c.inboxMu.Lock()
+	c.inboxThings = map[string]connectorwire.InboxThing{
+		"larkcli:chat:oc_example_mem": {
+			Last: "om_example_mem_1",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_mem"}},
+		},
+	}
+	c.inboxMu.Unlock()
+	beforeLog, _ := os.ReadFile(logPath)
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_mem_1"); err != nil || !found || cid != "oc_example_mem" {
+		t.Fatalf("in-memory lookup = (%q, %v, %v), want oc_example_mem", cid, found, err)
+	}
+	afterLog, _ := os.ReadFile(logPath)
+	if string(afterLog) != string(beforeLog) {
+		t.Fatalf("in-memory MessageChat hit invoked CLI: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
+	}
+
+	if err := c.SetManagedInboxVisibility([]string{"oc_example_mem", "oc_example_group"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_mem_1"); err != nil || found || cid != "" {
+		t.Fatalf("excluded in-memory chat leaked = (%q, %v, %v)", cid, found, err)
+	}
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1"); err != nil || found || cid != "" {
+		t.Fatalf("excluded CLI chat leaked = (%q, %v, %v)", cid, found, err)
+	}
+
+	// 7. DirectChats visibility exclusion blocks CLI lookups for bot_dm and owner_dm while allowing verified group chats.
+	if err := c.SetManagedInboxVisibility(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_bot_dm"); err != nil || found || cid != "" {
+		t.Fatalf("DirectChats excluded bot_dm leaked = (%q, %v, %v)", cid, found, err)
+	}
+	if cid, found, err := c.MessageChat(context.Background(), "user", "om_example_owner_dm"); err != nil || found || cid != "" {
+		t.Fatalf("DirectChats excluded user owner_dm leaked = (%q, %v, %v)", cid, found, err)
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "missing_scope")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "ok")
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_owner_dm"); err != nil || found || cid != "" {
+		t.Fatalf("DirectChats excluded bot->user fallback owner_dm leaked = (%q, %v, %v)", cid, found, err)
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "")
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1"); err != nil || !found || cid != "oc_example_group" {
+		t.Fatalf("DirectChats excluded must still allow group lookup = (%q, %v, %v), want oc_example_group", cid, found, err)
+	}
+
+	// 8. Deterministic fail-closed scan of inboxThings when duplicate Last entries conflict or any match is excluded.
+	if err := c.SetManagedInboxVisibility([]string{"oc_example_excluded_dup"}, false); err != nil {
+		t.Fatal(err)
+	}
+	c.inboxMu.Lock()
+	c.inboxThings = map[string]connectorwire.InboxThing{
+		"larkcli:chat:oc_example_dup_a": {
+			Last: "om_example_dup_conflict",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_dup_a"}},
+		},
+		"larkcli:chat:oc_example_dup_b": {
+			Last: "om_example_dup_conflict",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_dup_b"}},
+		},
+		"larkcli:chat:oc_example_ok_dup": {
+			Last: "om_example_dup_excl",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_ok_dup"}},
+		},
+		"larkcli:chat:oc_example_excluded_dup": {
+			Last: "om_example_dup_excl",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_excluded_dup"}},
+		},
+		"larkcli:chat:oc_example_same_dup": {
+			Last: "om_example_dup_same",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_same_dup"}},
+		},
+		"larkcli:chat:oc_example_same_dup:thread:omt_1": {
+			Last: "om_example_dup_same",
+			Kind: "group",
+			Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: "oc_example_same_dup"}},
+		},
+	}
+	c.inboxMu.Unlock()
+	for i := 0; i < 16; i++ {
+		if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_dup_conflict"); err != nil || found || cid != "" {
+			t.Fatalf("conflicting duplicate inboxThings must fail closed (iter %d): (%q, %v, %v)", i, cid, found, err)
+		}
+		if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_dup_excl"); err != nil || found || cid != "" {
+			t.Fatalf("partially excluded duplicate inboxThings must fail closed (iter %d): (%q, %v, %v)", i, cid, found, err)
+		}
+		if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_dup_same"); err != nil || !found || cid != "oc_example_same_dup" {
+			t.Fatalf("same-chat duplicate inboxThings should succeed (iter %d): (%q, %v, %v)", i, cid, found, err)
+		}
+	}
+
+	// 9. Under bot missing_scope + user not_logged_in, PrepareOutbound keeps bot enabled for manual cards,
+	//    while MessageChat strictly fails closed so standing auto-sends never bypass verification.
+	if err := c.SetManagedInboxVisibility(nil, false); err != nil {
+		t.Fatal(err)
+	}
+	c.inboxMu.Lock()
+	c.inboxThings = nil
+	c.inboxMu.Unlock()
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "missing_scope")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "not_logged_in")
+	prep, err := c.PrepareOutbound(context.Background(), connectorwire.OutboundPrepare{
+		Channel: "larkcli", Target: "oc_example_group", Text: "Reply", ReplyTo: "om_example_parent_1", ReplyInThread: true,
+	})
+	if err != nil || len(prep.Options) == 0 || prep.Options[0].Disabled || prep.ReplyPreview != "" {
+		t.Fatalf("bot-only missing_scope prepare = %+v, err=%v", prep, err)
+	}
+	if cid, found, err := c.MessageChat(context.Background(), "bot", "om_example_parent_1"); err == nil || found || cid != "" {
+		t.Fatalf("bot missing_scope + user not_logged_in MessageChat MUST fail closed: (%q, %v, %v)", cid, found, err)
+	}
+}
+
+func TestLarkCLIOutboundPrepareMentionDegradationHints(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "mentions-hint.log")
+	bin := writeFakeOutboundCLI(t, logPath)
+	t.Setenv("LARKCLI_OUTBOUND_AUTH", "send_as_user")
+	r := adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 10 * time.Second})
+	c := NewWithRunner(r)
+
+	// 1. Numeric user_id emits localized plain-text hint on enabled options across all locales,
+	//    while ou_ and all mentions produce NO degradation hint.
+	for _, tc := range []struct {
+		lang i18n.Lang
+		want string
+	}{
+		{i18n.En, "Sent as plain text via lark-cli (no real mention): @Alice Chen."},
+		{i18n.ZhHans, "通过 lark-cli 发送时，@Alice Chen 将作为纯文本发送（不会触发真实 @ 提醒）。"},
+		{i18n.Ja, "lark-cli 経由で送信すると、@Alice Chen は通常テキストになります（メンション通知なし）。"},
+	} {
+		ctx := i18n.With(context.Background(), tc.lang)
+		prep, err := c.PrepareOutbound(ctx, connectorwire.OutboundPrepare{
+			Channel: "larkcli",
+			Target:  "oc_example_group",
+			Text:    "@Alice Chen @Bob please check",
+			Mentions: []connectorwire.OutboundMention{
+				{Ref: "7000000000000000001", Name: "Alice Chen"},
+				{Ref: "ou_synthetic_bob", Name: "Bob"},
+				{Ref: "all", Name: "All"},
+			},
+		})
+		if err != nil || len(prep.Options) != 2 {
+			t.Fatalf("lang=%s prepare = %+v, err=%v", tc.lang, prep, err)
+		}
+		for _, opt := range prep.Options {
+			if opt.Disabled {
+				t.Fatalf("lang=%s option unexpectedly disabled: %+v", tc.lang, opt)
+			}
+			if opt.Hint != tc.want {
+				t.Fatalf("lang=%s option %s hint = %q, want %q", tc.lang, opt.OptionKey, opt.Hint, tc.want)
+			}
+		}
+
+		// Native ou_/all only -> no degradation hint.
+		cleanPrep, err := c.PrepareOutbound(ctx, connectorwire.OutboundPrepare{
+			Channel: "larkcli",
+			Target:  "oc_example_group",
+			Text:    "@Bob @All please check",
+			Mentions: []connectorwire.OutboundMention{
+				{Ref: "ou_synthetic_bob", Name: "Bob"},
+				{Ref: "all", Name: "All"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("lang=%s clean prepare err = %v", tc.lang, err)
+		}
+		for _, opt := range cleanPrep.Options {
+			if opt.Hint != "" {
+				t.Fatalf("lang=%s ou_/all option unexpectedly had hint %q", tc.lang, opt.Hint)
+			}
+		}
+	}
+
+	// 2. Combines cleanly with cross-channel reply_as_new hint without overwriting it, and NEVER
+	//    attaches a hint to disabled or excluded options.
+	enCtx := i18n.With(context.Background(), i18n.En)
+	combined, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "lark",
+		Target:  "oc_example_group",
+		Text:    "@Alice Chen check",
+		ReplyTo: "700999888",
+		Mentions: []connectorwire.OutboundMention{
+			{Ref: "7000000000000000001", Name: "Alice Chen"},
+		},
+	})
+	if err != nil || len(combined.Options) != 2 {
+		t.Fatalf("combined prepare = %+v, err=%v", combined, err)
+	}
+	for _, opt := range combined.Options {
+		if !strings.Contains(opt.Hint, "without quoting") || !strings.Contains(opt.Hint, "@Alice Chen") {
+			t.Fatalf("combined hint lost one part: %q", opt.Hint)
+		}
+	}
+
+	if err := c.SetManagedInboxVisibility([]string{"oc_example_excluded"}, false); err != nil {
+		t.Fatal(err)
+	}
+	excl, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_example_excluded",
+		Text:    "@Alice Chen check",
+		Mentions: []connectorwire.OutboundMention{
+			{Ref: "7000000000000000001", Name: "Alice Chen"},
+		},
+	})
+	if err != nil || len(excl.Options) == 0 {
+		t.Fatalf("excluded prepare = %+v, err=%v", excl, err)
+	}
+	for _, opt := range excl.Options {
+		if !opt.Disabled || opt.Hint != "" {
+			t.Fatalf("excluded option must stay disabled with empty hint: %+v", opt)
+		}
+	}
+
+	// 3. Whitespace-padded open_id/all refs are NOT treated as native <at> refs, and >80-rune names truncate with "…".
+	if isLarkCLIAtTagRef(" ou_synthetic_1 ") || isLarkCLIAtTagRef(" all ") {
+		t.Fatal("isLarkCLIAtTagRef must reject whitespace-padded refs")
+	}
+	longLabel := sanitizeLarkCLIMentionLabel(strings.Repeat("A", 85))
+	if want := strings.Repeat("A", 80) + "…"; longLabel != want {
+		t.Fatalf("sanitizeLarkCLIMentionLabel(>80 runes) = %q, want %q", longLabel, want)
+	}
+}
+
+func TestLarkCLIOutboundAndInboxReplyCard2Rendering(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "outbound-card.log")
+	bin := writeFakeOutboundCLI(t, logPath)
+	c := NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 2 * time.Second}))
+
+	structured := "@Alice Chen\n# Daily Summary\n\n**空数据边界：**当前全部通过\n- [Check PR](https://example.com/pr/1)" // i18n-ignore: CJK bold fixture
+	mentions := []connectorwire.OutboundMention{{Ref: "ou_synthetic_alice", Name: "Alice Chen"}}
+
+	// 1. Bot SendOutbound with structured Markdown renders Card JSON 2.0 with mention footer.
+	res, err := c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		Channel:    "larkcli",
+		OptionKey:  "bot",
+		Target:     "oc_example_group",
+		Text:       structured,
+		Mentions:   mentions,
+		RequestKey: "req_card_send_1",
+	})
+	if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("SendOutbound(bot card) = (%+v, %v)", res, err)
+	}
+
+	// 2. Bot SendOutbound reply-in-thread with structured Markdown uses +messages-reply --msg-type interactive.
+	res, err = c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		Channel:       "larkcli",
+		OptionKey:     "bot",
+		Target:        "oc_example_group",
+		ReplyTo:       "om_example_parent_1",
+		ReplyInThread: true,
+		Text:          structured,
+		Mentions:      mentions,
+		RequestKey:    "req_card_reply_1",
+	})
+	if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("SendOutbound(bot card reply) = (%+v, %v)", res, err)
+	}
+
+	// 3. User SendOutbound with identical structured Markdown stays plain text.
+	res, err = c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		Channel:    "larkcli",
+		OptionKey:  "user",
+		Target:     "oc_example_group",
+		Text:       structured,
+		Mentions:   mentions,
+		RequestKey: "req_card_user_1",
+	})
+	if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("SendOutbound(user text) = (%+v, %v)", res, err)
+	}
+
+	// 4. Bot Inbox ReplyRef with structured Markdown renders Card JSON 2.0; plain chat stays text.
+	if _, err := c.ReplyRef(context.Background(), connectorwire.InboxReply{
+		Thread:   "larkcli:chat:oc_example_group:thread:omt_1",
+		Last:     "om_example_parent_1",
+		Text:     structured,
+		ClientID: "cid_inbox_card_1",
+		Mentions: []connectorwire.InboxMention{{ID: "ou_synthetic_alice", Name: "Alice Chen"}},
+	}); err != nil {
+		t.Fatalf("ReplyRef(bot card) err = %v", err)
+	}
+	if _, err := c.ReplyRef(context.Background(), connectorwire.InboxReply{
+		Thread:   "larkcli:chat:oc_example_group:thread:omt_1",
+		Last:     "om_example_parent_1",
+		Text:     "Sounds good, thanks!",
+		ClientID: "cid_inbox_plain_1",
+	}); err != nil {
+		t.Fatalf("ReplyRef(bot plain) err = %v", err)
+	}
+
+	// 5. Oversized structured Markdown (> 30,000 bytes) falls back cleanly to plain text in one send.
+	oversized := "# Huge Report\n\n" + strings.Repeat("a", 31000)
+	res, err = c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		Channel:    "larkcli",
+		OptionKey:  "bot",
+		Target:     "oc_example_group",
+		Text:       oversized,
+		RequestKey: "req_card_over_1",
+	})
+	if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("SendOutbound(bot oversized) = (%+v, %v)", res, err)
+	}
+
+	// 6. Leading space-joined mentions before an H1 heading strip cleanly into the footer
+	//    so H1 promotes to heading-2 even when followed only by plain prose.
+	leadingSpaceH1 := "@Alice Chen @Bob # Weekly Digest\n\nPlease ask @Alice Chen to confirm."
+	res, err = c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		Channel:    "larkcli",
+		OptionKey:  "bot",
+		Target:     "oc_example_group",
+		Text:       leadingSpaceH1,
+		Mentions:   []connectorwire.OutboundMention{{Ref: "ou_synthetic_alice", Name: "Alice Chen"}, {Ref: "ou_synthetic_bob", Name: "Bob"}},
+		RequestKey: "req_card_leading_space_h1",
+	})
+	if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("SendOutbound(bot leading space h1) = (%+v, %v)", res, err)
+	}
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(rawLog)
+	checks := []struct {
+		name string
+		want string
+	}{
+		{"bot send interactive", "+messages-send --chat-id oc_example_group --msg-type interactive --content "},
+		{"bot send idempotency", "--idempotency-key req_card_send_1 --as bot"},
+		{"bot reply interactive", "+messages-reply --message-id om_example_parent_1 --msg-type interactive --content "},
+		{"bot reply idempotency", "--idempotency-key req_card_reply_1 --reply-in-thread --as bot"},
+		{"user send plain text", "--idempotency-key req_card_user_1 --as user"},
+		{"inbox reply interactive", "--idempotency-key cid_inbox_card_1 --reply-in-thread --as bot"},
+		{"inbox reply plain text", `--msg-type text --content {"text":"Sounds good, thanks!"} --idempotency-key cid_inbox_plain_1`},
+		{"oversized fallback text", "--idempotency-key req_card_over_1 --as bot"},
+		{"heading promoted", `"content":"Daily Summary","tag":"markdown","text_size":"heading-2"`},
+		{"cjk bold repaired", `**空数据边界**：当前全部通过`}, // i18n-ignore: CJK bold assertion
+		{"footer mention bound", `<font color='grey'><at id=ou_synthetic_alice></at></font>`},
+	}
+	for _, chk := range checks {
+		if !strings.Contains(logStr, chk.want) {
+			t.Fatalf("log missing %s (%q):\n%s", chk.name, chk.want, logStr)
+		}
+	}
+	// Verify user send and oversized send specifically used --msg-type text (not interactive).
+	for _, line := range strings.Split(strings.TrimSpace(logStr), "\n") {
+		if strings.Contains(line, "req_card_user_1") && !strings.Contains(line, "--msg-type text") {
+			t.Fatalf("user send did not use text: %s", line)
+		}
+		if strings.Contains(line, "req_card_over_1") && !strings.Contains(line, "--msg-type text") {
+			t.Fatalf("oversized bot send did not fall back to text: %s", line)
+		}
+		if strings.Contains(line, "cid_inbox_card_1") && !strings.Contains(line, "--msg-type interactive") {
+			t.Fatalf("inbox structured reply did not use interactive: %s", line)
+		}
+		if strings.Contains(line, "req_card_leading_space_h1") {
+			if !strings.Contains(line, "--msg-type interactive") ||
+				!strings.Contains(line, `"content":"Weekly Digest","tag":"markdown","text_size":"heading-2"`) ||
+				!strings.Contains(line, `"content":"Please ask @Alice Chen to confirm."`) ||
+				!strings.Contains(line, `<font color='grey'><at id=ou_synthetic_alice></at> <at id=ou_synthetic_bob></at></font>`) {
+				t.Fatalf("leading space H1 card rendering unexpected: %s", line)
+			}
+		}
 	}
 }

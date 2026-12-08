@@ -53,7 +53,7 @@ type agentArchiveCloseResult struct {
 
 // agentCloseBusy: closing the agent now would cut off work, or something it runs the user may be using.
 func agentCloseBusy(s proto.Session) bool {
-	return agentArchiveBusy(s) || s.Loop != nil || len(s.Queued) > 0 || len(s.Ports) > 0
+	return agentArchiveBusy(s) || s.Status == proto.StatusBlocked || s.State == proto.StateNeedsYou || s.Loop != nil || len(s.Queued) > 0 || len(s.Ports) > 0
 }
 
 // archiveAndCloseAgentSession archives machine mid's session sid and closes its agent on its computer. The error is a
@@ -220,26 +220,31 @@ func (svc *Service) noteAgentArchiveClosed(ctx context.Context, s proto.Session,
 	if err := b.lock(ctx); err != nil {
 		return 0, err
 	}
-	defer b.unlock()
 	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
+		b.unlock()
 		return 0, err
 	}
 	sid := archiveSessionOf(s) // where noteAgentArchiveAt kept it
 	key := runtimeListID(s.MachineID, sid)
 	rec, ok := b.records[key]
 	if !ok || !rec.Archived || s.ArchiveChangedAt == nil || !rec.ChangedAt.Equal(*s.ArchiveChangedAt) {
+		b.unlock()
 		return 0, nil
 	}
 	rec.ClosedAt = at
 	next := maps.Clone(b.records)
 	next[key] = rec
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
+		b.unlock()
 		return 0, err
 	}
-	if retryNative {
+	if retryNative && !rec.personaOnly() { // an automatic archive leaves the tool alone (#25036)
 		svc.nativeArchiveWanted(proto.Session{MachineID: s.MachineID, SessionID: sid}, true) // its terminal is gone: the tool's archive goes through now
 	}
-	return b.writes.Load(), nil
+	writes := b.writes.Load()
+	b.unlock()
+	markArchivedSessionRead(svc, ctx, s)
+	return writes, nil
 }
 
 // retryNativeArchiveClosed preserves the immediate retry after a close metadata error only if the close's generation
@@ -257,7 +262,7 @@ func (svc *Service) retryNativeArchiveClosed(ctx context.Context, s proto.Sessio
 	}
 	sid := archiveSessionOf(s)
 	rec, ok := b.records[runtimeListID(s.MachineID, sid)]
-	if !ok || !rec.Archived || s.ArchiveChangedAt == nil || !rec.ChangedAt.Equal(*s.ArchiveChangedAt) {
+	if !ok || !rec.Archived || s.ArchiveChangedAt == nil || !rec.ChangedAt.Equal(*s.ArchiveChangedAt) || rec.personaOnly() {
 		return
 	}
 	svc.nativeArchiveWanted(proto.Session{MachineID: s.MachineID, SessionID: sid}, true)

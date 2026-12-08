@@ -56,12 +56,18 @@ func shortHistoryTimeout(t *testing.T, d time.Duration) {
 }
 
 // newFleetTestOn is newFleetTest on the store st.
-func newFleetTestOn(t *testing.T, st Store) *fleetTest {
+func newFleetTestOn(t *testing.T, st Store, mutate ...func(*Options)) *fleetTest {
 	t.Helper()
 	f := newFakeHub()
 	d := newFleetDevs()
 	d.add("mac", "Mac")
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, Devices: d})
+	opts := Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, Devices: d}
+	for _, fn := range mutate {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	s := New(opts)
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.running.Store(&runCtx)
 	ft := &fleetTest{t: t, s: s, d: d, f: f, cancel: cancel}
@@ -110,13 +116,8 @@ func TestInteractionHistoryStuckDatabase(t *testing.T) {
 	start = time.Now()
 	resolved := make(chan error, 1)
 	go func() { resolved <- s.resolve("ix_stuck", proto.Resolution{Allow: &yes}) }()
-	select {
-	case r := <-got:
-		if r.Allow == nil || !*r.Allow {
-			t.Fatalf("hook got %+v", r)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the hook never got the answer")
+	if r := recvWithin(t, got, 2*time.Second, "the hook never got the answer"); r.Allow == nil || !*r.Allow {
+		t.Fatalf("hook got %+v", r)
 	}
 	if err := <-resolved; err != nil {
 		t.Fatal(err)
@@ -142,13 +143,8 @@ func TestKeepAlwaysStuckDatabase(t *testing.T) {
 	start := time.Now()
 	resolved := make(chan error, 1)
 	go func() { resolved <- s.resolve("ix_always", proto.Resolution{Allow: &yes, Always: true}) }()
-	select {
-	case r := <-got:
-		if r.Allow == nil || !*r.Allow || !r.Always {
-			t.Fatalf("hook got %+v", r)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the hook never got the 本会话总是允许 answer")
+	if r := recvWithin(t, got, 2*time.Second, "the hook never got the 本会话总是允许 answer"); r.Allow == nil || !*r.Allow || !r.Always {
+		t.Fatalf("hook got %+v", r)
 	}
 	if d := time.Since(start); d < historyTimeout {
 		t.Fatalf("answer delivered after %v, before the grant write gave up", d) // the order stays: grant first
@@ -187,6 +183,7 @@ func TestInteractionResolveRowLockedPostgres(t *testing.T) {
 	if url == "" {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
+	shortHistoryTimeout(t, time.Second) // the locked write's wait is not what this checks; set before the Service exists
 	database, err := db.Open(t.Context(), url, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)

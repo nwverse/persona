@@ -59,6 +59,12 @@ extension AppModel {
         return true
     }
 
+    func openPhoneConnectorSettings() {
+        extensionOpen = nil
+        settingsPath = NavigationPath([SettingsPage.phoneData])
+        showSettings()
+    }
+
     /// The subscription pages' Set Up with … (`persona://ask`, #5278; `ExtensionViewModel.opens` lets only them answer
     /// it): Settings' sheet closes and the text goes to the assistant's main conversation, which opens (`askPersona`; a
     /// sheet of the pages closes on its reveal).
@@ -67,6 +73,60 @@ extension AppModel {
         shellSettings = false
         Task { await askPersona(text) }
         return true
+    }
+
+    /// An extension's quick prompt goes into its owner's composer as an editable draft.
+    func openIfCompose(_ url: URL, manager: String?, group: String) -> Bool {
+        guard url.host()?.lowercased() == "compose",
+              let text = ExtensionComposeLink.text(url.absoluteString, acceptsScheme: HubNaming.accepts) else { return false }
+        Task { await openExtensionCompose(text, manager: manager, group: group) }
+        return true
+    }
+
+    func openExtensionCompose(_ text: String, manager: String?, group: String) async {
+        guard let client = api(group) else {
+            toast = Toast(String(localized: "Not connected to the hub yet"), style: .error)
+            return
+        }
+        var owner = manager.flatMap { $0.isEmpty || $0 == managerRosters[group]?.defaultID ? nil : $0 }
+        let held: APIClient.AssistantState?
+        if let owner { held = assistantByManager[Self.managerKey(group, owner)] }
+        else { held = assistantByGroup[group] }
+
+        let state: APIClient.AssistantState
+        do {
+            if let held { state = held }
+            else { state = try await client.manager(owner).assistant() }
+        } catch {
+            show(error)
+            return
+        }
+        if let main = state.mainKey(group: group) {
+            extensionOpen = nil
+            if drafts[main] != text { drafts[main] = text }
+            openAssistantConversation(main, manager: owner ?? managerRosters[group]?.defaultID)
+        } else {
+            // A new conversation's composer follows the shown assistant. An owner that can't be selected must
+            // never land on the default's composer. The roster may still be loading when a system page opens.
+            if owner != assistantPick(in: group), managerRosters[group] == nil {
+                await refreshManagerRoster(group)
+                if owner == managerRosters[group]?.defaultID { owner = nil }
+            }
+            selectHub(group)
+            selectAssistantManager(owner)
+            guard hub?.group == group, assistantManagerID == owner else {
+                toast = Toast(String(localized: "Couldn't Load This Page"), style: .error)
+                return
+            }
+            extensionOpen = nil
+            shellSettings = false
+            starterDraft("").text = text
+            noteNewAssistantChat()
+            selectedTab = .assistant
+            assistantCurrent = nil
+            tabRouter?.show(.newConversation)
+            assistantReveal += 1
+        }
     }
 
     /// The pages' Source Relationships row (#5741): Settings › Inbox Sources › Source Relationships, from Settings or from
@@ -106,6 +166,11 @@ extension AppModel {
         pendingLinkSheet = nil
         linkSheet = sheet
     }
+}
+
+/// The hub allows this action link exactly as written. Check the wire string before URL parsing can normalize it.
+nonisolated enum PhoneConnectorSettingsLink {
+    static func matches(_ raw: String) -> Bool { raw == "persona://settings/connectors/phone" }
 }
 
 /// Whose extension settings an extension's settings link opens (`AppModel.openIfExtensionSettings`).

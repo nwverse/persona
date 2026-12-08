@@ -13,7 +13,7 @@ What an Agent or a conversation runs on has four dimensions:
 (`ExecutionSpec.Inherit`): a conversation's pick over the model profile's tier over Settings › Model configuration
 over the launcher's own defaults. The platform only declares capabilities: no channel name or model list is built in.
 
-Server code: `server/internal/proto/execspec.go` (contract), `server/internal/assistant/execution_spec.go` (the
+Server code: `server/internal/proto/execspec.go` (contract), `server/internal/assistant/models/execution_spec.go` (the
 matrix, pure), `execution_decl.go` (the declarations the hub knows), `execution_channels.go` (managed channels, their
 aliases and the ledger), `execution_project.go` (tiers and picks), `execution_lastgood.go`, `execution_routes.go`.
 
@@ -189,7 +189,11 @@ without a restart), `resume_across_channel` (a restart on another channel of a p
 session id), `start_only` (settings given only at start: base URL, key, headers, proxy), `families` (the model
 families it was made for) and whether a managed launcher runs it (only those run on managed channels). The built-in
 adapters' declarations are in `builtinRuntimeCaps`; the `assistant.execution` setting adds or replaces them by runtime
-name (a runtime plugin's, or a correction).
+name (a runtime plugin's, or a correction). The built-in list contains only the managed adapters Persona ships
+(`claude`, `codex`, `agy`, `omp`). External runtimes such as `pi` are not statically declared there: launcher
+discovery reports the runtimes a computer has (a discovered runtime keeps its name and its native channel), and a
+deployment that binds an external runtime to a managed or gateway channel declares its protocols and capabilities
+through `assistant.execution.runtimes`.
 
 `live_switch` is what each adapter was measured to do; a declaration that disagrees with a measurement is corrected,
 never worked around where it is read. Claude Code (measured with 2.1.325 over stream-json): `control_request`
@@ -255,7 +259,7 @@ The spec is what a record runs: a conversation's pick, a model profile's tier an
 
 ## Switch levels
 
-Changing what a conversation runs on is classified once, on the hub, by `classifySwitch` (`assistant/switch_level.go`)
+Changing what a conversation runs on is classified once, on the hub, by `classifySwitch` (`assistant/models/switch_level.go`)
 from the dimensions that change; clients only show the result (`switch_level` on `POST /api/v1/execution/validate`
 given `from`):
 

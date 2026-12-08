@@ -4,13 +4,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../i18n";
 import { Icon } from "../ui/icons";
 import type { AgentSession } from "../lib/agents";
+import { chooseAgentRowStyle } from "../lib/agents-display";
 import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
-import { shortTime } from "../lib/format";
-import { stateName } from "../lib/state-labels";
+import { when } from "../lib/format";
+import { stateCount, stateName } from "../lib/state-labels";
 import type { RowHoverDetail } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./Sidebar";
-import { InSidebarRoot, unreadShown } from "./SidebarRows";
+import { InSidebarRoot, isSplitStagePath, unreadShown } from "./SidebarRows";
 import { conversationMenuItems } from "./ConversationMenuItems";
 
 // the sidebar's modules read the colour scheme and this browser's settings when they load
@@ -58,11 +59,41 @@ describe("unread shown in sidebar counts", () => {
 });
 
 describe("an agent's row", () => {
+  const waiting: Session = { ...session, status: "done", state: "needs_you", pending_interactions: 2,
+    view: { phase: "needs_you", reason: { kind: "cards", n: 2 }, counted: true, rank: 10 } };
   it("is aria-current with the open row's fill when it is open", () => {
     const html = renderToStaticMarkup(<SessionRow {...rowProps} active />);
     expect(link(html)).toContain('aria-current="page"');
     expect(link(html)).toMatch(/class="[^"]*\bbg-hover-2\b/);
   });
+  it("keeps the needs-you mark and count beside an unread result", () => {
+    const render = (s: Session) => renderToStaticMarkup(<SessionRow {...rowProps} s={s} active={false} />);
+    const both = render({ ...waiting, unseen_result: true });
+    expect(both).toContain("data-unseen-result");
+    expect(both).toContain('data-state="needs_you"');
+    expect(both).toMatch(/text-status-needs-ink[^>]*><span aria-hidden="true">2<\/span>/);
+    expect(both).toContain(`<span class="sr-only">${stateCount("needs_you", 2)}</span>`);
+    expect(render(waiting)).not.toContain("data-unseen-result");
+    expect(render({ ...waiting, status: "blocked" })).not.toContain("data-unseen-result");
+    expect(render({ ...waiting, unseen_result: true,
+      view: { phase: "needs_you", reason: { kind: "cards", n: 2, held: true }, rank: 11 } })).not.toContain("data-unseen-result");
+    expect(unreadShown({ ...waiting, unseen_result: true })).toBe(false);
+  });
+
+  it.each(["list", "compact", "cards", "avatar"] as const)("keeps the unread result at the trailing count in %s rows", (style) => {
+    chooseAgentRowStyle(style);
+    try {
+      const html = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...waiting, unseen_result: true }} active={false} />);
+      const title = html.indexOf(`>${session.title}</span>`);
+      expect(title).toBeGreaterThan(html.indexOf('data-state="needs_you"'));
+      const afterTitle = html.slice(title);
+      expect(afterTitle).toMatch(/group-hover\/row:invisible[^>]*><span data-unseen-result/);
+      expect(afterTitle.indexOf("text-status-needs-ink")).toBeGreaterThan(afterTitle.indexOf("data-unseen-result"));
+    } finally {
+      chooseAgentRowStyle("list");
+    }
+  });
+
   it("draws an error phase with the error mark, not the Seen dot its activity folds it into (#16873)", () => {
     const mark = (s: Session) => renderToStaticMarkup(<SessionRow {...rowProps} s={s} showState active={false} />).match(/class="status-mark[^"]*"[^>]*data-state="([^"]+)"/)?.[1];
     expect(mark({ ...session, view: { phase: "error", reason: { kind: "start_refused" }, rank: 10 } } as Session)).toBe("error");
@@ -80,18 +111,20 @@ describe("an agent's row", () => {
   });
 });
 
+// the row's end is <When> (#23321): its words in an aria-hidden span, the exact time for screen readers after it
+const time = (html: string) => html.match(/<time [^>]*><span aria-hidden="true">([^<]*)<\/span>/)?.[1];
+
 describe("where an agent was opened, as a mark at its row's end (#2526)", () => {
   const render = (patch: Partial<Session>, extra = {}) => renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, ...patch }} active={false} {...extra} />);
   const mark = (html: string) => html.match(/<span data-source="[^"]*"[^>]*>.*?<\/span>/)?.[0];
   const at = "2026-11-20T08:00:00Z";
-  const time = (html: string) => html.match(/<time [^>]*>([^<]*)<\/time>/)?.[1];
   it("draws no mark for a terminal pane, most rows being one: its row ends in when it last moved", () => {
     const html = render({ pane_id: "w1:p1", updated_at: at });
     expect(mark(html)).toBeUndefined();
     expect(html).not.toContain("在标签页中");
     expect(html).not.toMatch(/>终端</);
-    expect(time(html)).toBe(shortTime(at));
-    expect(html).toMatch(/<time [^>]*>[^<]*<\/time><\/a>/); // the row's last thing
+    expect(time(html)).toBe(when(at));
+    expect(html).toMatch(/<time [^>]*>(?:<span[^>]*>[^<]*<\/span>)+<\/time><\/a>/); // the row's last thing
     expect(link(html)).not.toContain(" title=");
   });
   it("draws a desktop app's own chat as a window, in its own color", () => {
@@ -126,7 +159,7 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(awaiting).toMatch(new RegExp(`text-green[^"]*">${stateName("awaits_reply")}</span></a>`));
     expect(time(awaiting)).toBeUndefined();
     // nothing waits: the Lark group keeps its mark, a link to its topic, then the time
-    expect(render(lark)).toMatch(/data-source="feishu" role="link"[\s\S]*<time [^>]*>[^<]+<\/time><\/a>/);
+    expect(render(lark)).toMatch(/data-source="feishu" role="link"[\s\S]*<time [^>]*>(?:<span[^>]*>[^<]+<\/span>)+<\/time><\/a>/);
     expect(render({ pane_id: "w1:p1" })).not.toContain("data-row-age");
   });
   it("draws none for other sources, Persona's conversations and a tab with several panes", () => {
@@ -161,7 +194,8 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
   });
   it("gives the title the text column instead of reserving room for source words", () => {
     const html = render({ space_kind: "codex_app", source_kind: "codex_history", agent_name: "Codex App" });
-    expect(html).toMatch(/<span class="[^"]*flex-1 truncate[^"]*min-w-0[^"]*">整理文档<\/span>/);
+    // the title is what a row is read by: it keeps its minimum width (never squeezed to nothing by the source mark)
+    expect(html).toMatch(/<span class="[^"]*flex-1 truncate[^"]*min-w-\(--row-title-min\)[^"]*">整理文档<\/span>/);
     expect(html).not.toMatch(/>[^<]*Codex App[^<]*</);
     expect(html).not.toContain("basis-auto");
     expect(link(html)).not.toContain(" title=");
@@ -172,6 +206,28 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(html).toMatch(/class="[^"]*font-medium text-ink[^"]*">1125 \| Design \| Sidebar review<\/span>/);
     expect(html).not.toMatch(/>[^<]*Antigravity[^<]*</);
     expect(html).not.toContain("data-row-age");
+  });
+});
+
+// A narrow sidebar that squeezed the title to nothing (the owner's screenshot, 2026-12-07): a switched-machine capsule
+// and a time, both shrink-0, took every pixel of a row whose title was `flex-1 … min-w-0`. The title now keeps a named
+// minimum and the secondary items give way first (container queries on the sidebar root).
+describe("a row's title keeps its room beside end metadata", () => {
+  const render = (extra = {}) => renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, updated_at: "2026-12-07T11:06:00Z" }} active={false} onMenu={() => {}} {...extra} />);
+  const titleSpan = (html: string) => html.match(/<span class="([^"]*)">整理文档<\/span>/)?.[1] ?? "";
+  it("always keeps the named minimum width on the title, never min-w-0", () => {
+    const html = render({ hint: "2 need you", hintFull: true, keepTrailing: true });
+    expect(titleSpan(html)).toContain("min-w-(--row-title-min)");
+    expect(titleSpan(html)).not.toContain("min-w-0");
+  });
+  it("lets the time give way in a narrow column (container query), after the capsule has", () => {
+    const html = render({ hintFull: true, keepTrailing: true });
+    const when = html.match(/<time [^>]*class="([^"]*)"/)?.[1] ?? "";
+    expect(when).toContain("@max-[250px]:hidden");
+  });
+  it("lets a source mark give way at the least widths (the switched-machine capsule goes first, from 320px)", () => {
+    const html = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, space_kind: "codex_app", source_kind: "codex_history" }} active={false} />);
+    expect(html).toMatch(/data-source="desktop"[^>]*class="[^"]*@max-\[264px\]:hidden/);
   });
 });
 
@@ -263,6 +319,16 @@ describe("Persona's main row", () => {
     expect(link(html)).toContain('data-main-waiting="2"');
     expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
   });
+  it.each([true, false])("keeps the direct waiting badge and describes its unread result (row: %s)", (row) => {
+    const main: Session = { ...session, assistant: true, status: "done", state: "needs_you", unseen_result: true };
+    const html = renderToStaticMarkup(<PersonaRow {...props} main={main} row={row} active={false} waiting={2} />);
+    expect(link(html)).toContain('data-main-waiting="2"');
+    const waitingLabel = t("sidebar.main_waiting_badge_title", { count: 2 });
+    expect(link(html)).toContain(`aria-label="${waitingLabel}"`);
+    expect(link(html)).toContain(`title="${waitingLabel}"`);
+    expect(link(html)).toContain(t("sidebar.unseen_result"));
+    expect(html).toContain("data-unseen-result");
+  });
   it("has no ⋯ of its own when the main conversation is there: its menu is a right click or the menu key", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} onMenu={() => {}} />);
     expect(html).not.toContain("<button");
@@ -279,13 +345,13 @@ describe("Persona's main row", () => {
 
 describe("a 常驻 lead row (#6214 keepTrailing)", () => {
   const lead: Session = { machine_id: "hub", session_id: "lead-a", title: "增长", cwd: "/", status: "idle", state: "idle", assistant: true };
-  const props = { s: lead, k: "j:lead-a", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "hub", sid: "lead-a" } as const, go: () => () => {}, onMenu: () => {}, hint: "在做 1 · 等你 1", hintFull: true, showState: false, keepTrailing: true };
+  const props = { s: lead, k: "j:lead-a", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "hub", sid: "lead-a" } as const, go: () => () => {}, onMenu: () => {}, hint: "进行中 1 · 需要你 1", hintFull: true, showState: false, keepTrailing: true };
   it("keeps its counts visible on hover and gives the ⋯ an in-flow slot instead of an overlay", () => {
     const html = renderToStaticMarkup(<SessionRow {...props} active={false} />);
     // the direction's name stays in the row even with no second line; the menu never replaces it
     expect(html).toContain("增长");
     // the counts never carry the hover-hiding class
-    const counts = html.match(/<span[^>]*>在做 1 · 等你 1<\/span>/)![0];
+    const counts = html.match(/<span[^>]*>进行中 1 · 需要你 1<\/span>/)![0];
     expect(counts).not.toContain("group-hover/row:invisible");
     // the ⋯ is an in-flow fader, not an absolute overlay covering the words
     const button = html.match(/<button [^>]*aria-label="Agent 操作"[^>]*>/)![0];
@@ -327,7 +393,7 @@ describe("a session's associated tab name (#7595)", () => {
     const first = render(named);
     expect(first).not.toContain(tabName("Release Review"));
     expect(first).not.toContain("Release Review");
-    expect(first).toContain(`>${shortTime(named.updated_at)}</time>`);
+    expect(time(first)).toBe(when(named.updated_at));
     expect(first).not.toMatch(/>[^<]*Project[^<]*</);
     expect(hoverTab()).toBe("Release Review");
 
@@ -388,5 +454,23 @@ describe("a logical conversation's undelivered input on its row (#17431)", () =>
     const kept: Session = { ...session, undelivered: [{ id: "k", text: "d", at, state: "failed" }] };
     expect(renderToStaticMarkup(<SessionRow {...rowProps} s={kept} active={false} />)).not.toContain("data-undelivered-line");
     expect(renderToStaticMarkup(<SessionRow {...rowProps} active={false} />)).not.toContain("data-undelivered-line");
+  });
+});
+
+describe("isSplitStagePath", () => {
+  it("detects Split Stage at the root and under reverse-proxy sub-paths", () => {
+    expect(isSplitStagePath("/split", "")).toBe(true);
+    expect(isSplitStagePath("/split/", "")).toBe(true);
+    expect(isSplitStagePath("/persona/split", "/persona")).toBe(true);
+    expect(isSplitStagePath("/persona/split/", "/persona")).toBe(true);
+  });
+
+  it("rejects non-split paths and mismatched sub-path prefixes", () => {
+    expect(isSplitStagePath("/overview", "")).toBe(false);
+    expect(isSplitStagePath("/s/mac/s1", "")).toBe(false);
+    expect(isSplitStagePath("/split/extra", "")).toBe(false);
+    expect(isSplitStagePath("/persona/overview", "/persona")).toBe(false);
+    expect(isSplitStagePath("/personax/split", "/persona")).toBe(false);
+    expect(isSplitStagePath("/persona/split/extra", "/persona")).toBe(false);
   });
 });

@@ -240,11 +240,19 @@ func (n *Node) noteModel(id, model, from string) {
 
 // setModel switches a running Claude Code session to model.
 func (n *Node) setModel(ctx context.Context, id, model string) error {
-	if st, ok := n.state.get(id); ok && strings.TrimSpace(model) != "" {
-		// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
-		// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
-		// reaches the gateway as a model's name.
-		model = cmp.Or(n.claudeModelArg(st.Launcher, strings.TrimSpace(model)), "default")
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		return fmt.Errorf("guest sessions cannot switch models")
+	}
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && strings.TrimSpace(model) != "" {
+			// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
+			// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
+			// reaches the gateway as a model's name.
+			model = cmp.Or(n.claudeModelArg(st.Launcher, strings.TrimSpace(model)), "default")
+		}
 	}
 	cmd, err := modelCommand(model)
 	if err != nil {
@@ -307,14 +315,22 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	}
 	n.typing.typed(pane, cmd)
 	var last string
-	recorded := false
+	recorded, confirmed := false, false
 	for range 15 {
-		time.Sleep(modelLook)
+		if ctx.Err() != nil {
+			break
+		}
+		if !sleepCtx(ctx, modelLook) {
+			break
+		}
 		if recorded, _ = modelRecorded(record, recordFrom, model); recorded {
 			break // Claude Code's own word, whatever the screen shows by now
 		}
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		last = s
@@ -323,10 +339,20 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
 		}
 		if modelOutcome(s, model) == nil {
+			confirmed = true
 			break
 		}
 	}
-	if !recorded {
+	if !recorded && !confirmed && ctx.Err() != nil {
+		if recorded, _ = modelRecorded(record, recordFrom, model); !recorded {
+			if record != "" {
+				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
+				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
+			}
+			return ctx.Err()
+		}
+	}
+	if !recorded && !confirmed {
 		if err := modelOutcome(last, model); err != nil {
 			if errors.As(err, &modelUnconfirmed{}) && record != "" {
 				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
@@ -343,7 +369,14 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 // setModelAndModes applies a request of session.modes: the model first (the efforts a model takes depend on it),
 // then the mode and effort.
 func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool) (pending, changed bool, applied string, err error) {
-	if !n.isAssistantSession(id) {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return false, false, "", err
+	}
+	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
+	if isGuest && strings.TrimSpace(model) != "" {
+		return false, false, "", fmt.Errorf("guest sessions cannot switch models")
+	}
+	if !n.isAssistantSession(id) && !isGuest {
 		if c, t, ok := n.codexEffortThread(id); ok {
 			if err := n.switchingRefusal(id); err != nil {
 				return false, false, "", err
@@ -385,14 +418,19 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 		if mode == "" && (model != "" || effort != "") {
 			m := strings.TrimSpace(model)
 			if m != "" {
-				if st, ok := n.state.get(id); ok {
-					m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
+				if n.state != nil {
+					if st, ok := n.state.get(id); ok {
+						m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
+					}
 				}
 				if _, err := modelCommand(m); err != nil {
 					return false, false, "", err
 				}
 			}
 			if err := validModes("", effort); err != nil {
+				return false, false, "", err
+			}
+			if err := n.switchingRefusal(id); err != nil {
 				return false, false, "", err
 			}
 			if handled, err := n.ccPluginSetSettings(ctx, id, m, effort); handled {

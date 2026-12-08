@@ -69,9 +69,13 @@ func (e *Engine) notePersonNote(c *Chat, name, note string) {
 // WritePersonSummary renders people/<id>/summary.md from what is known (no model call): who, where, which projects,
 // and the DM's context.
 func (e *Engine) WritePersonSummary(pid string) {
+	_ = e.writePersonSummary(pid)
+}
+
+func (e *Engine) writePersonSummary(pid string) error {
 	p, ok := e.Store.Person(pid)
 	if !ok || p.Status == "ignored" {
-		return
+		return nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n", p.Name)
@@ -81,6 +85,9 @@ func (e *Engine) WritePersonSummary(pid string) {
 	if p.Note != "" {
 		fmt.Fprintf(&b, "%s\n\n", p.Note)
 	}
+	if style := SanitizeCommunicationStyle(p.CommunicationStyle); style != "" {
+		fmt.Fprintf(&b, "沟通风格：%s\n\n", style) // i18n-ignore: summary.md is read by the model
+	}
 	b.WriteString(e.Store.profilesMarkdown(pid)) // the writers' profiles, each part under its own heading (profile.go)
 	if p.Importance != "" {
 		fmt.Fprintf(&b, "重要级 %s · 与我相关性 %d · %s\n\n", p.Importance, p.Relevance, strings.Join(p.Tags, " "))
@@ -89,7 +96,8 @@ func (e *Engine) WritePersonSummary(pid string) {
 		b.WriteString("## 项目\n")
 		for _, slug := range p.Projects {
 			if pr, ok := e.Store.Project(slug); ok {
-				fmt.Fprintf(&b, "- %s（projects/%s）%s\n", pr.Name, pr.Slug, prefixed(" — ", pr.OneLine))
+				// Keep progress on the project so each compression does not rewrite every member's summary.
+				fmt.Fprintf(&b, "- %s（projects/%s）\n", pr.Name, pr.Slug)
 			}
 		}
 		b.WriteString("\n")
@@ -98,7 +106,12 @@ func (e *Engine) WritePersonSummary(pid string) {
 		b.WriteString("## 会话\n")
 		for _, cid := range p.Chats {
 			if c, ok := e.Store.Chat(cid); ok {
-				fmt.Fprintf(&b, "- %s（chats/%s，%s）%s\n", c.Name, c.ID, c.Kind, prefixed(" — ", c.OneLine))
+				oneLine := c.OneLine
+				if c.Kind == "group" {
+					// Keep the group's current progress on the chat so it does not rewrite every participant's summary.
+					oneLine = ""
+				}
+				fmt.Fprintf(&b, "- %s（chats/%s，%s）%s\n", c.Name, c.ID, c.Kind, prefixed(" — ", oneLine))
 			}
 		}
 		b.WriteString("\n")
@@ -110,7 +123,7 @@ func (e *Engine) WritePersonSummary(pid string) {
 			}
 		}
 	}
-	_ = e.Store.PutSummary(KindPerson, pid, b.String())
+	return e.Store.PutSummary(KindPerson, pid, b.String())
 }
 
 func prefixed(p, s string) string {

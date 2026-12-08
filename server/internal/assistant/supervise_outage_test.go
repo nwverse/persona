@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -134,12 +137,17 @@ func newOutagePlanStore() Store {
 	return planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 }
 
+// newOutageSupervisedService returns while the task's started agent may still be naming its tab, which reads the hub's
+// hello: change the hello afterwards only through f.setHello / f.setLocale (#22414).
 func newOutageSupervisedService(t *testing.T, st Store) (*Service, *fakeHub, *outageTestDevices, Todo) {
 	t.Helper()
-	s, f := newQuietServiceOn(t, st)
-	d := &outageTestDevices{hub: f}
-	s.devs = d
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
 	f.judge = `{"verdict":"done","reason":"PR merged"}`
+	d := &outageTestDevices{hub: f}
+	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, Options{Devices: d})
+	t.Cleanup(func() { todosTold(t, s) })
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "Fix login crash", "prompt": "fix login crash and add tests", "machine": "box", "cwd": "/code/app", "readonly": true,
 		"why": "repo is on box", "done_when": []string{"PR merged to main"},
@@ -201,7 +209,7 @@ func TestGoldenOutageRecoveryLanguages(t *testing.T) {
 func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T) {
 	s, f, d, todo := newOutageSupervisedService(t, newOutagePlanStore())
 	ctx := context.Background()
-	f.hello.Locale = "en"
+	f.setLocale("en")
 
 	// Outage 1: provider-wide saturation with typed future recovery metadata.
 	recovery1 := time.Now().Add(10 * time.Minute)
@@ -285,7 +293,7 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 func TestOutageHoldPreservesOwnerDecisionAndUnrelatedFailures(t *testing.T) {
 	s, f, d, todo := newOutageSupervisedService(t, newOutagePlanStore())
 	ctx := context.Background()
-	f.hello.Locale = "en"
+	f.setLocale("en")
 
 	// Create a second task on codex to verify provider scoping.
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
@@ -508,7 +516,7 @@ func TestOutageWithoutRecoveryMetadataFallsBackToBoundedPath(t *testing.T) {
 	t.Run("ai PausedError with future Until holds and delivers at recovery", func(t *testing.T) {
 		s, f, _, todo := newOutageSupervisedService(t, newOutagePlanStore())
 		ctx := context.Background()
-		f.hello.Locale = "en"
+		f.setLocale("en")
 		until := time.Now().Add(80 * time.Millisecond)
 		pausedErr := &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonQuota, Until: until}}
 		s.superviseJudged(ctx, todo, time.Now().Add(-time.Minute), taskDoneCheck{}, pausedErr)
@@ -543,10 +551,10 @@ func TestOutageWithoutRecoveryMetadataFallsBackToBoundedPath(t *testing.T) {
 func TestOutageHoldUsesGatewayRetryAtRecoveryMetadata(t *testing.T) {
 	s, f, d, todo := newOutageSupervisedService(t, newOutagePlanStore())
 	ctx := context.Background()
-	f.hello.Locale = "en"
+	f.setLocale("en")
 	group := testPool
 	group.Launchers = []string{"gw-claude"}
-	group.QuotaPool = &GatewayQuotaPool{Source: "gw1", Provider: "claude"}
+	group.QuotaPool = &models.GatewayQuotaPool{Source: "gw1", Provider: "claude"}
 	withLauncherGroups(s, group)
 	f.setSessions("box", proto.Session{
 		MachineID:     "box",
@@ -586,7 +594,7 @@ func TestOutageHoldPersistsAcrossRestartAndSeparatesPerTaskDigests(t *testing.T)
 	st := newOutagePlanStore()
 	s1, f1, d1, todo1 := newOutageSupervisedService(t, st)
 	ctx := context.Background()
-	f1.hello.Locale = "en"
+	f1.setLocale("en")
 
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "Second supervised task", "prompt": "fix second bug", "machine": "box", "cwd": "/code/app", "readonly": true,
@@ -611,7 +619,7 @@ func TestOutageHoldPersistsAcrossRestartAndSeparatesPerTaskDigests(t *testing.T)
 
 	// Restart manager on the same store before recovery, carrying over the persisted todos.
 	s2, f2 := newQuietServiceOn(t, st)
-	f2.hello.Locale = "en"
+	f2.setLocale("en")
 	d2 := &outageTestDevices{hub: f2}
 	d2.setCapacity(proto.CapacitySnapshot{CheckedAt: time.Now(), Providers: []proto.ProviderCapacity{{
 		Provider: "claude", Accounts: 2, Available: 1,
