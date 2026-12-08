@@ -3,6 +3,7 @@
 // server/internal/assistant/task_read_detail.go, task_reads.go, task_writes.go,
 // and server/internal/assistantwire/task_{reads,writes,timeline}.go.
 
+import type { TodoStillRunning } from "../../lib/todo-view-wire";
 import type { BriefCriterion, TaskBrief } from "../../lib/brief";
 import type { Supervision } from "../../lib/supervision";
 import type { ExternalBinding, ExternalPolicy, ExternalRef } from "../external-sources/api";
@@ -157,6 +158,7 @@ export interface TaskLinkRecord {
   label?: string;
   url?: string;
   meta?: unknown;
+  inbox_item_ids?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -414,6 +416,8 @@ export interface TaskWritten {
 
 export interface TaskWriteReply {
   task: TaskWritten;
+  /** What the task's Agent still runs when the owner's Done closed it (#25811). */
+  still_running?: TodoStillRunning | null;
 }
 
 export interface TaskWriteOK {
@@ -451,6 +455,8 @@ export interface TaskAcceptReply {
   ok?: boolean;
   delivered?: string;
   reason?: string;
+  /** What the task's Agent still runs when the owner's Pass closed it (#25811). */
+  still_running?: TodoStillRunning | null;
 }
 
 export interface TaskAskAnswerInput {
