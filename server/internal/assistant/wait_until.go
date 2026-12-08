@@ -430,7 +430,7 @@ func (s *Service) interceptAgentWaitReview(g superviseSignal) bool {
 		return false
 	}
 	r := latestAgentWaitReview(t)
-	if r == nil || r.AgentWait == nil || r.AgentWait.Fallback || !r.AgentWait.WakeSentAt.IsZero() {
+	if r == nil || r.AgentWait == nil || r.AgentWait.Outcome == agentWaitOutcomeFailed || r.AgentWait.Outcome == agentWaitOutcomeCancelled || r.AgentWait.Fallback || !r.AgentWait.WakeSentAt.IsZero() {
 		return false
 	}
 	if !agentWaitConditionMet(t, r) {
@@ -585,15 +585,20 @@ func agentWaitReviewAt(t Todo, at time.Time) *TaskReview {
 
 func (s *Service) finishAgentWaitHit(ctx context.Context, id string, at time.Time, now time.Time) (bool, error) {
 	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		if len(v.Reviews) == 0 {
+		idx := -1
+		for i := len(v.Reviews) - 1; i >= 0; i-- {
+			if v.Reviews[i].At.Equal(at) && v.Reviews[i].AgentWait != nil {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
 			return false
 		}
-		p := &v.Reviews[len(v.Reviews)-1]
-		if !p.At.Equal(at) || p.AgentWait == nil {
-			return false
-		}
+		p := &v.Reviews[idx]
 		first := p.AgentWait.WakeSentAt.IsZero()
-		wasParked := v.State == reviewParked || v.State == reviewPending
+		current := idx == len(v.Reviews)-1
+		wasParked := current && (v.State == reviewParked || v.State == reviewPending)
 		if first {
 			p.AgentWait.WakeSentAt = now.UTC()
 		}
@@ -603,7 +608,9 @@ func (s *Service) finishAgentWaitHit(ctx context.Context, id string, at time.Tim
 		if wasParked {
 			v.State = ""
 		}
-		v.PendingSince = nil
+		if current {
+			v.PendingSince = nil
+		}
 		return first || wasParked
 	})
 	return changed, err
