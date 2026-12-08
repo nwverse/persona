@@ -123,7 +123,8 @@ nonisolated enum AssistantEntries {
     static func status(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, plans: [String: TaskPlan], view: TodoSummary? = nil) -> Status {
         let st = todoStatus(todo, lookup: lookup, view: view)
         guard st == .notStarted, todo.agents.isEmpty, let plan = todo.planID.flatMap({ plans[$0] }),
-              let error = plan.tasks.first(where: { $0.todoID == todo.id })?.error, !error.isEmpty else { return st }
+              let task = plan.tasks.first(where: { $0.todoID == todo.id }), !task.isCoveredOrSkipped,
+              let error = task.error, !error.isEmpty else { return st }
         return .failed
     }
 
@@ -131,10 +132,11 @@ nonisolated enum AssistantEntries {
     static func startInFlight(_ todo: TodoItem, plans: [String: TaskPlan]) -> Bool {
         if todo.doneAt != nil || todo.failedToStart { return false }
         if todo.agents.isEmpty, let plan = todo.planID.flatMap({ plans[$0] }),
-           let error = plan.tasks.first(where: { $0.todoID == todo.id })?.error, !error.isEmpty { return false }
+           let task = plan.tasks.first(where: { $0.todoID == todo.id }),
+           task.isCoveredOrSkipped || !(task.error ?? "").isEmpty { return false }
         if todo.planID != nil { return true }
         return plans.values.contains { plan in
-            plan.state != .dismissed && plan.tasks.contains { $0.todoID == todo.id && ($0.error ?? "").isEmpty }
+            plan.state != .dismissed && plan.tasks.contains { $0.todoID == todo.id && ($0.error ?? "").isEmpty && !$0.isCoveredOrSkipped }
         }
     }
 
@@ -353,23 +355,24 @@ nonisolated enum AssistantEntries {
         var asking: [(row: Row, first: Date?)] = []
         var deciding: [Ranked] = [], verifying: [Ranked] = [], open: [Ranked] = [], shelved: [Ranked] = [], finished: [Finished] = []
         var starting: Set<String> = []
-        // failed starts whose work finished in a related to-do: closed, as the To-dos page has them (#3713)
-        let superseded = TodoTriageLogic.supersededFailedStarts(todos)
+        // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
+        let superseded = TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
         let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
         for todo in todos {
             guard let when = at[todo.id] else { continue }
-            let active = todo.doneAt != nil ? [] : todo.activeAgents
+            let isSuperseded = superseded.contains(todo.id) || views[todo.id]?.isSuperseded == true
+            let active = (todo.doneAt != nil || isSuperseded) ? [] : todo.activeAgents
             let own = active.filter { home[pair($0.machineID, $0.sessionID)] == todo.id }
-            let all = Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
+            let all = isSuperseded ? .done : Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
             // what the task waits on the user for is its own Agents' (an Agent another task holds asks there)
             var mine = todo
             mine.agents = own
-            let liveStatus = own.count < active.count ? withNeeds(all, own: todoStatus(mine, lookup: lookup, view: views[todo.id])) : all
+            let liveStatus = isSuperseded ? .done : (own.count < active.count ? withNeeds(all, own: todoStatus(mine, lookup: lookup, view: views[todo.id])) : all)
             var status: Status = liveStatus == .notStarted && placementWaits[todo.id] != nil ? .waiting : liveStatus
-            if status == .notStarted, !todo.isDone, !todo.isCancelled, let rolled = activeSubtasks[todo.id] {
+            if status == .notStarted, !todo.isDone, !todo.isCancelled, !isSuperseded, let rolled = activeSubtasks[todo.id] {
                 status = rolled == .working ? .working : .waiting
             }
-            if status == .notStarted && Self.startInFlight(todo, plans: plans) { starting.insert(todo.id) }
+            if !isSuperseded, status == .notStarted && Self.startInFlight(todo, plans: plans) { starting.insert(todo.id) }
             // a card the task's supervising conversation holds (delegating) is that conversation's until it passes it up
             let routed = own.flatMap { asksOf[pair($0.machineID, $0.sessionID)] ?? [] }
             let asks = routed.filter { $0.delegating != true }
@@ -380,17 +383,17 @@ nonisolated enum AssistantEntries {
             let row = Row.task(id: todo.id, status: status, agents: active.count)
             let listed = { folded.formUnion(active.map { pair($0.machineID, $0.sessionID) }) }
             let triage = TodoTriageLogic.triage(todo, lookup: lookup, now: now, restoredAt: restored[todo.id],
-                                                superseded: superseded.contains(todo.id), view: views[todo.id])
+                                                superseded: isSuperseded, view: views[todo.id])
             let bucket = TodoTriageLogic.bucket(todo, triage)
             // First keep the legacy slot. Direct-user filtering removes rows from Needs You only; it never moves an
             // excluded permission, retry, failed start or supervisor review into In Progress.
             let legacyWaits = status == .failed ? bucket == .open && !supervised
-                : todo.doneAt == nil && (status == .needsYou || status == .interrupted) && !held
-            let legacyDecision = awaitsDecision(todo, now: now)
-            let legacyDelivery = todo.doneAt == nil && todo.delivery?.waitsForOwner == true
+                : !isSuperseded && todo.doneAt == nil && (status == .needsYou || status == .interrupted) && !held
+            let legacyDecision = !isSuperseded && awaitsDecision(todo, now: now)
+            let legacyDelivery = !isSuperseded && todo.doneAt == nil && todo.delivery?.waitsForOwner == true
             let userCheck = isCalmUserCheck(todo)
             let waits = !directAttention && legacyWaits
-            let decision = directAttention ? (status != .failed && directUserDecision(todo)) : legacyDecision
+            let decision = directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
             let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery
             if !asks.isEmpty, !directAttention || status != .failed { asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min())); listed() }
             else if legacyWaits || legacyDecision || legacyDelivery {
@@ -412,11 +415,11 @@ nonisolated enum AssistantEntries {
                 listed()
             }
             // its supervisor's review is under way (not the owner's yet): in progress, whatever the To-dos page files it under
-            else if bucket == .open || supervisorReviewing(todo, now: now) || (!todo.isDone && !todo.isCancelled && activeSubtasks[todo.id] != nil) { open.append((row, rank(todo, status), when)); listed() }
-            else if bucket == .shelved { shelved.append((row, rank(todo, status), when)); listed() }
+            else if !isSuperseded, bucket == .open || supervisorReviewing(todo, now: now) || (!todo.isDone && !todo.isCancelled && activeSubtasks[todo.id] != nil) { open.append((row, rank(todo, status), when)); listed() }
+            else if !isSuperseded, bucket == .shelved { shelved.append((row, rank(todo, status), when)); listed() }
             // finished work handed out by a conversation, for a day after it finished, seen or not (#10922); a failed start
-            // that a related to-do finished is history, not news
-            else if triage.section == .justDone || triage.section == .done, status != .failed, !(todo.origin ?? "").isEmpty {
+            // that a related to-do covered is history, not news
+            else if !isSuperseded, triage.section == .justDone || triage.section == .done, triage.rule != .superseded, status != .failed, !(todo.origin ?? "").isEmpty {
                 let ended = TodoTriageLogic.finishedAt(todo, triage)
                 if ended > .distantPast, now.timeIntervalSince(ended) < TodoTriageLogic.justDone {
                     finished.append(Finished(row: row, fresh: showsJustFinished(todo, triage, now: now), at: ended))
@@ -515,6 +518,8 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     var needsYouGroups: [NeedsYouGroup] = []
     /// The progress summary the hub pins in this conversation (#25535): the Summary entry's card; nil without one.
     var summary: ExtensionAssistantView?
+    /// In Progress rows folded into their parent's row (`foldRunning`): still counted.
+    var runningFolded = 0
 
     init() {}
 
@@ -538,10 +543,16 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         }
     }
 
-    /// The number its entry shows: its rows (shelved ones are not counted). Finished's is finished work, never open work;
+    /// The number its entry shows: its rows (shelved ones are not counted). Finished's is its rows nobody has opened yet
+    /// (fresh: the hub's `seen_at` before it finished), as the web's (#25668): finished work, never open work;
     /// Summary's the hub's `entry_count` (0, no number, from a hub without it).
     func count(_ tray: ActionTray) -> Int {
-        tray == .summary ? SummaryCard.count(summary) : rows(tray).count
+        switch tray {
+        case .summary: SummaryCard.count(summary)
+        case .running: running.count + runningFolded
+        case .finished: finished.filter(\.fresh).count
+        default: rows(tray).count
+        }
     }
 
     /// The entries the bar shows: Needs You and In Progress always; To Verify while there are `user_check` items (or
@@ -561,6 +572,47 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     /// Whether the open tray header offers a one-tap link into the 24-hour Finished list (never the summary's).
     func offersFinishedLink(for tray: ActionTray) -> Bool {
         tray != .finished && tray != .summary && !finished.isEmpty
+    }
+
+    /// In Progress lists one row per group of related tasks (#25668, the web's since #25173): a subtask whose ancestor is
+    /// also an In Progress row folds into that row, which opens onto it (`RowSteps`). Only the rows fold: the entry's
+    /// count stays every In Progress task's (`runningFolded`), until the hub says how many groups there are (the web
+    /// counts them itself; a count is the hub's to give). `parent`: a to-do's `part_of`. Needs You keeps each task's own row.
+    mutating func foldRunning(parent: (String) -> String?) {
+        let roots = Self.taskRoots(running.compactMap { if case .entry(.task(let id, _, _)) = $0 { id } else { nil } }, parent: parent)
+        let before = running.count
+        running = running.filter { row in
+            guard case .entry(.task(let id, _, _)) = row else { return true }
+            return roots[id, default: id] == id
+        }
+        runningFolded = before - running.count
+    }
+
+    /// Each task's highest ancestor among `ids`, through ancestors not among them (the web's `trayTaskRoots`): itself when
+    /// none is. Members of a cycle stay their own; a tail reaching a cycle joins its first listed member.
+    static func taskRoots(_ ids: [String], parent: (String) -> String?) -> [String: String] {
+        var roots = Dictionary(ids.map { ($0, $0) }, uniquingKeysWith: { a, _ in a })
+        guard roots.count > 1 else { return roots }
+        func up(_ id: String) -> String? {
+            let p = parent(id)?.trimmingCharacters(in: .whitespaces) ?? ""
+            return p.isEmpty ? nil : p
+        }
+        for id in roots.keys {
+            var path = [id]
+            var root = id
+            var next = up(id)
+            while let p = next {
+                if let cycle = path.firstIndex(of: p) {
+                    root = cycle == 0 ? id : path[cycle...].first { roots[$0] != nil } ?? root
+                    break
+                }
+                path.append(p)
+                if roots[p] != nil { root = p }
+                next = up(p)
+            }
+            roots[id] = root
+        }
+        return roots
     }
 
     /// Groups Needs You (`grouped`) when `enabled` (the main conversation folding background rounds); otherwise one list.
@@ -791,6 +843,7 @@ struct AssistantActionBar: View {
                                   return title == "Claude Code" ? nil : title
                               })
         content.summary = summary(conversation, key: key)
+        content.foldRunning { store.todos[$0]?.partOf }
         return content
     }
 
@@ -1167,47 +1220,63 @@ struct AssistantActionBar: View {
                                 .padding(.horizontal, Theme.Space.m)
                                 .padding(.bottom, Theme.Space.s)
                             }
-                            HStack(spacing: Theme.Space.s) {
-                                Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
-                                Button {
-                                    open = nil
-                                    store.detailTask = id
-                                } label: {
-                                    HStack(spacing: Theme.Space.xxs) {
-                                        Text("Open Task").lineLimit(1)
-                                        ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.caption)
-                                    }
-                                    .font(Theme.Font.captionMedium).foregroundStyle(.secondary)
-                                    .tapTargetHeight()
-                                    .contentShape(.rect)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("action-tray.open-task")
+                            TrayOpenTaskButton {
+                                open = nil
+                                store.detailTask = id
                             }
-                            .padding(.horizontal, Theme.Space.m)
                         }
                     }
                     .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
                 } else {
+                    // In Progress (#25668, the web's since #24591 / #24769): the line leads with the step count and says
+                    // the step in the owner's language; a row with subtasks, its Agent's checklist or the Agent's own
+                    // words opens in place onto them, else it opens the task.
                     let lead = store.leadSession(todo)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Button {
-                            open = nil
-                            store.detailTask = id
-                        } label: {
-                            line(title: todo.title,
-                                 detail: activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting),
-                                 tint: tint(status), subtitle: placementWaits[id] ?? subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting),
-                                 subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
-                                 subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
-                                 trail: .open, activity: activity) {
-                                taskMark(status: status, state: state, activity: activity, starting: isStarting)
+                    let steps = RowSteps(todo: todo, lead: lead, children: Array(store.todos.values), state: { store.state($0) },
+                                         usageLimit: status == .usageLimit)
+                    let said = placementWaits[id] ?? subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting)
+                    // what it is doing: the hub's step in the owner's words; the Agent's own words only on a row that
+                    // does not open (where they would have nowhere else to show)
+                    let doing = (status == .working || status == .waiting) && placementWaits[id] == nil
+                        ? steps.summary ?? (steps.opens ? nil : said) : said
+                    let detailWord = activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting)
+                    if steps.opens {
+                        opening(row.id, title: todo.title, detail: detailWord, tint: tint(status),
+                                subtitle: steps.line(doing),
+                                subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
+                                subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1, keepsSubtitle: true,
+                                mark: { taskMark(status: status, state: state, activity: activity, starting: isStarting) }) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                actions(todo, status: status, lead: lead)
+                                RowStepsView(steps: steps, onOpenTask: {
+                                    open = nil
+                                    store.detailTask = id
+                                }, onOpenSubtask: { sub in
+                                    open = nil
+                                    store.detailTask = sub
+                                })
                             }
+                            .padding(.bottom, Theme.Space.xs)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("action-tray.task")
                         .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
-                        actions(todo, status: status, lead: lead)
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Button {
+                                open = nil
+                                store.detailTask = id
+                            } label: {
+                                line(title: todo.title, detail: detailWord, tint: tint(status), subtitle: steps.line(doing),
+                                     subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
+                                     subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
+                                     trail: .open, activity: activity) {
+                                    taskMark(status: status, state: state, activity: activity, starting: isStarting)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("action-tray.task")
+                            .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
+                            actions(todo, status: status, lead: lead)
+                        }
                     }
                 }
             }
