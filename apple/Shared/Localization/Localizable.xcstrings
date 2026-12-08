@@ -99431,6 +99431,28 @@
       },
       "extractionState": "manual"
     },
+    "Full Autonomy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Autonomy"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全自動"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全托管"
+          }
+        }
+      }
+    },
     "Full History (%lld Revised)": {
       "extractionState": "manual",
       "localizations": {
@@ -137460,6 +137482,29 @@
           }
         }
       }
+    },
+    "New replies appear word by word. Off when the system's Reduce Motion is on.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New replies appear word by word. Off when the system's Reduce Motion is on."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい返信を単語ごとに表示します。システムの「視差効果を減らす」がオンのときはオフになります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新回复逐词显示；系统开启「减弱动态效果」时自动关闭。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "New Scheduled Task": {
       "localizations": {
@@ -179970,6 +180015,29 @@
         }
       }
     },
+    "Reply Animation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply Animation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信のアニメーション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回复动效"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Repository Address [Settings Repositories]": {
       "extractionState": "manual",
       "localizations": {
@@ -183248,6 +183316,38 @@
             "state": "translated",
             "value": "会记：Persona 经连接器以你的名义发出的（邮件、GitHub 评论、飞书写入），以及扩展自己报上来的发送。"
           }
+        }
+      }
+    },
+    "Automatically Reclaim Stopped Agent Terminals": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically Reclaim Stopped Agent Terminals"
+          }
+        },
+        "ja": {
+          "stringUnit": { "state": "translated", "value": "Herdr のアイドル状態のエージェント端末を閉じる" }
+        },
+        "zh-Hans": {
+          "stringUnit": { "state": "translated", "value": "自动回收停下 Agent 的终端" }
+        }
+      }
+    },
+    "Terminal Reclaim Grace Period": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminal Reclaim Grace Period"
+          }
+        },
+        "ja": {
+          "stringUnit": { "state": "translated", "value": "端末を閉じるまでの猶予時間" }
+        },
+        "zh-Hans": {
+          "stringUnit": { "state": "translated", "value": "终端回收宽限期" }
         }
       }
     },
@@ -194296,6 +194396,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "まとめる時間は何分ですか？"
+          }
+        }
+      }
+    },
+    "Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. Switching back to Guided or Model-led takes effect at once.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. Switching back to Guided or Model-led takes effect at once."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定型的な計画、スケジュール、送信メッセージ、日常的なスマートフォンの変更は確認カードなしで実行され、1 件ずつ記録されます。物理パスワード、サインインと 2 要素認証コード、プライベートスペースの境界、ロックとセキュリティシステム、システムの権限、クリップボードのファイル、あなたしか知らない情報は引き続き確認します。「ガイド付き」または「原則ベース」に戻すとすぐに反映されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常规方案、排期、外发消息与日常手机改动将免确认卡自动执行，并逐条记录。物理密码、登录与两步验证、隐私空间边界、门锁与安防、系统权限、剪贴板文件以及只有你知道的信息仍会请你确认。切回「标准引导」或「原则优先」立即生效。"
           }
         }
       }
@@ -258071,6 +258193,50 @@
         }
       }
     },
+    "Turn On Full Autonomy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn On Full Autonomy"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全自動をオンにする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启全托管"
+          }
+        }
+      }
+    },
+    "Turn On Full Autonomy?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn On Full Autonomy?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全自動をオンにしますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启全托管？"
+          }
+        }
+      }
+    },
     "Turn On Lark Bot": {
       "localizations": {
         "en": {
@@ -297974,6 +298140,94 @@
           "stringUnit": {
             "state": "translated",
             "value": "会話の既定値"
+          }
+        }
+      }
+    },
+    "Warm worktree build cache [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warm worktree build cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree ビルドキャッシュの再利用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复用 Worktree 构建缓存"
+          }
+        }
+      }
+    },
+    "Off by default. Shares copy-on-write checkouts and warm Cargo target/ and Node node_modules/ caches across new Git worktrees without altering your source tree. [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off by default. Shares copy-on-write checkouts and warm Cargo target/ and Node node_modules/ caches across new Git worktrees without altering your source tree."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既定ではオフです。新しい Git worktree の作成時に CoW クローンや既存の Cargo target/・Node node_modules/ キャッシュを再利用し、元のツリーを変更しません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。新建 Git worktree 时通过写时复制或只读硬链接共享源码与温热的 Cargo target/、Node node_modules/ 缓存，不改动原分支。"
+          }
+        }
+      }
+    },
+    "Applies immediately to your connected computers. New worktrees start reusing warm caches right away. [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applies immediately to your connected computers. New worktrees start reusing warm caches right away."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続中のコンピューターへ即時に反映され、以降に作成する worktree からキャッシュが再利用されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即下发到已连接的电脑，之后新建的 worktree 会直接复用温热缓存。"
+          }
+        }
+      }
+    },
+    "Turn this off anytime to clear stored worktree caches and return new checkouts to standalone builds. Existing checkouts keep working and clean up safely. [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn this off anytime to clear stored worktree caches and return new checkouts to standalone builds. Existing checkouts keep working and clean up safely."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "いつでもオフにでき、保存済みの共有キャッシュを消去して通常の新規ビルドに戻せます。既存の worktree もそのまま動作し、安全に削除できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随时关闭即可清理已存共享缓存，后续工作树恢复独立构建；已有工作树仍可正常使用并安全删除。"
           }
         }
       }
