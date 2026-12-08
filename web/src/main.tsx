@@ -10,7 +10,6 @@ import { bufferEarlyErrors, discardEarlyErrors } from "./lib/error-hook";
 import { recoverStartup } from "./lib/startup-recovery";
 import { deferMainRestCatalog } from "./lib/first-screen-gate";
 import { startEarlyReads } from "./lib/early-reads";
-import { syncBrowserTimezone } from "./lib/user-timezone";
 
 // A provider import link (#5420) may hold a key: out of the address bar before the page waits for anything, the
 // language's strings or App (lib/import-link.ts). Any other fragment stays, so a sign-in link's `#token=` still signs in.
@@ -22,8 +21,6 @@ applyLook();
 const mount = document.getElementById("root")!;
 try {
   startEarlyReads();
-  // Report the browser zone to the assistant profile so usage history and title dates use the user's zone (G16/G22).
-  void syncBrowserTimezone();
   // The language's catalog loads before the rest of the app: their modules call t() as they load (docs/web/web.md "Internationalization").
   // The build waits only for startup strings. Its lazy imports wait for their catalog tier.
   // React and the PWA helper say no t(), so they load alongside it rather than after it.

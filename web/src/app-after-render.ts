@@ -1,6 +1,7 @@
 import { t } from "./i18n";
 import { startLanguageSync } from "./lib/language-sync";
 import { startNewVersion } from "./lib/new-version";
+import { startBrowserTimezoneSync } from "./lib/user-timezone";
 import { DEVICE_PREFS_FEATURE, devicePrefReceiver } from "./lib/settings/device-prefs";
 import type { DevicePrefReady } from "./lib/settings/device-prefs-wire";
 import { appSocketReady, getState, onAppSocket, onHubEvent, send } from "./lib/store";
@@ -11,6 +12,8 @@ import { setTheme, themePreference } from "./views/theme";
 // An open page switches to a new build or another tab's language when idle, or offers to reload.
 startNewVersion((reloadNow, held) => toast(held ?? t("app.new_version"), "info", { label: t("app.new_version_reload"), run: reloadNow, sticky: true }));
 startLanguageSync();
+// Report the browser zone to the assistant profile so usage history and title dates use the user's zone (G16/G22).
+startBrowserTimezoneSync();
 
 const receiveDevicePref = devicePrefReceiver({
   theme: { read: themePreference, write: setTheme },

@@ -4,10 +4,11 @@
 // the Resources curve's "Now" point and the yearly heatmap's today on the hub's UTC day while their browser is on the
 // next local day (UX review G16 date prefix, G22 Resources page). The server keeps a manually picked zone
 // (timezone_picked) and ignores an empty value; this is a device sync, idempotent per page session.
-import { api } from "./api";
+import { api, onCredentialChange } from "./api";
 
 let syncedZone: string | undefined;
 let inFlight: Promise<void> | undefined;
+let started = false;
 
 /** The browser's IANA zone (e.g. "Asia/Shanghai"), falling back to UTC when Intl is unavailable. */
 export function browserTimeZone(): string {
@@ -27,11 +28,23 @@ export function syncBrowserTimezone(): Promise<void> {
   inFlight = api<unknown>("/assistant", { method: "PUT", json: { timezone: zone } })
     .then(() => undefined)
     .catch(() => {
-      // Allow a later startup/retry to report again after a transient failure.
+      // Allow a later startup/retry to report again after a transient failure or a not-yet-authenticated boot.
       syncedZone = undefined;
     })
     .finally(() => {
       inFlight = undefined;
     });
   return inFlight;
+}
+
+/** Start the one-time device sync from the post-render shell, and re-sync when the credential/owner changes
+ *  (e.g. a fresh login after the shell first mounted). Safe to call once. */
+export function startBrowserTimezoneSync(): void {
+  if (started) return;
+  started = true;
+  void syncBrowserTimezone();
+  onCredentialChange?.(() => {
+    syncedZone = undefined;
+    void syncBrowserTimezone();
+  });
 }
