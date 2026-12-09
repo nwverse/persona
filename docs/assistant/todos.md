@@ -1530,6 +1530,8 @@ are refused. Missing old words cannot be reconstructed from an Agent's claim.
 
 ## Parked tasks
 
+**An unrelated turn restores a still-valid park.** Starting any turn ends the park, as designed; but if that turn is unrelated work in the same session, the deterministic completion check classifies its last reply as a side turn (`check_side_turn`, "the last reply did not report this task"). At that check's exit the hub restores the same park — the last parked review the stretch's start ended — when its deadline is still future and no recorded observer event landed (reply, wake-on, terminal PR/issue, deployment, watch hit, AgentWait outcome, handoff result). `At`/`Until`/`Reason`/`Evidence` are unchanged, so `parked_due` keeps its key and fires at the original deadline; the side-turn check is dropped. An expired park, a park whose event already landed, a task that was never parked, and a model-judged `not_done` keep the usual escalation. The rule is mechanical; the model never judges whether the turn related to the task.
+
 **External PR events (#9775, #18954).** Set `evidence.pr_event: "merged"` on an `external_event` or
 `merge_review` park to wait for this exact GitHub PR to merge. For other `external_event` waits, use `terminal` when merge or
 closure ends the wait, or to `terminal_or_review` when a new submitted review also ends it. Set `evidence.url`
