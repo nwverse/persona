@@ -44,4 +44,19 @@ export interface CoreTaskWait {
   wake_at?: string;
   /** Absolute deadline or fallback check-in, when known. */
   until?: string;
+  /**
+   * For a dependency wait, the tasks it waits for, oldest link first (#26743). Omitted when the wait is on something
+   * else, such as a pull request or a manual check.
+   */
+  blocked_by?: CoreTaskPrerequisite[];
+}
+
+/**
+ * A task another task waits for: what clients show as Blocked by <title>, linking to it (#26743).
+ */
+export interface CoreTaskPrerequisite {
+  /** The task's id, on the same manager. */
+  id: string;
+  /** Its current title. */
+  title: string;
 }

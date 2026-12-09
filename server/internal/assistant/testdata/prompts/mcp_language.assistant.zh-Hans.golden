@@ -4961,7 +4961,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Sibling IDs to wait for."
+          "description": "Any to-do IDs to finish first."
         },
         "repository_bindings": {
           "type": "object",
@@ -5117,7 +5117,7 @@
         },
         "part_of": {
           "type": "string",
-          "description": "Parent ID; resets after."
+          "description": "Parent ID."
         },
         "after": {
           "type": "array",
@@ -5851,7 +5851,7 @@
   },
   {
     "name": "task_gates",
-    "description": "查看或修改任务的启动门禁。add 需要 kind 和 target（前置任务 ID、PR URL 或人工检查标识）；satisfy 和 remove 需要 gate_id。仅可在用户确认后用 satisfy 解除人工门禁。",
+    "description": "查看或修改任务开始前要等的事（前置条件）。add 需要 kind 和 target（要先完成的任务 ID、PR URL 或人工检查标识）；satisfy 和 remove 需要 gate_id。仅可在用户确认后用 satisfy 解除人工检查。对用户用白话说（「等 A 做完再开始」），不说「门禁」「gate」。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
