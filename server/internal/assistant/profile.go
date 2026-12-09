@@ -273,8 +273,7 @@ type Settings struct {
 	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
 	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
 	// one-step rollback. Read on every assembly, so a change applies from the next message.
-	MemoryEntityNonMain *bool `json:"memory_entity_non_main,omitempty"`
-	// MemoryApplicability enables H2 triple checks and the id-only journal; MemoryHandoffStanding adds H3's whole-rule dispatch channel only when H2 is on.
+	MemoryEntityNonMain   *bool `json:"memory_entity_non_main,omitempty"`
 	MemoryApplicability   *bool `json:"memory_applicability,omitempty"`
 	MemoryHandoffStanding *bool `json:"memory_handoff_standing,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.

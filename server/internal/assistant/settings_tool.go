@@ -1523,8 +1523,7 @@ func (s *Service) setMemoryDreaming(ctx context.Context, v json.RawMessage) (*ow
 		"assistant.memory_dreaming is %v from the next idle main-chat check on (existing memory notes stay).")
 }
 
-// setMemoryEntityNonMain is the owner switch for entity-triggered memory outside the main conversation
-// (memory_entity.go H6). The generic bool path refuses non-boolean values with "value must be true or false".
+// setMemoryEntityNonMain opens entity-mentioned memory outside the main chat (H6).
 func (s *Service) setMemoryEntityNonMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.memoryEntityNonMainOn, memoryEntityNonMainSettingKey+" is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_memory_entity_non_main", i18n.Args{"before": before, "after": after})
@@ -1532,7 +1531,6 @@ func (s *Service) setMemoryEntityNonMain(ctx context.Context, v json.RawMessage)
 		memoryEntityNonMainSettingKey+" is %v from the next message on (entity-mentioned memory also reaches the owner's direction leaders, space/track and ordinary non-main conversations; the main chat is unchanged).")
 }
 
-// setMemoryApplicability sets the H2 triple-check and delivery-journal switch; the generic bool path rejects non-booleans.
 func (s *Service) setMemoryApplicability(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.memoryApplicabilityOn, memoryApplicabilitySettingKey+" is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_memory_applicability", i18n.Args{"before": before, "after": after})

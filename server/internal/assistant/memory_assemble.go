@@ -40,25 +40,21 @@ const (
 
 // assembleFor is where entries go.
 type assembleFor struct {
-	Role assembleRole
-	// Space is the receiving track ("" main); SpaceKnown says it could be told.
-	Space      string
-	SpaceKnown bool
-	// Topic carries the categories that make sensitive entries relevant; TopicKnown says all were told.
-	Topic      []string
-	TopicKnown bool
-	Query      string // text a hand-off or Inbox entry must bear on
-	// ExtensionStanding is the extension's stated/owner standing budget, capped by the ceiling.
+	Role              assembleRole
+	Space             string
+	SpaceKnown        bool
+	Topic             []string
+	TopicKnown        bool
+	Query             string
 	ExtensionStanding int
-	// H2 facts; MemoryCheck is on only when its switch is on, and zero values keep the old path.
-	MemoryCheck      bool
-	MemoryPlace      [4]string
-	MemoryMain       bool
-	MemoryRole       string
-	MemoryNow        time.Time
-	MemoryLang       string
-	MemoryTodoClosed func(string) bool
-	handoffRules     bool
+	MemoryCheck       bool
+	MemoryPlace       [4]string
+	MemoryMain        bool
+	MemoryRole        string
+	MemoryNow         time.Time
+	MemoryLang        string
+	MemoryTodoClosed  func(string) bool
+	handoffRules      bool
 }
 
 // assembled is what an assembly carries, in the ledger's order, and the ids of the sensitive ones among them.

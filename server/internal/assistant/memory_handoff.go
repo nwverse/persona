@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// handOffMemory is the ledger and extension memory task t carries to machine; personal entries go only to the owner's computer.
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
 	if s.memoryEntrySrc() == nil && s.memoryExtension == nil {
 		return assembled{}
