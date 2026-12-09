@@ -52,7 +52,7 @@
 
 - A terminal PR can leave the poll set at the same commit that records its new state (#18464). Save its previous state and wait evidence with that commit so a restart can still enqueue the wake. Treat the relay queue as proof of transport admission. A matching recipient transcript acknowledges the delivery.
 - A recovery reservation survives only when its delivery identity is stored before the node call (#18464). Reuse that identity after a crash and check the recipient's receipt before spending an attempt. In both owner and planned handoffs, commit the context snapshot while the predecessor still runs. Inject a PostgreSQL write failure at that boundary and verify that the stop never goes out.
-- A compact handoff reads the transcript's paged output, where the result text can contain only the head of a command's output (#26447). Preserve the structured exit code and prefer the typed output tail when it is present. Native history import is a write. Fall back to the inline summary only when the runtime explicitly reports that the import method is unsupported.
+- A handoff reads the transcript's paged output, where the result text can contain only the head of a command's output (#26447). Preserve the structured exit code and prefer the typed output tail when it is present. Native history import is a write. Fall back to the inline summary only when the runtime explicitly reports that the import method is unsupported.
 
 - A channel topic may have two routing keys during a Labs rollback (#17664). Reserve both keys at admission, use the active
   binding under the other key on a lookup miss, and refresh both known bindings after delivery. A `/new` can supply only one
@@ -166,7 +166,7 @@
   an accessor that may initialize storage. Let direction synchronization refresh project names asynchronously.
   Keep a regression proving that building a snapshot leaves an unopened knowledge base unopened.
 
-- Compact handoff windows are already in tokens (#26447). Use the smallest positive destination limit under the handoff cap, then reserve room for the next prompt and context. Exercise the preset endpoints both with the Labs switch absent and with it explicitly enabled, since a default-off fixture represents an existing installation.
+- Handoff windows are already in tokens (#26447). Use the smallest positive destination limit under the handoff cap, then reserve room for the next prompt and context. Exercise the preset endpoints both with the Labs switch absent and with it explicitly enabled, since a default-off fixture represents an existing installation.
 
 - An owner-visible wait must be durable before its turn is marked judged (#5732). If writing `needs_user` fails but the final `Judged` receipt survives, startup recovery skips the turn and neither the visible state nor its one-time push can be reconstructed. Persist `OwnerWait` first and leave the turn unjudged on failure; replaying the same work then creates the wait idempotently and delivers exactly one push. Test this with an isolated real database and an injected one-write failure rather than a store-less unit test.
 - Owner-action phrase matching is occurrence-local, not a property of the whole reply (#5732). Chinese “是否” makes the adjacent marker narrative, and “如果 / 假如 / 倘若 / 若” opens a conditional clause; neither may hide a genuine instruction in a later clause. Evaluate quotation, negation and conditional scope at each marker occurrence, preserve full-width sentence boundaries, and keep controls where a real instruction follows earlier narrative or conditional text.
@@ -1467,6 +1467,33 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
   text, so a task's own words ("waiting for a reply") must not decide a command's scope.
 
+- A promise check must use successful tool-use/result pairs from the completed turn, not names mentioned in prose.
+  A failed call records no work. Only `agent_send` carrying a task counts as dispatch; an ordinary reply does not.
+  Keep the check advisory and preserve existing approval requirements, especially for scheduled work.
+
+- Replay observed deferred promises as complete replies: later arrangements and owner updates after a time prefix
+  can lack an explicit "I will". Keep quoted work titles matchable without treating quoted user speech as a promise,
+  and test successful same-turn to-do/follow-up suppression with the newly matched wording.
+
+- A successful dated `task_review` parking is durable follow-up work. Count its paired result with other recorded
+  actions; matching a specific review promise without counting that parking creates a needless reminder.
+
+- Package-level promise patterns use `lazyre.New`, including later additions: eager `regexp.MustCompile` also runs
+  in short-lived hook commands. Run the lazyre package guard alongside promise semantics when adding a pattern.
+
+- A promise reminder must not treat every mutation of an existing to-do as recording the new promise. Changing a due
+  date or title can concern unrelated work; only a non-empty `remind` among `todo_update` fields is explicit future
+  follow-up. Replay a missed live turn with its full tool sequence: action suppression runs before matching, and an
+  unrelated successful update can hide a matcher gap entirely. Match colloquial delayed checks after Markdown or a
+  short prefix, while retaining attribution, question, conditional and negation tests.
+
+- Tool folding changes the name stored on the transcript's `tool_use`, not whether the action happened. A live
+  `persona_tool_call` wrapping `todo_create` therefore bypassed every direct-name suppression rule and produced a false
+  reminder after a real to-do was created. Unfold accepted `persona_tool_call` / `persona_call` envelopes with
+  `compat.FoldInnerCall`, parse the inner arguments, and keep the outer `ToolUseID` for result pairing. Cover create,
+  conditional reminder updates, review verdicts and task-bearing `agent_send` through the envelope, and replay the
+  observed outer call at Module level. A unit table using only bare tool names cannot catch this deployment path.
+
 ## Worker follow-up after owner verification
 
 Owner verification freezes acceptance, not new supervisor instructions. Use the persisted assignment ledger to identify fresh work, preserve the existing owner check, and keep its stopped-worker wake separate from routine reminders. A transport receipt must only acknowledge a worker report after durable admission; retry the same report identity across reconnects. The node-local transport spool is not authoritative task state and must be excluded from Hub rollback.
@@ -1671,6 +1698,16 @@ progress. The projection now reads those rows from their runs (`unsettledStop` i
 `server/internal/assistant/todo/projection/canonical.go`). When you add a stored state, name the event that leaves it
 and test the case where that event never comes. Compare a stuck view with the linked sessions (`GET /api/v1/sessions`)
 before trusting the stored state.
+
+## A rule in the canonical projection misses rows with no stored state (2026-12-10, #27864)
+
+#27083 taught `canonicalStepRollup` to lift a To-do parent to Just finished when a subtask's finished work is unseen.
+On a live hub the parents that needed it most stayed gray: a project that only holds subtasks never has an Agent
+linked, so it never gets a stored state, `readTodoDisplays` skips it, and the projection reads it through
+`legacyPlace` → `withSteps`, which had no such rule. Every projection rule that reads a parent has two homes: the
+canonical path and the legacy one that rows with no stored state still take. Add a rule to both, or say why one
+does not need it, and test a parent with `Canonical == nil` over canonical steps. Check which path a live row takes
+from its stored columns (`lifecycle`, `execution_state` on `todos`) before reasoning about the canonical code.
 
 ## A guard and the value it guards must be the same list (2026-12-09, #27079)
 

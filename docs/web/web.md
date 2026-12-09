@@ -1749,8 +1749,11 @@ and a context it quotes is a chip (#26843).
 conversation and the leader conversations (`AssistantInfo.leaders`), while `main_background_folded` is on
 (Settings › Assistant › **Fold background rounds**, `settings/AssistantSettings.tsx`; gate `lib/background-fold.ts`
 `foldsBackgroundRounds`), a round whose first input's source is `conversation`, `followup` or `patrol` folds into the
-same line as a quiet supervision round, `@<source> · Background round` (`chatLines`' `background` option, `lib/turns.ts`;
-`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round. The hub's
+same one-line disclosure as a quiet supervision round (`chatLines`' `background` option, `lib/turns.ts`;
+`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round. The header
+shows a neutral name for the originating conversation or event. Supervision and collaboration roles use an accent
+mention pill. The row previews the finish summary, a review with its task title, the event's one-line text, or a plain-text
+excerpt of the assistant's final reply. Running rounds show their current status. The hub's
 interject note (`<persona-context kind="context" title="插话">`) is stripped in `parseUserText` and never becomes an
 owner-bubble quote chip; `e2e/leader-background-rounds.mjs` checks the leader chat with synthetic data and takes the
 before/after screenshots.
@@ -2750,12 +2753,10 @@ Keep selectors disjoint. Overlapping matches or missing confirmation text block 
 selector disables its field. The writer still enforces authorization and revision checks for every client. Guidance
 belongs to the Web module registration and adds nothing to the portable configuration document or update.
 
-**New To-dos & Tasks** (#14538, #14584, `web/src/lib/labs-todos-v2.ts`). This single assistant-scoped switch applies to
-the selected Assistant across devices and defaults to on (`todos_v2` on `GET`/`PUT /api/v1/assistant`, guarded by
-`expected_todos_v2` optimistic locking and explicit manager targeting). Turning it off immediately restores the
-previous experience and keeps all saved data. The opt-out survives partial Assistant updates. Reset turns it back on.
-Older managers that omit `todos_v2` show a read-only switch with an update hint. The switch stays in Labs for at
-least one release after the default changes, and #14538 tracks its eventual removal.
+**New To-dos & Tasks** (#14538, #14584) graduated, and #27813 removed its switch from Labs (#27236). Personal To-dos
+and Task Workspace are turned on per Manager in Settings › Modules (`web/src/views/settings/ManagerModulesPanel.tsx`),
+and the task attention preferences the trial carried are in Automation › Task attention
+(`web/src/lib/settings/task-attention.ts`).
 
 **Chat timeline highlights** (#18813, #18863, `web/src/lib/labs-timeline-highlights.ts`). This assistant-scoped switch
 applies to the selected Assistant and defaults to off (`timeline_highlights` on `GET`/`PUT /api/v1/assistant`, guarded
@@ -2780,11 +2781,10 @@ with the hub's effective default. On hubs that support default role dispatch, th
 list while Advanced overrides keeps the New Agent setting for manual starts and the settings that inherit from it.
 Dispatched task rows show the selected role and actual Agent in the transcript, alongside background supervision.
 Other tool calls stay in the turn's work summary. The assistant can read the roles in its snapshot, use one to start a
-child task, or pass its work to a different model or role with a Compact handoff. Turning it off restores the ordinary
+child task, or pass its work to a different model or role with a structured handoff. Turning it off restores the ordinary
 picker and transcript layout, model profile tiers, inherited child launches, and the existing cross-engine handoff
-workflow. It keeps saved
-roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after verification of role
-selection, legible transcript grouping and a lossless return to the previous behavior.
+workflow. It keeps saved roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after
+verification of role selection, legible transcript grouping and a lossless return to the previous behavior.
 
 **Terminal renderer** (#9877, #14468, `web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). WebGL now draws both
 Single pane and Full view terminals by default. The addon loads when a visible terminal needs it. During Stage 2, choose

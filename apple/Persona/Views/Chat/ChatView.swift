@@ -407,6 +407,9 @@ struct ChatView: View {
         let stage6 = applyChatLifecycleTop(stage5)
         let stage7 = applyChatLifecycleBottom(stage6)
         return applyChatPageShell(stage7)
+            .modifier(ChatImagePresentation(viewing: $viewingImages, zoom: imageZoom) { [model, key] image in
+                model.composerInbox[key, default: []].append(image)
+            })
     }
 
     @inline(never) private func syncChatHandlers() {
@@ -806,18 +809,6 @@ struct ChatView: View {
         .environment(\.viewImages, actions.viewImages)
         .environment(\.imageZoom, imageZoom)
         .environment(\.openTools, openTools)
-        .fullScreenCover(item: $viewingImages) { v in
-            Group {
-                if let viewed = v.viewed {
-                    ImageViewer(items: viewed, index: v.index) { [model, key] img in model.composerInbox[key, default: []].append(img) }
-                } else {
-                    ImageViewer(images: v.images, index: v.index, conversation: v.conversation) { [model, key] img in
-                        model.composerInbox[key, default: []].append(img)
-                    }
-                }
-            }
-            .navigationTransition(.zoom(sourceID: v.source, in: imageZoom))
-        }
         .stackSegment()
         // View on a completion notice (#25811): this Agent's background work, in its overview, once the page is up.
         .task(id: key) {
@@ -1534,7 +1525,7 @@ struct ChatView: View {
     }
 
     @inline(never) private func imageHandlers(_ h: inout ChatActions.Handlers) {
-        h.viewImages = { viewingImages = $0 }
+        h.viewImages = { if viewingImages == nil { viewingImages = $0 } }
         h.attachImage = { [model, key] img in model.composerInbox[key, default: []].append(img) }
         h.loadImage = { [model, key] path in
             guard let f = try? await model.api(key.group)?.file(machine: key.machineID, path: path, cwd: nil), let data = f.data else { return nil }
@@ -1804,7 +1795,8 @@ struct ChatView: View {
     @ViewBuilder private func lineView(_ line: ChatLine) -> some View {
         switch line.content {
         case .supervision(let id, _, let live, let source):
-            SupervisionRecordLine(live: live, open: openSupervision.contains(id) != Self.debugOpenSupervision, source: source) {
+            SupervisionRecordLine(live: live, open: openSupervision.contains(id) != Self.debugOpenSupervision,
+                                  source: source, summary: line.backgroundSummary) {
                 Haptics.tap()
                 toggleInPlace(pin, id, animation: Theme.Motion.state, closing: openSupervision.contains(id) != Self.debugOpenSupervision) {
                     if openSupervision.contains(id) { openSupervision.remove(id) } else { openSupervision.insert(id) }
@@ -8735,6 +8727,7 @@ struct ChatLine: Identifiable {
     /// A scheduled task's or a follow-up's input in the main conversation while background rounds fold: its source
     /// block shows the one-line notice, never the prompt (`ChatLines.hidesPrompt`).
     var hidesPrompt = false
+    var backgroundSummary: String?
     /// Friendly names computed by the model-change factory, never by a row's body.
     var modelNames: (from: String, to: String)?
     /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).

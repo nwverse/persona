@@ -240,6 +240,7 @@ Chat page:
     bottom: thumbnail strip for multiple images (current slightly wider, tracks paging centered); circular Share · capsule Save (add-only permission) / Annotate / Info · circular Copy. Icons only, fixed 44pt,
     text scaling capped at xxxLarge, fits iPhone SE. Bars and buttons use design-system `ViewerTopBar` / `ViewerBottomBar` / `ViewerIcon`
     (`DesignSystem/ViewerChrome.swift`), also used by message Share previews, keeping both identical (#4714).
+  - A tool image with a file reference shows its existing preview first. The selected page loads the original from the conversation's computer. When it arrives, the picture and displayed dimensions update together. If the original is unavailable, the preview stays visible.
   - Background follows light/dark (`Theme.Viewer.canvas`); single tap hides bars and the status bar and turns black (`immersive`); Mac single tap does not hide (Close and Esc are in the bars).
     The cover is presented over full screen, so the pager makes it capture the status bar, and the toast window above the app's decides the status bar as UIKit would in the app's window alone (`ToastWindowHost`: the root, presented controllers that are full screen or capture it, their `childForStatusBar…`; before, it kept the status bar shown whatever a page asked); the windows are asked again once the cover's answer follows the bars (#18225: the status bar stayed over the picture).
   - Gestures: pinch / double-tap zoom, pan when zoomed, swipe to switch, one-finger drag down at fitted size to dismiss (two fingers are a pinch, and a second finger ends a pull: `ZoomMath.pullBegins` / `pullGoesOn`, not checked on a device): image shrinks with finger, background fades, release closes or springs back by distance / velocity (`ZoomMath.pullProgress` / `pullCloses`);
@@ -3022,8 +3023,8 @@ In the assistant's **main** conversation and its **leader** conversations (`AppM
 `ChatLines.foldsBackground(…leaders:)`), a round whose first input comes from another conversation (source kind
 `conversation`), a scheduled follow-up (`followup` with the task's title; not a usage-limit continuation, a wake-up or an
 untitled follow-up, which continue the user's own work) or a scheduled task (`patrol`) folds like a quiet supervision round: one muted
-line, `@<source> · Background round` (`@<source> · Running in the background` while it runs), drawn by the same
-`SupervisionRecordLine`. `<source>` is the label the source mention uses (`MessageSource.name`). The source comes from
+line showing its source and recorded outcome, drawn by `SupervisionRecordLine`. Running or empty rounds use their
+status text. System sources use neutral labels and only collaboration roles use `@`. The source comes from
 `MessageSource.of`: `Item.source`, then the `message-source` metadata block, then the hub's `injected` mark. The round
 lasts until the next actual input; recaps and compactions inside stay inside. A message the user queued while it runs
 joins the same transcript turn, so `ChatLines.lines` cuts the turn at each input: the user's message and what follows it
@@ -3311,8 +3312,9 @@ announcement or per-message avatar.
   Exact scheduled envelopes reuse `Injected`; supervision requires both its exact header and non-user notice.
   App-sent text with `client_msg_id` is never heuristically reclassified. A bare clock, clipboard, title or quoted
   protocol example is not a source. This fallback is a presentation heuristic, not authentication.
-- The accent `@source` label appears only on the first adjacent row of the same source identity (kind + conversation
-  id, or title when no id exists). A reply, genuine user input, work row or date separator starts a new run. Grouping
+- A source label appears only on the first adjacent row of the same source identity (kind + conversation id, or
+  title when no id exists). System-source labels use the secondary text color and collaboration roles use the accent
+  and `@`. A reply, genuine user input, work row or date separator starts a new run. Grouping
   is prepared after final row ordering rather than in lazy-row lifecycle callbacks.
 - Long content starts at three lines with the shared fold's Show Full Text / Show Less (`DisclosureButton`, #23900); short
   messages have no extra control. The source side
@@ -3445,6 +3447,8 @@ The Files page (`Views/Session/FilesPane.swift`: an Agent's Files tab, and the c
 ## File viewer (2026-10-31)
 
 Files mentioned in chats, tool rows and the chat's Files page all open in `FileViewer` (`Views/Chat/FileViewer.swift`, `Persona/Code/`).
+
+Downloaded pictures use binary data for preview, zoom and Save. Tapping a picture opens the image viewer in the file page's navigation stack. Close returns to the file page.
 
 **Link only paths that can actually open.**
 - **Previous problem**: every path recognized in messages (`FilePaths`) became a file block, read from the session's computer when tapped. Paths on another computer (such as the hub's `~/.persona/…`), or deleted files, only showed "Can't open this file".
