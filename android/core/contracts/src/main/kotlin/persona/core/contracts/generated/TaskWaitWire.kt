@@ -107,7 +107,7 @@ data class CoreTaskPrerequisite(
     /**
      * The task's id, on the same manager.
      */
-    val id: String,
+    val id: TaskID,
     /**
      * Its current title.
      */

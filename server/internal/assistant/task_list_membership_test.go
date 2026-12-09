@@ -77,8 +77,8 @@ func TestCoreTaskBlockedByNamesTheTask(t *testing.T) {
 			}
 		}
 		want := map[string][]assistantwire.CoreTaskPrerequisite{
-			report.ID.String(): {{ID: prep.ID.String(), Title: "Organize the test data"}},
-			release.ID:         {{ID: report.ID.String(), Title: "Generate the report"}},
+			report.ID.String(): {{ID: prep.ID, Title: "Organize the test data"}},
+			release.ID:         {{ID: report.ID, Title: "Generate the report"}},
 		}
 		if !maps.EqualFunc(blockedBy, want, slices.Equal) {
 			t.Fatalf("blocked_by on the list = %+v, want %+v", blockedBy, want)

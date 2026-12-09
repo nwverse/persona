@@ -127,11 +127,11 @@ public nonisolated struct CoreTaskWait: Codable, Hashable, Sendable {
 /// A task another task waits for: what clients show as Blocked by <title>, linking to it (#26743).
 public nonisolated struct CoreTaskPrerequisite: Codable, Hashable, Sendable {
     /// The task's id, on the same manager.
-    public var id: String
+    public var id: TaskID
     /// Its current title.
     public var title: String
 
-    public init(id: String = "", title: String = "") {
+    public init(id: TaskID = TaskID(""), title: String = "") {
         self.id = id
         self.title = title
     }
@@ -143,7 +143,7 @@ public nonisolated struct CoreTaskPrerequisite: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
+        self.id = try c.decode(TaskID.self, forKey: .id)
         self.title = try c.decode(String.self, forKey: .title)
     }
 }

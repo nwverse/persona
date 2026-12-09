@@ -113,8 +113,8 @@ describe("Blocks and the wait's words", () => {
   });
 
   it("says what blocks a waiting task by its title, and never gate", () => {
-    expect(taskWaitWords({ kind: "dependency", blocked_by: [{ id: "todo_prep", title: "Organize the test data" }] })).toBe("Blocked by Organize the test data");
-    expect(taskWaitWords({ kind: "dependency", blocked_by: [{ id: "a", title: "A" }, { id: "b", title: "B" }, { id: "c", title: "C" }] })).toBe("Blocked by A and 2 more");
+    expect(taskWaitWords({ kind: "dependency", blocked_by: [{ id: taskID("todo_prep"), title: "Organize the test data" }] })).toBe("Blocked by Organize the test data");
+    expect(taskWaitWords({ kind: "dependency", blocked_by: [{ id: taskID("a"), title: "A" }, { id: taskID("b"), title: "B" }, { id: taskID("c"), title: "C" }] })).toBe("Blocked by A and 2 more");
     expect(taskWaitWords({ kind: "dependency" })).toBe(t("tasks-core.wait_dependency"));
     expect(taskWaitWords({ kind: "dependency" })).not.toMatch(/gate/i);
     expect(taskWaitWords({ kind: "external", reason: "Waiting for the deploy" })).toBe("Waiting for the deploy");

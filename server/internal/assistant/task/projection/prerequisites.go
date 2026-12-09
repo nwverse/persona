@@ -451,10 +451,10 @@ func BlockedBy(blockers []assistantwire.TodoActiveBlocker) []assistantwire.CoreT
 	for _, b := range blockers {
 		id := strings.TrimSpace(b.TargetRef)
 		if b.Kind != assistantwire.TodoActiveBlockerKindTodoDone || b.State != blockerStateActive || b.TargetStatus == "" || id == "" ||
-			slices.ContainsFunc(out, func(p assistantwire.CoreTaskPrerequisite) bool { return p.ID == id }) {
+			slices.ContainsFunc(out, func(p assistantwire.CoreTaskPrerequisite) bool { return p.ID.String() == id }) {
 			continue
 		}
-		out = append(out, assistantwire.CoreTaskPrerequisite{ID: id, Title: b.TargetTitle})
+		out = append(out, assistantwire.CoreTaskPrerequisite{ID: assistantwire.TaskID(id), Title: b.TargetTitle})
 	}
 	return out
 }

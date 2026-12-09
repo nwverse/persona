@@ -73,7 +73,7 @@ type CoreTaskWait struct {
 // (#26743).
 type CoreTaskPrerequisite struct {
 	// The task's id, on the same manager.
-	ID string `json:"id"`
+	ID TaskID `json:"id"`
 	// Its current title.
 	Title string `json:"title"`
 }

@@ -43,7 +43,7 @@
       "required": ["id", "title"],
       "description": "A task another task waits for: what clients show as Blocked by <title>, linking to it (#26743).",
       "properties": {
-        "id": {"type": "string", "description": "The task's id, on the same manager."},
+        "id": {"$ref": "task-core.schema.json#/$defs/TaskID", "description": "The task's id, on the same manager."},
         "title": {"type": "string", "description": "Its current title."}
       }
     }
