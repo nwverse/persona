@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { approvalAction, confirmationImpact } from "./approval-action";
+import { approvalAction, confirmationImpact, sentenceCaseActions } from "./approval-action";
 import { approvalImpact } from "./approval-impact";
 import type { Interaction } from "./types";
 
@@ -149,5 +149,35 @@ describe("commands the manager proved read-only", () => {
     const pushes = proven({ command: "git push origin main" });
     expect(approvalImpact(pushes)).toBe("push");
     expect(confirmationImpact(pushes)).toBe("push");
+  });
+});
+
+describe("approval title consistency (N14)", () => {
+  // The two re-test commands are the same kind of read-only inspection; only the second silences stderr.
+  const plain = "find ~/example-hub -maxdepth 3 -not -path '*/.*' | sort | head -100; echo \"---\"; du -sh ~/example-hub/*";
+  const silenced = "find ~/example-hub -maxdepth 3 -not -path '*/.*' 2>/dev/null | sort | head -100; echo \"---\"; du -sh ~/example-hub/* 2>/dev/null";
+
+  it("classifies the 2>/dev/null variant identically to the plain one", () => {
+    const a = approvalAction({ ...card, tool_input: { command: plain } });
+    const b = approvalAction({ ...card, tool_input: { command: silenced } });
+    expect(b.verbs).toEqual(a.verbs);
+    expect(b.impact).toEqual(a.impact);
+    expect(b.complex).toEqual(a.complex);
+  });
+
+  it("treats descriptor duplication and output-to-null as transparent", () => {
+    expect(approvalAction({ ...card, tool_input: { command: "find . -type f 2>/dev/null | sort" } }).verbs).toEqual(["read_files"]);
+    expect(approvalAction({ ...card, tool_input: { command: "go test ./... 2>&1" } }).verbs).toEqual(["run_tests"]);
+    expect(approvalAction({ ...card, tool_input: { command: "ls &>/dev/null" } }).verbs).toEqual(["read_files"]);
+  });
+
+  it("still refuses real-file redirection", () => {
+    expect(approvalAction({ ...card, tool_input: { command: "ls > out.txt" } })).toEqual({ verbs: ["unknown"], impact: "unknown", complex: true });
+    expect(approvalAction({ ...card, tool_input: { command: "wc -l < notes.txt" } })).toEqual({ verbs: ["unknown"], impact: "unknown", complex: true });
+  });
+
+  it("sentence-cases every phrase after the first", () => {
+    expect(sentenceCaseActions(["Inspect local files", "Display text"])).toEqual(["Inspect local files", "display text"]);
+    expect(sentenceCaseActions(["查看本地文件", "显示文本"])).toEqual(["查看本地文件", "显示文本"]);
   });
 });

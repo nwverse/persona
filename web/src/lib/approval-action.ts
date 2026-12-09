@@ -29,16 +29,24 @@ const READ_ONLY_COMMANDS = new Set([
 const DESTRUCTIVE_DISK_COMMANDS = new Set(["dd", "mkfs", "fdisk", "diskutil", "parted", "wipefs"]);
 const basename = (program: string) => program.split(/[\\/]/).at(-1)?.replace(/\.exe$/i, "") ?? "";
 
+/** A redirection that only discards output or duplicates a descriptor (`2>/dev/null`, `&>/dev/null`, `2>&1`). It adds
+ *  no file effect of its own, so it is transparent to action classification. Every other redirection (to a real file,
+ *  `< file`, substitution) is left for the parser to reject, keeping the conservative "needs review" path. */
+const BENIGN_REDIRECT_TOKEN = /^(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null\b|&[12]\b)$/;
+
 /** Tokenizes literal shell commands for presentation and proportional confirmation, allowing home-relative `~` paths
- *  while rejecting substitution, redirection, and shell evaluation. */
+ *  and output-to-null/descriptor redirections while rejecting substitution, real-file redirection, and shell evaluation. */
 function literalActionCommands(source: string): string[][] | null {
-  const tokens = /[ \t]+|&&|\|\||[;|\n]|(?:[\w~./:@%,+=*-]+|'[^']*'|"[^"\\$`]*"|\\[\w-])+/gy;
+  // The benign-redirection alternative consumes the whole construct (operator plus target) as one token so it can be
+  // skipped without treating /dev/null or &1 as a command word.
+  const tokens = /[ \t]+|&&|\|\||[;|\n]|(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null\b|&[12]\b)|(?:[\w~./:@%,+=*-]+|'[^']*'|"[^"\\$`]*"|\\[\w-])+/gy;
   const commands: string[][] = [];
   let words: string[] = [];
   let offset = 0;
   for (const [token] of source.matchAll(tokens)) {
     offset += token.length;
     if (/^[ \t]/.test(token)) continue;
+    if (BENIGN_REDIRECT_TOKEN.test(token)) continue;
     if (/^[;&|\n]/.test(token)) {
       if (!words.length) return null;
       commands.push(words);
@@ -50,6 +58,13 @@ function literalActionCommands(source: string): string[][] | null {
   if (offset !== source.length || (!words.length && !source.endsWith(";"))) return null;
   if (words.length) commands.push(words);
   return commands;
+}
+
+/** Sentence-case a joined list of translated action phrases: only the first phrase keeps its leading capital; every
+ *  later phrase loses it ("Inspect local files and display text."). CJK scripts have no case, so lowercasing the first
+ *  letter is a no-op for them. */
+export function sentenceCaseActions(labels: string[]): string[] {
+  return labels.map((label, index) => (index === 0 ? label : label.charAt(0).toLowerCase() + label.slice(1)));
 }
 
 export function approvalCommand(ix: Interaction): string | string[] | undefined {

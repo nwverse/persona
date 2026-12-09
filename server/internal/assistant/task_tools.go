@@ -190,11 +190,12 @@ func (s *Service) toolTaskUpdate(ctx context.Context, machine, self string, args
 	return tododir.TaskReply(assistantwire.TaskWriteReply{Task: s.taskWritten(task)}, s.savedStatus(ctx, task.ID))
 }
 
-// savedStatus is the status the owner now sees for to-do id, worked out as the task pages work it out ("Waiting
-// externally · the deploy"), so a tool's reply says what was saved; "" when it cannot be read back.
+// savedStatus is the status the owner now sees for to-do id, worded as the Tasks page row words it ("Waiting · the
+// deploy") and in the canonical English the write receipts use, so a tool's reply can report it directly without another
+// read; "" when it cannot be read back. The assistant relays it in the conversation language.
 func (s *Service) savedStatus(ctx context.Context, id string) string {
 	if t, _, found, err := s.viewedTodoRuns(ctx, id, false, false); err == nil && found && t.taskSummary != nil {
-		return inboxview.FormatTaskStatusLine(i18n.En, *t.taskSummary, db.TaskWorkspaceProgressRow{}, "")
+		return inboxview.FormatTaskReceiptStatus(i18n.En, *t.taskSummary)
 	}
 	return ""
 }

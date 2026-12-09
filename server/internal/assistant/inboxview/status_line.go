@@ -53,6 +53,36 @@ func isTerminalTaskPhase(phase assistantwire.CoreTaskPhase) bool {
 	return phase == assistantwire.CoreTaskPhaseDone || phase == assistantwire.CoreTaskPhaseCancelled
 }
 
+// FormatTaskReceiptStatus renders the status a to-do/task write receipt reports, in the same words the Tasks list row
+// shows to the owner: the Core phase as its state word followed by the recorded wait reason. It deliberately keeps the
+// phase word ("Waiting") rather than substituting the wait kind ("Waiting externally"), so the assistant can quote the
+// receipt as the page status without re-querying the API (#27785, N18). The language is supplied by the caller; write
+// receipts use canonical English and the assistant relays it in the conversation language.
+func FormatTaskReceiptStatus(lang i18n.Lang, task assistantwire.TaskSummary) string {
+	if task.Phase == assistantwire.CoreTaskPhaseWaiting {
+		label := i18n.T(lang, "assistant-inbox.task_phase_waiting")
+		if task.Wait != nil {
+			if reason := textfmt.OneLine(string(task.Wait.Reason)); reason != "" {
+				return textfmt.Clip(i18n.T(lang, "assistant-inbox.task_status_detail", i18n.Args{
+					"state":  label,
+					"detail": i18n.Verbatim(textfmt.Clip(reason, statusDetailMaxRunes)),
+				}), statusLineMaxRunes)
+			}
+			// No free-text reason: the row's second word is the kind label (e.g. "Waiting externally").
+			if task.Wait.Kind.Valid() {
+				if detail := waitKindLabel(lang, task.Wait.Kind); detail != "" && detail != label {
+					return textfmt.Clip(i18n.T(lang, "assistant-inbox.task_status_detail", i18n.Args{
+						"state":  label,
+						"detail": i18n.Verbatim(detail),
+					}), statusLineMaxRunes)
+				}
+			}
+		}
+		return label
+	}
+	return FormatTaskStatusLine(lang, task, db.TaskWorkspaceProgressRow{}, "")
+}
+
 func formatWorkspaceStatus(lang i18n.Lang, state assistantwire.TaskProgressState, summary, on string) string {
 	label := progressStateLabel(lang, state)
 	detail := textfmt.OneLine(summary)

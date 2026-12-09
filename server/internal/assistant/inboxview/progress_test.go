@@ -126,6 +126,29 @@ func TestFormatTaskStatusLineTrilingualAndPureCore(t *testing.T) {
 	}
 }
 
+// The write receipt must read like the Tasks list row the owner sees: the phase word plus the reason, not the wait-kind
+// label the inbox brief line uses (#27785, N18).
+func TestFormatTaskReceiptStatusMatchesTasksRow(t *testing.T) {
+	cases := []struct {
+		name string
+		lang i18n.Lang
+		task w.TaskSummary
+		want string
+	}{
+		{"waiting external with reason en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal, Reason: "the deploy"}}, "Waiting · the deploy"},
+		{"waiting external with reason zh", i18n.ZhHans, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal, Reason: "等测试 hub 部署完成"}}, "等待中 · 等测试 hub 部署完成"},
+		{"waiting external without reason en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal}}, "Waiting · Waiting externally"},
+		{"waiting bare en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting}, "Waiting"},
+		{"idle not started en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseIdle, Idle: &w.CoreTaskIdle{Reason: w.CoreTaskIdleReasonNotStarted}}, "Not started"},
+		{"done en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseDone}, "Done"},
+	}
+	for _, tc := range cases {
+		if got := inboxview.FormatTaskReceiptStatus(tc.lang, tc.task); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestOwnerDirectoryResolutionPriority(t *testing.T) {
 	dir := inboxview.NewOwnerDirectory([]inboxview.DirectionRef{
 		inboxview.NewDirectionRef("dir-pay", "Payments", "mac-pay", "dir-pay", false, false),

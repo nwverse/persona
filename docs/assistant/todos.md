@@ -378,10 +378,12 @@ state and related records.
 
 The assistant's `task_create` and `task_update` tools also take `waiting_on`: what the task waits for outside it (a
 deploy, a reply), saved as its external wait; an empty one clears it. Their replies add `status`, and the receipts of
-`todo_create` and `todo_update` end with the same line: the status the owner now sees for the task, from the same
-projection as the Tasks list ("Waiting externally · the deploy", "Not started"). `todo_create` and `todo_update` name
+`todo_create` and `todo_update` end with the same line: the status the owner now sees for the task, worded as the Tasks
+list row words it from the same projection ("Waiting · the deploy", "Not started"; the inbox brief line still uses the
+wait-kind label "Waiting externally"). The assistant reports that receipt without re-reading the task or the page, and
+renders the human phrase rather than raw phase/kind enums. `todo_create` and `todo_update` name
 any argument they have no field for instead of dropping it unsaid, so the assistant cannot report a state that was not
-saved (#27352). The existing acceptance, supervision, decision and handoff replies
+saved (#27352, #27785). The existing acceptance, supervision, decision and handoff replies
 carry their round and outcome information.
 
 | Command or companion read | Body and behavior |
