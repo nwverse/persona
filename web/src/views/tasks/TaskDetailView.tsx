@@ -1015,8 +1015,10 @@ export function TaskDetailView({
   const round = task && laterRound({ ask: task.ask ?? undefined, decision_review: task.decision_review ?? undefined });
   const later = task?.decision_later?.round_at === round ? task?.decision_later : undefined;
   const showProgressTimeline = useStore((s) => hubHas(s.features, "todo_timeline"));
+  const canWriteLater = canWrite && roster?.managers.some((m) =>
+    m.id === (targetManager ?? effectiveManager) && m.online && m.tasks_decision_later_v1 === true) === true;
   const laterAction = useDecisionLater({
-    id: task?.id, manager: targetManager, round,
+    id: task?.id, manager: targetManager, round, core: { canWrite: canWriteLater },
     onSaved: (value) => {
       const cached = getCachedTaskDetail(targetManager, taskId)?.detail;
       if (cached && laterRound({
@@ -1618,7 +1620,7 @@ export function TaskDetailView({
             <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
             <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              <Button tone="primary" onClick={() => navigate("/settings?tab=labs")}>
+              <Button tone="primary" onClick={() => navigate("/settings?tab=hub")}>
                 {t("tasks-core.open_labs")}
               </Button>
               <Button tone="secondary" icon="retry" onClick={reload}>
@@ -2061,7 +2063,7 @@ export function TaskDetailView({
             )}
 
             {later && <DecisionLaterNotice later={later} busy={laterAction.busy}
-              onResume={canWrite && laterAction.canDefer ? () => laterAction.resume(later) : undefined} />}
+              onResume={laterAction.canDefer ? () => laterAction.resume(later) : undefined} />}
             {!later && (visibleAsk || activeDismissal) && (
               <section
                 className="tasks-core-card flex flex-col gap-3"
@@ -2182,7 +2184,7 @@ export function TaskDetailView({
                         )}
                       </>
                     )}
-                    {canWrite && laterAction.canDefer && (
+                    {laterAction.canDefer && (
                       <div><Button tone="quiet" className="min-h-11" disabled={!!busyAction} busy={laterAction.busy} onClick={laterAction.defer}>
                         {t("assistant-task-actions.later")}
                       </Button></div>

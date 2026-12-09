@@ -53,8 +53,9 @@ type AssistantMachine struct {
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
 	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects runtime-neutral guidance.
-	PromptRuntimeSlim bool
-	NonClaude         bool
+	PromptRuntimeSlim  bool
+	NonClaude          bool
+	CollaborationRoles bool
 
 	WorkGuide    bool
 	ModelLed     bool
@@ -377,10 +378,11 @@ type SnapshotTier struct {
 type Snapshot struct {
 	Language           string
 	Roles              []SnapshotRole
+	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
 	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
-	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
+	DefaultCodingAgent string           // Coding (agent.new) summary when the collaboration role catalog is absent
 	Now                time.Time        // in the user's zone
 	Zone               string
 	Machines           []SnapshotMachine
@@ -411,7 +413,6 @@ type Snapshot struct {
 	RoutinesTotal   int                // all of them
 	Missed          []SnapshotMiss     // scheduled runs that failed or were skipped since yesterday 18:00, newest first
 	MissedTotal     int                // all of them (Missed is the newest six)
-	TasksKernel     bool               // use the Core task list for open-task lookups
 	Tasks           []SnapshotTask     // tasks opened from assistant conversations (task_plan), newest first
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists
