@@ -414,8 +414,8 @@ describe("the Share dialog", () => {
     // what the hub sends for the latest messages: each message's lines as written (shareRecentSnippet)
     const reply = "Here is a summary.\n\n| Item | Notes |\n| --- | --- |\n| Calendar | Meetings and reminders |";
     hub({ catalog: catalog({ recent_messages: [
-      { message_id: "m1", role: "user", text: typed, selectable: true },
-      { message_id: "m2", role: "assistant", text: reply, selectable: true },
+      { message_id: "m1", role: "user", text: typed },
+      { message_id: "m2", role: "assistant", text: reply },
     ] }) });
     const view = await render("agent");
     try {
