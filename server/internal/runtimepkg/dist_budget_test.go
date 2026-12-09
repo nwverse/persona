@@ -365,7 +365,14 @@ func TestDistBudget(t *testing.T) {
 	// Correcting the chain to the measured generated size at the 2026-12-09 beta.10 preflight source
 	// (622cc99fa7, reproduced at main e263c54547): 468,722 B + 2,206 B = 470,928 B. Raise by the measured
 	// amount rather than weakening the gate (issue #26590).
-	const budget = 470_928
+	// Clearing stale archivedIds in `integrations/antigravity/lib/desktop.js` when conversations are unarchived
+	// directly in Antigravity Desktop (#26705) adds 91 B (470,928 B -> 471,019 B).
+	// Throttling repeated/oscillating `summary_behind` unknown-status log churn, coalescing concurrent
+	// `createColdStartGate()` waits onto a single-flight window with adaptive cooldown backoff and busy-source
+	// reporting, attributing ACP `SIGTERM`/exit logs with explicit teardown reasons, and adding UTC RFC3339
+	// timestamps to `companion.mjs` (`antigravity/{companion.mjs,lib/{acp,runtime,start-gate}.js}`, #26408)
+	// adds 1,381 B (471,019 B -> 472,400 B, measured with Go 1.27.1).
+	const budget = 472_400
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
