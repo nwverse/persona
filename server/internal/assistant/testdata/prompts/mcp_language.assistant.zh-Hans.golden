@@ -1749,7 +1749,7 @@
   },
   {
     "name": "inbox_draft",
-    "description": "Legacy inbox_suggest `reply`. Prefer inbox_suggest. Draft a reply for this conversation’s inbox item. It waits in the user's inbox; they read it and send it with one tap (you never send it yourself). `text` is the reply in the user's voice, ready to go out as it is: no blanks to fill in (【…】) — leave out what you could not find and say so in `note`; `note` is one or two sentences on what you found and where, for the user to check the draft against. For a Feishu sheet / Base item, `changes` proposes moving rows' status (ref, field and one of the values the item lists); they are made when the user sends. Call it once, at the end.",
+    "description": "Legacy alias of inbox_suggest `reply` (prefer inbox_suggest). Queues a ready-to-send reply draft in the user's inbox without blanks; put findings/omissions in `note` and optional row status moves in `changes`. Call once.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1913,7 +1913,7 @@
   },
   {
     "name": "message_send",
-    "description": "Send IM text (not CLI/ask_user). Approval or oc_ bot-group grant; never switches identity. Reuse idempotency_key; verify uncertain.",
+    "description": "Send IM text (not CLI/ask_user). Approval or oc_ bot-group grant; never switches identity. Reuse idempotency_key; verify uncertain. Optional brief fields feed pre-send checks.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1948,6 +1948,34 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 200
+        },
+        "msg_type": {
+          "type": "string",
+          "enum": [
+            "notify",
+            "ask",
+            "reply",
+            "handoff",
+            "announce"
+          ]
+        },
+        "single_ask": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "source_facts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
+        },
+        "prior_thread_ref": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "allow_long": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -3153,7 +3181,7 @@
   },
   {
     "name": "conversation_send",
-    "description": "Message another conversation; queues behind a running turn or 2m quiet. Hops few per user message (main uncapped; wake resets; first reply none). Ack/FYI only: wake false. Policy refusal: no retry. Owner-verbatim words to main: start with them. Forward a user request: quote (free once). Name to-dos/tasks by title, not id.",
+    "description": "Message another chat (queues until the turn ends; no 2m quiet wait). Hops capped (main uncapped; wake resets; 1st reply free). Ack/FYI: wake false. Policy refusal: no retry. Quote user words via quote (free once; start main verbatim). Name to-dos/tasks by title.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3170,15 +3198,26 @@
         },
         "quote": {
           "type": "string",
-          "description": "\"latest\" (this turn), a message id or the user's exact words"
+          "description": "\"latest\", id, or exact user words"
         },
         "wake": {
           "type": "boolean",
-          "description": "false: read with the next turn"
+          "description": "false: next turn"
         },
         "wake_by": {
           "type": "string",
-          "description": "30m/4h/1d or RFC3339 (1m-6d); wake once if unread"
+          "description": "30m/4h/1d or RFC3339 (1m-6d)"
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "urgent",
+            "p0"
+          ]
+        },
+        "interrupt": {
+          "type": "boolean"
         }
       }
     },
@@ -3186,7 +3225,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse via agent_send; retry via task_retry. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.",
+    "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3689,7 +3728,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review done_when and findings. Uncovered scope: needs_user or deferred_scope. Waits: evidence.wake_on/.watch; else timer. Non-main: accept/cancel. Internal date delay: owner consent first. 方案/建议：开落地子待办或发卡问是否落地。",
+    "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3735,7 +3774,6 @@
         },
         "findings_review": {
           "type": "object",
-          "description": "findings",
           "required": [
             "version"
           ],
@@ -4026,7 +4064,7 @@
         "deferred_scope": {
           "type": "string",
           "maxLength": 600,
-          "description": "Accepted only. Without follow_up_todo_id: keep an open needs_user decision if user_check is false; else guided rejects, model-led advises."
+          "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
         },
         "follow_up_todo_id": {
           "type": "string"
@@ -4059,8 +4097,7 @@
             },
             "wake": {
               "type": "string",
-              "maxLength": 600,
-              "description": "change ending wait"
+              "maxLength": 600
             },
             "next_actor": {
               "type": "string",
@@ -5527,7 +5564,7 @@
   },
   {
     "name": "todo_split",
-    "description": "Split an open to-do atomically (todos_v2). Children inherit direction_id and project and record split_from. Use only for an explicit split.",
+    "description": "Split an open to-do atomically. Children inherit direction_id and project and record split_from. Use only for an explicit split.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5603,7 +5640,7 @@
   },
   {
     "name": "todo_merge",
-    "description": "Explicitly merge two open to-dos atomically (todos_v2). The target gains repository, PR and issue links, active blockers and decisions. Children move without cycles and prerequisites follow the target. The source closes with merged_into.",
+    "description": "Explicitly merge two open to-dos atomically. The target gains repository, PR and issue links, active blockers and decisions. Children move without cycles and prerequisites follow the target. The source closes with merged_into.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5630,7 +5667,7 @@
   },
   {
     "name": "todo_external_run",
-    "description": "Track a to-do's work in another workflow system (todos_v2). Running or waiting counts as working. Done requests supervisor review. Failed or cancelled requests follow-up. Repeating an update is safe. Use a fresh run_id after a terminal status. Unlink keeps the to-do.",
+    "description": "Track a to-do's work in another workflow system. Running or waiting counts as working. Done requests supervisor review. Failed or cancelled requests follow-up. Repeating an update is safe. Use a fresh run_id after a terminal status. Unlink keeps the to-do.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5739,7 +5776,7 @@
   },
   {
     "name": "task_create",
-    "description": "记录一条独立任务。需要执行时，将返回的 ID 填入 task_plan 的 todo_id。",
+    "description": "记录独立任务；执行时把 ID 填入 task_plan 的 todo_id。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -5752,6 +5789,9 @@
         },
         "notes": {
           "type": "string"
+        },
+        "waiting_on": {
+          "type": "string"
         }
       }
     },
@@ -5759,7 +5799,7 @@
   },
   {
     "name": "task_update",
-    "description": "修改任务的标题、备注或静默设置。仅更新提供的字段。",
+    "description": "只改提供的字段。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -5778,6 +5818,9 @@
         },
         "quiet": {
           "type": "boolean"
+        },
+        "waiting_on": {
+          "type": "string"
         }
       }
     },

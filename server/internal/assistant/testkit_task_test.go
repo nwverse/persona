@@ -623,7 +623,7 @@ func setTaskViewer(t *testing.T, s *Service, machine, session string, viewing bo
 }
 
 type reviewActivityStore struct {
-	*db.DB
+	DB                 *db.DB
 	beforeCommit       func()
 	beforeActivitySave func()
 }
@@ -1202,7 +1202,7 @@ func assertAnswerDismissal(t *testing.T, s *Service, st Store, id string, want t
 	}
 }
 
-func dismissalEnv(t *testing.T, st *memStore, at time.Time, ask bool) *todoEnv {
+func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 	t.Helper()
 	e := newTodoEnv(t, st)
 	e.s.todos.loaded = true
@@ -2353,7 +2353,7 @@ func taskInboxArgs(items ...string) json.RawMessage {
 }
 
 type taskInboxFailStore struct {
-	*db.DB
+	DB           *db.DB
 	failCreate   atomic.Bool
 	failEdit     atomic.Bool
 	failInbox    atomic.Bool
@@ -2879,10 +2879,10 @@ func planArgs(readonly bool) json.RawMessage {
 	return raw
 }
 
-// waitFor returns as soon as ok holds; the long cap only matters on a machine loaded enough to starve the goroutine being waited on.
+// waitFor returns as soon as ok holds, so work a test needs finished beyond ok gets a wait of its own; the long cap only matters on a machine loaded enough to starve the goroutine being waited on.
 func waitFor(t testing.TB, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from tasks_test.go (#22546)
+	for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(min(time.Since(start)+time.Millisecond, 10*time.Millisecond)) { // sleep-ok: poll interval of a deadline loop, doubling from 1 ms to 10 ms: most conditions hold within a few ms (#26136)
 		if ok() {
 			return
 		}
@@ -2905,7 +2905,10 @@ func startedTask(t *testing.T, s *Service, f *fakeHub) Todo {
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 && s.taskStarting.Load() == 0 })
+	// The start's detached tab naming asks agent.title; on a busy runner it came after a test swapped in its capturing
+	// model and was counted as one of that test's calls. Let it finish first.
+	waitAgentTabNaming(t, s)
 	return onlyTodo(s)
 }
 

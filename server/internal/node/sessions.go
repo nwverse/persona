@@ -234,8 +234,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		oscBlocked := a.Agent == "claude" && a.OSC7501 != nil && a.OSC7501.Authoritative &&
 			a.OSC7501.State == dialogwire.OSC7501Blocked
-		kind := host.ParsePane(a.PaneID).Kind
-		restingCodex := a.Agent == "codex" && (kind == host.Herdr || kind == host.HerdrCore) && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone || s.Status == proto.StatusUnknown)
+		restingCodex := restingCodexPane(a, s.Status)
 		if (resting || oscBlocked || restingCodex) && !onList[id] && !n.isDriving(id) {
 			livePanes[a.PaneID] = true
 			head := ""
@@ -553,7 +552,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if seen[s.SessionID] {
 			continue
 		}
-		n.decorateState(s, false)
+		st, _ := n.decorateState(s, false)
 		isAssistant := n.runtimeAssistant(s.SessionID)
 		if isAssistant { // the assistant keeps its mode (assistant_runtime.go)
 			if m := n.assistantModeOf(s.SessionID); m != "" {
@@ -599,9 +598,16 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
+					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
+					// The switch suppresses only this transcript-derived step overlay, never activity supplied by the
+					// companion itself. With no step to show, that companion activity stays as it was.
+					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable && u.turn.activity != "" && !n.live.agyOff.Load() {
+						n.applyAgyActivity(s, u.turn)
+					}
 				}
 			}
 		}
+		n.runtimeRewindCaps(s, st, isAssistant, pass)
 		seen[s.SessionID] = true
 		if j != i {
 			out[j] = *s
@@ -709,8 +715,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s)                    // project, worktree and branch for the apps' tree (gitplace.go)
+			fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+			// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
+			// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
+			// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
+			if a, live := agents[s.SessionID]; live {
+				fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+			}
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
+			if !s.CanFork && s.SourceKind == proto.SourceRuntime {
+				clearForkCap(s)
+			}
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {
@@ -776,6 +791,7 @@ func settleDownstreamArchived(s *proto.Session) {
 	s.Archived = true
 	s.Asks, s.AsksRead = "", true
 	s.CanFork = false
+	clearForkCap(s)
 }
 
 // sortNewestFirst sorts list by UpdatedAt, newest first, rows that tie in the order they came (a stable sort): it sorts
@@ -870,7 +886,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 			classifyTaskTurnFailure(s)
 		}
 		if managesModel {
-			model := st.Model
+			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
+			// else the start's, never what a gateway's replies report (the apps' model pill names this one, #26534)
+			model := cmp.Or(n.pickedModel(s.SessionID), st.Model)
 			s.RequestedModel = &model
 		}
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {

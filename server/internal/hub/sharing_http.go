@@ -496,6 +496,7 @@ func (h *Hub) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 func (h *Hub) shareRelay(w http.ResponseWriter, r *http.Request, id string, c devicewire.Caller, a *devicewire.ShareAuthority, aa *devicewire.AssistantShareAuthority, body []byte, public bool) {
 	query := r.URL.Query()
 	query.Del("token")
+	query.Del(urlSignParam)
 	query.Del("manager")
 	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: query.Encode(), Body: body, Caller: &c, ShareAuthority: a, AssistantShareAuthority: aa, Header: map[string][]string{"Content-Type": {"application/json"}, assistantwire.RoleHeader: {string(c.Kind)}, "Accept-Language": {string(h.requestLang(r))}}}
 	if c.Kind == devicewire.CallerKindAdmin {
@@ -812,7 +813,7 @@ func injectSharePageMeta(doc []byte, title string) []byte {
 			"\n    <meta name=\"twitter:card\" content=\"summary\" />" +
 			"\n    <meta name=\"twitter:title\" content=\"" + escOGTitle + "\" />" +
 			"\n    <meta name=\"twitter:description\" content=\"" + escDesc + "\" />\n  ")
-	if idx := bytes.Index(bytes.ToLower(out), []byte("</head>")); idx >= 0 {
+	if idx := indexASCIICaseInsensitiveBytes(out, "</head>"); idx >= 0 {
 		var buf bytes.Buffer
 		buf.Grow(len(out) + len(metaBlock))
 		buf.Write(out[:idx])
@@ -821,6 +822,37 @@ func injectSharePageMeta(doc []byte, title string) []byte {
 		return buf.Bytes()
 	}
 	return out
+}
+
+// indexASCIICaseInsensitiveBytes returns the byte offset of the first ASCII
+// case-insensitive match of lowerNeedle (lowercase ASCII) in haystack, or -1
+// if absent. Scanning haystack directly avoids byte-offset drift from Unicode
+// runes whose UTF-8 byte length changes under bytes.ToLower.
+func indexASCIICaseInsensitiveBytes(haystack []byte, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if len(haystack) < n {
+		return -1
+	}
+	for i := 0; i <= len(haystack)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			b := haystack[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
 type shareMetaCapture struct {

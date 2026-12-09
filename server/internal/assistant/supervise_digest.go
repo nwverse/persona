@@ -948,6 +948,7 @@ func mergeTwoSignals(cur, g superviseSignal) superviseSignal {
 	}
 	g = preserveIdleHandoff(cur, g)
 	g.P0 = g.P0 || cur.P0
+	g.ParkWake = g.ParkWake || cur.ParkWake
 	if g.digestUrgency == "" {
 		g.digestUrgency = cur.digestUrgency
 	}
@@ -1326,7 +1327,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			g.Detail = strings.TrimSpace(g.Detail + " " + r.ExternalPR.detail(r))
 		}
 	case sigReviewNudge:
-		if !s.settings(ctx).todosV2On() || st != reviewPending || v.handoffResult() != nil {
+		if st != reviewPending || v.handoffResult() != nil {
 			return prompts.SuperviseEntry{}, false
 		}
 	case sigNeedsYou:

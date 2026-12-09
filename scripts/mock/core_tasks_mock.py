@@ -16,7 +16,7 @@ search (the clients then search the rows they have loaded); =refuse keeps it in 
 409 task_search_unavailable, as the hub does when a manager that cannot search connected after the roster was read.
 
 MOCK_TASK_BLOCKERS=1 (with MOCK_CORE_TASKS=1, #26743) lists, in place of the tasks above, "Generate the report", blocked by "Organize the test data"
-(the list row's wait names it in `blocked_by`, the gate on its page has the prerequisite's title and phase, and the
+(the list row's wait names it in `blocked_by`, the gate on its page has the prerequisite's title and status, and the
 prerequisite's page lists it under `blocks`), and "Release check", waiting for a deploy, which the to-do ledger has with no
 item type. The gate routes (GET / POST /api/v1/tasks/{id}/gates, POST …/gates/{gid}/satisfy, DELETE …/gates/{gid}) change
 them until /mock/reset. =before answers as a hub before #26743: no titles on the wait or the gates, no `blocks`, an extra
@@ -105,7 +105,8 @@ def _blocker_tasks():
 def _gate_record(g):
     out = dict(g)
     if not BEFORE and g["kind"] == "todo_done" and g["target"] in TITLES:
-        out.update(target_title=TITLES[g["target"]], target_phase=_phase(g["target"]))
+        # as the hub's TaskGateRecord: open, done or cancelled (no task here is ever done)
+        out.update(target_title=TITLES[g["target"]], target_status="open")
     return out
 
 
@@ -121,6 +122,22 @@ def register(d):
            "the waiting task's ask and decisions in the to-do ledger (#24893); MOCK_CORE_TASKS_ANSWER=pending|refused: how answering it ends; "
            "MOCK_CORE_TASKS_SEARCH=off: no tasks_search_v1, the list ignores q; =refuse: listed, but q answers 409 (#24893); "
            "MOCK_TASK_BLOCKERS=1: a task blocked by another, with titles, and a waiting one; =before: as a hub before #26743")
+    # The route exists in both modes: with Core Tasks off it emulates a hub
+    # whose manager lacks the contracts (server answer: 409
+    # tasks_contracts_unavailable from hub/task_reads.go taskConnections);
+    # TodosSplitGate (#27498) probes /tasks/revision and only falls back to
+    # the legacy To-dos page on that refusal. A generic 404 left the gate on
+    # the unavailable notice and broke the default-mock desktop acceptance
+    # smoke (issue #27784). With MOCK_CORE_TASKS set the same route serves
+    # the revision document below.
+    def revision(h, req):
+        if MODE:
+            return h.send_json({"revision": "mock-" + MODE})
+        return h.send_json(
+            {"error": "This manager does not offer the Task contracts.",
+             "code": "tasks_contracts_unavailable"}, 409)
+
+    d.route("GET", r"/api/v1/tasks/revision", revision)
     if not MODE:
         return
 
@@ -260,7 +277,7 @@ def register(d):
         h.send_json(body)
 
     d.route("POST", r"/api/v1/(?:todos|tasks)/(?P<id>[^/]+)/asks/(?P<ask>[^/]+)/answer", answer)
-    d.route("GET", r"/api/v1/tasks/revision", lambda h, req: h.send_json({"revision": "mock-" + (MODE or "on")}))
+    # /tasks/revision is registered above in both modes (200 revision here).
     d.route("GET", r"/api/v1/tasks/(?P<id>[^/]+)/timeline",
             lambda h, req: h.send_json({"id": req.match["id"], "manager": "assistant", "events": []}))
     d.route("GET", r"/api/v1/tasks/(?P<id>[^/?]+)", detail)

@@ -101,43 +101,10 @@ func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, lo
 	var cfg Settings
 	_, err := st.Setting(ctx, settingsKey, &cfg)
 	if err != nil && logf != nil {
-		logf("modules: reading the Tasks Kernel setting: %v", err)
+		logf("modules: reading assistant settings for inheritance: %v", err)
 	}
-	tasksKernelOn := err == nil && cfg.tasksKernelOn()
-	sw = ModuleSwitch(settings.SeedModuleSwitch(ctx, st, db.ModuleSwitch(sw), tasksKernelOn, tasksKernelOn && cfg.hasTaskWorkspaceSettings(), logf))
-	off := sw.Off(mods)
-	if !tasksKernelOn {
-		off = withTasksKernelOff(off)
-	}
-	return off
-}
-
-// effectiveModuleOff is the shared switch and Tasks Kernel policy. If the Tasks Kernel read fails,
-// startup keeps its experiments off while the HTTP view reports the read failure.
-func effectiveModuleOff(ctx context.Context, st Store, sw ModuleSwitch, optIn []string) ([]string, error) {
-	off := sw.off(optIn)
-	withoutTasksKernel := withTasksKernelOff(off)
-	if len(off) == len(withoutTasksKernel) {
-		return off, nil
-	}
-	var cfg Settings
-	var err error
-	if st != nil {
-		_, err = st.Setting(ctx, settingsKey, &cfg)
-	}
-	if err != nil || !cfg.tasksKernelOn() {
-		return withoutTasksKernel, err
-	}
-	return off, nil
-}
-
-func withTasksKernelOff(off []string) []string {
-	for _, id := range modapi.TasksExperimentModules() {
-		if !slices.Contains(off, id) {
-			off = append(off, id)
-		}
-	}
-	return off
+	sw = ModuleSwitch(settings.SeedModuleSwitch(ctx, st, db.ModuleSwitch(sw), err == nil, cfg.hasTaskWorkspaceSettings(), logf))
+	return sw.Off(mods)
 }
 
 // storedModuleSwitch reads the row for persona_settings. A missing row or stored null is the default: every module on
@@ -509,7 +476,8 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 		beforeRaw := reversibleSettingJSON(moduleStored(saved, key))
 		afterRaw := reversibleSettingJSON(next)
 		before, after := m.Value(moduleStored(saved, key)), m.Value(next)
-		if s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(key) {
+		if s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(key) ||
+			s.hello(ctx).Assistant.InternalFleetAutonomy && settings.InternalFleetAutoApproved(key) {
 			if bytes.Equal(beforeRaw, afterRaw) {
 				return &ownChange{summary: key + " is unchanged"}, nil
 			}
@@ -534,15 +502,14 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 				s.settingsChanged(ctx)
 				return applied, nil
 			}}
-		if reversibleSettingAutoApproved(key) {
+		if reversibleSettingAutoApproved(key) || settings.InternalFleetAutoApproved(key) {
 			change.reversible = &reversibleSetting{
 				before: beforeRaw,
 				after:  afterRaw,
 				current: func(v Settings) json.RawMessage {
 					return reversibleSettingJSON(moduleStored(v, key))
 				},
-				// Check returns nil for null and canonical JSON otherwise, so this is moduleStore's validated assignment.
-				assign:  func(v *Settings) { v.BriefingWaits = moduleValue(next) },
+				assign:  func(v *Settings) error { return moduleStore(v, key, next) },
 				applied: applied,
 			}
 		}

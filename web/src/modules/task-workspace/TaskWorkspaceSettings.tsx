@@ -7,13 +7,10 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import type { ModuleSettingsProps } from "../../core/module-host";
 import { t } from "../../i18n";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
-import {
-  resolveTodosV2AttentionPrefs,
-  type ResolvedTodosV2AttentionPrefs,
-} from "../../lib/labs-todos-v2";
 import { MANAGER_HEADER, sameManager, shownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { settingsHref } from "../../lib/settings-href";
+import { resolveTodosV2AttentionPrefs, type ResolvedTodosV2AttentionPrefs } from "../../lib/settings/task-attention";
 import { patchAssistant, refreshAssistant, refreshTodos } from "../../lib/store";
 import type { TodosV2AttentionPrefs as TodosV2AttentionPrefsPatch, TodosV2DigestWindowMinutes } from "../../lib/types";
 import { Button, Loading, toast } from "../../ui/atoms";
@@ -148,8 +145,8 @@ function TaskWorkspaceSettingsForManager({
     };
   }, [manager, owner, reloadTick]);
 
-  const openLabs = () => {
-    navigate(`${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`);
+  const openModules = () => {
+    navigate(`${settingsHref("persona", null, false, explicitManager)}#manager-modules`);
   };
 
   const openCoreWorkspaceSettings = () => {
@@ -221,8 +218,8 @@ function TaskWorkspaceSettingsForManager({
             <p className="text-meta font-medium text-ink">{t("task-workspace.settings_unavailable_title")}</p>
             <p className="text-label leading-relaxed text-ink-2">{t("task-workspace.settings_unavailable_body")}</p>
             <div className="flex flex-wrap gap-2">
-              <Button tone="secondary" size="sm" onClick={openLabs}>
-                {t("task-workspace.settings_open_labs")}
+              <Button tone="secondary" size="sm" onClick={openModules}>
+                {t("task-workspace.settings_open_modules")}
               </Button>
             </div>
           </div>

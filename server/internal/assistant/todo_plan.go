@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -33,6 +34,7 @@ func (t *Todo) setPlan(row db.TodoRow) {
 		t.DueDate = row.DueDate.UTC().Format(dayLayout)
 	}
 	t.RemindAt, t.RemindedAt, t.Priority = row.RemindAt, row.RemindedAt, row.Priority
+	t.OwnerRequested, t.OwnerPriorityOverride = row.OwnerRequested, row.OwnerPriorityOverride
 	t.Project = row.Project
 	t.Kind = row.Kind
 	t.SeenAt = row.SeenAt
@@ -59,6 +61,7 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 		row.DueDate = &d
 	}
 	row.RemindAt, row.RemindedAt, row.Priority = t.RemindAt, t.RemindedAt, t.Priority
+	row.OwnerRequested, row.OwnerPriorityOverride = t.OwnerRequested, t.OwnerPriorityOverride
 	row.Project = t.Project
 	row.Kind = t.Kind
 	row.SeenAt = t.SeenAt
@@ -175,7 +178,7 @@ func (p todoPlanIn) edit(e *db.TodoEdit) error {
 		e.ConversationID = &conv
 	}
 	if p.WaitingKind != nil {
-		wk, err := todoWaitingKind(*p.WaitingKind)
+		wk, err := tododir.WaitingKind(*p.WaitingKind)
 		if err != nil {
 			return err
 		}
@@ -237,15 +240,6 @@ func todoAudience(a string) (string, error) {
 	return trimmed, nil
 }
 
-// todoWaitingKind validates an optional to-do waiting_kind: "", "owner_decision", "owner_action", or "external" (#21058).
-func todoWaitingKind(k string) (string, error) {
-	trimmed := strings.TrimSpace(k)
-	if err := db.ValidateTodoWaitingKind(trimmed); err != nil {
-		return "", err
-	}
-	return trimmed, nil
-}
-
 // validateTodoWaitingEdit validates the resulting (waiting_kind, waiting_on) pair after applying e onto cur.
 func validateTodoWaitingEdit(curKind, curOn string, e db.TodoEdit) error {
 	kind, on := curKind, curOn
@@ -264,21 +258,21 @@ func validateTodoWaitingEdit(curKind, curOn string, e db.TodoEdit) error {
 // createPlainTodo makes a todo of the user's (no conversation, no plan of tasks) with plan's due date, reminder and
 // priority, and tells the apps.
 func (s *Service) createPlainTodo(ctx context.Context, title, notes string, plan db.TodoEdit, bindings ...*repository.CreateBindings) (Todo, error) {
-	return s.createPlainTodoWithImages(ctx, title, notes, plan, nil, bindings...)
+	return s.createPlainTodoWithImages(ctx, title, notes, plan, false, nil, bindings...)
 }
 
-func (s *Service) createPlainTodoWithImages(ctx context.Context, title, notes string, plan db.TodoEdit, images []db.TodoImage, bindings ...*repository.CreateBindings) (Todo, error) {
-	return s.createTodoFromWithImages(ctx, title, notes, "", plan, images, bindings...)
+func (s *Service) createPlainTodoWithImages(ctx context.Context, title, notes string, plan db.TodoEdit, ownerRequested bool, images []db.TodoImage, bindings ...*repository.CreateBindings) (Todo, error) {
+	return s.createTodoFromWithImages(ctx, title, notes, "", plan, ownerRequested, images, bindings...)
 }
 
 // createTodoFrom is createPlainTodo for a to-do made from an Inbox row (#6480): inboxItem is that row's id, "" for none.
 func (s *Service) createTodoFrom(ctx context.Context, title, notes, inboxItem string, plan db.TodoEdit, bindings ...*repository.CreateBindings) (Todo, error) {
-	return s.createTodoFromWithImages(ctx, title, notes, inboxItem, plan, nil, bindings...)
+	return s.createTodoFromWithImages(ctx, title, notes, inboxItem, plan, false, nil, bindings...)
 }
 
-func (s *Service) createTodoFromWithImages(ctx context.Context, title, notes, inboxItem string, plan db.TodoEdit, images []db.TodoImage, bindings ...*repository.CreateBindings) (Todo, error) {
+func (s *Service) createTodoFromWithImages(ctx context.Context, title, notes, inboxItem string, plan db.TodoEdit, ownerRequested bool, images []db.TodoImage, bindings ...*repository.CreateBindings) (Todo, error) {
 	row := newPlannedTodo(title, notes, plan)
-	row.InboxItem, row.Images = inboxItem, images
+	row.InboxItem, row.Images, row.OwnerRequested = inboxItem, images, ownerRequested
 	return s.insertTodo(ctx, row, bindings...)
 }
 

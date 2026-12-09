@@ -745,6 +745,29 @@ Correct implementation needs node to include herdr scroll offset in frames or a 
 Screenshots/interactions use fake hub `MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1` (controlled shell echoes typed text, used to insert URLs; View Only has 430 fabricated history lines).
 Not tested on real herdr: these changes don't touch protocol.
 
+### Faster local output for Single pane (Phase 2A, Step 3)
+
+**Settings → Labs → Faster local terminal output** is off by default and applies to Single pane in Persona Desktop.
+The Hub paints the first screen and continues delivering output. When the Hub advertises `terminal_local_output`,
+the visible pane can use the Desktop bridge's `prepare`, `confirm`, `read` and `close` operations to receive output
+directly from the Node on this computer. Desktop checks machine identity before opening a local output stream. After
+Desktop identifies a remote computer, every pane on it uses only the Hub until the Hub reconnects or the Lab is
+re-enabled. Panes on the same computer share the identity check while it is in progress.
+The Hub authorizes the current subscription through `terminal_output_auth`, and Desktop checks the Hub's commitment
+against the Node's proof. Keyboard, paste, wheel, mouse, resize, takeover, fit and keepalive still use the Hub.
+
+One serial xterm queue merges both sources in the Hub-confirmed epoch. A frame already retained, including a full
+frame, is skipped. Reconnect uses the last contiguous retained sequence, including bytes still waiting to be parsed.
+A local attempt has one second to finish authorization and retries availability failures after 1, 2, 4 seconds and
+up to 30 seconds while visible. EOF, invalid output, a gap, a full queue or switching the Lab off closes only the
+local path. A Hub disconnect or Node replacement invalidates its generation.
+
+For a same-epoch hole, `terminal_replay` asks the current Hub watch for the missing suffix (`caught_up`) or a
+reconstructible snapshot (`full_rebuild`). An older response cannot replace newer retained output. `watch_gone`
+uses ordinary subscription recovery. The current screen stays visible while recovery runs.
+
+[Core transport and replay](#33-same-machine-terminal-output-phase-2a-step-1) describe Hub and Node setup.
+
 ## 21. Node menus: close, split, rename, start an Agent in a shell, Git (2026-11-05, web, #2329)
 
 Computer-changing actions in terminal/sidebar-tree node menus (`docs/web/web.md`, "Node menu"). Hub routes are **`full`-device-only** (`nodeAction` in `hub/panes.go`: `answer` devices and extension tokens 403, `route_scopes.txt` `-`),
@@ -1175,19 +1198,19 @@ Searched control frames (`terminal.frame`: seq/full/width/height/encoding/bytes 
 `pane get` / `pane process-info` / `pane layout`, `herdr api schema` / `snapshot`, `pane read --raw` (empty), `terminal attach` (needs tty; without, prints `?…l` resets then exits). No mouse mode.
 Binary contains internal `mouse_tracking_enabled`, not exposed; web can't automatically switch local selection/program input.
 
-### Selection versus program (program by default, Shift local)
+### Selection versus program (local by default, Shift program)
 
-Like Moshi (full herdr client sends mouse to herdr first, which decides whether program accepts):
+Because herdr does not yet expose `mouse_tracking_enabled`, plain shells (bash/zsh) drop forwarded mouse events silently. The web therefore defaults to local selection so direct drag-to-copy and right-click work out of the box (#27676):
 
 | Setting (Terminal Settings › Mouse, `persona.terminal.mouse`) | Without Shift | With Shift |
 | --- | --- | --- |
-| Send to program (default, no key stored) | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers; no page selection/context menu | xterm local drag selection, right-click Persona menu |
-| Select locally | Previous behavior: drag selects, right-click menu, non-drag click still `terminal_input.click` | Send to program (Shift routes, no longer sent as modifier) |
+| Select locally (default, no key stored) | xterm local drag selection, right-click Persona menu, non-drag click still `terminal_input.click` | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers to program (Shift routes, no longer sent as modifier) |
+| Send to program | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers; no page selection/context menu | xterm local drag selection, right-click Persona menu |
 
 - ⌘ (meta) and touch always stay local: ⌘-click links opens as before; touch scrolls/long-press selects, tap `click`.
-- Send only while driving, nothing in View Only; after Shift selection, the next program mouse-down clears selection first.
-- Caveat: **default direct shell dragging doesn't select text** (program mouse mode off); hold Shift or choose Select locally. Trade-off without mode information;
-  if herdr exposes it later, only forward when program mouse mode is enabled.
+- Send only while driving, nothing in View Only; after a local selection, the next program mouse-down clears selection first.
+- Trade-off without mode information: in a TUI that wants mouse input (such as vim or tmux), hold Shift or switch Terminal Settings › Mouse to **Send to program**;
+  if herdr exposes `mouse_tracking_enabled` later, forward automatically when program mouse mode is enabled.
 - Drag: one `drag` per new cell (`CellThrottle`), tracked outside terminal and clamped to nearest edge; always send `up`, including on window blur.
 - Hover (`move`) **not implemented**: without knowing `?1003`, every mouse move would waste link messages; add once mode is known if needed.
 - Double/triple clicks: no special handling; live `down`/`up` retains timing and program counts it.
@@ -1642,3 +1665,33 @@ terminal counts as given back.
   request at a time, a refusal, Watch, a pane address; the fit asked only on touch with `terminal_fit`, read at the size
   given, Watch / Control, `pagehide` / `pageshow`, a new connection, taken back, Orca's phone app, an unanswered fit),
   and the browser check `web/e2e/orca-terminal-typing.mjs` (390 and 1440 wide, light and dark).
+
+## 33. Same-machine terminal output (Phase 2A, Step 1)
+
+This Core protocol serves terminal viewers running on the computer that hosts the pane. It is disabled by default.
+Start the Hub with `PERSONA_TERMINAL_LOCAL_OUTPUT=1` to enable `terminal_local_output` and `terminal_replay`.
+The Node and Hub keep the existing WebSocket path for viewers. A Manager has to advertise support and a Node must
+acknowledge the optional `output_watch_id` on `terminal.watch` with `local_output: true`. Mixed-version connections
+keep the normal stream when either announcement is missing. A fitted terminal has no local frame stream.
+
+1. Keep the normal `terminal_subscribe` on the Hub WebSocket. Get the local Node's machine ID from `ping`.
+2. After terminal streaming starts, open `terminal.output.open` on the owner-only Node socket with a fresh nonce. After `pending: true`, send
+   `terminal_output_auth` on the same WebSocket with the subscribed IDs, the local machine ID and the nonce.
+3. The Hub checks full permission, exact subscription, machine aliases, the current relay and Node generation.
+   It sends the one-time proof through `devices.terminal_output` and `terminal.output.grant`. The socket returns
+   the proof and canonical machine ID. Compare the machine ID and the Hub's commitment before using local frames.
+4. The Hub renews the socket every 5 seconds through `terminal.output.lease`. The Node expires it after 15 seconds
+   without renewal. Unsubscribe, loss of permission, a replaced watch, disconnection or hot upgrade actively
+   closes the stream. Reconnecting uses a fresh nonce and the ordinary Hub subscription.
+
+Observe and control use the same Node frame publisher. The frame gate coalesces host output and the Node assigns
+the epoch and sequence and scrubs the frame before sharing it. Local output has the same grid and VT bytes as the
+Hub's relay for the same frame. Each local viewer can have up to 64 frames or 1 MiB outstanding, whichever fills
+first. An individual encoded frame is limited to 256 KiB for the local socket. A blocked viewer or oversized
+frame closes the local stream and the Hub keeps receiving frames.
+
+Use the Hub's `terminal_replay` on the active subscription to get an ordered suffix (`caught_up`) or a full frame
+and its deltas (`full_rebuild`). Both include the end sequence of that snapshot. `watch_gone` means the caller
+should use ordinary subscription recovery. The Hub remains responsible for input, resize, takeover and watch
+recovery. See [the terminal wire protocol](../protocol/protocol.md#local-terminal-output) for the full message
+shapes.

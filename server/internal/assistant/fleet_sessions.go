@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
@@ -194,9 +195,8 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	s.sessionsChanged(machine)
 	s.searchWake() // the chat search index reads what changed (search_index.go)
 	s.historyWake()
-	// Messages from other conversations, for those no longer running; the todos' links and herdr marks.
-	d := DeviceSessions{MachineID: machine, Sessions: list, Connected: connected}
-	s.inOrder(func() { s.SessionsChanged(context.Background(), d) })
+	// Messages from other conversations, for those no longer running; the todos' links and herdr marks (newest list only).
+	s.fleet.q.lists.Put(machine, DeviceSessions{MachineID: machine, Sessions: list, Connected: connected}, s.inOrder, func(d DeviceSessions) { s.SessionsChanged(context.Background(), d) })
 }
 
 // turnEndSeen is what a working → stopped edge of sess starts: its finished push, the next message's suggestion and
@@ -634,7 +634,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	waiting := map[string]bool{}
 	asking := map[string]proto.Interaction{} // a session's card: its own before the manager's
 	for _, p := range s.fleet.interactions {
-		if p.ix.MachineID != machine || machine == mainMachine && p.ix.SessionID == mainSession && !directUserInteraction(p.ix) {
+		if p.ix.MachineID != machine || machine == mainMachine && p.ix.SessionID == mainSession && !cardpolicy.DirectUserInteraction(p.ix) {
 			continue
 		}
 		if !p.displayInteraction().NeedsAnswer() {
@@ -703,12 +703,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].Channels = ch // where its messages came from (docs/extensions/channels.md "Source markers")
 		}
 		list[i].Origin, list[i].OriginRef, list[i].OpenedBy = v.Origin, v.OriginRef, v.OpenedBy // origins.go
+		fleetinventory.NormalizeAssistantSubagent(&list[i], dir, m.manager, v.Origin == OriginSubagent)
 		if list[i].Assistant {
 			list[i].Archived, list[i].Tags = v.Archived, convtags.RowTags(v.Tags)
-			if v.Origin == OriginSubagent {
-				list[i].IsSubagent, list[i].Origin = true, ""
-				list[i].SetAgentIntroduced(true)
-			}
 			fleetinventory.RestoreAsideParent(&list[i])
 			list[i].ModelPick = v.ModelPick // what its next messages run on (model_pick.go)
 			models.FillRequestedModel(&list[i])

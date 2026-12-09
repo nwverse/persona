@@ -145,6 +145,7 @@ push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/task-trust
 -                    DELETE /api/v1/tasks/{id}
 todos.write          DELETE /api/v1/tasks/{id}/agents/{mid}/{sid}
+-                    DELETE /api/v1/tasks/{id}/decision-later
 todos.write          DELETE /api/v1/tasks/{id}/external-run
 -                    DELETE /api/v1/tasks/{id}/gates/{gid}
 -                    DELETE /api/v1/tasks/{id}/inbox-items/{inbox_id}
@@ -154,6 +155,7 @@ todos.write          DELETE /api/v1/tasks/{id}/external-run
 -                    DELETE /api/v1/todos/{id}
 todos.write          DELETE /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    DELETE /api/v1/todos/{id}/blockers/{blockerId}
+-                    DELETE /api/v1/todos/{id}/decision-later
 todos.write          DELETE /api/v1/todos/{id}/external-run
 -                    DELETE /api/v1/todos/{id}/seen
 -                    DELETE /api/v1/todos/{id}/someday
@@ -223,6 +225,7 @@ assistant.ask        GET /api/v1/assistant
 -                    GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview/{preview_id}
 -                    GET /api/v1/assistant-shares/{share_id}
 -                    GET /api/v1/assistant-shares/{share_id}/messages
+-                    GET /api/v1/assistant/admission
 -                    GET /api/v1/assistant/ai-search/models
 -                    GET /api/v1/assistant/attention
 -                    GET /api/v1/assistant/autonomy/audit
@@ -273,6 +276,7 @@ leaders.read         GET /api/v1/assistant/leaders
 machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory
 -                    GET /api/v1/assistant/memory/dreams
+-                    GET /api/v1/assistant/memory/dreams/proposals
 -                    GET /api/v1/assistant/modules
 -                    GET /api/v1/assistant/north-star
 -                    GET /api/v1/assistant/notifications
@@ -496,6 +500,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/launchers
 -                    GET /api/v1/machines/{mid}/launchers/{name}/models
 -                    GET /api/v1/machines/{mid}/launchers/{name}/start-options
+-                    GET /api/v1/machines/{mid}/live-replies
 -                    GET /api/v1/machines/{mid}/network
 -                    GET /api/v1/machines/{mid}/omp-settings
 -                    GET /api/v1/machines/{mid}/orca-chat-starts
@@ -598,6 +603,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/settings/account-language
 -                    GET /api/v1/settings/collab
 -                    GET /api/v1/settings/collab/lark
+-                    GET /api/v1/settings/fleet-autonomy
 -                    GET /api/v1/settings/inbox-twin
 -                    GET /api/v1/settings/web-fonts
 -                    GET /api/v1/sharing/site
@@ -794,6 +800,8 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/machine-handoffs
 -                    POST /api/v1/assistant/main/clear
 -                    POST /api/v1/assistant/main/new
+-                    POST /api/v1/assistant/memory/dreams/proposals/{id}/approve
+-                    POST /api/v1/assistant/memory/dreams/proposals/{id}/reject
 -                    POST /api/v1/assistant/memory/dreams/{id}/undo
 -                    POST /api/v1/assistant/notifications/{id}/ack
 -                    POST /api/v1/assistant/origins/backfill
@@ -842,6 +850,7 @@ todos.write          POST /api/v1/assistant/workspace-naming/preview
 -                    POST /api/v1/auth/password/start
 -                    POST /api/v1/auth/readonly-sessions
 -                    POST /api/v1/auth/tokens
+-                    POST /api/v1/auth/url-sign
 bots.feishu.handoff  POST /api/v1/bots/feishu/handoffs
 -                    POST /api/v1/bots/feishu/meetings/configure
 -                    POST /api/v1/bots/feishu/pair
@@ -1205,6 +1214,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/agents/triage
 -                    PUT /api/v1/agents/turn-changes/settings
 -                    PUT /api/v1/assistant
+-                    PUT /api/v1/assistant/admission
 -                    PUT /api/v1/assistant/attention
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/group
@@ -1298,6 +1308,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/machines/{mid}/herdr
 -                    PUT /api/v1/machines/{mid}/herdr/sessions/blocked
 -                    PUT /api/v1/machines/{mid}/iphone
+-                    PUT /api/v1/machines/{mid}/live-replies
 -                    PUT /api/v1/machines/{mid}/omp-settings
 -                    PUT /api/v1/machines/{mid}/orca-chat-starts
 -                    PUT /api/v1/machines/{mid}/persona-session-filter
@@ -1323,6 +1334,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/push/web/{device}
 -                    PUT /api/v1/read-settings
 -                    PUT /api/v1/recordings/{id}
+-                    PUT /api/v1/recordings/{id}/attendance
 -                    PUT /api/v1/recordings/{id}/audio
 -                    PUT /api/v1/recordings/{id}/private
 -                    PUT /api/v1/recordings/{id}/speakers/turns
@@ -1331,11 +1343,13 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/settings/account-language
 -                    PUT /api/v1/settings/collab
 -                    PUT /api/v1/settings/collab/lark
+-                    PUT /api/v1/settings/fleet-autonomy
 -                    PUT /api/v1/settings/inbox-twin
 -                    PUT /api/v1/settings/web-fonts
 -                    PUT /api/v1/sharing/site
 -                    PUT /api/v1/subscriptions/{id}
 todos.write          PUT /api/v1/tasks/{id}/agents/{mid}/{sid}
+-                    PUT /api/v1/tasks/{id}/decision-later
 todos.write          PUT /api/v1/tasks/{id}/external-run
 -                    PUT /api/v1/tasks/{id}/links
 -                    PUT /api/v1/tasks/{id}/quiet
@@ -1344,6 +1358,7 @@ todos.write          PUT /api/v1/tasks/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    PUT /api/v1/todos/{id}/category
 -                    PUT /api/v1/todos/{id}/category/rule
+-                    PUT /api/v1/todos/{id}/decision-later
 todos.write          PUT /api/v1/todos/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/repositories
 todos.write          PUT /api/v1/todos/{id}/repositories/{repo_id}/links

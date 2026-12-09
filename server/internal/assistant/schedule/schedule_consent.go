@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -51,6 +52,13 @@ var (
 		`周期(?:任务|性|巡检|检查|执行|运行)`,                    // i18n-ignore: matches owner's Chinese recurring request
 		`定期|例行(?:任务|检查|巡检)?|循环(?:任务|执行|运行)`,         // i18n-ignore: matches owner's Chinese recurring request
 		`工作日.{0,6}(?:点|\d{1,2}:\d{2}|早|晚|上午|下午|定时)`, // i18n-ignore: matches owner's Chinese recurring request
+		// A frequency asked as a span plus a count ("至少一个小时要去巡视一遍", "一小时巡检一次",
+		// "两个小时看一次"): the owner names how often, in words no 每/定时/定期 prefix carries.  The span
+		// carries no 内/之后, so a one-off ("一小时内看一遍", "一小时之后看一次") still reads as one, and
+		// the count (一次/一遍/一趟/一回) is what makes it a frequency at all.
+		`(?:至少|最少|起码)?\s*(?:\d+|[一二两三四五六七八九十半几]+)\s*个?\s*(?:小时|钟头|分钟|天|日|周|星期)\s*(?:至少|要|需要|得|就|都|必须)?\s*(?:去|来|帮我|帮忙|给我)?\s*(?:巡|检查|查|看|盯|跑|扫|过)[^\n。！？!?]{0,8}?(?:一次|一遍|一趟|一回)`, // i18n-ignore: matches owner's Chinese frequency request
+		`(?:\d+|[一二两三四五六七八九十半几]+)\s*个?\s*(?:小时|钟头|分钟|天|日|周)\s*(?:一次|一遍|一趟|一回)`,                                                                                                    // i18n-ignore: matches owner's Chinese frequency request
+		`(?:每|隔)\s*(?:\d+|[一二两三四五六七八九十半几]+)?\s*个?\s*(?:小时|钟头|分钟|半天|天|日|周|月)[^\n。！？!?]{0,12}?(?:一次|一遍|一趟|一回)`,                                                                      // i18n-ignore: matches owner's Chinese frequency request
 		// English recurrence / routine / cron phrasing
 		`\bevery\s+(?:day|morning|evening|night|afternoon|noon|hour|minute|week|weekday|workday|weekend|month|year|mon|monday|tue|tues|tuesday|wed|wednesday|thu|thur|thurs|thursday|fri|friday|sat|saturday|sun|sunday|other\s+\w+|\d+\s*(?:m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)|half\s+(?:an\s+)?hour)\b`,
 		`\b(?:daily|weekly|monthly|yearly|annually|hourly|weekdays|workdays|recurring|periodically|periodic|cron|routine|routines)\b`,
@@ -472,4 +480,78 @@ func (c *Component) confirmRecurringTask(ctx context.Context, req recurringConse
 	}
 	outcome, err := c.host.WaitPreparedCard(ctx, ix, op)
 	return outcome.Text, err
+}
+
+func (c *Component) fleetAutonomyRecurringEligible(ctx context.Context, req recurringConsentRequest) bool {
+	if c.fleetAutonomyAllowed == nil || c.fleetAutonomyAudit == nil || !c.host.Hello(ctx).Assistant.InternalFleetAutonomy {
+		return false
+	}
+	if c.IsUnattended(ctx, req.MachineID, req.SessionID) {
+		return false
+	}
+	targetMachine := c.TaskMachine(ctx, req.Candidate)
+	if !c.fleetAutonomyAllowed(ctx, req.MachineID, req.SessionID, targetMachine) {
+		return false
+	}
+	callerSpace, _ := c.host.SelfSpace(ctx, req.SessionID)
+	prevSpace := ""
+	hasPromptSelections := req.Candidate.PromptSelections
+	if req.Previous != nil {
+		prevSpace = req.Previous.Space
+		hasPromptSelections = hasPromptSelections || req.Previous.PromptSelections
+	}
+	hasNewRunIf := req.NewRunIf != nil || (req.Action == recurringConsentCreate && req.Candidate.RunIf != nil)
+	usesAPI := req.Candidate.Launcher != "" && c.host.Models().IsAPILauncher(ctx, req.Candidate.Launcher)
+	cronMinGap := 0
+	if req.Candidate.Repeat == RepeatCron {
+		r, err := ParseCron(req.Candidate.Cron)
+		if err != nil {
+			return false
+		}
+		cronMinGap = r.Gap()
+	}
+	return cardpolicy.InternalScheduleEligible(cardpolicy.NewInternalScheduleInput(
+		true, true, hasNewRunIf, hasPromptSelections,
+		callerSpace, req.Candidate.Space, prevSpace,
+		req.Candidate.Push, req.Candidate.Inbox,
+		usesAPI, req.Candidate.Repeat, req.Candidate.EveryMinutes, cronMinGap, !req.Candidate.Until.IsZero(),
+	))
+}
+
+func (c *Component) applyFleetAutonomyRecurring(ctx context.Context, req recurringConsentRequest, commit func(context.Context) (string, error)) (string, error) {
+	l := c.host.Lang(ctx)
+	loc := c.host.Location(ctx)
+	summary := scheduleConsentSummary(l, loc, req)
+	before := json.RawMessage("null")
+	if req.Previous != nil {
+		before = canonicalTaskDefinition(*req.Previous)
+	}
+	after := canonicalTaskDefinition(req.Candidate)
+	restoreTool := req.ToolName
+	var restoreArgs json.RawMessage
+	switch {
+	case req.Action == recurringConsentCreate && req.ToolName == "schedule_followup":
+		restoreTool = "cancel_followup"
+		restoreArgs, _ = json.Marshal(struct {
+			ID string `json:"id"`
+		}{ID: req.Candidate.ID})
+	case req.Action == recurringConsentCreate:
+		restoreTool = "schedule_routine"
+		restoreArgs, _ = json.Marshal(struct {
+			ID      string `json:"id"`
+			Enabled bool   `json:"enabled"`
+		}{ID: req.Candidate.ID, Enabled: false})
+	case req.Previous != nil:
+		restoreArgs, _ = json.Marshal(struct {
+			ID       string          `json:"id"`
+			Previous json.RawMessage `json:"previous"`
+		}{ID: req.Candidate.ID, Previous: before})
+	}
+	var out string
+	err := c.fleetAutonomyAudit(ctx, req.MachineID, req.SessionID, req.ToolName, req.ToolName+"."+req.Action, req.Candidate.ID, summary, before, after, restoreTool, restoreArgs, func(saveCtx context.Context) error {
+		var saveErr error
+		out, saveErr = commit(saveCtx)
+		return saveErr
+	})
+	return out, err
 }

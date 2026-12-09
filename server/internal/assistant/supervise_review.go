@@ -976,6 +976,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				case closed && ownerDelivery.messageID() != "":
 					s.dropTaskReport(t.ID) // the checked reply or the committed notice carries this task's result
 				case closed && ledger && verdict == reviewAccepted:
+					s.pushOwnerAccepted(ctx, self, t, note, a.Reason)
 					// The conclusion is the one push about it: its card, not a line in the task report (#1226).
 					s.dropTaskReport(t.ID)
 					if cur, ok := s.todoNow(t.ID); ok {
@@ -1537,8 +1538,13 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 }
 
 // pickTaskAgent is the agent of a task that most needs what is sent to it: one waiting for the user, then working,
-// then done unseen, then the latest.
+// then done unseen, then the latest. No agent picks no agent: every caller lists a task's agents and checks the list
+// before sending, and one that cannot must get the zero Session — an index past the end here reaches a background
+// goroutine with no recover, which takes the whole manager down with it (#27079).
 func pickTaskAgent(agents []proto.Session) proto.Session {
+	if len(agents) == 0 {
+		return proto.Session{}
+	}
 	rank := map[string]int{proto.StateNeedsYou: 0, proto.StateWorking: 1, proto.StateUnread: 2}
 	list := slices.Clone(agents)
 	sort.SliceStable(list, func(i, j int) bool {
@@ -1774,4 +1780,19 @@ func restated(t Todo, verdict string, d reviewDecision) error {
 			"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
 	}
 	return nil
+}
+
+// pushOwnerAccepted tells the owner on their phone that work they asked for themselves is accepted and closed (the
+// user_check case has its own "Please verify" card). Work another system or the assistant started stays quiet.
+func (s *Service) pushOwnerAccepted(ctx context.Context, self string, t Todo, note, reason string) {
+	if b, ok := s.briefOfTodo(t.ID); !ok || !ownerAsked(b) {
+		return
+	}
+	first, _, _ := strings.Cut(note, "\n")
+	body := cmp.Or(strings.TrimSpace(first), clip(oneLine(reason), 120), "验收通过") // i18n-ignore: as the review's reason above
+	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)                              // the machine; the hub's own call carries none
+	// Asked: no separate finished push for this conversation follows (service.go push).
+	s.push(withCard(ctx, cardOwnerAccepted), Notification{Subtitle: "Persona", DeviceID: c.machine, SessionID: self, Title: t.Title, Body: body, Asked: true})
+	s.channelsPushed(c.machine, self, t.Title, body)
+	s.recordNotify(ctx, c.machine, self, "")
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +38,12 @@ import (
 // the same one (#9089).
 var agentToolNames = assistantwire.AgentToolNames
 
-// AgentTools are the agents' own tools (mcpTools for an agent).
-func (s *Service) AgentTools() []proto.Tool { return toolsNamed(agentToolNames) }
+// AgentTools are the agents' own tools (mcpTools for an agent). wait_until is deliberately excluded from the static
+// list and added per verified session only while assistant.wait_until is on.
+func (s *Service) AgentTools() []proto.Tool {
+	names := slices.DeleteFunc(slices.Clone(agentToolNames), func(name string) bool { return name == assistantwire.WaitUntilTool })
+	return toolsNamed(names)
+}
 
 func isAgentTool(name string) bool {
 	for _, n := range agentToolNames {
@@ -106,7 +111,8 @@ func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machine
 			continue
 		}
 		pt := p.Tasks[idx]
-		if !pt.hasDedicatedTaskWorkspace() || strings.TrimSpace(pt.Cwd) == "" {
+		wsDir, dedicated := pt.dedicatedWorkspaceDir()
+		if !dedicated {
 			continue
 		}
 		if s.effectiveBoardMachine(pt.Machine) != effMachine {
@@ -121,7 +127,7 @@ func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machine
 				return Todo{}, false
 			}
 		}
-		if dirKey(pt.Cwd) != wantCwd {
+		if dirKey(wsDir) != wantCwd {
 			continue
 		}
 		active := t.DoneAt == nil || t.failedStart()
@@ -948,11 +954,7 @@ const (
 	wakeResumed = "resumed"
 )
 
-// taskCardBody is a task card's body: none for a task that started its Agent.
-type taskCardBody struct {
-	Wake   string `json:"wake,omitempty"`
-	Reason string `json:"reason,omitempty"`
-}
+type taskCardBody = assistantwire.TaskCardBody
 
 // dropContinuation closes an aborted takeover and removes only its own brief link and scope event. Every current or
 // snapshot member follows the latest restored brief; a revision recheck prevents a stale brief read from overwriting a
@@ -1139,6 +1141,12 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 		return proto.TextResult(res, false)
 	case "todo_bind_thread": // todo_thread.go
 		res, err := s.agentThreadTool(ctx, machine, session, args)
+		if err != nil {
+			return proto.TextResult(err.Error(), true)
+		}
+		return proto.TextResult(res, false)
+	case assistantwire.WaitUntilTool:
+		res, err := s.toolWaitUntil(ctx, machine, session, args)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/admissionapi"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -80,6 +81,7 @@ func (s *Service) savedEffectiveLauncher(ctx context.Context) (string, bool) {
 
 // Settings are the assistant's settings, as saved.
 type Settings struct {
+	PromiseCheck *bool `json:"promise_check,omitempty"`
 	// WorkspaceRules are used only by explicit backend preparation.
 	WorkspaceRules workspacenaming.Rules `json:"workspace_rules,omitempty"`
 	MachineID      string                `json:"machine_id"`
@@ -141,6 +143,8 @@ type Settings struct {
 	CacheKeepaliveMinutes     *int  `json:"cache_keepalive_minutes,omitempty"`
 	CacheKeepaliveMax         *int  `json:"cache_keepalive_max,omitempty"`
 	IdleReleaseMinutes        *int  `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
+	// AutoFreshSegment overrides only the fields the owner saves in Settings.
+	AutoFreshSegment *autoFreshSegmentPatch `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks: a task_plan task the user asked for in so many words starts without the card's "Start"
 	// (#2559). nil is on (the default).
 	StartRequestedTasks       *bool  `json:"start_requested_tasks,omitempty"`
@@ -177,6 +181,8 @@ type Settings struct {
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
 	// a read-only repo scan and replenish 2-3 strictly internal ready engineering to-dos.
 	AutopullReplenishIdleDirections *bool `json:"autopull_replenish_idle_directions,omitempty"`
+	// PrioritizeOwnerRequests is opt-in (nil/false by default): elevates hub-verified owner-requested to-dos without an explicit override (#26979).
+	PrioritizeOwnerRequests *bool `json:"prioritize_owner_requests,omitempty"`
 	// RecordingDays is the old single retention of recordings (#3235): read as RecordingAudioDays while that is unset,
 	// and a write of it sets RecordingAudioDays (#16412).
 	RecordingDays *int `json:"recording_days,omitempty"`
@@ -199,6 +205,9 @@ type Settings struct {
 	MainBackgroundFolded *bool `json:"main_background_folded,omitempty"`
 	// FoldRoutineRelayReplies opts the main chat into quiet completed relay reports when its background rounds fold.
 	FoldRoutineRelayReplies *bool `json:"fold_routine_relay_replies,omitempty"`
+	// MainBackgroundHoldsTurn: a background message into the main conversation waits beside it for the owner's own next
+	// message instead of starting a round (main_background.go; supervisequeue.HoldsMainTurn). nil is off (the default).
+	MainBackgroundHoldsTurn *bool `json:"main_background_holds_turn,omitempty"`
 	// MainCompactWindow: the compaction window, in tokens, the main conversation and each leader conversation are held to
 	// when their launcher declares a larger one (#7314, #15318, main_compact_window.go); nil is 400000, 0 follows the
 	// launcher.
@@ -225,13 +234,11 @@ type Settings struct {
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
 	// ConversationTopicsAuto enables automatic topic organization after settled turns. An unset preference is off.
 	ConversationTopicsAuto *bool `json:"conversation_topics_auto,omitempty"`
-	// TasksKernel enables the Task Kernel (#19908). Unset defaults to on. Explicit false opts out.
+	// TasksKernel retains the old Labs preference for binary rollback.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
-	// SettingsV2 enables the new Settings layout (#23334). An unset preference defaults to on.
-	// An explicit false opts out.
+	// SettingsV2 stores the original Labs preference for a pre-GA binary after rollback.
 	SettingsV2 labsPreference `json:"settings_v2,omitzero"`
-	// TodosV2 enables the unified New To-dos & Tasks experience (#14538, #14584). An unset preference defaults to on.
-	// An explicit false opts out.
+	// TodosV2 retains the old Labs preference for binary rollback.
 	TodosV2 *bool `json:"todos_v2,omitempty"`
 	// RestartAutoResume resumes only supervised sessions proven interrupted by a manager or node restart.
 	// nil is off (the default). It is independent of todos_v2; when both are on this stricter path is used.
@@ -317,6 +324,8 @@ type Settings struct {
 	// TaskLessons: a supervised task accepted after friction teaches its project's next Agents what it learned
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
+	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
+	WaitUntil *bool `json:"wait_until,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
@@ -481,6 +490,13 @@ type Settings struct {
 	// follow-ups, task notices; prompts.BackgroundRounds). false is off (the default): the recent messages are every
 	// round's, as before. The summary is carried over either way.
 	MainHandoffSkipsBackground bool `json:"main_handoff_skips_background,omitempty"`
+	// UrgentRelay enables the opt-in urgent conversation_send priority channel: urgent/p0 messages jump ahead of normal
+	// queued relays, skip the 2-minute post-owner quiet window, and authorized interrupt: true sends reuse native
+	// Interject preemption on busy non-owner turns. false is off (the default).
+	UrgentRelay bool `json:"urgent_relay,omitempty"`
+	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
+	// least this many minutes without delivery. nil or 0 is off (the default).
+	RelayQueueAlertMinutes *int `json:"relay_queue_alert_minutes,omitempty"`
 	// ChatReplyRelay: after a conversation wrote into a Lark chat as the user, other people's new messages there are
 	// told to it (chat_reply.go). nil is off (the default); on while true, and turning it off drops those still queued.
 	ChatReplyRelay *bool `json:"chat_reply_relay,omitempty"`
@@ -595,8 +611,8 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	}
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
-		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.TodosV2, v.OwnerReplyApproval,
-			v.tasksKernelOn(), v.settingsV2On(), v.MachineID, v.Main, v.mainRouteMachine(),
+		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
+			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
 			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
 	}
 	before := mcpSettings(v)
@@ -667,10 +683,7 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 	return v.memoryExtensionStandingBytes()
 }
 
-func (v Settings) workGuideOn() bool   { return v.WorkGuide == nil || *v.WorkGuide }
-func (v Settings) todosV2On() bool     { return v.TodosV2 == nil || *v.TodosV2 }
-func (v Settings) tasksKernelOn() bool { return v.TasksKernel.state != labsOff }
-func (v Settings) settingsV2On() bool  { return v.SettingsV2.state != labsOff }
+func (v Settings) workGuideOn() bool { return v.WorkGuide == nil || *v.WorkGuide }
 
 func (v Settings) hasTaskWorkspaceSettings() bool {
 	return len(v.Leaders) > 0 || string(v.OwnerWordsTriageEnabled) == "true" ||
@@ -683,11 +696,6 @@ func (v Settings) promptContextDedupOn() bool {
 	return v.PromptContextDedup != nil && *v.PromptContextDedup
 }
 
-// SettingsV2Enabled reports the assistant's effective Labs preference.
-func (s *Service) SettingsV2Enabled(ctx context.Context) bool {
-	v, _ := s.settingsLastGood(ctx)
-	return v.settingsV2On()
-}
 func (v Settings) restartAutoResumeOn() bool {
 	return v.RestartAutoResume != nil && *v.RestartAutoResume
 }
@@ -913,6 +921,13 @@ func (s *Service) interjectBackground(ctx context.Context) bool {
 	return v != nil && *v
 }
 
+func relayQueueAlertMinutesOf(v Settings) int {
+	if v.RelayQueueAlertMinutes == nil || *v.RelayQueueAlertMinutes <= 0 {
+		return 0
+	}
+	return *v.RelayQueueAlertMinutes
+}
+
 // startRequestedTasks: task_plan starts the tasks the user asked for without waiting for "Start" (start_requested_tasks,
 // on by default).
 func (s *Service) startRequestedTasks(ctx context.Context) bool {
@@ -1072,6 +1087,11 @@ func (s *Service) mainBackgroundFolded(ctx context.Context) bool {
 
 func (v Settings) foldRoutineRelayReplies() bool {
 	return v.FoldRoutineRelayReplies != nil && *v.FoldRoutineRelayReplies
+}
+
+// mainBackgroundHoldsTurn reports whether assistant.main_background_holds_turn is enabled (off by default).
+func (v Settings) mainBackgroundHoldsTurn() bool {
+	return v.MainBackgroundHoldsTurn != nil && *v.MainBackgroundHoldsTurn
 }
 
 // recentTaskChats: the apps' sidebar Recent lists the scheduled tasks' chats too (recent_task_chats, off by default).
@@ -1245,26 +1265,31 @@ type assistantView struct {
 	NotesEffective             string             `json:"notes_effective"`  // what the assistant is told about the user
 	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
-	ApprovalPlainExplain       bool               `json:"approval_plain_explain"`
-	PromptWorkerSlim           bool               `json:"prompt_worker_slim"`
-	ApprovalMirrorMain         bool               `json:"approval_mirror_main"`
-	ApprovalMirrorTools        []string           `json:"approval_mirror_tools"`
-	IdleAutoCompact            bool               `json:"idle_auto_compact"`
-	IdleAutoCompactMinutes     int                `json:"idle_auto_compact_minutes"`
-	IdleAutoCompactTokens      int                `json:"idle_auto_compact_tokens"`
-	MainAutoCompactTokens      int                `json:"main_auto_compact_tokens"`
-	MainAutoCompactTurnEnd     bool               `json:"main_auto_compact_turn_end"`
-	IdleAutoRotate             bool               `json:"idle_auto_rotate"`
-	IdleAutoRotateMinutes      int                `json:"idle_auto_rotate_minutes"`
-	IdleAutoRotateTurns        int                `json:"idle_auto_rotate_turns"`
-	IdleAutoRotateDays         int                `json:"idle_auto_rotate_days"`
-	AgyIdleAutoCompact         bool               `json:"agy_idle_auto_compact"`
-	AgyIdleAutoCompactMinutes  int                `json:"agy_idle_auto_compact_minutes"`
-	AgyIdleAutoCompactTokens   int                `json:"agy_idle_auto_compact_tokens"`
-	CacheKeepalive             bool               `json:"cache_keepalive"`
-	CacheKeepaliveMinutes      int                `json:"cache_keepalive_minutes"`
-	CacheKeepaliveMax          int                `json:"cache_keepalive_max"`
-	IdleReleaseMinutes         int                `json:"idle_release_minutes"`
+	// InternalFleetAutonomy is manager.json's assistant.internal_fleet_autonomy in effect (read only: the settings
+	// page shows the switch's state here, and only PUT /api/v1/settings/fleet-autonomy changes it).
+	InternalFleetAutonomy     bool     `json:"internal_fleet_autonomy"`
+	ApprovalPlainExplain      bool     `json:"approval_plain_explain"`
+	PromptWorkerSlim          bool     `json:"prompt_worker_slim"`
+	ApprovalMirrorMain        bool     `json:"approval_mirror_main"`
+	ApprovalMirrorTools       []string `json:"approval_mirror_tools"`
+	IdleAutoCompact           bool     `json:"idle_auto_compact"`
+	IdleAutoCompactMinutes    int      `json:"idle_auto_compact_minutes"`
+	IdleAutoCompactTokens     int      `json:"idle_auto_compact_tokens"`
+	MainAutoCompactTokens     int      `json:"main_auto_compact_tokens"`
+	MainAutoCompactTurnEnd    bool     `json:"main_auto_compact_turn_end"`
+	IdleAutoRotate            bool     `json:"idle_auto_rotate"`
+	IdleAutoRotateMinutes     int      `json:"idle_auto_rotate_minutes"`
+	IdleAutoRotateTurns       int      `json:"idle_auto_rotate_turns"`
+	IdleAutoRotateDays        int      `json:"idle_auto_rotate_days"`
+	AgyIdleAutoCompact        bool     `json:"agy_idle_auto_compact"`
+	AgyIdleAutoCompactMinutes int      `json:"agy_idle_auto_compact_minutes"`
+	AgyIdleAutoCompactTokens  int      `json:"agy_idle_auto_compact_tokens"`
+	CacheKeepalive            bool     `json:"cache_keepalive"`
+	CacheKeepaliveMinutes     int      `json:"cache_keepalive_minutes"`
+	CacheKeepaliveMax         int      `json:"cache_keepalive_max"`
+	IdleReleaseMinutes        int      `json:"idle_release_minutes"`
+
+	AutoFreshSegment *autoFreshSegmentView `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
 	StartRequestedTasks             bool   `json:"start_requested_tasks"`
 	HerdrTerminalReclaim            bool   `json:"herdr_terminal_reclaim"`
@@ -1275,6 +1300,7 @@ type assistantView struct {
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
+	PrioritizeOwnerRequests         bool   `json:"prioritize_owner_requests"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int    `json:"recording_days"`
@@ -1288,9 +1314,10 @@ type assistantView struct {
 	KBTopics bool `json:"kb_topics"`
 	// Dashboards is in effect (off until the owner turns it on).
 	Dashboards bool `json:"dashboards"`
-	// MainBackgroundFolded is in effect, like MainTasksQuiet.
+	// MainBackgroundFolded and MainBackgroundHoldsTurn are in effect, like MainTasksQuiet.
 	MainBackgroundFolded    bool `json:"main_background_folded"`
 	FoldRoutineRelayReplies bool `json:"fold_routine_relay_replies"`
+	MainBackgroundHoldsTurn bool `json:"main_background_holds_turn"`
 	// RecentTaskChats is in effect, like DoneNeedsDelivery.
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
@@ -1354,6 +1381,8 @@ type assistantView struct {
 	AgentTasks bool `json:"agent_tasks"`
 	// TaskLessons is in effect, like DoneNeedsDelivery.
 	TaskLessons bool `json:"task_lessons"`
+	// WaitUntil is in effect for execution-agent MCP discovery and calls.
+	WaitUntil bool `json:"wait_until"`
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
@@ -1389,6 +1418,9 @@ type assistantView struct {
 	QuestionTimeoutMinutes int `json:"question_timeout_minutes"`
 	// ParkWatchAutoApprove is in effect (false by default), so older clients can show the switch.
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
+	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
+	UrgentRelay            bool `json:"urgent_relay"`
+	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
 	AutoSupervisionMessages bool `json:"auto_supervision_messages"`
 	// AutoSupervisionMode is in effect: all, outcomes or off.
@@ -1434,18 +1466,20 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
-		TodoReadMetadata:     todoReadMetadataOf(v),
-		ApprovalPlainExplain: v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
-		PromptWorkerSlim:     autonomy.BoolSetting(v.OrchestrationPolicy, settings.PromptWorkerSlimKey, v.PromptWorkerSlim),
-		ApprovalMirrorMain:   quietOn(v.ApprovalMirrorMain),
-		ApprovalMirrorTools:  approvalMirrorToolNames(v),
-		StartRequestedTasks:  quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
+		InternalFleetAutonomy: s.hello(ctx).Assistant.InternalFleetAutonomy,
+		TodoReadMetadata:      todoReadMetadataOf(v),
+		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
+		PromptWorkerSlim:      autonomy.BoolSetting(v.OrchestrationPolicy, settings.PromptWorkerSlimKey, v.PromptWorkerSlim),
+		ApprovalMirrorMain:    quietOn(v.ApprovalMirrorMain),
+		ApprovalMirrorTools:   approvalMirrorToolNames(v),
+		StartRequestedTasks:   quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      quietOn(v.HerdrTerminalReclaim),
 		HerdrTerminalGraceMinutes: herdrTerminalGraceMinutes(v),
 		RecordingTextDays:         recordingTextDaysOf(v), MinutesDays: kb.MinutesDaysFor(minutesDaysSetting(v), recordingTextDaysOf(v)),
 		IdleAutoCompact: idleAutoCompactOf(v), IdleAutoCompactMinutes: idleAutoCompactMinutesOf(v), IdleAutoCompactTokens: idleAutoCompactTokensOf(v),
 		MainAutoCompactTokens: mainAutoCompactTokensOf(v), MainAutoCompactTurnEnd: mainAutoCompactTurnEndOf(v),
 		IdleAutoRotate: rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
+		AutoFreshSegment:   s.autoFreshSegmentView(v.AutoFreshSegment),
 		AgyIdleAutoCompact: agyIdleAutoCompactOf(v), AgyIdleAutoCompactMinutes: agyIdleAutoCompactMinutesOf(v), AgyIdleAutoCompactTokens: agyIdleAutoCompactTokensOf(v),
 		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests,
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),
@@ -1461,15 +1495,17 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
+		PrioritizeOwnerRequests:         prioritizeOwnerRequestsOf(v),
 		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
+		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.prompt_runtime_slim", v.PromptRuntimeSlim),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
-		TasksKernel:                     v.tasksKernelOn(),
-		SettingsV2:                      v.settingsV2On(),
-		TodosV2:                         v.todosV2On(),
+		TasksKernel:                     true,
+		SettingsV2:                      true,
+		TodosV2:                         true,
 		TodosV2AutoSeen:                 v.todosV2AutoSeenMode(),
 		TodosV2PendingReviewSLAHours:    v.todosV2PendingReviewSLAHours(),
 		TodosV2CanWaitSLAHours:          v.todosV2CanWaitSLAHours(),
@@ -1501,6 +1537,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		OwnerApprovalPhrases:           ownerApprovalPhrasesForView(v),
 		AgentTasks:                     v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                    v.TaskLessons != nil && *v.TaskLessons,
+		WaitUntil:                      v.WaitUntil != nil && *v.WaitUntil,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentCardsToOwner:              agentCardsToOwnerOf(v),
@@ -1522,6 +1559,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		StaleTodoOwnerAfterMinutes:     int(staleThresholds.Owner / time.Minute),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
+		UrgentRelay:                    v.UrgentRelay,
+		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
 		AutoSupervisionMode:            supervisionModeOf(v),
 		SupervisionTriage:              v.supervisionTriageOn(),
@@ -1650,12 +1689,14 @@ func (s *Service) profileRoutes() {
 		}
 		if isExt {
 			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask
+			out.AutoFreshSegment = nil
 			out.Conversations = s.extensionViewConversations(r.Context(), out.Conversations)
 		}
 		settings.WriteProfile(w, r, out, isExt)
 	})
 	s.handle("PUT /api/v1/assistant", s.putSettings)
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
+	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
 	s.autonomyRoutes()

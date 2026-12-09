@@ -1436,6 +1436,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 					return errors.New("Codex did not report the plan's model")
 				}
 			}
+			if levels := c.efforts(model); len(levels) == 0 || (effort != "" && !slices.Contains(levels, effort)) {
+				effort = ""
+			}
 			settings := map[string]string{"model": model}
 			if effort != "" {
 				settings["reasoning_effort"] = effort
@@ -1683,7 +1686,7 @@ func (c *codexRemote) message(m codexMessage) {
 	emit := false
 	refresh := false
 	refreshQueue := false
-	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || ev.Item.Type == "userMessage" {
+	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || m.Method == "thread/reverted" || ev.Item.Type == "userMessage" {
 		t.plan.stop()
 		t.plan = nil
 	}

@@ -14,12 +14,12 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "general" }, [
     "general-basics", "language", "account-language", "reply-motion", "starred-messages", "needs-you-auto-open",
     "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-auto", "translate-model",
-    "translate-reply-display",
+    "translate-reply-display", "about-persona",
   ]],
   ["general", { category: "appearance" }, ["recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage", "sidebar-pages"]],
   ["general", { category: "agents" }, ["agent-preferences", "agent-open", "agent-details"]],
   ["general", { category: "devices" }, ["this-browser", "hub-address", "computers", "install-app", "disconnect"]],
-  ["general", { category: "hub" }, ["hubs", "about-persona"]],
+  ["general", { category: "hub" }, ["hubs"]],
   ["general", { category: "safety" }, ["outward-confirmation"]],
   ["appearance", { category: "appearance" }, [
     "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "tray-height", "font",
@@ -27,10 +27,10 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
   ]],
   ["persona", { category: "automation" }, [
-    "inbox-twin", "routines", "watches", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
-    "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust",
-    "agents", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
-    "delivery-gate", "orchestration-policy", "claude-interactive", "main-auto-rotate", "triage", "triage-decide",
+    "inbox-twin", "routines", "watches", "park-watch-auto-approve", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
+    "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention",
+    "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+    "supervision-digest", "delivery-gate", "orchestration-policy", "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
     "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
   ]],
@@ -38,6 +38,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "safety" }, [
     "default-permissions", "readonly-mode", "approval-mirror-main", "owner-reply-approval", "standing-authorizations",
   ]],
+  ["persona", { category: "modules" }, ["manager-modules"]],
   ["persona", { category: "modules", subpage: "voice-meetings" }, ["meetings", "meeting-reminders", "voice-dictation", "recordings"]],
   ["persona", { category: "memory" }, ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"]],
   ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults"]],
@@ -56,22 +57,23 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "agents-keep-seen-unread", "quiet-agent-introduced-unread", "settings-herdr-sessions",
   ]],
   ["knowledge", { category: "knowledge" }, [
-    "knowledge-topics", "knowledge-topics-switch", "knowledge-items", "knowledge-messages", "knowledge-docs",
+    "knowledge-topics", "knowledge-topics-switch", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
   ]],
-  ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-agents"]],
+  ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-collab", "messages-agents"]],
   ["notifications", { category: "notifications" }, [
     "system", "notify-system", "notify-system-always", "notify-sound", "notify-urgent-computers", "notify-input",
-    "done", "notify-quiet", "low-distraction",
+    "done", "notify-quiet", "low-distraction", "extension-alerts",
   ]],
   ["shortcuts", { category: "shortcuts" }, [
     "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
   ]],
   ["labs", { category: "labs" }, [
-    "labs", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "configuration-assistant-todos-v2-todos_v2",
-    "configuration-assistant-tasks-kernel-tasks_kernel", "configuration-assistant-timeline-highlights-timeline_highlights",
+    "labs", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab",
+    "configuration-assistant-timeline-highlights-timeline_highlights",
     "configuration-assistant-collaboration-roles-collaboration_roles",
     "configuration-assistant-agents-highlights-agents_highlights",
     "configuration-assistant-worktree-build-cache-worktree_build_cache", "configuration-terminal-renderer",
+    "configuration-terminal-local-output-local_output",
     "configuration-sidebar-derived-nav-derived_nav",
   ]],
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
@@ -81,7 +83,6 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
 ];
 
-const legacyOnly = "persona#supervision-digest";
 const keyOf = ({ tab, anchor }: SearchGroup) => `${tab}#${anchor}`;
 const routeByKey = new Map<string, SettingsV2Route>(owners.flatMap(([tab, route, anchors]) =>
   anchors.map((anchor) => [`${tab}#${anchor}`, route] as const),
@@ -107,17 +108,13 @@ function verifyResult(group: SearchGroup, route: SettingsV2Route, hasInboxSource
 
 describe("Settings v2 search destinations", () => {
   it("holds every shared anchor to its audited page and preserves detail links", () => {
-    expect(new Set(SEARCH_INDEX.map(keyOf))).toEqual(new Set([...routeByKey.keys(), legacyOnly]));
+    expect(new Set(SEARCH_INDEX.map(keyOf))).toEqual(new Set(routeByKey.keys()));
 
     for (const group of SEARCH_INDEX) {
       const hasInboxSources = group.sub?.startsWith("-sources") ?? false;
       if (group.anchor === "mail" && !MODULES.length) continue;
       expect(searchSettings(group.group, hasInboxSources, true).groups, keyOf(group)).toContainEqual(group);
-      if (keyOf(group) === legacyOnly) {
-        expect(searchV2Settings(group.group).items.some((item) => item.anchor === group.anchor)).toBe(false);
-      } else {
-        verifyResult(group, routeByKey.get(keyOf(group))!, hasInboxSources);
-      }
+      verifyResult(group, routeByKey.get(keyOf(group))!, hasInboxSources);
     }
   });
 
@@ -125,8 +122,8 @@ describe("Settings v2 search destinations", () => {
     const extraOwners: Record<string, SettingsV2Route["category"]> = {
       // AppearanceCustomization + AppearancePage
       "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance",
-      // MemoryPage, RepositoriesPage, SkillsPage
-      knows: "memory", repositories: "repositories", "cli-skills": "skills", "saved-prompts": "skills",
+      // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
+      knows: "memory", repositories: "repositories", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation",
     };
     expect(new Set(V2_EXTRA_SEARCH.map(({ anchor }) => anchor))).toEqual(new Set(Object.keys(extraOwners)));
     for (const { anchor, labelKey } of V2_EXTRA_SEARCH) {

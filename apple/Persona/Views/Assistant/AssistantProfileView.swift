@@ -20,6 +20,14 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
     case replySpeech
     case ownerApproval
     case skills
+    #if os(iOS)
+    case avatar
+    case defaultPermissions
+    case computers
+    case channels
+    case mail
+    case preferences
+    #endif
 
     /// Maps a `-openAssistantPage <name>` DEBUG launch argument to its subpage route, or `nil` for top-level
     /// destinations handled outside `AssistantProfileView`.
@@ -58,13 +66,12 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         }
     }
 
-    /// Type-erased destination keeps `NavigationStack` / `MainPagesStackTests` frame sizes flat across all 13 subpages.
+    /// Type-erased destination keeps the navigation stack frame independent of its subpages.
     @MainActor var destination: AnyView {
         #if os(iOS)
-        AnyView(page.dismissedWhenHidden(navigationPage))
-        #else
-        page
+        if let navigationPage { return AnyView(page.dismissedWhenHidden(navigationPage)) }
         #endif
+        return page
     }
 
     @MainActor private var page: AnyView {
@@ -87,10 +94,19 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
             #endif
         case .ownerApproval: AnyView(OwnerApprovalSettingsView())
         case .skills: AnyView(SkillsPage())
+        #if os(iOS)
+        case .avatar: AnyView(PersonaSettingsPage())
+        case .defaultPermissions: AnyView(DefaultPermissionsView())
+        case .computers: AnyView(MachinesView(settingsScope: true))
+        case .channels: AnyView(ChannelsView())
+        case .mail: AnyView(MailSettingsGate { MailAccountsView(inSheet: false) })
+        case .preferences: AnyView(AssistantProfilePreferences())
+        #endif
         }
     }
 }
 
+#if !os(iOS)
 /// Persona's profile, opened from its avatar on the Persona tab (and from Settings › Assistant): who it is and where it runs, what
 /// it will do on its own next, and everything that shapes it — its scheduled tasks, the history of runs, what it
 /// remembers, what it is told about the user, and its launcher.
@@ -104,7 +120,6 @@ struct AssistantProfileView: View {
     @State private var placeCount: Int?
     /// How many standing authorizations the current assistant has (#7002); nil until read, or when this device can't.
     @State private var standingCount: Int?
-    @State private var nextSuggestionsModel = NextSuggestionsModel()
     /// The rename sheet (the assistant's own name, #6401).
     @State private var renaming = false
     @State private var newName = ""
@@ -137,15 +152,6 @@ struct AssistantProfileView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
-        #if DEBUG || PERF_SIGNPOST
-        .screenProbe("assistant-next-suggestions", NextSuggestionsProbe(loaded: nextSuggestionsModel.loaded))
-        #endif
-        #if os(iOS)
-        // A hub switch need not change assistantSwitches (New Chat can keep it nil), but it still changes this model's scope.
-        .onChange(of: NextSuggestionsScope(hub: model.hub?.group, assistant: model.assistantSwitches)) {
-            Task { await nextSuggestionsModel.restart() }
-        }
-        #endif
         .alert(String(localized: "Change the assistant's name"), isPresented: $renaming) {
             TextField(String(localized: "Name your assistant"), text: $newName)
                 .onChange(of: newName) { renameError = nil }
@@ -175,15 +181,6 @@ struct AssistantProfileView: View {
         #endif
     }
 
-    /// The hub hides Scheduled Tasks from its navigation (Settings › Sidebar): no row to it here either.
-    private var showsRoutines: Bool {
-        #if os(iOS)
-        !model.hiddenNavigationPages.contains(.routines)
-        #else
-        true
-        #endif
-    }
-
     private var listContent: some View {
         List {
             Section { header }
@@ -197,13 +194,11 @@ struct AssistantProfileView: View {
                 }
             }
             Section {
-                if showsRoutines {
-                    NavigationLink(value: AssistantProfileRoute.routines) {
-                        row("Scheduled Tasks", "alarm", detail: tasks.map { t in
-                            let on = t.filter(\.enabled).count
-                            return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
-                        })
-                    }
+                NavigationLink(value: AssistantProfileRoute.routines) {
+                    row("Scheduled Tasks", "alarm", detail: tasks.map { t in
+                        let on = t.filter(\.enabled).count
+                        return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
+                    })
                 }
                 NavigationLink(value: AssistantProfileRoute.runs) {
                     row("Run History", Theme.Icon.recent, detail: runs.flatMap(\.first).map { AssistantRunText.statusWord($0) + " · " + WhenText.text(of: $0.at) })
@@ -244,14 +239,6 @@ struct AssistantProfileView: View {
                     row("Saved Prompts", Theme.Icon.quickCommands, detail: savedPromptsDetail)
                 }
                 .accessibilityIdentifier("assistant-saved-prompts")
-                #if os(iOS)
-                if UIDevice.current.userInterfaceIdiom == .phone {
-                    NavigationLink(value: AssistantProfileRoute.replySpeech) {
-                        row("Read Replies Aloud", Theme.Icon.answersAloud, detail: nil)
-                    }
-                    .accessibilityIdentifier("reply-speech-settings")
-                }
-                #endif
             } header: {
                 Text("In Chats")
             } footer: {
@@ -324,19 +311,6 @@ struct AssistantProfileView: View {
                     Text("Approve one displayed batch with an exact reply. No standing permission.")
                 }
             }
-            #if os(iOS)
-            if let suggestions = nextSuggestions {
-                Section {
-                    Toggle(isOn: suggestions) {
-                        Label(Self.nextSuggestionsTitle, systemImage: Theme.Icon.ai).lineLimit(1)
-                    }
-                    .accessibilityIdentifier("assistant-next-suggestions")
-                    .disabled(nextSuggestionsModel.saving)
-                } footer: {
-                    Text(Self.nextSuggestionsFooter)
-                }
-            }
-            #endif
             if let dashboards {
                 Section {
                     // Wraps rather than truncates: the Japanese and English names are long, and this is a label, not a button.
@@ -384,13 +358,11 @@ struct AssistantProfileView: View {
                     }
                 }
                 BUIListSection(String(localized: "On Its Own"), footer: String(localized: "Starts work on schedule, follows up on what it promised you, and notifies your phone when it's done. Say “Give me a morning briefing every day at 9” or “Remind me in an hour” in a chat to add one here.")) {
-                    if showsRoutines {
-                        NavigationLink(value: AssistantProfileRoute.routines) {
-                            buiRow("Scheduled Tasks", Theme.Icon.schedule, detail: tasks.map { t in
-                                let on = t.filter(\.enabled).count
-                                return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
-                            })
-                        }
+                    NavigationLink(value: AssistantProfileRoute.routines) {
+                        buiRow("Scheduled Tasks", Theme.Icon.schedule, detail: tasks.map { t in
+                            let on = t.filter(\.enabled).count
+                            return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
+                        })
                     }
                     NavigationLink(value: AssistantProfileRoute.runs) {
                         buiRow("Run History", Theme.Icon.recent, detail: runs.flatMap(\.first).map { AssistantRunText.statusWord($0) + " · " + WhenText.text(of: $0.at) })
@@ -423,14 +395,6 @@ struct AssistantProfileView: View {
                         buiRow("Saved Prompts", Theme.Icon.quickCommands, detail: savedPromptsDetail)
                     }
                     .accessibilityIdentifier("assistant-saved-prompts")
-                    #if os(iOS)
-                    if UIDevice.current.userInterfaceIdiom == .phone {
-                        NavigationLink(value: AssistantProfileRoute.replySpeech) {
-                            buiRow("Read Replies Aloud", Theme.Icon.answersAloud, detail: nil)
-                        }
-                        .accessibilityIdentifier("reply-speech-settings")
-                    }
-                    #endif
                 }
                 if let quiet = quietTasks {
                     BUIListSection(String(localized: "Task Notifications"), footer: Self.quietFooter) {
@@ -486,17 +450,6 @@ struct AssistantProfileView: View {
                         .accessibilityIdentifier("assistant-owner-approval-settings")
                     }
                 }
-                #if os(iOS)
-                if let suggestions = nextSuggestions {
-                    BUIListSection(footer: Self.nextSuggestionsFooter) {
-                        BUIListRow(Self.nextSuggestionsTitle) { IconTile(Theme.Icon.ai, tint: Theme.accent) } trailing: {
-                            Toggle(Self.nextSuggestionsTitle, isOn: suggestions).labelsHidden()
-                                .accessibilityIdentifier("assistant-next-suggestions")
-                                .disabled(nextSuggestionsModel.saving)
-                        }
-                    }
-                }
-                #endif
                 if let dashboards {
                     BUIListSection(footer: DashboardsUI.switchFooter) {
                         BUIListRow(DashboardsUI.switchTitle) { IconTile(Theme.Icon.pluginChart, tint: Theme.accent) } trailing: {
@@ -524,6 +477,7 @@ struct AssistantProfileView: View {
         }
         .themedGroupedPage()
     }
+
 
     private var header: some View {
         VStack(spacing: Theme.Space.m) {
@@ -641,22 +595,6 @@ struct AssistantProfileView: View {
             model.assistantConfig?.ownerReplyApprovalPhrases != nil
     }
 
-    /// JSON-object probe payload; the UI-test reader cannot encode a top-level Bool back to JSON.
-    private struct NextSuggestionsProbe: Equatable, Encodable {
-        var loaded: Bool
-    }
-
-    /// The current hub and assistant together: either one can move a still-open profile to another settings scope.
-    private struct NextSuggestionsScope: Equatable {
-        var hub: String?
-        var assistant: Int
-    }
-
-    /// Hub-made next-message suggestions (#4696); nil (no switch) from a hub without the setting.
-    private var nextSuggestions: Binding<Bool>? {
-        guard let on = nextSuggestionsModel.value else { return nil }
-        return Binding(get: { nextSuggestionsModel.value ?? on }, set: { v in Task { await nextSuggestionsModel.set(v) } })
-    }
     /// Let Persona make dashboards (#15017); nil (no switch) without the hub's `assistant_pages`, with another assistant
     /// shown (only the default one has Dashboards), or before the settings are read. An absent value is off.
     private var dashboards: Binding<Bool>? {
@@ -664,8 +602,6 @@ struct AssistantProfileView: View {
         let on = config.dashboards ?? false
         return Binding(get: { on }, set: { v in Task { await model.setDashboards(v) } })
     }
-    private static let nextSuggestionsTitle = String(localized: "Suggest the Next Message")
-    private static let nextSuggestionsFooter = String(localized: "After a reply in a chat you have open, a small model suggests what you might send next, above the empty message box. Claude Code in a terminal keeps its own suggestions. Uses one extra model call per reply; the model is set under Model configuration › Next-message suggestions.")
 
     // Where Persona asks before acting on your behalf: on the phone, where its push goes too (#4068).
     private static let reachApprovalLine = String(localized: "Ask you and notify you on your phone")
@@ -705,14 +641,11 @@ struct AssistantProfileView: View {
     /// Reloaded each time the page shows (coming back from a sub-page included).
     private func load() async {
         guard let api = model.api else { return }
-        #if os(iOS)
-        async let suggestionsRead = nextSuggestionsModel.load()
-        #endif
-        async let r = try? api.scheduledTasks()
-        async let h = try? api.scheduleRuns()
+        async let r = try? await api.scheduledTasks()
+        async let h = try? await api.scheduleRuns()
         async let m = try? api.assistantMemory()
         async let p = try? api.savedPlaces()
-        async let s = try? api.standingAuthorizations()
+        async let s = try? await api.standingAuthorizations()
         // The switch shows once the hub says it has the setting (#1731): a hub updated since the app read it, too.
         let held = model.assistantConfig
         if held?.mainTasksQuiet == nil || held?.mainBackgroundFolded == nil || held?.foldRoutineRelayReplies == nil || held?.mainSupervisesOwnTasks == nil || held?.recentTaskChats == nil ||
@@ -725,9 +658,6 @@ struct AssistantProfileView: View {
         if let files = await m { memoryCount = files.filter { $0.name != AssistantMemoryEntry.index }.count }
         placeCount = (await p)?.count
         standingCount = (await s)?.authorizations.count
-        #if os(iOS)
-        await suggestionsRead
-        #endif
     }
 
     /// Standing Authorizations' row detail: how many there are, nothing when none.
@@ -759,6 +689,8 @@ struct AssistantProfileView: View {
         }
     }
 }
+
+#endif
 
 /// One thing Persona will do on its own: a task's next run.
 struct AssistantUpcoming: Identifiable, Hashable {

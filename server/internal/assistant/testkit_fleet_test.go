@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -1104,7 +1105,7 @@ func (m *memA2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, err
 	}
 	if r.State == a2aSubmitted {
 		for _, old := range m.rows {
-			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !a2aTerminal(old.State) {
+			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !relaypriority.A2ATerminal(old.State) {
 				r.State = a2aQueued
 				break
 			}
@@ -1185,7 +1186,7 @@ func (m *memA2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error
 	defer m.mu.Unlock()
 	var out []db.A2ARow
 	for _, r := range m.rows {
-		if !a2aTerminal(r.State) && r.State != a2aQueued {
+		if !relaypriority.A2ATerminal(r.State) && r.State != a2aQueued {
 			out = append(out, r)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -1210,7 +1211,7 @@ func (m *memA2AStore) A2ADispatches(_ context.Context, owner, machine, session s
 		if r.Owner != owner && !isTarget {
 			continue
 		}
-		if isTarget || !r.Created.Before(since) || !a2aTerminal(r.State) {
+		if isTarget || !r.Created.Before(since) || !relaypriority.A2ATerminal(r.State) {
 			out = append(out, r)
 		}
 	}
@@ -1809,18 +1810,19 @@ func switchTool(ft *fleetTest, args map[string]any) (string, error) {
 	return ft.s.runTool(context.Background(), "server", "conv1", "agent_switch", raw)
 }
 
+// cardAwaited: card id's waiter is done announcing it (its route, the relay and lists that publishes) and waits on it.
+func cardAwaited(s *Service, id string) bool {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id] // await makes resolved once the announcement is done (awaitOnce)
+	return p != nil && p.resolved != nil
+}
+
 func waitAgentTabNaming(t *testing.T, s *Service) {
 	t.Helper()
 	done := make(chan struct{})
-	go func() {
-		s.agentNames.runs.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background tab naming did not finish")
-	}
+	go func() { s.agentNames.runs.Wait(); close(done) }()
+	recvWithin(t, done, 5*time.Second, "background tab naming did not finish")
 }
 
 // agentTasksOn turns assistant.agent_tasks on.
@@ -2274,8 +2276,8 @@ func sessionReviewOneCard(t *testing.T, s *Service) proto.Interaction {
 	return cards[0]
 }
 
-// finish delivers the reviewer turn end through the same manager entry point as
-// a node turn end, then waits for this result (not an older pending result).
+// finish delivers the reviewer turn end through the same manager entry point as a node turn end, then waits for this
+// result (not an older pending result) and for that turn end to finish: it stops the reviewer after the card is up.
 func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed string) proto.Interaction {
 	t.Helper()
 	fx.node.answer(fx.ft.f, reviewer, raw)
@@ -2283,7 +2285,9 @@ func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed st
 	waitFor(t, "the finished session-review card", func() bool {
 		for _, ix := range sessionReviewCards(fx.ft.s) {
 			if strings.Contains(ix.ReviewReport, displayed) {
-				return true
+				fx.ft.s.sessionReviews.mu.Lock()
+				defer fx.ft.s.sessionReviews.mu.Unlock()
+				return len(fx.ft.s.sessionReviews.taking) == 0 // sessionReviewTurnEnded took this run before its card
 			}
 		}
 		return false
@@ -2315,11 +2319,7 @@ func waitFleetOrder(t *testing.T, s *Service) {
 	t.Helper()
 	done := make(chan struct{})
 	s.inOrder(func() { close(done) })
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("fleet event queue did not drain")
-	}
+	recvWithin(t, done, 5*time.Second, "fleet event queue did not drain")
 }
 
 func autoContinueTextForTest(text string) string {
@@ -4729,7 +4729,7 @@ func releaseDigest(s *Service) {
 
 // ledgerDown is a database whose supervision ledger cannot be written while down is set.
 type ledgerDown struct {
-	*db.DB
+	DB   *db.DB
 	down atomic.Bool
 }
 

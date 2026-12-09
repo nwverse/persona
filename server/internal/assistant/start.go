@@ -95,7 +95,8 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentPrompt(ctx),
-		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
+		CollaborationRoles: settings.collaborationRolesOn(),
+		PromptRuntimeSlim:  autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
 	for _, tool := range s.phoneTools(ctx) {
 		if strings.HasPrefix(tool.Name, "phone_") && !strings.HasPrefix(tool.Name, "phone_write_queue_") &&
 			!strings.HasPrefix(tool.Name, "phone_calendar_") {
@@ -210,10 +211,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		workGuide := settings.workGuideOn()
 		variants := renderAssistantInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
-		if d.PromptRuntimeSlim {
-			d.NonClaude = true
-			nonClaude = renderAssistantInstructionVariants(d, workGuide)
-		}
+		d.NonClaude = true
+		nonClaude = renderAssistantInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
 	}
@@ -238,7 +237,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	var workGuideFeatures nodeproto.WorkGuideFeatures
 	if onDemand != "" {
-		workGuideFeatures.TasksKernel = settings.tasksKernelOn()
+		workGuideFeatures.TasksKernel = true
 		// Consult the loaded tool catalog so built-out or switched-off modules contribute no guidance.
 		_, workGuideFeatures.PersonalTodos = s.modules.MCPTool("personal_todo_list")
 		_, workGuideFeatures.TaskWorkspace = s.modules.MCPTool("workspace_task_trace")
@@ -257,7 +256,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	node, _ := s.device(ctx, machine)
 	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
-		viewsGuide: viewsGuide != "", settingsV2: settings.settingsV2On(), deny: string(denyKey),
+		viewsGuide: viewsGuide != "", deny: string(denyKey),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
@@ -270,9 +269,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		}
 	}
 	params := map[string]any{"dir": dir, "claude_md": md,
-		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny}
-	if given.settingsV2 {
-		params["settings_v2"] = true
+		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny,
+		"settings_v2": true, // Older nodes need this flag to install the settings skill.
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
@@ -343,7 +341,7 @@ type preparedState struct {
 	md, skills, deny, nodeVersion string
 	workGuide                     bool
 	workGuideFeatures             nodeproto.WorkGuideFeatures
-	viewsGuide, settingsV2        bool
+	viewsGuide                    bool
 	trackKind                     string
 	categories                    string
 	categoriesKnown               bool

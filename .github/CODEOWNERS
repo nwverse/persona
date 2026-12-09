@@ -11,6 +11,8 @@
 /android/core/moduleapi/ @chyroc @szupzj18
 /android/core/rustcore/ @chyroc @szupzj18
 /android/core/rustcore-android/ @chyroc @szupzj18
+/android/core/terminal-vt/ @chyroc @szupzj18
+/android/core/terminal-vt-android/ @chyroc @szupzj18
 /apple/modules-core-only.yml @chyroc @szupzj18
 /apple/modules.yml @chyroc @szupzj18
 /apple/Packages/PersonaAgentSwitch/ @chyroc @szupzj18
@@ -18,6 +20,7 @@
 /apple/Packages/PersonaKit/ @chyroc @szupzj18
 /apple/Packages/PersonaModuleAPI/ @chyroc @szupzj18
 /apple/Packages/PersonaNavigationSchedules/ @chyroc @szupzj18
+/apple/Packages/PersonaTerminalVT/ @chyroc @szupzj18
 /apple/Packages/PersonaWire/ @chyroc @szupzj18
 /apple/Packages/TasksKernel/Sources/TasksKernel/ @chyroc @szupzj18
 /apple/Persona/App/Modules.swift @chyroc @szupzj18

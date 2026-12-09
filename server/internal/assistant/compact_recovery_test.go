@@ -25,7 +25,7 @@ func TestCompactRecoveryAssemblyAndByteBudget(t *testing.T) {
 	data := compactRecoveryData{
 		State:     []prompts.RecoveryEntry{entry("todo/task1", "Implement the feature; session=box/worker1")},
 		Rules:     []prompts.RecoveryEntry{entry("direction/lead/notes", "Use the existing configuration interface.")},
-		Decisions: []prompts.RecoveryEntry{entry("todo/task1/decision/d1 message=m1", "Keep this exact: 先做好平台功能 & <tools>.")},
+		Decisions: []prompts.RecoveryEntry{entry("todo/task1/decision/d1 message=m1", "Keep this exact: 示例决定先完成任务A & <tools>.")},
 		Pins:      []prompts.RecoveryEntry{entry("session/box/main/item/u1", "Do it directly.")},
 	}
 	for _, budget := range []int{0, 100, 3072, 6144} {
@@ -34,7 +34,10 @@ func TestCompactRecoveryAssemblyAndByteBudget(t *testing.T) {
 			t.Fatalf("budget %d: %d bytes, valid=%v", budget, len(got), utf8.ValidString(got))
 		}
 		if budget >= 3072 {
-			for _, want := range []string{"压缩恢复块", "checkpoint-1", "todo/task1", "box/worker1", "direction/lead/notes", data.Decisions[0].Text, "message=m1", data.Pins[0].Text} {
+			if !strings.HasPrefix(got, `<persona-context kind="compaction-recovery" title="压缩恢复块" checkpoint="checkpoint-1">`+"\n") {
+				t.Fatalf("budget %d: unexpected recovery header %q", budget, strings.SplitN(got, "\n", 2)[0])
+			}
+			for _, want := range []string{"todo/task1", "box/worker1", "direction/lead/notes", data.Decisions[0].Text, "message=m1", data.Pins[0].Text} {
 				if !strings.Contains(html.UnescapeString(got), want) {
 					t.Errorf("budget %d lost %q", budget, want)
 				}
@@ -151,7 +154,7 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 				session string
 				budget  int
 			}{{"main", 6144}, {"worker", 3072}} {
-				p := ContextParams{SessionID: scope.session, MachineID: "server", RecoveryID: "notes-checkpoint", RecoveryOnly: true}
+				p := ContextParams{SessionID: scope.session, MachineID: "server", RecoveryID: "cp-1", RecoveryOnly: true}
 				got := s.Context(ctx, p).Recovery
 				if budget := s.compactRecoveryBudget(ctx, p); budget != scope.budget || len(got) > budget || !utf8.ValidString(got) {
 					t.Errorf("%s recovery budget=%d, length=%d, valid UTF-8=%t", scope.session, budget, len(got), utf8.ValidString(got))
@@ -197,7 +200,7 @@ func TestCompactRecoverySourceScopeAndVerbatimDecisions(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	now := time.Now().UTC()
 	for _, r := range []db.TodoDecisionRow{
-		{ID: "user-decision", TodoID: todo.ID, Choice: "Keep the original words: 先做好平台功能。", Source: db.DecisionThread, SourceMessage: "message-original", CreatedAt: now},
+		{ID: "user-decision", TodoID: todo.ID, Choice: "Keep the original words: 示例决定先完成任务A。", Source: db.DecisionThread, SourceMessage: "message-original", CreatedAt: now},
 		{ID: "agent-decision", TodoID: todo.ID, Choice: "AGENT_ONLY", Source: db.DecisionAgent, CreatedAt: now},
 		{ID: "old-decision", TodoID: todo.ID, Choice: "OLD_ONLY", Source: db.DecisionManual, CreatedAt: now.AddDate(0, 0, -8)},
 	} {
@@ -232,7 +235,7 @@ func TestCompactRecoverySourceScopeAndVerbatimDecisions(t *testing.T) {
 		t.Fatalf("context routing: %v", err)
 	}
 	got := out.(ContextResult)
-	for _, want := range []string{"break-1", "STATE_FROM_PROJECT", "先做好平台功能。", "message-original", "RECENT_ORIGINAL"} {
+	for _, want := range []string{"break-1", "STATE_FROM_PROJECT", "示例决定先完成任务A。", "message-original", "RECENT_ORIGINAL"} {
 		if !strings.Contains(got.Recovery, want) {
 			t.Errorf("recovery lacks %q: %s", want, got.Recovery)
 		}

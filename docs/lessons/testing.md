@@ -318,6 +318,12 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
   (Operation not permitted). UI tests tap Allow in springboard after launch (`ShellAvatarTests.launch`); run such a test once before manual screenshots.
 - System permission dialogs left by a previous launch survive app uninstall/reinstall; restart with `simctl shutdown` (manual `simctl launch` without `-pairURL` triggers notification permission).
 - `xcrun simctl launch` only foregrounds an already-running app; new launch arguments do not apply. Use `--terminate-running-process` before screenshots.
+- `-openAssistantSharing YES` opens the share sheet one second after the conversation key is known, which on a warm
+  launch is before the assistant's manager is: the sheet then says the conversation "has to be readable now"
+  (`authority_unavailable`) instead of showing the form (2026-12-09, #27435). Launch through the runtime CLI, wait for
+  `personactl.py online`, then `personactl.py tap --id assistant-top-share`. The app also switches its icon when
+  `-ui.scheme` changes between launches, and the system's "You have changed the icon" alert covers the first screenshot
+  in the new appearance: launch once in that appearance and dismiss the alert before the shots.
 - `MOCK_EXTENSIONS=1` keeps plugin settings, secrets, and switches in process memory (2026-11-04, #1711). After light-mode `ExtensionSettingsTests`, "Example Notes" is configured;
   an immediate dark run fails at the start of `testSetUpAnExtension` because "Needs setup" is absent, looking like broken code. Restart the mock by port between modes/reruns (like `MOCK_WECHAT`).
 - Resetting a mock does not reset the app's outbox or drafts (2026-11-12, #4475). `/mock/reset` is a **GET**; a POST can return a generic success without restoring the fixture.
@@ -530,6 +536,15 @@ limit also cut off that log (#8962, fixed by #8968).
   both sides finished the same tests: compare the names of every `--- PASS/FAIL/SKIP` on each side, look for any
   `panic:`, and count a test the PR renamed by its old and new names. A test that fails only with the patch and is
   already known to be flaky counts as unrelated only when its failure rate, run alone many times on each side, matches.
+
+## A capability test over a shared fake breaks when the fake gains the method (2026-12-09, #27100)
+
+Code that offers a feature only on a store with an optional method (`b.h.Store().(revisionedSettings)`) is tested
+with a store that lacks it. `TestSavedAgentSearchStoreFailuresKeepData` used the root `memStore` as that store; #27013
+gave `platformtest.MemStore`, which `memStore` embeds, a `CompareSetting` for its own tests, and the saved-search book
+then (correctly) served the "store without revision support". Hide a method from a type assertion by wrapping the
+value in a struct that embeds only the interface (`struct{ Store }{&memStore{}}`), not by relying on what a shared
+fake happens to lack.
 
 ## A test type that embeds the database or the Service costs every compile of its package (2026-12-06, #24085)
 
@@ -1132,6 +1147,14 @@ Pin the visual style, not an alternate navigation tree. A shared launch helper t
 - Out of the tree means not built. A view that must stay built drops its accessibility label and identifier while
   hidden (`DictationBar`'s `named`): still listed, but no lookup by label or identifier finds it. `DictationBarTests`
   checks that none of the bar's names is in the tree while it is off.
+
+## The bar's last button is not ⋯ in the Sidebar layout (2026-12-09, #27116)
+
+Built with the iOS 27 SDK, the To-dos page's ⋯ sits in the navigation bar's system overflow, `OverflowBarButtonItem`, and
+the page's own identifier (`todos.view`) is not in the tree. `TodosV1ListTests` then tapped "the bar's last hittable
+button". In the Sidebar layout XCUITest lists the bar's buttons as the title, the overflow and then the drawer's button,
+so the test opened the drawer and counted its 12 rows as the view menu's four sorts. Look the overflow up by
+`OverflowBarButtonItem`, and if it is missing take the trailing button by its frame (`maxX`), never by its index.
 
 ## XCUITest cannot tap while a list glides (2026-11-10, #3027)
 

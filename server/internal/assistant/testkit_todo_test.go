@@ -1616,6 +1616,7 @@ func planArgsWithStep(t *testing.T, step string) json.RawMessage {
 	return raw
 }
 
+// setTodosV2Enabled writes the stored Labs preference used by rollback binaries.
 func setTodosV2Enabled(t *testing.T, s *Service, on bool) {
 	t.Helper()
 	setSettings(t, s, func(v *Settings) {
@@ -1811,7 +1812,7 @@ func rowAsks(t *testing.T, s *Service, id string) []string {
 // slowAutoLink is the database with its automatic links held until release, so a test can act while one is on its
 // way to the store.
 type slowAutoLink struct {
-	*db.DB
+	DB       *db.DB
 	started  chan struct{}
 	release  chan struct{}
 	finished chan bool // whether the held link was inserted
@@ -1974,7 +1975,7 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
 }
 
 type todoReadScopeStore struct {
-	*repositorystore.Store
+	Store    *repositorystore.Store
 	mu       sync.Mutex
 	full     int
 	displays [][]string
@@ -3233,6 +3234,18 @@ func (e *todoEnv) must(method, path, body string) *httptest.ResponseRecorder {
 	return w
 }
 
+// linkUnlisted links run mid/sid, which its computer does not list, to to-do id as PUT …/agents/{mid}/{sid} does,
+// without the route's check: the route refuses such a run on a computer that is on (#27110), but a to-do still holds
+// one linked while its computer was off, or one its computer stopped listing after the link.
+func (e *todoEnv) linkUnlisted(id, mid, sid string) {
+	e.t.Helper()
+	ctx := context.Background()
+	if err := e.s.linkTodoAgent(ctx, id, mid, sid, "", "", ""); err != nil {
+		e.t.Fatalf("link %s/%s to %s: %v", mid, sid, id, err)
+	}
+	e.s.superviseLinkedTodo(ctx, id)
+}
+
 // create makes a todo by hand.
 func (e *todoEnv) create(title string) Todo {
 	e.t.Helper()
@@ -3513,18 +3526,6 @@ func (m *memBlockerStore) IncrementTodoBlockerAttempts(_ context.Context, id str
 	m.blockers[id] = r
 	cp := r
 	return &cp, nil
-}
-
-func setBlockersTodosV2Flag(t *testing.T, s *Service, want, expected bool) {
-	t.Helper()
-	body, err := json.Marshal(map[string]any{"todos_v2": want, "expected_todos_v2": expected})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full", string(body))
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT todos_v2=%v: code=%d body=%s", want, w.Code, w.Body.String())
-	}
 }
 
 func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) Todo {

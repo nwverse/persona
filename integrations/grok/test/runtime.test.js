@@ -1298,3 +1298,108 @@ test('session items from a rediscovered transcript carry the persisted event tim
   assert.equal(page.items[0].text, 'Old persisted question')
   assert.equal(page.items[0].ts, eventAt)
 })
+
+test('queued turn reloads the session on a restarted ACP process before applying settings or prompting', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  const origReady = f.acp.ready.bind(f.acp)
+  const origCall = f.acp.call.bind(f.acp)
+  let crashed = false
+  const callGenerations = []
+  f.acp.ready = async () => {
+    if (crashed) {
+      crashed = false
+      f.acp.generation++
+    }
+    return origReady()
+  }
+  f.acp.call = async (method, params, timeout) => {
+    await f.acp.ready()
+    callGenerations.push({ method, generation: f.acp.generation, params })
+    return origCall(method, params, timeout)
+  }
+
+  await f.send('First turn', { client_msg_id: 'turn-1' })
+  await until('first prompt starts', () => f.acp.prompts.length === 1)
+  const queued = await f.send('Second turn', { client_msg_id: 'turn-2', effort: 'low' })
+  assert.equal(queued.queued, true)
+
+  // Write Turn 1's transcript so readTranscript() runs during Turn 2's reload without clobbering Turn 2's user echo.
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  await mkdir(dir, { recursive: true })
+  await writeFile(
+    join(dir, 'updates.jsonl'),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First turn' } } } }) + '\n',
+  )
+
+  // Simulate the ACP child exiting mid-turn (GrokAcp.lost rejects pending RPCs and emits 'gone').
+  crashed = true
+  const exitErr = new Error('Grok exited (SIGTERM)')
+  f.acp.prompts[0].reject(exitErr)
+  f.acp.emit('gone', exitErr)
+
+  await until('second prompt starts on successor ACP process', () => f.acp.prompts.length === 2)
+  const gen2Calls = callGenerations.filter((c) => c.generation === 2)
+  assert.equal(gen2Calls[0]?.method, 'session/load', 'successor ACP process must receive session/load before config/prompt')
+  assert.equal(gen2Calls[0]?.params?.sessionId, RAW)
+  assert.equal(gen2Calls[0]?.params?.mcpServers?.length, 1)
+  assert.ok(gen2Calls[0]?.params?._meta?.['x.ai/hooks'])
+  assert.deepEqual(
+    gen2Calls.map((c) => c.method),
+    ['session/load', 'session/set_config_option', 'session/prompt'],
+  )
+  assert.ok(
+    f.runtime.sessions.get(ID).items.some((i) => i.role === 'user' && i.text === 'Second turn'),
+    'queued turn user message must remain visible after reload',
+  )
+  await f.done('Recovered reply')
+  await f.runtime.sessions.get(ID).tail
+  assert.equal(f.runtime.sessions.get(ID).lastText, 'Recovered reply')
+})
+
+test('ACP gone clears loaded generation so terminal ownership is detected before the next restart', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  f.acp.emit('gone', new Error('Grok exited (SIGTERM)'))
+  await holdInTerminal(f, RAW)
+  await assert.rejects(f.send('While held in terminal'), (err) => err.code === 'terminal_open')
+})
+
+test('listHistory preserves fresher live updated_at over stale disk active_at and fresher disk summary over stale memory', async (t) => {
+  const f = await fixture(t)
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString()
+  const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+  const idA = `grok-chat-${HISTORY_UUIDS.assistantA}`
+  const idB = `grok-chat-${HISTORY_UUIDS.assistantB}`
+
+  await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantA, cwd: f.cwd, updatedAt: tenDaysAgo, title: 'Resumed live chat' })
+  await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantB, cwd: f.cwd, updatedAt: tenDaysAgo, title: 'Disk-advanced chat' })
+  await f.runtime.driver.listSessions()
+
+  // Continue assistantA live without rewriting its older summary.json on disk.
+  await f.runtime.driver.send({ session_id: idA, text: 'Resume this older thread', client_msg_id: 'hist-live-1' })
+  await until('resumed prompt started', () => f.acp.prompts.length === 1)
+  f.acp.prompts[0].resolve({ stopReason: 'end_turn' })
+  await f.runtime.sessions.get(idA).tail
+
+  // Advance assistantB on disk more recently than the in-memory copy without re-scanning.
+  await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantB, cwd: f.cwd, updatedAt: fiveMinAgo, title: 'Disk-advanced chat' })
+
+  const recent = await f.runtime.driver.listHistory({
+    since: new Date(Date.now() - 3600 * 1000).toISOString(),
+    until: new Date(Date.now() + 3600 * 1000).toISOString(),
+    limit: 200,
+  })
+  assert.deepEqual(
+    recent.rows.map((r) => r.session_id),
+    [idA, idB],
+    'live-updated session must stay in recent history window ahead of older disk-updated session',
+  )
+  const rowA = recent.rows[0]
+  assert.equal(rowA.active_at, rowA.updated_at)
+  assert.ok(Date.parse(rowA.active_at) > Date.parse(fiveMinAgo), 'fresher live timestamp must not be shadowed by stale disk active_at')
+
+  const rowB = recent.rows[1]
+  assert.equal(rowB.active_at, fiveMinAgo)
+  assert.equal(rowB.updated_at, fiveMinAgo, 'fresher disk summary timestamp must also advance merged updated_at')
+})

@@ -70,6 +70,22 @@ checks, and projection parity on its own schedule. Domain endpoints serve both m
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
 | Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
 
+### Settings v2 graduation
+
+A GA Manager returns `settings_v2: true` in every assistant profile and successful `PUT` or `PATCH` receipt from
+`/api/v1/assistant`, including `labs_seen` receipts. Older Web, iOS, and HarmonyOS clients can use the same field
+to choose the Settings layout. Current Web, iOS, Android, and HarmonyOS clients open their Settings home without
+waiting for the profile. iOS still decodes the optional field for mixed-version responses.
+[#27231](https://github.com/nwverse/persona/issues/27231)
+
+| Operation | Mixed-version behavior |
+| --- | --- |
+| Write `settings_v2: true`, `null`, or omit the field | Explicit `true` still requires the owning Manager and a full role. The Manager ignores the compatibility value and applies any other settings in the patch. A patch with no other settings returns the profile without a save or settings refresh. |
+| Write `settings_v2: false` | The Manager checks type, target, and role as before. An authorized patch with explicit `false` is rejected in full with HTTP 409 and `code: "settings_v2_graduated"` in the standard API error body. |
+| Send `"settings_v2"` in `labs_seen` | Older clients can send it alongside other Labs IDs. The Manager accepts it as an ordinary receipt ID. |
+| Roll back the Manager binary | The old binary reads its original saved Labs preference. A GA Manager keeps the stored false, unset, and true states for rollback. |
+| Prepare a Node | The GA Manager sends `settings_v2: true` explicitly in `assistant.prepare` so older Nodes select the Settings skill. Nodes still accept the field being omitted by a pre-GA Manager. |
+
 ### Single-session existence probes
 
 `session_exists_v1` is additive and does not raise the node protocol floor. A node announcing it answers
@@ -685,6 +701,18 @@ headline on notifications and expired to-dos.
 | New client, older manager or legacy question | With the fields absent, the existing question display and answer flow apply. Callers use the new fields when advertised by the current tool catalog. |
 | Older and newer nodes or runtimes, new manager | Only the manager's `ask_user` accepts previews. New nodes and the manager discard them at runtime and node ingress. |
 
+### Question option previews
+
+`questions[].options[].preview` is an optional field on question interactions (protocol.md, "Option previews"). It
+needs no feature flag: it is additive and every pair below keeps the existing answer flow, which keys answers by the
+question text and the option label.
+
+| Pair | What happens |
+| --- | --- |
+| Older client, new hub | The client ignores the field and shows the options with their labels and descriptions, as before. |
+| New client, older node or hub | The field is absent and the options show as before. A node before it drops the preview it reads from Claude Code's hook or T3 Code; a hub or manager before it drops the field when it re-encodes the card. |
+| Older hub, new manager | Notifications from the older hub may still offer one-tap answers for a question whose options carry previews. |
+
 ### UI v15 negotiation
 
 The View schema adds `visible` on sections and components, `label` and `tone` on graph edges, graph `steps`, and
@@ -1061,11 +1089,11 @@ leaves persisted roles and the supervision purpose binding in place. Existing pr
 
 原生协议兼容跟踪 #6192；本地状态与系统身份跟踪 #6152。Apple 的实现应遵循上述能力和字节约定；本清单不替它们宣称 Keychain、Intent、偏好、Shortcut、旧 controls、活动或 watch 在途数据已经验证。
 
-## Compact handoff for a to-do continuation (#26447)
+## Handoff for a to-do continuation (#26447)
 
 With the Collaboration roles trial on, new to-do handoffs may include source and target models and roles, `budget`, and omitted-range markers on the existing `source_ranges`. When off, cross-machine and cross-engine continuation use the original bounded text summary. The manager stores the new metadata in an additive column. An old record keeps its original summary and delivery receipt. Older clients ignore the metadata and can still read the saved summary.
 
-A new manager sends the complete compact handoff inline with the start and an optional `compact_handoff_id`. Older nodes use that same inline summary. A node can import it as a history item into a prepared replacement thread when the runtime supports native import. A method-not-found response keeps the inline block. An ambiguous outcome stops the start for reconciliation using its existing delivery operation, with no inline resend.
+A new manager sends the structured handoff inline with the start and an optional `compact_handoff_id`. Older nodes use that same inline summary. A node can import it as a history item into a prepared replacement thread when the runtime supports native import. A method-not-found response keeps the inline block. An ambiguous outcome stops the start for reconciliation using its existing delivery operation, with no inline resend.
 
 The owner handoff POST also accepts optional `rerun: true` with a role. Its artifact uses `strategy: "rerun_original_request"` and `summary` holds the verified opening request. Reruns use the ordinary fresh start on both old and new nodes. Older managers reject the extra request field, and clients surface that response rather than resending as a continuation.
 

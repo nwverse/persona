@@ -1,4 +1,4 @@
-import { FILE_RE, PERSONA_SERVERS, canonicalTool, replaceContextBlocks } from "./compatibility";
+import { FILE_RE, PERSONA_SERVERS, canonicalTool, replaceContextBlocks, type ContextBlockSpan } from "./compatibility";
 import { unescapeContextBody } from "./context-body";
 import { splitInlineTrailer } from "./inline-mentions";
 // Items → what the chat shows (docs/apple/ios.md "Information architecture"): every user message opens a segment; the segment shows
@@ -12,11 +12,11 @@ import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, markReplyModels, type ModelChange, type ReplyModel } from "./model-change";
-import { backgroundFoldCategory, backgroundNewsNotice, foldsMainChatBackground, receiptOf, type BackgroundFoldCategory } from "./main-chat-fold";
+import { backgroundFoldCategory, backgroundNewsNotice, foldsMainChatBackground, ownerVisibleBackgroundRound, receiptOf, type BackgroundFoldCategory } from "./main-chat-fold";
 import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
 import { attachedAgentNotices, taskCalls } from "./task-association";
 import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
-import type { Botmux, Injected, Item, MessageSource, Session, TokenUsage } from "./types";
+import type { Botmux, Injected, Item, MessageSource, ModelRefusal, Session, TokenUsage } from "./types";
 
 export type Step =
   | { kind: "tool"; id: string; use: Item; result?: Item; images: Item[] }
@@ -266,14 +266,36 @@ export function isInterjectContext(attrs: { kind?: string; title?: string }): bo
   return (attrs.kind ?? "context") === "context" && attrs.title === INTERJECT_TITLE;
 }
 
+const LEGACY_COMPACTION_RECOVERY_TITLES = new Set([
+  "Compaction recovery",
+  "压缩恢复块", // i18n-ignore: canonical persisted prompt title
+  "圧縮後の復元", // i18n-ignore: canonical persisted prompt title
+]);
+
+/** Old recovery headers carry a checkpoint and omit the URL attribute that picked quotes serialize. */
+function isCompactionRecoveryContext(attrs: { kind?: string; title?: string; url?: string; checkpoint?: string }): boolean {
+  return attrs.kind === "compaction-recovery"
+    || ((attrs.kind ?? "context") === "context" && Boolean(attrs.checkpoint?.trim()) && attrs.url === undefined
+      && (attrs.title === undefined || LEGACY_COMPACTION_RECOVERY_TITLES.has(attrs.title)));
+}
+
+/** Projects context blocks after removing system recovery. Without a projection, other blocks keep their wire text. */
+export function replaceUserContextBlocks(raw: string, project?: (block: ContextBlockSpan, attrs: Record<string, string>) => string): string {
+  return replaceContextBlocks(raw, (block, whole) => {
+    const attrs = tagAttrs(block.attrs);
+    if (isCompactionRecoveryContext(attrs)) return "";
+    return project ? project(block, attrs) : whole;
+  });
+}
+
 export function parseUserText(raw: string): { text: string; inlineTrailer?: string; contexts: Context[]; files: AttachedFile[]; photos: string[]; side?: SideRequest } {
   const contexts: Context[] = [];
   let side: SideRequest | undefined;
   const files: AttachedFile[] = [];
   const photos: string[] = [];
-  let text = replaceContextBlocks(withoutViewErrors(raw), (block) => {
-    const { kind, title, url, ...rest } = tagAttrs(block.attrs);
-    if (kind === "skill-instructions" || isInterjectContext({ kind, title })) return "";
+  let text = replaceUserContextBlocks(withoutViewErrors(raw), (block, attrs) => {
+    if (attrs.kind === "skill-instructions" || isInterjectContext(attrs)) return "";
+    const { kind, title, url, ...rest } = attrs;
     const words = unescapeContextBody(block.body).trim();
     // the hub's note for the Agent: the bubble's label says what it means, never a quote the owner picked
     if (kind === SIDE_REQUEST_KIND) {
@@ -911,7 +933,7 @@ function fullFoldSource(it: Item): MessageSource | undefined {
   if (!isUserInput(it) || it.kind !== "text") return undefined;
   const injected = injectedOf(it);
   // A task notice keeps its dedicated row everywhere else; folding opens a round here so its done state can fold.
-  if (injected?.kind === "task_notice") return { kind: "notice", title: injected.title };
+  if (injected?.kind === "task_notice") return injected.state === "done" ? { kind: "notice", title: injected.title } : undefined;
   const source = turnSource(it, injected);
   return source && FOLD_SOURCES.has(source.kind) ? source : undefined;
 }
@@ -1089,6 +1111,10 @@ export interface ChatLinesOptions {
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
+  /** The live engine, used only in the latest engine stretch when showing reply model details. */
+  replyModelAgent?: string;
+  /** The live session's fallback record can corroborate the newest reply if its model matches the fallback target. */
+  activeModelFallback?: ModelRefusal;
 }
 
 const COMPACT_COMMAND_RE = /^\/compact(?:\s|$)/;
@@ -1172,7 +1198,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   // not merely until one Turn closes; orphan continuation segments and live prose still belong to that round.
   // `absorbed`: its input was queued into the run of the owner's still-unanswered message (docs/assistant/assistant.md
   // "A user message absorbed mid-turn"), so its final reply is the owner's answer too.
-  let round: { lines: ChatLine[]; ordered: Item[]; live: boolean; source?: MessageSource; absorbed?: boolean } | undefined;
+  let round: { lines: ChatLine[]; ordered: Item[]; live: boolean; source?: MessageSource; absorbed?: boolean; ownerVisible: boolean } | undefined;
   const flush = (until?: string) => {
     if (!round) return;
     const waitingOnOwner = opts.needsYou === true && round.ordered.at(-1) === source;
@@ -1182,7 +1208,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
     // An absorbed round's final reply is the owner's answer: show it instead of folding it into Background activity.
     const answersOwner = round.absorbed && !round.live && hasBackgroundReply(round.ordered, false);
     const needsAttention = attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply);
-    if (fullFold && !answersOwner && !waitingOnOwner && !needsAttention && disposition !== "user") {
+    if (fullFold && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && disposition !== "user") {
       // Undefined for anything fail-visible: such a round falls through to the older rules and stays open.
       const fold = backgroundFoldCategory({ items: round.ordered, source: round.source, results });
       if (fold) {
@@ -1194,7 +1220,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
         return;
       }
     }
-    if (answersOwner || disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
+    if (round.ownerVisible || answersOwner || disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
       if (opts.main && disposition === "user" && relay) {
         for (const line of round.lines) {
           if (line.kind === "segment" && line.seg.user?.source?.kind === "conversation") line.seg.user.promotedRelay = true;
@@ -1210,7 +1236,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   };
   const append = (lines: ChatLine[], ordered: Item[], live: boolean) => {
     if (!round) { out.push(...lines); return; }
-    for (const line of lines) if (line.kind === "segment") {
+    for (const line of lines) if (line.kind === "segment" && !round.ownerVisible) {
       line.seg.supervision = true;
       if (round.source && line.seg.user) line.seg.user.sourceInTrace = true;
     }
@@ -1232,7 +1258,8 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
         const owner = b.turn.users[0].queued && prev?.kind === "segment" && prev.seg.user && isOwnMessage(prev.seg.user) &&
           !prev.seg.answer && !prev.seg.cut ? prev.seg : undefined;
         if (owner) delete owner.emptyResponse;
-        round = { lines: [], ordered: [], live: false, source, absorbed: !!owner };
+        const ownerVisible = ownerVisibleBackgroundRound({ items: b.turn.users, source });
+        round = { lines: [], ordered: [], live: false, source, absorbed: !!owner, ownerVisible };
       }
     }
     if (b.kind === "row") {
@@ -1254,7 +1281,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   if (opts.live && !liveId) append([{ kind: "segment", id: "live", seg: { id: "live", steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] }, live: true }], [], true);
   flush();
   lineUsage(out, items);
-  const lines = markReplyModels(markModelChanges(foldRecaps(foldAPIErrors(out)), opts.collaborationRoles), opts.asked);
+  const lines = markReplyModels(markModelChanges(foldRecaps(foldAPIErrors(out)), opts.collaborationRoles), opts);
   if (background) hideScheduledPrompts(lines);
   let previous: string | undefined;
   for (const line of lines) {

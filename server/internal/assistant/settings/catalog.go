@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -12,6 +13,7 @@ import (
 )
 
 const (
+	AutoFreshSegmentKey     = "assistant.auto_fresh_segment"
 	DiscoveredOptInKey      = "execution.discovered_opt_in"
 	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
 	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
@@ -29,6 +31,11 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"assistant.wait_until": {
+			Title: "Let Agents wait for external results",
+			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
+			Value: "true or false (default false)",
+		},
 		"assistant.agent_communication": {
 			Title: "Agent communication",
 			About: "allow owner-confirmed, exact-session communication grants; disabled by default; no purchase, delete or approval actions",
@@ -82,6 +89,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to tasks opened from now on",
 			Value: "true or false",
 		},
+		"assistant.promise_check": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_promise_check"),
+			About: "on (the default): after a main or direction-lead reply with a narrow explicit follow-up promise and no recorded to-do, task dispatch, follow-up schedule or question card in the same turn, queue one advisory to record the work or explicitly decline it; never blocks or rewrites the reply",
+			Value: "true or false",
+		},
 		"assistant.approval_mirror_main": {
 			Title: "Show approvals in the main chat",
 			About: "on (the default): a non-private approval for a change in another Assistant conversation also appears in the main conversation; " +
@@ -115,6 +127,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached. " +
 				"Antigravity assistant chats (the main chat and leader chats among them) follow it and the two settings below too",
 			Value: "true or false",
+		},
+		AutoFreshSegmentKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_auto_fresh_segment"),
+			About: "Off by default. Start a new section within an idle long-running chat, keeping its earlier messages and carrying a summary forward. Only named fields change; the file still supplies the other policy settings.",
+			Value: fmt.Sprintf("partial object {enabled?, idle_minutes? (%d–%d, default %d), min_compactions? (0–%d, default %d)}",
+				segmentrotate.MinIdleMinutes, segmentrotate.MaxIdleMinutes, segmentrotate.DefaultIdleMinutes, segmentrotate.MaxMinCompactions, segmentrotate.DefaultMinCompactions),
 		},
 		"assistant.idle_auto_compact_minutes": {
 			Title: "Idle time before compaction",
@@ -228,6 +246,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"spending, or P0 approval bypass",
 			Value: "true or false",
 		},
+		"assistant.prioritize_owner_requests": {
+			Title: "Prioritize direct owner requests",
+			About: "off by default (false). When enabled, hub-verified owner-requested to-dos (created via authenticated " +
+				"owner APIs, verified owner conversation turns, or owner-utterance triage) without an explicit owner " +
+				"priority override automatically rank ahead of non-owner-requested items in supervisor ready-backlog hints, " +
+				"idle-direction autopull selection, competing admission/placement/workspace retry queues, and priority-ordered " +
+				"to-do views, while still honoring dependency prerequisites, due-date constraints, and admission limits",
+			Value: "true or false",
+		},
 		"assistant.task_workspace_preference": {
 			Title: "Task workspace preference",
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
@@ -280,6 +307,20 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.fold_routine_relay_replies": {
 			Title: "Fold routine relay replies",
 			About: "off by default. When background rounds are folded in the main chat, keep routine replies from other conversations in their expandable round and skip their ordinary finished notification. Explicit owner notifications and errors retain their normal behavior.",
+			Value: "true or false",
+		},
+		"assistant.main_background_holds_turn": {
+			Title: "Background rounds wait for my next message",
+			About: "off (the default): every message the hub puts into the main conversation starts a round there. on: a " +
+				"background message into the main conversation waits beside it, above the composer, and goes in with the " +
+				"owner's own next message there instead of starting a round: an unmanaged supervision digest with no " +
+				"decision in it, a quiet task's finished notice, another conversation's ordinary message, a spawned conversation's " +
+				"silent end or task end, and a delivery PR's news. What waits on the owner's decision (needs_you, a task " +
+				"that needs, was interrupted or failed, a failed spawned conversation, an escalated or failed start, a " +
+				"stuck task), is an urgent conversation relay, carries their own words, answers them, is any card relay, or is tracked for delivery " +
+				"(an outbox-owned to-do delivery or a deferred task-result report) still goes in at once. What waits " +
+				"shows above the composer and keeps the most recent 20, expiring after 7 days like any kept message. " +
+				"Delivery only: how a round runs, its context and compaction are unchanged. Applies at once",
 			Value: "true or false",
 		},
 		"assistant.main_compact_window": {
@@ -623,6 +664,21 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"summary is carried over either way, and nothing is deleted. Applies from the next new main conversation",
 			Value: "true or false",
 		},
+		"assistant.urgent_relay": {
+			Title: "Urgent inter-conversation messages",
+			About: "off (the default): conversation_send messages keep standard FIFO queueing and the 2-minute post-user quiet wait. " +
+				"on: urgent and p0 conversation_send messages jump ahead of normal queued relays and skip the 2-minute quiet window; " +
+				"authorized interrupt: true requests (from main or carrying verified owner words) reuse native Interject preemption on " +
+				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
+			Value: "true or false",
+		},
+		"assistant.relay_queue_alert_minutes": {
+			Title: "Queue-wait timeout reminder for conversation messages",
+			About: "0 (the default): queued wake-intended conversation_send messages wait silently until delivered. " +
+				"A number of minutes (1-1440): sends a single observable reminder back to the sender once a queued message waits " +
+				"at least that long without delivery, naming the target conversation's current wait reason and elapsed wait",
+			Value: "a whole number from 0 to 1440 minutes",
+		},
 		"assistant.chat_reply_relay": {
 			Title: "Tell chats where it wrote as me about new replies",
 			About: "off (the default): nothing is passed on. on: after a conversation wrote into a Lark chat as the user, other " +
@@ -848,6 +904,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
+	"assistant.promise_check":                       "title_promise_check",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
 	"assistant.idle_auto_compact_minutes":           "title_idle_auto_compact_minutes",
@@ -865,6 +922,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.max_rework_rounds":                   "title_max_rework_rounds",
 	"assistant.autopull_idle_directions":            "title_autopull_idle_directions",
 	"assistant.autopull_replenish_idle_directions":  "title_autopull_replenish_idle_directions",
+	"assistant.prioritize_owner_requests":           "title_prioritize_owner_requests",
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
 	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
@@ -889,6 +947,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.interject_background":                "title_interject_background",
 	"assistant.claude_interactive":                  "title_claude_interactive",
 	"assistant.agent_tasks":                         "title_agent_tasks",
+	"assistant.wait_until":                          "title_wait_until",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
@@ -910,6 +969,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.stale_todo_owner_after_minutes":      "title_stale_todo_owner_after_minutes",
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
 	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
+	"assistant.urgent_relay":                        "title_urgent_relay",
+	"assistant.relay_queue_alert_minutes":           "title_relay_queue_alert_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
 	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
@@ -926,6 +987,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.kb_topics":                           "title_kb_topics",
 	"assistant.main_background_folded":              "title_main_background_folded",
 	"assistant.fold_routine_relay_replies":          "title_fold_routine_relay_replies",
+	"assistant.main_background_holds_turn":          "title_main_background_holds_turn",
 	"assistant.main_compact_window":                 "title_main_compact_window",
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",

@@ -5986,7 +5986,10 @@ type ConnectorThreadMessage struct {
 	Media   []ConnectorThreadMedia `json:"media,omitempty"`
 	ReplyTo *ConnectorThreadQuote  `json:"reply_to,omitempty"`
 	Edited  bool                   `json:"edited,omitempty"`
-	URL     string                 `json:"url,omitempty"`
+	// The source took this message back. Text and media are usually empty; show it as recalled and do not treat it as a
+	// new reply.
+	Recalled bool   `json:"recalled,omitempty"`
+	URL      string `json:"url,omitempty"`
 	// Empty for a message; review, code (a comment on a line), check (CI).
 	Kind string `json:"kind,omitempty"`
 	// approved, changes_requested, commented or dismissed.
@@ -6086,6 +6089,9 @@ type ConnectorInboxThing struct {
 	Sender       string                 `json:"sender,omitempty"`
 	PreviewMedia []ConnectorThreadMedia `json:"preview_media,omitempty"`
 	Preview      string                 `json:"preview,omitempty"`
+	// The newest message's full text, at most 4000 characters, for matching watch-rule keywords; preview stays the short
+	// display line. Without it the hub matches against preview.
+	LastText string `json:"last_text,omitempty"`
 	// The thread as text, for triage, drafting and the AI twin.
 	Context string    `json:"context,omitempty"`
 	At      time.Time `json:"at,omitzero"`

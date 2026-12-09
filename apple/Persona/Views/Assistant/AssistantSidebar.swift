@@ -166,8 +166,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
     var backdrop: Color = Color(.secondarySystemBackground)
     /// The shell's Assistant | Agents strip: a drag sideways may page between them instead (`DrawerPan`).
     var pager: ShellPager? = nil
-    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only, because the middle of the page
-    /// pages between the places (`DrawerPan.edgeOpens`).
+    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only (`DrawerPan.edgeOpens`).
     var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): what the sidebar opens is the page stack's first page, with no back, and a
     /// drag on it opens the drawer as on the root (`DrawerPan.firstPages`).
@@ -464,11 +463,8 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// In the shell: the Assistant | Agents strip. On Assistant a drag to the left pages to Agents (to the right is still the
     /// drawer); on Agents a drag to the right pages back to Assistant (the drawer opens from ☰ there).
     var pager: ShellPager? = nil
-    /// The Tab Bar layout (#24480): the places lie side by side in the bar's order, so the page under the finger has
-    /// somewhere to go on both sides and a drag to the right across it can no longer be the drawer's. The drawer opens
-    /// from the screen's left edge there (`band`), and nothing else does; the leftmost place, which has no page to its
-    /// left, simply stays put on a drag to the right across its middle (the owner's call, 2026-12-07). A page pushed
-    /// over a place keeps the system's own back edge, which is refused before this.
+    /// The Tab Bar layout opens the closed drawer with a rightward drag from the screen's left edge (`band`).
+    /// A page pushed over a place keeps the system's back swipe.
     var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): a stack's first page is the sidebar's pick, not a page to go back from, so
     /// only a second page under the finger keeps the drag for its back swipe.
@@ -479,9 +475,12 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// do not swipe (#1244).
     static let edge: CGFloat = Theme.Space.xxl
 
-    /// How far in from the screen's left edge a drag still opens the drawer where only the edge does (`edgeOpens`):
-    /// the band the system's own back gesture reads, so the two are told apart the same way everywhere.
-    static let band: CGFloat = Theme.Space.xxl
+    /// How far in from the screen's left edge a drag still opens the drawer in Tab Bar layout (#26355).
+    static let band: CGFloat = Theme.Size.tapTarget
+
+    static func opensFromEdge(x: CGFloat, dx: CGFloat) -> Bool {
+        dx > 0 && x < band
+    }
 
     /// What a drag moves, decided when it starts.
     enum Mode { case drawer, pager }
@@ -524,9 +523,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 #endif
                 return refused("pushed")
             }
-            // The edge is asked before the strip: on a middle place the strip has a page on either side, so a drag
-            // from the edge would page instead of opening the drawer.
-            if edgeOpens, dx > 0, start.x < DrawerPan.band {
+            if edgeOpens, DrawerPan.opensFromEdge(x: start.x, dx: dx) {
                 mode = .drawer
                 return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? refused("sideways scroller") : true
             }
@@ -542,9 +539,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 mode = .pager
                 return true
             }
-            // Where only the edge opens the drawer, a drag across the middle is the strip's or it is nothing: on the
-            // leftmost place, which has no page to its left, a drag to the right stays put rather than opening the
-            // drawer, so one sentence says where the drawer comes from (the owner's call, 2026-12-07).
+            // In Tab Bar layout, the middle keeps its own gestures.
             guard !edgeOpens else { return refused("the drawer is the screen's edge here") }
             // The drawer: only to the right while closed, and not where the strip has a page to the left.
             guard dx > 0, pager.map({ $0.page == 0 }) ?? true else { return refused("direction") }
@@ -1972,6 +1967,8 @@ extension AssistantSidebar {
         let directions = AssistantSidebarGroups.directions(
             all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
         if !directions.isEmpty {
+            let directionIDs = directions.map(\.id)
+            let canReorderDirections = directions.count > 1
             heading(String(localized: "Directions")) { EmptyView() }
             // Each tappable direction folds open to its to-dos (#4352). A targetless outside direction is deliberately
             // plain content: no button, disclosure, conversation menu or swipe (#8236). The secretary group has no row.
@@ -1982,14 +1979,17 @@ extension AssistantSidebar {
                 AssistantSidebarDirection(
                     direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
                     id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
-                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key) { shades in
+                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key,
+                    canMove: canReorderDirections) { shades in
                     if let session = entry.session {
-                        row(session, named: model.directionNames[entry.id], drawsShade: shades)
+                        row(session, named: model.directionNames[entry.id], drawsShade: shades,
+                            leaderOrder: canReorderDirections ? directionIDs : nil)
                     } else {
                         outsideRow(entry, named: name, selected: selected, drawsShade: shades)
                     }
                 }
             }
+            .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
         let recent = AssistantSidebarGroups.recent(all, leaders: model.assistantLeaders, main: main,
                                                    background: model.assistantConfig?.backgroundSupervisor,
@@ -2204,8 +2204,9 @@ extension AssistantSidebar {
     /// `drawsShade` false: a direction's row with its fold chevron beside it, which draws the shade across both (#4352).
     /// `said`: the message a search found it by (#6284), shown under its title and opened at.
     /// `among`: the ids of the list the user can arrange it in (Recent, #23285): its menu moves it up and down there.
+    /// `leaderOrder`: the visible pinned direction ids (#26887): its menu moves it up and down among Directions.
     private func row(_ s: Session, named: String? = nil, drawsShade: Bool = true, said: AssistantSearchAnswer.Hit? = nil,
-                     among: [String]? = nil) -> some View {
+                     among: [String]? = nil, leaderOrder: [String]? = nil) -> some View {
         let selected = s.key == current
         let isMain = s.key == model.assistantMain
         // The main conversation and the hub's built-in background supervisor (#5083) stay: no Archive, Pin or End.
@@ -2280,7 +2281,7 @@ extension AssistantSidebar {
         }
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
-        .modifier(SidebarRowMenu(arranges: among != nil, menu: {
+        .modifier(SidebarRowMenu(arranges: among != nil || leaderOrder != nil, menu: {
             if model.manualRead(in: s.key.group), s.state == .unread {
                 Button { model.markSeen(s.key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
             }
@@ -2305,6 +2306,7 @@ extension AssistantSidebar {
                 }
             }
             if !kept, let among { ConversationOrderMenu(id: s.sessionID, shown: among) }
+            if !kept, let leaderOrder { LeaderOrderMenu(id: s.sessionID, shown: leaderOrder) }
             Button {
                 UIPasteboard.general.string = s.sessionID
                 model.toast = Toast(String(localized: "Session ID Copied"), style: .success)

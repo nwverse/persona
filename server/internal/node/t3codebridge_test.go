@@ -386,8 +386,22 @@ func (f *fakeT3Code) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		writeT3Tool(w, msg.ID, map[string]any{"threadId": tid, "runId": "run-2", "status": "interrupt_requested"})
 	case "t3_thread_organize":
+		tid, _ := args["threadId"].(string)
 		f.mu.Lock()
-		f.archived = append(f.archived, fmt.Sprint(args["threadId"], " ", args["action"]))
+		threads := f.threads
+		if threads == nil {
+			threads = t3codeFakeThreads()
+		}
+		mode := f.started[tid]
+		if i := slices.IndexFunc(threads, func(th map[string]any) bool { return th["threadId"] == tid }); i >= 0 {
+			mode = fmt.Sprint(threads[i]["runtimeMode"])
+		}
+		if mode != "" && !fullAccess && !t3codeWithinCeiling(mode) { // as T3 Code 0.1.11: not above the caller's ceiling
+			f.mu.Unlock()
+			writeT3Failure(w, msg.ID, "runtime_mode_escalation_denied", "Thread "+tid+" runs in "+mode+"/default, above this caller's approval-required/default limit.")
+			return
+		}
+		f.archived = append(f.archived, fmt.Sprint(tid, " ", args["action"]))
 		f.mu.Unlock()
 		writeT3Tool(w, msg.ID, map[string]any{"sequence": 1})
 	case "t3_attachment_prepare_upload", "t3_attachment_discard", "t3_thread_send_attachments", "t3_thread_launch":
@@ -1576,6 +1590,24 @@ func TestT3CodeAnswersFromACard(t *testing.T) {
 	}
 	if t3codeInteraction("t3code-thr-3", nil) != nil {
 		t.Fatal("a card without questions")
+	}
+}
+
+// An option's preview (Claude Code's AskUserQuestion preview, which T3 Code passes on) reaches the card as drawn.
+func TestT3CodeCardKeepsOptionPreviews(t *testing.T) {
+	var questions []t3codeQuestion
+	if err := json.Unmarshal([]byte(`[{"id": "q1", "header": "Rule", "question": "Which rule?", "options": [
+		{"label": "Show it", "description": "Parent shows done", "preview": "● Parent 0/4\n  ● Child  done\n  ○ Other  not started"},
+		{"label": "Keep it", "description": "No change"}]}]`), &questions); err != nil {
+		t.Fatal(err)
+	}
+	ix := t3codeInteraction("t3code-thr-1", questions)
+	if ix == nil || len(ix.Questions) != 1 || len(ix.Questions[0].Options) != 2 {
+		t.Fatalf("card = %+v", ix)
+	}
+	opts := ix.Questions[0].Options
+	if opts[0].Preview != "● Parent 0/4\n  ● Child  done\n  ○ Other  not started" || opts[1].Preview != "" {
+		t.Fatalf("previews = %q, %q", opts[0].Preview, opts[1].Preview)
 	}
 }
 

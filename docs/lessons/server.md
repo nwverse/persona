@@ -1,5 +1,14 @@
 # Lessons: hub / node and networking
 
+## Content from another service reaches jsonb with U+0000 in it (2026-12-09, #27789)
+
+A Lark message or document can carry U+0000. encoding/json writes it as `\u0000`, which jsonb refuses with `22P05`;
+malformed UTF-8 and lone surrogates need no such care, as encoding/json writes them as U+FFFD. The Lark sync commits a
+run's content and its cursors in one transaction, so one such message failed the whole run, left the cursors where
+they were, and every retry read the same batch and failed again. A jsonb column that holds text read from elsewhere goes
+through `sanitizeSettingJSONB` / `marshalSettingJSONB` at the write, and its test runs against PostgreSQL: an in-memory
+store takes the payload the database refuses.
+
 ## A `recover()` around the package's own code in a goroutine it starts (2026-12-09, #26864, #26945)
 
 #26864 coalesced identical `user_inputs` scans on the node into one background goroutine and turned a panic of that scan
@@ -118,6 +127,12 @@ never asked (`result=deadline took=0s sent=false`, the fallback running on an ex
   01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
   commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
   has the same pitfall).
+  Two more on 2026-12-09: a journey test seeded a to-do at 2026-12-05 07:00 UTC with a lifecycle expiring 96 hours
+  later, and from 2026-12-09 07:00 UTC its next action read `expired` (#27100). A virtual clock is no shelter when the
+  code under it also stamps with `time.Now()`: the urgent relay test pinned the wake clock to 2026-12-07 15:00 UTC,
+  `a2aTask.append` dates events with the real clock, and once that day had passed the 5-minute queue alert never came
+  due, red at its own merge commit (#27223). Start such a clock from `time.Now()` (just ahead of it when a threshold
+  compares the two), or give the code the virtual clock everywhere it reads one.
 
 ## A stale write gives way only to a newer one already written (2026-11-28, #17826)
 
@@ -3688,3 +3703,17 @@ replace the codesign runs, stayed unchanged.
   with a prefix (`LoadMacSign`, `MacSigner`) and check every name the file and its tests declare against the package.
 - Build and vet the change merged with the latest `main` before merging: a new caller of an old name elsewhere breaks
   the build only after the merge.
+
+## Clearing a count or a hard-coded text red where it stands (2026-12-09, #27747, #27754)
+
+- `app-exported-record` counts an exported type name that has an exported field. In an application package that
+  predates the rules, keep the name, make the fields private and give each one a method of the same name, as
+  `settings.BatchPlan` does: call sites change only by `()` (`plan.Summary()`), a function field becomes a method value
+  (`plan.Edit`), and the assistant root stays line for line. Two structs with the same fields that differ only in a
+  list's type are one generic type (`settings.AgentRulePlan[T]`).
+- `i18n.Err` keeps `Error()` as the default language's text, so a sentinel that other code compares by text, even
+  across an RPC (`strings.Contains(err.Error(), quota.ErrUnsupported.Error())`), moves into a catalog unchanged, and
+  `errors.Is` still holds because it is the same pointer. An error that an `http.Client` wraps (`CheckRedirect`) and
+  `Do` flattens to text stays in the default language. Pin "word for word" with a test that compares
+  `i18n.Localize(err, "")` and zh-Hans against the old literal, and run it once against the old file: only the en
+  and ja cases may fail.

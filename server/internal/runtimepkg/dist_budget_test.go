@@ -398,7 +398,50 @@ func TestDistBudget(t *testing.T) {
 	// inbox-policy/runtime ESM; the measured packed total grows 556 B
 	// (491,253 B -> 491,809 B, Go 1.27.1 at c4b7761c9c). The ARK review on #26958 flagged the missing
 	// ceiling raise as its one non-blocking finding.
-	const budget = 491_809
+	// Excluding Antigravity built-in subagents inside assistant directories from assistant classification and
+	// reporting is_subagent/parent_session_id in listSessions/listHistory adds 381 B (491,809 B -> 492,190 B,
+	// measured with Go 1.27.1).
+	// Rolling back permission mode, effort, and failed model restores consistently in `applySessionOptions`
+	// and clearing stale `appliedModel` before reverting an effort-triggered family switch
+	// (`integrations/antigravity/lib/runtime.js`, #27068) adds 346 B (492,190 B -> 492,536 B).
+	// Handling shell redirections in `matchShellGate` (`integrations/runtime-sdk/lib/shell-gates.js`, #27154)
+	// adds 374 B (492,536 B -> 492,910 B, measured with Go 1.27.1).
+	// Fast-failing unreadable Antigravity sessions with `retryable: false` (including pre-spawn `sendTurn`
+	// fast-fail with direct self-heal, post-`loadSession` `resumed` guard, and `discardPending`/`deferredStarts`
+	// cleanup), retiring dedicated assistant/inbox ACP workers on `session_unreadable`, excluding empty/0-step
+	// DB-less zombies, protecting active loaded `session.start` and fresh external sessions, and marking
+	// historical DB-less transcripts read-only with cached `conversations/` detection in
+	// `integrations/antigravity/lib/runtime.js` adds 1,320 B (492,910 B -> 494,230 B, measured with Go 1.27.1).
+	// Packed runtime drift after the #27161 accounting (opencode supervision
+	// hardening #27265 and the shell-gates/grok/opencode fixes) nets +293 B
+	// (494,230 B -> 494,523 B, Go 1.27.1 at c8ed6fc72e; issue #27219).
+	// Subsequent runtime fixes on main (#27307, #27334, #27361, #27368, #27383, #27403, #27426)
+	// brought main to 494,855 B (+332 B at c27b0529e1); filtering deleted/probe conversations,
+	// deduplicating mixed-case UUIDs, and preserving sessionMeta.cwd for recentlyCreated rows in
+	// Desktop listHistory (`integrations/antigravity/lib/desktop.js`, #27476) adds 124 B
+	// (494,855 B -> 494,979 B).
+	// Subsequent runtime fixes on main (#27477, #27495) brought main to 495,082 B (+103 B at 9ac1811c2f);
+	// clearing stale effort on `applySessionOptions` orchestrator rollback when the session had no prior
+	// effort (`integrations/antigravity/lib/runtime.js`, #27538) adds 21 B (495,082 B -> 495,103 B).
+	// Exact-tip measurement at e86f54a5b3 (the tip immediately after the 495,103 accounting
+	// landed): packed runtime packages measure 495,410 B, i.e. +307 B of concurrent runtime
+	// drift merged in the same minute window that the prior accounting could not see on its
+	// measurement base (Go 1.27.1, releasecheck tag). Issue #27219.
+	// Preserving persisted explicit session models across companion restarts on Antigravity fork
+	// and clearing them on rejected-model fallback (`integrations/antigravity/lib/runtime.js`,
+	// #27631) adds 76 B packed (495,410 B -> 495,486 B at f35961279e).
+	// Subsequent runtime-sdk fixes on main (#27700, #27759) brought main to 496,545 B (+1,059 B
+	// at 896a445482); deferring local Antigravity rewind state teardown until RevertToCascadeStep
+	// succeeds (`integrations/antigravity/lib/runtime.js`, #27879) adds 8 B packed (496,545 B ->
+	// 496,553 B).
+	// Marking Antigravity CLI listHistory incomplete on summary DB failure and filtering deleted
+	// persona-check probes, unowned internal stubs, and unowned print-mode one-shots
+	// (`integrations/antigravity/lib/runtime.js`, #27965) adds 125 B packed (496,553 B -> 496,678 B).
+	// Syncing active turn steer options on mid-turn session.modes updates
+	// (`integrations/antigravity/lib/runtime.js`, #27990) adds 181 B packed (496,678 B -> 496,859 B).
+	// Advertising fork: false for Antigravity Guest and Inbox sessions
+	// (`integrations/antigravity/lib/runtime.js`, #28011) adds 3 B packed (496,859 B -> 496,862 B).
+	const budget = 496_862
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
