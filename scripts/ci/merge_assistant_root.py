@@ -12,10 +12,17 @@ an archguard file whose TestMain exits 0, and so pass its own growth. As changed
 records, the files go to a temporary directory and trusted archguard code runs over them: the root package's .go files
 and the ratchet's lists, at the base and as the merge leaves them (base/ and merged/, read from Git objects), and
 `go test -run '^TestAssistantRootMerge$' ./internal/archguard/ -args -assistant-root-merge <dir>` in the worktree,
-checked out at the base again after the merge. A PR that changes archguard's code is counted by the base's code all
-the same, and is told so; its own code counts the merges after it lands. A base whose ratchet cannot count a merge from
-outside yet (no -assistant-root-merge, from before it could) has the merge counted as before: the merge's own
-TestAssistantRootOnlyShrinks with CI_BASE_SHA set to the base, and a merge without that test is not counted.
+checked out at the base again after the merge and holding nothing else. A PR that changes archguard's code is counted
+by the base's code all the same, and is told so; its own code counts the merges after it lands. No git hook runs here:
+with core.hooksPath set to the repository's scripts/hooks, as docs/operations/testing.md sets it up, git would run the
+merge's hooks, the PR's own, which could leave a file the base's go test compiles. A root .go file or a list that is
+not a regular file (a symbolic link, say) is refused: Go compiles the file a link points to, but Git holds only the
+link's target name, so the base's copy would count that instead.
+
+A base whose ratchet cannot count a merge from outside yet (no archguard file there defines -assistant-root-merge, from
+before it could) has the merge counted as before: the merge's own TestAssistantRootOnlyShrinks with CI_BASE_SHA set to
+the base, and a merge without that test is not counted. A base whose own copy of this script counts merges from outside
+must have the flag: without it the merge could not be checked, never quietly counted by the PR's own copy again.
 
 A PR that changes no root .go file and none of the ratchet's lists or its test file is not counted. The changed paths
 are read NUL-separated (git diff -z), so a file name with spaces or non-ASCII letters counts like any other. When the
@@ -42,10 +49,17 @@ ROOT_GO = re.compile(r"^server/internal/assistant/[^/]+\.go$")
 ARCHGUARD = "server/internal/archguard/"
 RATCHET_FILES = ("server/internal/archguard/assistant_root_test.go", "server/internal/archguard/testdata/assistant_root.txt",
                  "server/internal/archguard/testdata/assistant_root_pending.txt")
+# This script as the base has it: when it counts merges from outside, the base's ratchet must too.
+SCRIPT = "scripts/ci/merge_assistant_root.py"
+# Git's modes of a regular file; a symbolic link is 120000 and a submodule 160000.
+REGULAR = ("100644", "100755")
+# No git hook runs: a relative core.hooksPath (scripts/hooks) would run the hooks of the tree git works in, the merge's.
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)
 TEST = "^TestAssistantRootOnlyShrinks$"
 # The base's ratchet counting the merge from outside (assistant_root_test.go, TestAssistantRootMerge).
 MERGE_TEST = "^TestAssistantRootMerge$"
 MERGE_FLAG = "assistant-root-merge"
+DEFINES_MERGE_FLAG = ('"' + MERGE_FLAG + '"').encode()
 MERGE_RAN = re.compile(r"(?m)^--- (?:PASS|FAIL): TestAssistantRootMerge ")
 # What only a change can cause, as the ratchet words it with a merge base: new names, or edited lists.
 CHANGE_MARKERS = (" gained ", " raises ", " adds the allowance ", " moves its cutoff ")
@@ -58,7 +72,8 @@ class CheckError(Exception):
 
 
 def git(root, *args, check=True):
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    result = subprocess.run(["git", *NO_HOOKS, "-C", str(root), *args], capture_output=True, text=True,
+                            timeout=GIT_TIMEOUT)
     if check and result.returncode != 0:
         raise CheckError("merge assistant root: git {0} failed: {1}".format(" ".join(args), result.stderr.strip()))
     return result
@@ -82,9 +97,34 @@ def changed_paths(repo, base, head):
 
 
 def counts_merges(repo, base):
-    """Whether the base's ratchet counts a merge from outside (TestAssistantRootMerge and its flag)."""
-    text = repo.blobs(base, [RATCHET_FILES[0]]).get(RATCHET_FILES[0])
-    return text is not None and ('"' + MERGE_FLAG + '"').encode() in text
+    """Whether the base's ratchet counts a merge from outside: an archguard .go file there defines -assistant-root-merge
+    (TestAssistantRootMerge), in whichever file it has moved to. A base whose own copy of this script counts merges
+    that way but whose ratchet defines no such flag is an error: the merge's own copy, which the PR controls, never
+    counts it again without a word."""
+    code = [p for p in repo.files_in(base, [ARCHGUARD.rstrip("/")]) if p.endswith(".go")]
+    if any(DEFINES_MERGE_FLAG in text for text in repo.blobs(base, code).values()):
+        return True
+    script = repo.blobs(base, [SCRIPT]).get(SCRIPT)
+    if script is not None and DEFINES_MERGE_FLAG in script:
+        raise CheckError("merge assistant root: the base's {0} counts merges with the base's ratchet, but no file in "
+                         "{1} at the base defines -{2} (TestAssistantRootMerge), so the merge cannot be counted; "
+                         "give the ratchet its flag back, or this script its fallback".format(
+                             SCRIPT, ARCHGUARD, MERGE_FLAG))
+    return False
+
+
+def irregular(repo, rev):
+    """The root package's .go files and the ratchet's lists at rev that are not regular files: Go compiles the file a
+    symbolic link points to, but Git holds only the link's target name, which is what the base's copy would count."""
+    out = repo.run(["ls-tree", "-z", "--full-tree", rev, "--", ROOT_DIR + "/"] + list(RATCHET_FILES[1:]))
+    found = []
+    for record in out.decode("utf-8", "surrogateescape").split("\0"):
+        if record:
+            meta, path = record.split("\t", 1)
+            mode, kind = meta.split(" ")[:2]
+            if (ROOT_GO.match(path) or path in RATCHET_FILES[1:]) and kind != "tree" and mode not in REGULAR:
+                found.append(path)
+    return found
 
 
 def write_side(repo, rev, work, side):
@@ -157,14 +197,24 @@ def check(root, base, head, runner=run_ratchet, trusted=run_trusted, out=print):
         git(root, "worktree", "add", "-q", "--detach", str(tree), base)
         try:
             merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com", "merge", "-q",
-                         "--no-edit", head, check=False)
+                         "--no-edit", "--no-verify", head, check=False)
             if merged.returncode != 0:
                 return ["merge assistant root: the PR does not merge cleanly onto the base; merge origin/main into it first"]
+            merge = git(tree, "rev-parse", "HEAD").stdout.strip()
+            links = irregular(repo, merge)
+            if links:
+                return ["merge assistant root: {0} is not a regular file in the merge (a symbolic link, say): Go "
+                        "compiles what it points to, but the ratchet counts the root package from Git, where it is "
+                        "only a name; make it a regular file".format(path) for path in links]
             if from_base:
                 work = Path(temp) / "trees"
                 write_side(repo, base, str(work), "base")
-                write_side(repo, git(tree, "rev-parse", "HEAD").stdout.strip(), str(work), "merged")
+                write_side(repo, merge, str(work), "merged")
                 git(tree, "checkout", "-q", "--detach", base)
+                left = git(tree, "status", "--porcelain", "--ignored", "--untracked-files=all").stdout.strip()
+                if left:
+                    raise CheckError("merge assistant root: the worktree is not the base's after the merge, so the "
+                                     "base's ratchet does not run in it:\n" + left[:2000])
                 code = ratchet_code(changed)
                 if code:
                     out("merge assistant root: the PR changes archguard's code ({0}); the base's copy of the ratchet "
