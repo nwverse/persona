@@ -17,6 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -562,6 +564,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand = "", nil, false
 	ix = ix.WithoutQuestionBodies()
 	ix.SenderOptions, ix.DefaultSender = nil, ""
+	outboundvoice.ScrubIngress(&ix)
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
@@ -581,7 +584,8 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if inboxWholeBash {
 		ix.AlwaysKeys = nil
 	}
-	confirms := s.ixPolicy(ctx, ix).ConfirmOutbound || inboxWholeBash ||
+	outboundvoice.PrepareNodeInteraction(&ix, s.lang(ctx))
+	confirms := s.ixPolicy(ctx, ix).ConfirmOutbound || inboxWholeBash || ix.HasVoiceLintHardBlocks() ||
 		(strings.EqualFold(ix.ToolName, "Bash") && len(ix.AlwaysKeys) == 0 && s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false))
 	ix = nodeCard(ix, s.fleetStore() != nil, confirms, inAssistant)
 	if ix.Kind == proto.IxPermission {
@@ -1480,7 +1484,7 @@ func editedAnswerAllowed(ix proto.Interaction, r proto.Resolution) bool {
 	if r.SelectedSender != "" && len(ix.SenderOptions) == 0 {
 		return false
 	}
-	if ix.ToolName == "message_send" && len(r.EditedText) > maxOutboundMessageBytes {
+	if ix.ToolName == "message_send" && len(r.EditedText) > outboundtext.MaxMessageBytes {
 		return false
 	}
 	return true
@@ -1646,6 +1650,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 			}
 		}
 	}
+	var questionSourceFacts string
+	s.questions.mu.Lock()
+	if q := s.questions.m[id]; q != nil {
+		questionSourceFacts = q.sourceFacts
+	}
+	s.questions.mu.Unlock()
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
 	if p != nil && (p.ix.TerminalOnly || p.nativeTerminalOnly) {
@@ -1699,6 +1709,10 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	}
 	if p != nil {
 		if err := validateSenderSelection(p.ix, r); err != nil {
+			s.fleet.mu.Unlock()
+			return err
+		}
+		if err := outboundvoice.ValidateVoiceGateResolution(p.ix, r, questionSourceFacts); err != nil {
 			s.fleet.mu.Unlock()
 			return err
 		}
@@ -2414,8 +2428,9 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
-	// Only the manager's own tools can attach sender options or question evidence.
+	// Only the manager's own tools can attach sender options, question evidence, or voice-lint metadata.
 	ix.SenderOptions, ix.DefaultSender, ix.ContextView = nil, "", nil
+	outboundvoice.ScrubIngress(&ix)
 	ix = ix.WithoutQuestionBodies()
 	if ix.ID == "" {
 		ix.ID = "ix_" + randomHex(6)

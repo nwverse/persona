@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,6 +23,10 @@ var (
 	ErrArtifactOriginMismatch    = errors.New("published artifact did not originate from this conversation")
 	ErrArtifactNotRevoked        = errors.New("published artifact is not revoked")
 	ErrArtifactNotActive         = errors.New("published artifact is not active")
+
+	// ErrArtifactOwnerEnrollmentRequired: a live interactive owner device that is not enrolled under any owner of
+	// this registered hub. It wraps ErrOwnerAdmission, so a caller that only checks that keeps refusing it.
+	ErrArtifactOwnerEnrollmentRequired = fmt.Errorf("%w: device not enrolled", ErrOwnerAdmission)
 )
 
 const artifactSingleUserPrefix = "hub:"
@@ -38,15 +43,17 @@ type ArtifactHumanCaller struct {
 // ArtifactHumanOwnerCredential reports whether a live device credential row belongs
 // to an interactive human user device (and NOT a machine/node link, manager,
 // assistant, extension, peer, pairing code, master, watch, scoped, or read-only token).
+// The kind is compared trimmed and in lower case, so a differently written kind is not a way past the list.
 func ArtifactHumanOwnerCredential(role, kind, machineID string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
 	if role != "full" || strings.TrimSpace(machineID) != "" {
 		return false
 	}
 	if !OrdinaryOwnerCredential(role, kind) {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "node", "assistant", "readonly", "view", "watch", "bus", "service", "connector", "bot":
+	switch kind {
+	case "node", "assistant", "readonly", "view", "view_link", "watch", "bus", "service", "connector", "bot":
 		return false
 	}
 	return true
@@ -57,9 +64,11 @@ func ArtifactHumanOwnerCredential(role, kind, machineID string) bool {
 // credential, and resolves its owner_subject.
 //
 // On a registered hub (at least one owner_subjects row for issuer), the device must
-// have a non-retired owner_bindings row. On a single-user hub (no owner_subjects),
-// only a live interactive human device (never master token, node/link, manager, or
-// assistant credential) is admitted under "hub:<issuer>".
+// have a non-retired owner_bindings row; an interactive device with none gets
+// ErrArtifactOwnerEnrollmentRequired (AutoEnrollArtifactOwnerDevice may bind it on
+// a single-owner hub). On a single-user hub (no owner_subjects), only a live
+// interactive human device (never master token, node/link, manager, or assistant
+// credential) is admitted under "hub:<issuer>".
 func (d *DB) AdmitArtifactHumanOwner(ctx context.Context, issuer, credentialID, tokenHash string) (ArtifactHumanCaller, error) {
 	if issuer == "" || credentialID == "" || tokenHash == "" {
 		return ArtifactHumanCaller{}, ErrOwnerAdmission
@@ -92,7 +101,7 @@ func (d *DB) AdmitArtifactHumanOwner(ctx context.Context, issuer, credentialID, 
 		return ArtifactHumanCaller{}, err
 	}
 	if !single {
-		return ArtifactHumanCaller{}, ErrOwnerAdmission
+		return ArtifactHumanCaller{}, ErrArtifactOwnerEnrollmentRequired
 	}
 	return ArtifactHumanCaller{
 		Issuer:       issuer,
@@ -228,6 +237,8 @@ type PublishedArtifact struct {
 	UpdatedAt              time.Time
 	// OwnerStateLocked makes the page's stored data read-only for the page and the assistant (#26565).
 	OwnerStateLocked bool
+	// GuestAppendEnabled lets anyone with the page's link add entries to its guest-append scope (#27556); off by default.
+	GuestAppendEnabled bool
 }
 
 type PublishedArtifactVersion struct {
@@ -326,7 +337,7 @@ type AdminArtifactRow struct {
 	RevokedReason     string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
-	// StateBytes and StateKeys total the page's stored data (#26565); administrators never see keys or values.
+	// StateBytes and StateKeys total the page's stored data in every scope (#26565); administrators never see keys or values.
 	StateBytes int64
 	StateKeys  int
 }
@@ -415,6 +426,7 @@ type ArtifactUpdatePatch struct {
 	AllowDownloads      *bool
 	ExpiryReminderMuted *bool
 	OwnerStateLocked    *bool
+	GuestAppendEnabled  *bool
 	ByCredentialID      string
 	Now                 time.Time
 }
@@ -461,7 +473,7 @@ func scanPublishedArtifact(row pgx.Row) (PublishedArtifact, error) {
 		&a.AutoUpdateEnabled, &a.AutoUpdateSourceKind, &a.AutoUpdateManager, &a.AutoUpdateMachine, &a.AutoUpdateConversation,
 		&a.ExpiresAt, &a.ExpiryReminderMuted, &a.ViewCount, &a.LastViewedAt,
 		&a.RevokedAt, &a.RevokedByKind, &a.RevokedReason, &a.CreatedAt, &a.UpdatedAt,
-		&a.OwnerStateLocked,
+		&a.OwnerStateLocked, &a.GuestAppendEnabled,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PublishedArtifact{}, ErrArtifactNotFound
@@ -478,7 +490,7 @@ const selectArtifactCols = `artifact_id, issuer, owner_subject, token_hash, toke
 	auto_update_enabled, auto_update_source_kind, auto_update_manager, auto_update_machine, auto_update_conversation,
 	expires_at, expiry_reminder_muted, view_count, last_viewed_at,
 	revoked_at, revoked_by_kind, revoked_reason, created_at, updated_at,
-	owner_state_locked`
+	owner_state_locked, guest_append_enabled`
 
 func scanPublishedDraft(row pgx.Row) (PublishedArtifactDraft, error) {
 	var d PublishedArtifactDraft
@@ -1389,14 +1401,18 @@ func (d *DB) UpdateArtifactForOwner(ctx context.Context, issuer, ownerSubject, a
 		if patch.OwnerStateLocked != nil {
 			stateLocked = *patch.OwnerStateLocked
 		}
+		guestAppend := cur.GuestAppendEnabled
+		if patch.GuestAppendEnabled != nil {
+			guestAppend = *patch.GuestAppendEnabled
+		}
 		out, err = scanPublishedArtifact(tx.QueryRow(ctx, `UPDATE published_artifacts
 			SET title = $2, expires_at = $3, auto_update_enabled = $4,
 			    network_level = $5, allow_downloads = $6, expiry_reminder_muted = $7,
-			    owner_state_locked = $9,
+			    owner_state_locked = $9, guest_append_enabled = $10,
 			    revision = revision + 1, updated_at = $8
 			WHERE artifact_id = $1
 			RETURNING `+selectArtifactCols,
-			cur.ArtifactID, title, expiresAt, autoUpdate, netLevel, allowDL, muted, now, stateLocked))
+			cur.ArtifactID, title, expiresAt, autoUpdate, netLevel, allowDL, muted, now, stateLocked, guestAppend))
 		return err
 	})
 	return out, err
@@ -1679,7 +1695,7 @@ func (d *DB) AdminListArtifacts(ctx context.Context, issuer string, limit int) (
 		a.total_bytes, a.file_count, a.auto_update_enabled,
 		a.view_count, a.last_viewed_at, a.expires_at,
 		a.revoked_at, a.revoked_by_kind, a.revoked_reason, a.created_at, a.updated_at,
-		COALESCE(m.mine_bytes + m.public_read_bytes, 0), COALESCE(m.mine_keys + m.public_read_keys, 0)
+		COALESCE(`+artifactStateAllBytes+`, 0), COALESCE(m.mine_keys + m.public_read_keys + m.guest_append_keys, 0)
 		FROM published_artifacts a
 		LEFT JOIN published_artifact_state_meta m ON m.artifact_id = a.artifact_id
 		WHERE a.issuer = $1

@@ -1,0 +1,356 @@
+package outboundvoice
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// ValidMessageChat reports whether target is a valid Feishu/Lark oc_ chat identifier.
+func ValidMessageChat(target string) bool {
+	if !strings.HasPrefix(target, "oc_") || len(target) < 4 || len(target) > 200 {
+		return false
+	}
+	for _, ch := range target[3:] {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidOutboundChannel validates an outbound connector/channel identifier.
+func ValidOutboundChannel(channel string) bool {
+	if channel == "" || len(channel) > 64 || !utf8.ValidString(channel) || strings.TrimSpace(channel) != channel {
+		return false
+	}
+	if strings.Contains(channel, "..") {
+		return false
+	}
+	for i := 0; i < len(channel); i++ {
+		c := channel[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidOutboundToken validates a single-token outbound identifier (target, reply_to, source_account).
+func ValidOutboundToken(raw string, maxBytes int) bool {
+	if raw == "" || len(raw) > maxBytes || !utf8.ValidString(raw) || strings.TrimSpace(raw) != raw {
+		return false
+	}
+	if raw == "." || raw == ".." || strings.Contains(raw, "..") || strings.HasPrefix(raw, "-") {
+		return false
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+		switch r {
+		case '/', '\\', '?', '#', '%', '*', '<', '>', '"', '\'', '`', '{', '}', '[', ']', '|', ';', '&', '$', '!':
+			return false
+		}
+	}
+	return true
+}
+
+// ValidOutboundTarget validates an outbound chat or recipient target identifier.
+func ValidOutboundTarget(target string) bool {
+	if !ValidOutboundToken(target, 200) {
+		return false
+	}
+	if strings.HasPrefix(target, "oc_") {
+		return ValidMessageChat(target)
+	}
+	return true
+}
+
+// ChooseDefaultSender selects the initial DefaultSender for an approval card without ever
+// auto-promoting to a personal ("user") identity when the preferred sender is disabled or absent.
+func ChooseDefaultSender(options []assistantwire.InboxOutboundOption, preferredChannel, preferredIdentity string) proto.SenderKey {
+	if len(options) == 0 {
+		return ""
+	}
+	for _, opt := range options {
+		if opt.Connector == preferredChannel && opt.OptionKey == preferredIdentity && string(opt.Identity) == preferredIdentity {
+			return opt.Key
+		}
+	}
+	if preferredIdentity == "bot" {
+		for _, opt := range options {
+			if opt.Identity == connectorwire.OutboundIdentityBot {
+				return opt.Key
+			}
+		}
+	}
+	return ""
+}
+
+// ChooseMessageSendDefaultSender selects the initial DefaultSender for a message_send approval card
+// without auto-promoting to personal identity, picking cross-target options, or dropping reply_to.
+func ChooseMessageSendDefaultSender(options []assistantwire.InboxOutboundOption, channel, target, replyTo, sourceAccount, preferredIdentity string) proto.SenderKey {
+	if len(options) == 0 || sourceAccount != "" {
+		return ""
+	}
+	if channel != "larkcli" && !ValidMessageChat(target) {
+		return ""
+	}
+	eligible := func(opt assistantwire.InboxOutboundOption) bool {
+		if opt.DispatchTarget != "" && opt.DispatchTarget != target {
+			return false
+		}
+		if replyTo != "" && !OptionSupportsNativeReply(opt, target, replyTo) {
+			return false
+		}
+		if opt.Disabled && (!ValidMessageChat(target) || opt.Connector != channel) {
+			return false
+		}
+		return true
+	}
+	for _, opt := range options {
+		if eligible(opt) && opt.Connector == channel && opt.OptionKey == preferredIdentity && string(opt.Identity) == preferredIdentity {
+			return opt.Key
+		}
+	}
+	if preferredIdentity == "bot" {
+		for _, opt := range options {
+			if eligible(opt) && opt.Identity == connectorwire.OutboundIdentityBot {
+				return opt.Key
+			}
+		}
+	}
+	return ""
+}
+
+const maxChatTitleRunes = 120
+
+// ValidLarkReplyMessageID reports whether id is a valid Feishu/Lark om_ message identifier.
+func ValidLarkReplyMessageID(id string) bool {
+	if !strings.HasPrefix(id, "om_") || len(id) <= 3 || len(id) > 200 {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// HasVerifiedName reports whether opt carries a display name distinct from raw target IDs.
+func HasVerifiedName(opt assistantwire.InboxOutboundOption, rawTarget string, sanitize func(string, int) string) bool {
+	name := sanitize(opt.ResolvedName, maxChatTitleRunes)
+	if name == "" {
+		return false
+	}
+	rawTrim := strings.TrimSpace(rawTarget)
+	dispTrim := strings.TrimSpace(opt.DispatchTarget)
+	resTrim := strings.TrimSpace(opt.ResolvedTarget)
+	if (rawTrim != "" && strings.EqualFold(name, rawTrim)) ||
+		(dispTrim != "" && strings.EqualFold(name, dispTrim)) ||
+		(resTrim != "" && strings.EqualFold(name, resTrim)) {
+		return false
+	}
+	return true
+}
+
+// OptionSupportsNativeReply reports whether opt can natively reply to replyTo in rawTarget.
+func OptionSupportsNativeReply(opt assistantwire.InboxOutboundOption, rawTarget, replyTo string) bool {
+	if opt.Disabled || replyTo == "" {
+		return false
+	}
+	if opt.DispatchTarget != "" && opt.DispatchTarget != rawTarget {
+		return false
+	}
+	if opt.Connector == "larkcli" {
+		return ValidLarkReplyMessageID(replyTo)
+	}
+	return true
+}
+
+// FirstDisabledReason returns the first sanitized unavailable reason, preferring preferredChannel.
+func FirstDisabledReason(options []assistantwire.InboxOutboundOption, preferredChannel string, sanitize func(string, int) string) string {
+	for _, opt := range options {
+		if opt.Disabled && opt.Connector == preferredChannel {
+			if reason := sanitize(opt.UnavailableReason, 240); reason != "" {
+				return reason
+			}
+		}
+	}
+	for _, opt := range options {
+		if opt.Disabled {
+			if reason := sanitize(opt.UnavailableReason, 240); reason != "" {
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
+// ToProtoSenderOptions converts prepared inbox outbound options into card SenderOptions.
+func ToProtoSenderOptions(options []assistantwire.InboxOutboundOption, sanitize func(string, int) string) []proto.SenderOption {
+	if len(options) == 0 {
+		return nil
+	}
+	out := make([]proto.SenderOption, len(options))
+	for i, opt := range options {
+		out[i] = proto.SenderOption{
+			Key:               opt.Key,
+			Label:             sanitize(opt.Label, 80),
+			Detail:            sanitize(opt.Detail, 160),
+			Connector:         opt.Connector,
+			Identity:          proto.OutboundIdentity(opt.Identity),
+			ChatScope:         proto.OutboundChatScope(opt.ChatScope),
+			Disabled:          opt.Disabled,
+			UnavailableReason: sanitize(opt.UnavailableReason, 200),
+			Hint:              sanitize(opt.Hint, 200),
+		}
+	}
+	return out
+}
+
+// PrimaryOption selects the primary display option matching defaultSender (preferring enabled options).
+func PrimaryOption(options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey) *assistantwire.InboxOutboundOption {
+	if len(options) == 0 {
+		return nil
+	}
+	if defaultSender != "" {
+		for i := range options {
+			if options[i].Key == defaultSender && !options[i].Disabled {
+				return &options[i]
+			}
+		}
+	}
+	for i := range options {
+		if !options[i].Disabled {
+			return &options[i]
+		}
+	}
+	if defaultSender != "" {
+		for i := range options {
+			if options[i].Key == defaultSender {
+				return &options[i]
+			}
+		}
+	}
+	return &options[0]
+}
+
+// ChatTitle returns the best sanitized resolved chat title from prepared outbound options.
+func ChatTitle(options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, sanitize func(string, int) string) string {
+	if defaultSender != "" {
+		for _, opt := range options {
+			if opt.Key == defaultSender && !opt.Disabled {
+				if title := sanitize(opt.ResolvedName, maxChatTitleRunes); title != "" {
+					return title
+				}
+				break
+			}
+		}
+	}
+	for _, opt := range options {
+		if !opt.Disabled {
+			if title := sanitize(opt.ResolvedName, maxChatTitleRunes); title != "" {
+				return title
+			}
+		}
+	}
+	if defaultSender != "" {
+		for _, opt := range options {
+			if opt.Key == defaultSender {
+				if title := sanitize(opt.ResolvedName, maxChatTitleRunes); title != "" {
+					return title
+				}
+				break
+			}
+		}
+	}
+	for _, opt := range options {
+		if title := sanitize(opt.ResolvedName, maxChatTitleRunes); title != "" {
+			return title
+		}
+	}
+	return ""
+}
+
+// ScopeDisplay formats the localized chat-scope label for an outbound approval card.
+func ScopeDisplay(l i18n.Lang, options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, title string, sanitize func(string, int) string) string {
+	primary := PrimaryOption(options, defaultSender)
+	if primary == nil {
+		return ""
+	}
+	if detail := sanitize(primary.Detail, 160); detail != "" {
+		return detail
+	}
+	name := sanitize(primary.ResolvedName, maxChatTitleRunes)
+	if name == "" {
+		name = sanitize(title, maxChatTitleRunes)
+	}
+	switch primary.ChatScope {
+	case connectorwire.OutboundChatScopeGroup:
+		if name != "" {
+			return i18n.T(l, "assistant-outbound.scope_group", i18n.Args{"name": name})
+		}
+		return i18n.T(l, "assistant-outbound.scope_group_unnamed")
+	case connectorwire.OutboundChatScopeOwnerDM:
+		if name != "" {
+			return i18n.T(l, "assistant-outbound.scope_owner_dm", i18n.Args{"name": name})
+		}
+		return i18n.T(l, "assistant-outbound.scope_owner_dm_unnamed")
+	case connectorwire.OutboundChatScopeBotDM:
+		if name != "" {
+			return i18n.T(l, "assistant-outbound.scope_bot_dm", i18n.Args{"name": name})
+		}
+		return i18n.T(l, "assistant-outbound.scope_bot_dm_unnamed")
+	default:
+		return ""
+	}
+}
+
+// SenderDisplay formats the localized sender summary line for an outbound approval card.
+func SenderDisplay(l i18n.Lang, options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, fallbackIdentity string, sanitize func(string, int) string) string {
+	if len(options) == 0 {
+		return i18n.T(l, "assistant-outbound."+fallbackIdentity)
+	}
+	if defaultSender != "" {
+		for _, opt := range options {
+			if opt.Key == defaultSender && !opt.Disabled {
+				if label := sanitize(opt.Label, 80); label != "" {
+					return label
+				}
+				if opt.Identity.Valid() {
+					return i18n.T(l, "assistant-outbound."+string(opt.Identity))
+				}
+			}
+		}
+	}
+	hasEnabledUser := false
+	hasEnabledBot := false
+	for _, opt := range options {
+		if opt.Disabled {
+			continue
+		}
+		if opt.Identity == connectorwire.OutboundIdentityUser {
+			hasEnabledUser = true
+		} else if opt.Identity == connectorwire.OutboundIdentityBot {
+			hasEnabledBot = true
+		}
+	}
+	if hasEnabledUser && !hasEnabledBot {
+		return i18n.T(l, "assistant-outbound.sender_choose_user")
+	}
+	return i18n.T(l, "assistant-outbound.sender_choose")
+}

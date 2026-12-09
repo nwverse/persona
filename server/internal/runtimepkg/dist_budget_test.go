@@ -427,7 +427,24 @@ func TestDistBudget(t *testing.T) {
 	// landed): packed runtime packages measure 495,410 B, i.e. +307 B of concurrent runtime
 	// drift merged in the same minute window that the prior accounting could not see on its
 	// measurement base (Go 1.27.1, releasecheck tag). Issue #27219.
-	const budget = 495_410
+	// Preserving persisted explicit session models across companion restarts on Antigravity fork
+	// and clearing them on rejected-model fallback (`integrations/antigravity/lib/runtime.js`,
+	// #27631) adds 76 B packed (495,410 B -> 495,486 B at f35961279e).
+	// Subsequent runtime-sdk fixes on main (#27700, #27759) brought main to 496,545 B (+1,059 B
+	// at 896a445482); deferring local Antigravity rewind state teardown until RevertToCascadeStep
+	// succeeds (`integrations/antigravity/lib/runtime.js`, #27879) adds 8 B packed (496,545 B ->
+	// 496,553 B).
+	// Marking Antigravity CLI listHistory incomplete on summary DB failure and filtering deleted
+	// persona-check probes, unowned internal stubs, and unowned print-mode one-shots
+	// (`integrations/antigravity/lib/runtime.js`, #27965) adds 125 B packed (496,553 B -> 496,678 B).
+	// Syncing active turn steer options on mid-turn session.modes updates
+	// (`integrations/antigravity/lib/runtime.js`, #27990) adds 181 B packed (496,678 B -> 496,859 B).
+	// Advertising fork: false for Antigravity Guest and Inbox sessions
+	// (`integrations/antigravity/lib/runtime.js`, #28011) adds 3 B packed (496,859 B -> 496,862 B).
+	// Honoring follow-up send model/effort overrides, canonicalizing mixed-case UUIDs in listSessions,
+	// and clearing archive caches/waiting asks (`integrations/antigravity/lib/desktop.js`, #28020)
+	// adds 381 B packed (496,862 B -> 497,243 B).
+	const budget = 497_243
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

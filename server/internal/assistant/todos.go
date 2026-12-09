@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -162,16 +163,18 @@ type Todo struct {
 	SplitFrom   string `json:"split_from,omitempty"`
 	MergedInto  string `json:"merged_into,omitempty"`
 	// ItemType: stored explicit 2-type classification ("personal" or "task"), or "" when unset (#15758).
-	// Emitted only on listedTodo when todos_v2=true so legacy/mobile wire payloads remain byte-identical when off.
+	// The list projection emits the classification on listedTodo.
 	ItemType string `json:"-"`
 	// When it is due (DueAt a moment, DueDate a day "2006-01-02" in the user's time zone; at most one), when the phone
 	// is reminded of it and whether it was, and its priority ("" normal, high, low): #1683, todo_plan.go. Clients that do
 	// not know them show the todo as ever.
-	DueAt      *time.Time `json:"due_at,omitempty"`
-	DueDate    string     `json:"due_date,omitempty"`
-	RemindAt   *time.Time `json:"remind_at,omitempty"`
-	RemindedAt *time.Time `json:"reminded_at,omitempty"`
-	Priority   string     `json:"priority,omitempty"`
+	DueAt                 *time.Time `json:"due_at,omitempty"`
+	DueDate               string     `json:"due_date,omitempty"`
+	RemindAt              *time.Time `json:"remind_at,omitempty"`
+	RemindedAt            *time.Time `json:"reminded_at,omitempty"`
+	Priority              string     `json:"priority,omitempty"`
+	OwnerRequested        bool       `json:"owner_requested,omitempty"`
+	OwnerPriorityOverride bool       `json:"owner_priority_override,omitempty"`
 	// Project: the slug of the knowledge-base project it belongs to (#2581, todo_project.go); the apps group open
 	// todos by it. Clients that do not know it show the todo as ever.
 	Project string `json:"project,omitempty"`
@@ -1446,14 +1449,16 @@ func (s *Service) todoRoutes() {
 			return
 		}
 		var in struct {
-			Title                assistantwire.TaskTitle `json:"title"`
-			Notes                string                  `json:"notes"`
-			Images               []todoImageInputJSON    `json:"images"`
-			Project              *string                 `json:"project"`
-			Kind                 string                  `json:"kind"`
-			RequireAcceptedAfter *bool                   `json:"require_accepted_after"`
-			RepositoryBindings   json.RawMessage         `json:"repository_bindings"`
-			Responsible          json.RawMessage         `json:"responsible"`
+			Title                 assistantwire.TaskTitle `json:"title"`
+			Notes                 string                  `json:"notes"`
+			Images                []todoImageInputJSON    `json:"images"`
+			Project               *string                 `json:"project"`
+			Kind                  string                  `json:"kind"`
+			RequireAcceptedAfter  *bool                   `json:"require_accepted_after"`
+			OwnerRequested        *bool                   `json:"owner_requested"`
+			OwnerPriorityOverride *bool                   `json:"owner_priority_override"`
+			RepositoryBindings    json.RawMessage         `json:"repository_bindings"`
+			Responsible           json.RawMessage         `json:"responsible"`
 			todoPlanIn
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -1497,6 +1502,18 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		prio := ""
+		if plan.Priority != nil {
+			prio = *plan.Priority
+		}
+		ownerReq, ownerOverride, err := tododir.CreateOwnerProvenance(fullRole(r), in.OwnerRequested, in.OwnerPriorityOverride, prio)
+		if err != nil {
+			apierr.Write(w, http.StatusForbidden, err)
+			return
+		}
+		if ownerOverride {
+			plan.OwnerPriorityOverride = &ownerOverride
+		}
 		if err := validateTodoWaitingEdit("", "", plan); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -1505,7 +1522,7 @@ func (s *Service) todoRoutes() {
 			itemType := db.ItemTypeTask
 			plan.ItemType = &itemType
 		}
-		if in.ItemType != nil && (core || s.settings(r.Context()).todosV2On()) {
+		if in.ItemType != nil {
 			it, err := todoItemType(*in.ItemType)
 			if err != nil {
 				apierr.Write(w, http.StatusBadRequest, err)
@@ -1527,9 +1544,9 @@ func (s *Service) todoRoutes() {
 		}
 		var resTodo Todo
 		if kind == db.KindConcern {
-			resTodo, err = s.createConcernWithImages(r.Context(), title, strings.TrimSpace(in.Notes), plan, images, bindings)
+			resTodo, err = s.createConcernWithImages(r.Context(), title, strings.TrimSpace(in.Notes), plan, ownerReq, images, bindings)
 		} else {
-			resTodo, err = s.createPlainTodoWithImages(r.Context(), title, in.Notes, plan, images, bindings)
+			resTodo, err = s.createPlainTodoWithImages(r.Context(), title, in.Notes, plan, ownerReq, images, bindings)
 		}
 		if bindings != nil && err != nil {
 			taskRepositoriesError(w, err)
@@ -1573,14 +1590,16 @@ func (s *Service) todoRoutes() {
 		}
 
 		var in struct {
-			Title                *string         `json:"title"`
-			Notes                *string         `json:"notes"`
-			Done                 *bool           `json:"done"`
-			Project              *string         `json:"project"`
-			PartOf               json.RawMessage `json:"part_of"`
-			After                json.RawMessage `json:"after"`
-			RequireAcceptedAfter *bool           `json:"require_accepted_after"`
-			Responsible          json.RawMessage `json:"responsible"`
+			Title                 *string         `json:"title"`
+			Notes                 *string         `json:"notes"`
+			Done                  *bool           `json:"done"`
+			Project               *string         `json:"project"`
+			PartOf                json.RawMessage `json:"part_of"`
+			After                 json.RawMessage `json:"after"`
+			RequireAcceptedAfter  *bool           `json:"require_accepted_after"`
+			OwnerRequested        *bool           `json:"owner_requested"`
+			OwnerPriorityOverride *bool           `json:"owner_priority_override"`
+			Responsible           json.RawMessage `json:"responsible"`
 			todoPlanIn
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -1611,11 +1630,17 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if override, err := tododir.EditOwnerOverride(fullRole(r), cur.OwnerRequested, in.OwnerRequested, in.OwnerPriorityOverride, e.Priority); err != nil {
+			apierr.Write(w, http.StatusForbidden, err)
+			return
+		} else {
+			e.OwnerPriorityOverride = override
+		}
 		if err := validateTodoWaitingEdit(cur.WaitingKind, cur.WaitingOn, e); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if s.settings(r.Context()).todosV2On() && in.ItemType != nil {
+		if in.ItemType != nil {
 			it, err := todoItemType(*in.ItemType)
 			if err != nil {
 				apierr.Write(w, http.StatusBadRequest, err)
@@ -2508,8 +2533,8 @@ func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, titl
 func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, mode todoAgentLinkMode, runs ...*db.TodoRun) error {
 	now := time.Now().UTC()
 	if mode.recovered != nil {
-		linked, ok := s.openTodoSessionIDs(ctx, mid)
-		if !ok || sessionLinkedToOpenTodo(linked, *mode.recovered) {
+		linked, ok := s.knownTodoSessionIDs(ctx, mid)
+		if !ok || startfailure.SessionBelongsToOtherTodo(*mode.recovered, todoID, linked) {
 			return i18n.Err("assistant-tasks.start_outcome_unknown")
 		}
 	}

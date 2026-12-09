@@ -145,6 +145,7 @@ push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/task-trust
 -                    DELETE /api/v1/tasks/{id}
 todos.write          DELETE /api/v1/tasks/{id}/agents/{mid}/{sid}
+-                    DELETE /api/v1/tasks/{id}/decision-later
 todos.write          DELETE /api/v1/tasks/{id}/external-run
 -                    DELETE /api/v1/tasks/{id}/gates/{gid}
 -                    DELETE /api/v1/tasks/{id}/inbox-items/{inbox_id}
@@ -275,6 +276,7 @@ leaders.read         GET /api/v1/assistant/leaders
 machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory
 -                    GET /api/v1/assistant/memory/dreams
+-                    GET /api/v1/assistant/memory/dreams/proposals
 -                    GET /api/v1/assistant/modules
 -                    GET /api/v1/assistant/north-star
 -                    GET /api/v1/assistant/notifications
@@ -798,6 +800,8 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/machine-handoffs
 -                    POST /api/v1/assistant/main/clear
 -                    POST /api/v1/assistant/main/new
+-                    POST /api/v1/assistant/memory/dreams/proposals/{id}/approve
+-                    POST /api/v1/assistant/memory/dreams/proposals/{id}/reject
 -                    POST /api/v1/assistant/memory/dreams/{id}/undo
 -                    POST /api/v1/assistant/notifications/{id}/ack
 -                    POST /api/v1/assistant/origins/backfill
@@ -846,6 +850,7 @@ todos.write          POST /api/v1/assistant/workspace-naming/preview
 -                    POST /api/v1/auth/password/start
 -                    POST /api/v1/auth/readonly-sessions
 -                    POST /api/v1/auth/tokens
+-                    POST /api/v1/auth/url-sign
 bots.feishu.handoff  POST /api/v1/bots/feishu/handoffs
 -                    POST /api/v1/bots/feishu/meetings/configure
 -                    POST /api/v1/bots/feishu/pair
@@ -1344,6 +1349,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/sharing/site
 -                    PUT /api/v1/subscriptions/{id}
 todos.write          PUT /api/v1/tasks/{id}/agents/{mid}/{sid}
+-                    PUT /api/v1/tasks/{id}/decision-later
 todos.write          PUT /api/v1/tasks/{id}/external-run
 -                    PUT /api/v1/tasks/{id}/links
 -                    PUT /api/v1/tasks/{id}/quiet

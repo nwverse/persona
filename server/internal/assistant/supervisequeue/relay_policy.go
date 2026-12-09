@@ -261,7 +261,7 @@ func RunHold(spoke time.Time, hasSpoke bool, due, now time.Time, presentFor, dec
 	return max(until.Sub(now), 0)
 }
 
-// RelayHold computes the owner-presence / turn-gate / rate hold duration for a queued relay.
+// RelayHold computes the turn-gate / rate hold duration for a queued relay.
 // expiredTurn is true when an active owner turn gate exceeded its safety cap and should be deleted.
 func RelayHold(
 	due, now time.Time,
@@ -283,8 +283,9 @@ func RelayHold(
 	)
 }
 
-// RelayHoldWith computes the owner-presence / turn-gate / rate hold duration for a queued relay,
-// honoring opt-in urgent quiet-window bypass and owner-turn protection from relaypriority.
+// RelayHoldWith computes the turn-gate / rate hold for a queued relay. All relay sources
+// are eligible after the turn without waiting for owner silence. Existing urgent owner-turn
+// protection remains in relaypriority; presence parameters remain for caller compatibility.
 func RelayHoldWith(
 	due, now time.Time,
 	owner, turnActive, turnWorking, agyUnknown, failedStartWake, isExtEvent, hasSpoke bool,
@@ -320,20 +321,7 @@ func RelayHoldWith(
 		}
 		return 0, true
 	}
-	if isExtEvent || urgentSkips || !hasSpoke || failedStartWake {
-		return 0, false
-	}
-	until := spoke.Add(presentFor)
-	if decisionWaiting {
-		if latest := decisionSince.Add(decisionMax); latest.Before(until) {
-			until = latest
-		}
-	} else if isSupervise && !queuedSince.IsZero() {
-		if latest := queuedSince.Add(supervisionMax); latest.Before(until) {
-			until = latest
-		}
-	}
-	return max(until.Sub(now), 0), false
+	return 0, false
 }
 
 // RelayCandidate summarizes one queued message for priority/fairness selection in PickRelayIndex.
@@ -473,18 +461,15 @@ func CountRelayTurns(forward, backward []time.Time, since, now time.Time) int {
 // RelayMessageSource derives the proto.MessageSource label for a queued or direct relay message. ownerQuoted marks
 // the relays that carry the owner's own words: only a conversation_send / conversation_new whose quote the hub
 // verified against a message in the sending conversation, so it is read only where that source is built. Every other
-// source quoted nobody and leaves the flag false.
+// source quoted nobody and leaves that flag false. An owner card answer is a notice with owner-visible provenance.
 func RelayMessageSource(
 	tool, from, fromTitle, state, approvalResultFrom, approvalMarker string,
 	superviseTool, noticeTool, askAnswerTool, extensionEventTool, externalQuietTool string,
 	noticeTools []string,
-	standalonePermission, watchesCardWake, injectedNil, ownerQuoted bool,
+	standalonePermission, ownerAnswer, injectedNil, ownerQuoted bool,
 ) *proto.MessageSource {
 	if standalonePermission {
 		return &proto.MessageSource{Kind: proto.SourceSupervision}
-	}
-	if watchesCardWake {
-		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	}
 	switch tool {
 	case "conversation_send", "conversation_new":
@@ -494,6 +479,9 @@ func RelayMessageSource(
 	case noticeTool:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: cmp.Or(strings.TrimSpace(fromTitle), "Persona")}
 	case askAnswerTool:
+		if ownerAnswer {
+			return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona", OwnerSubscribed: true}
+		}
 		if approvalMarker == "" && !strings.HasPrefix(from, approvalResultFrom) && injectedNil {
 			return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 		}

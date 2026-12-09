@@ -89,6 +89,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to tasks opened from now on",
 			Value: "true or false",
 		},
+		"assistant.promise_check": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_promise_check"),
+			About: "on (the default): after a main or direction-lead reply with a narrow explicit follow-up promise and no recorded to-do, task dispatch, follow-up schedule or question card in the same turn, queue one advisory to record the work or explicitly decline it; never blocks or rewrites the reply",
+			Value: "true or false",
+		},
 		"assistant.approval_mirror_main": {
 			Title: "Show approvals in the main chat",
 			About: "on (the default): a non-private approval for a change in another Assistant conversation also appears in the main conversation; " +
@@ -241,6 +246,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"spending, or P0 approval bypass",
 			Value: "true or false",
 		},
+		"assistant.prioritize_owner_requests": {
+			Title: "Prioritize direct owner requests",
+			About: "off by default (false). When enabled, hub-verified owner-requested to-dos (created via authenticated " +
+				"owner APIs, verified owner conversation turns, or owner-utterance triage) without an explicit owner " +
+				"priority override automatically rank ahead of non-owner-requested items in supervisor ready-backlog hints, " +
+				"idle-direction autopull selection, competing admission/placement/workspace retry queues, and priority-ordered " +
+				"to-do views, while still honoring dependency prerequisites, due-date constraints, and admission limits",
+			Value: "true or false",
+		},
 		"assistant.task_workspace_preference": {
 			Title: "Task workspace preference",
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
@@ -293,6 +307,20 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.fold_routine_relay_replies": {
 			Title: "Fold routine relay replies",
 			About: "off by default. When background rounds are folded in the main chat, keep routine replies from other conversations in their expandable round and skip their ordinary finished notification. Explicit owner notifications and errors retain their normal behavior.",
+			Value: "true or false",
+		},
+		"assistant.main_background_holds_turn": {
+			Title: "Background rounds wait for my next message",
+			About: "off (the default): every message the hub puts into the main conversation starts a round there. on: a " +
+				"background message into the main conversation waits beside it, above the composer, and goes in with the " +
+				"owner's own next message there instead of starting a round: an unmanaged supervision digest with no " +
+				"decision in it, a quiet task's finished notice, another conversation's ordinary message, a spawned conversation's " +
+				"silent end or task end, and a delivery PR's news. What waits on the owner's decision (needs_you, a task " +
+				"that needs, was interrupted or failed, a failed spawned conversation, an escalated or failed start, a " +
+				"stuck task), is an urgent conversation relay, carries their own words, answers them, is any card relay, or is tracked for delivery " +
+				"(an outbox-owned to-do delivery or a deferred task-result report) still goes in at once. What waits " +
+				"shows above the composer and keeps the most recent 20, expiring after 7 days like any kept message. " +
+				"Delivery only: how a round runs, its context and compaction are unchanged. Applies at once",
 			Value: "true or false",
 		},
 		"assistant.main_compact_window": {
@@ -876,6 +904,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
+	"assistant.promise_check":                       "title_promise_check",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
 	"assistant.idle_auto_compact_minutes":           "title_idle_auto_compact_minutes",
@@ -893,6 +922,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.max_rework_rounds":                   "title_max_rework_rounds",
 	"assistant.autopull_idle_directions":            "title_autopull_idle_directions",
 	"assistant.autopull_replenish_idle_directions":  "title_autopull_replenish_idle_directions",
+	"assistant.prioritize_owner_requests":           "title_prioritize_owner_requests",
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
 	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
@@ -957,6 +987,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.kb_topics":                           "title_kb_topics",
 	"assistant.main_background_folded":              "title_main_background_folded",
 	"assistant.fold_routine_relay_replies":          "title_fold_routine_relay_replies",
+	"assistant.main_background_holds_turn":          "title_main_background_holds_turn",
 	"assistant.main_compact_window":                 "title_main_compact_window",
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",

@@ -187,7 +187,7 @@ func TestConversationSendWaitsForTheOwner(t *testing.T) {
 		proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusWorking, Title: "Research"})
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	out, err := s.toolConversationSend(ctx, "conv2", json.RawMessage(`{"id":"conv1","text":"the numbers are in"}`))
-	if err != nil || !strings.Contains(out, "the user is talking in it") || !strings.Contains(out, "queued (1 waiting)") {
+	if err != nil || !strings.Contains(out, "has messages waiting") || !strings.Contains(out, "queued (1 waiting)") {
 		t.Fatalf("result %q, %v", out, err)
 	}
 	if q, sent := s.queuedFor("conv1"), f.sentTo("conv1"); q != 1 || sent != 0 {
@@ -365,9 +365,8 @@ func TestPresenceHoldsOnlyTheConversationSpokenIn(t *testing.T) {
 	}
 }
 
-// What waits on a decision is held relayDecisionMax at most, counted from when it queued, while the owner keeps
-// talking; the rest keeps waiting.
-func TestDecisionWaitingMessagesAreHeldAtMost(t *testing.T) {
+// Every rank waits for an active owner turn and is eligible immediately after it ends.
+func TestRelayHoldEndsWithOwnerTurn(t *testing.T) {
 	presenceTimes(t, 2*time.Minute, 5*time.Minute)
 	b := &relayBook{st: relayState{Queue: map[string][]relayMsg{}}}
 	now := time.Now()
@@ -398,29 +397,18 @@ func TestDecisionWaitingMessagesAreHeldAtMost(t *testing.T) {
 		t.Fatalf("the working round is held %s, want the hard cap", got)
 	}
 	b.ownerRoundsSeenLocked([]proto.Session{{SessionID: "conv1", Status: proto.StatusIdle}}, now)
-	if got := b.holdLocked("conv1", relayMsg{Tool: "conversation_send"}, now, false); got != 90*time.Second {
-		t.Fatalf("after the round the presence window holds %s, want 90s", got)
+	if got := b.holdLocked("conv1", relayMsg{Tool: "conversation_send"}, now, false); got != 0 {
+		t.Fatalf("after the round a relay is held %s, want no silence delay", got)
 	}
-	// With the gate gone, the ranks and the decision cap decide as before.
-	for _, tc := range []struct {
-		name string
-		msg  relayMsg
-		want time.Duration
-	}{
-		{"an ordinary message waits out the owner", relayMsg{Tool: "conversation_send", At: now.Add(-10 * time.Minute)}, 90 * time.Second},
-		{"a fresh decision waits as long", relayMsg{Tool: superviseTool, Urgent: true, At: now}, 90 * time.Second},
-		{"a decision that waited 4 minutes has one more", relayMsg{Tool: superviseTool, Urgent: true, At: now.Add(-4 * time.Minute)}, time.Minute},
-		{"a decision that waited 5 minutes goes", relayMsg{Tool: askAnswerTool, At: now.Add(-5 * time.Minute)}, 0},
-		{"a decision that does not say when it queued goes", relayMsg{Tool: askAnswerTool}, 0},
-		// Since #5006 a queued message says when it queued (queued_at): the 5 minutes count from then, not from when
-		// the message was written.
-		{"a decision written long ago that queued a minute ago", relayMsg{Tool: askAnswerTool, At: now.Add(-time.Hour), QueuedAt: now.Add(-time.Minute)}, 90 * time.Second},
-		{"a decision that queued 4 minutes ago has one more", relayMsg{Tool: superviseTool, Urgent: true, At: now, QueuedAt: now.Add(-4 * time.Minute)}, time.Minute},
-		{"a decision that queued 5 minutes ago goes", relayMsg{Tool: askAnswerTool, At: now, QueuedAt: now.Add(-5 * time.Minute)}, 0},
-		{"a message that began to wait on a decision a minute ago", relayMsg{Tool: noticeTool, State: "needs", QueuedAt: now.Add(-10 * time.Minute), DecisionAt: now.Add(-time.Minute)}, 90 * time.Second},
+	// No rank has a presence hold after the round ends.
+	for _, msg := range []relayMsg{
+		{Tool: "conversation_send", At: now},
+		{Tool: superviseTool, Urgent: true, At: now},
+		{Tool: askAnswerTool, At: now},
+		{Tool: noticeTool, State: "needs", At: now},
 	} {
-		if got := b.holdLocked("conv1", tc.msg, now, false); got != tc.want {
-			t.Errorf("%s: held %s, want %s", tc.name, got, tc.want)
+		if got := b.holdLocked("conv1", msg, now, false); got != 0 {
+			t.Errorf("%s: held %s after the round, want 0", msg.Tool, got)
 		}
 	}
 	if got := b.holdLocked("other", relayMsg{Tool: "conversation_send", At: now}, now, false); got != 0 {
@@ -428,10 +416,10 @@ func TestDecisionWaitingMessagesAreHeldAtMost(t *testing.T) {
 	}
 	// The pick skips what is held and says how long until the first may go.
 	b.st.Queue["conv1"] = []relayMsg{
-		{Tool: "conversation_send", Text: "other", At: now.Add(-10 * time.Minute)},
+		{Tool: "conversation_send", Text: "other", At: now},
 		{Tool: superviseTool, Urgent: true, Text: "soon", At: now.Add(-4 * time.Minute)},
 	}
-	if i, wait := b.pickLocked("conv1", false, now, false); i != -1 || wait != time.Minute {
+	if i, wait := b.pickLocked("conv1", false, now, false); i != 1 || wait != 0 {
 		t.Fatalf("pick %d, wait %s", i, wait)
 	}
 	if i, wait := b.pickLocked("conv1", false, now.Add(time.Minute), false); i != 1 || wait != 0 {
@@ -532,16 +520,15 @@ func TestReplacedQueuedMessageKeepsItsWait(t *testing.T) {
 	if since := q[2].decisionSince(); since.Before(before.Add(-time.Second)) || since.After(time.Now()) {
 		t.Fatalf("a message that only now waits on a decision counts from %s, want now", since)
 	}
-	// The owner keeps talking: the two that waited 4 minutes have one more, the new decision its full hold. The
-	// owner-turn gate is released here on purpose: these assertions cover the presence-window math underneath it.
+	// Once the owner turn ends, neither replacement waits for owner silence.
 	now := time.Now()
 	b.ownerSpokeLocked("conv1", now)
 	delete(b.ownerTurns, "conv1")
-	if h := b.holdLocked("conv1", q[1], now, false); h <= 0 || h > time.Minute {
-		t.Fatalf("the replaced decision is held %s, want at most a minute", h)
+	if h := b.holdLocked("conv1", q[1], now, false); h != 0 {
+		t.Fatalf("the replaced decision is held %s after the turn, want 0", h)
 	}
-	if h := b.holdLocked("conv1", q[2], now, false); h != 2*time.Minute {
-		t.Fatalf("the new decision is held %s, want the owner's 2 minutes", h)
+	if h := b.holdLocked("conv1", q[2], now, false); h != 0 {
+		t.Fatalf("the new decision is held %s after the turn, want 0", h)
 	}
 	// A notice that waits on nothing any more takes its place: no decision time is left behind.
 	if got := (relayMsg{Tool: noticeTool, State: "done"}).replacing(q[2], now); !got.DecisionAt.IsZero() || !got.QueuedAt.Equal(first) {
@@ -653,8 +640,7 @@ func TestQueueWaitOfReRankedMessages(t *testing.T) {
 	}
 }
 
-// A manager that restarts with messages held for the owner has no timer for them: the supervision tick hands them on
-// once the hold ended, and not before.
+// A restart restores the queue and recent activity, but activity alone does not defer delivery.
 func TestHeldRelaysSurviveARestart(t *testing.T) {
 	presenceTimes(t, time.Hour, time.Hour)
 	st := &memStore{}
@@ -673,18 +659,7 @@ func TestHeldRelaysSurviveARestart(t *testing.T) {
 		t.Fatalf("restored: %d queued, spoke %v", restarted.queuedFor("conv1"), restarted.relays.st.Spoke)
 	}
 	restarted.drainHeldRelays(ctx, time.Now())
-	if sent := f.sentTo("conv1"); sent != 0 {
-		t.Fatalf("%d sent while the owner still counts as present", sent)
-	}
-	ownerPresentFor = 0 // the hold is over
-	restarted.drainHeldRelays(ctx, time.Now())
 	waitFor(t, "the held message after the restart", func() bool { return f.sentTo("conv1") == 1 && restarted.queuedFor("conv1") == 0 })
-	restarted.relays.mu.Lock()
-	_, kept := restarted.relays.st.Spoke["conv1"]
-	restarted.relays.mu.Unlock()
-	if kept {
-		t.Fatal("the owner's last message is kept after its hold ended and its queue was handed on")
-	}
 }
 
 // The stored shape: what the last version wrote reads as before, a message without the new fields writes none of
@@ -814,20 +789,41 @@ func TestConversationSendUrgentPriorityAndInterject(t *testing.T) {
 			t.Fatalf("expected refusal for %s", raw)
 		}
 	}
-	// Default off: urgent still waits for the 2-minute owner quiet window.
-	s.relays.mu.Lock()
-	s.relays.st.Spoke = map[string]time.Time{"conv2": time.Now().UTC()}
-	s.relays.mu.Unlock()
+	// Default off: urgent has no standing of its own. The owner's turn in conv2 holds it like any other relay (no
+	// relay waits for owner silence after the turn since #27788, but the turn itself is still protected).
+	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv2"})
 	if out, err := s.toolConversationSend(ctx, "conv1", json.RawMessage(`{"id":"conv2","text":"off-urgent","priority":"urgent"}`)); err != nil || !strings.Contains(out, "queued") || f.sentTo("conv2") != 0 {
-		t.Fatalf("default-off urgent should wait: out=%q err=%v sent=%d", out, err, f.sentTo("conv2"))
+		t.Fatalf("default-off urgent should wait for the owner's turn: out=%q err=%v sent=%d", out, err, f.sentTo("conv2"))
 	}
-	// Opt-in: urgent jumps the queue and skips the quiet window.
+	// Opt-in: urgent jumps the queue, but without the owner's quote it does not cut into the owner's turn.
 	setSettings(t, s, func(v *Settings) { v.UrgentRelay = true })
 	if out, err := s.toolConversationSend(ctx, "conv1", json.RawMessage(`{"id":"conv2","text":"on-p0","priority":"p0"}`)); err != nil || !strings.Contains(out, "queued") {
 		t.Fatalf("on-p0 send: out=%q err=%v", out, err)
 	}
-	waitFor(t, "p0 jumps ahead of normal queued message", func() bool { return f.sentTo("conv2") == 1 && s.queuedFor("conv2") == 1 })
-	if got, _ := f.lastSend(t)["text"].(string); !strings.Contains(got, "on-p0") || !strings.Contains(got, "p0") {
+	if sent := f.sentTo("conv2"); sent != 0 {
+		t.Fatalf("an unquoted p0 went into the owner's turn: sent=%d", sent)
+	}
+	// The owner's round runs and ends: the p0 goes in first, ahead of the older default-off message.
+	ownerRound := func(status string) {
+		sessions := []proto.Session{
+			{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+			{SessionID: "conv2", MachineID: "server", Assistant: true, Status: status, Title: "Worker"},
+		}
+		f.setSessions("server", sessions...)
+		s.setSessions("server", sessions)
+	}
+	ownerRound(proto.StatusWorking)
+	waitFor(t, "the owner's round seen working", func() bool {
+		s.relays.mu.Lock()
+		defer s.relays.mu.Unlock()
+		return s.relays.ownerTurns["conv2"].working
+	})
+	if sent := f.sentTo("conv2"); sent != 0 {
+		t.Fatalf("delivered during the owner's round: sent=%d", sent)
+	}
+	ownerRound(proto.StatusIdle)
+	waitFor(t, "p0 delivered once the owner's round ends", func() bool { return f.sentTo("conv2") >= 1 })
+	if got := f.sentTexts("conv2")[0]; !strings.Contains(got, "on-p0") || !strings.Contains(got, "p0") {
 		t.Fatalf("first delivered = %q, want on-p0 with priority banner", got)
 	}
 	// Opt-in interrupt from main reuses native preemption on a busy target.
