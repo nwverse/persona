@@ -372,6 +372,7 @@ struct ChatExportTests {
 
     @Test func officialFooterNeverShowsCustomPrivateAssistantName() throws {
         #expect(ExportFooter.brandName == "Persona")
+        #expect(ExportRedactor.officialAssistantLabel == PersonaBrandLockup.product)
         let cg1 = try #require(ChatExportRenderer.draw(ExportFooter(page: nil), width: 360, scale: 2, dark: false))
         let cg2 = try #require(ChatExportRenderer.draw(ExportFooter(page: "1/2"), width: 360, scale: 2, dark: true))
         #expect(cg1.width > 0 && cg1.height > 0)

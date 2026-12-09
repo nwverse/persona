@@ -27,7 +27,7 @@ struct ExportRequest: Identifiable {
 }
 
 /// The choices the preview offers, and the appearance the picture is drawn in.
-struct ExportOptions: Hashable, Sendable {
+nonisolated struct ExportOptions: Hashable, Sendable {
     var questions: Bool
     var heading: Bool
     var dark: Bool
@@ -39,14 +39,14 @@ struct ExportOptions: Hashable, Sendable {
 }
 
 /// One page of the picture: its PNG file and its size in pixels.
-struct ExportPage: Identifiable, Sendable {
+nonisolated struct ExportPage: Identifiable, Sendable {
     var id: Int
     var file: URL
     var pixels: CGSize
 }
 
 /// Rendered pages together with the decoupled detection/redaction summary across the selected messages.
-struct ExportResult: Sendable {
+nonisolated struct ExportResult: Sendable {
     var pages: [ExportPage]
     var summary: ExportRedactSummary
 }
@@ -109,7 +109,7 @@ enum ChatExportRenderer {
             options: redactOptions,
             anonymizeSenders: options.anonymizeSenders,
             userFallback: ExportRedactor.anonymousUserLabel(),
-            assistantFallback: PersonaBrandLockup.product
+            assistantFallback: ExportRedactor.officialAssistantLabel
         )
         let sub = subtitle(bundle.messages, agent: agent, anonymizeSenders: options.anonymizeSenders)
         return ExportPrepared(title: bundle.title, subtitle: sub, messages: bundle.messages, summary: bundle.summary)
@@ -148,8 +148,11 @@ enum ChatExportRenderer {
             rawMessages = try await messages(request.pieces(options.questions), prefersLetterMark: request.prefersLetterMark)
         }
         try Task.checkCancellation()
+        // Hoist Sendable scalars before entering `@Sendable` `Task.detached` so non-Sendable `ExportRequest` is never captured.
+        let title = request.title
+        let agent = request.agent
         let prepared = try await Task.detached(priority: .userInitiated) {
-            try Self.prepare(rawMessages, title: request.title, agent: request.agent, options: options)
+            try Self.prepare(rawMessages, title: title, agent: agent, options: options)
         }.value
         try Task.checkCancellation()
 

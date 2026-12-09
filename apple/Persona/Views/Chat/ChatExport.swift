@@ -276,6 +276,9 @@ nonisolated enum ExportRedactor {
         ]
     }
 
+    /// Official product name used when anonymizing assistant senders, keeping `nonisolated` redaction free of `@MainActor` views.
+    static let officialAssistantLabel = "Persona"
+
     /// Localized fallback label when anonymizing user messages (`ShareRedact.anonymizeSender`).
     static func anonymousUserLabel() -> String {
         String(localized: "User [Share Redact]")
@@ -342,7 +345,7 @@ nonisolated enum ExportRedactor {
         options: ShareRedact.Options,
         anonymizeSenders: Bool,
         userFallback: String? = nil,
-        assistantFallback: String = "Persona"
+        assistantFallback: String = officialAssistantLabel
     ) throws -> ExportRedactedBundle {
         var summaries: [ShareRedactSummary] = []
         let redactedTitle: String

@@ -245,12 +245,7 @@ struct ChatExportSheet: View {
     private var displayCard: some View {
         VStack(spacing: Theme.Space.flush) {
             if offersQuestions {
-                Toggle(isOn: Binding(get: { pick.include }, set: { on in
-                    if !pick.setInclude(on) {
-                        Haptics.error()
-                        model.toast = Toast(String(localized: "Up to \(ForwardMessage.most) messages at a time"), style: .error)
-                    }
-                })) {
+                Toggle(isOn: questionsBinding) {
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                         Text("Include Questions").font(Theme.Font.secondary)
                         Text("Each answer brings the question before it")
@@ -438,6 +433,19 @@ struct ChatExportSheet: View {
             set: { next in
                 prefs.watermark = next
                 ExportPreferences.save(prefs)
+            }
+        )
+    }
+
+    private var questionsBinding: Binding<Bool> {
+        Binding(
+            get: { pick.include },
+            set: { on in
+                if !pick.setInclude(on) {
+                    Haptics.error()
+                    let message = String(localized: "Up to \(ForwardMessage.most) messages at a time")
+                    model.toast = Toast(message, style: .error)
+                }
             }
         )
     }
