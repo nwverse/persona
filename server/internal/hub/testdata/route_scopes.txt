@@ -601,6 +601,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/settings/account-language
 -                    GET /api/v1/settings/collab
 -                    GET /api/v1/settings/collab/lark
+-                    GET /api/v1/settings/fleet-autonomy
 -                    GET /api/v1/settings/inbox-twin
 -                    GET /api/v1/settings/web-fonts
 -                    GET /api/v1/sharing/site
@@ -1328,6 +1329,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/push/web/{device}
 -                    PUT /api/v1/read-settings
 -                    PUT /api/v1/recordings/{id}
+-                    PUT /api/v1/recordings/{id}/attendance
 -                    PUT /api/v1/recordings/{id}/audio
 -                    PUT /api/v1/recordings/{id}/private
 -                    PUT /api/v1/recordings/{id}/speakers/turns
@@ -1336,6 +1338,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/settings/account-language
 -                    PUT /api/v1/settings/collab
 -                    PUT /api/v1/settings/collab/lark
+-                    PUT /api/v1/settings/fleet-autonomy
 -                    PUT /api/v1/settings/inbox-twin
 -                    PUT /api/v1/settings/web-fonts
 -                    PUT /api/v1/sharing/site

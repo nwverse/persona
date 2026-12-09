@@ -51,6 +51,15 @@ type meetingClient = interface {
 type meetingAudioConn = interface {
 	Read(ctx context.Context) (isBinary bool, data []byte, err error)
 	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
+	Close() error
+}
+
+// meetingVoiceConn matches botport.MeetingVoiceConn structurally so this module never imports botport.
+type meetingVoiceConn = interface {
+	Read(ctx context.Context) (isBinary bool, data []byte, err error)
+	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
 	Close() error
 }
 
@@ -61,6 +70,7 @@ type Host interface {
 	Capture() recordingwire.Capture
 	HasMeetingAudio(kind string) bool
 	DialMeetingAudio(ctx context.Context, kind string) (meetingAudioConn, error)
+	DialVoice(ctx context.Context) (meetingVoiceConn, error)
 	MeetingPreferences(ctx context.Context) (transcription, attendance string)
 	RunContext() context.Context
 	Logf(format string, args ...any)
@@ -93,6 +103,8 @@ type Service struct {
 	cardRetryDelays    []time.Duration
 	eventsPageSize     int
 	audioRetry         time.Duration
+	voiceRetry         time.Duration
+	voiceRoomPoll      time.Duration
 	now                func() time.Time
 
 	startOnce sync.Once
@@ -941,4 +953,61 @@ func containsString(list []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Service) sessionByRecordingID(recordingID string) *session {
+	id := strings.ToLower(strings.TrimSpace(recordingID))
+	if id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.byMeetingID {
+		if strings.EqualFold(sess.recordingID, id) {
+			return sess
+		}
+	}
+	return nil
+}
+
+// SetAttendance switches an active meeting session between participant and listener from a Feishu card button,
+// immediately updating the full-duplex voice session, recording timeline, meeting.json, and returning the updated card.
+func (s *Service) SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error) {
+	if s == nil || s.host == nil || !s.host.MeetingsEnabled() || s.host.IsMember() {
+		return nil, nil
+	}
+	lang := s.userLang()
+	target := strings.ToLower(strings.TrimSpace(attendance))
+	if target != recordingwire.AttendanceParticipant && target != recordingwire.AttendanceListener {
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
+	sess := s.sessionByRecordingID(recordingID)
+	if sess == nil || !sess.SupportsSpeak() {
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
+	sess.setAttendance(target)
+	if sess.capture != nil {
+		if err := sess.capture.SetAttendance(ctx, sess.recordingID, target); err != nil {
+			s.logf("meetingbot: persist attendance recording=%s role=%s failed: %v", sess.recordingID, target, err)
+		}
+	}
+	data, _, _ := sess.buildLiveCardData(ctx, larkmeetingwire.MeetingCardRecording)
+	card := botcard.BuildMeetingCard(lang, data)
+	rec := s.cardRec(sess.recordingID)
+	rec.mu.Lock()
+	rec.lastJSON = card.JSON()
+	rec.mu.Unlock()
+
+	toastKey := "botcard-meeting.toast_listener"
+	if target == recordingwire.AttendanceParticipant {
+		toastKey = "botcard-meeting.toast_participant"
+	}
+	return &botcard.CardResponse{
+		Toast: &botcard.Toast{Type: "success", Content: i18n.T(lang, toastKey)},
+		Card:  card.Raw(),
+	}, nil
 }

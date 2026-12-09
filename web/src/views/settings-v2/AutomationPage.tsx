@@ -11,6 +11,7 @@ import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
+import { preserveSafeUi } from "../../lib/settings/safe-ui";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { integrationHref } from "../../lib/settings-href";
 import { refreshAssistant, useStore } from "../../lib/store";
@@ -21,9 +22,10 @@ import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
 import type { AutoCompactProfile } from "../settings/AutoCompactSettings";
 import { AutoFreshSegmentControl } from "../settings/AutoFreshSegmentControl";
-import type { AutoFreshSegmentSettings } from "../../lib/types";
+import type { AutoFreshSegmentSettings, TodosV2AttentionPrefs } from "../../lib/types";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
 import {
@@ -37,14 +39,21 @@ import { ModelLedBundleEntryRow } from "../settings/ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
+import {
+  SupervisionDigestRows,
+  supportsSupervisionDigest,
+  type SupervisionDigestPatch,
+  type SupervisionDigestState,
+} from "../settings/SupervisionDigestRows";
 
 const ModelLedBundleDialog = lazyPage(() => import("../settings/ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
 const InboxTwinSettings = lazyPage(() => import("../settings/InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
+interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, SupervisionDigestState {
   manager?: string;
+  todos_v2?: boolean;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
   interject_background?: boolean;
@@ -305,6 +314,27 @@ function AutomationPageInner({
     }
   };
 
+  const saveDigest = async (patch: SupervisionDigestPatch) => {
+    if (readOnly || busyField || !info) return;
+    const previous = info;
+    setBusyField("supervision_digest");
+    setInfo((cur) => (cur ? { ...cur, ...patch } : cur));
+    try {
+      const r = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: patch });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AutomationProfile] !== value)) {
+        throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
+      }
+      setInfo((cur) => (cur ? { ...cur, ...r } : r));
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo(previous);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setBusyField(null);
+    }
+  };
+
   const [bundlePreview, setBundlePreview] = useState<ModelLedBundlePreview | null>(null);
   const [bundleOpen, setBundleOpen] = useState(false);
   const [bundleLoading, setBundleLoading] = useState(false);
@@ -429,6 +459,7 @@ function AutomationPageInner({
       typeof info.main_supervises_own_tasks === "boolean"
       || supervisionMode !== undefined
       || typeof info.supervision_triage === "boolean"
+      || supportsSupervisionDigest(info)
       || typeof info.stale_todo_enabled === "boolean"
       || typeof info.delivery_gate === "string"
       || typeof info.orchestration_policy === "string"
@@ -652,7 +683,7 @@ function AutomationPageInner({
             </>
           )}
           {info.auto_fresh_segment && (
-            <AutoFreshSegmentControl manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || readOnly}
+            <AutoFreshSegmentControl key={manager} manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || readOnly}
               onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
           )}
         </Group>
@@ -716,14 +747,24 @@ function AutomationPageInner({
               onClick={onOpenAdmission}
             />
           )}
-          {info.tasks_kernel === true && moduleOn("task-workspace") && (
-            <Row
-              anchor="task-workspace-moved"
-              label={t("settings-assistantsettings.task_workspace_moved_label")}
-              hint={t("settings-assistantsettings.task_workspace_moved_hint")}
-              wrapHint
-              onClick={onOpenTaskWorkspace}
-            />
+          {moduleOn("task-workspace") && (
+            info.tasks_kernel === true ? (
+              <Row
+                anchor="task-workspace-moved"
+                label={t("settings-assistantsettings.task_workspace_moved_label")}
+                hint={t("settings-assistantsettings.task_workspace_moved_hint")}
+                wrapHint
+                onClick={onOpenTaskWorkspace}
+              />
+            ) : info.tasks_kernel === false && !readOnly ? (
+              <Row
+                anchor="task-workspace-enable"
+                label={t("settings-assistantsettings.task_workspace_enable_label")}
+                hint={t("settings-assistantsettings.task_workspace_enable_hint")}
+                wrapHint
+                onClick={() => navigate(preserveSafeUi("/settings?tab=labs#configuration-assistant-tasks-kernel-tasks_kernel", location))}
+              />
+            ) : null
           )}
         </Group>
       )}
@@ -746,6 +787,14 @@ function AutomationPageInner({
             />
           </Suspense>
         </PageBoundary>
+      )}
+
+      {info && (
+        <TaskAttentionSettingsCard
+          manager={manager}
+          initialSettings={info}
+          onPrefsSaved={(patch) => setInfo((cur) => (cur ? { ...cur, ...patch } : cur))}
+        />
       )}
 
       {/* 4. Agent follow-up & lifecycle */}
@@ -990,6 +1039,11 @@ function AutomationPageInner({
               />
             </Row>
           )}
+          <SupervisionDigestRows
+            info={info}
+            disabled={readOnly || busyField === "supervision_digest"}
+            onSave={(patch) => void saveDigest(patch)}
+          />
           {typeof info.stale_todo_enabled === "boolean" && (
             <Row
               anchor="stale-todo-enabled"
