@@ -330,7 +330,7 @@ export function FoldPopover({
               onClose();
               onOpenDay();
             }}
-            className="rounded-[10px] px-2 py-1 text-label text-accent-ink hover:bg-hover"
+            className="rounded-control px-2 py-1 text-label text-accent-ink hover:bg-hover"
           >
             {t("todos.calendar_open_day")}
           </button>
