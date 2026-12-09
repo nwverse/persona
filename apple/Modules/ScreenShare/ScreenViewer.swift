@@ -4,8 +4,8 @@ import PersonaWire
 // A Mac's VNC (docs/extensions/computer-use.md「Live view」, #1343): opened from a machine's page, a tool, the running work or a
 // chat's ··· menu (`AppModel.openVNC`), it comes up in the small window (VNCPiP) when this device keeps the Mac's
 // sign-in, else on the whole screen (VNCPage) in a window of its own (ScreenWindow). The app draws it itself
-// (RFBSession, authenticated with this device's token in a header); the hub's /screen/<machine> page is the web's, and
-// the app never opens it, so its long-lived token is never put into that page's address.
+// (RFBSession, authenticated with this device's token in a header). The hub's /screen/<machine> page is the web's; the
+// app never opens it, and no address carries this device's token.
 
 /// The live screen asked for (`AppModel.screenOpen`).
 struct ScreenOpen: Identifiable, Hashable {

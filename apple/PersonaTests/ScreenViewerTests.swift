@@ -3,8 +3,8 @@ import Security
 import Testing
 @testable import Persona
 
-/// The live screen's sign-in kept on this device. The app draws the screen itself and never opens the hub's /screen page,
-/// so no address carries this device's token: the builder that put it in that page's fragment had no caller left and is gone.
+/// The live screen's sign-in kept on this device. The app draws the live screen itself and never opens the hub's /screen
+/// page; no address carries this device's token.
 struct ScreenViewerTests {
     /// The Mac's Screen Sharing sign-in, kept on this device (#1322): by machine, readable only while it is unlocked,
     /// never synced; forgotten for good.

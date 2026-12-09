@@ -139,8 +139,9 @@ public final class HubClient {
     }
 
     /// The event socket's address: `ws(s)://…/api/v1/ws?features=…`. It carries no credential: the device token is a
-    /// long-lived secret, and an address ends up in logs that a header does not (`socketRequest`).
-    public func socketURL(features: [String]) -> URL? {
+    /// long-lived secret, and an address ends up in logs that a header does not. Internal, so the authorized
+    /// `socketRequest` is the only way to open the socket.
+    func socketURL(features: [String]) -> URL? {
         guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
         comps.scheme = comps.scheme == "https" ? "wss" : "ws"
         var path = comps.path
