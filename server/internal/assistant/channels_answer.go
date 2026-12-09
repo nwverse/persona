@@ -129,6 +129,18 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 		s.logf("channels: read the answer: %v", err)
 		return // next tick
 	}
+	// A durable page can lag behind the runtime even at the same listed revision.
+	// Confirm a miss in the live conversation by message ID within the existing poll interval.
+	if !rd.Found && !look.Offline && snap.Channel == channel.Feishu && len(snap.MsgIDs) > 0 && !snap.Head {
+		exact := snap
+		exact.Probe = ""
+		live, err := s.readTurn(withLiveHistoryRead(ctx), &exact)
+		if err != nil {
+			s.logf("channels: %s: could not confirm the answer in live history: %v", snap.ID, err)
+		} else if live.Found {
+			rd = live
+		}
+	}
 	c.mu.Lock()
 	prog.notFound = !rd.Found
 	c.mu.Unlock()

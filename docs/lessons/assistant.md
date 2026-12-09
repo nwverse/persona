@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A Feishu run's message can be missing from a durable transcript page even when the page and session list agree on
+  the revision (#26788). After a miss, check the live source in the same conversation and require the original
+  `client_msg_id`. An identical prompt from another turn is not evidence of delivery.
+
 - A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
   current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
   in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
