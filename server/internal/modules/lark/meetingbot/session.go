@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -78,8 +79,20 @@ type session struct {
 	feed  recordingwire.CaptureFeed
 	dirty bool
 
+	audioSamples     int64
+	audioHasPos      bool
+	audioUplink      *audioUplink
+	audioDownlinkTap func(pcm []byte)
+	onUplinkChange   func(canSpeak bool)
+
 	audioCancel context.CancelFunc
 	audioWG     sync.WaitGroup
+
+	voiceMu        sync.Mutex
+	voiceParentCtx context.Context
+	voiceCancel    context.CancelFunc
+	voiceStopping  bool
+	voiceWG        sync.WaitGroup
 
 	cardNotifyCh chan struct{}
 	cardCancel   context.CancelFunc
@@ -257,6 +270,96 @@ func (sess *session) noteAudioReceived() {
 	sess.mu.Unlock()
 }
 
+func (sess *session) advanceAudioSamples(pcmBytes int) {
+	if pcmBytes <= 0 {
+		return
+	}
+	sess.mu.Lock()
+	sess.audioSamples += int64(pcmBytes / 2)
+	sess.audioHasPos = true
+	sess.mu.Unlock()
+}
+
+func (sess *session) seekAudioPosition(atSec float64) {
+	if atSec < 0 {
+		atSec = 0
+	}
+	sess.mu.Lock()
+	sess.audioSamples = int64(atSec*audioSampleRateHz + 0.5)
+	sess.audioHasPos = true
+	sess.mu.Unlock()
+}
+
+func (sess *session) audioPositionSec() float64 {
+	sess.mu.Lock()
+	hasPos := sess.audioHasPos
+	samples := sess.audioSamples
+	started := sess.startedAt
+	sess.mu.Unlock()
+	if hasPos {
+		return float64(samples) / audioSampleRateHz
+	}
+	if !started.IsZero() {
+		if d := sess.svc.clock().UTC().Sub(started).Seconds(); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func (sess *session) setAudioUplink(u *audioUplink) {
+	sess.mu.Lock()
+	prevCan := sess.audioUplink != nil && sess.audioUplink.SupportsSpeak()
+	sess.audioUplink = u
+	nextCan := u != nil && u.SupportsSpeak()
+	cb := sess.onUplinkChange
+	sess.mu.Unlock()
+	if cb != nil && prevCan != nextCan {
+		cb(nextCan)
+	}
+}
+
+func (sess *session) clearAudioUplink(u *audioUplink) {
+	sess.mu.Lock()
+	if sess.audioUplink != u {
+		sess.mu.Unlock()
+		return
+	}
+	prevCan := u != nil && u.SupportsSpeak()
+	sess.audioUplink = nil
+	cb := sess.onUplinkChange
+	sess.mu.Unlock()
+	if cb != nil && prevCan {
+		cb(false)
+	}
+}
+
+func (sess *session) currentAudioUplink() *audioUplink {
+	sess.mu.Lock()
+	u := sess.audioUplink
+	sess.mu.Unlock()
+	return u
+}
+
+// SupportsSpeak reports whether the active meeting_audio extension negotiated protocol 2 uplink support.
+func (sess *session) SupportsSpeak() bool {
+	u := sess.currentAudioUplink()
+	return u != nil && u.SupportsSpeak()
+}
+
+func (sess *session) setAudioDownlinkTap(fn func(pcm []byte)) {
+	sess.mu.Lock()
+	sess.audioDownlinkTap = fn
+	sess.mu.Unlock()
+}
+
+func (sess *session) audioTap() func(pcm []byte) {
+	sess.mu.Lock()
+	fn := sess.audioDownlinkTap
+	sess.mu.Unlock()
+	return fn
+}
+
 func (sess *session) applyMeetingInfo(info larkmeetingwire.MeetingInfo) {
 	now := sess.svc.clock().UTC()
 	sess.mu.Lock()
@@ -401,6 +504,10 @@ func (sess *session) openFeed(ctx context.Context, recordingID, attendance strin
 	}
 	sess.mu.Lock()
 	sess.feed = feed
+	sess.voiceParentCtx = ctx
+	sess.onUplinkChange = func(_ bool) {
+		sess.reconcileVoice()
+	}
 	audioCtx, audioCancel := context.WithCancel(ctx)
 	sess.audioCancel = audioCancel
 	sess.mu.Unlock()
@@ -947,6 +1054,7 @@ func (sess *session) wrapUp(ctx context.Context, reason string) {
 	defer cancel()
 
 	sess.stopCardLoop()
+	sess.stopVoiceSession(extwire.MAClearStop)
 	sess.stopAudioStream()
 
 	sess.mu.Lock()
@@ -984,6 +1092,7 @@ func (sess *session) wrapUp(ctx context.Context, reason string) {
 // flushing any pending captions/page_token so restart recovery can seamlessly resume it.
 func (sess *session) detachOnShutdown() {
 	sess.stopCardLoop()
+	sess.stopVoiceSession(extwire.MAClearStop)
 	sess.stopAudioStream()
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
