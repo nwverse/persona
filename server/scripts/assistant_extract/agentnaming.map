@@ -6,24 +6,28 @@
 #     -set agent_naming.go,agent_naming_receipt.go,agent_naming_request.go,agent_naming_tool.go,desktop_start_naming.go \
 #     -state agentNames -field zzagentnaming -to internal/assistant/agentnaming \
 #     -map scripts/assistant_extract/platform.map,scripts/assistant_extract/agentnaming.map rewrite
-# Then the hand edits, which the move's commit lists: s.zzagentnaming.X becomes s.agentNaming().X (agentnaming_wire.go
-# makes the component on first use, in the Service's own agentNames field, so the move adds no field, and its Host
-# adapter); agentnaming/host.go (the package doc, the layer, the Host over platform.Base, platform.Routes and
-# platform.SessionLookup, Component, New, and Go, which runs a start's tab naming in agent_tab_start.go as one of the
-# naming's jobs, so a stop drains it with the passes); the settings come in as values (Prefs, the Host's NamingPrefs
-# over the root's savedSettings through namingPrefs, which reads quietOn, agentNamingLimit and agentNamingInterval;
-# those stay in agent_naming_settings.go with the rest of the settings, and the root's tests hand Due namingPrefs(v)); a
-# fleet machine comes in as its canonical id and its answer for whether a session is the assistant's own (FleetMachine,
-# which the codemod writes over the root's fleetMachine type); the confirmation history as an InteractionPager (the
-# root's fleetStore, guarded once more as before); ask's "the user wrote instead" as UserSpoke; the tab name nobody
-# chose (defaultTabName) moves from agents_start.go into the component, which agents_start.go and its test ask through
-# DefaultTabName; agentNamingTimeout, agentNamesLocked and putAgentNameLocked stay unexported, which the codemod
-# exported for the root's tests, and so does autonameReceiptQuery, whose one root test decodes the two fields it reads
-# into a struct of its own; agentnaming/shared.go (the copies below); agentnaming/hooks.go (what the root's naming
-# tests take of the ledger, the passes, the queued pass's timer, the shared request and the naming timeout); the three
-# tests that need no root production code move into the component on the platform's fake; and the root keeps one
+# Then the hand edits, which the move's commit and the review fixes after it list: s.zzagentnaming.X becomes
+# s.agentNaming().X (agentnaming_wire.go makes the component on first use, in the Service's own agentNames field, so the
+# move adds no field, and its Host adapter); agentnaming/host.go (the package doc, the layer, the Host over
+# platform.Base, platform.Routes and platform.SessionLookup, Component, New, and Go, which runs a start's tab naming in
+# agent_tab_start.go as one of the naming's jobs, counted with the passes the test fixtures wait for); the settings come
+# in as values (Prefs, the Host's NamingPrefs over the root's savedSettings through namingPrefs, which reads quietOn,
+# agentNamingLimit and agentNamingInterval; those stay in agent_naming_settings.go with the rest of the settings, and
+# the root's tests hand Due namingPrefs(v)); a fleet machine comes in as its canonical id and its answer for whether a
+# session is the assistant's own (FleetMachine, which the codemod writes over the root's fleetMachine type; the callers
+# name the id canonical); the confirmation history as an InteractionPager (the root's fleetStore, guarded once more as
+# before); ask's "the user wrote instead" as UserSpoke; the tab name nobody chose (defaultTabName) moves from
+# agents_start.go into the component, which agents_start.go and its test ask through DefaultTabName; these stay
+# unexported, which the codemod exports for the root's tests: agentNamingTimeout, agentNamesLocked and
+# putAgentNameLocked (the root's tests reach them through hooks.go), autonameReceiptTargetInput and
+# autonameReceiptNaming (their tests move into the component), and autonameReceiptQuery (its one root test decodes the
+# two fields it reads into a struct of its own); doc comments, and comments that name a moved symbol by its new name
+# (the codemod rewrites code only); agentnaming/shared.go (the copies below); agentnaming/hooks.go (what the root's
+# naming tests take of the ledger, the passes, the queued pass's timer, the shared request and the naming timeout); the
+# three tests that need no root production code move into the component on the platform's fake; and the root keeps one
 # forwarder, nameAgentRow, which fleet_routes.go and fleet_sessions.go call and dispatch_test.go names (#19908's lane
-# owns that file): the codemod's rewrites of those three files are undone.
+# owns that file): the codemod's rewrites of those three files are undone. Replayed on the commit before the move with
+# this map, the five moved files differ from the branch's only in these hand edits.
 #
 # What stays in the root, and why: agent_naming_settings.go (the settings' limits and their check, which profile.go
 # and profile_write.go read off the Settings), and the tab naming of a start (agent_tab_start.go, agents_start.go),

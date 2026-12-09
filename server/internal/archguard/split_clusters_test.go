@@ -91,7 +91,9 @@ var movedClusters = []struct {
 	{"assistant", "assistant/urgentcall", []string{"urgent_call.go", "urgent_call_loop", "urgent_call_tool"}, nil},
 	// The agent naming component (#7891): the background pass, a requested name, the agent_autoname tool and its
 	// receipt, a desktop start's name and the ledger. agent_naming_settings.go (the settings' bounds) and
-	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes.
+	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes. Neither does a new
+	// root agent_naming_<x>.go: no prefix keeps it out while agent_naming_settings.go shares the stem, so only a name
+	// the component exports, declared again in the root, fails here.
 	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
 		"agent_naming_tool", "desktop_start_naming"}, nil},
 }
