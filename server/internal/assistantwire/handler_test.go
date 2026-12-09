@@ -1,6 +1,43 @@
 package assistantwire
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestUserSpokePersonInputCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		raw            string
+		wireValue      string
+		wantEngagement bool
+	}{
+		{"older hub", `{"session_id":"s1"}`, "", true},
+		{"person", `{"session_id":"s1","by_person":true}`, "true", true},
+		{"other sender", `{"session_id":"s1","by_person":false}`, "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p UserSpokeParams
+			if err := json.Unmarshal([]byte(tc.raw), &p); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.CountsAsPersonInput(); got != tc.wantEngagement {
+				t.Fatalf("CountsAsPersonInput() = %t, want %t", got, tc.wantEngagement)
+			}
+			raw, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(fields["by_person"]); got != tc.wireValue {
+				t.Fatalf("by_person = %q, want %q in %s", got, tc.wireValue, raw)
+			}
+		})
+	}
+}
 
 func TestHandoffApproverScopeAndValidDevice(t *testing.T) {
 	cases := []struct {

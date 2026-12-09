@@ -196,6 +196,14 @@ type UserSpokeParams struct {
 	// irreversible step (#13041). An older hub sends none; an older manager ignores it.
 	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
 	At          time.Time           `json:"at,omitempty"`
+	// ByPerson marks input from a person's own app, including a first message sent with a start.
+	// The hub sets it to false for other senders and the Agent-message route. Older hubs omit it.
+	ByPerson *bool `json:"by_person,omitempty"`
+}
+
+// CountsAsPersonInput reports whether this event records session engagement, including events from older hubs.
+func (p UserSpokeParams) CountsAsPersonInput() bool {
+	return p.ByPerson == nil || *p.ByPerson
 }
 
 // The routes a UserSpokeParams.Source names.
