@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // The interactions (docs/protocol/protocol.md "Interactions"): the cards the user answers on the phone — a hook's permission, question
@@ -559,7 +560,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand = nil
 	}
-	ix.DecisionClass, ix.ContextView = "", nil
+	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand = "", nil, false
 	ix = ix.WithoutQuestionBodies()
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	if reservedCard(ix) {
@@ -590,7 +591,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 		if name := personaToolTitle(l, ix.ToolName, nil); name != ix.ToolTitle {
 			ix.ToolNameTitle = name // the tool alone, for what Always covers: no report's kind
 		}
-		ix.DecisionClass = permissionDecisionClass(ix)
+		ix.DecisionClass, ix.ReadOnlyCommand = permissionDecisionClass(ix), shellread.PermissionCard(ix)
 	}
 	ix.Detachable = ix.Detachable && ix.Kind == proto.IxPermission && ix.SessionID != "" && inAssistant &&
 		len(ix.ToolInput) > 0 && ix.ExecutionCwd != ""
@@ -2512,7 +2513,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // has a computer terminal to hand back to, a question no more than a permission (#23250), so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
-	ix.NoHandBack = true
+	ix.NoHandBack, ix.ReadOnlyCommand = true, false // only a node's shell card carries the manager's read-only proof
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
