@@ -41,7 +41,8 @@ func (h *serviceHost) withMachine() *serviceHost {
 }
 
 // newServiceVia is the root's New(Options{Hub: h}): the schedule on h, a Host over the fake hub f (f itself, or a test's
-// wrapper of it), with st as its store (nil: no database).
+// wrapper of it), with st as its store (nil: no database). It asks h for no hello, where the root's New asked for one
+// while it built the Service: a test that counts h's hellos counts one fewer than it did in the root.
 func newServiceVia(t testing.TB, h Host, f *serviceHost, st platform.Store) *Component {
 	t.Helper()
 	b := platformtest.NewBase(t)

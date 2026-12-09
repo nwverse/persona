@@ -50,7 +50,8 @@ func TestStandbyScheduleLoopDoesNotSpinOnAPastTask(t *testing.T) {
 		defer cancel()
 		s.ScheduleLoop(ctx)
 
-		if n := h.hellos.Load(); n > 3 {
+		// setTasks and one loop turn: the root's limit was 3 because its New asked for a hello too (newServiceVia).
+		if n := h.hellos.Load(); n > 2 {
 			t.Fatalf("the standby loop woke %d times in 1.5 s; it should sleep until the idle wake-up", n)
 		}
 		if got, _ := taskByID(s, "fu_1"); !got.Enabled || !got.LastRun.IsZero() {
