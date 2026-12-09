@@ -535,6 +535,8 @@ private struct ExtensionConfigEditorContent: View {
     @State private var pendingConfirm: PendingConfirmAction?
     @State private var launchers: [LauncherView]?
     @State private var loadingLaunchers = false
+    /// The model lists the form's model and effort pickers read (#26266).
+    @State private var catalogs = ExtensionModelCatalogs()
 
     private struct PendingConfirmAction: Identifiable {
         var id: String
@@ -578,8 +580,16 @@ private struct ExtensionConfigEditorContent: View {
                             machines: scopedMachines,
                             launchers: launchers,
                             loadingLaunchers: loadingLaunchers,
+                            scopeFields: formFields,
+                            catalogs: catalogs,
                             onUpdate: { path, value in
                                 applyEdit(path: path, value: value)
+                            },
+                            onPickModel: { path, picked, scopeFields in
+                                pickModel(picked, at: path, scopeFields: scopeFields)
+                            },
+                            onPickLauncher: { path, picked, scopeFields in
+                                Task { await pickLauncher(picked, at: path, scopeFields: scopeFields) }
                             },
                             onConfirmAction: { id, title, message, action in
                                 pendingConfirm = PendingConfirmAction(id: id, title: title, message: message, onConfirm: action)
@@ -620,6 +630,11 @@ private struct ExtensionConfigEditorContent: View {
         .onChange(of: base) { _, newBase in refreshSchema(from: newBase) }
         .task(id: "\(base.ref.kind.rawValue):\(base.ref.id.rawValue):\(scopedManagerID ?? ""):\(IntegrationsPresentation.hasLauncherPickerField(formFields))") {
             await loadLaunchersIfNeeded()
+        }
+        .onChange(of: scopedManagerID) { catalogs.reset() }
+        .task(id: ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig)) {
+            guard let load = catalogLoader else { return }
+            await catalogs.ensureAll(ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig), load: load)
         }
         .alert(
             pendingConfirm?.title ?? "",
@@ -663,12 +678,84 @@ private struct ExtensionConfigEditorContent: View {
     }
 
     private func applyEdit(path: [String], value: JSONValue?) {
-        let updated = ExtensionConfigMerge.setting(activeConfig, at: path, to: value)
+        commit(ExtensionConfigMerge.setting(activeConfig, at: path, to: value))
+    }
+
+    private func commit(_ updated: [String: JSONValue]) {
         if updated == (base.configuration ?? [:]) {
             Task { await store.send(.discardDraft(editor.ref)) }
         } else {
             Task { await store.send(.edit(editor.ref, .extensionConfiguration(updated))) }
         }
+    }
+
+    // MARK: Linked model and effort fields (#26266)
+
+    private var catalogLoader: ExtensionModelCatalogs.Loader? {
+        guard let api = model.hub?.api.manager(scopedManagerID) else { return nil }
+        return { ref in try await ExtensionModel.readModelCatalog(api, ref) }
+    }
+
+    /// The settings as the store has them now (a pick that waited for a list must not edit an older copy).
+    private var currentConfig: [String: JSONValue] {
+        if let now = store.viewState.editor, now.ref == editor.ref, case .extensionConfiguration(let draft)? = now.draft { return draft }
+        return store.viewState.editor?.base?.configuration ?? base.configuration ?? [:]
+    }
+
+    private static func scope(of path: [String], in config: [String: JSONValue]) -> [String: JSONValue] {
+        path.count <= 1 ? config : ExtensionConfigMerge.value(in: config, at: Array(path.dropLast()))?.object ?? [:]
+    }
+
+    private static func setting(_ updates: [String: JSONValue?], in parent: [String], of config: [String: JSONValue]) -> [String: JSONValue] {
+        updates.reduce(config) { out, update in ExtensionConfigMerge.setting(out, at: parent + [update.key], to: update.value) }
+    }
+
+    /// Picks a model; the effort fields that follow it lose a level it doesn't take.
+    private func pickModel(_ picked: String?, at path: [String], scopeFields: [ExtensionField]) {
+        guard let name = path.last, let field = scopeFields.first(where: { $0.name == name }) else { return }
+        let config = activeConfig
+        let row = Self.scope(of: path, in: config)
+        let ref = ExtensionModelFields.catalogRef(model: field, in: row, fields: scopeFields)
+        var updates: [String: JSONValue?] = [name: picked.map(JSONValue.string)]
+        for clear in ExtensionModelFields.clearsAfterModelChange(fields: scopeFields, row: row, modelField: name, launcher: ref?.launcher ?? "",
+                                                                 newModel: picked ?? "", catalog: catalogs.entry(ref)?.catalog) {
+            updates.updateValue(nil, forKey: clear)
+        }
+        commit(Self.setting(updates, in: Array(path.dropLast()), of: config))
+    }
+
+    /// Picks a launcher; the models and efforts that follow it and no longer apply are cleared once its list is known.
+    private func pickLauncher(_ picked: String?, at path: [String], scopeFields: [ExtensionField]) async {
+        guard let name = path.last,
+              let modelField = scopeFields.first(where: { $0.format == "model" && $0.launcherField == name }) else {
+            applyEdit(path: path, value: picked.map(JSONValue.string))
+            return
+        }
+        let parent = Array(path.dropLast())
+        let newLauncher = picked?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let config = activeConfig
+        let machine = ExtensionModelFields.sibling(modelField.machineField, in: Self.scope(of: path, in: config), fields: scopeFields)
+        let ref = ExtensionModelCatalogRef(launcher: newLauncher, machine: machine)
+        let clears = { (config: [String: JSONValue], catalog: LauncherModels?) in
+            ExtensionModelFields.clearsAfterLauncherChange(fields: scopeFields, row: Self.scope(of: path, in: config), launcherField: name,
+                                                          newLauncher: newLauncher, catalog: catalog)
+        }
+        var updates: [String: JSONValue?] = [name: picked.map(JSONValue.string)]
+        let known = catalogs.entry(ref)?.catalog
+        if newLauncher.isEmpty || known != nil {
+            for clear in clears(config, known) { updates.updateValue(nil, forKey: clear) }
+            commit(Self.setting(updates, in: parent, of: config))
+            return
+        }
+        commit(Self.setting(updates, in: parent, of: config))
+        guard let load = catalogLoader else { return }
+        await catalogs.ensure(ref, load: load)
+        let now = currentConfig
+        guard Self.scope(of: path, in: now)[name]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) == newLauncher,
+              let catalog = catalogs.entry(ref)?.catalog else { return }
+        let later = clears(now, catalog)
+        guard !later.isEmpty else { return }
+        commit(Self.setting(Dictionary(uniqueKeysWithValues: later.map { ($0, JSONValue?.none) }), in: parent, of: now))
     }
 }
 
@@ -681,8 +768,17 @@ private struct ExtensionConfigFieldSlice: View {
     let machines: [Machine]
     let launchers: [LauncherView]?
     let loadingLaunchers: Bool
+    /// The fields of the object it sits in: its model, effort and launcher siblings (#26266).
+    let scopeFields: [ExtensionField]
+    let catalogs: ExtensionModelCatalogs
     let onUpdate: ([String], JSONValue?) -> Void
+    let onPickModel: ([String], String?, [ExtensionField]) -> Void
+    let onPickLauncher: ([String], String?, [ExtensionField]) -> Void
     let onConfirmAction: (String, String, String, @escaping () -> Void) -> Void
+
+    private var scopeValues: [String: JSONValue] {
+        path.count <= 1 ? config : ExtensionConfigMerge.value(in: config, at: Array(path.dropLast()))?.object ?? [:]
+    }
 
     private var currentValue: JSONValue? {
         ExtensionConfigMerge.value(in: config, at: path)
@@ -737,7 +833,11 @@ private struct ExtensionConfigFieldSlice: View {
                         machines: machines,
                         launchers: launchers,
                         loadingLaunchers: loadingLaunchers,
+                        scopeFields: field.fields ?? [],
+                        catalogs: catalogs,
                         onUpdate: onUpdate,
+                        onPickModel: onPickModel,
+                        onPickLauncher: onPickLauncher,
                         onConfirmAction: onConfirmAction
                     )
                 }
@@ -805,6 +905,30 @@ private struct ExtensionConfigFieldSlice: View {
                     }
                     .disabled(disabled)
                     .accessibilityIdentifier(fieldID)
+                } else if field.picksModel {
+                    let ref = ExtensionModelFields.catalogRef(model: field, in: scopeValues, fields: scopeFields)
+                    ExtensionModelPicker(
+                        title: field.label,
+                        value: currentValue?.string ?? "",
+                        launcher: ref?.launcher ?? "",
+                        entry: catalogs.entry(ref),
+                        launchers: launchers?.map(\.name),
+                        disabled: disabled,
+                        identifier: fieldID,
+                        onPick: { onPickModel(path, $0, scopeFields) }
+                    )
+                } else if field.picksEffort {
+                    let ref = ExtensionModelFields.catalogRef(effort: field, in: scopeValues, fields: scopeFields)
+                    ExtensionEffortPicker(
+                        title: field.label,
+                        value: currentValue?.string ?? "",
+                        launcher: ref?.launcher ?? "",
+                        model: ExtensionModelFields.sibling(field.modelField, in: scopeValues, fields: scopeFields),
+                        entry: catalogs.entry(ref),
+                        disabled: disabled,
+                        identifier: fieldID,
+                        onPick: { onUpdate(path, $0.map(JSONValue.string)) }
+                    )
                 } else if field.picksMachine {
                     let pickerChoices = ExtensionPickerChoice.machines(
                         field,
@@ -824,13 +948,15 @@ private struct ExtensionConfigFieldSlice: View {
                         current: currentValue?.string,
                         launchers: launchers
                     )
+                    // A launcher a model field follows clears what it no longer offers (#26266).
+                    let followed = scopeFields.contains { $0.picksModel && $0.launcherField == field.name }
                     ExtensionStringChoicePickerControl(
                         label: field.label,
                         choices: pickerChoices,
                         value: currentValue?.string,
                         disabled: disabled,
                         fieldID: fieldID,
-                        onUpdate: { onUpdate(path, $0) }
+                        onUpdate: { followed ? onPickLauncher(path, $0?.string, scopeFields) : onUpdate(path, $0) }
                     )
                 } else {
                     Text(field.label).font(Theme.Font.labelStrong).foregroundStyle(.secondary)

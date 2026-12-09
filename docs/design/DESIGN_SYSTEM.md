@@ -4285,6 +4285,15 @@ A declared list of extension accounts, gateways or similar entries (#9504) belon
 - Removal uses the shared confirmation `Dialog`, names the entry, and says that the entry and its saved secret are deleted **when Save succeeds**. Cancel leaves the draft untouched. A required list keeps only its declared minimum; an optional list can always return to its valid absent state even when a present array would have a positive minimum. If an address participates in configured-network permission, a nearby hint says that saving a changed address clears that entry's secret. These are consequences of the pending configuration write, not claims that merely opening or dismissing the dialog changed hub state.
 - Text and explanations wrap at phone width and the largest accessibility text size; buttons stay on one line using the existing button behavior. Destructive actions remain reachable without horizontal scrolling. Dark and light themes use the same semantic roles as every other settings card.
 
+## Extension object lists and linked model fields (#26266)
+
+A plain object list (rules or routes without secrets) and a model or thinking-effort field use the entry list's surfaces, spacing and type roles; they add no card style, token or page.
+
+- **Object lists.** One card per row: its title (as an entry's), a one-line summary of the row's chat, launcher, model and effort when it has them, its declared fields, and a Remove button that asks nothing (a row holds no secret). The rows shown are the saved ones, else the schema's defaults; editing a default row saves the whole list. **Add entry** stops at the maximum. Removing every row of a list with defaults saves an explicit empty list, and **Restore defaults** then appears to take the list back to its defaults. Rows are not reordered.
+- **Model fields.** A picker whose first choice is **Use launcher default**, then the launcher's listed models as "Name (id)". A channel that passes models on adds **Custom model ID…**, which shows a text field; a fixed channel offers only its own. Before a launcher is chosen the picker is disabled and says to choose one first.
+- **Effort fields.** **Default** (with the model's own level when the list says it), then only the levels the selected model takes; disabled when the model takes none.
+- **Keeping the user's values.** Choosing another launcher or model clears the model and effort that no longer apply, once the new list is known. A saved value that no longer fits (a missing launcher, a model the channel does not list, a level the model does not take) stays selected and marked, with a caution-colored line under the field saying why, until the user changes it.
+
 ## Dashboards (#15017)
 
 Dashboards are pages a conversation drafts and the owner keeps with one tap on Keep; where they live is 4.1, the line under
