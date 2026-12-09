@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
@@ -57,6 +58,26 @@
 
 ## Item profiles
 
+### park-watch-auto-approve
+
+**Title:** Default-off automatic command-watch approval · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Expose `assistant.park_watch_auto_approve` through `persona_settings` and the sparse Assistant settings API.
+   - Show a reversible advanced Agent-automation switch on Web, Apple and Android with localized forbidden-command boundaries.
+2. **Impact**: Owners can reduce repeated watch approval cards without relaxing Persona's forbidden-command rules.
+3. **Rollout**: Default off. When on, non-forbidden watch commands are admitted without reviewer or owner cards; forbidden commands, timeouts and round scoping are unchanged. Draft PR pending deployment and native visual verification.
+4. **Client status**:
+   - **Server** (`experiment`): Admission and restored-execution checks enforce the switch and log automatic admissions; focused regression and mutation checks pass. Pending integration deployment.
+   - **Web** (`experiment`): Standard and Settings v2 automation rows save and read back the switch; focused settings tests and typecheck pass. Light/dark visual review remains.
+   - **iOS** (`experiment`): Agent Follow-Up exposes the switch and sparse write; localized catalog check passes. Xcode build, simulator screenshots and Watch visual verification remain on a macOS host.
+   - **Android** (`experiment`): Assistant governance exposes the switch with en/zh-Hans/ja resources; translation check passes. JDK 21/Gradle compilation and visual verification remain.
+   - **Harmony** (`gap`): No native switch yet; the shared server setting remains available through `persona_settings` and other clients.
+5. **Exit bar**: Deploy the server setting, verify App/Web/Android controls in light and dark, and either add the Harmony control or record its product decision.
+6. **Evidence**:
+   - Issues: [#26458](https://github.com/nwverse/persona/issues/26458)
+   - Paths: `server/internal/assistant/park_watch.go`, `server/internal/assistant/profile.go`, `web/src/views/settings-v2/AutomationPage.tsx`, `apple/Persona/Views/Assistant/AgentFollowUp.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/settings/AssistantGovernanceSections.kt`
+
 ### task-dependencies-and-one-todo-home
 
 **Title:** Task dependencies by title, and one home for every to-do · **Priority:** `P1` · **Kind:** `sync-fix`
@@ -70,13 +91,13 @@
 4. **Client status**:
    - **Server** (`gap`): Tasks lists every owner to-do while Personal To-dos is not loaded; after names any to-do; Core reads carry the prerequisite titles. Pending release.
    - **Web** (`gap`): Blocked by and Blocks sections with links, a task picker for Add blocker, plain wording, and to-do addresses opening in Tasks while Personal To-dos is off. Pending release.
-   - **iOS** (`gap`): Show blocked_by, gate titles and blocks, add a blocker picker, and route to-dos to Tasks while Personal To-dos is off.
+   - **iOS** (`gap`): Blocked by <title> on list rows, Blocked by and Blocks sections with links on the task page, an Add Blocker sheet with a task picker, and to-do links opening in Tasks while Personal To-dos is off (#26928). Pending release.
    - **Android** (`gap`): Android shows to-dos through the legacy list; prerequisites by title and the routing rule come with the Tasks split.
    - **Harmony** (`gap`): The task page still draws gates as kind, raw target and state; replace with Blocked by and Blocks.
 5. **Exit bar**: Every client shows a task's prerequisites by title with a link, lets the owner add one by picking a task, and opens every to-do where its list shows it.
 6. **Evidence**:
-   - Issues: [#26743](https://github.com/nwverse/persona/issues/26743), [#26774](https://github.com/nwverse/persona/issues/26774), [#26775](https://github.com/nwverse/persona/issues/26775)
-   - Paths: `docs/assistant/todos.md`, `schema/wire/task-wait.schema.json`, `web/src/views/tasks/TaskBlockers.tsx`, `server/internal/assistant/todo_pieces.go`
+   - Issues: [#26743](https://github.com/nwverse/persona/issues/26743), [#26774](https://github.com/nwverse/persona/issues/26774), [#26775](https://github.com/nwverse/persona/issues/26775), [#26928](https://github.com/nwverse/persona/issues/26928)
+   - Paths: `docs/assistant/todos.md`, `schema/wire/task-wait.schema.json`, `web/src/views/tasks/TaskBlockers.tsx`, `apple/Persona/Features/TasksKernel/CoreTaskBlockers.swift`, `server/internal/assistant/todo_pieces.go`
 
 ### automatic-memory-organization
 

@@ -199,6 +199,7 @@ Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android r
 | `ChatBox` | user `#E3EDFD`/`#1C2F47`, persona `#F0F0F3`/`#2A2A2E` | `apple/Shared/Design/ChatLayoutTokens.swift:18-23` |
 | `UsageColor` | input, output, cache write, cache read; color-blind checked; same on web. `projectOther` (web `--project-other`), By project's non-development projects (#16530, development takes the accent); a By project chart's other columns at `Theme.Heat.unpicked` (55%) | `apple/Shared/Design/UsageColor.swift:8-19`, `web/src/styles.css` |
 | `Syntax` | eight colors, each 4.5:1 on `codeBackground` | `apple/Shared/Design/Theme.swift:888` |
+| `Export` | iOS conversation image export card canvas/fill/border/shadow, irreversible solid & mosaic mask palettes, and diagonal tiled watermark ink (#26837) | `apple/Shared/Design/Theme.swift` (`Theme.Export`) |
 
 Android mirrors `Shell`, `ChatBox` and the roles hex for hex (`android/core/designsystem/src/main/kotlin/persona/core/designsystem/HomeTokens.kt`).
 
@@ -5240,7 +5241,8 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   sections, then the AI note (`sparkles` in `--ai`, `text-label` `--ink-3`). Key points and Decisions are not shown again.
 - **Action items** use labelled checkboxes and the existing `Button` on both minutes layouts. Before **Add all to
   to-dos**, uncheck any suggestions to leave out. An action already added shows **Added**. The meeting's hand-off
-  dialog uses `SearchField` above its Agent rows to filter by title, computer or workspace.
+  dialog uses `SearchField` above its Agent rows to filter by every word typed in what each row shows (title, computer,
+  workspace), as the to-do's Hand to Agent does; never a folder the row doesn't show (#26991).
 - **Groups.** A titled group is a `section` labelled by its h4 (`text-label` semibold `--ink-2`, a dot in its tint),
   its topics h5. The single untitled group has no heading: a plain grid, each topic an h4. Each topic is an `article`
   labelled by its title.
