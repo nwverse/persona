@@ -71,11 +71,11 @@ func TestLinkInboxTaskURLTriggersForwardAfterAdmission(t *testing.T) {
 		t.Fatalf("link admission did not trigger a forward: sent=%d", got)
 	}
 
-	// The same pass must stay idempotent: another link pass forwards nothing new.
-	s.linkInboxTaskURLs(ctx)
-	time.Sleep(100 * time.Millisecond)
+	// The same pass must stay idempotent: a synchronous re-run of the forward pass
+	// (the triggered goroutine has reached the terminal status above) sends nothing new.
+	s.forwardInboxToTodos(ctx)
 	if got := len(sentToAgent(f)) - before; got > 1 {
-		t.Fatalf("duplicate link pass forwarded again: total new sends=%d, want 1", got)
+		t.Fatalf("duplicate forward pass sent again: total new sends=%d, want 1", got)
 	}
 }
 
