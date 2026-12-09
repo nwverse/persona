@@ -93,6 +93,36 @@ afterEach(() => {
 });
 
 describe("Inbox source recovery", () => {
+  it("stays silent for a built-in the catalog says is only waiting to be set up (never connected), while the connect entry owns it", async () => {
+    hub.graph = {
+      sources: [source("github", "GitHub", false, ["inbox"])],
+      reads: [{ id: "d.persona", extension: "persona" }],
+      extensions: [],
+    };
+    hub.items = [{
+      ref: { kind: "connector", id: "github", manager: "assistant" },
+      origin: "builtin_service", name: "GitHub", capabilities: ["data"],
+      availability: { state: "needs_setup" },
+    }];
+    await mount();
+    expect(banner()).toBeNull();
+  });
+
+  it("still warns when a configured built-in fails to read, even though its graph reading flag is false", async () => {
+    hub.graph = {
+      sources: [source("github", "GitHub", false, ["inbox"])],
+      reads: [{ id: "d.persona", extension: "persona" }],
+      extensions: [],
+    };
+    hub.items = [{
+      ref: { kind: "connector", id: "github", manager: "assistant" },
+      origin: "builtin_service", name: "GitHub", capabilities: ["data"],
+      availability: { state: "unavailable", reason: "runtime_error" },
+    }];
+    await mount();
+    expect(banner()?.querySelector('[role="status"]')?.textContent).toBe("Can't read GitHub");
+  });
+
   it("ignores healthy and inactive sources, and opens the affected source's connection details in one click", async () => {
     hub.graph = {
       sources: [source("mail", "Mail", true), source("off", "Unused source", false, []), source("lark", "Feishu", false, ["inbox"], "d.feishu")],

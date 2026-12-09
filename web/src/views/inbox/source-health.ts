@@ -4,6 +4,7 @@ import type { MailAccount } from "../../lib/agent-settings";
 import { getToken } from "../../lib/api";
 import { isEnabled, listConnectors, storesData } from "../../lib/connectors";
 import { readIntegrationsCatalog, supportsIntegrationsProjection } from "../../lib/integrations-projection";
+import type { IntegrationCatalog } from "../../lib/integrations-projection-wire";
 import { INTEGRATION_SUBSCRIPTION_ALERT_STATES } from "../../lib/integrations-projection-wire";
 import { useMailboxEnabled } from "../../lib/mail";
 import { useShownManager } from "../../lib/manager-choice";
@@ -28,11 +29,22 @@ function connectorView(id: string, extension?: string): IntegrationView {
   return { kind: "connector", id };
 }
 
-/** Inbox Sources already decides which built-ins are active and whether their last pull worked. */
-async function sourceGraphProblems(client: ScopedAssistantClient): Promise<SourceProblem[]> {
+/**
+ * Inbox Sources already decides which built-ins are active and whether their last pull worked. A source the
+ * Integrations catalog classifies as `needs_setup` was never set up (Settings shows "Not set up"): its connect entry
+ * owns that state, so it is not an outage and the banner stays silent. A configured source that genuinely fails is
+ * still `reading: false` and is reported.
+ */
+async function sourceGraphProblems(client: ScopedAssistantClient, catalog?: IntegrationCatalog | null): Promise<SourceProblem[]> {
   const graph = await client.request<SourcesGraph>("/subscriptions/-/graph");
+  const setupOnly = new Set<string>(
+    (catalog?.items ?? [])
+      .filter((item) => item.availability.state === "needs_setup")
+      .map((item) => String(item.ref.id)),
+  );
   return graph.sources.flatMap((source) => {
     if (source.kind !== "builtin" || source.reading !== false || !source.to.length || !source.id.startsWith("b.")) return [];
+    if (setupOnly.has(source.id.slice(2))) return [];
     const read = graph.reads.find((read) => read.id === source.read);
     const extension = graph.extensions.find((ext) => ext.id === read?.extension)?.extension;
     return [{ name: source.name, view: connectorView(source.id.slice(2), extension) }];
@@ -45,7 +57,11 @@ async function legacyConnectorProblems(client: ScopedAssistantClient): Promise<S
     ["not_signed_in", "no_permission", "error"].includes(c.status)).map((c) => ({ name: c.name, view: connectorView(c.id) }));
 }
 
-async function subscriptionAndServiceProblems(client: ScopedAssistantClient, projection: boolean): Promise<SourceProblem[]> {
+async function subscriptionAndServiceProblems(
+  client: ScopedAssistantClient,
+  projection: boolean,
+  catalogTask?: Promise<IntegrationCatalog | null>,
+): Promise<SourceProblem[]> {
   if (!projection) {
     const subscriptions = await listSubscriptions(undefined, client);
     return subscriptions.filter((sub) => (sub.to_inbox || sub.to_kb) && isSubscriptionAlertState(sub.state)).map((sub) => ({
@@ -55,10 +71,12 @@ async function subscriptionAndServiceProblems(client: ScopedAssistantClient, pro
         : { kind: "source", state: subscriptionSourceState(sub.id) },
     }));
   }
-  const { items, availability } = await readIntegrationsCatalog(client);
-  if (availability.some(({ source, availability }) => source === "subscriptions" && availability.reason === "read_failed")) {
+  const catalog = catalogTask ? await catalogTask : await readIntegrationsCatalog(client);
+  if (!catalog) throw new Error("Subscription health unavailable");
+  if (catalog.availability.some(({ source, availability }) => source === "subscriptions" && availability.reason === "read_failed")) {
     throw new Error("Subscription health unavailable");
   }
+  const { items } = catalog;
   const services = items.filter(({ ref, availability }) =>
     ref.kind === "service" && availability.state === "unavailable" &&
     (availability.reason === "not_connected" || availability.reason === "runtime_error"));
@@ -100,7 +118,14 @@ export function useInboxSourceIssues(): { href: string; name: string }[] {
       return { refresh: () => void request.run(read), dispose: request.dispose };
     };
     const reads: ReturnType<typeof reader>[] = [];
-    if (graph) reads.push(reader("sources", () => sourceGraphProblems(client)));
+    // One catalog read per refresh, shared by the graph and subscription readers so the setup/outage split is consistent.
+    let catalogTask: Promise<IntegrationCatalog | null> | null = null;
+    const catalogForRefresh = () => {
+      if (!projection) return Promise.resolve(null);
+      catalogTask ??= readIntegrationsCatalog(client).catch(() => null);
+      return catalogTask;
+    };
+    if (graph) reads.push(reader("sources", async () => sourceGraphProblems(client, await catalogForRefresh())));
     else {
       if (connectors) reads.push(reader("connectors", () => legacyConnectorProblems(client)));
       if (mail) reads.push(reader("mail", async () => {
@@ -112,9 +137,12 @@ export function useInboxSourceIssues(): { href: string; name: string }[] {
         return configured && !connected ? [{ name: t("settings-connectors.lark"), view: connectorView("lark") }] : [];
       }));
     }
-    if (projection || subscriptions || sources) reads.push(reader("subscriptions", () => subscriptionAndServiceProblems(client, projection)));
+    if (projection || subscriptions || sources) reads.push(reader("subscriptions", () => subscriptionAndServiceProblems(client, projection, catalogForRefresh())));
     if (!reads.length) return;
-    const refresh = () => reads.forEach((read) => read.refresh());
+    const refresh = () => {
+      catalogTask = null;
+      reads.forEach((read) => read.refresh());
+    };
     const stopPoll = visiblePoll(refresh, HEALTH_REFRESH_MS, documentPage);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refreshSoon = () => {
