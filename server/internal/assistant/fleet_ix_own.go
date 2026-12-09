@@ -17,7 +17,7 @@ import (
 
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
 
-// answerQuestion answers as an assistant; self is the trusted answering conversation ("" for a delegate).
+// answerQuestion answers as an assistant; self is the trusted conversation ("" for an automatic delegate).
 func (s *Service) answerQuestion(ctx context.Context, machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
 	if strings.HasPrefix(id, "orcaitem_") {
 		return false, false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
@@ -52,8 +52,7 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 	return true, sent, nil
 }
 
-// endedStatus is how a card that resolve found no longer pending (err) ended: the claim's when another answer took
-// it a moment ago (#1230), else the history's.
+// endedStatus maps a no-longer-pending answer to its outcome: another answer wins only when it just happened.
 func (s *Service) endedStatus(ctx context.Context, id string, err error) string {
 	if just := (*answeredJustNow)(nil); errors.As(err, &just) {
 		return just.status
