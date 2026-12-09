@@ -85,7 +85,7 @@ Record agreed work/reminders; run via task_plan. Open title/due duplicates reuse
       "items": {
         "type": "string"
       },
-      "description": "Any to-do IDs to finish first."
+      "description": "To-dos to finish first."
     },
     "repository_bindings": {
       "type": "object",

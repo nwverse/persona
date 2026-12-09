@@ -4961,7 +4961,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Any to-do IDs to finish first."
+          "description": "To-dos to finish first."
         },
         "repository_bindings": {
           "type": "object",

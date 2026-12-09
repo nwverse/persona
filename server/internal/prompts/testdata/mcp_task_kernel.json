@@ -552,7 +552,7 @@
   },
   "task_gates/zh-Hans": {
     "Name": "task_gates",
-    "Description": "查看或修改任务开始前要等的事（前置条件）。add 需要 kind 和 target（要先完成的任务 ID、PR URL 或人工检查标识）；satisfy 和 remove 需要 gate_id。仅可在用户确认后用 satisfy 解除人工检查。对用户用白话说（「等 A 做完再开始」），不说「门禁」「gate」。",
+    "Description": "查看或修改任务的前置条件。add 需 kind 和 target（先完成的任务 ID、PR URL 或人工检查标识）；satisfy/remove 需 gate_id。用户确认才 satisfy 人工检查。对用户说白话。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
