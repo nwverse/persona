@@ -206,12 +206,13 @@ func NewBusHub(o BusOptions) *BusHub {
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
 				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes}
 			capabilities = append(capabilities, taskCapabilities()...)
+			capabilities = append(capabilities, assistantwire.CapabilityTodoDecisionLater)
 			if reviewEnabled {
 				capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 			}
 			capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityFeedTail,
 				assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
-				assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityTodoDecisionLater, assistantwire.CapabilityModelRoles)
+				assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles)
 			b.mu.Lock()
 			svc := b.svc
 			b.mu.Unlock()
