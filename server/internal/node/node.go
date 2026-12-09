@@ -59,15 +59,16 @@ type Node struct {
 	usageDirs usageDirsOn
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
-	managerInfoOnce       sync.Once
-	sourceSend            atomic.Bool
-	managerToolVisibility atomic.Bool
-	managerNetTunnel      atomic.Bool
-	managerRouteLeases    atomic.Bool
-	managerListPatch      atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
-	managerGoalWait       atomic.Bool // the manager answers structured goal wait queries
-	routeFences           routeFenceState
-	netTunnels            netTunnelState
+	managerInfoOnce           sync.Once
+	sourceSend                atomic.Bool
+	managerToolVisibility     atomic.Bool
+	managerNetTunnel          atomic.Bool
+	managerRouteLeases        atomic.Bool
+	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
+	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries
+	worktreeCacheSweepRunning atomic.Bool
+	routeFences               routeFenceState
+	netTunnels                netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
 	// already merged, and when a merge that failed is tried again.
@@ -3190,10 +3191,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return res, err
 	case "terminal.watch":
 		var a struct {
-			Control *termControl `json:"control"`
+			Control *termControl            `json:"control"`
+			Pace    devicewire.TerminalPace `json:"pace"`
 		}
 		_ = json.Unmarshal(params, &a)
-		return n.terminalWatch(ctx, p.SessionID, a.Control)
+		return n.terminalWatch(ctx, p.SessionID, a.Control, a.Pace)
+	case devicewire.MethodTerminalPace:
+		var a devicewire.TerminalPaceParams
+		if err := json.Unmarshal(params, &a); err != nil {
+			return nil, err
+		}
+		if s := n.termStreamOf(string(a.SessionID)); s != nil {
+			s.setPace(a.Pace)
+		}
+		return map[string]bool{"ok": true}, nil
 	case "panes.list": // the terminal browser: every workspace, tab and pane, agent or shell (panes.go)
 		n.configured()
 		res, err := n.listPanes(ctx)
