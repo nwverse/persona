@@ -29,7 +29,7 @@ import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/Di
 import { Icon } from "../../ui/icons";
 import { LauncherEffortSelect } from "../../ui/LauncherEffortSelect";
 import { Group, Pill, Row } from "./SettingsParts";
-import { MANAGER_HEADER } from "../../lib/manager-choice";
+import { MANAGER_HEADER, sameManager } from "../../lib/manager-choice";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { ApiModelSelect, ModelIdValidation } from "./ApiModelSelect";
 import { DirectAPIEditor, DirectEffortSelect, directEffortState } from "./DirectAPIEditor";
@@ -83,7 +83,8 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   const resettingRef = useRef(false);
   const [activeProfileName, setActiveProfileName] = useState<string | undefined>(undefined);
   const [rolesRefresh, setRolesRefresh] = useState(0);
-  const rolesSupported = useStore((state) => state.features.includes(MODEL_ROLES_FEATURE));
+  const rolesEnabled = useStore(({ features, assistant }) => features.includes(MODEL_ROLES_FEATURE)
+    && assistant?.collaboration_roles === true && sameManager(assistant.manager, manager));
   // Each load's number: only the latest one's answer is shown, so an older GET still on its way (the first one, a
   // Refresh) cannot put back what a save's reload has just replaced.
   const loads = useRef(0);
@@ -236,12 +237,12 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
           </div>
         </div>
       )}
-      {data && rolesSupported && <CollaborationRoles manager={manager} providers={data.providers} refresh={rolesRefresh} onChanged={() => void load(true)} />}
+      {data && rolesEnabled && <CollaborationRoles manager={manager} providers={data.providers} refresh={rolesRefresh} onChanged={() => void load(true)} />}
       <ModelProfiles
         manager={manager}
         providers={data?.providers}
         purposes={data?.purposes}
-        rolesSupported={rolesSupported}
+        rolesSupported={rolesEnabled}
         onActiveProfileChange={(profile) => setActiveProfileName(profile?.name || profile?.id)}
         onChanged={() => void reload()}
         onJump={onJump}

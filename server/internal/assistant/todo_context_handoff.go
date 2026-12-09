@@ -17,6 +17,7 @@ import (
 const (
 	handoffStrategyFreshFull        = "fresh_full_summary"
 	handoffStrategyOriginalRerun    = "rerun_original_request"
+	handoffGeneratorDeterministicV1 = "deterministic_v1"
 	handoffGeneratorDeterministicV2 = "deterministic_v2"
 
 	handoffDeliveryPending  = "pending"

@@ -67,15 +67,15 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 				t.Fatalf("capture lost launcher field %s", field.Name)
 			}
 		}
-		// Daily follows Main chat and dev follows New Agents.
-		core, dev := p.Tiers["daily"], p.Tiers["dev"]
-		if core.Description == "" || dev.Description == "" || len(p.Tiers) != 5 {
+		// With Roles off, core follows Main chat and dev follows New Agents.
+		core, dev := p.Tiers["core"], p.Tiers["dev"]
+		if core.Description == "" || dev.Description == "" || len(p.Tiers) != 2 {
 			t.Fatalf("captured tiers lack descriptions: %+v", p.Tiers)
 		}
 		core.Description, dev.Description = "", ""
 		core.DisplayName, dev.DisplayName = "", ""
 		// Each answers to its older name too, as a migrated one does (#15010).
-		if !core.Equal(models.ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"core", "strong"}}) ||
+		if !core.Equal(models.ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"strong"}}) ||
 			!dev.Equal(models.ModelTier{Launcher: "current", Model: "test-agents", Aliases: []string{"standard"}}) {
 			t.Fatalf("tiers are not the current configuration: %+v", p.Tiers)
 		}
@@ -93,7 +93,7 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 	profilesOf(t, s)
 	requireProfileStoreUnchanged(t, st.memStore, before, puts)
 
-	// Capture copies live roles into the selected profile.
+	// Recapturing an existing profile with Roles off leaves its tier definitions intact.
 	if err := st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{Revision: 4,
 		Binding: ModelBinding{Provider: "launcher.current", Model: "test-later", ConfigDir: models.AssistantConfigDirLegacy}}); err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 	}
 	v = profilesOf(t, s)
 	if v.Profiles[0].Purposes["assistant"].Model != "test-later" ||
-		v.Profiles[0].Tiers["daily"].Model != "test-later" || v.Profiles[0].Tiers["custom"].Launcher != "" || v.Profiles[1].Purposes["assistant"].Model != "test-chat" || v.Active != "" {
+		!reflect.DeepEqual(v.Profiles[0].Tiers, customTiers) || v.Profiles[1].Purposes["assistant"].Model != "test-chat" || v.Active != "" {
 		t.Fatalf("capture applied or overwrote other profile data: %+v", v)
 	}
 	if got, err := s.models().ModelRecord(ctx, "assistant"); err != nil || got.Binding.Model != "test-later" || got.Revision != 4 {
@@ -1470,6 +1470,7 @@ func TestGoldenAssistantSnapshotTiers(t *testing.T) {
 // an edit of something else pass over it, and a tier edit checks only the tier it edits.
 func TestLegacyTierModelBlocksNothing(t *testing.T) {
 	s, _, st := modelService(t)
+	setCollaborationRoles(t, s, true)
 	ctx := context.Background()
 	for _, id := range []string{"assistant", "agent.new"} {
 		if err := st.PutSetting(ctx, models.ModelRecordKey(id), models.ModelRecord{Revision: 1, Binding: ModelBinding{Provider: "launcher.claude", Model: "old+model"}}); err != nil {
@@ -1507,6 +1508,7 @@ func TestLegacyTierModelBlocksNothing(t *testing.T) {
 
 func TestProfileSettingsRequireSavedProfilesForProfileEdits(t *testing.T) {
 	s, f, store := modelService(t)
+	setCollaborationRoles(t, s, true)
 	ctx := t.Context()
 	before, puts := profileStoreSnapshot(store.memStore)
 	if _, err := s.getModelProfileBindings(ctx); !errors.Is(err, models.ErrModelProfileEmpty) {
@@ -1541,6 +1543,7 @@ func TestProfileSettingsRequireSavedProfilesForProfileEdits(t *testing.T) {
 
 func TestSettingsEditsStandaloneRole(t *testing.T) {
 	s, _, _ := modelService(t)
+	setCollaborationRoles(t, s, true)
 	ctx := t.Context()
 	proposal, err := s.setModelTiers(ctx, json.RawMessage(`{"tier":"writing","model":"draft-model","prompt":"Start with an outline."}`))
 	if err != nil {

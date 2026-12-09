@@ -20,11 +20,18 @@ type modelRoleInput struct {
 }
 
 func (c *Component) modelRoleRoutes() {
-	view := func(w http.ResponseWriter, r *http.Request) {
+	allowed := func(w http.ResponseWriter, r *http.Request) bool {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_profiles.err_role"))
-			return
+			return false
 		}
+		if !c.collaborationRolesEnabled(r.Context()) {
+			apierr.Write(w, http.StatusConflict, i18n.Err("assistant-model_profiles.err_roles_disabled"))
+			return false
+		}
+		return true
+	}
+	writeCatalog := func(w http.ResponseWriter, r *http.Request) {
 		ctx := c.host.WithRequestDeviceMemo(r.Context())
 		roles, err := c.modelRolesView(ctx)
 		if err != nil {
@@ -34,8 +41,7 @@ func (c *Component) modelRoleRoutes() {
 		apierr.WriteJSON(w, roles)
 	}
 	edit := func(w http.ResponseWriter, r *http.Request) {
-		if !requestrole.Full(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_profiles.err_role"))
+		if !allowed(w, r) {
 			return
 		}
 		remove := r.Method == http.MethodDelete
@@ -77,9 +83,13 @@ func (c *Component) modelRoleRoutes() {
 		}
 		c.host.ProfileChanged(ctx)
 		c.ProfileEvent(ctx, catalog.state.Active)
-		view(w, r)
+		writeCatalog(w, r)
 	}
-	c.host.Handle("GET /api/v1/model-roles", view)
+	c.host.Handle("GET /api/v1/model-roles", func(w http.ResponseWriter, r *http.Request) {
+		if allowed(w, r) {
+			writeCatalog(w, r)
+		}
+	})
 	c.host.Handle("PUT /api/v1/model-roles/{id}", edit)
 	c.host.Handle("DELETE /api/v1/model-roles/{id}", edit)
 }

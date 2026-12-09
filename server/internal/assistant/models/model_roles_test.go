@@ -55,7 +55,7 @@ func newProfileRouteTestComponent(t *testing.T) (*Component, *profileRouteTestHo
 		reviewCodeHost: &reviewCodeHost{
 			base:     base,
 			mux:      http.NewServeMux(),
-			settings: NewSettingsView("server", "conv-main", "server", "claude", "", nil),
+			settings: NewSettingsView("server", "conv-main", "server", "claude", "", nil, true),
 		},
 		store: &profileRouteTestStore{},
 	}
@@ -191,6 +191,36 @@ func TestSupervisionRoleUsesOnePurposeBinding(t *testing.T) {
 	}
 	if got := readTestModelRoles(t, h).Roles["supervise"]; !got.Inherited || got.Model == "from-purpose" || got.Prompt != "Look for missing evidence." {
 		t.Fatalf("restored built-in role: %+v", got)
+	}
+}
+
+func TestDisabledRoleCatalogKeepsSavedRoles(t *testing.T) {
+	c, h := newProfileRouteTestComponent(t)
+	ctx := t.Context()
+	const path = "/api/v1/model-roles/custom"
+	body := fmt.Sprintf(`{"revision":%d,"launcher":"claude","model":"example-model","prompt":"Check the result."}`, readTestModelRoles(t, h).Revision)
+	if got := h.do(http.MethodPut, path, body); got.Code != http.StatusOK {
+		t.Fatalf("save role: %d %s", got.Code, got.Body)
+	}
+	before := readTestModelRoles(t, h)
+	writes := h.store.writes.Load()
+	h.settings.collaborationRoles = false
+	if got := h.do(http.MethodGet, "/api/v1/model-roles", ""); got.Code != http.StatusConflict {
+		t.Fatalf("read while off: %d %s", got.Code, got.Body)
+	}
+	if got := h.do(http.MethodDelete, fmt.Sprintf("%s?revision=%d", path, before.Revision), ""); got.Code != http.StatusConflict {
+		t.Fatalf("delete while off: %d %s", got.Code, got.Body)
+	}
+	if profile, err := c.ActiveTiers(ctx); err != nil || profile != nil {
+		t.Fatalf("standalone roles while off: %+v, %v", profile, err)
+	}
+	if _, err := c.PickTierCandidate(ctx, "custom", TierFacts{}); err == nil {
+		t.Fatal("resolved a standalone role while off")
+	}
+	h.settings.collaborationRoles = true
+	after := readTestModelRoles(t, h)
+	if before.Revision != after.Revision || !before.Roles["custom"].ModelTier.Equal(after.Roles["custom"].ModelTier) || h.store.writes.Load() != writes {
+		t.Fatalf("disabling roles changed the saved catalog: before %+v, after %+v", before, after)
 	}
 }
 

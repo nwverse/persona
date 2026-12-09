@@ -543,7 +543,7 @@ func (c *Component) ModelProfileRoutes() {
 			return
 		}
 		ctx := r.Context()
-		_, err := c.SaveModelProfile(ctx, in.Revision, r.PathValue("id"), RequestActor(r), func(p *ModelProfile, _ bool) error {
+		_, err := c.SaveModelProfile(ctx, in.Revision, r.PathValue("id"), RequestActor(r), func(p *ModelProfile, exists bool) error {
 			p.Name, p.Description = in.Name, in.Description
 			if !in.Capture {
 				p.Purposes, p.Launchers, p.Tiers = in.Purposes, in.Launchers, mergeTierInput(p.Tiers, in.Tiers, in.tierFields)
@@ -556,7 +556,7 @@ func (c *Component) ModelProfileRoutes() {
 			p.Purposes, p.Launchers = purposes, launchers
 			if in.Tiers != nil {
 				p.Tiers = mergeTierInput(p.Tiers, in.Tiers, in.tierFields)
-			} else {
+			} else if !exists || c.collaborationRolesEnabled(ctx) {
 				p.Tiers = tiers
 			}
 			return nil

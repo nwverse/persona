@@ -676,10 +676,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, taskPrompt)
-	prompt = withRoleInstruction(fit.Agent, prompt, tierPickRes)
+	prompt = s.withRoleInstruction(ctx, fit.Agent, prompt, tierPickRes)
 	if handoff != nil && !freshRerun {
 		handoffContext := strings.TrimSpace(handoff.Summary)
-		if handoff.Budget != nil {
+		if handoff.Budget != nil && s.collaborationRolesEnabled(ctx) {
 			handoffContext = strings.TrimSpace(prompts.RenderEngineHandoffMessage(prompts.EngineHandoffMessage{
 				From: handoff.SourceAgent, To: handoff.TargetAgent, Model: handoff.TargetModel,
 				FromTier: handoff.SourceTier, ToTier: handoff.TargetTier, HandoffID: handoff.ID, TodoID: handoff.TodoID,

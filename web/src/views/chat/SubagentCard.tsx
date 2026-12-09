@@ -40,6 +40,7 @@ export interface SubagentCardProps {
   mid: string;
   sid?: string;
   scope?: string;
+  collaborationRoles?: boolean;
   /** Explicit subagent metadata (`null` for none) skips `subagents` and `ChatContext.subagents` lookup. */
   subagent?: Subagent | null;
   /** Explicit session subagent list skips `ChatContext.subagents` lookup when `subagent` is omitted. */
@@ -182,6 +183,7 @@ interface SubagentCardViewProps extends SubagentCardResolvedContextProps {
 
 function SubagentCardView({
   step,
+  collaborationRoles,
   status,
   mid,
   sid,
@@ -204,7 +206,7 @@ function SubagentCardView({
   const readOnly = useReadOnlyFile();
   const call = use.tool_use_id ?? use.id;
   const inp = (use.tool_input ?? {}) as Record<string, unknown>;
-  const role = collaborationHandle(use);
+  const role = collaborationRoles === true ? collaborationHandle(use) : undefined;
   const receipt = role !== undefined ? collaborationReceipt(result?.text) : undefined;
   const meta = subagent !== undefined ? (subagent ?? undefined) : (
     subagentFor(resolvedSubagents ?? [], use) ??
@@ -297,7 +299,7 @@ function SubagentCardView({
   );
   if (role !== undefined) {
     return (
-      <section className="min-w-0" data-collaboration-role={role}>
+      <section className="min-w-0" data-collaboration-role={role} data-tool-use={use.tool_use_id} data-items={stepItems.map((item) => item.id).join(" ")}>
         <CollaborationHeader name={launch?.preset_display_name || launch?.preset || role || t("chat-lines.collaborator")} running={running}
           failed={status === "failed" || status === "stopped"}
           status={running ? t("chat-lines.supervision_running") : status === "completed" ? t("chat-lines.supervision_done") : undefined}

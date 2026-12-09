@@ -114,12 +114,15 @@ func (c *Component) PickTierCandidate(ctx context.Context, tier string, facts Ti
 	if p == nil {
 		var dangling string
 		var err error
-		p, dangling, err = c.activeRoleCatalog(ctx)
+		p, dangling, err = c.executionTierCatalog(ctx)
 		if err != nil {
 			return TierPick{}, err
 		}
-		if dangling != "" && strings.TrimPrefix(strings.TrimSpace(tier), "@") != SuperviseRole {
+		if dangling != "" && (p == nil || strings.TrimPrefix(strings.TrimSpace(tier), "@") != SuperviseRole) {
 			return TierPick{}, missingRoleProfile(dangling)
+		}
+		if p == nil {
+			return TierPick{}, i18n.ErrEnglish("assistant-model_profiles.err_no_active_profile")
 		}
 		active = true
 	}

@@ -186,6 +186,9 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 			return nil, http.StatusConflict, "handoff_in_progress", claimErr
 		}
 	}
+	if (req.Rerun || req.Tier != "" || req.Speed != "") && !s.collaborationRolesEnabled(ctx) {
+		return nil, http.StatusConflict, "collaboration_roles_disabled", i18n.Err("assistant-model_profiles.err_roles_disabled")
+	}
 	todo, ok := s.todoNow(todoID)
 	if !ok {
 		return nil, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found")
@@ -347,7 +350,7 @@ func (s *Service) continuationSnapshot(ctx context.Context, todo Todo, pred todo
 		targetTier = cmp.Or(task.Resolved.Preset, targetTier)
 	}
 	targetContext := task.Context
-	if targetTier != "" && !task.freshRerun {
+	if targetTier != "" && !task.freshRerun && s.collaborationRolesEnabled(ctx) {
 		if catalog, err := s.models().ActiveTiers(ctx); err == nil && catalog != nil {
 			targetContext += "\n" + catalog.Tiers[targetTier].Prompt
 		}
@@ -385,7 +388,7 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 		tier = cmp.Or(resolved.Preset, tier)
 	}
 	if task.HandoffOperationID == "" {
-		if !pred.switchTo(task.Machine, launcher, agent, model, tier).any() {
+		if !s.classifyContinuationSwitch(ctx, pred, task.Machine, launcher, agent, model, tier).any() {
 			return nil, nil
 		}
 		task.HandoffOperationID = "op_" + randomHex(12)

@@ -1025,6 +1025,7 @@ export type ChatLine =
   | { kind: "apiError"; id: string; item: Item; info: APIErrorInfo; count: number };
 
 export interface ChatLinesOptions {
+  collaborationRoles?: boolean;
   /** The agent is at work: the last exchange is the live one. */
   live?: boolean;
   /** Fold quiet background rounds in the main and leader conversations. A scheduled task's prompt stays hidden
@@ -1180,7 +1181,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   if (opts.live && !liveId) append([{ kind: "segment", id: "live", seg: { id: "live", steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] }, live: true }], [], true);
   flush();
   lineUsage(out, items);
-  const lines = markModelChanges(foldRecaps(foldAPIErrors(out)));
+  const lines = markModelChanges(foldRecaps(foldAPIErrors(out)), opts.collaborationRoles);
   if (background) hideScheduledPrompts(lines);
   let previous: string | undefined;
   for (const line of lines) {

@@ -1551,6 +1551,13 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 	s.waitSpaceBackfillScan()
 }
 
+func setCollaborationRoles(t testing.TB, s *Service, on bool) {
+	t.Helper()
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.CollaborationRoles = &on; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // todoNow is todo id as the assistant has it now ({} when there is none).
 func todoNow(s *Service, id string) Todo {
 	t, _ := s.todoNow(id)

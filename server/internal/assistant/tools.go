@@ -1216,7 +1216,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Pool != "" {
 			params["require_launcher"] = true // as fitted above: the node does not swap the pool's launcher either
 		}
-		prompt := withRoleInstruction(fit.Agent, a.Prompt, tierChoice)
+		prompt := s.withRoleInstruction(ctx, fit.Agent, a.Prompt, tierChoice)
 		if a.Ultracode {
 			params["ultracode"] = true
 		}

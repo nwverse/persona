@@ -174,13 +174,15 @@ type SettingsView struct {
 	defaultPermissionMode string
 	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
 	limitFallbacks []string
+
+	collaborationRoles bool
 }
 
 // NewSettingsView is the settings the models read: the assistant's own computer, the main conversation and the
 // computer it runs on, the main chat's launcher, new conversations' permission mode and the usage-limit fallbacks.
-func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string) SettingsView {
+func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string, collaborationRoles bool) SettingsView {
 	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
-		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks}
+		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks, collaborationRoles: collaborationRoles}
 }
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.

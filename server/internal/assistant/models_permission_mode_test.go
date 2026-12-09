@@ -673,6 +673,7 @@ func TestModelProfilePermissionModeValidationAndCapture(t *testing.T) {
 	// Capture preserves purpose permission_mode and leaves the generated presets' permission modes empty.
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: "bypassPermissions"})
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: "acceptEdits"})
+	setCollaborationRoles(t, s, true)
 	purposes, _, tiers, err := s.models().CaptureModels(ctx)
 	if err != nil {
 		t.Fatalf("captureModels: %v", err)

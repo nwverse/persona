@@ -49,11 +49,8 @@ func handoffBriefRevision(brief *TaskBrief) string {
 // enrich the brief and decisions when available, and record gaps otherwise.
 func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBuildInput) TodoContextHandoff {
 	now := time.Now().UTC()
+	compact := s.collaborationRolesEnabled(ctx)
 	h := TodoContextHandoff{
-		handoffMetadata: handoffMetadata{
-			SourceModel: in.source.model(), SourceTier: in.source.tier,
-			TargetModel: in.targetModel, TargetTier: in.targetTier,
-		},
 		ID:             "handoff_" + randomHex(8),
 		OperationID:    in.operationID,
 		TodoID:         in.todo.ID,
@@ -66,11 +63,15 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 		TargetAgent:    in.targetAgent,
 		BriefRevision:  handoffBriefRevision(in.brief),
 		Strategy:       handoffStrategyFreshFull,
-		Generator:      handoffGeneratorDeterministicV2,
+		Generator:      handoffGeneratorDeterministicV1,
 		SupersedesID:   in.supersedesID,
 		DeliveryStatus: handoffDeliveryPending,
 		CreatedAt:      now,
 		UpdatedAt:      now,
+	}
+	if compact {
+		h.Generator = handoffGeneratorDeterministicV2
+		h.handoffMetadata = handoffMetadata{SourceModel: in.source.model(), SourceTier: in.source.tier, TargetModel: in.targetModel, TargetTier: in.targetTier}
 	}
 	if in.rerun {
 		h.Strategy, h.Summary = handoffStrategyOriginalRerun, in.prompt
@@ -107,7 +108,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	if len(turns) > len(remainingTurns) {
 		initialSeq = turns[0].Seq
 	}
-	if initialPrompt == "" && transcriptTruncated && len(h.SourceRanges) > 0 {
+	if compact && initialPrompt == "" && transcriptTruncated && len(h.SourceRanges) > 0 {
 		initialPrompt, initialSeq = s.handoffOpeningPrompt(ctx, h.SourceRanges[0])
 		if initialPrompt != "" {
 			initialSource = todohandoff.TranscriptSourceHint(h.SourceMachine, h.SourceSession)
@@ -119,15 +120,22 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	for _, gap := range h.MissingSources {
 		data.MissingSources = append(data.MissingSources, prompts.TodoContextGap(gap))
 	}
+	options := todohandoff.LegacySnapshotOptions()
+	if compact {
+		options = todohandoff.NewSnapshotOptions(s.handoffTargetTokenCap(ctx, in.targetLauncher, in.targetModel), in.prompt, in.context, seqs, initialSeq)
+	}
 	snapshot := todohandoff.RenderSnapshot(
 		data,
 		initialSource,
 		todohandoff.TranscriptSourceHint(h.SourceMachine, h.SourceSession),
 		preserveOpening,
-		todohandoff.NewSnapshotOptions(s.handoffTargetTokenCap(ctx, in.targetLauncher, in.targetModel), in.prompt, in.context, seqs, initialSeq),
+		options,
 	)
 	budget, ranges := snapshot.Budget(), snapshot.SourceRanges()
-	h.Summary, h.Budget = snapshot.Text(), &budget
+	h.Summary = snapshot.Text()
+	if compact {
+		h.Budget = &budget
+	}
 	h.SourceRanges = make([]HandoffSourceRange, len(ranges))
 	for i, span := range ranges {
 		h.SourceRanges[i] = HandoffSourceRange(span)

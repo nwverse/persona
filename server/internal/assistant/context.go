@@ -251,6 +251,9 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 }
 
 func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
+	if !s.collaborationRolesEnabled(ctx) {
+		return
+	}
 	profile, err := s.models().RoleSnapshot(ctx)
 	if err != nil || profile == nil {
 		return

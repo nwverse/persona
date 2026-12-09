@@ -235,7 +235,7 @@ describe("SubagentCard with controlled props", () => {
       text: JSON.stringify({ session_id: "review-session", launch: { preset: "review" } }),
     });
     step.use.tool_name = "task_spawn";
-    await mount({ step, expanded: true, onOpenFull: null });
+    await mount({ step, collaborationRoles: true, expanded: true, onOpenFull: null });
 
     const role = host.querySelector('[data-collaboration-role="review"]')!;
     const trace = Array.from(role.querySelectorAll("button")).find((button) => button.textContent === t("chat-lines.collaboration_trace"))!;

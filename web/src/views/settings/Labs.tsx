@@ -12,6 +12,7 @@ import { ASSISTANT_LABS, TERMINAL_LABS_ID, unseenLabs, visibleLabs, type LabId }
 import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
+import { collaborationRolesLabsSource } from "../../lib/labs-collaboration-roles";
 import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
 import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
@@ -55,6 +56,7 @@ const assistantSources = {
   todos_v2: todosV2LabsSource,
   tasks_kernel: tasksKernelLabsSource,
   timeline_highlights: timelineHighlightsLabsSource,
+  collaboration_roles: collaborationRolesLabsSource,
   agents_highlights: agentsHighlightsLabsSource,
   settings_v2: settingsV2LabsSource,
 };

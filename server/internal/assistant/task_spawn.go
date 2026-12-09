@@ -15,13 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type taskSpawnLaunchKey struct{}
 
-func withRoleInstruction(agent, prompt string, pick *models.TierPick) string {
-	if pick == nil || pick.Bypass {
+func (s *Service) withRoleInstruction(ctx context.Context, agent, prompt string, pick *models.TierPick) string {
+	if pick == nil || pick.Bypass || pick.Tier.Prompt == "" || !s.collaborationRolesEnabled(ctx) {
 		return prompt
 	}
 	return agentprompt.WithContext(agent, prompt, pick.Tier.Prompt)
@@ -30,17 +31,24 @@ func withRoleInstruction(agent, prompt string, pick *models.TierPick) string {
 // taskSpawn keeps a separate coding session on its caller's task. Unlike a leader's task_plan, it creates no task,
 // role or supervision level. The node supplies the caller; none of those identities come from tool arguments.
 func (s *Service) taskSpawn(ctx context.Context, machine, session string, args json.RawMessage) (string, error) {
-	var a struct {
+	type inheritedInput struct {
 		Title  string `json:"title"`
 		Prompt string `json:"prompt"`
+	}
+	var a struct {
+		inheritedInput
 		Tier   string `json:"tier"`
 		Model  string `json:"model"`
 		Effort string `json:"effort"`
 		Speed  string `json:"speed"`
 	}
+	var dst any = &a.inheritedInput
+	if s.collaborationRolesEnabled(ctx) {
+		dst = &a
+	}
 	dec := json.NewDecoder(bytes.NewReader(args))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&a); err != nil {
+	if err := dec.Decode(dst); err != nil {
 		return "", fmt.Errorf("task_spawn arguments: %w", err)
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
@@ -166,7 +174,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		return "", fmt.Errorf("child %s/%s was not linked: %w; stop result: %v; tell your supervisor", mid, sid, err, stopErr)
 	}
 	s.recordSubagentLink(mid, sid, machine, session, proto.SubagentOriginSpawned)
-	if child.Resolved != nil {
+	if override && child.Resolved != nil {
 		s.recordCustodyResolvedLaunch(startCtx, mid, sid, *child.Resolved, launchCustodyMeta{
 			ParentMachine: machine, ParentSession: session, Origin: proto.SubagentOriginSpawned, TodoID: t.ID,
 		})
@@ -240,8 +248,12 @@ func (s *Service) spawnTask(ctx context.Context, machine, session string) (Todo,
 }
 
 func (s *Service) spawnTools(ctx context.Context, machine, session string) []proto.Tool {
-	if _, ok := s.spawnTask(ctx, s.canonical(machine), session); ok {
+	if _, ok := s.spawnTask(ctx, s.canonical(machine), session); !ok {
+		return nil
+	}
+	if s.collaborationRolesEnabled(ctx) {
 		return toolsNamed([]string{"task_spawn"})
 	}
-	return nil
+	tool := prompts.InheritedTaskSpawnTool(s.toolLanguage(ctx))
+	return []proto.Tool{{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema}}
 }

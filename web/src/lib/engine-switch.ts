@@ -25,6 +25,13 @@ export interface EngineSwitch {
 /** The engines a conversation moves between. */
 const ENGINES = ["claude", "codex", "agy"];
 
+/** Legacy chats show only the original cross-engine divider and the inline text it already supports. */
+export function legacyEngineSwitch(sw: EngineSwitch | undefined): EngineSwitch | undefined {
+  if (!sw?.handoffId) return sw;
+  const { from, to, model, resumed, text } = sw;
+  if (from !== to && ENGINES.includes(from) && ENGINES.includes(to)) return { from, to, model, resumed, text };
+}
+
 /** The switch a parsed `<persona-context>` block stands for (lib/turns.ts Context, its attributes already unescaped):
  *  only an engine-switch block from one known engine to the other. Any other block, a pasted one naming something else
  *  included, is undefined (it stays an ordinary context). */

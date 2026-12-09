@@ -11,9 +11,10 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 vi.mock("./ConfigurationManager", () => ({ ConfigurationManager: ({ children }: { children: (id: string) => unknown }) => children("assistant") }));
-const { flags } = vi.hoisted(() => ({ flags: { features: [] as string[] } }));
-vi.mock("./ModelProfiles", () => ({ ModelProfiles: ({ onChanged }: { onChanged: () => void }) => <button data-testid="profiles" onClick={onChanged} /> }));
-vi.mock("../../lib/store", () => ({ useStore: (select: (s: { machines: []; features: string[] }) => unknown) => select({ machines: [], features: flags.features }) }));
+const { flags } = vi.hoisted(() => ({ flags: { features: [] as string[], assistant: null as { manager: string; collaboration_roles?: boolean } | null } }));
+vi.mock("./ModelProfiles", () => ({ ModelProfiles: ({ onChanged, rolesSupported }: { onChanged: () => void; rolesSupported: boolean }) =>
+  <button data-testid="profiles" data-roles-enabled={rolesSupported} onClick={onChanged} /> }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags & { machines: [] }) => unknown) => select({ machines: [], ...flags }) }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n } from "../../i18n";
 import type { ModelProvider, ModelPurpose } from "../../lib/model-config";
@@ -94,6 +95,7 @@ beforeEach(async () => {
   await initI18n("en");
   mode = "detail";
   flags.features = [];
+  flags.assistant = null;
   patches = [];
   roleWrites = [];
   rolesRevision = 5;
@@ -111,13 +113,30 @@ afterEach(async () => {
 });
 
 describe("the background supervisor's model purpose (#5082)", () => {
+  it.each([
+    ["before the assistant loads", null, ["model_roles"]],
+    ["on an old assistant", { manager: "assistant" }, ["model_roles"]],
+    ["when disabled", { manager: "assistant", collaboration_roles: false }, ["model_roles"]],
+    ["when a different assistant is enabled", { manager: "other", collaboration_roles: true }, ["model_roles"]],
+    ["without the role API", { manager: "assistant", collaboration_roles: true }, []],
+  ] as const)("does not read collaboration roles %s", async (_condition, assistant, features) => {
+    flags.assistant = assistant;
+    flags.features = [...features];
+    await render();
+    expect(host.querySelector('[data-testid="collaboration-roles-card"]')).toBeNull();
+    expect(host.querySelector('[data-testid="profiles"]')?.getAttribute("data-roles-enabled")).toBe("false");
+    expect(requested().some((path) => path.endsWith("/model-roles"))).toBe(false);
+  });
+
   it("places live collaboration roles in By purpose and refreshes them after purpose or profile edits", async () => {
     flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
     mode = "listed";
     await render();
     const card = host.querySelector('[data-testid="collaboration-roles-card"]')!;
     expect(card.previousElementSibling?.getAttribute("data-testid")).toBe("model-effective-overview");
     expect(card.nextElementSibling?.getAttribute("data-testid")).toBe("profiles");
+    expect(card.nextElementSibling?.getAttribute("data-roles-enabled")).toBe("true");
     expect(card.textContent).toContain("Linked to background supervision");
     expect(card.textContent).toContain("role-initial-model");
     const review = card.querySelector('[data-testid="collaboration-role-review"]')!;

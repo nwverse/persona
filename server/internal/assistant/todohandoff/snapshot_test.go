@@ -32,6 +32,18 @@ func baseHandoffData() prompts.TodoContextHandoff {
 	}
 }
 
+func TestLegacySnapshotRetainsCharacterCapAndOriginalRange(t *testing.T) {
+	data := baseHandoffData()
+	data.InitialPrompt = strings.Repeat("Task requirement.\n", 3000)
+	got := RenderSnapshot(data, "", "", false, LegacySnapshotOptions())
+	if n := utf8.RuneCountInString(got.Text()); n > legacySummaryRunes || !strings.Contains(got.Text(), handoffEndMarker) {
+		t.Fatalf("invalid stable handoff length %d", n)
+	}
+	if got.Budget().LimitTokens != 0 || len(got.SourceRanges()) != 1 || got.SourceRanges()[0] != data.SourceRanges[0] {
+		t.Fatalf("stable handoff changed source references or added a token budget: %+v", got)
+	}
+}
+
 func TestRenderSnapshotPreservesShortMediumAndLongInitialPrompt(t *testing.T) {
 	tailConstraint := "HARD_CONSTRAINT_END: never modify public wire types and run go test -race."
 	cases := []struct {

@@ -32,6 +32,7 @@ const (
 	handoffContextReserve = 1000
 	maxOmittedRanges      = 20
 	commandTailRunes      = 2000
+	legacySummaryRunes    = 16000
 
 	handoffStartMarker = "[To-do context handoff · internal context]"
 	handoffEndMarker   = "== End of to-do context handoff; the task prompt follows =="
@@ -65,6 +66,14 @@ var renderLevels = []renderLevel{
 	{initialPromptCap: 16000, openingTurnCap: 2400, requestCap: 800, decisionCap: 10, turnCount: 4, turnCap: 900, fileCap: 12, cmdCap: 6, diffFileCap: 15},
 	{initialPromptCap: 10000, openingTurnCap: 1200, requestCap: 400, decisionCap: 6, turnCount: 2, turnCap: 600, fileCap: 8, cmdCap: 4, diffFileCap: 10},
 	{initialPromptCap: 6000, openingTurnCap: 600, requestCap: 240, decisionCap: 4, turnCount: 1, turnCap: 240, fileCap: 5, cmdCap: 2, diffFileCap: 5},
+}
+
+var legacyRenderLevels = []renderLevel{
+	{initialPromptCap: 8000, openingTurnCap: 4000, requestCap: 2000, decisionCap: 20, turnCount: 8, turnCap: 600, fileCap: 25, cmdCap: 12, diffFileCap: 40},
+	{initialPromptCap: 8000, openingTurnCap: 4000, requestCap: 1200, decisionCap: 15, turnCount: 6, turnCap: 400, fileCap: 18, cmdCap: 8, diffFileCap: 25},
+	{initialPromptCap: 6000, openingTurnCap: 2400, requestCap: 800, decisionCap: 10, turnCount: 4, turnCap: 240, fileCap: 12, cmdCap: 6, diffFileCap: 15},
+	{initialPromptCap: 4000, openingTurnCap: 1200, requestCap: 400, decisionCap: 6, turnCount: 2, turnCap: 160, fileCap: 8, cmdCap: 4, diffFileCap: 10},
+	{initialPromptCap: 2400, openingTurnCap: 600, requestCap: 240, decisionCap: 4, turnCount: 1, turnCap: 120, fileCap: 5, cmdCap: 3, diffFileCap: 5},
 }
 
 // ResolveInitialPrompt selects the canonical initial task prompt for a to-do handoff from
@@ -118,12 +127,16 @@ func todoNotesSourceHint(todoID string) string {
 
 // SnapshotOptions describes the target budget and immutable predecessor transcript positions.
 type SnapshotOptions struct {
+	legacy         bool
 	targetTokenCap int
 	newPrompt      string
 	targetContext  string
 	transcriptSeqs []int
 	initialSeq     int
 }
+
+// LegacySnapshotOptions keeps the existing character budget and transcript range for the stable path.
+func LegacySnapshotOptions() SnapshotOptions { return SnapshotOptions{legacy: true} }
 
 // NewSnapshotOptions accounts for the next prompt and its context, and identifies the predecessor items read.
 func NewSnapshotOptions(targetTokenCap int, newPrompt, targetContext string, transcriptSeqs []int, initialSeq int) SnapshotOptions {
@@ -161,14 +174,20 @@ func RenderSnapshot(data prompts.TodoContextHandoff, initialPromptSource, transc
 		transcriptHint = TranscriptSourceHint(data.SourceMachine, data.SourceSession)
 	}
 
-	data.BudgetTokens = DefaultBudgetTokens
-	if options.targetTokenCap > 0 {
-		data.BudgetTokens = 4 * min(options.targetTokenCap, maxBudgetTokens/4)
+	levels := renderLevels
+	if options.legacy {
+		levels = legacyRenderLevels
+		data.CommandResults = nil
+	} else {
+		data.BudgetTokens = DefaultBudgetTokens
+		if options.targetTokenCap > 0 {
+			data.BudgetTokens = 4 * min(options.targetTokenCap, maxBudgetTokens/4)
+		}
+		data.ReservedTokens = min(data.BudgetTokens, handoffContextReserve+estimatedTokens(options.newPrompt)+estimatedTokens(options.targetContext))
 	}
-	data.ReservedTokens = min(data.BudgetTokens, handoffContextReserve+estimatedTokens(options.newPrompt)+estimatedTokens(options.targetContext))
 	budget := data.BudgetTokens - data.ReservedTokens
 	var last Snapshot
-	for _, level := range renderLevels {
+	for _, level := range levels {
 		part := data
 		var levelGaps []prompts.TodoContextGap
 
@@ -205,6 +224,13 @@ func RenderSnapshot(data prompts.TodoContextHandoff, initialPromptSource, transc
 			part.MissingSources = gaps
 		}
 
+		if options.legacy {
+			last = Snapshot{text: prompts.RenderTodoContextHandoff(part), gaps: levelGaps, sourceRanges: data.SourceRanges}
+			if utf8.RuneCountInString(last.text) <= legacySummaryRunes {
+				return last
+			}
+			continue
+		}
 		part.SourceRanges, part.OmittedItems = sourceRanges(data.SourceRanges, part, options, keptInitial)
 		rendered := prompts.RenderTodoContextHandoff(part)
 		last = Snapshot{
@@ -219,6 +245,9 @@ func RenderSnapshot(data prompts.TodoContextHandoff, initialPromptSource, transc
 		}
 	}
 
+	if options.legacy {
+		return trimLegacySnapshot(last, initialHint)
+	}
 	total := last.budget.KeptTokens
 	// The last resort can remove transcript evidence that rendered within the individual sections.
 	// Keep lookup ranges for all observed items in that case.
@@ -234,6 +263,19 @@ func RenderSnapshot(data prompts.TodoContextHandoff, initialPromptSource, transc
 	last.gaps = append(last.gaps, prompts.TodoContextGap{
 		Source: "summary",
 		Reason: fmt.Sprintf("handoff summary truncated to %d of %d estimated tokens; read full details from %s or ask the supervisor via report_to_supervisor", last.budget.KeptTokens, total, transcriptHint),
+	})
+	return last
+}
+
+func trimLegacySnapshot(last Snapshot, source string) Snapshot {
+	total := utf8.RuneCountInString(last.text)
+	marker := fmt.Sprintf("\n[truncated: handoff summary exceeded %d-rune cap (%d runes); read full details from %s or ask the supervisor via report_to_supervisor]\n%s",
+		legacySummaryRunes, total, source, handoffEndMarker)
+	keep := max(legacySummaryRunes-utf8.RuneCountInString(marker), 0)
+	last.text = textfmt.Cut(textfmt.Cut(last.text, keep)+marker, legacySummaryRunes)
+	last.gaps = append(last.gaps, prompts.TodoContextGap{
+		Source: "summary",
+		Reason: fmt.Sprintf("handoff summary truncated to %d of %d runes; read full details from %s or ask the supervisor via report_to_supervisor", legacySummaryRunes, total, source),
 	})
 	return last
 }

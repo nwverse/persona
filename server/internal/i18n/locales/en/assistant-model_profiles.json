@@ -1,4 +1,6 @@
 {
+  "tier_core": "The main chat's model when this profile was made: core design and implementation, review and hard problems.",
+  "tier_dev": "The New Agent model when this profile was made: development, debugging and research.",
   "err_not_found": "Model profile not found.",
   "err_no_profiles": "There are no saved model profiles. Create a profile first.",
   "err_conflict": "Model profiles changed. Reload and try again.",
@@ -58,5 +60,6 @@
   "err_role_inherit": "Only the background supervisor role can restore inheritance.",
   "err_role_not_found": "No collaboration role has that handle.",
   "err_live_role_not_found": "No collaboration role uses {tier}. Available roles: {tiers}.",
-  "err_role_taken": "The handle {tier} already belongs to a role."
+  "err_role_taken": "The handle {tier} already belongs to a role.",
+  "err_roles_disabled": "Turn on Collaboration roles in Settings › Labs to use this feature."
 }

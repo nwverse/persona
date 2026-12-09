@@ -158,7 +158,14 @@ func (s *Service) continuationSwitchKind(ctx context.Context, todo Todo, targetM
 	if !ok {
 		return continuationSwitch{}
 	}
-	return pred.switchTo(targetMachine, s.models().StartLauncher(ctx, strings.TrimSpace(targetLauncher)), targetAgent, model, tier)
+	return s.classifyContinuationSwitch(ctx, pred, targetMachine, s.models().StartLauncher(ctx, strings.TrimSpace(targetLauncher)), targetAgent, model, tier)
+}
+
+func (s *Service) classifyContinuationSwitch(ctx context.Context, pred todoPredecessorInfo, machine, launcher, agent, model, tier string) continuationSwitch {
+	if !s.collaborationRolesEnabled(ctx) {
+		model, tier = "", ""
+	}
+	return pred.switchTo(machine, launcher, agent, model, tier)
 }
 
 func (p todoPredecessorInfo) switchTo(machine, launcher, agent, model, tier string) continuationSwitch {

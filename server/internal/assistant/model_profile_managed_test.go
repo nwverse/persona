@@ -180,6 +180,7 @@ func TestManagedProfileRejectsInvalidInputBeforeCard(t *testing.T) {
 
 func TestModelProfileCaptureCopiesLiveRolesAndPreservesCurrentConfiguration(t *testing.T) {
 	s, _, st := managedProfileService(t)
+	setCollaborationRoles(t, s, true)
 	ctx := context.Background()
 	live := models.ModelRecord{Revision: 4, Binding: ModelBinding{Provider: "launcher.gw", Model: "live-new", Effort: "high"}}
 	if err := st.PutSetting(ctx, models.ModelRecordKey("agent.new"), live); err != nil {

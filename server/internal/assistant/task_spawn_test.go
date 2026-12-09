@@ -270,7 +270,16 @@ func TestTaskSpawnUsesRoleAndKeepsCallerAuthority(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	reply, err := s.taskSpawn(ctx, "box", "s1", json.RawMessage(`{"title":"Review","prompt":"Check the report.","tier":"@specialist","effort":"high"}`))
+	args := json.RawMessage(`{"title":"Review","prompt":"Check the report.","tier":"@specialist","effort":"high"}`)
+	initial := len(startsOf(f))
+	if _, err := s.taskSpawn(ctx, "box", "s1", args); err == nil || len(startsOf(f)) != initial {
+		t.Fatalf("the default-off spawn accepted role arguments: %v", err)
+	}
+	if schema := string(s.spawnTools(ctx, "box", "s1")[0].InputSchema); strings.Contains(schema, `"tier"`) {
+		t.Fatalf("the default-off spawn advertised a role: %s", schema)
+	}
+	setCollaborationRoles(t, s, true)
+	reply, err := s.taskSpawn(ctx, "box", "s1", args)
 	if err != nil {
 		t.Fatal(err)
 	}

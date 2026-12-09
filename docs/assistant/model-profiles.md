@@ -12,21 +12,21 @@ Ask Persona to switch to a profile you have saved. Persona uses:
 - `model_profile_get` with `id`: inspect one profile.
 - `model_profile_switch` with `id`: apply it atomically.
 - `model_profile_rollback`: undo the most recent switch (stepping back through earlier switches across quick round trips such as `performance` → `economy` → `performance`; rolling back the last remaining point redoes on the next rollback).
-- `model_profile_capture` with `id`: preview the current purpose bindings, managed-launcher model fields, and live collaboration roles, then save them in that profile after owner approval. The card's catalog revision and exact target before-image are checked again at apply; a conflict writes nothing. The saved profile is read back and returned with the new catalog revision. Current configuration is not changed.
-- `model_profile_deactivate` with `{}` returns to the standalone collaboration roles after owner approval. Apply the profile again to use its roles.
+- `model_profile_capture` with `id`: preview the current purpose bindings, managed-launcher model fields, and tiers, then save them in that profile after owner approval. The card's catalog revision and exact target before-image are checked again at apply; a conflict writes nothing. The saved profile is read back and returned with the new catalog revision. Current configuration is not changed.
+- `model_profile_deactivate` with `{}` releases the selected profile after owner approval. With the Collaboration roles trial on, the standalone roles become active again.
 - `model_profile_clear` with `{}` deletes all saved profiles and their rollback points after owner approval. Clearing is permanent. Your current models continue to run.
 
 Deactivation and clearing show a phone confirmation with the affected profiles. When exact owner approval is enabled, either tool can use an `owner_action_prepare` item. The server rechecks the catalog revision and the card details before writing. Declining the card leaves the saved settings as they are.
 
 Related `model_profiles.bindings` / `model_profiles.tiers` writes and a following `model_profile_switch` can share one `owner_action_prepare` approval. Preparation builds a private sequential catalog plan, so every card and later switch sees the preceding items' after-images. Each execution checks the exact display and expected catalog revision against real storage: revisions advanced by earlier items in this batch match, while any external write causes a conflict. The first failure stops later items and reports completed and unexecuted positions. Rollback uses the same exact dry-run, rollback-point display and revision check. Ordinary direct profile switch/rollback behavior is unchanged when no exact batch item matches.
 
-The live `persona-context` snapshot lists the collaboration roles on each turn with their handles, descriptions, and execution settings. Model calls use the changed configuration on their next invocation. Existing Agent sessions and running turns are not interrupted.
+With the Collaboration roles experiment enabled, the live `persona-context` snapshot lists role handles, descriptions, and execution settings on each turn. Otherwise it shows the active model profile and its tiers as before. Model calls use the changed configuration on their next invocation. Existing Agent sessions and running turns are not interrupted.
 
 ## Choose what goes in a profile
 
 You can save a profile from the current configuration with `capture: true` or choose its settings yourself. Saving leaves Model Configuration in use as it is. Profiles and their presets take effect after an explicit apply.
 
-A capture copies the current collaboration roles into the saved profile. New standalone `daily` and `dev` roles answer to older handles `core` and `strong`, and `standard`, respectively. Older saved profiles still resolve the names described under [Candidates and aliases](#candidates-and-aliases). If you want separate performance and economy profiles, you can use the following as a starting point. Model availability, billing, and CLI compatibility depend on your provider.
+A capture copies the current collaboration roles into the saved profile when the experiment is on. When off it derives the usual `core` and `dev` tiers for new profiles and keeps existing tier definitions when recapturing a saved profile. New standalone `daily` and `dev` roles answer to older handles `core` and `strong`, and `standard`, respectively. Older saved profiles still resolve the names described under [Candidates and aliases](#candidates-and-aliases). If you want separate performance and economy profiles, you can use the following as a starting point. Model availability, billing, and CLI compatibility depend on your provider.
 
 | Purpose or tier | Performance | Economy |
 | --- | --- | --- |
@@ -43,6 +43,10 @@ A scheduled task whose saved new-namespace override outlives the task can be cle
 
 ## Collaboration roles
 
+Enable [Collaboration roles in Settings › Labs](../web/web.md#labs) for the selected Assistant. The default is off.
+Turning it off hides the roles card and stops use of the standalone roles and their instructions. Saved roles and
+the background supervision binding are kept. While off, Agent presets come from the active saved model profile.
+
 Settings › Models › By purpose shows the roles alongside day-to-day model settings and saved model profiles. A new hub offers `@fast`, `@daily`, `@dev`, `@review`, and `@writing` from its configured Main chat and New Agent bindings. When configured, the Main chat provider's small model is used for `@fast`. Untouched roles follow the configured purposes. You can edit, rename, or remove these roles and make your own. Applying a profile makes its saved roles active. Deactivating it returns to the standalone roles. If the selected profile has disappeared, the supervision role remains available while other role starts report the missing profile.
 
 The built-in `@supervise` role shares the background supervisor's `assistant.supervise` purpose binding. Editing either entry updates the same override. Restore inheritance in the role editor to clear the override, speed, and fallback candidates while retaining the entered label, description, and instruction. The role cannot be deleted or renamed. Applying and capturing a model profile leave this separate purpose override in place. A purpose that inherits its binding keeps following its parent.
@@ -54,6 +58,8 @@ Role handles contain 1–24 lowercase ASCII letters, digits, underscores, or hyp
 | GET | `/api/v1/model-roles` | Returns `{revision, roles}`, keyed by handle. Each role has the usual tier execution fields and `effective_resolved`, the same resolution data as Model Configuration. `built_in` and `inherited` are present when true for `supervise`. |
 | PUT | `/api/v1/model-roles/{id}` | Saves a role at the supplied `revision`. The body is a flat tier with optional `candidates`. `previous_id` renames an existing role in one write. `inherit: true` restores inheritance for `supervise`. Returns the updated catalog. |
 | DELETE | `/api/v1/model-roles/{id}` | Deletes an ordinary role at the `revision` query parameter and returns the updated catalog. |
+
+These routes need full credentials and the experiment enabled for the selected Assistant. While off they return HTTP 409.
 
 All three routes require full access. A stale revision returns 409. The standalone catalog stores edits and removals in Postgres. Saved profile tiers carry the same metadata, and legacy profile edits that omit `display_name` or `prompt` preserve their saved values.
 
@@ -255,7 +261,7 @@ A PUT body looks like this (use your actual provider and launcher names):
 
 PUT replaces the profile; omitted purposes and launcher fields are not touched on application. For cross-version compatibility, `PUT /api/v1/model-profiles/{id}` ignores unknown optional fields sent by newer clients while strictly validating all known fields and rejecting malformed JSON, trailing tokens, non-object bodies, and credential/endpoint keys (`api_key`, `key`, `key_sealed`, `headers`, `headers_sealed`, `env`, `env_sealed`, `base_url`, `token`, `secret`, `password`, `auth`, `proxy`, `no_proxy`) with 400. A tier's description is one line of at most 500 runes, and a candidate added or changed must have a model ID as its model; one saved before that was checked is left as it is, so it never blocks a switch or another edit (a start on it says why it fails). Capturing falls back to the launcher's default for the corresponding preset when the current model is not a valid model ID. A launcher field containing `""` clears that field (except the main model); omitted or null fields leave it unchanged. Saving a profile does **not** apply purpose or launcher settings. Tier names resolve against the live roles at dispatch. Use `capture: true` with `name` and `revision` to capture the current bindings, launcher settings, and roles. Sending an explicit `tiers` object with a capture uses those definitions.
 
-`agent_start`, individual `task_plan` tasks, and `task_spawn` accept `tier`, `model`, `effort` and `speed`. Explicit choices win over the tier. A different explicit launcher does not inherit the tier's model, effort or speed; a different explicit model does not inherit the tier's effort or speed. `speed` is `standard`, `fast` or `ultrafast`; omitted or `standard` requests no override. Faster choices require a supported new terminal start. An unsupported launcher, runtime, or resume refuses before dispatch. A delayed plan resolves its tier against the roles in use when it starts. Unknown tiers fail rather than falling back silently. See [Launchers](../integrations/launchers.md) "Speed" for the supported runtime mappings, catalog checks, and compatibility.
+`agent_start` and individual `task_plan` tasks accept `tier`, `model`, `effort` and `speed`. The Labs experiment also exposes those choices to `task_spawn`. Off, `task_spawn` only takes `title` and `prompt` and inherits the parent's launch defaults. Explicit choices win over the tier. A different explicit launcher does not inherit the tier's model, effort or speed; a different explicit model does not inherit the tier's effort or speed. `speed` is `standard`, `fast` or `ultrafast`; omitted or `standard` requests no override. Faster choices require a supported new terminal start. An unsupported launcher, runtime, or resume refuses before dispatch. A delayed plan resolves its tier against the catalog in use when it starts. See [Launchers](../integrations/launchers.md) "Speed" for the supported runtime mappings, catalog checks, and compatibility.
 
 ## Verify and finish a switch
 

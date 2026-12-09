@@ -48,6 +48,11 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			})
 			ctx := context.Background()
 			setSettings(t, e.s, func(v *Settings) { enabled := true; v.AgentTasks = &enabled })
+			off := todoHandoffHTTPReq(t, e.s, http.MethodPost, "/api/v1/todos/"+todo.ID+"/handoff", `{"preview":true,"launcher":"`+tc.targetLauncher+`"}`, "")
+			if off.Code != http.StatusOK || !strings.Contains(off.Body.String(), "deterministic_v1") || strings.Contains(off.Body.String(), `"budget":`) {
+				t.Fatalf("default handoff must keep its stable renderer: %d %s", off.Code, off.Body)
+			}
+			setCollaborationRoles(t, e.s, true)
 
 			e.s.mainPlansWait = false
 			// The main conversation may select another provider as part of its existing dispatch
@@ -205,8 +210,14 @@ func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
 	if got := pred.switchTo("box", "local", "runtime", "small", "fast"); got.any() {
 		t.Fatalf("same model and role reported as a switch: %+v", got)
 	}
+	e, _, _ := setupHandoffFixture(t, nil, "claude", "claude", "default", proto.Session{SessionID: "agent01"})
 	for _, destination := range []struct{ model, tier string }{{"large", "fast"}, {"small", "review"}} {
-		got := pred.switchTo("box", "local", "runtime", destination.model, destination.tier)
+		setCollaborationRoles(t, e.s, false)
+		if got := e.s.classifyContinuationSwitch(t.Context(), pred, "box", "local", "runtime", destination.model, destination.tier); got.any() {
+			t.Fatalf("experiment off classified a model or role change as a move: %+v", got)
+		}
+		setCollaborationRoles(t, e.s, true)
+		got := e.s.classifyContinuationSwitch(t.Context(), pred, "box", "local", "runtime", destination.model, destination.tier)
 		if !got.modelChanged || !got.any() || got.launcherChanged || got.machineChanged {
 			t.Fatalf("expected only model or role switch for %+v, got %+v", destination, got)
 		}
@@ -219,6 +230,7 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 		SessionID: "agent01", Status: proto.StatusIdle, State: proto.StateIdle,
 	})
 	allowRerunWorkspace(e)
+	setCollaborationRoles(t, e.s, true)
 	const original = "Check the token refresh lock and add a regression for concurrent refresh."
 	plan := &TaskPlan{
 		ID: "plan_original", Conversation: todo.Origin, State: planStarted,
@@ -304,6 +316,7 @@ func TestTodoContextHandoffRerunRequiresVerifiableOriginal(t *testing.T) {
 		SessionID: "agent01", Status: proto.StatusIdle, State: proto.StateIdle,
 	})
 	allowRerunWorkspace(e)
+	setCollaborationRoles(t, e.s, true)
 	for _, body := range []string{
 		`{"rerun":true,"launcher":"codex"}`,
 		`{"rerun":true,"tier":"daily","launcher":"codex"}`,

@@ -30,6 +30,7 @@ vi.mock("../../lib/back-close", () => ({
 }));
 
 const { ComposerPanel } = await import("./ComposerPanel");
+const { AssistantComposerPanel } = await import("./AssistantComposerPanel");
 const { t } = await import("../../i18n");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -134,6 +135,19 @@ describe("ComposerPanel with controlled props", () => {
 
     await mount({ ...props, from: "plus" });
     expect(options()[0].textContent).toBe(t("chat-composerpanel.add_files"));
+  });
+
+  it.each(["at", "plus"] as const)("keeps role suggestions and their request off with the feature disabled in %s", async (from) => {
+    const source: MentionSource = { files: () => [], sessions: false };
+    const props: ComposerPanelProps = { from, source, attach: "files", onPick: vi.fn(), onClose: vi.fn() };
+    await mount(props);
+    expect(options().map((row) => row.textContent)).toContain(t("chat-composerpanel.add_files"));
+    expect(mocks.api).not.toHaveBeenCalled();
+
+    await act(async () => root.render(<AssistantComposerPanel {...props} source={{ ...source, workspaces: true }} machines={[]} workspaces={[]} />));
+    await act(async () => vi.dynamicImportSettled());
+    expect(options().map((row) => row.textContent)).toContain(t("chat-composerpanel.add_files"));
+    expect(mocks.api).not.toHaveBeenCalled();
   });
 
   it("renders explicit rows, loading, skill status, controlled search, and keyboard actions without touching default singletons", async () => {

@@ -206,8 +206,7 @@ func TestTierCandidatesFilterInOrder(t *testing.T) {
 		t.Fatalf("start-defaults candidates: %+v %v", got, err)
 	}
 	_, tiers := s.models().PickerTiers(ctx, "server", []ConfiguredLauncher{{Launcher: proto.Launcher{Name: "claude"}}, {Launcher: proto.Launcher{Name: "fast"}}})
-	if len(tiers) != 2 || tiers[0].Name != "dev" || tiers[0].Launcher != "fast" || tiers[0].Candidate != 1 || tiers[0].Candidates != nil ||
-		tiers[1].Name != models.SuperviseRole || tiers[1].Launcher != "claude" {
+	if len(tiers) != 1 || tiers[0].Name != "dev" || tiers[0].Launcher != "fast" || tiers[0].Candidate != 1 || tiers[0].Candidates != nil {
 		t.Fatalf("picker tiers: %+v", tiers)
 	}
 }

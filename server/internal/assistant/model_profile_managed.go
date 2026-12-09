@@ -138,7 +138,10 @@ func (s *Service) prepareModelProfileProposal(ctx context.Context, id string, ca
 		if err != nil {
 			return nil, err
 		}
-		after.Purposes, after.Launchers, after.Tiers = purposes, launchers, tiers
+		after.Purposes, after.Launchers = purposes, launchers
+		if s.collaborationRolesEnabled(ctx) {
+			after.Tiers = tiers
+		}
 	} else if edit != nil {
 		if err := edit(&after); err != nil {
 			return nil, err

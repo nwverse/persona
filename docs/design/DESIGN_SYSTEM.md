@@ -2229,7 +2229,8 @@ bounded scroll area below the control. On narrow panes the header and row action
 Compact handoffs (#26447) show the direction and summary first. The reading area uses chat body typography, with a
 capacity meter and the source references grouped underneath it. Execution details open separately. Changing engine
 or rerunning with another role uses outlined secondary buttons with a pressed state and keeps the preview before the
-confirmation. Supervision and delegated roles share a disclosure row with the role name badge and background status.
+confirmation. With Collaboration roles on in Labs, delegated roles appear at the same level as supervision.
+Both use the same disclosure row with the role name badge and background status. Other work stays in the work summary.
 
 ### Web skill mentions (#5357)
 

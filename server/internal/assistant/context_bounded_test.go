@@ -259,9 +259,14 @@ func TestTierLookupFollowsTheToolList(t *testing.T) {
 	}
 }
 
-func TestContextAlwaysIncludesLiveRoles(t *testing.T) {
+func TestContextOnlyIncludesLiveRolesWhenEnabled(t *testing.T) {
 	s, st := boundedService(t)
 	ctx := context.Background()
+	req := ContextParams{MachineID: "server", SessionID: "main"}
+	if text := s.Context(ctx, req).Text; strings.Contains(text, "@supervise") || !strings.Contains(text, "model_profiles_list") {
+		t.Fatalf("default context must keep the older profile lookup: %s", text)
+	}
+	setCollaborationRoles(t, s, true)
 	for _, session := range []string{"main", "back"} {
 		text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: session}).Text
 		for _, want := range []string{"@dev", "@review", "@supervise", "Code review and design", "Development and debugging", "gw/model-x"} {
@@ -281,6 +286,10 @@ func TestContextAlwaysIncludesLiveRoles(t *testing.T) {
 		if !strings.Contains(text, role) {
 			t.Errorf("snapshot without a profile is missing %q:\n%s", role, text)
 		}
+	}
+	setCollaborationRoles(t, s, false)
+	if text := s.Context(ctx, req).Text; strings.Contains(text, "@supervise") || strings.Contains(text, "@daily") {
+		t.Fatalf("disabled roles leaked into the cached snapshot: %s", text)
 	}
 }
 

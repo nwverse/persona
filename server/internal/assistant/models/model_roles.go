@@ -159,11 +159,25 @@ func (c *Component) supervisionTier(ctx context.Context, record ModelRecord) (Mo
 	return tier, nil
 }
 
-// ActiveTiers is the execution catalog in use, including the built-in supervision role. A
-// standalone catalog has an empty profile ID. Saved inactive profiles remain available for trials.
+// ActiveTiers is the execution catalog in use. With the trial off, only the active model profile provides tiers.
 func (c *Component) ActiveTiers(ctx context.Context) (*ModelProfile, error) {
-	profile, _, err := c.activeRoleCatalog(ctx)
+	profile, _, err := c.executionTierCatalog(ctx)
 	return profile, err
+}
+
+func (c *Component) collaborationRolesEnabled(ctx context.Context) bool {
+	return c.host.Settings(ctx).collaborationRoles
+}
+
+func (c *Component) executionTierCatalog(ctx context.Context) (*ModelProfile, string, error) {
+	if !c.collaborationRolesEnabled(ctx) {
+		profile, active, err := c.ActiveModelProfile(ctx)
+		if profile != nil {
+			active = ""
+		}
+		return profile, active, err
+	}
+	return c.activeRoleCatalog(ctx)
 }
 
 // activeRoleCatalog also says which selected profile is gone. Its catalog contains only
@@ -239,7 +253,7 @@ func (c *Component) activeTiers(ctx context.Context, profile *ModelProfile, role
 // RoleSnapshot enriches the live catalog with known model and effort defaults without probing nodes.
 func (c *Component) RoleSnapshot(ctx context.Context) (*ModelProfile, error) {
 	profile, err := c.ActiveTiers(ctx)
-	if err != nil {
+	if err != nil || profile == nil {
 		return nil, err
 	}
 	stored := c.StoredLaunchers(ctx)
@@ -509,6 +523,14 @@ func (c *Component) saveSupervisionRole(ctx context.Context, record ModelRecord,
 func (c *Component) ListTierEditCatalog(ctx context.Context) (string, []ModelProfile, error) {
 	c.models.Mu.Lock()
 	defer c.models.Mu.Unlock()
+	if !c.collaborationRolesEnabled(ctx) {
+		ps, err := c.ModelProfilesLocked(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		state, err := c.ReadModelProfileState(ctx)
+		return state.Active, ps.Profiles, err
+	}
 	catalog, err := c.loadRoleCatalog(ctx)
 	if err != nil {
 		return "", nil, err
@@ -525,7 +547,7 @@ func (c *Component) ListTierEditCatalog(ctx context.Context) (string, []ModelPro
 func (c *Component) ReadTierEditCatalog(ctx context.Context, target string) (int64, []ModelProfile, error) {
 	c.models.Mu.Lock()
 	defer c.models.Mu.Unlock()
-	if target == "" {
+	if target == "" || !c.collaborationRolesEnabled(ctx) {
 		ps, err := c.ModelProfilesLocked(ctx)
 		return ps.Revision, ps.Profiles, err
 	}
@@ -586,6 +608,9 @@ func (c *Component) SaveLiveTiers(ctx context.Context, edit func(int64, []ModelP
 }
 
 func (c *Component) saveLiveTiersLocked(ctx context.Context, edit func(int64, []ModelProfile, time.Time) ([]string, error)) (string, error) {
+	if !c.collaborationRolesEnabled(ctx) {
+		return "", i18n.Err("assistant-model_profiles.err_roles_disabled")
+	}
 	catalog, err := c.loadRoleCatalog(ctx)
 	if err != nil {
 		return "", err

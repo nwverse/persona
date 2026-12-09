@@ -4,6 +4,7 @@
 
 import { modelShort } from "./context-usage";
 import { modelName } from "./launcher-models";
+import { legacyEngineSwitch } from "./engine-switch";
 import type { ChatLine, Segment } from "./turns";
 import type { Item } from "./types";
 
@@ -91,7 +92,7 @@ const sameModel = (a: ModelIdentity, b: ModelIdentity) => a.canonical === b.cano
  *  An upstream refusal's fallback notice after an exchange whose divider names the same switch puts its reason on that
  *  divider (`refusal`) and is marked `onDivider`, so the chat says the switch once (#23233, #24276); one with no
  *  such divider is the switch's mark itself, so the next reply on its model gets none. */
-export function markModelChanges(lines: ChatLine[]): ChatLine[] {
+export function markModelChanges(lines: ChatLine[], collaborationRoles = true): ChatLine[] {
   let previous: { id: string; identity: ModelIdentity } | undefined;
   let lastSegment = -1;
   const out: ChatLine[] = [];
@@ -121,7 +122,8 @@ export function markModelChanges(lines: ChatLine[]): ChatLine[] {
       const from = previous;
       const identity = modelIdentity(model);
       previous = { id: model, identity };
-      if (from && !line.seg.engineSwitch && !sameModel(from.identity, identity)) {
+      const sw = collaborationRoles ? line.seg.engineSwitch : legacyEngineSwitch(line.seg.engineSwitch);
+      if (from && !sw && !sameModel(from.identity, identity)) {
         out.push({ ...line, seg: { ...line.seg, modelChange: { from: from.id, to: model } } });
         lastSegment = out.length - 1;
         continue;

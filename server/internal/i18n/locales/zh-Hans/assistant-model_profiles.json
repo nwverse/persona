@@ -1,4 +1,6 @@
 {
+  "tier_core": "建这个方案时主对话用的模型：核心设计与实现、审查和难题。",
+  "tier_dev": "建这个方案时新建 Agent 用的模型：开发、排查和调研整理。",
   "err_not_found": "找不到模型方案。",
   "err_no_profiles": "还没有保存的模型方案。请先创建一个方案。",
   "err_conflict": "模型方案已变更，请刷新后重试。",
@@ -58,5 +60,6 @@
   "err_role_inherit": "只有督办巡检角色可以恢复继承。",
   "err_role_not_found": "找不到使用该标识的协作角色。",
   "err_live_role_not_found": "未找到协作角色 {tier}。可用角色：{tiers}。",
-  "err_role_taken": "已有角色使用标识 {tier}。"
+  "err_role_taken": "已有角色使用标识 {tier}。",
+  "err_roles_disabled": "请在「设置 › 实验室」打开「协作角色」后再使用此功能。"
 }

@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -542,6 +543,8 @@ func (c *Component) captureModelsWithOptions(ctx context.Context, pinResolved bo
 	}
 	purposes := map[string]assistantwire.ModelBinding{}
 	used := map[string]bool{}
+	tiers := map[string]ModelTier{}
+	rolesEnabled := c.collaborationRolesEnabled(ctx)
 	l := c.RequestCtxLang(ctx)
 	for _, id := range ModelCategoryIDs {
 		r, err := c.ModelRecord(ctx, id)
@@ -596,23 +599,45 @@ func (c *Component) captureModelsWithOptions(ctx context.Context, pinResolved bo
 			continue
 		}
 		used[name] = true
+		if rolesEnabled {
+			continue
+		}
+		tier := map[string]string{"assistant": "core", "agent.new": "dev"}[id]
+		if tier == "" {
+			continue
+		}
+		model, effort, orch := effective.Model, effective.Effort, effective.Orchestrator
+		if pinResolved {
+			model, effort, orch = resolvedModel, cmp.Or(effective.Effort, resolvedEffort), b.Orchestrator
+		} else if !proto.ValidModelID(model) {
+			model = ""
+		}
+		if proto.IsOrchestratorModelID(model) {
+			effort = ""
+		} else if model != "" {
+			orch = proto.OrchestratorConfig{}
+		}
+		tiers[tier] = ModelTier{Launcher: name, Model: model, Effort: effort, Orchestrator: orch,
+			Description: i18n.T(l, "assistant-model_profiles.tier_"+tier), Aliases: seededTierAliases(tier)}
 	}
-	profile, err := c.ActiveTiers(ctx)
-	if err != nil {
-		return nil, nil, nil, err
+	if rolesEnabled {
+		profile, _, err := c.activeRoleCatalog(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		tiers = profile.Tiers
+		delete(tiers, SuperviseRole)
 	}
-	tiers := profile.Tiers
-	delete(tiers, SuperviseRole)
 	for id, tier := range tiers {
 		list := slices.Clone(tier.List())
 		for i, candidate := range list {
 			used[candidate.Launcher] = true
-			if pinResolved {
+			if pinResolved && rolesEnabled {
 				candidate.Model, candidate.Effort = c.ResolveConcreteModelAndEffort(ctx, bindingForTierCandidate(candidate), true, stored)
 				list[i] = candidate
 			}
 		}
-		if pinResolved {
+		if pinResolved && rolesEnabled {
 			tier.Candidates = list
 			tier.Normalize()
 			tiers[id] = tier
