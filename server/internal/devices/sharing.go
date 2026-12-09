@@ -838,6 +838,7 @@ func pageLimit(r *http.Request) (int, error) {
 	}
 	return n, nil
 }
+
 // shareRecentSnippet is the start of a message for the Share dialog's "Latest messages" (#27787): its lines as written,
 // so the dialog's Markdown still sees a table, a list or a code block as one (run into a single line, a table came out
 // as its raw pipes). Control characters other than tabs go, as do trailing spaces and the blank lines past the first
