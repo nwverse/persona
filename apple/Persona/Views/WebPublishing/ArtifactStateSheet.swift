@@ -385,6 +385,7 @@ private struct ArtifactStateValueView: View {
                     confirmDelete = true
                 } label: {
                     Label(String(localized: "Delete This Item [Web Publishing]"), systemImage: Theme.Icon.delete)
+                        .foregroundStyle(Theme.danger)
                 }
                 .disabled(model.deletingKeys.contains(item.key))
                 .accessibilityIdentifier("page-data.value.delete")
