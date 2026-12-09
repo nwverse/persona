@@ -19,10 +19,14 @@ final class MultiHubTests: XCTestCase {
         "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
     }
 
+    /// The current hub is kept across launches (`hub.group`), so a case that made another group current (`-openHub 2`)
+    /// would hand it to the next case. Each launch makes the first group current unless the case picks one itself:
+    /// every case starts as on a fresh install, whatever ran before it.
     private func launch(_ h: Hubs, _ args: [String]) -> XCUIApplication {
         let app = XCUIApplication()
+        let hub = args.contains("-openHub") ? [] : ["-openHub", "1"]
         app.launchArguments = ["--", "-pairURL", pair(h.a), "-pairURL2", pair(h.b), "-pairURL3", pair(h.c),
-                               "-openAgentsFresh", "YES", "-openChatsFresh", "YES", "-dev.openChat", ""] + args
+                               "-openAgentsFresh", "YES", "-openChatsFresh", "YES", "-dev.openChat", ""] + hub + args
         app.launchPinned()
         dismissNotificationPrompt()
         return app
@@ -552,7 +556,8 @@ final class MultiHubTests: XCTestCase {
     }
 
     /// A new device whose network can only reach a member hub pairs through `via`, reads center data, survives a cold
-    /// relaunch through the saved member candidate, and switches back to the center once the center recovers (#19592).
+    /// relaunch through the saved member candidate, and moves to the center once the center is back and answers faster
+    /// than the member (#19592, #25245).
     /// Start two fresh `scripts/mock/mock_hub.py` instances for every run, as docs/operations/testing.md says (center
     /// with `MOCK_HUB_ID=hub-center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center` and `MOCK_MACHINE_NAMES`
     /// naming its `server` machine 「中心服务器」, the name this test looks for, and member with
@@ -619,13 +624,21 @@ final class MultiHubTests: XCTestCase {
         waitForExpectations(timeout: 20)
         shot("cold start via member")
 
-        // Center recovers while member stays up: foregrounding picks center over member again.
+        // Center recovers and answers faster than member: the next connection takes center. Routing is RTT-first
+        // (#25245, docs/protocol/multi-hub.md「Connections and routing」): coming back to the front, the app races the
+        // member it last used against center and the faster verified one wins. On loopback both answer alike and the
+        // app rightly stays on member, so member's own health answer is made two seconds late for this step.
         _ = mock(center, "/mock/down?s=0")
+        _ = mock(member, "/mock/delay?s=2")
+        defer { _ = mock(member, "/mock/delay?s=0") }
         XCUIDevice.shared.press(.home)
         sleep(2)
         relaunch.activate()
         expectation(for: inUse, evaluatedWith: centerRow)
         waitForExpectations(timeout: 30)
+        // Only one route is in use: the member's row is gone (the mock center does not list its member) or not in use.
+        XCTAssertFalse(memberRow.exists && memberRow.label.contains("在用"),
+                       "member still in use next to center:\n\(relaunch.debugDescription)")
         shot("recovered to center")
     }
 }
