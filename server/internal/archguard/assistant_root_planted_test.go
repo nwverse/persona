@@ -436,8 +436,10 @@ func writePlantedSide(t *testing.T, dir string, files map[string][]byte, baselin
 }
 
 // The merge check (scripts/ci/merge_assistant_root.py) has the base's copy of the ratchet count the merge from
-// outside: the two trees in a directory judge as the tree now and its merge base do with CI_BASE_SHA, and a merge
-// whose lists are gone or do not read is an error, not a RULE line the check could take for the base's own failure.
+// outside: the two trees in a directory judge as judgeAssistantRoot judges the same trees and lists in memory, the
+// judgment TestAssistantRootOnlyShrinks makes with CI_BASE_SHA (reading the merge base's side with assistantRootAt,
+// which this does not run), and a merge whose lists are gone or do not read is an error, not a RULE line the check
+// could take for the base's own failure. A key this copy does not know is skipped with a notice.
 func TestAssistantRootJudgesAMergeFromOutside(t *testing.T) {
 	const pending = "cutoff 4600\nsrc_files 4512 allowed.go\n"
 	judge := func(merged map[string][]byte, baseline, mergedPending, baseBaseline string) (assistantRootVerdict, error) {
@@ -490,5 +492,24 @@ func TestAssistantRootJudgesAMergeFromOutside(t *testing.T) {
 	if _, err := judge(plantedRoot(), plantedBaseline, pending, "src_files x\n"); err == nil ||
 		!strings.Contains(err.Error(), "the lists at the base do not read") {
 		t.Errorf("unreadable base lists: error %v", err)
+	}
+	// A key the change adds, in either list, is the change's own code's to judge: skipped here, with a notice; its known
+	// keys are still held, and a known key's line still has to be there.
+	v, err = judge(grown, plantedBaseline+"new_key 4  # the change's own\n", pending+"new_key 4601 thing\n",
+		plantedBaseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failuresWith(t, v, "internal/assistant gained new.go (3 source files, limit 2", plantedSrcLines+"16 source lines")
+	notices := strings.Join(v.notices, "\n")
+	for _, want := range []string{`"new_key 4", a key this copy of the ratchet does not know`,
+		`"new_key 4601 thing", a key`} {
+		if !strings.Contains(notices, want) {
+			t.Errorf("notices %q, want …%s…", v.notices, want)
+		}
+	}
+	if _, err := judge(plantedRoot(), strings.Replace(plantedBaseline, "src_files 2", "source_files 2", 1), pending,
+		plantedBaseline); err == nil || !strings.Contains(err.Error(), "has no src_files line") {
+		t.Errorf("a renamed key: error %v", err)
 	}
 }
