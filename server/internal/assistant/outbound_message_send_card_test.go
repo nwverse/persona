@@ -248,7 +248,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		select {
 		case res := <-done:
 			if !errors.Is(res.err, outboundtext.ErrEditedLimit) {
-				t.Fatalf("post-expansion oversize error = %v, want errOutboundEditedLimit", res.err)
+				t.Fatalf("post-expansion oversize error = %v, want outboundtext.ErrEditedLimit", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("oversize edit did not settle")
@@ -1041,7 +1041,6 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 
 func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 	// The cases that need no Service are outboundtext's TestNumericUserIDAndBoundaryParity.
-
 	t.Run("larkcli degrades numeric user_id honestly without XML and separates preview labels", func(t *testing.T) {
 		h, _, c, _ := outboundTestHub(t)
 		h.f.hello.Locale = string(i18n.ZhHans)

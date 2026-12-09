@@ -1571,7 +1571,7 @@ esac
 		}
 	})
 
-	// 4. parseLarkCLIDegradedHint & larkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
+	// 4. outboundtext.ParseLarkCLIDegradedHint & larkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
 	t.Run("hint_parser_truncation_and_special_names", func(t *testing.T) {
 		opt := func(hint string) assistantwire.InboxOutboundOption {
 			return assistantwire.InboxOutboundOption{Connector: "larkcli", ChatScope: connectorwire.OutboundChatScopeGroup, Hint: hint}

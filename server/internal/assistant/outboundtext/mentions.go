@@ -1021,7 +1021,7 @@ func isMentionLeadingBoundaryPrefix(prefix string) bool {
 
 // isMentionLeadingBoundary reports whether the '@' at byte offset atIdx in
 // text satisfies the unified leading mention boundary rule shared across
-// inbox_suggest, inbox_senders_api, and outbound_mentions.
+// inbox_suggest, inbox_senders_api, and this package's mention checks.
 func isMentionLeadingBoundary(text string, atIdx int) bool {
 	if atIdx <= 0 {
 		return true
@@ -1056,7 +1056,7 @@ type proseMentionHit struct {
 }
 
 // FindProseMentionHits is the single shared single-pass prose @mention scanner
-// used by inbox_suggest, inbox_senders_api, and outbound_mentions. It skips
+// used by inbox_suggest, inbox_senders_api, and this package's mention checks. It skips
 // fenced code blocks, inline code spans, Markdown HTTP(S) links, bare HTTP(S)
 // URLs, and <at ...>...</at> tags, enforces unified leading and trailing
 // mention boundaries, and resolves overlapping names longest-first.

@@ -794,7 +794,7 @@ func extractToneProseInvariants(prose, ownerNorm string, ownerMaskEnabled bool, 
 	rem := string(masked)
 
 	// Extract @mentions and mask them out. ASCII/Latin mentions stop immediately at CJK
-	// boundaries (e.g. "请@Alice帮Owner看下进度" -> "@Alice"), aligning with outbound_mentions.go.
+	// boundaries (e.g. "请@Alice帮Owner看下进度" -> "@Alice"), aligning with outboundtext.
 	masked2 := []byte(rem)
 	for i := 0; i < len(rem); {
 		if rem[i] == '@' && (i == 0 || !outboundtext.IsEmailLocalChar(rem[i-1])) {

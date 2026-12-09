@@ -796,7 +796,7 @@ func currentSuggestion(it *InboxItem) *InboxSuggestion {
 // mentionPresentInText reports whether @name appears as a complete mention token
 // in prose outside fenced code blocks, inline code spans, Markdown HTTP(S) links,
 // bare HTTP(S) URLs, and <at> tags, enforcing the unified leading and trailing
-// mention boundaries shared with inbox_senders_api and outbound_mentions.
+// mention boundaries shared with inbox_senders_api and outboundtext.
 func mentionPresentInText(text, name string) bool {
 	if text == "" || name == "" {
 		return false
