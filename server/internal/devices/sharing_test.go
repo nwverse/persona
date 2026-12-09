@@ -1418,9 +1418,10 @@ func TestShareInspectPreviewUniqueMessageIDsAndAttribute(t *testing.T) {
 
 // TestPublicShareResultlessToolKeepsPageWhole is the DB-backed end of the
 // unfinished-tool fix: a sealed share whose assistant turn carries a tool call
-// with no result entry must still serve HTTP 200 with a results array on that
-// tool. The public viewer rejects a tool without a results array and otherwise
-// replaces the whole page with its error state.
+// with no result entry must still serve HTTP 200 with an explicit empty results
+// array on that tool. Before the fix the strict public viewer rejected such a
+// payload and replaced the whole page with its error state; the current viewer
+// tolerates the shape and marks the call unfinished.
 func TestPublicShareResultlessToolKeepsPageWhole(t *testing.T) {
 	ctx := context.Background()
 	dsn := os.Getenv(dbtest.Env)

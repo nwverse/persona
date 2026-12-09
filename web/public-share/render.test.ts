@@ -193,6 +193,49 @@ describe("public message rendering", () => {
     const collapsed = messageView(page.messages[0], en, { open: false, highlight: false });
     expect(collapsed.querySelector(".share-work-summary")?.textContent).toContain("Used 1 tool");
   });
+
+  it("distinguishes a pending tool (no result entries) from a completed tool whose result has no text", () => {
+    // Server contract after the Codex fix: a completed image-only/empty-content
+    // MCP result is published as one empty-text result entry, while a call with
+    // no result record has zero entries (wire: omitted/null/[]). Only the latter
+    // may carry the unfinished marker.
+    const pageFor = (execution: unknown) =>
+      publicPage({
+        revision: 1,
+        content_version: 1,
+        publication_status: "frozen",
+        poll_after_seconds: 30,
+        open_at: "start",
+        messages: [{ message_id: "m-1", role: "assistant", text: "Done.", execution: [execution] }],
+        next_cursor: null,
+      });
+
+    const pendingMissing = pageFor({ kind: "tool", tool_id: "t-missing", name: "MCP", arguments: "{}" });
+    const pendingNull = pageFor({ kind: "tool", tool_id: "t-null", name: "MCP", arguments: "{}", results: null });
+    const completedImageOnly = pageFor({
+      kind: "tool",
+      tool_id: "t-image",
+      name: "mcp__example__frame",
+      arguments: "{}",
+      results: [{ text: "" }],
+    });
+
+    for (const page of [pendingMissing, pendingNull]) {
+      const view = messageView(page.messages[0], en, { open: true, highlight: false });
+      const tool = view.querySelector(".share-work-tool")!;
+      expect(tool.classList.contains("is-unfinished")).toBe(true);
+      expect(tool.querySelector(".share-tool-dot.is-pending")).not.toBeNull();
+      expect(tool.querySelector(".share-tool-unfinished-badge")?.textContent).toBe("Not finished");
+    }
+
+    const doneView = messageView(completedImageOnly.messages[0], en, { open: true, highlight: false });
+    const doneTool = doneView.querySelector(".share-work-tool")!;
+    expect(doneTool.classList.contains("is-unfinished")).toBe(false);
+    expect(doneTool.querySelector(".share-tool-dot.is-pending")).toBeNull();
+    expect(doneTool.querySelector(".share-tool-unfinished-badge")).toBeNull();
+    // The completed call still renders its readable row and tool label.
+    expect(doneTool.querySelector(".share-tool-label")?.textContent).toBe("example · frame");
+  });
 });
 
 describe("public header and footer content", () => {

@@ -198,12 +198,12 @@ func TestSharePrivateKeyAcrossAssistantSegments(t *testing.T) {
 }
 
 // TestShareProjectionResultlessToolStaysPublishable reproduces the public share
-// page failure: an Agent turn closed by an interrupt while a tool call has no
-// result record yet used to publish the tool with an omitted "results" field
-// (omitempty). The standalone public viewer's response validator rejected that
-// shape for the whole page, so one pending call replaced the conversation with
-// the error state. The call stays in the projection with zero results and the
-// wire always encodes the array.
+// page failure for a genuinely pending call: an Agent turn closed by an interrupt
+// while a tool call has no result record used to publish the tool with an omitted
+// "results" field (omitempty), and the strict viewer of the time rejected that
+// shape for the whole page. The call stays in the projection with zero results
+// and the wire now always encodes the array. A completed result with no
+// publishable text (image-only or empty content) is covered by the Codex test.
 func TestShareProjectionResultlessToolStaysPublishable(t *testing.T) {
 	data := []byte(strings.Join([]string{
 		`{"type":"user","uuid":"u1","origin":{"kind":"human"},"message":{"role":"user","content":"Run the long test suite"}}`,
@@ -346,6 +346,76 @@ func TestShareCodexMcpTextOnly(t *testing.T) {
 	encoded, err := json.Marshal(out.Messages)
 	if err != nil || strings.Contains(string(encoded), "SyntheticImageBytes") || strings.Contains(string(encoded), "SyntheticRawPayload") {
 		t.Fatalf("image or raw payload exported: %s %v", encoded, err)
+	}
+}
+
+// TestShareCodexMcpNonTextResultCompleted separates a completed MCP call whose
+// result has no publishable text (image-only or empty content) from a call with
+// no result record at all. The former keeps one empty-text result entry so
+// readers show it as completed; the latter has zero entries and is "not
+// finished".
+func TestShareCodexMcpNonTextResultCompleted(t *testing.T) {
+	cases := []struct {
+		name          string
+		item          string
+		wantResults   int
+		wantEmptyText bool
+		wantWire      string
+	}{
+		{
+			name:          "image-only result is completed-empty",
+			item:          `{"type":"McpToolCall","id":"mcp-img","server":"example","tool":"frame","arguments":{},"result":{"content":[{"type":"image","data":"SyntheticImageBytes","mimeType":"image/png"}]}}`,
+			wantResults:   1,
+			wantEmptyText: true,
+			wantWire:      `"results":[{"text":""}]`,
+		},
+		{
+			name:          "empty content array is completed-empty",
+			item:          `{"type":"McpToolCall","id":"mcp-empty","server":"example","tool":"lookup","arguments":{},"result":{"content":[]}}`,
+			wantResults:   1,
+			wantEmptyText: true,
+			wantWire:      `"results":[{"text":""}]`,
+		},
+		{
+			name:        "no result record is pending",
+			item:        `{"type":"McpToolCall","id":"mcp-pending","server":"example","tool":"lookup","arguments":{}}`,
+			wantResults: 0,
+			wantWire:    `"results":[]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":` + tc.item + `}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"answer","content":[{"type":"text","text":"Done"}]}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
+`)
+			out, err := ProjectShareBytes(context.Background(), data, "synthetic-source", "synthetic-incarnation", nil)
+			if err != nil || !out.Complete || len(out.Messages) != 1 {
+				t.Fatalf("projection: %+v %v", out, err)
+			}
+			work := out.Messages[0].Message.Execution
+			if len(work) != 1 {
+				t.Fatalf("execution = %+v", work)
+			}
+			got := work[0].Results
+			if len(got) != tc.wantResults {
+				t.Fatalf("results len = %d, want %d (%+v)", len(got), tc.wantResults, got)
+			}
+			if tc.wantEmptyText && (len(got) != 1 || got[0].Text != "") {
+				t.Fatalf("completed-no-text marker = %+v, want one empty-text result", got)
+			}
+			encoded, err := json.Marshal(out.Messages)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), "SyntheticImageBytes") {
+				t.Fatalf("image bytes exported: %s", encoded)
+			}
+			if !strings.Contains(string(encoded), tc.wantWire) {
+				t.Fatalf("wire bytes %s must contain %s", encoded, tc.wantWire)
+			}
+		})
 	}
 }
 

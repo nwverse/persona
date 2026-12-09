@@ -321,6 +321,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 				}
 				var results []devicewire.ShareResult
 				badResult := false
+				hasResultRecord := item.Result != nil
 				if item.Result != nil {
 					for _, part := range item.Result.Content {
 						if part.Type != "text" {
@@ -337,6 +338,14 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 				}
 				if badResult {
 					continue
+				}
+				if hasResultRecord && len(results) == 0 {
+					// The call completed and its result exists, but it has no
+					// publishable text (image-only or other non-text content, or an
+					// empty content array). Keep one empty result entry so readers
+					// distinguish this completed-no-text call from a call with no
+					// result record yet (zero entries -> "Not finished").
+					results = append(results, devicewire.ShareResult{})
 				}
 				current.work = append(current.work, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindTool, ToolID: devicewire.ShareToolID(shareDigest([]byte(item.ID))), Name: ShareDisplayText(name), Arguments: ShareDisplayText(arguments), Results: results})
 			default:
