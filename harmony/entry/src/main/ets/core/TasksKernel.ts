@@ -438,18 +438,16 @@ export function shouldShowCoreTasksSwitcher(input: TasksKernelCapabilityInput): 
   const features = input.features || [];
   const roster = input.roster || [];
   const target = (input.targetManager || '').trim();
+  const defaultMgr = (input.defaultManager || '').trim();
 
-  if (roster.length > 0) {
-    if (target) {
-      const entry = roster.find((m: TasksKernelManagerEntry) => m.id === target);
-      if (entry) {
-        return entry.tasks_contracts_v1 === true || features.includes(CAPABILITY_TASKS_CONTRACTS);
-      }
-    } else {
-      const online = roster.filter((m: TasksKernelManagerEntry) => m.online);
-      if (online.length > 0 && online.every((m: TasksKernelManagerEntry) => m.tasks_contracts_v1 === true)) {
-        return true;
-      }
+  if (target) {
+    const entry = roster.find((m: TasksKernelManagerEntry) => m.id === target);
+    if (entry?.tasks_contracts_v1 !== undefined) return entry.tasks_contracts_v1;
+    if (target !== defaultMgr && (defaultMgr || roster.length > 0)) return false;
+  } else {
+    const online = roster.filter((m: TasksKernelManagerEntry) => m.online);
+    if (online.length > 0 && online.every((m: TasksKernelManagerEntry) => m.tasks_contracts_v1 === true)) {
+      return true;
     }
   }
   return features.includes(CAPABILITY_TASKS_CONTRACTS);
@@ -2108,11 +2106,10 @@ export function hasPersonalTodosModule(input: TasksKernelCapabilityInput): boole
     const entry = lookupId
       ? roster.find((m: TasksKernelManagerEntry) => m.id.trim() === lookupId)
       : undefined;
-    if (entry && Array.isArray(entry.module_features) && entry.module_features.includes(CAPABILITY_MODULES)) {
-      return entry.module_features.includes(CAPABILITY_MODULE_PERSONAL_TODOS);
-    }
+    if (entry?.module_features?.includes(CAPABILITY_MODULE_PERSONAL_TODOS)) return true;
+    if (entry?.module_features?.includes(CAPABILITY_MODULES)) return false;
   }
-  const isDefault = !target || !defaultMgr || target === defaultMgr;
+  const isDefault = !target || target === defaultMgr || (!defaultMgr && roster.length === 0);
   return isDefault && features.includes(CAPABILITY_MODULE_PERSONAL_TODOS);
 }
 
