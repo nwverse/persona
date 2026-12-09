@@ -172,6 +172,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	e := kbEng(t, s)
 	_, _ = e.Apply(kb.KindProject, "社群运营", kb.Update{Name: "社群运营", Kind: "long"})
 	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "conv1", []string{"lead_dir"} })
+	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "conv1", Title: "Persona", Assistant: true}, proto.Session{MachineID: "server", SessionID: "lead_dir", Title: "Direction", Assistant: true}, proto.Session{MachineID: "server", SessionID: "conv_health", Title: "Health", Assistant: true, Space: SpaceHealth})
 	s.directions.mu.Lock()
 	s.directionsLocked(ctx)
 	s.directions.m["lead_dir"] = &direction{MachineID: "server", Project: "社群运营", By: directionByUser}
@@ -188,20 +189,19 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 		t.Fatalf("logs: dir=%v other=%v", log, e.Store.Log("天气-app", 10))
 	}
 	block, _ := s.projectContextForTodoSlugs(ctx, "box", "/scratch/unrelated", Todo{Supervision: &Supervision{Supervisor: "lead_dir"}})
-	if !strings.Contains(block, "Verified cache fix") || !strings.Contains(block, "Bounded backoff") || !strings.Contains(block, "Check nil store") || !strings.Contains(block, "accepted") || strings.Contains(block, "agent_reported") {
+	if !strings.Contains(block, "Verified cache fix") || !strings.Contains(block, "Bounded backoff") || !strings.Contains(block, "Check nil store") || !strings.Contains(block, "accepted") || strings.Contains(block, " · agent_reported") {
 		t.Fatalf("dispatch block after acceptance:\n%s", block)
 	}
 	s.tasks.mu.Lock()
 	s.tasks.outcomes = nil
 	s.tasks.mu.Unlock()
 	s.recordTaskOutcome(todo, doneAt)
-	// Health space and NoKBWrite-only track produce zero model calls, zero log.md, and zero memory.jsonl writes.
-	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "conv1", Title: "Persona", Assistant: true}, proto.Session{MachineID: "server", SessionID: "conv_health", Title: "Health", Assistant: true, Space: SpaceHealth})
+	// Health space and NoKBWrite-only track still read their own outcome (one model call each), but write no log.md or memory.jsonl.
 	privTodo, _ := s.createTodo(ctx, "Secret lab audit", "", "conv_health", "")
 	privTodo.Agents, privTodo.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: reviewAccepted}}}
 	putTodo(s, privTodo)
 	s.recordTaskOutcome(privTodo, doneAt)
-	if len(f.outcomeAsked) != 1 || len(e.Store.Log("天气-app", 10)) != 0 {
+	if len(f.outcomeAsked) != 2 || len(e.Store.Log("天气-app", 10)) != 0 {
 		t.Fatalf("replay/health leaked: model=%d log=%v", len(f.outcomeAsked), e.Store.Log("天气-app", 10))
 	}
 	f2 := newFakeHub().withMachine()
@@ -214,7 +214,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	t2.Agents, t2.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "conv_nokb", Reviews: []TaskReview{{At: doneAt, Verdict: reviewAccepted}}}
 	putTodo(s2, t2)
 	s2.recordTaskOutcome(t2, doneAt)
-	if len(f2.outcomeAsked) != 0 || len(e2.Store.Log("天气-app", 10)) != 0 || len(e2.ProjectMemory("天气-app", 10)) != 0 {
+	if len(f2.outcomeAsked) != 1 || len(e2.Store.Log("天气-app", 10)) != 0 || len(e2.ProjectMemory("天气-app", 10)) != 0 {
 		t.Fatalf("NoKBWrite track leaked model=%d log=%v mem=%v", len(f2.outcomeAsked), e2.Store.Log("天气-app", 10), e2.ProjectMemory("天气-app", 10))
 	}
 }

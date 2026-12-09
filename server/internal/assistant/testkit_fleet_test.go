@@ -9,13 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,7 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -512,16 +511,9 @@ func (m *fleetMem) SavePreparedApproval(_ context.Context, interactionID string,
 		}
 	}
 	m.preparedRows[interactionID] = &memPreparedApproval{
-		interactionID:    interactionID,
-		createdAt:        createdAt.UTC(),
-		expiresAt:        expiresAt.UTC(),
-		family:           family,
-		toolName:         toolName,
-		machineID:        machineID,
-		sessionID:        sessionID,
-		idempotencyToken: idempotencyToken,
-		state:            db.PreparedApprovalPending,
-		envelope:         append([]byte(nil), envelope...),
+		interactionID: interactionID, createdAt: createdAt.UTC(), expiresAt: expiresAt.UTC(), family: family,
+		toolName: toolName, machineID: machineID, sessionID: sessionID, idempotencyToken: idempotencyToken,
+		state: db.PreparedApprovalPending, envelope: append([]byte(nil), envelope...),
 	}
 	return nil
 }
@@ -962,6 +954,38 @@ func (ft *fleetTest) pushesOf(kind string, n int, wait time.Duration) []Notifica
 	}
 }
 
+// endFleetQueue ends s's fleet queue (inOrder) when a synctest bubble's test ends, once the rest has settled: it lives
+// as long as the Service, and a bubble's goroutines must all end with its test.
+func endFleetQueue(t *testing.T, s *Service) {
+	t.Cleanup(func() {
+		synctest.Wait()
+		q := &s.fleet.q
+		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
+		close(q.ch)
+	})
+}
+
+// fleetBubble runs fn on a newFleetTestNoStore in a synctest bubble, where the finished push's delay and the windows
+// pushesOf waits pass on the bubble's clock: a window that is to see no push ends only once nothing in the bubble can
+// run before its end, so a push decided or sent late still lands in it.
+func fleetBubble(t *testing.T, fn func(t *testing.T, ft *fleetTest)) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTestNoStore(t)
+		endFleetQueue(t, ft.s)
+		fn(t, ft)
+	})
+}
+
+// runFleetBubble is fleetBubble as t's subtest name.
+func runFleetBubble(t *testing.T, name string, fn func(t *testing.T, ft *fleetTest)) {
+	t.Run(name, func(t *testing.T) { fleetBubble(t, fn) })
+}
+
+// runBubble runs fn as t's subtest name in a synctest bubble of its own.
+func runBubble(t *testing.T, name string, fn func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) { synctest.Test(t, fn) })
+}
+
 // ids are the pending interactions' ids, sorted.
 func ids(list []proto.Interaction) []string {
 	out := []string{}
@@ -1385,8 +1409,9 @@ func resumingNode(f *fakeHub) {
 	})
 }
 
-// startCalls are the session.start params the nodes were asked for.
-func startCalls(f *fakeHub) []map[string]any {
+// startCalls are the session.start params the nodes were asked for. A resume's or a task's own route id and source
+// (#26538) are left out unless routes is set.
+func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []map[string]any
@@ -1396,6 +1421,12 @@ func startCalls(f *fakeHub) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
+		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:")) {
+			delete(p, "client_msg_id")
+		}
+		if src, ok := p["message_source"].(map[string]any); len(routes) == 0 && (p["message_source"] == nil || ok && src["title"] == nil) {
+			delete(p, "message_source")
+		}
 		out = append(out, p)
 	}
 	return out
@@ -2469,7 +2500,7 @@ func (f *fakeHub) sentToAgents() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, p := range f.agentSent {
-		out = append(out, p["session_id"].(string)+": "+p["text"].(string))
+		out = append(out, p["session_id"].(string)+": "+agentWords(p))
 	}
 	return out
 }
@@ -2769,6 +2800,7 @@ type cardNode struct {
 	err       error
 	screen    string
 	dialogRev *string
+	owned     bool           // the node says the captured Codex approval belongs to its app-server
 	keysErr   error          // what session.keys answers
 	held      map[string]any // what session.screen says of a message the session holds (#25941)
 }
@@ -2799,7 +2831,7 @@ func newCardFleet(t *testing.T, store bool) (*fleetTest, *cardNode) {
 			if c.screen == "node-error" {
 				return nil, errNode
 			}
-			res := map[string]any{"text": c.screen, "held": c.held}
+			res := map[string]any{"text": c.screen, "codex_approval_owned": c.owned, "held": c.held}
 			if c.dialogRev != nil {
 				if *c.dialogRev != "" {
 					res["dialog_rev"] = *c.dialogRev
@@ -3108,6 +3140,16 @@ func (d *aliasDevs) Summary(id string) (devices.Summary, bool) {
 	return summaryIn(d.List(), d.Canonical(id))
 }
 
+// runSupervisedBubble is runFleetBubble on newSupervisedEnv(t, background). finishNow's wait for a push or card the
+// decision started passes on the bubble's clock, and ends only once every such push and card has landed.
+func runSupervisedBubble(t *testing.T, name string, background bool, fn func(t *testing.T, e *supervisedEnv)) {
+	runBubble(t, name, func(t *testing.T) {
+		e := newSupervisedEnv(t, background)
+		endFleetQueue(t, e.s)
+		fn(t, e)
+	})
+}
+
 // finishOnce drives one finished turn of sess (supAgent on mac) and decides it at once.
 func (e *supervisedEnv) finishOnce(sess proto.Session) {
 	e.t.Helper()
@@ -3295,9 +3337,12 @@ next:
 }
 
 // fastDone shortens the finished push's delay for a test.
-func fastDone(ft *fleetTest) {
+func fastDone(ft *fleetTest) { doneDelay(ft, 50) }
+
+// doneDelay sets the finished push's delay to ms, with a minute for a long turn.
+func doneDelay(ft *fleetTest, ms int64) {
 	ft.f.mu.Lock()
-	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 50, LongTurnMS: 60_000}
+	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: ms, LongTurnMS: 60_000}
 	ft.f.mu.Unlock()
 }
 
@@ -3672,11 +3717,8 @@ func (s *logicalRouteMemStore) ReserveConversationInteraction(_ context.Context,
 	}
 	s.routes[ix.ID] = &logicalRouteRecord{
 		route: db.ConversationInteractionRoute{
-			MachineID:       machine,
-			SessionID:       session,
-			PhysicalMachine: physicalMachine,
-			PhysicalSession: physicalSession,
-			Epoch:           epoch,
+			MachineID: machine, SessionID: session, PhysicalMachine: physicalMachine, PhysicalSession: physicalSession,
+			Epoch: epoch,
 		},
 		pending: true,
 	}
@@ -3719,18 +3761,11 @@ func (s *logicalRouteMemStore) routePending(id string) (bool, bool) {
 	return rec.pending, true
 }
 
+// openObservedTestDB opens a copy of the migrated template (newMigratedDatabase) with opts, strict about re-entrant
+// use, and an observer connection to it.
 func openObservedTestDB(t *testing.T, opts ...db.OpenOption) (*db.DB, *pgx.Conn, string) {
 	t.Helper()
-	base := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set")
-	}
-	ctx := t.Context()
-	url, cleanup, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cleanup)
+	ctx, url := t.Context(), newMigratedDatabase(t, db.ManagerSet)
 	allOpts := append([]db.OpenOption{db.WithStrictReentrant(), db.WithLogf(t.Logf)}, opts...)
 	database, err := db.Open(ctx, url, db.ManagerSet, allOpts...)
 	if err != nil {
@@ -4208,15 +4243,9 @@ func newMachineFallbackRig(t *testing.T) *machineFallbackTestRig {
 		}
 		r.f.known[id] = true
 		r.f.sessions[machine] = append(r.f.sessions[machine], proto.Session{
-			SessionID:      id,
-			MachineID:      machine,
-			Assistant:      true,
-			Agent:          agent,
-			Launcher:       launcher,
-			PermissionMode: fmt.Sprint(p["permission_mode"]),
-			Status:         proto.StatusIdle,
-			State:          proto.StateIdle,
-			Rev:            100,
+			SessionID: id, MachineID: machine, Assistant: true, Agent: agent, Launcher: launcher,
+			PermissionMode: fmt.Sprint(p["permission_mode"]), Status: proto.StatusIdle, State: proto.StateIdle,
+			Rev: 100,
 		})
 		return map[string]any{"session_id": id, "prepared": true}, nil
 	})
@@ -4295,10 +4324,7 @@ func (r *machineFallbackTestRig) syncDevices() {
 	for _, id := range []string{"server", "backup-a", "backup-b", "work-pc"} {
 		on := r.online[id]
 		devs = append(devs, Device{
-			ID:        id,
-			Name:      id,
-			Online:    on,
-			Reachable: on,
+			ID: id, Name: id, Online: on, Reachable: on,
 		})
 	}
 	r.mu.Unlock()
@@ -4318,13 +4344,8 @@ func (r *machineFallbackTestRig) seedHistory(t *testing.T, machine, sid, summary
 	t.Helper()
 	ctx := context.Background()
 	err := r.d.PutConversationPage(ctx, db.ConversationPage{
-		MachineID:  machine,
-		SessionID:  sid,
-		History:    "pg-gen-" + sid,
-		Revision:   100,
-		FromSeq:    0,
-		ThroughSeq: 2,
-		Tail:       true,
+		MachineID: machine, SessionID: sid, History: "pg-gen-" + sid, Revision: 100, FromSeq: 0, ThroughSeq: 2,
+		Tail: true,
 		Items: []proto.Item{
 			{ID: "u1", Seq: 1, Kind: proto.KindText, Role: "user", Text: "remember project alpha"},
 			{ID: "a1", Seq: 2, Kind: proto.KindText, Role: "assistant", Text: "noted project alpha"},

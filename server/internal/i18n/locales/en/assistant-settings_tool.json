@@ -352,6 +352,10 @@
   "change_memory_dreaming": "“Consolidate preferences into memory”: {before} → {after}",
   "title_memory_entity_non_main": "Entity-mentioned memory in other conversations",
   "change_memory_entity_non_main": "“Entity-mentioned memory in other conversations”: {before} → {after}. Applies from the next message; the main chat stays unchanged.",
+  "title_memory_applicability": "Memory applicability checks and delivery journal",
+  "change_memory_applicability": "“Memory applicability checks and delivery journal”: {before} → {after}. Applies from the next message; only entry ids and metadata are journaled, never entry text.",
+  "title_memory_handoff_standing": "Carry standing rules whole in dispatched tasks",
+  "change_memory_handoff_standing": "“Carry standing rules whole in dispatched tasks”: {before} → {after}. Applies from the next dispatched task while memory applicability checks are also on; fact details keep the word match and byte cap.",
   "title_orchestration_policy": "Task orchestration",
   "title_leader_acceptance_prompt": "Lead acceptance guidance",
   "title_auto_review_focus_prompt": "Automatic code review focus",
@@ -375,5 +379,11 @@
   "card_context_undo": "Can be undone: yes, set it back later in Settings or ask the assistant.",
   "card_context_no_undo": "Can be undone: no, this cannot be fully undone.",
   "batch_header": "Apply {count} setting changes:",
-  "batch_title": "{count} changes"
+  "batch_title": "{count} changes",
+  "title_execution_discovered_opt_in": "Discovered external launchers",
+  "change_discovered_opt_in_enable": "Enable discovered external launcher {launcher} on {machine} ({details}). Allows task planning, Agent starts, and health checks to use it.",
+  "change_discovered_opt_in_disable": "Disable discovered external launcher {launcher} on {machine} ({details}). Stops task planning, Agent starts, and health checks from using it.",
+  "discovered_opt_in_source_runtime_socket": "runtime socket",
+  "discovered_opt_in_source_shell_path": "shell/PATH",
+  "discovered_opt_in_source_desktop_app": "desktop app"
 }

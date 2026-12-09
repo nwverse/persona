@@ -266,6 +266,11 @@ type Store struct {
 	// topicMu: a topic's points.json read-modify-write (the distill and merge steps, forgetting a source) and the
 	// sources' distill marks (topic_distill.go). Acquire before metaMu.
 	topicMu sync.Mutex
+	// topicMarks, distillHashes and distillLogCounts cache source marks, chat summary hashes and project timeline
+	// line counts (topic_distill_cache.go, #26351). Each cache has its own leaf lock.
+	topicMarks       distillFileCache[topicMark]
+	distillHashes    distillFileCache[string]
+	distillLogCounts distillFileCache[distillLogCount]
 	// docMu serializes controlled document read-compare-write (doc_write.go). Acquire before metaMu.
 	docMu    sync.Mutex
 	ingestMu sync.Mutex // live identity filtering through attachment preparation and commit
@@ -294,6 +299,8 @@ type Store struct {
 	search searchIndex
 	// commStyle caches chat and person IDs that hold a non-empty communication_style (communication_style.go): leaf locks.
 	commStyle commStyleIndex
+	// indexMu serializes atomic updates to INDEX.md (catalog_index.go): leaf lock.
+	indexMu sync.Mutex
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -747,7 +754,12 @@ func (s *Store) scanLog(slug string, f func(line []byte) bool) {
 	if err != nil {
 		return
 	}
-	_ = linesBack(file, info.Size(), logChunk, func(l []byte) bool {
+	_ = scanLogFile(file, info.Size(), f)
+}
+
+// scanLogFile visits the timeline entries in the first size bytes of the open file, newest first.
+func scanLogFile(file *os.File, size int64, f func(line []byte) bool) error {
+	return linesBack(file, size, logChunk, func(l []byte) bool {
 		return !bytes.HasPrefix(l, []byte("- ")) || f(l)
 	})
 }
@@ -974,29 +986,37 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 	}
 	zone := s.zoneLocked()
 	textCut := now.AddDate(0, 0, -textDays).In(zone).Format("2006-01-02")
+	livePool := map[string]bool{}
 	for _, id := range s.IDs(KindChat) {
-		for _, d := range s.Days(id) {
-			if d < textCut && os.Remove(s.path(KindChat, id, "messages", d+".md")) == nil {
-				removed++
-			}
-		}
-		_ = s.pruneReceipts(id, textCut, zone)
-		_ = s.compactLedgerDelta(id, true)
-		entries, _ := os.ReadDir(s.path(KindChat, id, "attachments"))
-		if len(entries) == 0 {
-			continue
-		}
 		source := ""
 		if c, ok := s.Chat(id); ok {
 			source = c.Source
 		}
 		attCut := now.AddDate(0, 0, -attachmentDays(source)).In(zone).Format("2006-01-02")
+		for _, d := range s.Days(id) {
+			p := s.path(KindChat, id, "messages", d+".md")
+			if d < textCut {
+				if os.Remove(p) == nil {
+					removed++
+				}
+				continue
+			}
+			if d >= attCut {
+				if raw, err := os.ReadFile(p); err == nil {
+					collectPoolRefs(string(raw), livePool)
+				}
+			}
+		}
+		_ = s.pruneReceipts(id, textCut, zone)
+		_ = s.compactLedgerDelta(id, true)
+		entries, _ := os.ReadDir(s.path(KindChat, id, "attachments"))
 		for _, e := range entries {
 			if e.IsDir() && e.Name() < attCut && os.RemoveAll(s.path(KindChat, id, "attachments", e.Name())) == nil {
 				removed++
 			}
 		}
 	}
+	removed += s.sweepAttachmentPoolLocked(livePool)
 	return removed
 }
 

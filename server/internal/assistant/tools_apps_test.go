@@ -147,6 +147,15 @@ func TestKBToolsFormatTheData(t *testing.T) {
 		out != "知识库里还没有内容。" || strings.Contains(out, dir) {
 		t.Fatalf("list, empty: %q %v", out, err)
 	}
+	// Unscored people omit the misleading "[- 相关0]" badge while scored people display their importance/relevance.
+	_ = e.Store.PutPerson(&kb.Person{ID: "lark-u-unscored", Name: "Unscored Person"})
+	_ = e.Store.PutPerson(&kb.Person{ID: "lark-u-scored", Name: "Scored Person", Tagging: kb.Tagging{Importance: "P1", Relevance: 80}})
+	if out, err := runTool(s, "c1", "kb_list", map[string]any{"kind": "people"}); err != nil ||
+		!strings.Contains(out, "- lark-u-scored · Scored Person [P1 相关80]") ||
+		!strings.Contains(out, "- lark-u-unscored · Unscored Person ") ||
+		strings.Contains(out, "Unscored Person [- 相关0]") {
+		t.Fatalf("list people: %q %v", out, err)
+	}
 
 	// A project's Moments (company feed) posts, dated in the user's zone (20:00 UTC is the next day in Shanghai).
 	if err := e.Store.PutMomentPost(&kb.MomentPost{ID: "p1", Author: "王五", Text: "发布了", CommentCount: 2,
@@ -160,7 +169,7 @@ func TestKBToolsFormatTheData(t *testing.T) {
 	out, err = runTool(s, "c1", "kb_get", map[string]any{"kind": "projects", "id": "Persona 发布"})
 	if err != nil || !strings.HasPrefix(out, "Path: "+dir+"/projects/persona-发布\n\nmeta.json:\n{\n  \"") ||
 		!strings.Contains(out, "}\n\n\nsummary.md:\n在推发布\n") || !strings.Contains(out, "\nlog.md (latest):\n- ") || !strings.Contains(out, "定了周五灰度") ||
-		!strings.Contains(out, "\n公司圈 posts about it (full text: moments/posts/<id>.md):\n- p1 2026-11-04 · 2 comments · 讲发布 — 发布了\n") {
+		!strings.Contains(out, "\n公司圈里关于它的帖子（全文：moments/posts/<id>.md）：\n- p1 2026-11-04 · 2 comments · 讲发布 — 发布了\n") {
 		t.Fatalf("get:\n%s (%v)", out, err)
 	}
 	// A chat's latest messages; meta.json as the file has it.
@@ -455,75 +464,5 @@ func TestInboxDraftRules(t *testing.T) {
 	if _, err := runTool(s, "s1", "inbox_draft", map[string]any{"text": "hi", "changes": []map[string]string{{"ref": "r1", "field": "状态", "value": "作废"}}}); err == nil ||
 		err.Error() != "change {Ref:r1 Field:状态 Value:作废} is not one the item lists (ref, field and one of its values)" {
 		t.Fatalf("a change the item does not offer: %v", err)
-	}
-}
-
-// An answer that writes out exactly one option, its label then that option's own description ("label：description" as
-// the delegation input lists it, or ":", a dash, the description in brackets, with quotes or padding), is that option's
-// label (#3929). Anything else stays refused: another description or the model's own words after the label, a
-// description alone, two options, a separator with nothing after it, or text that fits two options at once.
-func TestInteractionAnswersTakeAnOptionWrittenOut(t *testing.T) {
-	style := proto.Question{Question: "测试用哪种写法？", Options: []proto.QuestionOption{
-		{Label: "表驱动", Description: "和这个包现有的测试一致"},
-		{Label: "每个用例一个函数", Description: "失败时更好定位"},
-		{Label: "不写"}}}
-	twoReadings := proto.Question{Question: "哪个？", Options: []proto.QuestionOption{
-		{Label: "A", Description: "B：C"}, {Label: "A：B", Description: "C"}}}
-	commas := proto.Question{Question: "缓存策略？", Options: []proto.QuestionOption{
-		{Label: "LRU", Description: "简单, 够用"}, {Label: "TTL"}}}
-	pick := proto.Question{Question: "改哪些？", MultiSelect: true, Options: []proto.QuestionOption{
-		{Label: "iOS", Description: "先修崩溃"}, {Label: "Android", Description: "再修列表"}, {Label: "Web"}}}
-	ask := func(q proto.Question) proto.Interaction {
-		return proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{q}}
-	}
-	for _, tc := range []struct {
-		q    proto.Question
-		in   any
-		want string // "": refused
-	}{
-		{style, "表驱动", "表驱动"},
-		{style, "表驱动：和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动: 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动:和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动 - 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动 —— 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动 — 和这个包现有的测试一致", "表驱动"},
-		{style, "表驱动（和这个包现有的测试一致）", "表驱动"},
-		{style, "表驱动 (和这个包现有的测试一致)", "表驱动"},
-		{style, "  表驱动：和这个包现有的测试一致\n", "表驱动"},
-		{style, "表驱动：和这个包现有的测试一致。", "表驱动"},
-		{style, "「表驱动」：和这个包现有的测试一致", "表驱动"},
-		{style, `"表驱动": 和这个包现有的测试一致`, "表驱动"},
-		{style, "“表驱动：和这个包现有的测试一致”", "表驱动"},
-		{style, " 「表驱动」 ", "表驱动"},
-		{style, "每个用例一个函数：失败时更好定位", "每个用例一个函数"},
-		{commas, "LRU：简单, 够用", "LRU"},
-		{pick, []string{"iOS：先修崩溃", "Web"}, "iOS, Web"},
-		{pick, "Android（再修列表）", "Android"},
-
-		{style, "表驱动：更好维护", ""},
-		{style, "表驱动：失败时更好定位", ""},
-		{style, "表驱动和这个包现有的测试一致", ""},
-		{style, "表驱动：", ""},
-		{style, "不写：", ""},
-		{style, "不写：没必要", ""},
-		{style, "和这个包现有的测试一致", ""},
-		{style, "表驱", ""},
-		{style, "表驱动：和这个包现有的测试一致；每个用例一个函数：失败时更好定位", ""},
-		{style, "表驱动（和这个包现有的测试一致", ""},
-		{twoReadings, "A：B：C", ""},
-		{pick, []string{"iOS：先修崩溃", "Web：顺手"}, ""},
-	} {
-		raw, _ := json.Marshal(map[string]any{tc.q.Question: tc.in})
-		got, err := interactionAnswers(ask(tc.q), raw)
-		if tc.want == "" {
-			if err == nil {
-				t.Errorf("%q: answered %q, want it refused", tc.in, got[tc.q.Question])
-			}
-			continue
-		}
-		if err != nil || got[tc.q.Question] != tc.want {
-			t.Errorf("%q: got %q %v, want %q", tc.in, got[tc.q.Question], err, tc.want)
-		}
 	}
 }

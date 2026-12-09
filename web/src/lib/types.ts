@@ -895,8 +895,12 @@ export interface Item {
   /** A notice for a Claude Code model_refusal_* record (#2289), kept as recorded. */
   model_refusal?: ModelRefusal;
   /** The model that wrote this assistant item, as its transcript records it (proto.Item.Model, #5034); absent when the
-   *  transcript does not say and from older nodes. Drawn only as a divider where the replies' model changes. */
+   *  transcript does not say and from older nodes. Named in the reply's footer, the id itself in its detail (#26534). */
   model?: string;
+  /** On the notice Claude Code writes when it confirms a switch of the model ("Set model to …"): the model it went to,
+   *  as the switch named it (proto.Item.ModelSwitch, #26534). Drawn as a marker on the next reply, never as a message;
+   *  absent from older hubs, which reported a switch as a user message "/model <id>". */
+  model_switch?: string;
   /** The language an assistant reply is written in, "zh", "ja" or "en" (proto.Item.TextLang, #21695): set by the hub,
    *  absent when it can't tell and from older hubs. A reply already in the interface language gets no Translate button
    *  (lib/reply-translation.ts offersTranslation). */
@@ -1371,6 +1375,8 @@ export interface Launcher {
    *  (`default`, sent as no mode) and, where it has one, Full access. Such a launcher's start also takes only the efforts
    *  its model lists (lib/launcher-models.ts `effortRule`). Absent: Claude Code's five, or none. */
   permission_modes?: string[];
+  /** The resolved permission mode that "Launcher default" runs in on this computer (GET /machines/{mid}/launchers). */
+  default_permission_mode?: string;
   /** A Codex launcher the computer starts in a shell pane the user picked (Run agent here), keeping that pane when the
    *  start fails (#5504); absent from an older computer, where Run agent here offers Claude Code only. */
   run_here?: boolean;
@@ -1496,6 +1502,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   intelligent_ui_v1?: boolean;
   /** Phase 3 pure-Web Lane 2B opaque-origin srcdoc sandbox Lab toggle for non-sensitive visuals; off by default. */
   visual_answers_lane2b?: boolean;
+  /** Reuse dependency build caches between Git worktrees Labs toggle; off by default and absent from older managers. */
+  worktree_build_cache?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

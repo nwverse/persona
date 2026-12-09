@@ -11,7 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-const PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+const (
+	DiscoveredOptInKey  = "execution.discovered_opt_in"
+	PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+)
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
@@ -654,6 +657,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"changes or removes one tier, in every profile unless profiles names some (a switch then keeps it)",
 			Value: ModelTiersValue,
 		},
+		DiscoveredOptInKey: {
+			Title: "Discovered external launchers opt-in",
+			About: "controls which auto-discovered external launchers (custom shell/PATH wrappers, non-core CLIs, runtime sockets, desktop apps) " +
+				"are enabled on each computer for task_plan, a2a_send, and health checks; off by default, every enable/disable requires owner phone confirmation",
+			Value: `{"machine": computer ID or name from get, "launcher": discovered launcher name from get, "source": optional source to disambiguate, "enabled": true | false, "reason": optional note}`,
+		},
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
 			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
@@ -722,6 +731,32 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"standing section. Guest, meeting-room and non-owner-machine conversations never receive it; sensitive categories and " +
 				"visibility rules are unchanged. Applies from the next message; turning it off restores main-only behavior at once.",
 			Value: "true or false (default false)",
+		},
+		"assistant.memory_applicability": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_applicability"),
+			About: "off (the default): memory-extension entries are assembled exactly as before, even when they carry the optional " +
+				"where/who/when blocks, and no delivery journal is written. On: an entry with a block is checked against the current " +
+				"system/space/project/task line, the main/leader/worker/background role and its start/end dates or closed to-do event; " +
+				"a proven mismatch is left out while unknown facts fail open. The existing sensitivity, owner-personal, scene, budget " +
+				"and per-turn deduplication rules are unchanged. The same switch records the extension-local entry ids actually " +
+				"delivered, the conversation, role, space/project, scene and time for 30 days; entry text is never recorded and the " +
+				"memory lines shown to the assistant never print ids. An authorized memory extension can query its own ids and date " +
+				"range through assistant.memory_deliveries.list. Applies from the next message; off is the one-step rollback.",
+			Value: "true or false (default false)",
+		},
+		"assistant.memory_handoff_standing": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_handoff_standing"),
+			About: "off (the default): a dispatched worker's first message selects memory exactly as before, with the two-term " +
+				"query match and 1,536-byte hand-off caps. On, and only while assistant.memory_applicability is also on: " +
+				"the extension's standing entries that pass the where/who/when check for a worker are carried whole within " +
+				"the standing budget instead, without matching the task's words; entries limited to main or leader stay out, " +
+				"and provenance tails are appended before budgeting. Non-standing facts and ledger entries keep the old " +
+				"query match and 1,536-byte cap, and the channels are deduplicated by entry id. Sensitive entries still need " +
+				"the owner-confirmed plan topic, and personal entries still go only to the owner's computer. An explicit task " +
+				"project wins; otherwise one unique knowledge-base project whose code directory contains the task's working " +
+				"directory supplies the project coordinate, while no or several matches leave it empty. The main chat and " +
+				"other conversations are unchanged. Applies from the next dispatched task; off is the one-step rollback.",
+			Value: "true or false (default false; requires assistant.memory_applicability)",
 		},
 	}
 })
@@ -814,6 +849,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
+	"assistant.memory_applicability":                "title_memory_applicability",
+	"assistant.memory_handoff_standing":             "title_memory_handoff_standing",
 	"assistant.close_ended_terminals":               "title_close_ended_terminals",
 	"assistant.agent_card_supervision":              "title_agent_card_supervision",
 	"assistant.agent_cards_to_owner":                "title_agent_cards_to_owner",
@@ -827,6 +864,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
+	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",

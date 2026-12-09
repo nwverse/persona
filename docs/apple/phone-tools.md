@@ -355,6 +355,15 @@ if Claude calls again, it asks again.
   while the call waits, so the hub's reply is the one the agent gets (#1498, `docs/protocol/protocol.md` "MCP tools").
 - **Android** (#1875, `docs/android/android.md`): the phone takes a confirmation back after 90 seconds and answers that nobody approved or declined it
   (nothing saved, not a refusal), or that it couldn't be shown (Persona in the background with notifications off). Only Deny returns the decline sentence.
+- **Full autonomy** (#26270): when the owner chose the `autonomous` orchestration policy, the hub adds `"autonomous": true` to the
+  `tool_call` of a write its `phoneToolAutonomousEligible` allows. Android (`PhoneToolCatalog.autonomousEligible`) and iOS
+  (#26391, `PhoneToolRegistry.autonomousEligible`, `ServerEvent.toolCall`'s `autonomous`) check the same rule again on the phone and only then
+  skip the card; the arguments are still checked, a before → after target is still prepared (Android), and the source switch,
+  permission, foreground and same-`call_id` checks still apply. On iOS the call queues no card in `phoneConfirmations`, so it never
+  waits behind another write's card, and iOS's own permission dialog still shows on a source's first use; iOS also asks for a home
+  control with no readable `control`. Health access requests, clipboard writes with a `file`,
+  and lock, door, garage door or security system controls always ask. Without the flag (or with any value but a JSON `true`) the card
+  is shown as before.
 - **A result while the socket is down** (#4456, `ToolResultOutbox`): Allow tapped just as the app comes back from the background can land before the socket
   has reconnected. The result is kept (only tool results, at most 16 per hub group) and sent once that group connects again; the hub matches it to the call
   by `call_id` whatever connection it comes on. One older than 30 minutes is dropped: the hub no longer waits for it.

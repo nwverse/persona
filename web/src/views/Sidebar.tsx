@@ -86,8 +86,8 @@ import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } fro
 import type { LinkTargetSpace } from "./LinkTodoDialog";
 import { lazyDialog } from "./LazyOverlay";
 import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
-import { scrollBehavior } from "../ui/stream/motion";
 import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
+import { useSidewaysRow } from "../ui/use-sideways-row";
 import { FoldScope, useFolded } from "../lib/use-folded";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { AGENTS_FOLD, onGrouping, pagedAgentList, PREVIOUS_GROUPING_KEY, sidebarScrollHeld } from "../lib/sidebar-api";
@@ -400,7 +400,7 @@ function glideStore() {
 function GlideHighlight({ box }: { box: ReturnType<typeof glideStore> }) {
   // box.get is the server snapshot too: the shell views are also rendered to a string (shell-views.test)
   const { at, on, snap } = useSyncExternalStore(box.subscribe, box.get, box.get);
-  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-[7px] bg-hover" style={glideStyle(at, on, EASE, snap)} />;
+  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-row bg-hover" style={glideStyle(at, on, EASE, snap)} />;
 }
 
 
@@ -2194,7 +2194,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         <SessionRow key={s.session_id} s={s} k={`s:${s.machine_id}/${s.session_id}`} reg={reg} hover={hover} active={activeKey === `s:${s.machine_id}/${s.session_id}`} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />
       )} />
       {recent.length > 8 && (
-        <button type="button" onClick={() => setShowAllRecent((x) => !x)} className="relative z-10 w-full rounded-[7px] px-2 py-1 text-left text-[12px] text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
+        <button type="button" onClick={() => setShowAllRecent((x) => !x)} className="relative z-10 w-full rounded-row px-2 py-1 text-left text-[12px] text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
           {showAllRecent ? t("sidebar.show_less") : t("sidebar.show_more", { count: recent.length - recentShown.length })}
         </button>
       )}
@@ -2301,7 +2301,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {!folded && <HerdrNotices />}
 
       {unreadShown.length > 0 && !snapshot && (
-        <button type="button" onClick={() => setConfirmSeen({ list: unreadShown, release: shown })} className="relative z-10 mt-1 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row text-left transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98] [@media(pointer:coarse)]:min-h-11">
+        <button type="button" onClick={() => setConfirmSeen({ list: unreadShown, release: shown })} className="relative z-10 mt-1 flex w-full items-center gap-2 rounded-row px-2 sidebar-row text-left transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98] [@media(pointer:coarse)]:min-h-11">
           <span className="flex size-3.5 shrink-0 items-center justify-center text-green"><Icon name="check" size={13} stroke={2.4} /></span>
           <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{markAllSeenLabel()}</span>
           <span className="shrink-0 text-[11px] whitespace-nowrap text-ink-3 tabular-nums">{stateCount("unread", unreadShown.length)}</span>
@@ -2476,8 +2476,6 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
 /** The chips' line fades out at its end, so one cut by the sidebar's edge reads as more to scroll to; the room after the
  *  last chip keeps a line that fits clear of the fade. */
 const CHIPS_FADE = { maskImage: "linear-gradient(to right, #000 calc(100% - 16px), transparent)" };
-/** How far inside the machine strip a selected tab is kept: its 4 px padding at the start, the 16 px fade at the end. */
-const MACHINE_TAB_EDGE = { start: 4, end: 16 };
 
 /** Where a dragged pinned row would land: the row it is over, and which half. */
 type PinDrop = { key: string; over: string; after: boolean };
@@ -2541,21 +2539,8 @@ const MachineTabs = memo(function MachineTabs({ machines, all, selection, onChoo
   // a filter: one computer, or all of them, picked in a radio group (#24539: not a tab bar)
   const ids = ["", ...machines.map((m) => m.machine.id)];
   // the selected tab is kept in view (#23823): past the strip's edge, or under its fade, it scrolls in — at once when the
-  // strip first draws, gliding when the selection moves, as reduced motion allows
-  const strip = useRef<HTMLDivElement>(null);
-  const drawn = useRef(false);
-  useEffect(() => {
-    const el = strip.current;
-    const on = el?.querySelector<HTMLElement>("[role=radio][data-selected=true]");
-    const first = !drawn.current;
-    drawn.current = true;
-    if (!el || !on) return;
-    const box = el.getBoundingClientRect();
-    const tab = on.getBoundingClientRect();
-    const dx = tab.left < box.left + MACHINE_TAB_EDGE.start ? tab.left - box.left - MACHINE_TAB_EDGE.start
-      : tab.right > box.right - MACHINE_TAB_EDGE.end ? tab.right - box.right + MACHINE_TAB_EDGE.end : 0;
-    if (dx) el.scrollBy?.({ left: dx, behavior: first ? "auto" : scrollBehavior() });
-  }, [selection]);
+  // strip first draws, gliding when the selection moves, as reduced motion allows; a mouse wheel scrolls the strip (#26203)
+  const strip = useSidewaysRow({ chosen: selection });
   const tab = (id: string, label: React.ReactNode, name: string, dim?: boolean) => {
     const on = id === selection;
     return (
@@ -2586,10 +2571,11 @@ const MachineTabs = memo(function MachineTabs({ machines, all, selection, onChoo
  *  out); the pinned Agents are a button on the title row (PinnedAgentsButton), not a filter. */
 const FilterBar = memo(function FilterBar({ selection, counts, pending, onChoose }: { selection: AgentFilter; counts: FilterCounts; pending?: boolean; onChoose: (f: AgentFilter) => void }) {
   const keys = shownFilters(selection, counts);
+  const row = useSidewaysRow({ chosen: selection });
   if (keys.length < 2) return null;
   return (
-    // one line that scrolls sideways, as the phone's chips do, never a second row under the title
-    <div className="scrollbar-none mt-1.5 flex gap-0.5 overflow-x-auto px-1" style={CHIPS_FADE}>
+    // one line that scrolls sideways, as the phone's chips do (and with a mouse wheel), never a second row under the title
+    <div ref={row} className="scrollbar-none mt-1.5 flex gap-0.5 overflow-x-auto px-1" style={CHIPS_FADE}>
       <SegmentedTrack role="radiogroup" label={t("sidebar.quick_filters")} className="inline-flex shrink-0 items-center gap-0.5 rounded-full p-0.5" thumbClassName="rounded-full">
       {keys.map((k) => {
         const f = AGENT_FILTERS.find((x) => x.key === k)!;

@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
@@ -518,9 +519,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "machine_redeploy":
 		return s.toolMachineRedeploy(ctx, machine, args)
 	case "agents_list":
-		var a struct{ State, Machine, Query, Scope string }
+		var a struct {
+			State    string `json:"state"`
+			Machine  string `json:"machine"`
+			Query    string `json:"query"`
+			Scope    string `json:"scope"`
+			Limit    int    `json:"limit"`
+			Offset   int    `json:"offset"`
+			MaxBytes int    `json:"max_bytes"`
+		}
 		_ = json.Unmarshal(args, &a)
-		return s.describeAgentsFor(ctx, machine, self, a.State, a.Machine, a.Query, a.Scope), nil
+		return s.describeAgentsPage(ctx, machine, self, a.State, a.Machine, a.Query, a.Scope, a.Limit, a.Offset, a.MaxBytes), nil
 	case "agent_read":
 		var a struct {
 			Machine   string `json:"machine"`
@@ -637,13 +646,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		resume := ""
 		// A same-session resume onto the agent's own still-open to-do (#13192): non-empty only while the link is
-		// reactivated, so a failed start can release it again (sendFailed).
-		resumeTodo := ""
-		origMachine, origSession := am.ID, c.SessionID
+		var resumeUndo resumeTodoUndo
+		var pendingReopenTodo Todo
+		needsReopen := false
 		rollbackResume := func() {
-			if resumeTodo != "" {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, origMachine, origSession)
-				resumeTodo = ""
+			if resumeUndo.todoID != "" {
+				s.rollbackResumeState(context.WithoutCancel(ctx), resumeUndo)
+				resumeUndo = resumeTodoUndo{}
 			}
 		}
 		if stoppedAgent(c) { // read-only (#4754): a message does not start it; only a resume asked for does (#8099)
@@ -667,14 +676,27 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", errors.New("task and todo_id are alternatives: task adopts the agent as a new task, todo_id resumes it onto its existing to-do")
 			}
 			if strings.TrimSpace(a.ResumeTodoID) != "" {
-				todo, err := s.resumeTodoForAgent(ctx, self, am, c, a.ResumeTodoID)
+				todo, _, reopen, err := s.checkResumeTodo(ctx, self, am, c, a.ResumeTodoID)
 				if err != nil {
 					return "", fmt.Errorf("%w. Nothing was started or sent", err)
 				}
-				resumeTodo = todo.ID
-			}
-			if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
-				rollbackResume()
+				if reopen {
+					if err := s.resumePrecheck(ctx, self, am, c, resume, review); err != nil {
+						return "", err
+					}
+					pendingReopenTodo, needsReopen = todo, true
+				} else {
+					_, undo, err := s.activateResumeTodo(ctx, self, am, c, a.ResumeTodoID)
+					if err != nil {
+						return "", fmt.Errorf("%w. Nothing was started or sent", err)
+					}
+					resumeUndo = undo
+					if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
+						rollbackResume()
+						return "", err
+					}
+				}
+			} else if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
 				return "", err
 			}
 		} else if strings.TrimSpace(a.ResumeTodoID) != "" {
@@ -707,6 +729,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			var onTask bool
 			inboxTodo, onTask = s.openTodoOfAgent(am.ID, c.SessionID)
 			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
+			if needsReopen {
+				inboxTodo, mayLink = pendingReopenTodo, true
+			}
 			if handoff != nil {
 				inboxTodo, mayLink = s.todoNow(handoff.origin)
 			}
@@ -739,6 +764,28 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			rollbackResume()
 			return "", err
+		}
+		if needsReopen {
+			if said, err := s.confirmReopenForResume(ctx, machine, self, pendingReopenTodo, am, c, resume, a.Text, approvalInput); err != nil || said != "" {
+				return said, err
+			}
+			ctx = ownerConfirmed(ctx)
+			am, c, err = s.findAgentFor(ctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
+			if err != nil {
+				return "", err
+			}
+			if !stoppedAgent(c) {
+				return "", errors.New("the Agent is no longer stopped; nothing was reopened or sent")
+			}
+			_, undo, err := s.activateResumeTodo(ctx, self, am, c, a.ResumeTodoID)
+			if err != nil {
+				return "", fmt.Errorf("%w. Nothing was started or sent", err)
+			}
+			resumeUndo = undo
+			if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
+				rollbackResume()
+				return "", err
+			}
 		}
 		ownedFollowUp := a.Task == nil && resume == "" && s.ownedAgentFollowUp(ctx, machine, self, am, c)
 		internalDelegation := ownedFollowUp || s.sameOwnerInternalAgentSend(ctx, machine, self, am, c)
@@ -841,6 +888,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// pictures in the <attached_images> block a picture sent straight to the agent ends with (#2437).
 		params := sendParams(c.SessionID, text, a.DismissNotice)
 		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
+		params["message_source"] = prompts.SentSource(self, text)
 		if me, ok := s.session(ctx, machine, self); ok {
 			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941)
 			params["relay_from"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), self, models.KindName(me.Agent)
@@ -878,14 +926,15 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if resume != "" {
 			result, err := s.resumeAndSend(ctx, self, am, c, params, resume, a.Text, handed.said(), task)
 			if err != nil {
-				if resumeTodo != "" && startResultUnknown(err) {
-					// The node may still start the session: keep the link so its next turn stays supervised.
+				if resumeUndo.todoID != "" && startResultUnknown(err) {
+					// The node may still start the session: keep the reopen and link so its next turn stays supervised.
 					return result, err
 				}
-				if resumeTodo != "" {
-					s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
-				}
+				rollbackResume()
 				return result, err
+			}
+			if resumeUndo.reopened != nil {
+				result = "Reopened " + resumeUndo.todoID + ". " + result
 			}
 			return finish(ctx, result)
 		}
@@ -1225,6 +1274,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["effort"] = ""
 		}
 		intent.Readonly = resolved.Capability == "readonly"
+		intent.Host = strings.TrimSpace(a.Host)
+		if companion {
+			intent.Host = proto.HostAgy
+		}
 		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit, &intent)
 		if note != "" {
 			note = " Note: " + note + "."
@@ -2160,6 +2213,10 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 }
 
 func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, state, machine, query, scopeArg string, spaces ...string) string {
+	return s.describeAgentsPage(ctx, callerMachine, self, state, machine, query, scopeArg, 0, 0, 0, spaces...)
+}
+
+func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, state, machine, query, scopeArg string, limit, offset, maxBytes int, spaces ...string) string {
 	explicitSpace := len(spaces) > 0
 	callerSpace := ""
 	if explicitSpace {
@@ -2392,14 +2449,9 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 		}
 		return rows[i].c.UpdatedAt.After(rows[j].c.UpdatedAt)
 	})
-	if len(rows) > 60 {
-		rows = rows[:60]
-	}
-	var b strings.Builder
-	if len(rows) == 0 {
-		b.WriteString("No agents match.\n")
-	}
+	rowTexts := make([]string, 0, len(rows))
 	for _, r := range rows {
+		var b strings.Builder
 		c := r.c
 		fmt.Fprintf(&b, "- [%s] %s · machine=%s session_id=%s · %s", agentsListLabel(c), agentLabel(c), r.m.ID, c.SessionID, c.Cwd)
 		if c.SourceKind != "" {
@@ -2436,6 +2488,11 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 			b.WriteString(" · upstream_unavailable")
 			if n := s.upstreamAttempts(r.m.ID, c); n >= upstreamStallAfter {
 				fmt.Fprintf(&b, " attempts=%d", n)
+			}
+		} else if c.TurnError != "" && c.TurnErrorCode == proto.TurnErrorCapacityUnavailable {
+			b.WriteString(" · capacity_unavailable")
+			if c.Work != nil && !c.Work.WakeAt.IsZero() {
+				fmt.Fprintf(&b, " retry_at=%s", c.Work.WakeAt.UTC().Format(time.RFC3339))
 			}
 		}
 		if !c.UpdatedAt.IsZero() {
@@ -2492,17 +2549,22 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 		} else if last != "" {
 			fmt.Fprintf(&b, "    最后说：%s\n", clip(oneLine(last), 200))
 		}
+		rowTexts = append(rowTexts, b.String())
+	}
+	var footer strings.Builder
+	if len(rowTexts) == 0 {
+		footer.WriteString("No agents match.\n")
 	}
 	if len(offline) > 0 {
-		fmt.Fprintf(&b, "(offline machines: %s)\n", strings.Join(offline, ", "))
+		fmt.Fprintf(&footer, "(offline machines: %s)\n", strings.Join(offline, ", "))
 	}
 	if len(unresponsive) > 0 { // the link is up but the node is not answering: its agents' states below may be old
-		fmt.Fprintf(&b, "(unresponsive machines, calls to them may hang: %s)\n", strings.Join(unresponsive, ", "))
+		fmt.Fprintf(&footer, "(unresponsive machines, calls to them may hang: %s)\n", strings.Join(unresponsive, ", "))
 	}
 	if machine == "" || wanted {
-		b.WriteString(s.models().HealthLines(ctx, want.ID))
+		footer.WriteString(s.models().HealthLines(ctx, want.ID))
 	}
-	return b.String()
+	return textfmt.FormatAgentsListPage(rowTexts, footer.String(), limit, offset, maxBytes)
 }
 
 func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns int, _ string) (string, error) {
@@ -2510,6 +2572,9 @@ func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns i
 }
 
 func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, machine, id string, turns int, opts transcriptReadOptions) (string, error) {
+	if _, err := textfmt.NormalizeTranscriptMode(opts.Mode); err != nil {
+		return "", err
+	}
 	m, c, err := s.findAgentFor(ctx, callerMachine, self, machine, id, custody.ActionRead())
 	if err != nil {
 		return "", err

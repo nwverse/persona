@@ -203,7 +203,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				if providerSwitch && task.Permission == "plan" {
 					task.Readonly = true
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch); err != nil {
+				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
 					return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 				}
 				if providerSwitch && task.HandoffOperationID == "" {
@@ -347,23 +347,22 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				continue
 			}
 			s.applyTodosV2DispatchDefaults(ctx, p.Conversation, supervisors[i], t, &todo)
+			var edit db.TodoEdit
+			if origin := cmp.Or(p.Conversation, supervisors[i]); todo.Origin == "" && origin != "" {
+				edit.Origin = &origin
+			}
 			if t.Project != "" && todo.Project != t.Project {
-				if moved, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Project: &t.Project}); err != nil {
-					s.logf("task %s: project: %v", todo.ID, err)
-				} else {
-					todo = moved
-				}
+				edit.Project = &t.Project
 			}
 			if t.Audience != "" && todo.Audience != t.Audience {
-				if updated, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Audience: &t.Audience}); err != nil {
-					s.logf("task %s: audience: %v", todo.ID, err)
-				} else {
-					todo = updated
-				}
+				edit.Audience = &t.Audience
 			}
 			if t.DirectionID != "" && todo.DirectionID != t.DirectionID {
-				if updated, err := s.editTodo(ctx, todo.ID, db.TodoEdit{DirectionID: &t.DirectionID}); err != nil {
-					s.logf("task %s: direction_id: %v", todo.ID, err)
+				edit.DirectionID = &t.DirectionID
+			}
+			if edit.Origin != nil || edit.Project != nil || edit.Audience != nil || edit.DirectionID != nil {
+				if updated, err := s.editTodo(ctx, todo.ID, edit); err != nil {
+					s.logf("task %s: dispatch metadata: %v", todo.ID, err)
 				} else {
 					todo = updated
 				}
@@ -465,8 +464,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			t.Placement = queuedPlacement(*t, t.Queue)
 		}
 		s.briefStarted(ctx, p, t, todo) // what was asked, kept from now on (task_brief_plan.go)
-		// Its stage kind from that brief; how it is handed out is kept for every later look (task_stage_kind.go).
-		s.restage(ctx, todo.ID, func(st *todoStage) { st.Readonly = t.Readonly })
 		// The planning lead owns its task from the first dispatch; main owns its own plans. A task leader's worker
 		// keeps its leader Agent through supervisors[i].
 		if sup := supervisors[i]; sup != "" {
@@ -1687,6 +1684,12 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		stop()
 	}
+	markLaunchedStage := func(st *todoStage) {
+		st.Readonly = t.Readonly
+		if t.Readonly {
+			st.ReadonlyOrigin, st.ReadonlyAt = true, t.startSince.UTC()
+		}
+	}
 	if launched {
 		// The start's own context can be spent already: an unanswered start whose session was just reconciled
 		// (#6540) reaches here after taskStartTimeout, and a database write on that context fails at once, which
@@ -1700,6 +1703,11 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}); saveErr != nil {
 				s.logf("task %s: record terminal identity: %v", t.TodoID, saveErr)
 			}
+		}
+		if t.deferredStart == nil {
+			// Record launch scope and stage kind before publishing the link so observers never read an empty StageKind
+			// or missing read-only launch scope right after the Agent is linked (#26261).
+			s.restage(linkCtx, t.TodoID, markLaunchedStage)
 		}
 		err = s.linkPlanAgent(linkCtx, t, mid, sid, false)
 		linkCancel()
@@ -1748,6 +1756,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.closeDeferredTaskStart(ctx, &t, mid, sid)
 	}
 	if err == nil {
+		if t.deferredStart != nil {
+			// Only an Agent actually handed out changes the latest launch scope. A saved or waiting plan must not erase
+			// the read-only predecessor that a later continuation still has to answer for.
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+			s.restage(rctx, t.TodoID, markLaunchedStage)
+			rcancel()
+		}
 		if !linkedDone && s.supervisedTaskRecoveryEnabled(ctx) {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
@@ -2145,7 +2160,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if err != nil {
 		return nil, false, err
 	}
-	if s.todoStages(ctx)[todoID].Readonly {
+	if s.todoStages(ctx)[todoID].Readonly && (p.Tasks[i].Continues != todoID || p.Tasks[i].Readonly) { // a started writable continuation passed the owner's gate
 		p.Tasks[i].Readonly, p.Tasks[i].Capability = true, "readonly"
 	}
 	p.Tasks[i].normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))

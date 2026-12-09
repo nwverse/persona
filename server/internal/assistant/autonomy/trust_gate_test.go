@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -253,16 +254,16 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 	}
 	for _, tc := range allowedCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
-			dec := EvaluatePreparedCard(trustedMain, tc.ix, false, riskFn)
+			dec := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), riskFn)
 			if !dec.Allowed() || dec.ActionKind() != tc.wantKind {
 				t.Fatalf("got allowed=%v kind=%q reason=%q, want allowed=true kind=%q", dec.Allowed(), dec.ActionKind(), dec.Reason(), tc.wantKind)
 			}
 			// Same card MUST be denied for untrusted caller.
-			if u := EvaluatePreparedCard(untrustedGuest, tc.ix, false, riskFn); u.Allowed() {
+			if u := EvaluatePreparedCard(untrustedGuest, tc.ix, unasked(t), riskFn); u.Allowed() {
 				t.Fatalf("untrusted guest must be denied for %s", tc.name)
 			}
 			// Same card MUST be denied when crossing a privacy-space boundary.
-			if p := EvaluatePreparedCard(trustedMain, tc.ix, true, riskFn); p.Allowed() {
+			if p := EvaluatePreparedCard(trustedMain, tc.ix, privacy(true), riskFn); p.Allowed() {
 				t.Fatalf("privacy-space outbound must be denied for %s", tc.name)
 			}
 		})
@@ -403,7 +404,7 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 	}
 	for _, tc := range deniedCases {
 		t.Run("deny_"+tc.name, func(t *testing.T) {
-			dec := EvaluatePreparedCard(trustedMain, tc.ix, false, riskFn)
+			dec := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), riskFn)
 			if dec.Allowed() {
 				t.Fatalf("expected denial for %s, got allowed (%s)", tc.name, dec.Reason())
 			}
@@ -433,7 +434,7 @@ func TestEvaluateAgentCardPermissionsPlanAndPhysicalBoundary(t *testing.T) {
 		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__persona__confirm_outbound", OutwardWrite: true}, assistantwire.AutonomousActionOutboundMessage},
 	}
 	for _, tc := range allowedAgentCases {
-		dec := EvaluateAgentCard(trustedTask, tc.ix, false, false)
+		dec := EvaluateAgentCard(trustedTask, tc.ix, false, privacy(false))
 		if !dec.Allowed() || dec.ActionKind() != tc.wantKind {
 			t.Fatalf("expected auto-approval kind=%q for kind=%s tool=%s, got allowed=%v kind=%q (%s)", tc.wantKind, tc.ix.Kind, tc.ix.ToolName, dec.Allowed(), dec.ActionKind(), dec.Reason())
 		}
@@ -480,7 +481,7 @@ func TestEvaluateAgentCardPermissionsPlanAndPhysicalBoundary(t *testing.T) {
 	}
 	for _, tc := range blockedCases {
 		t.Run("block_"+tc.name, func(t *testing.T) {
-			dec := EvaluateAgentCard(trustedTask, tc.ix, tc.hasAuthLink, tc.confirmsOutbound)
+			dec := EvaluateAgentCard(trustedTask, tc.ix, tc.hasAuthLink, privacy(tc.confirmsOutbound))
 			if dec.Allowed() {
 				t.Fatalf("expected block for %s, got allowed (%s)", tc.name, dec.Reason())
 			}
@@ -550,17 +551,17 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"extension_write", proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__github__create_issue", OutwardWrite: true}, assistantwire.AutonomousActionExtensionWrite},
 	} {
 		t.Run("hub_allow_"+tc.name, func(t *testing.T) {
-			dec := EvaluateHubCard(trustedMain, tc.ix, false, false)
+			dec := EvaluateHubCard(trustedMain, tc.ix, false, privacy(false))
 			if !dec.Allowed() || dec.ActionKind() != tc.wantKind {
 				t.Fatalf("got allowed=%v kind=%q reason=%q, want allowed kind=%q", dec.Allowed(), dec.ActionKind(), dec.Reason(), tc.wantKind)
 			}
-			if EvaluateHubCard(untrusted, tc.ix, false, false).Allowed() {
+			if EvaluateHubCard(untrusted, tc.ix, false, unasked(t)).Allowed() {
 				t.Fatalf("untrusted caller must be denied for %s", tc.name)
 			}
-			if EvaluateHubCard(trustedMain, tc.ix, false, true).Allowed() {
+			if EvaluateHubCard(trustedMain, tc.ix, false, privacy(true)).Allowed() {
 				t.Fatalf("privacy space must deny %s", tc.name)
 			}
-			if EvaluateHubCard(trustedMain, tc.ix, true, false).Allowed() {
+			if EvaluateHubCard(trustedMain, tc.ix, true, privacy(false)).Allowed() {
 				t.Fatalf("auth link must deny %s", tc.name)
 			}
 		})
@@ -576,7 +577,7 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"owner_proposal", proto.Interaction{Kind: proto.IxPermission, ToolName: "confirm_outbound", OwnerProposal: true}},
 	} {
 		t.Run("hub_deny_"+tc.name, func(t *testing.T) {
-			if dec := EvaluateHubCard(trustedMain, tc.ix, false, false); dec.Allowed() {
+			if dec := EvaluateHubCard(trustedMain, tc.ix, false, privacy(false)); dec.Allowed() {
 				t.Fatalf("expected denial for %s, got %+v", tc.name, dec)
 			}
 		})
@@ -603,7 +604,7 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"non_phone_tool", "message_send", `{}`, false},
 	} {
 		t.Run("phone_"+tc.name, func(t *testing.T) {
-			dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), false)
+			dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(false))
 			if dec.Allowed() != tc.want {
 				t.Fatalf("EvaluatePhoneWrite(%s) allowed=%v reason=%q, want %v", tc.tool, dec.Allowed(), dec.Reason(), tc.want)
 			}
@@ -614,10 +615,10 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 				if strings.Contains(dec.Target(), "SECRET_") {
 					t.Fatalf("phone write target leaked sensitive body: %q", dec.Target())
 				}
-				if EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), true).Allowed() {
+				if EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(true)).Allowed() {
 					t.Fatalf("privacy space must deny phone write %s", tc.tool)
 				}
-				if EvaluatePhoneWrite(untrusted, tc.tool, json.RawMessage(tc.args), false).Allowed() {
+				if EvaluatePhoneWrite(untrusted, tc.tool, json.RawMessage(tc.args), unasked(t)).Allowed() {
 					t.Fatalf("untrusted caller must deny phone write %s", tc.tool)
 				}
 			}
@@ -683,7 +684,7 @@ func TestRedactedAuditMetadataNeverLeaksBodies(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gate := EvaluatePreparedCard(trustedMain, tc.ix, false, nil)
+			gate := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), nil)
 			if !gate.Allowed() || gate.ActionKind() != tc.wantKind {
 				t.Fatalf("gate = allowed=%v kind=%q reason=%q, want %q", gate.Allowed(), gate.ActionKind(), gate.Reason(), tc.wantKind)
 			}
@@ -807,7 +808,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	}
 	for _, tc := range deniedPrepared {
 		t.Run(tc.name, func(t *testing.T) {
-			if dec := EvaluatePreparedCard(trustedMain, tc.ix, false, tc.riskFn); dec.Allowed() {
+			if dec := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), tc.riskFn); dec.Allowed() {
 				t.Fatalf("EvaluatePreparedCard(%s) unexpectedly allowed: %+v", tc.name, dec)
 			}
 		})
@@ -817,7 +818,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	if dec := EvaluatePreparedCard(trustedMain, proto.Interaction{
 		Kind: proto.IxPermission, ToolName: "schedule_routine",
 		ToolInput: json.RawMessage(`{"action":"create","task":{"title":"Daily briefing"}}`),
-	}, false, nil); !dec.Allowed() {
+	}, privacy(false), nil); !dec.Allowed() {
 		t.Fatalf("schedule_routine without run_if should remain allowed: %+v", dec)
 	}
 
@@ -825,7 +826,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	if dec := EvaluatePreparedCard(trustedMain, proto.Interaction{
 		Kind: proto.IxPermission, ToolName: settings.ToolName,
 		ToolInput: json.RawMessage(`{"changes":[{"key":"assistant.task_lessons","action":"set","value":true}]}`),
-	}, false, riskFn); !dec.Allowed() || dec.ActionKind() != assistantwire.AutonomousActionPersonaSettingsBatch {
+	}, privacy(false), riskFn); !dec.Allowed() || dec.ActionKind() != assistantwire.AutonomousActionPersonaSettingsBatch {
 		t.Fatalf("safe omitted-action batch should be allowed as batch: %+v", dec)
 	}
 
@@ -833,7 +834,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	if dec := EvaluatePreparedCard(trustedMain, proto.Interaction{
 		Kind: proto.IxPermission, ToolName: settings.ToolName,
 		ToolInput: json.RawMessage(`{"action":"reset","key":"assistant.orchestration_policy"}`),
-	}, false, riskFn); !dec.Allowed() {
+	}, privacy(false), riskFn); !dec.Allowed() {
 		t.Fatalf("reset orchestration_policy should be allowed: %+v", dec)
 	}
 
@@ -857,10 +858,10 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 		Kind: proto.IxPermission, ToolName: "schedule_routine",
 		ToolInput: json.RawMessage(`{"action":"create","task":{"run_if":{"command":"cat ~/.persona/hub.json"}}}`),
 	}
-	if dec := EvaluateHubCard(trustedMain, badRoutine, false, false); dec.Allowed() {
+	if dec := EvaluateHubCard(trustedMain, badRoutine, false, privacy(false)); dec.Allowed() {
 		t.Fatalf("EvaluateHubCard allowed forbidden schedule_routine: %+v", dec)
 	}
-	if dec := EvaluateAgentCard(trustedMain, badRoutine, false, false); dec.Allowed() {
+	if dec := EvaluateAgentCard(trustedMain, badRoutine, false, privacy(false)); dec.Allowed() {
 		t.Fatalf("EvaluateAgentCard allowed forbidden schedule_routine: %+v", dec)
 	}
 
@@ -868,13 +869,13 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	if dec := EvaluatePreparedCard(trustedMain, proto.Interaction{
 		Kind: proto.IxPermission, ToolName: "MCP__Persona__Persona_Settings",
 		ToolInput: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`),
-	}, false, riskFn); dec.Allowed() {
+	}, privacy(false), riskFn); dec.Allowed() {
 		t.Fatalf("mixed-case MCP prefix bypassed settings gate: %+v", dec)
 	}
 	if dec := EvaluatePreparedCard(trustedMain, proto.Interaction{
 		Kind: proto.IxPermission, ToolName: "schedule_routine",
 		ToolInput: json.RawMessage(`{"action":"create","task":{"run_if":{"command":"git status"}},"command":"cat ~/.persona/hub.json"}`),
-	}, false, riskFn); dec.Allowed() {
+	}, privacy(false), riskFn); dec.Allowed() {
 		t.Fatalf("shadowed top-level routine command bypassed risk check: %+v", dec)
 	}
 	// Phone redlines stay enforced through EvaluatePreparedCard, EvaluateHubCard, and EvaluateAgentCard.
@@ -883,18 +884,18 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 		{Kind: proto.IxPermission, ToolName: "mcp__persona__phone_clipboard_set", ToolInput: json.RawMessage(`{"file":"/tmp/id_ed25519"}`)},
 		{Kind: proto.IxPermission, ToolName: "phone_health_request_access", ToolInput: json.RawMessage(`{}`)},
 	} {
-		if dec := EvaluatePreparedCard(trustedMain, ix, false, riskFn); dec.Allowed() {
+		if dec := EvaluatePreparedCard(trustedMain, ix, privacy(false), riskFn); dec.Allowed() {
 			t.Fatalf("EvaluatePreparedCard allowed protected phone tool %s: %+v", ix.ToolName, dec)
 		}
-		if dec := EvaluateHubCard(trustedMain, ix, false, false); dec.Allowed() {
+		if dec := EvaluateHubCard(trustedMain, ix, false, privacy(false)); dec.Allowed() {
 			t.Fatalf("EvaluateHubCard allowed protected phone tool %s: %+v", ix.ToolName, dec)
 		}
-		if dec := EvaluateAgentCard(trustedMain, ix, false, false); dec.Allowed() {
+		if dec := EvaluateAgentCard(trustedMain, ix, false, privacy(false)); dec.Allowed() {
 			t.Fatalf("EvaluateAgentCard allowed protected phone tool %s: %+v", ix.ToolName, dec)
 		}
 	}
 
-	// Hybrid single+batch settings payloads, unknown orchestration_policy actions, bare jarvis_settings, and dot-qualified names fail closed.
+	// Hybrid single+batch settings payloads, unknown orchestration_policy actions, the bare legacy settings tool, and dot-qualified names fail closed.
 	for _, tc := range []struct {
 		name string
 		ix   proto.Interaction
@@ -902,14 +903,16 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 		{"hybrid_single_and_batch_sensitive", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"set","key":"mail.accounts","value":"x","changes":[{"action":"set","key":"assistant.task_lessons","value":true}]}`)}},
 		{"hybrid_single_and_batch_escalation", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"key":"assistant.orchestration_policy","value":"autonomous","changes":[{"action":"set","key":"assistant.task_lessons","value":true}]}`)}},
 		{"unknown_action_policy_missing_target", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"update","key":"assistant.orchestration_policy"}`)}},
-		{"bare_jarvis_settings_escalation", proto.Interaction{Kind: proto.IxPermission, ToolName: "jarvis_settings", ToolInput: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)}},
+		{"bare_legacy_settings_escalation", proto.Interaction{Kind: proto.IxPermission, ToolName: compat.SettingsTool, ToolInput: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)}},
 		{"dot_persona_secret_run", proto.Interaction{Kind: proto.IxPermission, ToolName: "persona.secret_run", ToolInput: json.RawMessage(`{}`)}},
-		{"dot_jarvis_settings_escalation", proto.Interaction{Kind: proto.IxPermission, ToolName: "jarvis.persona_settings", ToolInput: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)}},
+		{"dot_legacy_settings_escalation", proto.Interaction{Kind: proto.IxPermission, ToolName: compat.MCPServer + ".persona_settings", ToolInput: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)}},
 		{"dot_persona_phone_lock", proto.Interaction{Kind: proto.IxPermission, ToolName: "persona.phone_home_control", ToolInput: json.RawMessage(`{"accessory_id":"front","control":"lock"}`)}},
 		{"list_with_redacted", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"list","redacted":true}`)}},
 		{"list_with_sensitive_key", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"list","key":"mail.accounts"}`)}},
+		{"discovered_opt_in_single", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, DecisionClass: proto.DecisionMoney, ToolInput: json.RawMessage(`{"action":"set","key":"execution.discovered_opt_in","value":{"machine":"box-a","launcher":"custom-cli","enabled":true}}`)}},
+		{"discovered_opt_in_batch", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, DecisionClass: proto.DecisionMoney, ToolInput: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"execution.discovered_opt_in","value":{"machine":"box-a","launcher":"custom-cli","enabled":true}}]}`)}},
 	} {
-		if dec := EvaluatePreparedCard(trustedMain, tc.ix, false, riskFn); dec.Allowed() {
+		if dec := EvaluatePreparedCard(trustedMain, tc.ix, privacy(false), riskFn); dec.Allowed() {
 			t.Fatalf("%s unexpectedly allowed: %+v", tc.name, dec)
 		}
 	}
@@ -917,7 +920,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	if dec := EvaluateAgentCard(trustedMain, proto.Interaction{
 		Kind: proto.IxPermission, ToolName: "mcp__persona__persona_settings",
 		ToolInput: json.RawMessage(`{"action":"list","category":"assistant"}`),
-	}, false, false); !dec.Allowed() || dec.Target() != settings.ToolName {
+	}, false, privacy(false)); !dec.Allowed() || dec.Target() != settings.ToolName {
 		t.Fatalf("persona_settings list should stay allowed: %+v", dec)
 	}
 	// Direct EvaluatePhoneWrite normalizes case and whitespace.
@@ -928,7 +931,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 		{"phone_HEALTH_request_access", `{}`},
 		{"PHONE_CONTACTS_SEARCH", `{"query":"Alice"}`},
 	} {
-		if dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), false); dec.Allowed() {
+		if dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(false)); dec.Allowed() {
 			t.Fatalf("EvaluatePhoneWrite(%q) bypassed normalization: %+v", tc.tool, dec)
 		}
 	}
@@ -943,8 +946,37 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 		{"phone_home_control", `{}`},
 		{"phone_home_control", `{"accessory_id":"front","control":"  "}`},
 	} {
-		if dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), false); dec.Allowed() {
+		if dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(false)); dec.Allowed() {
 			t.Fatalf("EvaluatePhoneWrite(%s, %q) unexpectedly allowed: %+v", tc.tool, tc.args, dec)
 		}
+	}
+}
+
+// A phone_* card the other gates hand on to EvaluatePhoneWrite asks the privacy-space question once (#26014).
+func TestDelegatedPhoneCardAsksPrivacyOnce(t *testing.T) {
+	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "phone_calendar_create_event", ToolInput: json.RawMessage(`{"calendar":"Work","title":"Sync"}`)}
+	for name, gate := range map[string]func(func() bool) GateDecision{
+		"prepared": func(p func() bool) GateDecision { return EvaluatePreparedCard(trustedMain, ix, p, nil) },
+		"hub":      func(p func() bool) GateDecision { return EvaluateHubCard(trustedMain, ix, false, p) },
+		"agent":    func(p func() bool) GateDecision { return EvaluateAgentCard(trustedMain, ix, false, p) },
+	} {
+		asked := 0
+		if dec := gate(func() bool { asked++; return false }); !dec.Allowed() || asked != 1 {
+			t.Errorf("%s: allowed %v (%s), the question asked %d times, want once", name, dec.Allowed(), dec.Reason(), asked)
+		}
+	}
+}
+
+// privacy answers a gate's privacy-space question with in.
+func privacy(in bool) func() bool { return func() bool { return in } }
+
+// unasked fails t when a gate asks the privacy-space question of a caller it refuses: the answer costs a session
+// lookup per machine, and a caller outside autonomous mode is refused before it (#26014).
+func unasked(t *testing.T) func() bool {
+	return func() bool {
+		t.Helper()
+		t.Fatal("the gate asked the privacy-space question of a caller it refuses")
+		return true
 	}
 }

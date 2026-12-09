@@ -121,7 +121,6 @@ go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/channelimages core
 go server/internal/assistant/chatsearch core
-go server/internal/assistant/closedtasks core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
@@ -189,6 +188,7 @@ go server/internal/assistant/logicalrow core
 go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memoryapp core
+go server/internal/assistant/memorydream core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
@@ -216,6 +216,7 @@ go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
+go server/internal/assistant/repomirrors core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
@@ -259,6 +260,7 @@ go server/internal/assistant/task/routes core
 go server/internal/assistant/task/taskapp core
 go server/internal/assistant/threadguard core
 go server/internal/assistant/titleguard core
+go server/internal/assistant/titlelang core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
 go server/internal/assistant/todo/mergetrain core
@@ -299,6 +301,7 @@ go server/internal/builtinext core
 go server/internal/bus core
 go server/internal/buswire core
 go server/internal/cachewarm core
+go server/internal/changelogwire core
 go server/internal/channel core
 go server/internal/channel/conformance core
 go server/internal/chatexport core
@@ -398,6 +401,7 @@ go server/internal/memguard core
 go server/internal/memtrim core
 go server/internal/modapi core
 go server/internal/modelhttp core
+go server/internal/modelname core
 go server/internal/modelretry core
 go server/internal/moduleswitch core
 go server/internal/moduleswitch/switchtest core
@@ -431,6 +435,7 @@ go server/internal/operations/recovery core
 go server/internal/osproc core
 go server/internal/osproc/osproctest core
 go server/internal/outboxcli core
+go server/internal/pageruntime core
 go server/internal/passwordpake core
 go server/internal/pgdocker core
 go server/internal/pinneddial core
@@ -441,6 +446,7 @@ go server/internal/promptcontent core
 go server/internal/prompts core
 go server/internal/proto core
 go server/internal/proxyproto core
+go server/internal/publicpage core
 go server/internal/pushcrypto core
 go server/internal/quota core
 go server/internal/recordingcli core

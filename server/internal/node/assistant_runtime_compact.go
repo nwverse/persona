@@ -92,6 +92,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, resolvedCwd); err != nil {
 			return nil, err
 		}
+		guestKind = guestRuntimeKind(guestKind)
 	}
 	var cwd string
 	if isGuest {
@@ -127,7 +128,11 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		defer n.observeAgyCompactionsLocked(id, false)
 	}
 	n.publishSessionsSoon()
-	params := map[string]any{"session_id": id, "text": "/compact"}
+	compactText := "/compact"
+	if (isAssistant || isInbox) && !isGuest {
+		compactText = n.assistantCompactCommand(id)
+	}
+	params := map[string]any{"session_id": id, "text": compactText}
 	if isGuest {
 		params["assistant"] = true
 		params["mode"] = proto.ModeDefault
@@ -370,7 +375,7 @@ func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction,
 	n.publishSessionsSoon()
 }
 
-const handoffSummaryMaxBytes = 12000
+const handoffSummaryMaxBytes = textfmt.HandoffSummaryMaxBytes
 
 func (n *Node) agyRuntimeHandoffSummary(host *runtimeConn, id string, items []proto.Item) (string, int) {
 	if !localAgyCompactionRuntime(host) {

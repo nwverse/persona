@@ -135,6 +135,7 @@ const Inbox = lazyPage(() => import("./views/inbox/Inbox").then((m) => m.Inbox),
 const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m) => m.MessagesPage), { routes: ["messages"] });
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
 const PublishedPages = lazyPage(() => import("./views/artifacts/PublishedPages").then((m) => m.PublishedPages), { routes: ["published"] });
+const ArtifactSignIn = lazyPage(() => import("./views/artifacts/ArtifactSignIn").then((m) => m.ArtifactSignIn));
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TodosView = lazyPage(() => import("./views/Todos").then((m) => m.TodosView), { routes: ["todos"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
@@ -224,6 +225,8 @@ export { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage"
 if (typeof window !== "undefined" && window.personaDesktop?.setLive) void import("./lib/desktop-live-offers").then((m) => m.startDesktopOffers());
 
 export function App() {
+  const route = useRoute();
+  const isArtifactSignIn = route.name === "artifact-sign-in";
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
   const [joining, setJoining] = useState(() => Boolean(linked?.token));
   const [linkError, setLinkError] = useState("");
@@ -233,24 +236,49 @@ export function App() {
     if (!authed && !joining) openRestCatalogGate();
   }, [authed, joining]);
 
+  // One join at a time, shared by the load-time token and hashchange pastes (round-2 review finding 1). A second
+  // token pasted while the first join is in flight is still stripped from the address bar by the hashchange listener;
+  // only the redundant join is skipped here.
+  const joinInFlight = useRef(false);
+  const joinToken = useCallback(async (token: string) => {
+    if (!token || joinInFlight.current) return;
+    joinInFlight.current = true;
+    setLinkError("");
+    setJoining(true);
+    const viewLink = isViewLinkToken(token);
+    try {
+      await openLinkedToken(token);
+      setAuthed(true);
+    } catch (err) {
+      const msg = errorText(err);
+      const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
+      setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
+      setAuthed(Boolean(getToken())); // still signed in from before: stay in
+    } finally {
+      joinInFlight.current = false;
+      setJoining(false);
+    }
+  }, []);
+
+  // A token link present at load (the module scope already wiped it from the address bar before React ran).
   useEffect(() => {
     if (!linked?.token) return;
-    let live = true;
-    const viewLink = isViewLinkToken(linked.token);
-    openLinkedToken(linked.token)
-      .then(() => live && setAuthed(true))
-      .catch((err) => {
-        if (!live) return;
-        const msg = errorText(err);
-        const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
-        setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
-        setAuthed(Boolean(getToken())); // still signed in from before: stay in
-      })
-      .finally(() => live && setJoining(false));
-    return () => {
-      live = false;
+    void joinToken(linked.token);
+  }, [joinToken]);
+
+  // A token link pasted into the address bar of the already-open sign-in page changes only the fragment (UX review
+  // D7): the module-scope takeToken ran once at load and nothing reloads. Strip the token from the URL BEFORE the
+  // in-flight check so repeated pastes and empty `token=` fragments never leave a credential in the address bar.
+  useEffect(() => {
+    const onHashChange = () => {
+      const taken = takeToken(window.location.href);
+      if (!taken) return;
+      window.history.replaceState(window.history.state, "", taken.rest);
+      void joinToken(taken.token);
     };
-  }, []);
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [joinToken]);
 
   useEffect(() => {
     handleUnauthorized(() => {
@@ -274,21 +302,29 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!authed) return;
+    if (!authed || isArtifactSignIn) return;
     connect();
     // the managers' roster from the start (docs/assistant/managers.md "Clients"): what goes by the default waits for it
     watchRoster();
     return () => disconnect();
-  }, [authed]);
+  }, [authed, isArtifactSignIn]);
 
   return (
     <>
       {joining ? (
         <Joining />
       ) : authed ? (
-        <PageBoundary page="shell">
-          <Shell onSignIn={exitReadOnlyView} />
-        </PageBoundary>
+        isArtifactSignIn ? (
+          <PageBoundary page="artifact-sign-in">
+            <Suspense fallback={<PageLoading />}>
+              <ArtifactSignIn returnTo={route.returnTo} onSignIn={exitReadOnlyView} />
+            </Suspense>
+          </PageBoundary>
+        ) : (
+          <PageBoundary page="shell">
+            <Shell onSignIn={exitReadOnlyView} />
+          </PageBoundary>
+        )
       ) : (
         <PageBoundary page="login">
           <Suspense fallback={<PageLoading />}>
