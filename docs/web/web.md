@@ -3211,10 +3211,15 @@ upstream name one step away. The shared rules and the server side are in `docs/a
   loaded then): the name, the id exactly as reported with a copy button, the model picked where known, and why the two
   differ. The first reply after a switch says "Switched to …". A reply whose model is not the one picked says so in the
   warning colour, "Answered by X (you picked Y)", with **Details**; which model was picked comes from the switch before
-  it, or for the replies since the model last changed from `requested_model` (never compared while the latest exchange
-  has no reply yet). A switch's notice (`Item.model_switch`) closes the exchange before it and draws nothing itself.
+  it, or for the replies since the model last changed from `requested_model` (when the latest exchange has a reply and
+  the view is following the live transcript). A switch's notice (`Item.model_switch`) closes the exchange before it
+  and draws nothing itself.
   The two are compared by what they name (`sameModelId`), so a switch an older conversation kept as Claude Code
   confirmed it ("`seed Lite`") is no mismatch, and is named "Seed Lite", never with its Markdown.
+  For a known Antigravity Orchestrator pick, consecutive replies in the same group with the same reported model ID
+  use the quiet label after the first warning. A change of model, a break in consecutive replies, or a recorded
+  fallback retains the warning. The detail keeps both IDs, including on quiet repeats. This display rule makes no
+  claim about which Orchestrator role handled the reply.
 - **Effort across a switch** (`lib/model-panel.ts` `rowSetup`): another model's row carries the effort running now where
   that model takes it; when it doesn't, the pick says so ("Seed Lite has no High thinking effort, so it uses its own
   default").

@@ -1111,6 +1111,10 @@ export interface ChatLinesOptions {
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
+  /** The live engine, used only in the latest engine stretch when showing reply model details. */
+  replyModelAgent?: string;
+  /** The live session records a fallback. Keep warnings in the latest reply era, where that state may apply. */
+  activeModelFallback?: boolean;
 }
 
 const COMPACT_COMMAND_RE = /^\/compact(?:\s|$)/;
@@ -1276,7 +1280,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   if (opts.live && !liveId) append([{ kind: "segment", id: "live", seg: { id: "live", steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] }, live: true }], [], true);
   flush();
   lineUsage(out, items);
-  const lines = markReplyModels(markModelChanges(foldRecaps(foldAPIErrors(out)), opts.collaborationRoles), opts.asked);
+  const lines = markReplyModels(markModelChanges(foldRecaps(foldAPIErrors(out)), opts.collaborationRoles), opts);
   if (background) hideScheduledPrompts(lines);
   let previous: string | undefined;
   for (const line of lines) {
