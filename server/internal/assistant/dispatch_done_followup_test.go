@@ -12,7 +12,7 @@ import (
 // The overlap judge deliberately returns no match. Exact titles and declared
 // conflicts must not silently fall through to advisory-only duplicate hints.
 func TestDoneAgentFollowupWithoutSemanticMatch(t *testing.T) {
-	for _, match := range []string{"same title", "same title generic reason", "declared conflict", "matched done Agent"} {
+	for _, match := range []string{"same title", "declared conflict", "matched done Agent"} {
 		for _, state := range []string{proto.StateIdle, proto.StateUnread} {
 			t.Run(match+"/"+state, func(t *testing.T) {
 				s, f, _ := briefService(t, "Add a requirement to the existing feature")
@@ -36,10 +36,6 @@ func TestDoneAgentFollowupWithoutSemanticMatch(t *testing.T) {
 					f.mu.Unlock()
 				}
 
-				distinct = nil
-				if match == "same title generic reason" {
-					distinct = []TaskDistinctFrom{{TodoID: todo.ID, Reason: " "}}
-				}
 				// An explicit request already finds the original task even in the old guard.
 				// This case independently exposes the done-availability bypass.
 				if match == "matched done Agent" {

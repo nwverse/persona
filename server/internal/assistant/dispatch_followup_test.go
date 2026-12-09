@@ -21,7 +21,7 @@ func TestFollowupDispatchSeparationCoverage(t *testing.T) {
 	}
 	f.setSessions("box", proto.Session{SessionID: "original01", MachineID: "box", Status: proto.StatusIdle, State: proto.StateIdle, Agent: "claude"})
 	args := func(distinct []TaskDistinctFrom) map[string]any {
-		return briefTask(map[string]any{"title": "Reproduce the landscape login crash", "prompt": "Reproduce the landscape login crash",
+		return briefTask(map[string]any{"title": "Fix the landscape crash on login", "prompt": "Reproduce the landscape login crash",
 			"owner_step": "outward", "distinct_from": distinct})
 	}
 	for _, tc := range []struct {

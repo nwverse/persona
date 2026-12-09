@@ -28,7 +28,7 @@ func AgentSend(machine, session string) string {
 	args, _ := json.Marshal(map[string]string{
 		"machine":    strings.TrimSpace(machine),
 		"session_id": strings.TrimSpace(session),
-		"text":       "<follow-up text>",
+		"text":       "FOLLOW_UP_TEXT",
 	})
 	return "Continue the same Agent session with agent_send using these arguments: " + string(args) +
 		". Omit task for a plain follow-up; give task or todo_id only for supervised work. " +

@@ -39,14 +39,20 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 		}
 	}
 	r := proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
-	cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &r)
+	if self != "" {
+		cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &r)
+	}
 	if err := s.resolve(id, r); err != nil {
 		if errors.Is(err, errNotPending) {
 			return false, false, nil
 		}
 		return false, false, err
 	}
-	return true, s.sendCardAttribution(ctx, ix, r.ReceiptMessage), nil
+	sent := false
+	if self != "" { // automatic delegates keep their existing answer path; supervisors get the attribution
+		sent = s.sendCardAttribution(ctx, ix, r.ReceiptMessage)
+	}
+	return true, sent, nil
 }
 
 // endedStatus is how a card that resolve found no longer pending (err) ended: the claim's when another answer took

@@ -8,7 +8,7 @@ import (
 
 func TestAgentSendUsesItsArgumentNames(t *testing.T) {
 	got := AgentSend("machine-1", "session-1")
-	for _, want := range []string{`"machine":"machine-1"`, `"session_id":"session-1"`, `"text":"<follow-up text>"`, "resume=true", "task/todo_id"} {
+	for _, want := range []string{`"machine":"machine-1"`, `"session_id":"session-1"`, `"text":"FOLLOW_UP_TEXT"`, "resume=true", "task/todo_id"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("AgentSend() = %q, missing %q", got, want)
 		}
