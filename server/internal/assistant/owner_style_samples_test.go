@@ -611,7 +611,7 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		h, e, ledger := newOwnerStyleHub(t)
 		now := time.Now().In(e.Store.Zone())
 		longBody := "Dear team, " + strings.Repeat("please review the deployment checklist item. ", 110) // > 4000 runes
-		clippedArchiveBody := clipOwnerStyleBudget(longBody, 4000, 16000)
+		clippedArchiveBody := outboundvoice.ClipStyleBudget(longBody, 4000, 16000)
 
 		sc := kb.SourceChat{ID: "acc1-alice@example.com", Name: "Alice · 邮件", Kind: "mail"} // i18n-ignore: test fixture
 		if _, err := e.Ingest(ctx, ownerStyleKBSource{name: "mail"}, sc, []kb.SourceMessage{

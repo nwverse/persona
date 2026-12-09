@@ -747,7 +747,7 @@ func isDreamStyleNoisePayload(s string) bool {
 }
 
 func cleanDreamStyleDiffSide(raw string) string {
-	s := stripUnsafeToneControls(normalizeToneNewlines(raw))
+	s := outboundvoice.StripUnsafeToneControls(outboundvoice.NormalizeToneNewlines(raw))
 	rawLines := strings.Split(s, "\n")
 	out := make([]string, 0, len(rawLines))
 	for _, line := range rawLines {
@@ -778,8 +778,8 @@ func cleanDreamStyleDiffPair(rawBefore, rawAfter string) (before, after string, 
 		return "", "", false
 	}
 
-	strippedBefore := strings.Join(strings.Fields(stripOwnerStyleAttachments(before)), " ")
-	strippedAfter := strings.Join(strings.Fields(stripOwnerStyleAttachments(after)), " ")
+	strippedBefore := strings.Join(strings.Fields(outboundvoice.StripStyleAttachments(before)), " ")
+	strippedAfter := strings.Join(strings.Fields(outboundvoice.StripStyleAttachments(after)), " ")
 	if utf8.RuneCountInString(strippedBefore) < ownerStyleMinSampleRunes || !stringContainsLetter(strippedBefore) ||
 		utf8.RuneCountInString(strippedAfter) < ownerStyleMinSampleRunes || !stringContainsLetter(strippedAfter) {
 		return "", "", false
