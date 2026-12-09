@@ -77,7 +77,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		reposByTodo = s.populateTodoRepoGates(ctx, list)
 		populateTodoItemTypes(list, reposByTodo)
 	}
-	targets := s.populateTodoReadiness(ctx, list, states, v2, bounded)
+	targets := s.populateTodoReadiness(ctx, list, states, bounded)
 	s.populateTodoStartWaits(ctx, list, states, now, bounded)
 	facts := s.todoFactsOf(ctx, list, zoneOf(cfg.Timezone))
 	p := todoProjection{facts: facts, repos: reposByTodo,
@@ -265,11 +265,11 @@ func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now t
 
 // populateTodoActiveBlockers reads the persisted blocker edges of the projected rows.
 func (s *Service) populateTodoActiveBlockers(ctx context.Context, list []listedTodo) {
-	s.populateTodoReadiness(ctx, list, nil, true, false)
+	s.populateTodoReadiness(ctx, list, nil, false)
 }
 
-func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, states map[string]assistantwire.TodoDisplayState, v2, bounded bool) map[wireids.TodoID]projection.BlockerTodo {
-	if st := s.todoBlockerDB(); v2 && st != nil {
+func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, states map[string]assistantwire.TodoDisplayState, bounded bool) map[wireids.TodoID]projection.BlockerTodo {
+	if st := s.todoBlockerDB(); st != nil {
 		ids := make([]string, 0, len(list))
 		targets := make(map[wireids.TodoID]projection.BlockerTodo)
 		for i := range list {
@@ -327,9 +327,9 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		for i := range list {
 			row := &list[i]
 			if row.DoneAt == nil || row.StartError != "" {
-				s.applyTodoReadiness(ctx, row, todoReadiness{active: active[row.ID]}, targets, true)
+				applyTodoReadiness(row, todoReadiness{active: active[row.ID]}, targets, true)
 				if len(prereqIDs) > i {
-					row.Prerequisites = s.projectTodoPrerequisites(ctx, row.Todo, prereqIDs[i], targets, edgeStates[row.ID], row.PrerequisiteBlockers, nil, "", true)
+					row.Prerequisites = s.projectTodoPrerequisites(ctx, row.Todo, prereqIDs[i], targets, edgeStates[row.ID], row.PrerequisiteBlockers, nil, "")
 				}
 			}
 		}
@@ -347,7 +347,6 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		readiness todoReadiness
 		err       error
 	}
-	var ids []string
 	cachedPlans := make(map[string]planRead)
 	for i := range list {
 		if list[i].cachedPlanKnown {
@@ -380,22 +379,14 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 				}
 				candidate.task, candidate.err = queued[row.ID], queuedErr
 			}
-			if v2 && candidate.task == nil && candidate.err == nil && row.PlanID != "" {
+			if candidate.task == nil && candidate.err == nil && row.PlanID != "" {
 				candidate.needsPlan, candidate.planID = true, row.PlanID
 			}
 		}
-		task := candidate.task
-		if !v2 && (task == nil || task.Queue == nil || len(task.BlockedByPR) == 0 && task.Queue.Key != blockerWaitQueueKey) {
-			continue
-		}
-		if !v2 {
-			rejectTodoListCache(ctx)
-		}
-		ids = append(ids, row.ID)
 		candidates = append(candidates, candidate)
 	}
-	if len(ids) == 0 {
-		s.populateFallbackTodoPrerequisites(ctx, list, nil, v2)
+	if len(candidates) == 0 {
+		s.populateFallbackTodoPrerequisites(ctx, list, nil)
 		return nil
 	}
 	knownPlans := make(map[string]bool, len(cachedPlans))
@@ -441,43 +432,19 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			}
 		}
 	}
-	var rows []db.TodoBlockerRow
-	var readErr error
-	if st := s.todoBlockerDB(); st != nil {
-		rows, readErr = st.ListTodoReadinessBlockers(ctx, ids)
-		if readErr != nil {
-			s.logf("todo projection: read prerequisites: %v", readErr)
-		}
-	}
-	byTodo := make(map[string][]db.TodoBlockerRow)
-	for _, row := range rows {
-		byTodo[row.TodoID] = append(byTodo[row.TodoID], row)
-	}
-	var targets map[wireids.TodoID]projection.BlockerTodo
-	if v2 {
-		targets = make(map[wireids.TodoID]projection.BlockerTodo)
-	}
+	targets := make(map[wireids.TodoID]projection.BlockerTodo)
 	for i := range candidates {
 		candidate := &candidates[i]
 		row := &list[candidate.index]
-		candidate.err = errors.Join(candidate.err, readErr)
 		if candidate.err == nil {
 			var task PlanTask
 			if candidate.task != nil {
 				task = *candidate.task
 			}
-			candidate.readiness, candidate.err = s.evaluateTodoReadiness(ctx, row.Todo, task, byTodo[row.ID], v2)
-		}
-		if !v2 {
-			continue
+			candidate.readiness, candidate.err = s.evaluateTodoAfter(ctx, row.Todo, task)
 		}
 		if id := parkedBlockerTodoID(row.Todo); id != "" {
 			targets[id] = projection.BlockerTodo{}
-		}
-		for _, blocker := range candidate.readiness.active {
-			if id := taskview.BlockerTodoID(blocker.Kind, blocker.TargetRef); id != "" {
-				targets[id] = projection.BlockerTodo{}
-			}
 		}
 		for _, id := range candidate.readiness.after {
 			targets[wireids.TodoID(id)] = projection.BlockerTodo{}
@@ -492,9 +459,9 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			row.readinessWaits = []assistantwire.TodoWait{s.checkingTodoPrerequisites(ctx)}
 			continue
 		}
-		s.applyTodoReadiness(ctx, row, candidate.readiness, targets, v2)
+		applyTodoReadiness(row, candidate.readiness, targets, false)
 	}
-	s.populateFallbackTodoPrerequisites(ctx, list, targets, v2)
+	s.populateFallbackTodoPrerequisites(ctx, list, targets)
 	return targets
 }
 
@@ -504,17 +471,11 @@ func (s *Service) checkingTodoPrerequisites(ctx context.Context) assistantwire.T
 	}
 }
 
-func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readiness todoReadiness, targets map[wireids.TodoID]projection.BlockerTodo, v2 bool) {
-	replaceAfter := v2 && s.todoBlockerDB() != nil
+func applyTodoReadiness(row *listedTodo, readiness todoReadiness, targets map[wireids.TodoID]projection.BlockerTodo, replaceAfter bool) {
 	active, waits, after := taskview.ProjectReadiness(len(readiness.active), func(i int) (string, string, string, string, int) {
 		b := readiness.active[i]
 		return b.ID, b.Kind, b.TargetRef, b.State, b.Attempts
-	}, readiness.after, targets, v2, replaceAfter, func(depID string) string {
-		if dep, _ := s.todoNow(depID); dep.Title != "" {
-			return dep.Title
-		}
-		return i18n.T(s.lang(ctx), "assistant-tasks.waiting_for_linked_task")
-	})
+	}, readiness.after, targets, true, replaceAfter, nil)
 	if replaceAfter {
 		row.After = after
 	}
@@ -522,7 +483,7 @@ func (s *Service) applyTodoReadiness(ctx context.Context, row *listedTodo, readi
 	row.readinessWaits = append(row.readinessWaits, waits...)
 }
 
-func (s *Service) populateFallbackTodoPrerequisites(ctx context.Context, list []listedTodo, resolved map[wireids.TodoID]projection.BlockerTodo, v2 bool) {
+func (s *Service) populateFallbackTodoPrerequisites(ctx context.Context, list []listedTodo, resolved map[wireids.TodoID]projection.BlockerTodo) {
 	prereqIDs, missing := taskview.CollectRowPrerequisiteIDs(len(list), func(i int) (string, bool, []string, []string) {
 		return list[i].ID, list[i].DoneAt == nil || list[i].StartError != "", list[i].Todo.After, list[i].PrerequisiteBlockers
 	}, nil, nil, resolved)
@@ -533,12 +494,12 @@ func (s *Service) populateFallbackTodoPrerequisites(ctx context.Context, list []
 	targets := taskview.MergeBlockerTargets(resolved, missing)
 	for i := range list {
 		if len(prereqIDs[i]) > 0 {
-			list[i].Prerequisites = s.projectTodoPrerequisites(ctx, list[i].Todo, prereqIDs[i], targets, nil, list[i].PrerequisiteBlockers, nil, "", v2)
+			list[i].Prerequisites = s.projectTodoPrerequisites(ctx, list[i].Todo, prereqIDs[i], targets, nil, list[i].PrerequisiteBlockers, nil, "")
 		}
 	}
 }
 
-func (s *Service) projectTodoPrerequisites(ctx context.Context, todo Todo, ids []wireids.TodoID, targets map[wireids.TodoID]projection.BlockerTodo, edgeStates map[wireids.TodoID]string, blockedIDs []string, siblingTitles map[wireids.TodoID]string, requestGate string, v2 bool) []assistantwire.PlanTaskPrerequisite {
+func (s *Service) projectTodoPrerequisites(ctx context.Context, todo Todo, ids []wireids.TodoID, targets map[wireids.TodoID]projection.BlockerTodo, edgeStates map[wireids.TodoID]string, blockedIDs []string, siblingTitles map[wireids.TodoID]string, requestGate string) []assistantwire.PlanTaskPrerequisite {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -552,7 +513,7 @@ func (s *Service) projectTodoPrerequisites(ctx context.Context, todo Todo, ids [
 			dep, ok := s.todoNow(id.String())
 			return true, ok && s.requestPrerequisiteAccepted(ctx, dep, gateParent)
 		}
-		if v2 && todo.RequireAcceptedAfter {
+		if todo.RequireAcceptedAfter {
 			dep, ok := s.todoNow(id.String())
 			return true, ok && todoPrerequisiteAccepted(dep)
 		}
@@ -584,12 +545,10 @@ func (s *Service) populatePlanPrerequisites(ctx context.Context, cp *TaskPlan, c
 	if len(targets) == 0 {
 		return
 	}
-	cfg, _ := s.settingsLastGood(ctx)
-	v2 := cfg.todosV2On()
 	var edgeStates map[string]map[wireids.TodoID]string
 	var edgeRefs map[string][]string
 	var cancelled map[string]map[wireids.TodoID]bool
-	if st := s.todoBlockerDB(); v2 && st != nil && len(todoIDs) > 0 {
+	if st := s.todoBlockerDB(); st != nil && len(todoIDs) > 0 {
 		if edges, err := st.ListTodoReadinessBlockers(ctx, todoIDs); err == nil {
 			edgeStates, edgeRefs, cancelled = taskview.CollectTodoDoneEdgeStates(len(edges), func(i int) (string, string, string, string) {
 				return edges[i].TodoID, edges[i].Kind, edges[i].TargetRef, edges[i].State
@@ -603,7 +562,7 @@ func (s *Service) populatePlanPrerequisites(ctx context.Context, cp *TaskPlan, c
 			continue
 		}
 		ids = taskview.ReconcilePlanTaskPrerequisiteIDs(cp.Tasks[i].TodoID, ids, edgeRefs[cp.Tasks[i].TodoID], cancelled[cp.Tasks[i].TodoID])
-		if prereqs := s.projectTodoPrerequisites(ctx, todosByIndex[i], ids, targets, edgeStates[cp.Tasks[i].TodoID], nil, siblings, cp.Tasks[i].RequestGate, v2); len(prereqs) > 0 {
+		if prereqs := s.projectTodoPrerequisites(ctx, todosByIndex[i], ids, targets, edgeStates[cp.Tasks[i].TodoID], nil, siblings, cp.Tasks[i].RequestGate); len(prereqs) > 0 {
 			if !*copied {
 				cp.Tasks, *copied = slices.Clone(cp.Tasks), true
 			}

@@ -512,7 +512,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	var stateErr error
 	if cfg.todosV2On() {
 		states, stateErr = s.readTodoDisplays(ctx, all, now)
-		s.populateTodoReadiness(ctx, all, states, true, false)
+		s.populateTodoReadiness(ctx, all, states, false)
 	}
 	s.populateTodoStartWaits(ctx, all, states, now, false)
 	asks := s.todoAsks(ctx) // once the to-dos are let go: it reads them itself
