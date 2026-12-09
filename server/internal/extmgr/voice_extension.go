@@ -35,21 +35,25 @@ const voiceSecretKey = "key"
 // voiceTTSSecretKey is the optional secret holding the streaming TTS endpoint's key, sent only to tts_url as Authorization: Bearer.
 const voiceTTSSecretKey = "tts_key"
 
-// voiceBaseProperties are the settings form's upstream and archive fields (kept in order before the TTS fields):
-// one upstream (models custom/<model>) and how the model talks. ssh, key_file, key_command, an explicit tools and more
-// upstreams are hub.json's only: key_command runs a command on the hub's machine. The form's upstream declares the
-// function tools on its own (the extension's Provider.Tools unset, #1420).
-const voiceBaseProperties = `
-    "url": {"type": "string", "title": "服务地址", "description": "GPT-Live 兼容的会话地址，wss://<主机>/v1/live；ws:// 只用于内网，Key 会明文传输。换了主机，设置的 Key 会被清掉", "pattern": "^wss?://[^/?#\\s]+"},
-    "name": {"type": "string", "title": "名字", "description": "有几个服务时显示在模型名后面", "default": "GPT-Live"},
-    "dialect": {"type": "string", "title": "协议", "oneOf": [{"const": "live", "title": "GPT-Live"}, {"const": "codex", "title": "Codex（gpt-live-1-codex）"}, {"const": "realtime", "title": "OpenAI Realtime（gpt-realtime）"}], "default": "live"},
-    "models": {"type": "array", "title": "模型", "description": "不填时读服务自己的模型列表", "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}, "uniqueItems": true},
-    "default_model": {"type": "string", "title": "默认模型", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
-    "input_rate": {"type": "integer", "title": "麦克风采样率", "description": "不填时 GPT-Live 用 16000，Codex 用 24000", "enum": [16000, 24000]},
-    "owner": {"type": "string", "title": "语音里怎么称呼你"},
-    "notes": {"type": "string", "title": "给语音助手的补充说明"},
-    "archive_machine": {"type": "string", "format": "machine", "title": "通话存档到哪台电脑", "description": "选一台电脑：每通电话挂断后，两边说的话按先后、带时间写成一份 Markdown 存到那台电脑上；hub 不落盘。不选不存"},
-    "archive_dir": {"type": "string", "title": "存档目录", "description": "那台电脑上的目录，~/ 开头或绝对路径；空着是 ~/PersonaCalls", "pattern": "^(~/|/)"}`
+// voiceBasePropertiesSchema are the settings form's upstream and archive fields (kept in order before the TTS
+// fields) as the canonical English schema; voiceTranslations supplies zh-Hans/ja text. One upstream (models
+// custom/<model>) and how the model talks. ssh, key_file, key_command, an explicit tools and more upstreams are
+// hub.json's only: key_command runs a command on the hub's machine. The form's upstream declares the function tools
+// on its own (the extension's Provider.Tools unset, #1420).
+func voiceBasePropertiesSchema() string {
+	ct := func(key string) string { return i18n.T(i18n.En, "hub-voice_extension.cfg_"+key) }
+	q := jsonString
+	return `"url": {"type": "string", "title": ` + q(ct("url_title")) + `, "description": ` + q(ct("url_description")) + `, "pattern": "^wss?://[^/?#\\s]+"},` +
+		`"name": {"type": "string", "title": ` + q(ct("name_title")) + `, "description": ` + q(ct("name_description")) + `, "default": "GPT-Live"},` +
+		`"dialect": {"type": "string", "title": ` + q(ct("dialect_title")) + `, "oneOf": [{"const": "live", "title": ` + q(ct("dialect_choice_live")) + `}, {"const": "codex", "title": ` + q(ct("dialect_choice_codex")) + `}, {"const": "realtime", "title": ` + q(ct("dialect_choice_realtime")) + `}], "default": "live"},` +
+		`"models": {"type": "array", "title": ` + q(ct("models_title")) + `, "description": ` + q(ct("models_description")) + `, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}, "uniqueItems": true},` +
+		`"default_model": {"type": "string", "title": ` + q(ct("default_model_title")) + `, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},` +
+		`"input_rate": {"type": "integer", "title": ` + q(ct("input_rate_title")) + `, "description": ` + q(ct("input_rate_description")) + `, "enum": [16000, 24000]},` +
+		`"owner": {"type": "string", "title": ` + q(ct("owner_title")) + `},` +
+		`"notes": {"type": "string", "title": ` + q(ct("notes_title")) + `},` +
+		`"archive_machine": {"type": "string", "format": "machine", "title": ` + q(ct("archive_machine_title")) + `, "description": ` + q(ct("archive_machine_description")) + `},` +
+		`"archive_dir": {"type": "string", "title": ` + q(ct("archive_dir_title")) + `, "description": ` + q(ct("archive_dir_description")) + `, "pattern": "^(~/|/)"}`
+}
 
 // voiceConfigSchema builds the built-in voice extension's settings form schema, appending the localized TTS endpoint
 // properties in fixed order (#17843).
@@ -82,7 +86,7 @@ func voiceConfigSchema() json.RawMessage {
 		"minimum":     8000,
 		"maximum":     48000,
 	})
-	return json.RawMessage(`{"type":"object","properties":{` + voiceBaseProperties +
+	return json.RawMessage(`{"type":"object","properties":{` + voiceBasePropertiesSchema() +
 		`,"tts_url":` + string(ttsURL) +
 		`,"tts_model":` + string(ttsModel) +
 		`,"tts_default_voice":` + string(ttsDefaultVoice) +
@@ -97,16 +101,28 @@ func voiceTranslations() extension.Translations {
 	out := extension.Translations{}
 	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
 		t := func(key string) string { return i18n.T(l, "hub-voice_extension.manifest_"+key) }
+		ct := func(key string) string { return i18n.T(l, "hub-voice_extension.cfg_"+key) }
 		out[l] = &extension.Translation{
 			Name:        t("name"),
 			Description: t("description"),
 			Configuration: map[string]*extension.FieldText{
+				"url":               {Title: ct("url_title"), Description: ct("url_description")},
+				"name":              {Title: ct("name_title"), Description: ct("name_description")},
+				"dialect":           {Title: ct("dialect_title"), Choices: map[string]string{"live": ct("dialect_choice_live"), "codex": ct("dialect_choice_codex"), "realtime": ct("dialect_choice_realtime")}},
+				"models":            {Title: ct("models_title"), Description: ct("models_description")},
+				"default_model":     {Title: ct("default_model_title")},
+				"input_rate":        {Title: ct("input_rate_title"), Description: ct("input_rate_description")},
+				"owner":             {Title: ct("owner_title")},
+				"notes":             {Title: ct("notes_title")},
+				"archive_machine":   {Title: ct("archive_machine_title"), Description: ct("archive_machine_description")},
+				"archive_dir":       {Title: ct("archive_dir_title"), Description: ct("archive_dir_description")},
 				"tts_url":           {Title: t("tts_url_title"), Description: t("tts_url_description")},
 				"tts_model":         {Title: t("tts_model_title"), Description: t("tts_model_description")},
 				"tts_default_voice": {Title: t("tts_default_voice_title"), Description: t("tts_default_voice_description")},
 				"tts_sample_rate":   {Title: t("tts_sample_rate_title"), Description: t("tts_sample_rate_description")},
 			},
 			Secrets: map[string]*extension.SecretText{
+				voiceSecretKey:    {Title: "API Key", Description: ct("key_description")},
 				voiceTTSSecretKey: {Title: t("tts_key_title"), Description: t("tts_key_description")},
 			},
 		}
@@ -140,7 +156,7 @@ func voiceManifest(h *Manager, voice builtinext.Voice, id, name string) *extensi
 		Contributes:   map[string]json.RawMessage{"voice": items, transcriptionPoint: transcription},
 		Configuration: voiceConfigSchema(),
 		Secrets: []extension.SecretSpec{
-			{Name: voiceSecretKey, Title: "API Key", Description: "作为 Authorization: Bearer 发给服务；只发给上面的服务地址，换了主机要重新填"},
+			{Name: voiceSecretKey, Title: "API Key", Description: i18n.T(i18n.En, "hub-voice_extension.cfg_key_description")},
 			{Name: voiceTTSSecretKey, Title: t("tts_key_title"), Description: t("tts_key_description")},
 		}}
 }

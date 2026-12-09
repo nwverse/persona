@@ -456,6 +456,8 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 			m.fetchNetExposed(sctx, c.peer)
 		}
 		snap := m.beginSessionSnapshot(c.peer)
+		// A new connection starts with no filter accounting; the initial sessions.list repopulates it.
+		m.clearPersonaFilterCounts()
 		lctx, lcancel := context.WithTimeout(ctx, initialListWait)
 		list, err := buswire.Call(lctx, c.peer, devicewire.SessionsListMethod, buswire.None{})
 		lcancel()
@@ -736,6 +738,9 @@ func pathName(d *Devices, p *nodePath) string {
 }
 func (m *Machine) detach(err error, planned bool) {
 	m.netOnDetach()
+	// The connection is gone: drop its filter accounting so a reconnect to an older node that omits the field
+	// cannot leave the previous connection's hidden counts on the chip.
+	m.clearPersonaFilterCounts()
 	stopping := m.d.stopping.Load()
 	quiet := stopping || m.stopped()
 	m.mu.Lock()

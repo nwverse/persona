@@ -327,3 +327,56 @@ func TestMachinePersonaSessionFilterHiddenCounts(t *testing.T) {
 		t.Fatalf("off filter must omit counts: %v", body)
 	}
 }
+
+// Finding 2 regression: the PUT broadcasts the switch immediately, while the count refresh runs afterward. When the
+// node's sessions.list then reports accounting, the hub must emit a second machine-scoped persona_session_filter
+// event so an already-open Work chip whose first GET missed the counts refetches and shows them.
+func TestMachinePersonaSessionFilterCountRefreshBroadcast(t *testing.T) {
+	d, store, m, _ := dirsHub(t)
+	d.opts.Store = personaFilterTestStore{dirsStore{store}}
+	f := connectDirsNode(t, m)
+	supportPersonaFilter(m)
+	// The post-PUT count refresh's sessions.list answers with fresh accounting.
+	f.personaFilter = &devicewire.PersonaFilterCounts{On: true, Total: 7, Shown: 4, Hidden: 3}
+	mux := d.Handler(http.NotFoundHandler())
+	path := "/api/v1/machines/" + m.cfg.ID + "/persona-session-filter"
+
+	if code, body := call(t, mux, "PUT", path, `{"on":true}`); code != http.StatusOK || body["on"] != true {
+		t.Fatalf("PUT on = %d %v", code, body)
+	}
+
+	eventually(t, 5*time.Second, "a second machine-scoped broadcast after the count refresh", func() bool {
+		n := 0
+		for _, raw := range d.host().broadcastsOf("persona_session_filter") {
+			var ev struct {
+				MachineID string `json:"machine_id"`
+			}
+			if json.Unmarshal(raw, &ev) == nil && ev.MachineID == m.cfg.ID {
+				n++
+			}
+		}
+		return n >= 2 // the immediate switch broadcast plus the post-refresh counts broadcast
+	})
+
+	if code, body := call(t, mux, "GET", path, ""); code != http.StatusOK {
+		t.Fatalf("GET after refresh = %d %v", code, body)
+	} else if body["hidden_count"].(float64) != 3 || body["total_count"].(float64) != 7 {
+		t.Fatalf("projected counts = %v, want hidden 3 total 7", body)
+	}
+}
+
+// Finding 4: detaching a connection clears the cached counts so a reconnect to a node that omits the field does not
+// show the previous connection's numbers.
+func TestMachinePersonaFilterCountsClearedOnDetach(t *testing.T) {
+	d, store, m, _ := dirsHub(t)
+	d.opts.Store = personaFilterTestStore{dirsStore{store}}
+	connectDirsNode(t, m)
+	m.notePersonaFilterCounts(&devicewire.PersonaFilterCounts{On: true, Total: 9, Shown: 2, Hidden: 7})
+	if c := m.personaFilterCountsSnapshot(); c == nil || c.Hidden != 7 {
+		t.Fatalf("seeded counts = %+v", c)
+	}
+	m.detach(errOffline, false)
+	if c := m.personaFilterCountsSnapshot(); c != nil {
+		t.Fatalf("counts not cleared after detach: %+v", c)
+	}
+}

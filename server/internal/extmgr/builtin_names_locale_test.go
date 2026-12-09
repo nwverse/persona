@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -104,27 +105,64 @@ func TestBuiltinExtensionNamesFollowUILanguage(t *testing.T) {
 	}
 }
 
-// TestVoiceOwnerNameBeatsLocalizedDefault: when the owner named the hub.json voice entry themselves, the translated
-// default name is cleared and the owner's name is projected in every language.
-func TestVoiceOwnerNameBeatsLocalizedDefault(t *testing.T) {
-	ts := voiceTranslations()
-	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
-		if tr := ts[l]; tr != nil {
-			tr.Name = "" // as addVoiceExtension does for a non-empty c.Name
-		}
-	}
-	const owner = "我的语音"
+// TestVoiceOwnerNamePreservedThroughRegistration exercises the production takeover branch: a hub.json voice entry
+// with an owner-chosen name is registered through addVoiceExtension (the same path as a real install), and the API
+// view projects that exact owner name in every language — the translated default must not override it. The unnamed
+// control is TestBuiltinExtensionNamesFollowUILanguage (the default "voice" entry shows the localized default).
+func TestVoiceOwnerNamePreservedThroughRegistration(t *testing.T) {
+	needsVoiceModule(t) // skip in builds without the voice module
+
+	h := newTestManager(t)
+	h.store = newExtensionStore()
+	cfg := voiceEntry("talk")
+	cfg.Name = "Owner Voice" // an explicit owner name, distinct from every localized default
+	startTestExtensions(t, h, cfg)
+
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		if got := ts.Name(l, owner); got != owner {
-			t.Errorf("%s owner name = %q, want %q", l, got, owner)
+		names, _ := builtinListNames(t, h, l)
+		if got := names["talk"]; got != "Owner Voice" {
+			t.Errorf("%s owner-named voice = %q, want the owner name %q (all: %v)", l, got, "Owner Voice", names)
 		}
 	}
-	// Without clearing, the localized default wins over the English canonical manifest name as designed.
-	tsDefault := voiceTranslations()
-	if got := tsDefault.Name(i18n.ZhHans, "Realtime voice"); got != "实时语音" {
-		t.Fatalf("default zh name = %q, want 实时语音", got)
+
+	// The registered manifest itself carries the owner name as its canonical name.
+	p := h.extensions.reg.Get("talk")
+	if p == nil || p.Full.Name != "Owner Voice" {
+		t.Fatalf("registered talk voice manifest = %+v", p)
 	}
-	if got := tsDefault.Name(i18n.En, "Realtime voice"); got != "Realtime voice" {
-		t.Fatalf("en canonical name = %q", got)
+}
+
+// TestBuiltinConfigFormsFollowUILanguage covers the four built-ins' settings-form schemas (review finding 8): the
+// canonical manifest form is English and the zh-Hans L10n projection restores the original Chinese field titles.
+func TestBuiltinConfigFormsFollowUILanguage(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	cases := []struct {
+		id      string
+		enTitle string
+		zhTitle string
+	}{
+		{cuaExtensionID, "Computers that may be controlled", "能操控的电脑"},
+		{egoExtensionID, "Browsers that may be used", "能用的浏览器"},
+		{imessageExtensionID, "Which Mac to read", "读哪台 Mac"},
+		{voiceExtensionID, "Service address", "服务地址"},
+	}
+	for _, c := range cases {
+		p := h.extensions.reg.Get(c.id)
+		if p == nil {
+			t.Skipf("%s not registered in this build", c.id)
+		}
+		for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans} {
+			raw, err := json.Marshal(p.L10n.Schema(l, p.Schema))
+			if err != nil {
+				t.Fatalf("%s %s marshal schema: %v", c.id, l, err)
+			}
+			want := c.enTitle
+			if l == i18n.ZhHans {
+				want = c.zhTitle
+			}
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("%s config form (%s) missing title %q; schema=%s", c.id, l, want, string(raw))
+			}
+		}
 	}
 }

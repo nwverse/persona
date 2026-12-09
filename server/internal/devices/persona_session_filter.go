@@ -188,45 +188,65 @@ type machinePersonaSessionFilterState struct {
 	TotalCount  *int                                  `json:"total_count,omitempty"`
 }
 
-// notePersonaFilterCounts stores the node's latest Persona-filter accounting from a sessions.list reply.
+// notePersonaFilterCounts stores the node's latest Persona-filter accounting from a sessions.list reply. A nil
+// reply (an older node that omits the field) leaves the current cache untouched; callers clear it on disconnect.
 func (m *Machine) notePersonaFilterCounts(c *devicewire.PersonaFilterCounts) {
 	if c == nil {
 		return
 	}
 	cp := *c
-	m.personaFilterMu.Lock()
-	m.personaFilterCounts = &cp
-	m.personaFilterMu.Unlock()
+	m.personaFilterCounts.Store(&cp)
 }
 
-// personaFilterCountsSnapshot returns a copy of the latest accounting, or nil when none is known.
+// personaFilterCountsSnapshot returns the latest accounting (a stable copy), or nil when none is known.
 func (m *Machine) personaFilterCountsSnapshot() *devicewire.PersonaFilterCounts {
-	m.personaFilterMu.Lock()
-	defer m.personaFilterMu.Unlock()
-	if m.personaFilterCounts == nil {
-		return nil
-	}
-	cp := *m.personaFilterCounts
-	return &cp
+	return m.personaFilterCounts.Load()
 }
 
-// refreshPersonaFilterCounts asks the node for a fresh sessions.list and stores its filter accounting. It is best
-// effort: the Work chip degrades to a label without a count when the node is offline or cannot answer.
-func (m *Machine) refreshPersonaFilterCounts(ctx context.Context) {
+// clearPersonaFilterCounts drops the cached accounting when a connection ends or a new one starts, so an older
+// node that omits the field after reconnect cannot leave the previous connection's counts visible.
+func (m *Machine) clearPersonaFilterCounts() {
+	m.personaFilterCounts.Store(nil)
+}
+
+// refreshPersonaFilterCounts asks the node for a fresh sessions.list and stores its filter accounting. It returns
+// the accounting the node reported (nil when the node is offline, the call failed or the field is absent). It is
+// best effort: the Work chip degrades to a label without a count when the node cannot answer.
+func (m *Machine) refreshPersonaFilterCounts(ctx context.Context) (*devicewire.PersonaFilterCounts, error) {
 	m.mu.Lock()
 	peer, online := m.peer, m.online
 	m.mu.Unlock()
 	if !online || peer == nil {
-		return
+		return nil, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var reply devicewire.SessionsListReply
 	if err := m.call(cctx, devicewire.MethodSessionsList, map[string]any{}, &reply); err != nil {
 		m.d.logf("[%s] refresh Persona filter counts: %v", m.cfg.ID, err)
-		return
+		return nil, err
 	}
 	m.notePersonaFilterCounts(reply.PersonaFilter)
+	return reply.PersonaFilter, nil
+}
+
+// applyFilterAndRefreshCounts pushes the effective switch to this computer's node, then refreshes the hidden-count
+// accounting and broadcasts a second persona_session_filter event carrying machine_id once the counts are fresh.
+// The first broadcast (the switch itself) is emitted by the PUT handler; this second one lets an already-open Work
+// chip refetch the count that the racing GET may have missed. inherited selects the legacy manager-wide apply path.
+func (d *Devices) applyFilterAndRefreshCounts(ctx context.Context, m *Machine, inherited bool) {
+	if inherited {
+		m.applyInheritedPersonaSessionFilter(ctx)
+	} else {
+		m.applyPersonaSessionFilter(ctx)
+	}
+	c, err := m.refreshPersonaFilterCounts(ctx)
+	if err == nil && c != nil {
+		d.broadcast(proto.AgentPreferenceEvent{
+			Type:      "persona_session_filter", // proto.PersonaSessionFilterEventType
+			MachineID: wireids.MachineID(m.cfg.ID),
+		})
+	}
 }
 
 func (d *Devices) personaSessionFilterRoutes(mux *http.ServeMux, route func(string, func(http.ResponseWriter, *http.Request, *Machine))) {
@@ -280,11 +300,7 @@ func (d *Devices) putMachinePersonaSessionFilter(w http.ResponseWriter, r *http.
 	ctx := d.ctx
 	d.mu.Unlock()
 	if ctx != nil {
-		go func() {
-			m.applyPersonaSessionFilter(ctx)
-			// The Work chip's hidden count comes from the node's fresh inventory accounting.
-			m.refreshPersonaFilterCounts(ctx)
-		}()
+		go d.applyFilterAndRefreshCounts(ctx, m, false)
 	}
 	d.broadcast(proto.AgentPreferenceEvent{
 		Type:      "persona_session_filter", // proto.PersonaSessionFilterEventType
@@ -334,7 +350,7 @@ func (d *Devices) putPersonaSessionFilter(w http.ResponseWriter, r *http.Request
 	d.mu.Unlock()
 	if ctx != nil {
 		for _, m := range d.machinesNow() {
-			go m.applyInheritedPersonaSessionFilter(ctx)
+			go d.applyFilterAndRefreshCounts(ctx, m, true)
 		}
 	}
 	d.broadcast(proto.AgentPreferenceEvent{Type: "persona_session_filter"}) // proto.PersonaSessionFilterEventType

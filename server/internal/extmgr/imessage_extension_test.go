@@ -189,7 +189,12 @@ func TestIMessageManifestAvoidsLegacyConnectorPath(t *testing.T) {
 	if strings.Contains(desc, "设置 › 连接器 › 信息") {
 		t.Fatalf("machines description still hardcodes legacy path: %q", desc)
 	}
-	if !strings.Contains(desc, "完全磁盘访问权限") {
-		t.Fatalf("machines description missing Full Disk Access guidance: %q", desc)
+	// The canonical schema is English; the original Chinese Full Disk Access guidance lives in the zh-Hans form text.
+	if !strings.Contains(desc, "Full Disk Access") {
+		t.Fatalf("English machines description missing Full Disk Access guidance: %q", desc)
+	}
+	zhForm := zh.Configuration["machines"]
+	if zhForm == nil || !strings.Contains(zhForm.Description, "完全磁盘访问权限") {
+		t.Fatalf("zh-Hans machines form text missing Full Disk Access guidance: %+v", zhForm)
 	}
 }

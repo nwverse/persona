@@ -134,4 +134,42 @@ describe("PersonaSessionFilterChip", () => {
     await flush();
     expect(chip()).toBeNull();
   });
+
+  // Finding 2 (web side): the first GET can race the server's delayed count refresh and omit the count; the second
+  // machine-scoped broadcast after that refresh makes the open chip refetch and show the count.
+  it("shows the count after a delayed refresh broadcast when the first GET omitted it", async () => {
+    let countsReady = false;
+    vi.stubGlobal("fetch", vi.fn(() =>
+      Promise.resolve(json(countsReady
+        ? { on: true, source: "machine", hidden_count: 3, total_count: 7 }
+        : { on: true, source: "machine" }))));
+    act(() => root.render(<PersonaSessionFilterChip machineID="mac" />));
+    await flush();
+    expect(chip()).not.toBeNull();
+    expect(chip()?.textContent).not.toContain("个已隐藏");
+
+    countsReady = true;
+    act(() => { hubEvents.get("persona_session_filter")?.forEach((fn) =>
+      fn({ type: "persona_session_filter", machine_id: "mac" })); });
+    await flush();
+    expect(chip()?.textContent).toContain("3 个已隐藏");
+  });
+
+  // Finding 3: while the chip stays mounted, a session-list change hint triggers a debounced refetch and the count
+  // updates to the new inventory value (the bounded poll/focus/visibility triggers use the same refresh path).
+  it("updates the count after a session-list change triggers a refetch", async () => {
+    let hidden = 3;
+    vi.stubGlobal("fetch", vi.fn(() =>
+      Promise.resolve(json({ on: true, source: "machine", hidden_count: hidden, total_count: 7 }))));
+    act(() => root.render(<PersonaSessionFilterChip machineID="mac" />));
+    await flush();
+    expect(chip()?.textContent).toContain("3 个已隐藏");
+
+    hidden = 5;
+    act(() => { hubEvents.get("sessions_list")?.forEach((fn) => fn({ type: "sessions_list" })); });
+    // The session-event refresh is debounced (500 ms); let the timer and the refetch settle.
+    await act(async () => { await new Promise((r) => setTimeout(r, 750)); });
+    await flush();
+    expect(chip()?.textContent).toContain("5 个已隐藏");
+  });
 });

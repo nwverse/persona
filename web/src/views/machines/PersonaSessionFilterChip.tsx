@@ -15,7 +15,7 @@ export function PersonaSessionFilterChip({ machineID, manager }: { machineID: st
       aria-label={t("machines-machinedetail.persona_filter_chip_label")}>
       <span
         title={t("machines-machinedetail.persona_filter_chip_title")}
-        className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-accent-tint py-1 pl-2.5 pr-1 text-[12px] font-medium text-accent-ink shadow-hairline"
+        className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-accent-tint py-1 pl-2.5 pr-1 text-label font-medium text-accent-ink shadow-hairline"
       >
         <Icon name="filter" size={12} stroke={2.2} className="shrink-0" />
         <span className="truncate">{t("machines-machinedetail.persona_filter_chip_label")}</span>

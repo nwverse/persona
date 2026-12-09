@@ -12,6 +12,12 @@ import { t } from "../../i18n";
 
 const LEGACY_PATH = "/machines/persona-session-filter";
 
+// While the chip is mounted and the page is visible, re-read the count at most this often. Session events and
+// focus/visibility also trigger a (debounced) refresh; the poll is the bounded backstop for hidden-count changes
+// that do not produce a visible-list push on the node.
+const COUNT_POLL_MS = 30_000;
+const COUNT_REFRESH_DEBOUNCE_MS = 500;
+
 export type PersonaFilterScope = "machine" | "hub";
 export type PersonaFilterSource = "machine" | "default";
 
@@ -77,6 +83,32 @@ export function usePersonaSessionFilter(machineID: string, manager?: string) {
       offHello();
     };
   }, [machineID, manager, refresh]);
+
+  // Keep the hidden count fresh while the view is open: session-list change hints, window focus / tab visibility,
+  // and a bounded visible-only poll. Bursts (a list refresh emits several hints) are debounced.
+  useEffect(() => {
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(() => refresh(), COUNT_REFRESH_DEBOUNCE_MS);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") schedule();
+    };
+    const offSessions = onHubEvent("sessions_list", schedule);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", schedule);
+    const poll = setInterval(() => {
+      if (document.visibilityState === "visible") refresh();
+    }, COUNT_POLL_MS);
+    return () => {
+      offSessions();
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", schedule);
+      clearInterval(poll);
+      if (debounce) clearTimeout(debounce);
+    };
+  }, [refresh]);
 
   useEffect(() => {
     if (pending !== null) return;
