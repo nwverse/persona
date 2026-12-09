@@ -310,15 +310,16 @@ describe("TaskAttentionSettingsCard & Settings v2 / Legacy integration", () => {
     expect(host.querySelector('[data-settings-group="task-attention"]')).not.toBeNull();
     expect(host.querySelectorAll('[data-task-attention-settings] [data-todos-v2-pref]')).toHaveLength(6);
 
-    // 3. Settings v2 › Labs keeps existing todos_v2 and tasks_kernel cards untouched.
+    // 3. Settings v2 › Labs omits graduated todos_v2 and tasks_kernel cards while keeping active trials.
     const labsNav = host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="labs"]')!;
     await act(async () => labsNav.click());
     await flush(12);
-    expect(host.querySelector('[data-settings-row="configuration-assistant-todos-v2-todos_v2"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="configuration-assistant-todos-v2-todos_v2"]')).toBeNull();
+    expect(host.querySelector('[data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel"]')).toBeNull();
+    expect(host.querySelector('[data-settings-row="configuration-assistant-timeline-highlights-timeline_highlights"]')).not.toBeNull();
   });
 
-  it("renders formal Modules and Task Attention in legacy Assistant profile while keeping General local and Labs intact", async () => {
+  it("renders formal Modules and Task Attention in legacy Assistant profile while keeping General local and omitting graduated Labs cards", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -374,6 +375,8 @@ describe("TaskAttentionSettingsCard & Settings v2 / Legacy integration", () => {
 
     await act(async () => navigate("/settings?tab=labs"));
     await flush(12);
-    expect(host.querySelector('[data-settings-section="labs"] [data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-section="labs"] [data-settings-row="configuration-assistant-todos-v2-todos_v2"]')).toBeNull();
+    expect(host.querySelector('[data-settings-section="labs"] [data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel"]')).toBeNull();
+    expect(host.querySelector('[data-settings-section="labs"] [data-settings-row="configuration-assistant-timeline-highlights-timeline_highlights"]')).not.toBeNull();
   });
 });
