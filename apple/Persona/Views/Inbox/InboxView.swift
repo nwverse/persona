@@ -589,8 +589,7 @@ struct InboxPage: View {
                 withAnimation(Theme.Motion.standard) { setGroupOpen(section, g.key, !open) }
             } label: {
                 HStack(spacing: Theme.Space.sm) {
-                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelHeavy).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(open ? 90 : 0))
+                    DisclosureChevron(open: open).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
                     // the section's title size, not its weight: a level under it ("Done · 2088"), not above it (#2969)
                     Text(g.title).font(Theme.Font.caption).foregroundStyle(.secondary)
                     Text(verbatim: more ? "\(count)+" : "\(count)").font(Theme.Font.caption).foregroundStyle(.tertiary)
@@ -1260,8 +1259,7 @@ struct InboxPage: View {
                 } label: {
                     HStack(spacing: Theme.Space.sm) {
                         title
-                        ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelHeavy).foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(open ? 90 : 0))
+                        DisclosureChevron(open: open).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
                         Spacer(minLength: 0)
                     }
                     .lineLimit(1)
@@ -1358,8 +1356,7 @@ struct InboxPage: View {
             } label: {
                 HStack(spacing: Theme.Space.sm) {
                     Text("\(title) · \(count)").font(Theme.Font.sectionHeader).foregroundStyle(key == "action" ? Color.primary : .secondary)
-                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelHeavy).foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(folds.isOpen(key) ? 90 : 0))
+                    DisclosureChevron(open: folds.isOpen(key)).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
                     Spacer(minLength: 0)
                 }
                 .lineLimit(1)
@@ -2259,10 +2256,8 @@ struct InboxDetailView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: Theme.Space.s)
-                Label(showsOriginalSource ? String(localized: "Collapse") : String(localized: "View original"), systemImage: Theme.Icon.openDocument)
-                    .font(Theme.Font.captionMedium)
-                    .foregroundStyle(Theme.accent)
-                    .lineLimit(1)
+                // The item's own chat or mail, under the summary: the shared fold's Original (3.10.1 `.raw`, #23900).
+                DisclosureLabel(kind: .raw, open: showsOriginalSource)
                     .fixedSize()
                     .layoutPriority(1)
             }
@@ -2272,6 +2267,7 @@ struct InboxDetailView: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .accessibilityValue(showsOriginalSource ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
         .accessibilityIdentifier("inbox.detail.source")
         .background(.bar)
         .overlay(alignment: .bottom) { Divider() }

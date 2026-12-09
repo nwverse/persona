@@ -674,7 +674,16 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - User bubble: trailing, radius 20, padding 16 x 12, `ChatBox.user` fill in the unified layout, otherwise the theme's bubble gradient (`apple/Persona/DesignSystem/QuoteViews.swift:295-345`, `apple/Persona/Views/Chat/MessageViews.swift:151`).
 - Assistant text: unboxed in Agents chats; boxed in `ChatBox.persona` in Assistant chats. Streaming text re-parses only the tail.
 - Quotes sit above the words and jump to the original on tap.
-- A message's pictures (web `views/chat/PhotoGrid.tsx`, the owner 2026-12-02: thumbnails sized by their shape left rows of uneven heights, a hole under a short last row, and 25 pictures 1,248 px tall): one block on the user's side above the bubble that is always a rectangle. One picture keeps its shape, between 1:2 and 2:1, in a 240 px box (a 200 px square while its shape is unknown, as with `<attached_images>` paths); two side by side (130 px), three in a row, four 2 × 2, five to nine in rows of three (104 px) with the fuller rows first and every row as wide as the block (5 = 3 + 2); past nine, the ninth is dimmed under "+N" and opens the viewer there. 3 px seams, 3 px inner corners, the outer corners `--radius-card`; the block narrows with its column and keeps its shape, so it is at most 318 px tall. iOS draws the same block with the same numbers (`apple/Persona/Views/Chat/MessagePictures.swift`, #23286): the pictures from the transcript (`SentPhotos`), the paths a message carries (`AttachedImages`) and the ones on a message being sent, no wider than a bubble can be (the bubble's 48 pt gutter on its left), the tiles' thumbnails decoded large enough to fill them; Android still draws a row.
+- A message's pictures (web `views/chat/PhotoGrid.tsx`): one rectangular block on the user's side above the bubble.
+  A single picture's box is at most 320 px wide and 240 px tall, with a ratio between 1:2 and 3:1 and a 200 px square
+  while the ratio is unknown. An attached photo reads its shape from the image, requests a 512 px thumbnail and fits
+  fully within the box (#26930). Two pictures sit side by side (130 px), three in a row, four 2 × 2, and five to nine in
+  rows of three (104 px), with the fuller rows first and every row as wide as the block (5 = 3 + 2). Past nine, the
+  ninth is dimmed under "+N" and opens the viewer there. Seams and inner corners are 3 px, with `--radius-card` for
+  the outer corners. The block narrows with its column and stays at most 318 px tall. iOS uses the same multi-photo
+  layout (`apple/Persona/Views/Chat/MessagePictures.swift`, #23286) for transcript photos (`SentPhotos`), paths a message
+  carries (`AttachedImages`), and photos being sent. Its block stays within the bubble's 48 pt leading gutter, with
+  thumbnails decoded large enough to fill the tiles. Android still draws a row.
 - Web inline references (#15410) help people reading their own messages in Assistant and Agents. A picked reference
   keeps its composer label and 14 px semantic icon in the prose. The label uses accent ink strengthened for the
   bubble's fill, with a subtle tint on hover or while open. Each reference is a focusable button that announces
@@ -2321,6 +2330,9 @@ Drawn as Telegram draws them (#2984), with one look on iPhone / iPad, the web an
 
 The iOS in-place selection view (`LiftSelection.swift`) draws the quote card under the selection highlight. A code block's title bar is not drawn there yet.
 
+On the web, inline code inside a link sits on the tone's `--hover` fill and switches to `--hover-2` on pointer hover or
+keyboard focus (#26930). The capsule uses the same neutral code ink in each accent and content theme.
+
 ### 3.12 Chat edges under floating chrome
 
 Where a conversation scrolls under the chrome that floats over it, the content fades out under a fog; no line ever cuts a message, and the chrome's controls float over the fog (#2909, #3696). iPhone and iPad; the frozen Mac keeps its edges. The Sidebar layout's column keeps its list's edges the same way (#18438).
@@ -2677,8 +2689,10 @@ requires a new user action. Earlier messages and cards open on request from the 
 oldest edge. An older message link opens a focused window without expanding the default transcript.
 
 For owners clearing routine verifications (#21863), **Accept all N** sits beside **All** in the main conversation's
-To verify tray (iOS: its Needs you tray) only when two or more plain verifications wait. Acceptance cannot be undone
-from the app, so it asks once (`askConfirm` on the web, a confirmation dialog on Apple) with the count in the title, a
+To Verify tray only when two or more plain verifications wait. On iOS (#26839) it sits beside **All Tasks** in the
+dedicated To Verify tray (#23511). The existing title and controls share one row when space permits. On a narrower
+layout, **Accept All N** and **All Tasks** sit together below the title so their labels stay intact. Acceptance cannot be undone
+from the app, so it asks once (`askConfirm` on the web, a native alert with visible Cancel on iOS) with the count in the title, a
 message saying decisions, questions and approvals stay for one-by-one answers, and a button that repeats the verb
 (**Accept all**). The button shows its busy state at once; the result toast says how many were accepted and how many
 are left to look at one by one. The hub decides which items qualify, so the client never widens the set.
@@ -5226,7 +5240,8 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   sections, then the AI note (`sparkles` in `--ai`, `text-label` `--ink-3`). Key points and Decisions are not shown again.
 - **Action items** use labelled checkboxes and the existing `Button` on both minutes layouts. Before **Add all to
   to-dos**, uncheck any suggestions to leave out. An action already added shows **Added**. The meeting's hand-off
-  dialog uses `SearchField` above its Agent rows to filter by title, computer or workspace.
+  dialog uses `SearchField` above its Agent rows to filter by every word typed in what each row shows (title, computer,
+  workspace), as the to-do's Hand to Agent does; never a folder the row doesn't show (#26991).
 - **Groups.** A titled group is a `section` labelled by its h4 (`text-label` semibold `--ink-2`, a dot in its tint),
   its topics h5. The single untitled group has no heading: a plain grid, each topic an h4. Each topic is an `article`
   labelled by its title.

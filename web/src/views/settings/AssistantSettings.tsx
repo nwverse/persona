@@ -16,7 +16,7 @@ import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
-import { PERMISSION_MODES } from "../../lib/session-actions";
+import { permissionModes } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
@@ -50,6 +50,7 @@ import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib
 import { ModelLedBundleEntryRow } from "./ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "./WorkspaceCleanupRetention";
+import { ParkWatchAutoApprove } from "./ParkWatchAutoApprove";
 
 const ModelLedBundleDialog = lazyPage(() => import("./ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
@@ -1152,6 +1153,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       </SettingsChapter>
 
       <SettingsChapter id="tasks-agents" title={t("settings-toc.assistant_tasks_agents")}>
+      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
       <Group anchor="dispatch-tasks" title={t("settings-assistantsettings.start_title")} footer={t("settings-assistantsettings.start_footer")}>
         <Row label={t("settings-assistantsettings.start_requested")} anchor="start-requested">
           <Switch on={info?.start_requested_tasks ?? true} onChange={(on) => void setStartRequested(on)} disabled={!info || startBusy} label={t("settings-assistantsettings.start_requested")} />
@@ -1439,7 +1441,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             className={settingsFieldClass}
             onChange={(e) => void setPermission(e.target.value)}>
             <option value="" disabled>{t("settings-assistantsettings.default_permissions_unset")}</option>
-            {PERMISSION_MODES.map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
+            {permissionModes().map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
           </select>
         </Row>
         <Row label={t("settings-assistantsettings.readonly_mode")} hint={t("settings-assistantsettings.readonly_mode_hint")} wrapHint stackOnNarrow anchor="readonly-mode">

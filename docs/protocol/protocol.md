@@ -1240,22 +1240,25 @@ within the existing permissions. Dispatched tasks and Agent answers use the sour
   `machine_id`, and returns `session_id` plus an optional `send_error`. The source id is public. Text is required
   (`400 aside_text_required`) and limited to 32000 characters (`400 aside_text_too_long`). A full device is required.
   Unsupported or archived chats, guests, meeting rooms, Inbox handling chats, scheduled-task chats, background
-  supervisors, nested sides and unsupported runtime engines return `409 aside_unsupported`. The node must announce
-  `assistant_aside_v1`. Space conversations may open sides.
+  supervisors, nested sides and runtime engines other than an assistant-capable Antigravity (`agy`) one return `409
+  aside_unsupported`. The node must announce `assistant_aside_v1`. Space conversations may open sides.
 - **Creation.** The manager records `origin: aside` and `origin_ref` before requesting `assistant.aside`. Claude copies
-  the completed transcript under the manager's chosen id; a running source contributes only completed turns. Codex
-  uses a new conversation with a source record. The node's response includes optional `cwd`, `permission_mode`,
-  `effort` and `config_dir` alongside `launcher` and `model`, preserving the source's execution settings. The manager
-  links a new Codex id through `assistant.aside_link`. See `server/internal/assistant/aside.go` and
-  `server/internal/node/assistant_aside.go`.
+  the completed transcript under the manager's chosen id; a running source contributes only completed turns. Codex,
+  and an Antigravity conversation whose runtime declares `caps.assistant`, use a new conversation with a source record.
+  The node's response includes optional `cwd`, `permission_mode`, `effort` and `config_dir` alongside `launcher` and
+  `model`, preserving the source's execution settings. The manager links a new Codex or Antigravity id through
+  `assistant.aside_link`. See `server/internal/assistant/aside.go` and `server/internal/node/assistant_aside.go`.
 - **Authority.** `server/internal/assistant/aside_policy.go` resolves the manager-recorded source for tool discovery
   and execution, including the source's tool visibility restrictions. Its origin is re-attested on sends. Discovery's
   `tool_set: aside` identifies a side whose new id may not yet be registered; it no longer selects a read-only tool
-  catalog. Missing source registration or an unreadable origin book refuses the call until recovery. Exact live
-  permission proofs remain bound to their tool name and arguments when attributed to the source.
+  catalog. A runtime picks its side's id, so its first discovery arrives while `assistant.send` still runs, before the
+  origin book holds that id: the manager's own in-flight start names the source until then, never the caller's claim.
+  Missing source registration or an unreadable origin book refuses the call until recovery. Exact live permission
+  proofs remain bound to their tool name and arguments when attributed to the source.
 - **Node execution.** Claude sides use ordinary assistant built-ins and configured MCP servers. Codex sides inherit
-  ordinary approval and sandbox settings for the selected permission mode. Scripts use the same permission flow as
-  the source. A side is never main, gets no independent supervision policy and does not follow future main-model picks.
+  ordinary approval and sandbox settings for the selected permission mode; Antigravity runtime sides start on the
+  source's launcher, model, effort and permission mode. Scripts use the same permission flow as the source. A side is
+  never main, gets no independent supervision policy and does not follow future main-model picks.
 - **History and presentation.** The node saves `side_of` and the source's `parent_agent_id`; the side folds under its
   assistant source as `folded_as: side`. It appears in the source's side panel with a read-only-by-default label.
   Its questions, tool calls and answers stay separate. Dispatched work produces ordinary task cards and supervision
@@ -6874,11 +6877,12 @@ Types are in the channel section of `assistantwire`; the hub side is `hub/assist
 
 `Dial`, `Conn` (the adapter between WebSocket and rpc lines), `Keepalive`, and `Client`: dial, handshake (`HelloMethod`, `HelloParams`, `OnHello`), answer the hub's calls and events, and reconnect when dropped:
 starting at 1 second and doubling up to 1 minute; if a connection lasted over 1 minute before dropping, counting restarts at 1 second. When the token is rejected (401, close code 4002 / 4003, handshake returns `wrong_identity`), it waits the full 1 minute every time.
+During an ordinary retry wait, the client checks for sleep every 2 seconds and at the deadline, then reconnects and resets the backoff as soon as it detects that the computer slept (#26880).
 
-- **A wait ends early when the hub comes back** (#10743). A laptop that slept failed a try at each dark wake, so its wait is usually at the full minute when it wakes. A wait longer than 3 seconds therefore asks the hub's `GET /api/v1/health` every 2 seconds, giving each request up after 2 seconds. Only a 2xx whose body says `"ok": true` counts as the hub answering.
+- **A wait ends early when the hub comes back** (#10743). A wait longer than 3 seconds starts with a request to the hub's `GET /api/v1/health` and probes every 2 seconds if the hub did not answer, giving each request up after 2 seconds. Only a 2xx whose body says `"ok": true` counts as the hub answering.
   - The probe uses the client's own HTTP client, or the default one as the bus dial does, so it goes the bus's own way to the hub: pinned to its key, through a proxy, over an SSH local forward. Something that accepts connections for a hub it cannot reach does not pass for the hub: a forward whose tunnel stalled gives no answer in time, and a proxy whose upstream is gone answers 502.
   - If the hub did not answer when the wait began and answers now, the client tries again at once.
-  - If the hub answered when the wait began, the try failed past its health (a reset during the handshake, a bus that refuses for now), and that wait runs to its end. A hub whose health answers but whose bus does not is still tried only as often as the backoff allows, and it gets one probe per wait.
+  - If the hub answered when the wait began, the try failed past its health (a reset during the handshake, a bus that refuses for now). The client sends one health probe for that wait.
   - A rejected token's wait is never cut short.
 
 While not connected (or the handshake isn't done), `Call` and `Notify` return `ErrOffline`.

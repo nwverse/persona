@@ -28,7 +28,7 @@ import { useWorkspaceCatalog, workspaceTarget, type HostWorkspace } from "../lib
 import { directoryKey } from "../lib/workspace-directory";
 import { startChoices, startGroups } from "../lib/workspace-start";
 import { WorkspaceChoices } from "./NewAgentWorkspaces";
-import { AttachmentTray } from "../ui/AttachmentTray";
+import { ViewableAttachmentTray } from "../ui/ViewableAttachmentTray";
 import { agentId, providerAgent } from "../lib/agent-kind";
 import { modelPurpose, modelSummary, type ModelBinding } from "../lib/model-config";
 import { formatFollowDetail, resolveFollowBinding, resolvedStartModel } from "../lib/new-agent-follow";
@@ -42,7 +42,7 @@ import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
-import { BYPASS_MODE, BYPASS_WARNING, effortTitle, listedModeOption, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
+import { BYPASS_MODE, bypassWarning, effortTitle, listedModeOption, modeTitle, permissionModes } from "../lib/session-actions";
 import {
   clearRecentSetups, forgetSetup, formHolds, loadRecentSetups, machineModel, recentCards, rememberSetup, setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../lib/recent-setups";
@@ -92,20 +92,9 @@ const DesktopTemporaryRow = lazyPage(() => import("./NewAgentDesktop").then((m) 
 const DesktopFolderNote = lazyPage(() => import("./NewAgentDesktop").then((m) => m.DesktopFolderNote));
 const NewFolderButton = lazyPage(() => import("./NewAgentDesktop").then((m) => m.NewFolderButton));
 const NewFolderNaming = lazyPage(() => import("./NewAgentDesktop").then((m) => m.NewFolderNaming));
-// a picture in the first message's tray, opened full size: the chat's viewer, loaded on the first tap
-const AttachmentViewer = lazyPage(() => import("./chat/ImageViewer").then((m) => m.ImageViewer));
 
 /** A forwarded picture (lib/drafts.ts DraftImage, base64) as a file for the first message's tray. */
 const draftImageFile = (img: DraftImage) => base64File(img.name, img.mime, img.data);
-
-/** The first message's pictures full size, from the one tapped: zoom, ← / →, download, the original in a new tab. Files
- *  without a preview are left out. */
-function AttachmentPictures({ attachments, open, onClose }: { attachments: LocalAttachment[]; open: string; onClose: () => void }) {
-  const pictures = attachments.flatMap((a) => a.url ? [{ id: a.id, src: a.url, mime: a.mime, label: a.name, name: a.name }] : []);
-  const start = pictures.findIndex((p) => p.id === open);
-  if (start < 0) return null;
-  return <Suspense fallback={null}><AttachmentViewer images={pictures} start={start} onClose={onClose} /></Suspense>;
-}
 
 /** Classifies a launcher's permission-mode controls so preset picks and rendering share one rule (#8261, #17239). */
 function launcherPermissionKinds(agent: string, entry: Launcher | undefined, nativeOmp = false) {
@@ -310,8 +299,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [projectDocument, setProjectDocument] = useState<{ snapshot: ProjectDocumentSnapshot; owner: string; manager: string } | null>(null);
   const keys = useMemo(browserStartKeys, []);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
-  // the tray's picture shown full size, by attachment id
-  const [viewing, setViewing] = useState<string>();
   // messages forwarded to a new Agent (#3899, #3838, lib/forward.ts): their card over the first message, which carries
   // them in front
   const [forwards, setForwards] = useState<ContextRef[]>([]);
@@ -869,7 +856,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // its runtime narrows permission_modes), or the permission modes a launcher lists (Paseo's other providers) and the
   // efforts its model lists, or Codex's reported efforts alone
   const { agyModes, claudeModes, providerModes } = launcherPermissionKinds(agent, listEntry, nativeOmp);
-  const claudeModeOptions = agyModes ? PERMISSION_MODES.filter((m) => agyModes.includes(m.id)) : PERMISSION_MODES;
+  const claudeModeOptions = agyModes ? permissionModes().filter((m) => agyModes.includes(m.id)) : permissionModes();
   const effectiveClaudeMode = agyModes && mode && !agyModes.includes(mode) ? "" : mode;
   const resolvedDefaultPermissionMode = (!explicitRoute ? (followed?.permission_mode || listEntry?.default_permission_mode) : listEntry?.default_permission_mode) || "";
   const resolvedClaudeDefault = resolvedDefaultPermissionMode && (!agyModes || agyModes.includes(resolvedDefaultPermissionMode)) ? resolvedDefaultPermissionMode : "";
@@ -1488,12 +1475,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               {/* an Inbox item handed to a new Agent (#5933) shows as forwarded from where it came ("Lark · <title>"); shown
                   only: it goes as the <persona-context> an Agent target gets */}
               {forwards.length > 0 && <div className="px-2 pt-2" data-new-agent-forward>{forwards.length > 1 ? <Suspense fallback={null}><ForwardGroupBar forwards={forwards} onRemove={() => setForwards([])} /></Suspense> : <ForwardBar forward={forwards[0].kind === "context" ? { ...forwards[0], attrs: { author: forwards[0].title } } : forwards[0]} onRemove={() => setForwards([])} />}</div>}
-              {attachments.length > 0 && <div className="px-3 pt-2"><AttachmentTray attachments={attachments} onOpen={setViewing}
-                openLabel={(name) => t("newagent.attachment_open", { name })} onRemove={(id) => {
+              {attachments.length > 0 && <div className="px-3 pt-2"><ViewableAttachmentTray attachments={attachments} onRemove={(id) => {
                 releaseAttachments(attachments.filter((a) => a.id === id));
                 setAttachments((current) => current.filter((a) => a.id !== id));
               }} /></div>}
-              {viewing !== undefined && <AttachmentPictures attachments={attachments} open={viewing} onClose={() => setViewing(undefined)} />}
               <textarea
                 ref={firstMessage}
                 autoFocus={typeof document === "undefined" || !document.documentElement.classList.contains("is-spatial")}
@@ -1982,14 +1967,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               </div>
               <p className={cx("mt-1.5 text-[11.5px]", resolvedClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
                 {effectiveClaudeMode === BYPASS_MODE
-                  ? BYPASS_WARNING
+                  ? bypassWarning()
                   : effectiveClaudeMode
                     ? claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")
                     : resolvedClaudeDefault
                       ? t("newagent.permission_mode_resolved", {
                         mode: modeTitle(resolvedClaudeDefault),
                         detail: resolvedClaudeDefault === BYPASS_MODE
-                          ? BYPASS_WARNING
+                          ? bypassWarning()
                           : claudeModeOptions.find((m) => m.id === resolvedClaudeDefault)?.detail ?? t("newagent.permission_mode_hint"),
                       })
                       : t("newagent.permission_mode_hint")}
@@ -2013,7 +1998,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               </div>
               <p className={cx("mt-1.5 text-submeta", resolvedProviderMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
                 {resolvedProviderMode === BYPASS_MODE
-                  ? BYPASS_WARNING
+                  ? bypassWarning()
                   : !providerMode && resolvedProviderDefault
                     ? t("newagent.permission_mode_resolved", {
                       mode: listedModeOption(resolvedProviderDefault).title,
