@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 var (
@@ -32,7 +31,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 			if input {
 				ix = commandInputCard(lang, ix)
 			}
-			ix.DecisionClass, ix.ReadOnlyCommand = permissionDecisionClass(ix), shellread.PermissionCard(ix)
+			ix.DecisionClass, ix.ReadOnlyCommand = permissionClass(ix), readOnlyCommand(ix)
 			ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
 			ix = s.resolveInteractionSessionTitle(context.Background(), ix)
 			if intent, at, found := s.recordedApprovalMirrorIntent(context.Background(), ix); found {

@@ -27,7 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // The interactions (docs/protocol/protocol.md "Interactions"): the cards the user answers on the phone — a hook's permission, question
@@ -591,7 +590,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 		if name := personaToolTitle(l, ix.ToolName, nil); name != ix.ToolTitle {
 			ix.ToolNameTitle = name // the tool alone, for what Always covers: no report's kind
 		}
-		ix.DecisionClass, ix.ReadOnlyCommand = permissionDecisionClass(ix), shellread.PermissionCard(ix)
+		ix.DecisionClass, ix.ReadOnlyCommand = permissionClass(ix), readOnlyCommand(ix)
 	}
 	ix.Detachable = ix.Detachable && ix.Kind == proto.IxPermission && ix.SessionID != "" && inAssistant &&
 		len(ix.ToolInput) > 0 && ix.ExecutionCwd != ""
@@ -2520,7 +2519,7 @@ func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Inter
 	if devicecontrol.IsTool(ix.ToolName) && !ix.DecisionClass.Valid() && !secretOrForm(ix) && !ix.OutwardWrite {
 		class := devicecontrol.OwnerDecisionClass(ix)
 		if !devicecontrol.IsReadOnlyTool(ix.ToolName) {
-			class = proto.HigherDecisionClass(class, permissionDecisionClass(ix))
+			class = proto.HigherDecisionClass(class, permissionClass(ix))
 		}
 		if class.Valid() {
 			ix.DecisionClass, ix.OutwardWrite = class, class == proto.DecisionOutward
