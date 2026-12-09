@@ -344,26 +344,26 @@ func TestProfileSnapshotFreshOutsideCache(t *testing.T) {
 	if err := st.PutSetting(ctx, models.ModelProfilesKey, ps); err != nil {
 		t.Fatal(err)
 	}
-	s.live.snap = &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}
-	s.live.at = time.Now()
-	for _, id := range []string{"economy", "performance", ""} {
-		if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: id}); err != nil {
-			t.Fatal(err)
+	for _, roles := range []bool{false, true} {
+		if roles {
+			setCollaborationRoles(t, s, true)
 		}
-		got := s.contextSnapshot(ctx, "", false, nil)
-		for _, role := range []string{"@daily", "@supervise"} {
-			if !strings.Contains(got, role) {
-				t.Fatalf("missing live role %s: %s", role, got)
+		s.live.snap, s.live.at = &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, time.Now()
+		for _, id := range []string{"economy", "performance", ""} {
+			if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: id}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		for _, profile := range []string{"economy", "performance"} {
-			want := profile == id
-			if strings.Contains(got, "("+profile+")") != want || strings.Contains(got, profile+"-model") != want {
-				t.Fatalf("expected active profile %q and its role binding: %s", id, got)
+			got := s.contextSnapshot(ctx, "", false, nil)
+			if strings.Contains(got, "@daily") != roles || strings.Contains(got, "@supervise") != roles ||
+				strings.Contains(got, "@dev") != (roles && id == "") || !roles && !strings.Contains(got, "- 模型档位：") {
+				t.Fatalf("snapshot with collaboration roles %t and profile %q: %s", roles, id, got)
 			}
-		}
-		if strings.Contains(got, "@dev") != (id == "") {
-			t.Fatalf("standalone role catalog visible with active profile %q: %s", id, got)
+			for _, profile := range []string{"economy", "performance"} {
+				want := profile == id
+				if strings.Contains(got, "("+profile+")") != want || roles && strings.Contains(got, profile+"-model") != want {
+					t.Fatalf("expected current profile %q with collaboration roles %t: %s", id, roles, got)
+				}
+			}
 		}
 	}
 }
