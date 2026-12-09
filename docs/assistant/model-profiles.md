@@ -65,7 +65,7 @@ All three routes require full access. A stale revision returns 409. The standalo
 
 ## Agent presets (tiers)
 
-The execution fields of a collaboration role are also available as an Agent preset. A multi-candidate tier may set `candidate_policy` to `ordered`. Its absence or `pace` in saved profiles retains the existing linear-pace default. Ordinary role lists support up to 12 entries and six candidates per entry.
+The execution fields of a collaboration role are also available as an Agent preset. A multi-candidate tier may set `candidate_policy` to `ordered`. Its absence or `pace` in saved profiles retains the existing linear-pace default. The collaboration catalog allows 12 custom roles alongside built-in `supervise`, with up to six candidates per role.
 
 A tier can set an optional `host` for `task_plan` (including leaders and their workers) and `agent_start`. For example,
 set `"host": "herdr"` on a tier that launches `agy` to open those tasks in Herdr tabs. The host applies to all

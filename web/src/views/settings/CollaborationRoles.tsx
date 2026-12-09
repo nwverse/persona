@@ -91,12 +91,13 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
   if (catalog === null || (!catalog && !readError)) return null;
   const roles = Object.entries(catalog?.roles ?? {}).sort(([a, roleA], [b, roleB]) =>
     Number(Boolean(roleB.built_in)) - Number(Boolean(roleA.built_in)) || a.localeCompare(b));
+  const customRoleLimitReached = roles.filter(([, role]) => !role.built_in).length >= MAX_MODEL_TIERS;
 
   return (
     <section data-testid="collaboration-roles-card" aria-label={t("settings-collaborationroles.title")} className="mb-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-label font-semibold text-ink">{t("settings-collaborationroles.title")}</h3>
-        {catalog && <Button icon="plus" tone="quiet" size="sm" testId="add-collaboration-role" className="pointer-coarse:min-h-11" disabled={roles.length >= MAX_MODEL_TIERS} onClick={() => open("")}>{t("settings-collaborationroles.add")}</Button>}
+        {catalog && <Button icon="plus" tone="quiet" size="sm" testId="add-collaboration-role" className="pointer-coarse:min-h-11" disabled={customRoleLimitReached} onClick={() => open("")}>{t("settings-collaborationroles.add")}</Button>}
       </div>
       {readError && (
         <div className="flex flex-wrap items-center justify-between gap-2">

@@ -78,6 +78,8 @@ export interface ProfileDraft {
   purposes: Record<string, PurposeDraftEntry>;
   launchers: Record<string, LauncherDraftEntry>;
   tiers: TierDraftEntry[];
+  /** A historical supervise preset can coexist with the full custom role catalog. */
+  hasSavedSuperviseTier: boolean;
   /** Tier names the hub returned with a `candidates` list when this profile was loaded. */
   listedTierNames?: string[];
 }
@@ -165,6 +167,7 @@ export function profileToDraft(profile: ModelProfile, catalogPurposeIds?: readon
   return {
     name: profile.name ?? "",
     description: profile.description ?? "",
+    hasSavedSuperviseTier: profile.tiers?.supervise !== undefined,
     purposes,
     launchers,
     tiers,
@@ -218,6 +221,11 @@ function providerSupportsPermission(providerId: string, mode: string, providers:
   if (purpose && (purpose.id === "inbox.agent" || agent === "traex")) return permissionModesForProvider(purpose, provider, agent).some((item) => item.id === mode);
   if (provider?.permission_modes?.length) return provider.permission_modes.includes(mode);
   return permissionModesForLauncher(provider, providerAgent(provider, providerId)).some((item) => item.id === mode);
+}
+
+export function profileDraftTierCount(draft: ProfileDraft): number {
+  const retainsSupervise = draft.hasSavedSuperviseTier && draft.tiers.some((tier) => tier.name.trim() === "supervise");
+  return draft.tiers.length - Number(retainsSupervise);
 }
 
 /** Client-side checks mirroring server/internal/assistant/models/model_profiles_edit.go so users see clear inline reasons before saving. */
@@ -303,7 +311,7 @@ export function profileDraftProblems(
       }
     }
   }
-  if (draft.tiers.length > MAX_MODEL_TIERS) {
+  if (profileDraftTierCount(draft) > MAX_MODEL_TIERS) {
     problems.push(t("settings-modelprofiles.err_tiers_limit", { max: MAX_MODEL_TIERS }));
   }
   const seenTiers = new Set<string>();

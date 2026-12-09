@@ -36,6 +36,17 @@ const baseProfile: ModelProfile = {
 };
 
 describe("model-profile-editor", () => {
+  it("allows a saved supervise preset alongside 12 custom tiers", () => {
+    const tiers = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`tier-${index + 1}`, { launcher: "claude" }]));
+    const saved = profileToDraft({ ...baseProfile, tiers: { ...tiers, supervise: { launcher: "claude" } } });
+    expect(profileDraftProblems(saved)).toEqual([]);
+    expect(draftToProfileInput(saved, 1).tiers?.supervise).toEqual({ launcher: "claude" });
+
+    const draft = profileToDraft({ ...baseProfile, tiers });
+    draft.tiers.push(saved.tiers.find((tier) => tier.name === "supervise")!);
+    expect(profileDraftProblems(draft)).toContain(t("settings-modelprofiles.err_tiers_limit", { max: 12 }));
+  });
+
   it("keeps role identity and instructions when saving its profile", () => {
     const role = {
       launcher: "gw",

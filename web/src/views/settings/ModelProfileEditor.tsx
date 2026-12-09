@@ -16,6 +16,7 @@ import {
   draftToProfileInput,
   isProfileDraftDirty,
   profileDraftProblems,
+  profileDraftTierCount,
   profileLauncherAgent,
   profileLauncherEfforts,
   profilePurposeEfforts,
@@ -260,6 +261,7 @@ export function ModelProfileEditor({
   // a candidate whose four dimensions the hub blocks (views/execution/ExecutionCheck.tsx) keeps the preset from saving
   const execBlocked = useAnyBlocked(PROFILE_EXECUTION_SCOPE);
   const canSave = !busy && !conflict && problems.length === 0 && !execBlocked;
+  const tierCount = profileDraftTierCount(draft);
 
   const updatePurpose = (id: string, patch: Partial<PurposeDraftEntry>) => {
     setDraft((prev) => ({
@@ -300,7 +302,7 @@ export function ModelProfileEditor({
   };
 
   const addTier = () => {
-    if (draft.tiers.length >= MAX_MODEL_TIERS) return;
+    if (tierCount >= MAX_MODEL_TIERS) return;
     const defaultLauncher =
       launcherProviders[0]?.id.slice("launcher.".length) ??
       managedLaunchers.find((l) => l.kind !== "api")?.name ??
@@ -506,7 +508,7 @@ export function ModelProfileEditor({
         <div className="flex items-start justify-between gap-2">
           <div>
             <h3 className="text-label font-semibold text-ink-2">
-              {t(rolesSupported ? "settings-collaborationroles.title" : "settings-modelprofiles.tiers")} ({draft.tiers.length}/{MAX_MODEL_TIERS})
+              {t(rolesSupported ? "settings-collaborationroles.title" : "settings-modelprofiles.tiers")} ({tierCount}/{MAX_MODEL_TIERS})
             </h3>
             <p className="mt-0.5 text-submeta text-ink-3">{t(rolesSupported ? "settings-collaborationroles.profile_hint" : "settings-modelprofiles.tiers_hint")}</p>
           </div>
@@ -514,7 +516,7 @@ export function ModelProfileEditor({
             tone="secondary"
             size="sm"
             className="whitespace-nowrap"
-            disabled={busy || draft.tiers.length >= MAX_MODEL_TIERS}
+            disabled={busy || tierCount >= MAX_MODEL_TIERS}
             onClick={addTier}
           >
             {t(rolesSupported ? "settings-collaborationroles.add" : "settings-modelprofiles.add_tier")}

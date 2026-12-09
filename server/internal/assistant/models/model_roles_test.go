@@ -153,6 +153,62 @@ func TestStandaloneModelRolesAndProfiles(t *testing.T) {
 	}
 }
 
+func TestModelRoleRouteAllowsTwelveCustomRolesPlusSupervise(t *testing.T) {
+	for _, source := range []string{"standalone", "active profile", "legacy profile"} {
+		t.Run(source, func(t *testing.T) {
+			_, h := newProfileRouteTestComponent(t)
+			if source != "standalone" {
+				body := `{"revision":0,"name":"Custom","capture":true}`
+				if source == "legacy profile" {
+					body = `{"revision":0,"name":"Custom","tiers":{"supervise":{"launcher":"claude","model":"legacy-supervision-model"}}}`
+				}
+				if w := h.do(http.MethodPut, "/api/v1/model-profiles/custom", body); w.Code != http.StatusOK {
+					t.Fatalf("capture profile: %d %s", w.Code, w.Body.String())
+				}
+				if w := h.do(http.MethodPost, "/api/v1/model-profiles/custom/apply", ""); w.Code != http.StatusOK {
+					t.Fatalf("apply profile: %d %s", w.Code, w.Body.String())
+				}
+			}
+			catalog := readTestModelRoles(t, h)
+			for count := len(catalog.Roles) - 1; count < MaxModelTiers; count++ {
+				path := fmt.Sprintf("/api/v1/model-roles/extra-%d", count+1)
+				body := fmt.Sprintf(`{"revision":%d,"launcher":"claude"}`, catalog.Revision)
+				if w := h.do(http.MethodPut, path, body); w.Code != http.StatusOK {
+					t.Fatalf("add custom role %d: %d %s", count+1, w.Code, w.Body.String())
+				}
+				catalog = readTestModelRoles(t, h)
+			}
+			if len(catalog.Roles) != MaxModelTiers+1 || !catalog.Roles[SuperviseRole].BuiltIn {
+				t.Fatalf("full role catalog: %+v", catalog.Roles)
+			}
+			body := fmt.Sprintf(`{"revision":%d,"launcher":"claude"}`, catalog.Revision)
+			if w := h.do(http.MethodPut, "/api/v1/model-roles/overflow", body); w.Code != http.StatusBadRequest {
+				t.Fatalf("extra custom role: %d %s", w.Code, w.Body.String())
+			}
+			lastRole := fmt.Sprintf("/api/v1/model-roles/extra-%d", MaxModelTiers)
+			body = fmt.Sprintf(`{"revision":%d,"launcher":"claude","aliases":["supervise"]}`, catalog.Revision)
+			if w := h.do(http.MethodPut, lastRole, body); w.Code != http.StatusBadRequest {
+				t.Fatalf("reserved alias: %d %s", w.Code, w.Body.String())
+			}
+			if source == "legacy profile" {
+				h.settings = NewSettingsView("server", "conv-main", "server", "claude", "", nil, false)
+				if w := h.do(http.MethodPost, "/api/v1/model-profiles/custom/apply", ""); w.Code != http.StatusOK {
+					t.Fatalf("reapply legacy profile after disabling collaboration roles: %d %s", w.Code, w.Body.String())
+				}
+				profiles := readTestModelProfiles(t, h)
+				body = fmt.Sprintf(`{"revision":%d,"name":"Updated","capture":true}`, profiles.Revision)
+				if w := h.do(http.MethodPut, "/api/v1/model-profiles/custom", body); w.Code != http.StatusOK {
+					t.Fatalf("recapture legacy profile after disabling collaboration roles: %d %s", w.Code, w.Body.String())
+				}
+				tiers := readTestModelProfiles(t, h).Profiles[0].Tiers
+				if len(tiers) != MaxModelTiers+1 || tiers[SuperviseRole].Model != "legacy-supervision-model" {
+					t.Fatalf("saved tiers after recapture: %+v", tiers)
+				}
+			}
+		})
+	}
+}
+
 func TestSupervisionRoleUsesOnePurposeBinding(t *testing.T) {
 	c, h := newProfileRouteTestComponent(t)
 	h.base.HandleCalls(func(_ context.Context, device, method string, params any) (any, error) {

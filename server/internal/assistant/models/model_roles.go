@@ -389,6 +389,13 @@ func (c *Component) saveRoleTier(ctx context.Context, catalog *liveRoleCatalog, 
 	return c.putModelProfileSettings(ctx, map[string]any{modelRolesKey: record})
 }
 
+func customTierCount(tiers map[string]ModelTier) int {
+	if _, ok := tiers[SuperviseRole]; ok {
+		return len(tiers) - 1
+	}
+	return len(tiers)
+}
+
 func (c *Component) checkRoleTiers(ctx context.Context, tiers map[string]ModelTier, id string, original *ModelTier) error {
 	if id != SuperviseRole && id != "" && slices.Contains(tiers[id].Aliases, SuperviseRole) {
 		return i18n.Err("assistant-model_profiles.err_tier_alias", i18n.Args{"tier": id, "alias": SuperviseRole})

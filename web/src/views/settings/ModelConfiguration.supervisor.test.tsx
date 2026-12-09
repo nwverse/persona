@@ -18,6 +18,7 @@ vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags & { mach
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n } from "../../i18n";
 import type { ModelProvider, ModelPurpose } from "../../lib/model-config";
+import type { ModelRole } from "../../lib/model-profiles";
 import { ModelConfiguration } from "./ModelConfiguration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -34,6 +35,7 @@ let patches: Record<string, unknown>[];
 let rolesRevision: number;
 let roleModel: string;
 let roleWrites: Record<string, unknown>[];
+let additionalRoles: Record<string, ModelRole>;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const DESCRIPTIONS: Record<string, string> = {
   assistant: "Talks with you, splits work into tasks and hands them out.",
@@ -68,6 +70,7 @@ const hub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respon
       supervise: { launcher: "default", model: roleModel, built_in: true, display_name: "Supervise" },
       review: { launcher: "default", model: "review-model", display_name: "Deep review", description: "Review critical tasks", speed: "fast",
         effective_resolved: { provider: "launcher.default", model: "review-model", model_name: "Review model", effort: "high" } },
+      ...additionalRoles,
     } });
   }
   if (path.endsWith("/models")) return json({ error: "unavailable" }, 404);
@@ -98,6 +101,7 @@ beforeEach(async () => {
   flags.assistant = null;
   patches = [];
   roleWrites = [];
+  additionalRoles = {};
   rolesRevision = 5;
   roleModel = "role-initial-model";
   vi.stubGlobal("fetch", vi.fn(hub));
@@ -126,6 +130,19 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(host.querySelector('[data-testid="collaboration-roles-card"]')).toBeNull();
     expect(host.querySelector('[data-testid="profiles"]')?.getAttribute("data-roles-enabled")).toBe("false");
     expect(requested().some((path) => path.endsWith("/model-roles"))).toBe(false);
+  });
+
+  it.each([
+    { customRoles: 11, disabled: false },
+    { customRoles: 12, disabled: true },
+  ])("sets Add disabled to $disabled for $customRoles custom roles plus supervise", async ({ customRoles, disabled }) => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+    additionalRoles = Object.fromEntries(Array.from({ length: customRoles - 1 }, (_, index) => [`role-${index + 1}`, { launcher: "default" }]));
+    await render();
+
+    expect(host.querySelector('[data-testid="collaboration-role-supervise"]')).not.toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="add-collaboration-role"]')?.disabled).toBe(disabled);
   });
 
   it("places live collaboration roles in By purpose and refreshes them after purpose or profile edits", async () => {
