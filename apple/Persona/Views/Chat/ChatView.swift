@@ -5414,12 +5414,12 @@ struct ChatView: View {
         return Self.underDock
     }
 
-    /// The composer floats over the conversation as one Liquid Glass capsule (#27743): an Agents chat on the shell's
-    /// composer in a glass style. The list then runs on under the whole footer and the home indicator, to the screen's
-    /// foot, with no fog and no band of page under the composer; its newest end keeps that much room, so the last
-    /// message still rests clear above the capsule.
+    /// The composer floats over the conversation as one Liquid Glass capsule (#27743): a chat on the shell's composer in
+    /// a glass style, an Agents chat or the Assistant's (where the tab bar stands under it). The list then runs on under
+    /// the whole footer, the tab bar and the home indicator, to the screen's foot, with no fog and no band of page under
+    /// the composer; its newest end keeps that much room, so the last message still rests clear above the capsule.
     private var floatsComposer: Bool {
-        style == .dev && usesShellComposer && !backgroundActivity && viewing == nil
+        usesShellComposer && !backgroundActivity && viewing == nil
             && !AppStyle.current.usesBeautifulUI && StyleSpec.current.usesGlass
     }
 

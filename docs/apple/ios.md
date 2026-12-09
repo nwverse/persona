@@ -1155,11 +1155,13 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   for it are gone; so is the paging between places by a drag across the middle, which the system's tabs do not do.
   `ShellState` stays the one answer to what is in front: the bar's selection reads and writes it (`ShellTabChoice`),
   so routes, the drawer and the bar agree.
-- **Where it shows**: on the list places — Agents, Messages, a pin, More, and the pages pushed inside them — and
-  **never over a chat**: the Assistant tab hides it (`.toolbar(.hidden, for: .tabBar)`: a root, so the bar is never
-  toggled under a drag or a push; `toolbarVisibility` for the tab bar is banned, `test_apple_compiler_traps.py`), and an Agent's chat pushed over Agents takes it away with the push and gives it back with the pop
+- **Where it shows**: on the Assistant page and the list places — Agents, Messages, a pin, More, and the pages pushed
+  inside them — and **never over an Agent's chat**. The Assistant page is where the app opens, so it keeps the bar with
+  its floating composer standing over it (the owner, 2026-12-10, #27743; #26754 had hidden it there): the places stay
+  in sight, the bar shrinks while older messages are read, and the keyboard covers it while typing. An Agent's chat
+  pushed over Agents takes it away with the push and gives it back with the pop
   (`hidesTabBarWhenShown`, UIKit's animated hiding: the SwiftUI modifier on a pushed page dropped the bar on the push's
-  first frame, `docs/lessons/ios.md`). On a chat the composer is alone at the foot, and the way to another place is the
+  first frame, `docs/lessons/ios.md`). On an Agent's chat the composer is alone at the foot, and the way to another place is the
   drawer (the face and the screen's left edge, `DrawerPan.edgeOpens`), which lists every place. The bar floats over the
   page, so no page keeps a room for it and nothing is resized as it comes and goes (#25538). Every card of More opens
   inside More's own stack and keeps the bar, **Health** included (`ShellRoute.health`, `HealthPlacePage`).

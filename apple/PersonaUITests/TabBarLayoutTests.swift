@@ -42,8 +42,8 @@ final class TabBarLayoutTests: XCTestCase {
 
     @MainActor private func settle() { usleep(1_500_000) }
 
-    /// The bar holds the places in the owner's order, each tab opens its own page, and the Assistant conversation shows
-    /// no bar (#26806): the system `TabView`'s bar would stand over its composer, so the chat hides it.
+    /// The bar holds the places in the owner's order, each tab opens its own page, and the Assistant page keeps the bar
+    /// under its composer (#27743): it is where the app opens, so the places stay in sight there.
     @MainActor func testThePlacesAreAlongTheFootAndEachOneOpens() {
         launch(["-tab", "dev"])
         XCTAssertTrue(app.waitSystemTabBar(true, timeout: 20), "no tab bar:\n\(app.debugDescription)")
@@ -82,14 +82,14 @@ final class TabBarLayoutTests: XCTestCase {
         XCTAssertTrue(app.waitSystemTabBar(true), "a page opened from More lost the bar")
         shot("more-inbox")
 
-        // The Assistant conversation: its composer at the foot, no bar over it, and no Assistant | Agents switch.
+        // The Assistant page: its composer over the bar, the bar still there, and no Assistant | Agents switch.
         assistant.tap()
         settle()
         let input = element("shell-composer-field")
         XCTAssertTrue(input.waitForExistence(timeout: 10), "no composer on the Assistant page:\n\(app.debugDescription)")
-        XCTAssertTrue(app.waitSystemTabBar(false), "the bar is drawn over the Assistant chat:\n\(app.debugDescription)")
-        XCTAssertLessThanOrEqual(input.frame.maxY, screen.maxY,
-                                 "the composer is off the screen's foot: composer \(input.frame), screen \(screen)")
+        XCTAssertTrue(app.waitSystemTabBar(true), "the Assistant page lost the bar:\n\(app.debugDescription)")
+        XCTAssertLessThanOrEqual(input.frame.maxY, app.systemTabBar.frame.minY + 1,
+                                 "the composer runs into the bar: composer \(input.frame), bar \(app.systemTabBar.frame)")
         XCTAssertFalse(app.buttons["shell-agents"].firstMatch.exists, "the Assistant | Agents switch is still there")
         shot("assistant")
     }
