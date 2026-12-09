@@ -1,4 +1,6 @@
 {
+  "manifest_description": "Let the assistant use ego lite on your Mac to open web pages, click, fill forms and take screenshots, using the sites you are signed into in ego. Install ego lite on that Mac and finish its first-time setup.",
+  "manifest_name": "Browser (ego lite)",
   "note_outdated": "The personad on this computer is too old to use ego lite. Redeploy it",
   "err_off": "The browser extension is off, or this isn’t a Mac",
   "err_not_enabled": "The browser extension isn’t on for this computer",

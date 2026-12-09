@@ -2,6 +2,8 @@
   "disabled_in_hub_json": "manager.json 里停用了实时语音：去掉那一项的 disabled 再打开",
   "key_cleared": "地址换了，Key 已清除，请重新填写",
   "key_needs_url": "先填服务地址，再设置 Key：Key 只发给这个地址",
+  "manifest_description": "在 App 里和 Persona 实时语音对话，语音来自 GPT-Live 兼容的实时服务。填服务地址和 Key 后打开；manager.json 里写的上游照常可用。",
+  "manifest_name": "实时语音",
   "manifest_tts_default_voice_description": "App 未选音色或所选音色不在 TTS 列表里时使用的默认音色 ID",
   "manifest_tts_default_voice_title": "TTS 默认音色",
   "manifest_tts_key_description": "可选 API Key，作为 Authorization: Bearer 只发给上面的 TTS 地址；换了主机后会被清除",

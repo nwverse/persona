@@ -462,6 +462,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		listedOK := err == nil
 		if listedOK {
 			m.acceptSessionsList(snap, list.Sessions, true)
+			m.notePersonaFilterCounts(list.PersonaFilter)
 			updates = true
 		} else if ctx.Err() == nil {
 			m.d.logf("[%s] initial sessions.list failed (will retry): %v", m.cfg.ID, err)
@@ -607,6 +608,7 @@ func (m *Machine) retryInitialSessionGate(ctx context.Context, peer *rpc.Peer, i
 				lcancel()
 				if err == nil {
 					m.acceptSessionsList(snapshot, list.Sessions, true)
+					m.notePersonaFilterCounts(list.PersonaFilter)
 					listedOK = true
 					m.d.logf("[%s] retried initial sessions.list succeeded (%d session(s))", m.cfg.ID, len(list.Sessions))
 					if !updatesTriggered {

@@ -2,6 +2,8 @@
   "disabled_in_hub_json": "Realtime voice is disabled in manager.json: remove disabled from its entry, then turn it on",
   "key_cleared": "The address changed, so the key was cleared. Enter it again",
   "key_needs_url": "Enter the service address before the key: the key is only sent to that address",
+  "manifest_description": "Talk with Persona by voice in the app through a realtime service compatible with the GPT-Live protocol. Enter the service address and key, then turn the extension on; upstreams configured in manager.json keep working.",
+  "manifest_name": "Realtime voice",
   "manifest_tts_default_voice_description": "Fallback voice ID used when the app picks none or picks one the TTS endpoint does not list",
   "manifest_tts_default_voice_title": "TTS Default Voice",
   "manifest_tts_key_description": "Optional API key sent as Authorization: Bearer only to the TTS endpoint above; cleared if the host changes",

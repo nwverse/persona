@@ -174,6 +174,9 @@ type Machine struct {
 	eventQueueMu    sync.Mutex // guards eventQueue for state.load's flush barrier
 	engineMu        sync.Mutex
 	personaFilterMu sync.Mutex // orders live node.configure updates with full handoffs
+	// personaFilterCounts is the node's latest sessions.list accounting of the Persona-only filter (total/shown/hidden),
+	// guarded by personaFilterMu; nil until a list reply carrying it is seen (older nodes or before the first list).
+	personaFilterCounts *devicewire.PersonaFilterCounts
 	// eventRetire admits an ordinary event callback or retires its connection; never lets a retired event follow the replacement.
 	eventRetire sync.Mutex
 	link        *mgrLink      // kind link: the link Persona Link keeps open, nil while there is none

@@ -89,13 +89,17 @@ func voiceConfigSchema() json.RawMessage {
 		`,"tts_sample_rate":` + string(ttsSampleRate) + `}}`)
 }
 
-// voiceTranslations translates the localized manifest fields (TTS settings and tts_key) into zh-Hans and ja; English
-// lives in voiceManifest itself.
+// voiceTranslations translates the manifest's name and description and the localized manifest fields (TTS settings
+// and tts_key) into zh-Hans and ja; English lives in voiceManifest itself. When the hub.json entry names the
+// extension itself (an owner-chosen name), the caller clears the translated Name so that name wins in every
+// language instead of being replaced by the localized default.
 func voiceTranslations() extension.Translations {
 	out := extension.Translations{}
 	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
 		t := func(key string) string { return i18n.T(l, "hub-voice_extension.manifest_"+key) }
 		out[l] = &extension.Translation{
+			Name:        t("name"),
+			Description: t("description"),
 			Configuration: map[string]*extension.FieldText{
 				"tts_url":           {Title: t("tts_url_title"), Description: t("tts_url_description")},
 				"tts_model":         {Title: t("tts_model_title"), Description: t("tts_model_description")},
@@ -110,19 +114,26 @@ func voiceTranslations() extension.Translations {
 	return out
 }
 
-// voiceManifest is the built-in voice extension under id, named name (hub.json's entry's, or the Chinese for "Realtime
-// voice").
+// voiceManifest is the built-in voice extension under id. name is the hub.json entry's owner-chosen name when the
+// entry has one; otherwise the manifest carries the English canonical default and voiceTranslations localizes it
+// (zh-Hans keeps the original Chinese default). The voice contribution item keeps the same name the voice surfaces
+// have always used (the Chinese default when no owner name is given).
 func voiceManifest(h *Manager, voice builtinext.Voice, id, name string) *extension.Manifest {
-	if name == "" {
-		name = "实时语音"
+	itemName := name
+	if itemName == "" {
+		itemName = "实时语音" // i18n-ignore: the voice contribution's own display name in the voice surfaces; the Integrations list name is localized via L10n
 	}
-	items, _ := json.Marshal([]extension.VoiceItem{{ID: id, Name: name}})
+	items, _ := json.Marshal([]extension.VoiceItem{{ID: id, Name: itemName}})
 	// Meeting transcription on the hub (docs/assistant/meeting-minutes.md "The built-in adapter"), with the same
 	// upstream and key: the manager dials it, never the apps.
 	transcription, _ := json.Marshal([]extension.TranscriptionItem{{ID: voice.TranscriptionContribution, Name: "GPT-Live"}})
 	t := func(key string) string { return i18n.T(i18n.En, "hub-voice_extension.manifest_"+key) }
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: id, Name: name, Version: h.version,
-		Description:      "在 App 里和 Persona 实时语音对话，语音来自 GPT-Live 兼容的实时服务。填服务地址和 Key 后打开；manager.json 里写的上游照常可用。",
+	manifestName := name
+	if manifestName == "" {
+		manifestName = i18n.T(i18n.En, "hub-voice_extension.manifest_name")
+	}
+	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: id, Name: manifestName, Version: h.version,
+		Description:      i18n.T(i18n.En, "hub-voice_extension.manifest_description"),
 		Engines:          extension.Engines{ExtensionProtocol: extension.Protocol},
 		Runtime:          &extension.Runtime{Command: extension.Command{Path: "personad"}, Args: []string{"voice"}, RPC: "none", HTTP: true},
 		ActivationEvents: []string{extension.OnStartup}, Permissions: extension.Permissions{HubAPI: true},
@@ -185,7 +196,16 @@ func (h *Manager) addVoiceExtension(ctx context.Context, reg *extension.Registry
 		return
 	}
 	// On without a row (an upgraded hub's entry runs as it did); disabled holds it off without writing that to its row.
-	if err := reg.AddBuiltinTranslated(voiceManifest(h, voice, c.ID, c.Name), "", true, voiceTranslations()); err != nil {
+	ts := voiceTranslations()
+	if strings.TrimSpace(c.Name) != "" {
+		// The owner named this hub.json entry themselves: keep that name in every language instead of the localized default.
+		for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
+			if tr := ts[l]; tr != nil {
+				tr.Name = ""
+			}
+		}
+	}
+	if err := reg.AddBuiltinTranslated(voiceManifest(h, voice, c.ID, c.Name), "", true, ts); err != nil {
 		h.logf("plugin %s: %v", c.ID, err)
 		ps.mu.Lock()
 		delete(ps.byID, c.ID) // its placeholder from newExtensions: nothing will start it

@@ -38,8 +38,9 @@ const imessageConfig = `{
   }
 }`
 
-// imessageManifest is the built-in Messages extension's manifest; nil in a build without the iMessage module, which
-// has no such extension.
+// imessageManifest is the built-in Messages extension's manifest in English; imessageTranslations carries its name
+// and description in the other languages. The Chinese text stays the zh-Hans translation. It is nil in a build
+// without the iMessage module, which has no such extension.
 func imessageManifest(h *Manager) *extension.Manifest {
 	newRemote := imessageport.Factory(h.opts.Modules)
 	if newRemote == nil {
@@ -47,9 +48,21 @@ func imessageManifest(h *Manager) *extension.Manifest {
 	}
 	connector, _ := json.Marshal([]extension.ConnectorItem{{ID: imessagewire.ID, Name: newRemote(imessagewire.Config{}, "", nil).Name(),
 		Capabilities: []string{"status", "tools", "events", "inbox", "archive", "machines"}}})
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: imessageExtensionID, Name: "信息（iMessage）", Version: h.version,
-		Description: "读你一台 Mac 上「信息」App 的短信和 iMessage（只读，不发送），交给收件箱、知识库和助手。读哪台 Mac 在这里选；「交给 Persona」和删除已存的数据可在本页的收件箱与连接器设置中管理。",
+	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: imessageExtensionID,
+		Name:        i18n.T(i18n.En, "hub-imessage_extension.manifest_name"),
+		Version:     h.version,
+		Description: i18n.T(i18n.En, "hub-imessage_extension.manifest_description"),
 		Contributes: map[string]json.RawMessage{"connectors": connector}, Configuration: json.RawMessage(imessageConfig), Node: builtinNode("machines")}
+}
+
+// imessageTranslations are the manifest's name and description in every language but English.
+func imessageTranslations() extension.Translations {
+	out := extension.Translations{}
+	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
+		t := func(key string) string { return i18n.T(l, "hub-imessage_extension."+key) }
+		out[l] = &extension.Translation{Name: t("manifest_name"), Description: t("manifest_description")}
+	}
+	return out
 }
 
 // imessageExtensionMachines is the Macs picked in the extension's settings, and whether it is on.

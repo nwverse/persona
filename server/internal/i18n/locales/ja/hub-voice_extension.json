@@ -2,6 +2,8 @@
   "disabled_in_hub_json": "manager.json でリアルタイム音声が無効になっています。その項目の disabled を外してからオンにしてください",
   "key_cleared": "アドレスが変わったため、キーを消去しました。もう一度入力してください",
   "key_needs_url": "キーより先にサービスのアドレスを入力してください。キーはそのアドレスにだけ送られます",
+  "manifest_description": "アプリで Persona とリアルタイム音声で会話できます。音声は GPT-Live 互換のリアルタイムサービスから届きます。サービスのアドレスとキーを入力して拡張機能をオンにすると、manager.json に書いた上流もそのまま使えます。",
+  "manifest_name": "リアルタイム音声",
   "manifest_tts_default_voice_description": "アプリで声が未選択、または TTS エンドポイントの一覧にない場合に使われる既定の声 ID",
   "manifest_tts_default_voice_title": "TTS の既定の声",
   "manifest_tts_key_description": "省略可能な API キー。Authorization: Bearer として上の TTS アドレスにのみ送信され、ホストを変更すると消去されます",

@@ -179,10 +179,54 @@ type personaSessionFilterState struct {
 
 // machinePersonaSessionFilterState is what GET / PUT /api/v1/machines/{mid}/persona-session-filter answer: the
 // effective switch for that computer and whether it came from this computer's own setting ("machine") or an
-// inherited default ("default").
+// inherited default ("default"). HiddenCount/TotalCount are the node's latest inventory accounting for the Work
+// tab's filter chip; nil when the node is older or has not reported a list with the accounting yet.
 type machinePersonaSessionFilterState struct {
-	On     bool                                  `json:"on"`
-	Source devicewire.PersonaSessionFilterSource `json:"source"`
+	On          bool                                  `json:"on"`
+	Source      devicewire.PersonaSessionFilterSource `json:"source"`
+	HiddenCount *int                                  `json:"hidden_count,omitempty"`
+	TotalCount  *int                                  `json:"total_count,omitempty"`
+}
+
+// notePersonaFilterCounts stores the node's latest Persona-filter accounting from a sessions.list reply.
+func (m *Machine) notePersonaFilterCounts(c *devicewire.PersonaFilterCounts) {
+	if c == nil {
+		return
+	}
+	cp := *c
+	m.personaFilterMu.Lock()
+	m.personaFilterCounts = &cp
+	m.personaFilterMu.Unlock()
+}
+
+// personaFilterCountsSnapshot returns a copy of the latest accounting, or nil when none is known.
+func (m *Machine) personaFilterCountsSnapshot() *devicewire.PersonaFilterCounts {
+	m.personaFilterMu.Lock()
+	defer m.personaFilterMu.Unlock()
+	if m.personaFilterCounts == nil {
+		return nil
+	}
+	cp := *m.personaFilterCounts
+	return &cp
+}
+
+// refreshPersonaFilterCounts asks the node for a fresh sessions.list and stores its filter accounting. It is best
+// effort: the Work chip degrades to a label without a count when the node is offline or cannot answer.
+func (m *Machine) refreshPersonaFilterCounts(ctx context.Context) {
+	m.mu.Lock()
+	peer, online := m.peer, m.online
+	m.mu.Unlock()
+	if !online || peer == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var reply devicewire.SessionsListReply
+	if err := m.call(cctx, devicewire.MethodSessionsList, map[string]any{}, &reply); err != nil {
+		m.d.logf("[%s] refresh Persona filter counts: %v", m.cfg.ID, err)
+		return
+	}
+	m.notePersonaFilterCounts(reply.PersonaFilter)
 }
 
 func (d *Devices) personaSessionFilterRoutes(mux *http.ServeMux, route func(string, func(http.ResponseWriter, *http.Request, *Machine))) {
@@ -192,14 +236,21 @@ func (d *Devices) personaSessionFilterRoutes(mux *http.ServeMux, route func(stri
 	route(devicewire.MachinePersonaSessionFilterPutRoute, d.putMachinePersonaSessionFilter)
 }
 
-// getMachinePersonaSessionFilter: GET /api/v1/machines/{mid}/persona-session-filter -> {on, source}.
+// getMachinePersonaSessionFilter: GET /api/v1/machines/{mid}/persona-session-filter -> {on, source, hidden_count?, total_count?}.
 func (d *Devices) getMachinePersonaSessionFilter(w http.ResponseWriter, r *http.Request, m *Machine) {
 	on, source, err := m.resolvePersonaSessionFilter(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, i18n.Err("http-status.internal"))
 		return
 	}
-	writeJSON(w, machinePersonaSessionFilterState{On: on, Source: source})
+	st := machinePersonaSessionFilterState{On: on, Source: source}
+	if on {
+		if c := m.personaFilterCountsSnapshot(); c != nil && c.On {
+			hidden, total := c.Hidden, c.Total
+			st.HiddenCount, st.TotalCount = &hidden, &total
+		}
+	}
+	writeJSON(w, st)
 }
 
 // putMachinePersonaSessionFilter: PUT /api/v1/machines/{mid}/persona-session-filter {"on": bool} from a device with
@@ -229,7 +280,11 @@ func (d *Devices) putMachinePersonaSessionFilter(w http.ResponseWriter, r *http.
 	ctx := d.ctx
 	d.mu.Unlock()
 	if ctx != nil {
-		go m.applyPersonaSessionFilter(ctx)
+		go func() {
+			m.applyPersonaSessionFilter(ctx)
+			// The Work chip's hidden count comes from the node's fresh inventory accounting.
+			m.refreshPersonaFilterCounts(ctx)
+		}()
 	}
 	d.broadcast(proto.AgentPreferenceEvent{
 		Type:      "persona_session_filter", // proto.PersonaSessionFilterEventType

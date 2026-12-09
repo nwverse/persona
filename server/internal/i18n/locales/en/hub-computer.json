@@ -1,4 +1,6 @@
 {
+  "manifest_description": "Let the assistant control your Mac: see windows and the screen, click, type and take screenshots. It uses Cua Driver or LCU (amontlabs/lcu, which needs the official ChatGPT desktop app). Approvals happen on your phone and on the web.",
+  "manifest_name": "Computer use (Cua)",
   "note_outdated": "The personad on this computer is too old to control it. Redeploy it",
   "err_off": "The computer control extension is off, or this isn’t a Mac",
   "err_not_enabled": "Computer control isn’t on for this computer",

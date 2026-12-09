@@ -176,7 +176,9 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 		if b.Role != bus.RoleManager {
 			continue
 		}
-		m := managerInfo{ID: b.ID, Name: b.Name, Default: b.ID == def, Builtin: h.builtinManager(b.ID),
+		builtin := h.builtinManager(b.ID)
+		// The built-in assistant's untouched seeded default follows the request language; an owner-chosen name is kept.
+		m := managerInfo{ID: b.ID, Name: managerDisplayName(h.contextLang(ctx), builtin, b.Name), Default: b.ID == def, Builtin: builtin,
 			Host: b.Host, MachineUID: b.MachineUID, OS: b.OS, Arch: b.Arch, Deploy: b.Deploy, Version: b.Version, LastSeen: b.LastSeen}
 		if p, ok := live[b.ID]; ok {
 			since := p.Since

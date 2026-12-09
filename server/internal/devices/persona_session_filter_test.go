@@ -271,3 +271,59 @@ func TestMachinePersonaSessionFilterValidationAndAuth(t *testing.T) {
 		t.Fatalf("answer-only device PUT = %d, want 403", rec.Code)
 	}
 }
+
+// The machine filter state carries the node's hidden/total counts for the Work tab chip only while the filter is on
+// and the node has reported accounting; older nodes (no counts) omit the fields.
+func TestMachinePersonaSessionFilterHiddenCounts(t *testing.T) {
+	d, store, m, _ := dirsHub(t)
+	d.opts.Store = personaFilterTestStore{dirsStore{store}}
+	connectDirsNode(t, m) // the fake answers sessions.list without persona_filter, like an older node
+	supportPersonaFilter(m)
+	mux := d.Handler(http.NotFoundHandler())
+	path := "/api/v1/machines/" + m.cfg.ID + "/persona-session-filter"
+
+	// Filter off and no accounting: no count fields.
+	if code, body := call(t, mux, "GET", path, ""); code != http.StatusOK {
+		t.Fatalf("initial GET = %d %v", code, body)
+	} else if body["on"] != false {
+		t.Fatalf("initial on = %v", body["on"])
+	} else if _, ok := body["hidden_count"]; ok {
+		t.Fatalf("off filter must omit counts: %v", body)
+	}
+
+	// Enabling stores the machine choice; the async count refresh against the fake leaves counts unknown.
+	if code, body := call(t, mux, "PUT", path, `{"on":true}`); code != http.StatusOK || body["on"] != true {
+		t.Fatalf("PUT on = %d %v", code, body)
+	}
+	if code, body := call(t, mux, "GET", path, ""); code != http.StatusOK {
+		t.Fatalf("GET on before accounting = %d %v", code, body)
+	} else if _, ok := body["hidden_count"]; ok {
+		t.Fatalf("unknown accounting must omit counts: %v", body)
+	}
+
+	// The connect-time sessions.list accounting arrives (newer node): the GET projects it.
+	m.notePersonaFilterCounts(&devicewire.PersonaFilterCounts{On: true, Total: 5, Shown: 2, Hidden: 3})
+	if code, body := call(t, mux, "GET", path, ""); code != http.StatusOK {
+		t.Fatalf("GET with counts = %d %v", code, body)
+	} else if body["hidden_count"].(float64) != 3 || body["total_count"].(float64) != 5 {
+		t.Fatalf("counts = %v, want hidden 3 total 5", body)
+	}
+
+	// A zero hidden count is still reported (pointer field), so the chip can say "0 hidden".
+	m.notePersonaFilterCounts(&devicewire.PersonaFilterCounts{On: true, Total: 2, Shown: 2, Hidden: 0})
+	if code, body := call(t, mux, "GET", path, ""); code != http.StatusOK {
+		t.Fatalf("GET zero counts = %d %v", code, body)
+	} else if h, ok := body["hidden_count"].(float64); !ok || h != 0 {
+		t.Fatalf("zero hidden count = %v", body["hidden_count"])
+	}
+
+	// Turning the filter off removes the counts from the response even though the cache stays.
+	if code, _ := call(t, mux, "PUT", path, `{"on":false}`); code != http.StatusOK {
+		t.Fatalf("PUT off = %d", code)
+	}
+	if code, body := call(t, mux, "GET", path, ""); code != http.StatusOK || body["on"] != false {
+		t.Fatalf("GET off = %d %v", code, body)
+	} else if _, ok := body["hidden_count"]; ok {
+		t.Fatalf("off filter must omit counts: %v", body)
+	}
+}

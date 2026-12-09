@@ -45,12 +45,27 @@ const cuaConfig = `{
   }
 }`
 
+// cuaManifest is the built-in Computer use extension's manifest in English; cuaTranslations carries its name and
+// description in the other languages (a built-in has no package l10n/ files, as for iphone and volc). The Chinese
+// text stays the zh-Hans translation, so a Simplified Chinese UI is unchanged.
 func cuaManifest(h *Manager) *extension.Manifest {
 	items, _ := json.Marshal([]extension.ComputerItem{{ID: cuaExtensionID, Name: "Cua Driver"}})
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: cuaExtensionID, Name: "操控电脑（Cua）", Version: h.version,
-		Description: "让助手操控你的 Mac：看窗口和屏幕、点按、输入、截图。后端用 Cua Driver，或用 LCU（amontlabs/lcu，需要官方 ChatGPT 桌面版）。确认都在手机和网页上。",
+	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: cuaExtensionID,
+		Name:        i18n.T(i18n.En, "hub-computer.manifest_name"),
+		Version:     h.version,
+		Description: i18n.T(i18n.En, "hub-computer.manifest_description"),
 		Homepage:    "https://github.com/trycua/cua", Contributes: map[string]json.RawMessage{"computer": items},
 		Configuration: json.RawMessage(cuaConfig), Node: builtinNode("machines")}
+}
+
+// cuaTranslations are the manifest's name and description in every language but English.
+func cuaTranslations() extension.Translations {
+	out := extension.Translations{}
+	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
+		t := func(key string) string { return i18n.T(l, "hub-computer."+key) }
+		out[l] = &extension.Translation{Name: t("manifest_name"), Description: t("manifest_description")}
+	}
+	return out
 }
 
 // cuaSettings is the plugin's state: On when it is on, then the machines it is on for and whether to ask first.

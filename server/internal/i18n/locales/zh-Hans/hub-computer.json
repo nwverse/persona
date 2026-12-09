@@ -1,4 +1,6 @@
 {
+  "manifest_description": "让助手操控你的 Mac：看窗口和屏幕、点按、输入、截图。后端用 Cua Driver，或用 LCU（amontlabs/lcu，需要官方 ChatGPT 桌面版）。确认都在手机和网页上。",
+  "manifest_name": "操控电脑（Cua）",
   "note_outdated": "这台电脑上的 personad 太旧，还不会操控电脑：重新部署它",
   "err_off": "操控电脑的扩展没打开，或这台不是 Mac",
   "err_not_enabled": "操控电脑没有对这台打开",

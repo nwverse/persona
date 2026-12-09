@@ -1,4 +1,6 @@
 {
+  "manifest_description": "アシスタントがあなたの Mac 上の ego lite を使ってウェブページを開き、クリック、フォーム入力、スクリーンショットを行います。ego でログイン済みのサイトを使います。その Mac に ego lite をインストールし、初回セットアップを完了してください。",
+  "manifest_name": "ブラウザー（ego lite）",
   "note_outdated": "このコンピューターのpersonadは古いため、まだego liteを使えません。再デプロイしてください",
   "err_off": "ブラウザの拡張機能がオフか、このマシンはMacではありません",
   "err_not_enabled": "このコンピューターではブラウザの拡張機能がオンになっていません",
