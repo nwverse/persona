@@ -14,15 +14,27 @@ import (
 )
 
 type turnReadScript struct {
-	pages  map[int][]proto.Item
-	errors map[int]bool
-	onRead func(int)
+	pages     map[int][]proto.Item
+	errors    map[int]bool
+	onRead    func(int)
+	onSession func(proto.Session)
 }
 
 type laggingTurnHost struct {
 	*roundTrackingTestHost
-	script    turnReadScript
-	turnReads int
+	script      turnReadScript
+	turnReads   int
+	newestReads chan struct{}
+}
+
+func (h *laggingTurnHost) Session(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	h.mu.Lock()
+	session := h.session
+	h.mu.Unlock()
+	if h.script.onSession != nil {
+		h.script.onSession(session)
+	}
+	return session, true
 }
 
 func (h *laggingTurnHost) setSession(session proto.Session) {
@@ -53,6 +65,12 @@ func (h *laggingTurnHost) Call(ctx context.Context, machine, method string, para
 	}
 	turns, _ := p["turns"].(int)
 	if turns == 0 {
+		if limit, _ := p["limit"].(int); limit == 1 && h.newestReads != nil {
+			select {
+			case h.newestReads <- struct{}{}:
+			default:
+			}
+		}
 		return h.roundTrackingTestHost.Call(ctx, machine, method, params, out)
 	}
 	h.mu.Lock()
@@ -91,22 +109,13 @@ func settlementPrompt(task Task, key string, at time.Time) proto.Item {
 
 func newLaggingHost(t *testing.T, session proto.Session) *laggingTurnHost {
 	t.Helper()
-	return &laggingTurnHost{roundTrackingTestHost: &roundTrackingTestHost{
-		runCtx:  t.Context(),
-		session: session,
-	}}
-}
-
-func waitForCondition(t *testing.T, timeout time.Duration, what string, ok func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if ok() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	return &laggingTurnHost{
+		roundTrackingTestHost: &roundTrackingTestHost{
+			runCtx:  t.Context(),
+			session: session,
+		},
+		newestReads: make(chan struct{}, 64),
 	}
-	t.Fatalf("timed out waiting for %s", what)
 }
 
 func TestWatchScheduledRunUnknownFirstPageKeepsRoundAndDraft(t *testing.T) {
@@ -120,8 +129,19 @@ func TestWatchScheduledRunUnknownFirstPageKeepsRoundAndDraft(t *testing.T) {
 		Status: proto.StatusWorking, State: proto.StateWorking,
 	})
 	firstRead := make(chan struct{})
+	workingSeen := make(chan struct{}, 1)
+	reads := make(chan int, 16)
 	var prompt proto.Item
+	host.script.onSession = func(session proto.Session) {
+		if session.State == proto.StateWorking {
+			select {
+			case workingSeen <- struct{}{}:
+			default:
+			}
+		}
+	}
 	host.script.onRead = func(read int) {
+		reads <- read
 		if read != 1 {
 			return
 		}
@@ -160,15 +180,42 @@ func TestWatchScheduledRunUnknownFirstPageKeepsRoundAndDraft(t *testing.T) {
 		c.WatchScheduledRun(run, task, assistantwire.Device{ID: "server", Name: "Example computer", Online: true})
 	}()
 
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-workingSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher never observed the working session")
+	}
 	host.setSession(proto.Session{MachineID: "server", SessionID: "chat-lag", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle})
 	select {
 	case <-firstRead:
 	case <-time.After(3 * time.Second):
 		t.Fatal("watcher never read task state history")
 	}
-	waitForCondition(t, 3*time.Second, "the recovered third history read", func() bool { return host.readCount() >= 3 })
-	time.Sleep(60 * time.Millisecond)
+	for {
+		select {
+		case read := <-reads:
+			if read >= 3 {
+				goto recovered
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("history did not recover after the deadline read")
+		}
+	}
+recovered:
+	// The settled page is still unanswered tool work: the watcher must poll for it rather than return.
+	for {
+		select {
+		case <-host.newestReads:
+			continue
+		default:
+		}
+		break
+	}
+	select {
+	case <-host.newestReads:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher stopped polling after the recovered tool-work page")
+	}
 	select {
 	case <-watched:
 		t.Fatal("WatchScheduledRun settled on the stale first page while tool work was active")
