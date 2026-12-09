@@ -117,12 +117,15 @@ class LeanDevBuildCallersTests(unittest.TestCase):
         launcher = ROOT / 'scripts/app/sim.sh'
         with tempfile.TemporaryDirectory(prefix='persona-sim-caller-') as temporary:
             root = Path(temporary)
+            script = root / 'scripts/app/sim.sh'
+            core_scripts = root / 'native/app-core/scripts'
+            # These commands are created in the fixture and never read from the source tree.
             stubs = {
-                'scripts/persona_config.py': '',
-                'scripts/persona_identity.py': '',
-                'native/app-core/scripts/build-apple.sh': '#!/bin/bash\nexit 0\n',
-                'scripts/app/sim-boot.sh': '#!/bin/bash\nprintf "%s\\n" "$1"\n',
-                'bin/xcodegen': '''#!/usr/bin/env python3
+                root / 'scripts/persona_config.py': '',
+                root / 'scripts/persona_identity.py': '',
+                core_scripts / 'build-apple.sh': '#!/bin/bash\nexit 0\n',
+                script.with_name('sim-boot.sh'): '#!/bin/bash\nprintf "%s\\n" "$1"\n',
+                root / 'bin/xcodegen': '''#!/usr/bin/env python3
 import json
 import os
 from pathlib import Path
@@ -137,12 +140,10 @@ Path("xcodegen-call.json").write_text(json.dumps(call))
 sys.exit(37)
 ''',
             }
-            for name, contents in stubs.items():
-                path = root / name
+            for path, contents in stubs.items():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
                 path.chmod(0o755)
-            script = root / 'scripts/app/sim.sh'
             shutil.copyfile(launcher, script)
             shutil.copyfile(ROOT / 'scripts/heavy_slot.py', root / 'scripts/heavy_slot.py')
             for executable in ('dirname', 'python3'):
