@@ -2,17 +2,103 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The root's side of durable conversation history (docs/assistant/assistant.md "Durable assistant history"): what it
-// reads of the fleet, the settings and the logical conversations, in words of its own, and what stays here for the
-// rest of the package: the read marks, the page meta that files of the to-do, task and supervise lane read, and the
-// loop that also runs the logical, conversation-switch and machine-fallback sweeps.
+// The root's side of durable conversation history (internal/assistant/durablehistory; docs/assistant/assistant.md
+// "Durable assistant history"): what the component reads of the fleet, the settings and the logical conversations,
+// and what stays here for the rest of the package: the names it reads durable history by, the read marks, the page
+// meta that files of the to-do, task and supervise lane read, and the loop that also runs the logical,
+// conversation-switch and machine-fallback sweeps.
+
+// durableHistoryRef is the Service field that holds the component (Service.history), made on first use.
+type durableHistoryRef = atomic.Pointer[durablehistory.Component]
+
+// durableHistory is the Service's durable history component. A Service gets it at its first use, a Service a test
+// builds as a literal too, with the empty book the Service's own field had before the move.
+func (s *Service) durableHistory() *durablehistory.Component {
+	if c := s.history.Load(); c != nil {
+		return c
+	}
+	s.history.CompareAndSwap(nil, durablehistory.New(durableHistoryHost{s, s, s}))
+	return s.history.Load()
+}
+
+// The names the rest of the package reads durable history by, each forwarding to the component, so that no caller
+// changes (files of the to-do, task and supervise lane among them).
+type (
+	conversationHistoryStore = durablehistory.PageStore
+	historyPage              = durablehistory.Page
+	historyParams            = durablehistory.Params
+)
+
+const (
+	conversationHistoryKey = durablehistory.SettingKey
+	historyProbeInterval   = durablehistory.ProbeInterval
+)
+
+var (
+	errHistoryGenerationUnavailable = durablehistory.ErrGenerationUnavailable
+	finalizeHistoryItems            = durablehistory.FinalizeItems
+	isConversationDeletedErr        = durablehistory.IsConversationDeleted
+)
+
+func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
+	return s.durableHistory().Answer(ctx, machine, method, raw)
+}
+func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
+	return s.durableHistory().DB(ctx)
+}
+func (s *Service) historyDirty(k searchKey) bool {
+	return s.durableHistory().Dirty(k.machine, k.session)
+}
+func (s *Service) historyDurableRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.durableHistory().DurableRead(ctx)
+}
+func (s *Service) historyGeneration(ctx context.Context, machine, sid string, through int) (string, error) {
+	return s.durableHistory().Generation(ctx, machine, sid, through)
+}
+func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial, skipBackground bool) (json.RawMessage, bool) {
+	return s.durableHistory().Handoff(ctx, st, h, allowPartial, skipBackground)
+}
+func (s *Service) historyKnown(ctx context.Context, machine, sid string) bool {
+	return s.durableHistory().Known(ctx, machine, sid)
+}
+func (s *Service) historyMachineOffline(ctx context.Context, machine string) bool {
+	return s.durableHistory().MachineOffline(ctx, machine)
+}
+func (s *Service) historyRemember(ctx context.Context, st conversationHistoryStore, machine, sid string, previous *db.ConversationHistory, p historyParams, page historyPage, revision int64) error {
+	return s.durableHistory().Remember(ctx, st, machine, sid, previous, p, page, revision)
+}
+func (s *Service) historyRoutes() { s.durableHistory().Routes() }
+func (s *Service) historySharedRead(ctx context.Context, machine string, params map[string]any) (historyPage, error) {
+	return s.durableHistory().SharedRead(ctx, machine, params)
+}
+func (s *Service) historySignal(machine, event string, raw json.RawMessage) {
+	s.durableHistory().Signal(machine, event, raw)
+}
+func (s *Service) historySource(ctx context.Context, machine, method string, params, out any) error {
+	return s.durableHistory().Source(ctx, machine, method, params, out)
+}
+func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore) {
+	s.durableHistory().Sweep(ctx, st)
+}
+func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, machine string, c proto.Session) error {
+	return s.durableHistory().Sync(ctx, st, machine, c)
+}
+func (s *Service) historyWake()                       { s.durableHistory().Wake() }
+func (s *Service) historyChanged(machine, sid string) { s.durableHistory().MarkChanged(machine, sid) }
+func (s *Service) retainArchivedHistory(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, generation string) error {
+	return s.durableHistory().RetainArchived(ctx, st, h, generation)
+}
 
 // The read marks durable history shares with the logical layer (histguard): a synchronization read of the source, a
 // call routed to one physical source of a logical conversation, a sweep that keeps only logical conversations' sources.
@@ -92,9 +178,7 @@ func (s *Service) historyLoop(ctx context.Context) {
 		return
 	}
 	s.historyWake()
-	s.history.mu.Lock()
-	wake := s.history.wake
-	s.history.mu.Unlock()
+	wake := s.durableHistory().Wakes()
 	for {
 		s.logicalSweep(ctx)
 		s.wakeConversationSwitches()
@@ -126,9 +210,38 @@ func (s *Service) historyLoop(ctx context.Context) {
 	}
 }
 
-// historyListed is machine's sessions as the history sweep reads them: the physical list, each marked an assistant's
-// by its machine; false when the machine lists none.
-func (s *Service) historyListed(ctx context.Context, machine string) ([]proto.Session, bool) {
+// durableHistoryHost is the durable history component's Host: the Service it forwards to, held in a field
+// (platform_host.go says why).
+type durableHistoryHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
+
+var _ durablehistory.Host = durableHistoryHost{}
+
+func (h durableHistoryHost) ConversationAvailable(ctx context.Context, machine, id string) error {
+	return h.s.conversationAvailable(ctx, machine, id)
+}
+
+func (h durableHistoryHost) Eligible(ctx context.Context, machine, sid string) bool {
+	return h.s.historyEligible(ctx, machine, sid)
+}
+
+func (h durableHistoryHost) ListedSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	return h.s.historySession(ctx, machine, sid)
+}
+
+func (h durableHistoryHost) PhysicalAliases(machine string) []string {
+	return h.s.physicalAliases(machine)
+}
+
+func (h durableHistoryHost) SameMachine(a, b string) bool { return h.s.physicalSameMachine(a, b) }
+
+// ListedSessions are machine's sessions as the history sweep reads them: the physical list, each marked an
+// assistant's by its machine; false when the machine lists none.
+func (h durableHistoryHost) ListedSessions(ctx context.Context, machine string) ([]proto.Session, bool) {
+	s := h.s
 	if physical := s.physicalDevices(); physical != nil {
 		list, known := physical.Sessions(machine)
 		if !known {
@@ -145,26 +258,27 @@ func (s *Service) historyListed(ctx context.Context, machine string) ([]proto.Se
 	return list, err == nil
 }
 
-// historyShadows says, with the settings as they are now, whether an assistant conversation is shadowed by another, so
-// the history sweep leaves it alone.
-func (s *Service) historyShadows(ctx context.Context) func(machine, sid string) bool {
-	cfg := s.settings(ctx)
-	return func(machine, sid string) bool { return s.isShadowedAssistant(cfg, machine, sid) }
+// Shadows says, with the settings as they are now, whether an assistant conversation is shadowed by another, so the
+// history sweep leaves it alone.
+func (h durableHistoryHost) Shadows(ctx context.Context) func(machine, sid string) bool {
+	cfg := h.s.settings(ctx)
+	return func(machine, sid string) bool { return h.s.isShadowedAssistant(cfg, machine, sid) }
 }
 
-// historyLogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one
-// or without a store that keeps them.
-func (s *Service) historyLogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	if logical, ok := s.store().(logicalConversationStore); ok {
-		return s.physicalLogicalConversation(ctx, logical, machine, sid)
+// LogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one or
+// without a store that keeps them.
+func (h durableHistoryHost) LogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if logical, ok := h.s.store().(logicalConversationStore); ok {
+		return h.s.physicalLogicalConversation(ctx, logical, machine, sid)
 	}
 	return nil, nil
 }
 
-// historyObserveLogical tells the logical conversation machine's session sid belongs to that durable history stored its
+// ObserveLogical tells the logical conversation machine's session sid belongs to that durable history stored its
 // history up to end at revision (previous: the generation stored before); nothing without a store that keeps logical
 // conversations.
-func (s *Service) historyObserveLogical(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error {
+func (h durableHistoryHost) ObserveLogical(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error {
+	s := h.s
 	logical, ok := s.store().(logicalConversationStore)
 	if !ok {
 		return nil

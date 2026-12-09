@@ -1,0 +1,58 @@
+# The durable conversation history component's mappings (internal/assistant/durablehistory): the reads served from
+# the manager's durable copy of assistant conversations, the background sweep that keeps it, the archived-generation
+# repair and its two routes. Replay it from server/ on the commit before the move, after the preparation commit that
+# put the root's side in durablehistory_wire.go:
+#   go run ./scripts/assistant_extract -tests \
+#     -set conversation_history.go,conversation_history_archive.go \
+#     -state history -field zzhistory -to internal/assistant/durablehistory \
+#     -map scripts/assistant_extract/platform.map,scripts/assistant_extract/durablehistory.map rewrite
+# Then the hand edits, which the move's commit lists: the rest of the package keeps calling the names it had (one-line
+# forwarders in durablehistory_wire.go, so no caller changes); s.zzhistory becomes s.durableHistory(), made on first
+# use; durablehistory/host.go (the package doc, the layer and the Host over platform.Base and platform.Routes),
+# durablehistory/shared.go (searchKey, intValue and the read marks' keys it shares with the root by value) and
+# durablehistory/hooks.go (what the root's history tests set and read of the book).
+
+# The Service members the component reaches through its Host, under the names it gives them.
+host conversationAvailable ConversationAvailable
+host historySession ListedSession
+host historyEligible Eligible
+host historyListed ListedSessions
+host historyShadows Shadows
+host physicalAliases PhysicalAliases
+host physicalSameMachine SameMachine
+host historyLogicalConversation LogicalConversation
+host historyObserveLogical ObserveLogical
+host handle Handle
+
+# Root objects: the component's own copies (shared.go), and the request role.
+ident searchKey searchKey
+ident intValue intValue
+ident fullRole requestrole.Full github.com/nwverse/persona/server/internal/assistant/requestrole
+
+# What the rest of the package uses of the set, under the component's names.
+export historyCall Answer
+export historyDB DB
+export historyDirty Dirty
+export historyDurableRead DurableRead
+export historyGeneration Generation
+export historyHandoff Handoff
+export historyKnown Known
+export historyMachineOffline MachineOffline
+export historyRemember Remember
+export historyRoutes Routes
+export historySharedRead SharedRead
+export historySignal Signal
+export historySource Source
+export historySweep Sweep
+export historySync Sync
+export historyWake Wake
+export historyChanged MarkChanged
+export retainArchivedHistory RetainArchived
+export historyPage Page
+export historyParams Params
+export conversationHistoryStore PageStore
+export errHistoryGenerationUnavailable ErrGenerationUnavailable
+export conversationHistoryKey SettingKey
+export historyProbeInterval ProbeInterval
+export finalizeHistoryItems FinalizeItems
+export isConversationDeletedErr IsConversationDeleted
