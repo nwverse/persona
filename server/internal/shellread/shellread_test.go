@@ -25,6 +25,7 @@ func TestCommandReadOnly(t *testing.T) {
 		`echo "a \"quoted\" word" 'and $literal'`,
 		"echo \\$HOME",
 		"ls src/*.ts ./*.md",
+		"ls notes.txt~ src/**/*.go",
 		"stat -c %s notes.txt; date +%s; date -u -Iseconds; uname -a; id; whoami",
 		"command -v jq; env; printenv HOME",
 		"jq '.items[] | .name' data.json",
@@ -49,6 +50,10 @@ func TestCommandNotReadOnly(t *testing.T) {
 	for _, line := range []string{
 		// Deletes, writes or runs something.
 		"find . -delete",
+		`find . \-delete`,
+		`find . -del\ete`,
+		`find . "-delete"`,
+		"find . -de''lete",
 		`find . -exec rm {} \;`,
 		"find . -execdir cat {} +",
 		"find . -ok rm {} ;",
@@ -126,6 +131,8 @@ func TestCommandNotReadOnly(t *testing.T) {
 		"find * -print",
 		"sort -* x",
 		"ls ''*",
+		"find ^keep -print", // zsh EXTENDED_GLOB: every name but keep
+		"sort ''#x",
 		"ls x/{a,b}",
 		"ls @(a|b)",
 		"cat <<EOF\n$(rm x)\nEOF",

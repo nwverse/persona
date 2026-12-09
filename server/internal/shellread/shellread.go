@@ -158,7 +158,7 @@ func callReads(call *syntax.CallExpr) bool {
 	return programReads(words[0], words[1:])
 }
 
-// Where a word has an unquoted pattern character (`*`, `?`, `[`): none, first, or later.
+// Where a word has an unquoted pattern character (`*`, `?`, `[`, and zsh's `^`, `#`, `~`): none, first, or later.
 const (
 	noPattern = iota
 	leadingPattern
@@ -188,10 +188,14 @@ func literal(w *syntax.Word) (value string, pattern int, ok bool) {
 						}
 					}
 					continue
-				case '*', '?', '[':
-					if b.Len() == 0 {
+				case '*', '?', '[', '^', '#', '~':
+					// zsh's EXTENDED_GLOB reads `^`, `#` and a `~` after the start as patterns too. A leading `~` is the
+					// home directory and expands to an absolute path.
+					switch {
+					case c == '~' && b.Len() == 0:
+					case b.Len() == 0:
 						pattern = leadingPattern
-					} else if pattern == noPattern {
+					case pattern == noPattern:
 						pattern = innerPattern
 					}
 				case '{', '}':
