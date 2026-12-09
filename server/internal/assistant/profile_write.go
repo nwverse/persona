@@ -40,6 +40,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		LeaderOrder                  *[]string               `json:"leader_order"`
 		ExpectedWorkGuide            *bool                   `json:"expected_work_guide"`
 		ExpectedTodosV2              *bool                   `json:"expected_todos_v2"`
+		ExpectedTasksKernel          *bool                   `json:"expected_tasks_kernel"`
 		ExpectedIntegrationsV2       *bool                   `json:"expected_integrations_v2"`
 		ExpectedAgentsHighlights     *bool                   `json:"expected_agents_highlights"`
 		ExpectedTimelineHighlights   *bool                   `json:"expected_timeline_highlights"`
@@ -116,9 +117,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-schedule.bad_permission_mode", i18n.Args{"mode": strconv.Quote(in.DefaultPermissionMode)}))
 		return
 	}
-	tasksKernelTouched := in.TasksKernel.isSet() || jsonHasKey(raw, "tasks_kernel")
+	var tasksKernelValue *bool
+	if in.TasksKernel.isSet() || jsonHasKey(raw, "tasks_kernel") {
+		value := in.tasksKernelOn()
+		tasksKernelValue = &value
+	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
-		in.TodosV2 != nil || in.RestartAutoResume != nil || tasksKernelTouched || in.SettingsV2.isSet() ||
+		in.TodosV2 != nil || in.RestartAutoResume != nil || tasksKernelValue != nil || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
@@ -493,6 +498,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if err := settings.CheckLabsConflicts(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, v.VisualAnswersDensity,
 			settings.BoolLock("work guide", in.WorkGuide, in.ExpectedWorkGuide, v.workGuideOn()),
 			settings.BoolLock("todos_v2", in.TodosV2, in.ExpectedTodosV2, v.todosV2On()),
+			settings.BoolLock("tasks_kernel", tasksKernelValue, in.ExpectedTasksKernel, v.tasksKernelOn()),
 			settings.BoolLock("agents_highlights", in.AgentsHighlights, in.ExpectedAgentsHighlights, v.agentsHighlightsOn()),
 			settings.BoolLock("timeline_highlights", in.TimelineHighlights, in.ExpectedTimelineHighlights, v.timelineHighlightsOn()),
 			settings.BoolLock("collaboration_roles", in.CollaborationRoles, in.ExpectedCollaborationRoles, v.collaborationRolesOn()),
@@ -676,7 +682,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ConversationTopicsAuto != nil {
 			v.ConversationTopicsAuto = in.ConversationTopicsAuto
 		}
-		if tasksKernelTouched {
+		if tasksKernelValue != nil {
 			v.TasksKernel = in.TasksKernel
 		}
 		if in.SettingsV2.isSet() {
