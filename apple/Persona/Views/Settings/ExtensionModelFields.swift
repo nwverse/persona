@@ -279,11 +279,18 @@ nonisolated enum ExtensionModelFields {
     /// the model list to read before the rest can be cleared (nil: nothing waits). Now: the launcher, and the model and
     /// effort fields following it that no longer apply when its list is known or no launcher is left. Once `pending`
     /// is read, `clearsAfterLauncherChange` names the rest, if the row still names that launcher (`text`).
+    /// The launcher the row already names (compared as `text` reads it) is no change: a picker or text field that sets
+    /// its value again (the selected launcher tapped again) clears nothing and reads nothing, as on the web, where an
+    /// unchanged value fires no change. Only different spacing of the same name is kept as typed.
     static func launcherEdit(_ launcher: String?, field name: String, row: [String: JSONValue], fields: [ExtensionField],
                              catalog: (ExtensionModelCatalogRef) -> LauncherModels?) -> (updates: [String: JSONValue?], pending: ExtensionModelCatalogRef?) {
-        var updates: [String: JSONValue?] = [name: launcher.flatMap { $0.isEmpty ? nil : JSONValue.string($0) }]
-        guard let model = fields.first(where: { $0.format == "model" && $0.launcherField == name }) else { return (updates, nil) }
+        let value = launcher.flatMap { $0.isEmpty ? nil : JSONValue.string($0) }
         let newLauncher = launcher?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if newLauncher == text(row, name) {
+            return (row[name] == value ? [:] : [name: value], nil)
+        }
+        var updates: [String: JSONValue?] = [name: value]
+        guard let model = fields.first(where: { $0.format == "model" && $0.launcherField == name }) else { return (updates, nil) }
         let ref = ExtensionModelCatalogRef(launcher: newLauncher, machine: sibling(model.machineField, in: row, fields: fields))
         let known = newLauncher.isEmpty ? nil : catalog(ref)
         guard newLauncher.isEmpty || known != nil else { return (updates, ref) }

@@ -739,6 +739,7 @@ private struct ExtensionConfigEditorContent: View {
         let edit = ExtensionModelFields.launcherEdit(picked, field: name, row: Self.scope(of: path, in: config), fields: scopeFields) {
             catalogs.entry($0)?.catalog
         }
+        guard !edit.updates.isEmpty else { return }
         commit(Self.setting(edit.updates, in: parent, of: config))
         guard let ref = edit.pending, let load = catalogLoader else { return }
         Task {

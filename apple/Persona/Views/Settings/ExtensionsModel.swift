@@ -641,7 +641,8 @@ enum ExtensionText {
         return String(localized: "Set · ends in \(hint)", comment: "A secret that is set, with its last four characters")
     }
 
-    /// An entry card's display title: its `name`, else its first nonempty declared text field, else a localized numbered label.
+    /// An entry or object-list row's display title, as the web's: its `prefix` or `name` (whichever is declared first
+    /// and set), else its first nonempty declared text field, else a localized numbered label.
     static func entryTitle(list: ExtensionField, entry: [String: JSONValue], index: Int) -> String {
         let fields = list.items?.fields ?? []
         for preferred in [true, false] {
@@ -1653,6 +1654,7 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         let edit = ExtensionModelFields.launcherEdit(launcher, field: name, row: scope(of: path), fields: scopeFields) {
             self.modelCatalogs.entry($0)?.catalog
         }
+        guard !edit.updates.isEmpty else { return nil }
         set(edit.updates, in: parent)
         guard let ref = edit.pending, let load = modelCatalogLoader else { return nil }
         let cascade = Task { [weak self] in

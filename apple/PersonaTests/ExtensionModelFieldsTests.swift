@@ -350,7 +350,7 @@ struct ExtensionModelFieldsTests {
         #expect(hub.sent("GET", "/api/v1/model-config/providers/launcher.codex/models").count == 1)
     }
 
-    // MARK: Review fixes (#27957)
+    // MARK: Launcher edits, typed numbers and row compaction
 
     private static func echoingHub(_ detailJSON: String) -> (FakeHub, () -> [JSONValue]) {
         let hub = FakeHub()
@@ -396,6 +396,50 @@ struct ExtensionModelFieldsTests {
         #expect(page.value(["routes", "0", "target"]) == .string("ops"))
         text.wrappedValue = ""
         #expect(page.value(["routes", "0", "target"]) == nil)
+    }
+
+    @Test func theLauncherTheRowAlreadyNamesIsNoChange() async throws {
+        // Rules: the same launcher, with or without its list, changes nothing and reads nothing; only other spacing of
+        // it is kept as typed, still clearing nothing.
+        let row: [String: JSONValue] = ["launcher": .string("codex"), "model": .string("gpt-4.1-legacy"), "effort": .string("max")]
+        for list in [Self.codex, nil] as [LauncherModels?] {
+            let same = ExtensionModelFields.launcherEdit("codex", field: "launcher", row: row, fields: Self.rowFields) { _ in list }
+            #expect(same.updates.isEmpty && same.pending == nil)
+        }
+        let spaced = ExtensionModelFields.launcherEdit(" codex", field: "launcher", row: row, fields: Self.rowFields) { _ in Self.codex }
+        #expect(spaced.updates == ["launcher": .string(" codex")] && spaced.pending == nil)
+        let none = ExtensionModelFields.launcherEdit(nil, field: "launcher", row: ["model": .string("opus")], fields: Self.rowFields) { _ in nil }
+        #expect(none.updates.isEmpty && none.pending == nil)
+
+        // The page, picked and typed, with codex's fixed list read and not: the saved model it doesn't list and the
+        // level stay, nothing waits, and the settings are unchanged.
+        for loaded in [false, true] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/plugins/example-model-routing/-/",
+                   json: Self.detail(configJSON: #"{"agent_launcher":"codex","agent_model":"gpt-4.1-legacy","agent_effort":"max"}"#))
+            hub.on("GET", "/api/v1/model-config/providers/launcher.codex/models", json: Self.codexJSON)
+            hub.on("GET", "/api/v1/model-config/providers/launcher.claude/models", json: Self.claudeJSON)
+            let page = ExtensionModel(id: "example-model-routing", deps: .init(api: { hub.client }, drafts: ExtensionDrafts()))
+            await page.load()
+            let form = try #require(page.detail?.form)
+            if loaded {
+                await page.loadModelCatalogs()
+                #expect(page.modelCatalogs.entry(ExtensionModelCatalogRef(launcher: "codex"))?.catalog?.isFixedModelPolicy == true)
+            }
+            let reads = hub.sent("GET", "/api/v1/model-config/providers/launcher.codex/models").count
+            #expect(page.editLauncher("codex", at: ["agent_launcher"], scopeFields: form) == nil)
+            let launcher = try #require(form.first { $0.name == "agent_launcher" })
+            page.textBinding(launcher, at: ["agent_launcher"], scopeFields: form).wrappedValue = "codex"
+            #expect(page.launcherCascade == nil)
+            #expect(page.draft["agent_launcher"] == .string("codex"))
+            #expect(page.draft["agent_model"] == .string("gpt-4.1-legacy") && page.draft["agent_effort"] == .string("max"))
+            #expect(!page.dirty)
+            #expect(hub.sent("GET", "/api/v1/model-config/providers/launcher.codex/models").count == reads)
+            // A default row's own launcher picked again leaves the row on its defaults.
+            let routes = try #require(form.first { $0.name == "routes" }?.items?.fields)
+            #expect(page.editLauncher("claude", at: ["routes", "0", "launcher"], scopeFields: routes) == nil)
+            #expect(page.draft["routes"] == nil && page.value(["routes", "0", "model"]) == .string("sonnet"))
+        }
     }
 
     @Test func typedNumbersFollowRemovedRows() async throws {
