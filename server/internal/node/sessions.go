@@ -295,6 +295,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				n.setSessionContext(&s, m)
 				s.ModelFallback = m.modelFallback
 				s.WokeByTask = m.wake
+				s.SetGoalTurn(m.goalTurn)
 				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 					s.Queued = m.queue // an idle agent has taken everything; stale entries are from outside the tail
 				}
@@ -451,12 +452,18 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				conversation := agyConversations[id]
 				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
+					// A turn that ended with nothing after its input: the error agy showed only on its screen
+					// (agyscreenerror.go), read once for that input.
+					n.agyReadScreenError(id, a.PaneID, conversation, s.Status, u.turn, u.completeRead, now)
+					var screenErrs int64
+					u.turn, screenErrs = n.agyTurnScreenError(conversation, u.turn)
 					// Rev changes whenever the transcript does (its size), as on every transcript-backed row: the apps
 					// pull a session's new items from the light revs event, which carries only rows whose Rev changed
 					// (proto.Session.Rev, revsChanged). A pane the companion lists before its transcript is on this
-					// computer keeps Rev 0 until the file appears, so the pane's Rev only ever moves up from there.
+					// computer keeps Rev 0 until the file appears, so the pane's Rev only ever moves up from there. An
+					// error read off the screen is new history too: it adds one.
 					if s.Rev == 0 && u.size > 0 {
-						s.Rev = u.size
+						s.Rev = u.size + screenErrs
 					}
 					transcriptAt := u.turn.lastTextAt
 					if transcriptAt.IsZero() {
@@ -695,9 +702,6 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		if s.Status == proto.StatusWorking && (s.Agent == "" || s.Agent == "claude" || s.Agent == "codex") {
 			s.ToolLoop = n.toolLoopOf(s.SessionID)
-		}
-		if s.Agent == "codex" && s.Goal != nil && s.PaneID != "" && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
-			n.guardCodexGoal(s.SessionID, s.PaneID, s.Goal, pass) // codex_goal_guard.go
 		}
 		// The row leaves with a title it can show (#16343): whatever source named it (a Codex thread name, a runtime's
 		// own title, a terminal's) may hold a whole opening prompt, which the list would otherwise carry everywhere.

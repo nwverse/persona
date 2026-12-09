@@ -67,7 +67,7 @@ type Node struct {
 	managerNetTunnel          atomic.Bool
 	managerRouteLeases        atomic.Bool
 	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
-	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries
+	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
 	worktreeCacheSweepRunning atomic.Bool
 	routeFences               routeFenceState
 	netTunnels                netTunnelState
@@ -243,6 +243,7 @@ type Node struct {
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
 	agyMetas        *lru[string, *agyMetaEntry]
+	agyScreenErrs   *lru[string, *agyScreenErrors] // conversation -> errors agy showed only on its screen (agyscreenerror.go)
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
@@ -348,7 +349,7 @@ type Node struct {
 	channelStarts   channelStartBook  // receipts for plugin-channel first turns
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
 	typing          typingLocks       // one send at a time per session (sendsafe_turns.go)
-	goalGuard       codexGoalGuards   // Codex goals paused while their Agent waits (codex_goal_guard.go)
+	goalSync        codexGoalSyncBook // one pause/resume attempt per task wait generation (codex_goal_sync.go)
 	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
 	recovery        typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
 	sendOrder       sendQueue         // sends waiting for a start, in the order they came (sendsafe_turns.go)
