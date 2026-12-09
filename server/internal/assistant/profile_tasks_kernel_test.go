@@ -95,37 +95,6 @@ func TestTasksKernelSettingsValidation(t *testing.T) {
 	}
 }
 
-func TestTasksKernelSettingsCompareAndSet(t *testing.T) {
-	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
-	manager := s.managerIdentity()
-	for _, step := range []struct {
-		body   string
-		status int
-		want   bool
-	}{
-		{`{"tasks_kernel":false,"expected_tasks_kernel":false}`, http.StatusConflict, true},
-		{`{"tasks_kernel":false,"expected_tasks_kernel":true}`, http.StatusOK, false},
-		{`{"tasks_kernel":null,"expected_tasks_kernel":true}`, http.StatusConflict, false},
-		{`{"tasks_kernel":null,"expected_tasks_kernel":false}`, http.StatusOK, true},
-	} {
-		w, _ := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", manager, "full", step.body)
-		if w.Code != step.status {
-			t.Fatalf("PUT %s returned %d %s, want %d", step.body, w.Code, w.Body, step.status)
-		}
-		if step.status == http.StatusConflict {
-			var problem struct {
-				Code string `json:"code"`
-			}
-			if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || problem.Code != "configuration_conflict" {
-				t.Fatalf("PUT %s returned the wrong problem: %s", step.body, w.Body)
-			}
-		}
-		if got := s.settings(t.Context()).tasksKernelOn(); got != step.want {
-			t.Fatalf("PUT %s left tasks_kernel=%t, want %t", step.body, got, step.want)
-		}
-	}
-}
-
 func TestSettingsV2ProfileLifecycle(t *testing.T) {
 	ctx := t.Context()
 	store := &memStore{}

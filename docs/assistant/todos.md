@@ -283,8 +283,7 @@ Link/release semantics:
 
 The Core Task reads serve people following individual tasks. They use the same
 Manager ledger as the existing to-do reads. The target Manager defaults `tasks_kernel` to on. An explicit
-`false` opts out and a `null` profile update restores the default. Both writes accept `expected_tasks_kernel` to compare
-against the current effective value and return `409 configuration_conflict` on a mismatch. The Hub advertises `tasks_contracts_v1` for each
+`false` opts out and a `null` profile update restores the default. The Hub advertises `tasks_contracts_v1` for each
 Manager with the Task Kernel on and the routes available. Its common feature
 requires support from every Manager participating in the merged read.
 The Manager handshake advertises route support separately from wire decoding support.

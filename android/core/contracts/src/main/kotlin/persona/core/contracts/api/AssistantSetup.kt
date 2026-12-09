@@ -346,7 +346,7 @@ data class AssistantConfigUpdate(
     @SerialName("expected_todos_v2") val expectedTodosV2: Boolean? = null,
     /** Clear restores the server default. Omit the field to leave the preference unchanged. */
     @SerialName("tasks_kernel") val tasksKernel: FieldUpdate<Boolean>? = null,
-    /** Compare against the effective value before changing or resetting the preference. */
+    /** Expected effective value for assistants that enforce the Tasks Kernel precondition. */
     @SerialName("expected_tasks_kernel") val expectedTasksKernel: Boolean? = null,
     /** Chat timeline highlights toggle (`timeline_highlights`, #18813); null leaves the setting unchanged. */
     @SerialName("timeline_highlights") val timelineHighlights: Boolean? = null,
