@@ -15,6 +15,8 @@ import { inOpenedFold, openFoldRange, useExpanded, useLiveOverride } from "./exp
 import { useReveal } from "./search-reveal";
 import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
+import { useStore } from "../../lib/store";
+import { assignAwaitingSteps, commandFromToolInput, type AwaitingStepCandidate } from "../../lib/approval-wait";
 import { Answer } from "./SegmentView";
 import { NoticeRow, Thumb } from "./Steps";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
@@ -393,6 +395,23 @@ type TaskRun = { kind: "tasks"; steps: ToolStep[] };
  *  now (an open group's budget, work-budget.ts); absent, all of them. */
 export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { nodes: WorkNode[]; p: WorkProps; live?: boolean; fade?: boolean; limit?: number; liveAnswerTarget?: RefObject<HTMLDivElement | null> }) {
   const { shown, limits } = withinBudget(nodes, limit);
+  const interactions = useStore((s) => s.interactions);
+  // Resolve command-only approval cards once against every tool step in this subtree, one-to-one, so two identical
+  // in-flight calls do not both read as waiting for the same card (review r2 blocking 1).
+  const awaitingKeys = useMemo(() => {
+    // Resolve against the full subtree (not the budget-limited visible slice) so a hidden step cannot change the assignment.
+    const steps = collectToolSteps(nodes);
+    const candidates: AwaitingStepCandidate[] = steps.map((s, order) => ({
+      key: s.id,
+      toolUseId: s.use.tool_use_id,
+      command: commandFromToolInput((s.use.tool_input ?? {}) as Record<string, unknown>),
+      hasResult: Boolean(s.result),
+      order,
+      useTs: s.use.ts,
+    }));
+    const sessionCards = interactions.filter((ix) => ix.session_id === p.sid && (!p.mid || ix.machine_id === p.mid));
+    return assignAwaitingSteps(sessionCards, candidates);
+  }, [interactions, nodes, p.sid, p.mid]);
   const runs: (WorkNode | ToolStep[] | TaskRun)[] = [];
   for (const n of shown) {
     const last = runs[runs.length - 1];
@@ -412,7 +431,7 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
         Array.isArray(run) ? (
           <div key={run[0].id} className="flex min-w-0 flex-col">
             {run.map((s) => (
-              <ActionRow key={s.id} step={s} running={live && !s.result} mid={p.mid} sid={p.sid} trace={p.trace} inlineDiff={Boolean(p.nested && p.currentRun && p.rowsLive)} />
+              <ActionRow key={s.id} step={s} running={live && !s.result} mid={p.mid} sid={p.sid} trace={p.trace} inlineDiff={Boolean(p.nested && p.currentRun && p.rowsLive)} awaitingApproval={awaitingKeys.has(s.id)} />
             ))}
           </div>
         ) : run.kind === "tasks" ? (
@@ -422,7 +441,7 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
         ) : run.kind === "group" ? (
           <WorkGroup key={run.id} g={run} p={p} limit={limits?.get(run)} liveAnswerTarget={run.live ? liveAnswerTarget : undefined} />
         ) : (
-          <StepView key={run.step.id} step={run.step} p={p} live={live} fade={fade} />
+          <StepView key={run.step.id} step={run.step} p={p} live={live} fade={fade} awaitingApproval={awaitingKeys.has(run.step.id)} />
         ),
       )}
     </>
@@ -438,15 +457,15 @@ const FreshAnswer = memo(function FreshAnswer({ item, mid, sid }: { item: Item; 
 
 /** A step on its own: in the open, or inside an open group. Memo: its props stay the same objects while the reply
  *  streams (SegmentView memoizes steps and p on the segment), so a delta skips every step of the turn. */
-export const StepView = memo(function StepView({ step, p, live, fade }: { step: Step; p: WorkProps; live?: boolean; fade?: boolean }) {
+export const StepView = memo(function StepView({ step, p, live, fade, awaitingApproval }: { step: Step; p: WorkProps; live?: boolean; fade?: boolean; awaitingApproval?: boolean }) {
   switch (step.kind) {
     case "tool":
-      if (p.trace) return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} trace />;
+      if (p.trace) return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} trace awaitingApproval={awaitingApproval} />;
       if (isChildSessionStep(step)) return <Suspense fallback={null}><ChildSessionCard mid={childMachineOf(step, p.mid)} sid={childSessionOf(step)} parentMid={p.mid} parentSid={p.sid} scope={p.scope} /></Suspense>;
       if (isAgentStep(step) || (p.collaborationRoles && isCollaborationStep(step))) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} collaborationRoles={p.collaborationRoles} /></Suspense>;
       if (isPlanStep(step)) return <Suspense fallback={null}><PlanCard id={step.id} todos={planTodos(step)} live={live} /></Suspense>;
       if (workflowCard(step, p)) return <WorkflowCallCard step={step} mid={p.mid} sid={p.sid} scope={p.scope} />;
-      return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} />;
+      return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} awaitingApproval={awaitingApproval} />;
     case "thinking":
       return <Suspense fallback={null}><ThinkingRow item={step.item} scope={p.scope} mid={p.mid} sid={p.sid} /></Suspense>;
     case "text":

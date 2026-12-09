@@ -161,7 +161,11 @@ function gitAction(args: string[]): Action {
     case "rebase": return effect("git_rebase", "local_change");
     case "checkout": case "switch": return effect("git_checkout", flags.includes("--force") || flags.includes("-f") || flags.includes("--") ? "irreversible" : "local_change");
     case "clean": return flags.some(f => f === "--force" || /^-[a-zA-Z]*f/.test(f)) ? effect("delete_files", "irreversible") : effect("git_read", "local_read");
-    case "status": case "diff": case "log": case "show": case "rev-parse": case "describe": case "ls-files": case "blame": case "shortlog":
+    // `git diff/log/show --output <file>` (or --output=<file>) writes the result to a file, so it is a local write,
+    // not a read-only inspection even though the subcommand normally only reads.
+    case "diff": case "log": case "show":
+      return gitWritesOutput(flags) ? effect("write_files", "local_change") : effect("git_read", "local_read");
+    case "status": case "rev-parse": case "describe": case "ls-files": case "blame": case "shortlog":
       return effect("git_read", "local_read");
     case "branch":
       return flags.length === 0 || flags.every(f => /^(?:-[arvl]|--all|--remotes|--list|--show-current|--contains|--no-contains|--merged|--no-merged|--sort=.*|--format=.*|-v+)$/.test(f))
@@ -191,6 +195,11 @@ function sortAction(args: string[]): Action {
     if (/^(?:-o|--output(?:=|$))/.test(a)) return effect("write_files", "local_change");
   }
   return localRead;
+}
+
+/** `git diff/log/show --output=<file>` or `--output <file>` redirects the output into a real file. */
+function gitWritesOutput(flags: string[]): boolean {
+  return flags.some((f, i) => /^--output=.+/.test(f) || (f === "--output" && i + 1 < flags.length && !flags[i + 1]!.startsWith("-")));
 }
 
 function shellAction([program, ...args]: string[]): Action {

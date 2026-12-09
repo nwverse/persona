@@ -226,7 +226,7 @@ describe("a waiting card cut off below the dock's box", () => {
     expect(archiveButton(t("chat-interactions.allow"))).toBeDefined();
   });
 
-  it("titles a read-only compound command the manager proved as an inspection and allows it in one click", async () => {
+  it("classifies the stderr-discarded compound inspection as read-only and allows it in one click", async () => {
     const apiOpSpy = vi.spyOn(ops, "apiOp").mockResolvedValue({});
     // The re-test's inspection with its errors discarded: the benign 2>/dev/null redirect is now read as
     // transparent, so the page classifies the read-only compound itself instead of falling back to unknown (#27785).

@@ -213,3 +213,20 @@ describe("approval title consistency (N14)", () => {
     expect(sentenceCaseActions(["Inspect files", "Push GitHub changes"])).toEqual(["Inspect files", "push GitHub changes"]);
   });
 });
+
+describe("git output file writes", () => {
+  it.each(["diff", "log", "show"])("classifies git %s --output as a local write in both forms", (sub) => {
+    const eq = approvalAction({ ...card, tool_input: { command: `git ${sub} --output=report.txt` } });
+    expect(eq.verbs).toEqual(["write_files"]);
+    expect(eq.impact).toBe("local_change");
+    const space = approvalAction({ ...card, tool_input: { command: `git ${sub} --output report.txt` } });
+    expect(space.verbs).toEqual(["write_files"]);
+    expect(space.impact).toBe("local_change");
+  });
+
+  it("keeps ordinary read-only git diff/log/show as reads", () => {
+    for (const command of ["git diff", "git log --oneline", "git show HEAD"]) {
+      expect(approvalAction({ ...card, tool_input: { command } }).verbs).toEqual(["git_read"]);
+    }
+  });
+});

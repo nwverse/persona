@@ -248,6 +248,8 @@ export interface ActionRowBadge {
 export interface ActionRowProps {
   step: ToolStep;
   running?: boolean;
+  /** Parent-resolved unique awaiting state for command-only cards; when omitted the row resolves it itself. */
+  awaitingApproval?: boolean;
   mid?: string;
   sid?: string;
   trace?: boolean;
@@ -452,6 +454,7 @@ function ActionRowView({
   renderImage,
   fullText,
   fullMore,
+  awaitingApproval: awaitingOverride,
 }: ActionRowViewProps) {
   const { use, result, images } = step;
   const readOnly = useReadOnlyFile();
@@ -479,8 +482,10 @@ function ActionRowView({
   const error = Boolean(result?.is_error);
   // A pending approval card for this call means it has not run yet: show waiting instead of the completed "Ran" check
   // (N13). A denial is an error result that names the refusing user, not an ordinary command failure.
-  const awaitingApproval = useStore((s) => s.interactions.some((ix) =>
+  const storeAwaiting = useStore((s) => s.interactions.some((ix) =>
     interactionAwaitsCall(ix, { machineId: mid, sessionId: sid, toolUseId: call, command: p.param?.text, hasResult: Boolean(result) })));
+  // A parent that resolved command-only cards one-to-one passes the authoritative state; otherwise resolve per row.
+  const awaitingApproval = awaitingOverride ?? storeAwaiting;
   const denied = !awaitingApproval && resultIsApprovalDenied(result);
   const stateVerb = awaitingApproval
     ? t("chat-actionrow.status_awaiting_approval")
@@ -511,7 +516,9 @@ function ActionRowView({
   };
   const ids = useMemo(() => [use.id, ...(result ? [result.id] : [])], [use.id, result]);
   const shownLiveLabel = awaitingApproval ? undefined : liveLabel;
-  const label = shownLiveLabel ?? stateVerb ?? [p.verb, p.param?.text].filter(Boolean).join(" ");
+  const normalLabel = [p.verb, p.param?.text].filter(Boolean).join(" ");
+  // The state verb replaces the visible action verb; the accessible name still carries the command itself.
+  const label = shownLiveLabel ?? (stateVerb ? [stateVerb, normalLabel].filter(Boolean).join(" ") : normalLabel);
   // on a compact layout the duration stays in the hover title, not in the crowded row
   const rowTitle = [shownLiveLabel ?? p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
   // A supervision trace is historical: show the original parameters/result, never today's file in the side panel.

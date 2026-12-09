@@ -37,6 +37,8 @@ describe("ActionRow approval states (N13)", () => {
     const html = renderToStaticMarkup(<ActionRow step={pendingRm} running={false} mid="m" sid="s" />);
     expect(html).toContain(t("chat-actionrow.status_awaiting_approval"));
     expect(html).toContain('data-action-row="Bash"');
+    // The accessible name keeps the command after the state word.
+    expect(html).toMatch(/aria-label="[^"]*等待批准[^"]*rm \/tmp\/scratch\.txt/);
     // The completed verb and check mark must not be presented as done.
     expect(html).not.toContain(`>${ranVerb()}<`);
   });
@@ -90,6 +92,15 @@ describe("ActionRow approval states (N13)", () => {
     Object.assign(getState(), { interactions: [commandOnlyCard] });
     const html = renderToStaticMarkup(<ActionRow step={pendingRm} running={false} mid="m" sid="s" />);
     expect(html).toContain(t("chat-actionrow.status_awaiting_approval"));
+  });
+
+  it("shows Denied (not Waiting) when the denial result arrives before the card resolves", () => {
+    // The card is still in the pending store (resolution event lost/late), but the result is a denial.
+    Object.assign(getState(), { interactions: [card] });
+    const step: ToolStep = { ...deniedStep, result: deniedOutcomeResult };
+    const html = renderToStaticMarkup(<ActionRow step={step} running={false} mid="m" sid="s" />);
+    expect(html).toContain(t("chat-actionrow.verb_denied"));
+    expect(html).not.toContain(t("chat-actionrow.status_awaiting_approval"));
   });
 
   it("does not mark a pending card from another session", () => {

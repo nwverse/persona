@@ -137,6 +137,10 @@ func TestFormatTaskReceiptStatusMatchesTasksRow(t *testing.T) {
 	}{
 		{"waiting external with reason en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal, Reason: "the deploy"}}, "Waiting · the deploy"},
 		{"waiting external with reason zh", i18n.ZhHans, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal, Reason: "等测试 hub 部署完成"}}, "等待中 · 等测试 hub 部署完成"},
+		{"waiting external with reason ja", i18n.Ja, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal, Reason: "デプロイ"}}, "待機中 · デプロイ"},
+		{"waiting blocked by one title en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "Organize the test data"}}}}, "Waiting · Blocked by Organize the test data"},
+		{"waiting blocked by more en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "Organize the test data"}, {Title: "Run checks"}}}}, "Waiting · Blocked by Organize the test data and 1 more"},
+		{"waiting blocked by zh", i18n.ZhHans, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "整理测试数据"}}}}, "等待中 · 被「整理测试数据」挡住"},
 		{"waiting external without reason en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal}}, "Waiting · Waiting externally"},
 		{"waiting bare en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting}, "Waiting"},
 		{"idle not started en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseIdle, Idle: &w.CoreTaskIdle{Reason: w.CoreTaskIdleReasonNotStarted}}, "Not started"},

@@ -32,9 +32,9 @@ describe("interactionAwaitsCall", () => {
     expect(interactionAwaitsCall(ix, ref)).toBe(false);
   });
 
-  it("still matches an exact id even when the row has a result", () => {
+  it("treats a result as finished even when the id matches (result wins over card liveness)", () => {
     const ref = { sessionId: "s1", toolUseId: "toolu_1", hasResult: true };
-    expect(interactionAwaitsCall(card(), ref)).toBe(true);
+    expect(interactionAwaitsCall(card(), ref)).toBe(false);
   });
 
   it("falls back to the command for older cards without a tool_use id", () => {

@@ -14,7 +14,11 @@ interface CallRef {
 }
 
 function cardCommand(ix: Interaction): string {
-  const input = ix.tool_input ?? {};
+  return commandFromToolInput(ix.tool_input ?? {});
+}
+
+/** Normalize a Bash/exec tool input's command or cmd (string or argv array). */
+export function commandFromToolInput(input: Record<string, unknown>): string {
   const value = input.command ?? input.cmd;
   if (Array.isArray(value)) return value.map((v) => String(v)).join(" ").trim();
   return typeof value === "string" ? value.trim() : "";
@@ -54,15 +58,17 @@ export function resultIsApprovalDenied(result: Item | undefined): boolean {
 
 /** True when a pending permission card is the one that raised this specific tool call.
  *
- *  IDs are compared only when both the card and the call carry one. When an id is missing on either side we fall back to
- *  the command, but only for an unfinished call: a completed row with the same command is a duplicate, not this card. */
+ *  A result item means the call has finished, so it is never still waiting (even if the card has not yet left the
+ *  pending store: the denial/error is reported from the result). IDs are compared only when both the card and the call
+ *  carry one. When an id is missing on either side we fall back to the command, but only for an unfinished call: a
+ *  completed row with the same command is a duplicate, not this card. */
 export function interactionAwaitsCall(ix: Interaction, ref: CallRef): boolean {
   if (ix.kind !== "permission" || ix.session_id !== ref.sessionId) return false;
   if (ref.machineId && ix.machine_id !== ref.machineId) return false;
+  if (ref.hasResult) return false;
   const ixId = ix.tool_use_id;
   const callId = ref.toolUseId;
   if (ixId && callId) return ixId === callId;
-  if (ref.hasResult) return false;
   const command = ref.command?.trim();
   return Boolean(command) && cardCommand(ix) === command;
 }
@@ -83,14 +89,16 @@ export interface CallCandidate {
  *  never labels an arbitrary completed row. Returns null when the match is ambiguous. */
 export function resolveAwaitingCall(ix: Interaction, calls: readonly CallCandidate[]): CallCandidate | null {
   if (ix.kind !== "permission") return null;
+  // A result means the call finished, so never resolve to a completed candidate regardless of id.
+  const live = calls.filter((c) => !c.hasResult);
   if (ix.tool_use_id) {
-    const byId = calls.filter((c) => c.toolUseId === ix.tool_use_id);
+    const byId = live.filter((c) => c.toolUseId === ix.tool_use_id);
     return byId.length === 1 ? byId[0]! : null;
   }
   const command = cardCommand(ix);
   if (!command) return null;
-  const matches = calls
-    .filter((c) => !c.hasResult && (c.command ?? "").trim() === command)
+  const matches = live
+    .filter((c) => (c.command ?? "").trim() === command)
     .map((c, order) => ({ c, order: c.order ?? order }))
     .sort((a, b) => {
       const ta = Date.parse(a.c.useTs ?? "") || 0;
@@ -105,4 +113,29 @@ export function resolveAwaitingCall(ix: Interaction, calls: readonly CallCandida
   const atOrBefore = matches.filter(({ c }) => (Date.parse(c.useTs ?? "") || 0) <= cardAt);
   const pool = atOrBefore.length ? atOrBefore : matches;
   return pool[pool.length - 1]!.c;
+}
+
+/** A tool call candidate carrying the stable key the UI row is keyed by. */
+export interface AwaitingStepCandidate extends CallCandidate {
+  /** Stable row/step identity (the tool_use id when present, else the step id). */
+  key: string;
+}
+
+/** Assign every pending permission card to at most one unfinished tool step, one-to-one. ID cards are assigned first
+ *  (exact and unique); command-only cards then take their deterministic unique candidate, skipping steps another card
+ *  already claimed and leaving ambiguous ties unmarked. Returns the set of step keys that should show waiting. */
+export function assignAwaitingSteps(interactions: readonly Interaction[], steps: readonly AwaitingStepCandidate[]): Set<string> {
+  const awaiting = new Set<string>();
+  const claimed = new Set<string>();
+  const cards = interactions.filter((ix) => ix.kind === "permission" && ix.session_id);
+  // ID-bearing cards anchor the exact matches first; command-only cards resolve the remaining candidates.
+  const ordered = [...cards].sort((a, b) => Number(Boolean(b.tool_use_id)) - Number(Boolean(a.tool_use_id)));
+  for (const ix of ordered) {
+    const available = steps.filter((s) => !claimed.has(s.key));
+    const chosen = resolveAwaitingCall(ix, available) as AwaitingStepCandidate | null;
+    if (!chosen?.key) continue;
+    claimed.add(chosen.key);
+    awaiting.add(chosen.key);
+  }
+  return awaiting;
 }
