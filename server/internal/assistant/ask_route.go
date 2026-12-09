@@ -1396,9 +1396,7 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 	}
 }
 
-// sendCardAttribution delivers an allow/approve/answer attribution as a steering message to the waiting Agent
-// session. Native successful permission responses have no free-text model field; this is the single session-
-// injection fallback for every runtime. The boolean means the node accepted the send, not that the model read it.
+// sendCardAttribution steers an allow/approve/answer attribution into the session; true means sent, not model-read.
 func (s *Service) sendCardAttribution(ctx context.Context, ix proto.Interaction, msg string) bool {
 	if strings.TrimSpace(msg) == "" {
 		return false
@@ -1412,30 +1410,29 @@ func (s *Service) sendCardAttribution(ctx context.Context, ix proto.Interaction,
 	return true
 }
 
-// answeredApproval allows (or denies) permission or plan card ix of task todo for its supervisor, conversation self,
-// and keeps that as the task's decision: the supervisor's call, made by self, never the user's. The agent gets it
-// marked as the assistant's answer (AnsweredBy), with reason. The returned boolean reports whether the non-owner
-// attribution was accepted by the Agent session; callers must not claim the model saw it.
+// answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) (bool, error) {
 	actor := s.cardAnswerActor(ctx, ix, self)
 	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: autonomy.SanitizeSupervisorApprovalReason(reason)}
+	kind := cardreceipt.KindPermission
 	if ix.Kind == proto.IxPlan {
+		kind = cardreceipt.KindPlan
 		r.Approve = &allow
 		if allow {
 			r.Mode = "default"
-			cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindPlan, actor, &r)
 		} else {
 			r.Feedback = reason
-			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPlan, actor, reason)
 		}
 	} else {
 		r.Allow = &allow
-		if allow {
-			cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindPermission, actor, &r)
-		} else {
+		if !allow {
 			r.Message = reason
-			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPermission, actor, reason)
 		}
+	}
+	if allow {
+		cardreceipt.StampAttribution(s.lang(ctx), kind, actor, &r)
+	} else {
+		r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), kind, actor, reason)
 	}
 	expected := &interactionExpectation{occurrence: &ix, supervisorDecision: true}
 	if err := s.resolveAnswerAt(context.Background(), ix.ID, r, false, nil, nil, expected); err != nil {

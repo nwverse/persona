@@ -386,10 +386,11 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 			sent := s.sendCardAttribution(ctx, ix, resolution.ReceiptMessage)
 			s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
 			s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "card": ix.ID, "kind": ix.Kind})
+			delivery := "the attribution could not be sent to the Agent session"
 			if sent {
-				return "Answered as your supervising decision, not as the user's own; the attribution was sent to the Agent runtime, with no model-read acknowledgement.", nil
+				delivery = "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
 			}
-			return "Answered as your supervising decision, not as the user's own; the attribution could not be sent to the Agent session.", nil
+			return fmt.Sprintf("Answered as your supervising decision, not as the user's own; %s.", delivery), nil
 		}
 		// The owner is in this turn (#18627, #17771). The main conversation does not answer it for them.
 		if s.inputCardSource(ix, false) == cardOwnerTurnQuestion {
@@ -501,16 +502,15 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
 	}
 	var b strings.Builder
-	switch {
-	case res.AttributionSent && routed:
-		b.WriteString("Answered as your supervising decision, not as the user's own answer; the attribution was sent to the Agent runtime, with no model-read acknowledgement:\n")
-	case res.AttributionSent:
-		b.WriteString("Answered by an assistant conversation, not as the user's own answer; the attribution was sent to the Agent runtime, with no model-read acknowledgement:\n")
-	case routed:
-		b.WriteString("Answered as your supervising decision, not as the user's own answer; the attribution could not be sent to the Agent session:\n")
-	default:
-		b.WriteString("Answered by an assistant conversation, not as the user's own answer; the attribution could not be sent to the Agent session:\n")
+	who := "an assistant conversation"
+	if routed {
+		who = "your supervising conversation"
 	}
+	delivery := "the attribution could not be sent to the Agent session"
+	if res.AttributionSent {
+		delivery = "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
+	}
+	fmt.Fprintf(&b, "Answered by %s, not as the user's own answer; %s:\n", who, delivery)
 	for _, q := range ix.Questions {
 		fmt.Fprintf(&b, "- %s → %s\n", q.Question, answers[q.Question])
 	}

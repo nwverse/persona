@@ -463,9 +463,7 @@ func (s *Service) makeOverlapMatch(ctx context.Context, taskIndex int, certainty
 	}
 }
 
-// deterministicTaskOverlap runs strictly O(N) in-memory deterministic overlap detection (no LLM, no node RPC, no SQL
-// per task) for one planned task. It separates confirmed overlaps (safe for automatic reconciliation) from suspected
-// overlaps (requiring owner review).
+// deterministicTaskOverlap is the O(N) in-memory matcher: confirmed overlaps may auto-reconcile, suspected ones need review.
 func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePlanID string, taskIndex int, task PlanTask, candidates []Todo) *planOverlapMatch {
 	if task.Skipped || strings.TrimSpace(task.Continues) != "" {
 		return nil

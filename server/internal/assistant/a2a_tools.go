@@ -241,8 +241,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 			if link, ok := s.lookupSubagentLink(ctx, a.a2aRef.Machine, a.a2aRef.Session); ok && link.A2ATaskID != "" {
 				if lt, getErr := s.a2aGet(ctx, st, cfg, c, link.A2ATaskID); getErr == nil && lt.Owner == c.Owner &&
 					lt.Launch != nil && lt.target() == a.a2aRef {
-					to := lt.target()
-					return nil, errors.New(a2acontinuation.Unavailable(to.Machine, to.Session))
+					return nil, errors.New(a2acontinuation.Unavailable(a.a2aRef.Machine, a.a2aRef.Session))
 				}
 			}
 		}

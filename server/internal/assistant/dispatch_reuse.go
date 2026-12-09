@@ -68,8 +68,7 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 	}
 	s.todos.mu.RUnlock()
 
-	// Repeating the exact title of current work is deterministic evidence.
-	// A separation declaration alone does not establish overlapping scope.
+	// Exact active/reusable title matches are deterministic evidence; a declaration alone creates no match.
 	remaining := eligible[:0]
 	distinct := distinctReasonMap(task)
 	var firstOverlap error
@@ -102,8 +101,7 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		}
 		return firstOverlap
 	}
-	// An accepted separation clears only that task, never other request, Inbox
-	// or semantic matches. Exclude it so it cannot mask another candidate.
+	// A declaration clears only its own candidate, never request, Inbox or semantic matches.
 	eligible = remaining
 
 	var exact, bound []Todo
@@ -218,8 +216,7 @@ func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string
 	}
 }
 
-// An available original conversation requires a concrete reason for separation.
-// A full context that the runtime can compact remains reusable.
+// A reusable original conversation keeps the agent's context; a full compactable context remains reusable.
 func (s *Service) reusableDispatchAgent(ctx context.Context, t Todo) bool {
 	for _, a := range t.Agents {
 		if a.DismissedAt != nil || a.SessionID == "" || !a.active() && (t.DoneAt == nil || time.Since(*t.DoneAt) > dispatchRecentClose) {

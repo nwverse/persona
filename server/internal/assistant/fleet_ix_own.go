@@ -17,10 +17,7 @@ import (
 
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
 
-// answerQuestion resolves the pending question id of machine's session with answers, as the assistant answered it
-// (and why, "" when it did not say); false when it is no longer pending. self is the trusted manager conversation
-// on whose behalf the answer was made ("" for an automatic delegate). The second result reports whether the
-// non-owner attribution was accepted by the Agent session.
+// answerQuestion answers as an assistant; self is the trusted answering conversation ("" for a delegate).
 func (s *Service) answerQuestion(machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
 	if strings.HasPrefix(id, "orcaitem_") {
 		return false, false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
