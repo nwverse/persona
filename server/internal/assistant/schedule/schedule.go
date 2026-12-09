@@ -1283,6 +1283,11 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	if c.ownerExplicitlyRequestedRecurring(ctx, consentReq) {
 		return commitNew(ctx, false)
 	}
+	if c.fleetAutonomyRecurringEligible(ctx, consentReq) {
+		return c.applyFleetAutonomyRecurring(ctx, consentReq, func(applyCtx context.Context) (string, error) {
+			return commitNew(applyCtx, false)
+		})
+	}
 	if c.internalScheduleMaySkipCard(ctx, consentReq) {
 		c.internalScheduleAudit(consentReq)
 		return commitNew(ctx, false)
@@ -1567,6 +1572,12 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title, 
 	}
 	if c.ownerExplicitlyRequestedRecurring(ctx, consentReq) {
 		reply, err := commitOwn(ctx, false)
+		return reply, true, err
+	}
+	if c.fleetAutonomyRecurringEligible(ctx, consentReq) {
+		reply, err := c.applyFleetAutonomyRecurring(ctx, consentReq, func(applyCtx context.Context) (string, error) {
+			return commitOwn(applyCtx, true)
+		})
 		return reply, true, err
 	}
 	if c.internalScheduleMaySkipCard(ctx, consentReq) {
@@ -2297,6 +2308,11 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			}
 		}
 		return commitRoutine(ctx, false)
+	}
+	if s.fleetAutonomyRecurringEligible(ctx, consentReq) {
+		return s.applyFleetAutonomyRecurring(ctx, consentReq, func(applyCtx context.Context) (string, error) {
+			return commitRoutine(applyCtx, true)
+		})
 	}
 	if s.internalScheduleMaySkipCard(ctx, consentReq) {
 		s.internalScheduleAudit(consentReq)
@@ -3626,6 +3642,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			c.EndRound(m.ID, run.SessionID, t.ID)
 			return // manager is shutting down: keep the watching record in delayed_waits for the next manager
 		}
+		c.logWatchSettlement(run, t.StateRunKey, watchSettlement{exitReason: "watch_timeout", promptStatus: promptStatusNotRead})
 		outcomeCtx, outcomeCancel := context.WithTimeout(db.Background(context.Background()), 30*time.Second)
 		err := c.recordScheduledWatchUnknown(outcomeCtx, t, run, &m)
 		outcomeCancel()
@@ -3661,7 +3678,11 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			c.host.BriefReached(run.SessionID) // the briefing is in its conversation, whether or not a push follows
 		}
 		if t.StateRunKey != "" && hasSession {
-			failedSession = c.finishTaskStateRun(ctx, t, run, m.ID, failedSession) // may wait for background work or a merged continuation
+			var settlement watchSettlement
+			failedSession, settlement = c.finishTaskStateRun(ctx, t, run, m.ID, failedSession) // may wait for background work or a merged continuation
+			c.logWatchSettlement(run, t.StateRunKey, settlement)
+		} else {
+			c.logWatchSettlement(run, t.StateRunKey, watchSettlement{exitReason: "turn_ended", promptStatus: promptStatusNotRead})
 		}
 		c.FinishScheduledTodo(ctx, t, run)
 		if hasSession {
@@ -3682,6 +3703,16 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		return
 	}
 	// Its turn failed: end the live round before any retry delay, so a later turn is not taken for this round.
+	failureExit := "turn_error"
+	if hasSession {
+		switch failedSession.Status {
+		case proto.StatusInterrupted:
+			failureExit = "user_stopped"
+		case proto.StatusOffline:
+			failureExit = "session_offline"
+		}
+	}
+	c.logWatchSettlement(run, t.StateRunKey, watchSettlement{exitReason: failureExit, promptStatus: promptStatusNotRead})
 	c.EndRound(m.ID, run.SessionID, t.ID)
 	full := text
 	text = textfmt.Clip(textfmt.OneLine(text), 300)

@@ -111,7 +111,8 @@ func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machine
 			continue
 		}
 		pt := p.Tasks[idx]
-		if !pt.hasDedicatedTaskWorkspace() || strings.TrimSpace(pt.Cwd) == "" {
+		wsDir, dedicated := pt.dedicatedWorkspaceDir()
+		if !dedicated {
 			continue
 		}
 		if s.effectiveBoardMachine(pt.Machine) != effMachine {
@@ -126,7 +127,7 @@ func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machine
 				return Todo{}, false
 			}
 		}
-		if dirKey(pt.Cwd) != wantCwd {
+		if dirKey(wsDir) != wantCwd {
 			continue
 		}
 		active := t.DoneAt == nil || t.failedStart()
@@ -953,11 +954,7 @@ const (
 	wakeResumed = "resumed"
 )
 
-// taskCardBody is a task card's body: none for a task that started its Agent.
-type taskCardBody struct {
-	Wake   string `json:"wake,omitempty"`
-	Reason string `json:"reason,omitempty"`
-}
+type taskCardBody = assistantwire.TaskCardBody
 
 // dropContinuation closes an aborted takeover and removes only its own brief link and scope event. Every current or
 // snapshot member follows the latest restored brief; a revision recheck prevents a stale brief read from overwriting a

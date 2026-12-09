@@ -1682,13 +1682,14 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "format":"markdown",       // optional script-ask opt-in: iOS and web draw summary / question text with the reply Markdown renderer; absent keeps literal text
  "created_at":"…","expires_at":"…","tool_name":"AskUserQuestion","tool_use_id":"…",
  "questions":[{"question":"…","body":"…","body_format":"markdown","header":"…","multi_select":false,
-               "options":[{"label":"…","description":"…"}]}],   // question
+               "options":[{"label":"…","description":"…","preview":"…"}]}],   // question
  "plan":"markdown",                                              // plan
  "review_report":"prioritized findings with file/line evidence", // question with tool_name "persona_session_review" (#1808), omitted otherwise
  "review_count":2,                                              // that review's finding count, parsed from its marker; omitted when unknown
  "reviewer_session_id":"uuid",                                 // that review's hidden reviewer, for correlation, not a list entry
  "plan_then":"acceptEdits",                                     // plan: the supported mode recorded at start, authoritative on every approving surface; absent, plan or unknown keeps legacy choices (#3784)
  "tool_input":{...}, "summary":"rm -rf build",                   // permission
+ "read_only_command":true,     // manager → clients: the shell command only reads; see "Read-only commands" below
  "editable_text":"the current outgoing text",                    // permission, only on an eligible outbound send/reply card (assistant outbound approval, Claude Code, local assistant_environment runtime, or node MCP command-gate Lark send/reply); absent everywhere else
  "sender_options":[{"key":"larkcli:bot","label":"Bot","connector":"larkcli","identity":"bot","chat_scope":"group"}], // manager → clients: prepared sender choices for an outbound approval card; nodes and runtimes cannot declare it
  "default_sender":"larkcli:bot",                                 // manager → clients: initial default sender key matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option)
@@ -1738,6 +1739,16 @@ format travel with the saved interaction. Channels and expired to-do notes can s
 The manager accepts these fields through its own `ask_user` admission path and strips both fields from
 runtime, node, and hub or extension bridge cards.
 
+### Option previews
+
+An option may carry `preview`: what that option would look like, drawn by the asker (Claude Code's `AskUserQuestion`
+`preview`, which T3 Code passes on too) as a mockup, a snippet or a config. A node copies it from the runtime's
+question as given; the field is absent when the asker gave none, and older clients ignore it. Clients show it under
+its option as monospace plain text, keeping its lines and indentation, folded like a body when long; pressing the
+preview never answers the card. A question whose options carry a non-blank preview, like one with a body, offers no
+one-tap answer from a notification (`OneTapQuestion`) and is not asked by voice (`voiceAnswerable` in the voice module):
+the previews are read before choosing.
+
 ### Reviewing a session's work (#1808)
 
 A `question` interaction with `tool_name: "persona_session_review"` is a completed independent review, not an Agent asking
@@ -1761,6 +1772,25 @@ The node derives these fields from the actual command and discards values suppli
 is for display and carries no approval authority. Web renders the risk and clues in its interface language and
 discloses the unchanged `tool_input` on request. Older clients can ignore the optional field and still receive
 `summary` and the original review material.
+
+### Read-only commands
+
+A permission card for a shell tool (`Bash`, `exec_command`, `shell`) from Claude Code or Codex carries
+`read_only_command: true` when the manager proves the command only reads (`server/internal/shellread`). It parses the
+command with a full shell grammar, and every simple command in its pipelines and lists (`|`, `;`, `&&`, `||`, newlines)
+must be a known inspection command (`ls`, `cat`, `find`, `sort`, `head`, `du`, `grep`, `echo` and the like) with
+read-only arguments. `find` without `-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint*` or `-fls` qualifies,
+and so does `sort` without `-o` or `--output`. Input redirection, descriptor duplication such as `2>&1`, and output to
+`/dev/null` are allowed. Globs and `~` are allowed when the expansion cannot become an option (`~/dir/*`, not `*.txt`).
+Command or process substitution, parameter expansion, subshells and groups, `eval`, `source`, `exec`, `sh -c`,
+background `&`, here-documents, and output to any other file all fail. So do assignments other than locale and time
+zone, a program named by path, and an input that replaces the environment or the shell. A gated command, an outward
+write, a form or a secret, an editable send and an owner proposal are never marked.
+
+Only the manager sets the field, when a node's or Codex's card arrives. It discards any value a node, runtime or
+extension sends. Web titles a marked card as an inspection and allows it with one Allow, no second confirmation.
+A command that is not proven keeps the card's ordinary path, and a destructive one still asks for the second
+confirmation that names the danger. Older clients ignore the field, and older managers omit it.
 
 ### Editable Lark approval text
 
@@ -8245,7 +8275,7 @@ true, and are absent on every message written before they existed (an absent key
 
 | `source` field | Meaning |
 | --- | --- |
-| `owner_subscribed` | The source is one the owner asked to hear from: an owner routine, follow-up or watch, as opposed to a dashboard refresh, a supervised to-do progress patrol, a device workout report or an internal background task. On `patrol` and `followup` sources only |
+| `owner_subscribed` | On `patrol` and `followup`, the owner asked to hear from the routine, follow-up or watch. On `notice`, the relay carries the owner's direct card answer. The answer and the Assistant's reply stay visible in chat |
 | `owner_quoted` | The relay carries the owner's own words, which the hub verified against a message in the sending conversation (`conversation_send` / `conversation_new` `quote`). On `conversation` sources only; any other source quoted nobody |
 
 The manager persists explicit provenance in the native transcript with a leading context block, rendered by `shared/message_source.md`:
@@ -8258,7 +8288,7 @@ The manager persists explicit provenance in the native transcript with a leading
 
 The original content follows the block. JSON is HTML-escaped when written so a title cannot close the block. This is metadata, not a selectable Context card: clients exclude `kind="message-source"` from Context groups. The block survives history reads, full-item reads, paging, subscription backlog and process restarts without depending on the 24-hour echo cache or a database migration. Queued relays retain their sender id/title in the existing persisted relay JSON; dispatch reconstructs the same source after restart. Scheduled runs receive a source whether they address an existing chat, reuse their own chat, or start a new one. A reference-only scheduled prompt also carries `schedule_run_id` in this metadata so the scheduler can identify the exact ended turn before retrying an empty response.
 
-For compatibility, prefer explicit `source`, then persisted source context, then existing `injected`: `followup.daily|interval` maps to `patrol`, other followup states to `followup`, and `system.supervise` to `supervision`. `from` still names a native peer and is not converted into a conversation id. With no metadata, only the complete canonical relay context (`assistant/relay.md`, matching sender and reply ids, recognized relay tool and numeric hop limits) supplies a conversation id/title; an emoji, title, or ordinary user sentence never does. Existing generated task templates remain the narrow fallback for old transcripts. A message with `client_msg_id` is never text-inferred. New user starts and app sends protect pasted source blocks or complete templates with an outer `message-source` block containing `{"author":"user"}`; this internal sentinel produces no source and prevents nested metadata or legacy recognition, even before the echo id arrives. Explicit source fields supplied by app input are removed.
+For compatibility, prefer explicit `source`, then persisted source context, then existing `injected`: `followup.daily|interval` maps to `patrol`, other followup states to `followup`, and `system.supervise` to `supervision`. `from` still names a native peer and is not converted into a conversation id. With no metadata, only the complete canonical relay context (`assistant/relay.md`, matching sender and reply ids, recognized relay tool and numeric hop limits) supplies a conversation id/title; an emoji, title, or ordinary user sentence never does. Existing generated task templates remain the narrow fallback for old transcripts. Ordinary app `client_msg_id` values block inference from text. A logical card-answer relay can recover its marked notice source from the persisted envelope when the envelope's `relay_id` matches the manager-reserved delivery ID. New user starts and app sends protect pasted source blocks or complete templates with an outer `message-source` block containing `{"author":"user"}`; this internal sentinel produces no source and prevents nested metadata or legacy recognition, even before the echo id arrives. Explicit source fields supplied by app input are removed.
 
 ### Forwarded messages (#3807)
 

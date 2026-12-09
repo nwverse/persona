@@ -52,7 +52,7 @@
 
 - A terminal PR can leave the poll set at the same commit that records its new state (#18464). Save its previous state and wait evidence with that commit so a restart can still enqueue the wake. Treat the relay queue as proof of transport admission. A matching recipient transcript acknowledges the delivery.
 - A recovery reservation survives only when its delivery identity is stored before the node call (#18464). Reuse that identity after a crash and check the recipient's receipt before spending an attempt. In both owner and planned handoffs, commit the context snapshot while the predecessor still runs. Inject a PostgreSQL write failure at that boundary and verify that the stop never goes out.
-- A compact handoff reads the transcript's paged output, where the result text can contain only the head of a command's output (#26447). Preserve the structured exit code and prefer the typed output tail when it is present. Native history import is a write. Fall back to the inline summary only when the runtime explicitly reports that the import method is unsupported.
+- A handoff reads the transcript's paged output, where the result text can contain only the head of a command's output (#26447). Preserve the structured exit code and prefer the typed output tail when it is present. Native history import is a write. Fall back to the inline summary only when the runtime explicitly reports that the import method is unsupported.
 
 - A channel topic may have two routing keys during a Labs rollback (#17664). Reserve both keys at admission, use the active
   binding under the other key on a lookup miss, and refresh both known bindings after delivery. A `/new` can supply only one
@@ -166,7 +166,7 @@
   an accessor that may initialize storage. Let direction synchronization refresh project names asynchronously.
   Keep a regression proving that building a snapshot leaves an unopened knowledge base unopened.
 
-- Compact handoff windows are already in tokens (#26447). Use the smallest positive destination limit under the handoff cap, then reserve room for the next prompt and context. Exercise the preset endpoints both with the Labs switch absent and with it explicitly enabled, since a default-off fixture represents an existing installation.
+- Handoff windows are already in tokens (#26447). Use the smallest positive destination limit under the handoff cap, then reserve room for the next prompt and context. Exercise the preset endpoints both with the Labs switch absent and with it explicitly enabled, since a default-off fixture represents an existing installation.
 
 - An owner-visible wait must be durable before its turn is marked judged (#5732). If writing `needs_user` fails but the final `Judged` receipt survives, startup recovery skips the turn and neither the visible state nor its one-time push can be reconstructed. Persist `OwnerWait` first and leave the turn unjudged on failure; replaying the same work then creates the wait idempotently and delivers exactly one push. Test this with an isolated real database and an injected one-write failure rather than a store-less unit test.
 - Owner-action phrase matching is occurrence-local, not a property of the whole reply (#5732). Chinese “是否” makes the adjacent marker narrative, and “如果 / 假如 / 倘若 / 若” opens a conditional clause; neither may hide a genuine instruction in a later clause. Evaluate quotation, negation and conditional scope at each marker occurrence, preserve full-width sentence boundaries, and keep controls where a real instruction follows earlier narrative or conditional text.
@@ -1679,13 +1679,35 @@ normally means the task has work again. The same long-lived session can instead 
 final reply is then classified by `taskDoneWithoutModel` as the deterministic `checkReasonSideTurn` not_done
 (the localized "last reply did not report this task"), and `superviseJudged` raised the idle stop all the way
 to the owner's Needs you even though the park's deadline and events were still pending. The fix is at the
-completion-check exit (`restoreParkAfterSideTurn` in `park_restore.go`), keyed only on that mechanical reason key
-(never on a model verdict or on judging relevance): when the ledger's last review is the park this stretch ended
-(`ParkEndedAt` at/after the judged `work`), its deadline is future and no observer trace landed, clear
-`ParkEndedAt`, set `State=parked`, stamp `RestoredAt`, and drop the side-turn `Check`. The same review keeps its
-`At/Until/Reason/Evidence`, so `parked_due` keeps the original key and fires at the original deadline. Do not
-re-append a review: that changes the park identity and the due key. Expired parks, parks an event already woke
-(Reply/ExternalPR/ExternalIssue/DeployObservation/WatchObservation/AgentWait/Handoff/WakeOn traces), tasks that
-were never parked, and model-judged not_done keep the old escalation. Verify with the full
+completion-check exit (`restoreParkAfterSideTurn` in `parked.go`, called from `applyTaskDone`), keyed only on
+that mechanical reason key (never on a model verdict or on judging relevance): when the ledger's last review is
+the park this stretch ended (`ParkEndedAt` at/after the judged `work`), its deadline is future and no observer
+trace landed, clear `ParkEndedAt`, set `State=parked`, and drop the side-turn `Check`. The same review keeps
+its `At/Until/Reason/Evidence`, so `parked_due` keeps the original key and fires at the original deadline. Do
+not re-append a review: that changes the park identity and the due key. Expired parks, parks an event already
+woke (Reply/ExternalPR/ExternalIssue/DeployObservation/WatchObservation/AgentWait/Handoff/WakeOn traces), tasks
+that were never parked, and model-judged not_done keep the old escalation. Verify with the full
 20:16 park -> 21:10 unrelated turn -> 21:12 check -> 22:40 parked_due timeline, plus expired and never-parked
 controls; a mutation run with the `applyTaskDone` hook removed must fail the timeline test.
+
+## A rule in the canonical projection misses rows with no stored state (2026-12-10, #27864)
+
+#27083 taught `canonicalStepRollup` to lift a To-do parent to Just finished when a subtask's finished work is unseen.
+On a live hub the parents that needed it most stayed gray: a project that only holds subtasks never has an Agent
+linked, so it never gets a stored state, `readTodoDisplays` skips it, and the projection reads it through
+`legacyPlace` → `withSteps`, which had no such rule. Every projection rule that reads a parent has two homes: the
+canonical path and the legacy one that rows with no stored state still take. Add a rule to both, or say why one
+does not need it, and test a parent with `Canonical == nil` over canonical steps. Check which path a live row takes
+from its stored columns (`lifecycle`, `execution_state` on `todos`) before reasoning about the canonical code.
+
+## A guard and the value it guards must be the same list (2026-12-09, #27079)
+
+`decisionAnswerEcho` checked `len(t.Agents) == 0` against a task's stored agent links, then handed `s.taskAgents(ctx, t)`
+to `pickTaskAgent`. The resolved list is not the stored one: `taskAgentsIn` leaves out links with `released_at` or
+`dismissed_at` set, and links on a machine that cannot be listed, while `t.Agents` still keeps them. A task whose only
+agent had been released therefore passed the guard and indexed past the end of an empty slice — in
+`scheduleDecisionAnswer`'s goroutine, which has no `recover`, so the panic ended the manager process and the hub
+restarted it into the same crash. Resolve once and judge the guard and the choice on that one list (`sendTaskInput` did);
+with no agent to ask, the echo is unknown and the receipt stays pending, never a claim of a delivery nobody can prove.
+`pickTaskAgent` now returns the zero `proto.Session` for an empty list too: a caller that resolves none must get an
+answer it can refuse, not a dead process.

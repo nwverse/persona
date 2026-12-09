@@ -277,10 +277,10 @@
     @apply flex min-w-0 flex-col items-start gap-1.5 rounded-card bg-inset p-3 text-ink-2;
   }
   .chat-source-label {
-    @apply max-w-full truncate font-medium text-accent-ink;
+    @apply max-w-full truncate font-medium text-ink-2;
     font-size: var(--chat-secondary);
   }
-  /* #23779: the @conversation title is also the button that opens the relay's source conversation; keep the label's
+  /* #23779: the conversation title is also the button that opens the relay's source conversation; keep the label's
      look and add the usual hover/focus affordance without a button chrome. */
   .chat-source-label-button {
     @apply cursor-pointer rounded-control border-0 bg-transparent p-0 text-left;
@@ -1017,6 +1017,34 @@ select:not([multiple], [size], .appearance-none) {
   background-repeat: no-repeat;
   background-position: right 10px center;
   background-size: 12px 12px;
+}
+
+/* Provider names and their distinguishing suffixes can wrap in the browser's native picker. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select.model-provider-select:not([multiple], [size], .appearance-none),
+  .model-provider-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .model-provider-select { align-items: center; }
+  .model-provider-select::picker-icon { display: none; }
+
+  .model-provider-select::picker(select) {
+    @apply rounded-control border-0 bg-surface p-1 text-ink shadow-overlay;
+    max-inline-size: anchor-size(width);
+  }
+
+  .model-provider-select option {
+    @apply min-h-9 gap-2 rounded-chip px-2 py-1.5;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .model-provider-select option:is(:hover, :focus-visible) { background: var(--hover); }
+}
+
+@media (pointer: coarse) {
+  .model-provider-select, .model-provider-select option { min-block-size: --spacing(11); }
 }
 
 /* ══ #3559 status marks and the segmented thumb (follows Moshi; own block, kept apart from the reduced-motion work of #3475) ══ */

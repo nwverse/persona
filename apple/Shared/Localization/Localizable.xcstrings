@@ -8099,6 +8099,42 @@
       },
       "extractionState": "manual"
     },
+    "%lld more to-dos [To-dos Calendar]": {
+      "comment": "The to-dos calendar's pill: how many more to-dos an hour, a day's All Day row or a day of the month has than it shows; a tap shows them.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more to-do"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more to-dos"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "他 %lld 件のToDo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %lld 条待办"
+          }
+        }
+      }
+    },
     "%lld Picked": {
       "localizations": {
         "en": {
@@ -53380,6 +53416,28 @@
       },
       "extractionState": "manual"
     },
+    "Choose an Agent and a source for the role and each fallback.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an Agent and a source for the role and each fallback."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ロールと各予備設定の Agent とモデルの接続先を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请为角色及每个备选方案选择 Agent 和模型来源。"
+          }
+        }
+      }
+    },
     "Choose an Agent": {
       "localizations": {
         "en": {
@@ -63018,6 +63076,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "个人名片"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Conversation Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话操作"
           }
         }
       },
@@ -77726,6 +77807,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Default [Collaboration Roles]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认"
+          }
+        }
+      }
     },
     "Default [Model Configuration View a44f9f]": {
       "localizations": {
@@ -134433,6 +134536,30 @@
         }
       }
     },
+    "Overdue %@ [To-dos Calendar]": {
+      "comment": "The end of an overdue to-do's line on the calendar's day: when it was due, in red.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overdue %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "期限切れ %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已逾期 %1$@"
+          }
+        }
+      }
+    },
     "Page HTML [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -134774,6 +134901,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "按标题搜索任务"
+          }
+        }
+      }
+    },
+    "Show %@ [To-dos Calendar]": {
+      "comment": "VoiceOver: a band of empty hours on the calendar's day, folded; opens them. The argument is the hours, as 0:00–9:00.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ を表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展开 %1$@"
           }
         }
       }
@@ -166158,6 +166309,29 @@
         }
       }
     },
+    "Opens the profile. Touch and hold for conversation actions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the profile. Touch and hold for conversation actions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロフィールを開きます。長押しすると会話の操作を表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开个人主页。长按可显示会话操作。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Opens the sidebar": {
       "localizations": {
         "en": {
@@ -175999,6 +176173,53 @@
           "stringUnit": {
             "state": "translated",
             "value": "照片"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "attachment.tab.context": {
+      "comment": "Tab for adding a file mention, chat mention, note, to-do or Inbox item to the draft",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテキスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用上下文"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Photos & Files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos & Files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写真とファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照片与文件"
           }
         }
       },
@@ -210135,6 +210356,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "已设成检查和评审通过后自动合并"
+          }
+        }
+      }
+    },
+    "Set as default dispatch role": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set as default dispatch role"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既定の割り当てロールに設定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为默认派发角色"
           }
         }
       }
@@ -260862,6 +261105,29 @@
         }
       }
     },
+    "Touch and hold for conversation actions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touch and hold for conversation actions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しすると会話の操作を表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按可显示会话操作。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Try Again": {
       "localizations": {
         "en": {
@@ -297949,6 +298215,30 @@
       },
       "extractionState": "manual"
     },
+    "“%@” %@ [Queue Strip]": {
+      "comment": "A quote a queued message leads with, for VoiceOver and the folded queue: what it quotes, then the note on it (#27291).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」%2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” %2$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "“%@” (%lld)": {
       "localizations": {
         "zh-Hans": {
@@ -305549,46 +305839,46 @@
         }
       }
     },
-    "Collaboration roles [Settings Labs]": {
+    "Collaboration roles and handoffs [Settings Labs]": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Collaboration roles"
+            "value": "Collaboration roles and handoffs"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "協働ロール"
+            "value": "協力ロールと引き継ぎ"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "协作角色"
+            "value": "协作角色与任务交接"
           }
         }
       }
     },
-    "Off by default. Set up roles for different kinds of work and mention them in chat. [Settings Labs]": {
+    "Pass on task context when switching roles or engines. [Settings Labs]": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Off by default. Set up roles for different kinds of work and mention them in chat."
+            "value": "Off by default. Use @roles to choose who helps with a task. When work moves to another role or engine, hand over the request, progress, decisions, and source references."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "既定ではオフです。作業の種類に応じてロールを設定し、チャットでメンションできます。"
+            "value": "既定ではオフです。@ロールで担当を選べます。ロールやエンジンを切り替えるときは、依頼内容、進捗、決定事項、参照元を引き継げます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认关闭。为不同工作设置角色，并在聊天中提及它们。"
+            "value": "默认关闭。用 @角色 选择协作者。切换角色或引擎时，将任务要求、进展、决定和来源一并交给接手方。"
           }
         }
       }
@@ -306385,7 +306675,7 @@
         }
       }
     },
-    "To [Compact Handoff]": {
+    "To [Handoff]": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -306803,6 +307093,28 @@
         }
       }
     },
+    "Handoff [Chat Divider]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Handoff"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引き継ぎ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交接"
+          }
+        }
+      }
+    },
     "Handoff summary": {
       "localizations": {
         "en": {
@@ -306814,13 +307126,13 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "引き継ぎの要約"
+            "value": "引き継ぎ"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "交接摘要"
+            "value": "交接单"
           }
         }
       }
@@ -307592,6 +307904,420 @@
           "stringUnit": {
             "state": "translated",
             "value": "これらのフォローアップと待機のオプションは初期設定でオフです。メインチャットの監督がオフのときは、バックグラウンド監督が Persona から渡されたタスクをフォローします。すべての Agent をフォローすると、メインチャット外で開始された Agent も対象になり、追加のモデル呼び出しが発生します。永続待機を許可すると、有効化された実行 Agent は外部条件を待つ間、ポーリングせずにターンを終えられます。"
+          }
+        }
+      }
+    },
+    "Auto-formatted before review": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-formatted before review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認前に体裁を整えました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展示前已自动整理格式"
+          }
+        }
+      }
+    },
+    "Check before sending (%lld)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check before sending (%lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信前に確認してください（%lld件）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送前请核对（%lld 项）"
+          }
+        }
+      }
+    },
+    "Confirm the warnings above or edit the message before sending.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm the warnings above or edit the message before sending."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上記の注意点を確認してチェックするか、内容を編集してから許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先勾选确认以上提醒，或修改消息内容后再允许发送。"
+          }
+        }
+      }
+    },
+    "Draft [Voice Lint]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Draft"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の下書き"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前草稿"
+          }
+        }
+      }
+    },
+    "Fact error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fact error"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "事実が違う"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "事实有误"
+          }
+        }
+      }
+    },
+    "I reviewed the warnings above and still want to send this": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I reviewed the warnings above and still want to send this"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上記の注意点を確認したうえで送信します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我已核对以上提醒，确认按当前内容发送"
+          }
+        }
+      }
+    },
+    "Other [Voice Lint]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他"
+          }
+        }
+      }
+    },
+    "Overstepped": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overstepped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "踏み込みすぎ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "越权承诺"
+          }
+        }
+      }
+    },
+    "Removed extra spacing between Chinese and Latin text": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed extra spacing between Chinese and Latin text"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字と英数字の間のスペースを取り除きました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已去掉中英文与数字间的多余空格"
+          }
+        }
+      }
+    },
+    "Source [Voice Lint]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の内容"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原意 / 依据"
+          }
+        }
+      }
+    },
+    "Style notes (%lld)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Style notes (%lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表現・長さのメモ（%lld件）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "措辞与长度提示（%lld 条）"
+          }
+        }
+      }
+    },
+    "The message changed before approval completed. Review the latest draft and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The message changed before approval completed. Review the latest draft and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "承認内容が最新の下書きと一致しなかったため送信しませんでした。確認してやり直してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "审批内容与最新草稿不一致，未发送，请核对后重试。"
+          }
+        }
+      }
+    },
+    "The selected reason does not apply to this action.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected reason does not apply to this action."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択した理由はこの操作では使えません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前操作不支持所选原因，请调整后重试。"
+          }
+        }
+      }
+    },
+    "Tone": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "口調が違う"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "语气不对"
+          }
+        }
+      }
+    },
+    "Too long": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too long"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長すぎる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "太长"
+          }
+        }
+      }
+    },
+    "Trimmed trailing period on a short reply": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trimmed trailing period on a short reply"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "短い返信の末尾の句点を除きました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已去掉短消息末尾句号"
+          }
+        }
+      }
+    },
+    "Why did you change or decline this? (optional)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Why did you change or decline this? (optional)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集または拒否した理由（任意）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改或拒绝原因（可选）"
+          }
+        }
+      }
+    },
+    "Your edited message will be checked again before sending.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your edited message will be checked again before sending."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集後のメッセージは送信前にもう一度確認されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改后的内容会在发送前再次核对。"
           }
         }
       }

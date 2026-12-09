@@ -53,7 +53,7 @@ const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
 // Fragments that identify a page on their own, including sections moved out of General, Advanced or Persona.
 // Other fragments keep their original spelling and use the destination of their tab.
 const ANCHORED_CATEGORIES = {
-  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display"],
+  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "about-persona"],
   appearance: [
     "appearance", "theme", "text-size", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
@@ -68,7 +68,7 @@ const ANCHORED_CATEGORIES = {
   automation: [
     "proactive", "routines", "watches", "park-watch-auto-approve", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
     "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate", "auto-fresh-segment",
-    "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "task-workspace-moved", "task-workspace-enable", "agents", "inbox-todo-forward",
+    "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
     "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
@@ -91,7 +91,7 @@ const ANCHORED_CATEGORIES = {
   integrations: ["integrations"],
   modules: ["optional-features", "manager-modules"],
   devices: ["devices", "this-browser", "hub-address", "computers", "install-app", "disconnect"],
-  hub: ["hub-recovery", "hub-version", "hub-update", "hubs", "about-persona"],
+  hub: ["hub-recovery", "hub-version", "hub-update", "hubs"],
   labs: ["labs"],
 } satisfies Record<SettingsCategoryId, readonly string[]>;
 
@@ -136,12 +136,9 @@ export function resolveSettingsV2Route(
   const child = tab === "modules" ? tabRoute(decodeURIComponentSafe(pathSubpage ?? "") || query.get("subpage")) : undefined;
   const selected = child?.category === "modules" ? child : route ?? { category: "general" };
   if (!anchor) return selected;
-  if (
-    selected.category === "modules" &&
-    selected.subpage === "task-workspace" &&
-    (anchor === "workspace-naming" || anchor === "workspace-preference")
-  ) {
-    return { category: "automation", anchor };
+  if (selected.category === "modules" && selected.subpage === "task-workspace") {
+    if (anchor === "repositories") return { category: "repositories", anchor };
+    if (anchor === "workspace-naming" || anchor === "workspace-preference") return { category: "automation", anchor };
   }
   if (selected.category === "modules" && selected.subpage) return { ...selected, anchor };
   if (selected.category === "integrations" && anchor === "lark") return { ...selected, anchor: "lark-display" };
@@ -151,6 +148,8 @@ export function resolveSettingsV2Route(
     : anchor.startsWith("configuration-features-")
       ? { category: "modules" }
       : ANCHORS.get(anchor);
-  const canMove = !route || LEGACY_SECTION_TABS.has(tab ?? "") || (tab === "modules" && anchored?.category === "modules");
+  const canMove = !route || LEGACY_SECTION_TABS.has(tab ?? "") ||
+    (selected.category === "hub" && anchor === "about-persona") ||
+    (tab === "modules" && anchored?.category === "modules");
   return { ...((canMove && anchored) || selected), anchor };
 }
