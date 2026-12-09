@@ -1,6 +1,6 @@
 {
   "name": "task_update",
-  "description": "修改任务的标题、备注或静默设置。仅更新提供的字段。",
+  "description": "只改提供的字段。",
   "input_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -21,8 +21,7 @@
         "type": "boolean"
       },
       "waiting_on": {
-        "type": "string",
-        "description": "What it waits for outside; \"\" clears it."
+        "type": "string"
       }
     }
   }

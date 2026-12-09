@@ -5763,8 +5763,7 @@
           "type": "string"
         },
         "waiting_on": {
-          "type": "string",
-          "description": "What it waits for outside, e.g. a deploy."
+          "type": "string"
         }
       }
     },
@@ -5772,7 +5771,7 @@
   },
   {
     "name": "task_update",
-    "description": "Edit a task's title, notes or quiet setting. Only supplied fields change.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Change only the supplied fields of a task.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -5793,8 +5792,7 @@
           "type": "boolean"
         },
         "waiting_on": {
-          "type": "string",
-          "description": "What it waits for outside; \"\" clears it."
+          "type": "string"
         }
       }
     },
