@@ -12,8 +12,8 @@ func TestVisibleSessionsWithCounts(t *testing.T) {
 	n := &Node{
 		state: &stateFile{
 			Sessions: map[string]sessionState{
-				"persona-a": {ExternalResume: false}, // started by Persona
-				"persona-b": {ExternalResume: false}, // branched/started by Persona
+				"persona-a":  {ExternalResume: false}, // started by Persona
+				"persona-b":  {ExternalResume: false}, // branched/started by Persona
 				"terminal-x": {ExternalResume: true},  // opened by the owner in a terminal/desktop app
 			},
 		},
