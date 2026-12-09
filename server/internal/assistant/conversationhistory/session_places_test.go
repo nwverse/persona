@@ -90,11 +90,14 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 	if err != nil || empty.Items == nil || len(empty.Items) != 0 {
 		t.Fatalf("empty batch = %+v, %v; want a non-nil empty items list", empty, err)
 	}
+	var rpcErr *rpc.Error
+	if _, err := o.SessionPlaces(t.Context(), nil); !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
+		t.Fatalf("missing ids error = %v, want invalid_params", err)
+	}
 	tooMany := make([]string, assistantwire.AssistantSessionPlacesMost+1)
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("id-%d", i)
 	}
-	var rpcErr *rpc.Error
 	if _, err := o.SessionPlaces(t.Context(), tooMany); !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
 		t.Fatalf("%d ids error = %v, want invalid_params", len(tooMany), err)
 	}
@@ -144,10 +147,11 @@ func TestLogicalRootDrivesMemoryApplicabilityAfterSegmentSwitch(t *testing.T) {
 		{"machine-a", "seg-b"}:  root,
 	}}
 	o := sessionPlaceOptions(index, []string{"machine-a"}, nil)
-	c, err := o.resolveLogicalRoot("seg-b")
-	if err != nil || c == nil || c.SessionID != "root-a" {
-		t.Fatalf("resolve seg-b = %+v, %v", c, err)
+	resolved, err := o.SessionPlaces(t.Context(), []string{"seg-b"})
+	if err != nil || len(resolved.Items) != 1 || !resolved.Items[0].Found || resolved.Items[0].LogicalID != "root-a" {
+		t.Fatalf("resolve seg-b = %+v, %v", resolved.Items, err)
 	}
+	rootID := resolved.Items[0].LogicalID
 	place := func(task string) [4]string {
 		return memoryapp.CurrentPlace(memoryapp.SystemPersona, "qa-space", "", task)
 	}
@@ -158,7 +162,7 @@ func TestLogicalRootDrivesMemoryApplicabilityAfterSegmentSwitch(t *testing.T) {
 	if !memoryapp.Allows(excludedTask, nil, nil, place("seg-b"), false, "worker", time.Time{}, nil) {
 		t.Fatal("test premise: the unnormalized physical id misses the root-A exclusion")
 	}
-	if memoryapp.Allows(excludedTask, nil, nil, place("root-a"), false, "worker", time.Time{}, nil) {
+	if memoryapp.Allows(excludedTask, nil, nil, place(rootID), false, "worker", time.Time{}, nil) {
 		t.Fatal("normalized root-A place must match the exclusion after the segment switch")
 	}
 	if !memoryapp.Allows(excludedTask, nil, nil, place("other-session"), false, "worker", time.Time{}, nil) {
@@ -170,7 +174,7 @@ func TestLogicalRootDrivesMemoryApplicabilityAfterSegmentSwitch(t *testing.T) {
 		Excluded:   []proto.AssistantEntryPlace{spaceQ},
 		Reincluded: []proto.AssistantEntryPlace{taskA},
 	}
-	if !memoryapp.Allows(spaceExcludedTaskReincluded, nil, nil, place("root-a"), false, "worker", time.Time{}, nil) {
+	if !memoryapp.Allows(spaceExcludedTaskReincluded, nil, nil, place(rootID), false, "worker", time.Time{}, nil) {
 		t.Fatal("a strictly deeper task reinclusion must lift the space exclusion")
 	}
 	equalDepth := &proto.AssistantEntryWhere{
@@ -178,7 +182,7 @@ func TestLogicalRootDrivesMemoryApplicabilityAfterSegmentSwitch(t *testing.T) {
 		Excluded:   []proto.AssistantEntryPlace{taskA},
 		Reincluded: []proto.AssistantEntryPlace{taskA},
 	}
-	if memoryapp.Allows(equalDepth, nil, nil, place("root-a"), false, "worker", time.Time{}, nil) {
+	if memoryapp.Allows(equalDepth, nil, nil, place(rootID), false, "worker", time.Time{}, nil) {
 		t.Fatal("equal-depth exclusion must win over reinclusion")
 	}
 }

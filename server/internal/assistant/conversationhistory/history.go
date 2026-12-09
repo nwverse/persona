@@ -199,12 +199,11 @@ func ResolveLogicalRoot(lookup LogicalLookup, sameMachine func(a, b string) bool
 		if c.Deleted {
 			return nil, ErrLogicalUnavailable
 		}
-		sameRootMachine := found == nil
 		if found != nil {
-			sameRootMachine = found.MachineID == c.MachineID || sameMachine != nil && sameMachine(found.MachineID, c.MachineID)
-		}
-		if found != nil && (found.SessionID != c.SessionID || !sameRootMachine) {
-			return nil, ErrLogicalUnavailable
+			sameRoot := found.MachineID == c.MachineID || sameMachine != nil && sameMachine(found.MachineID, c.MachineID)
+			if found.SessionID != c.SessionID || !sameRoot {
+				return nil, ErrLogicalUnavailable
+			}
 		}
 		found = c
 	}
@@ -220,6 +219,9 @@ func (o Options) resolveLogicalRoot(session string) (*db.LogicalConversation, er
 // found=false; a deleted or ambiguous logical mapping is isolated to that item. A whole-index error fails the call.
 func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire.AssistantSessionPlacesResult, error) {
 	out := assistantwire.AssistantSessionPlacesResult{Items: []assistantwire.AssistantSessionPlace{}}
+	if ids == nil {
+		return out, invalidParams(assistantwire.MethodAssistantSessionPlaces, "ids is required")
+	}
 	if len(ids) > assistantwire.AssistantSessionPlacesMost {
 		return out, invalidParams(assistantwire.MethodAssistantSessionPlaces,
 			"ids is at most "+strconv.Itoa(assistantwire.AssistantSessionPlacesMost))

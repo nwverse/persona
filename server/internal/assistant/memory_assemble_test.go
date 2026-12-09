@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -323,28 +324,27 @@ func TestMemoryOwnerExtensionReadsEveryTrack(t *testing.T) {
 	}
 }
 func TestCheckMemoryApplicabilityNormalizesLogicalRoot(t *testing.T) {
-	ctx := context.Background()
-	st := newLogicalHistoryMemStore(switchedLogical("server", "root-a", "seg-b"))
-	s, f := newQuietServiceOn(t, st)
+	lc := db.LogicalConversation{MachineID: "server", SessionID: "root-a", Segments: []conversationlog.Segment{{MachineID: "server", SessionID: "seg-b"}}}
+	s, f := newQuietServiceOn(t, newLogicalHistoryMemStore(lc))
 	f.mu.Lock()
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "server", []string{"server"}
 	f.mu.Unlock()
 	on := true
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main, v.MemoryApplicability = "server", "root-a", &on })
 	var root assembleFor
-	s.checkMemoryApplicability(ctx, &root, "seg-b", "", "")
+	s.checkMemoryApplicability(t.Context(), &root, "seg-b", "", "")
 	if !root.MemoryCheck || !root.MemoryMain || root.MemoryPlace[memoryapp.PlaceTask] != "root-a" {
 		t.Fatalf("segment B place = %+v, main=%v; want task root-a and main", root.MemoryPlace, root.MemoryMain)
 	}
 	var ordinary assembleFor
-	s.checkMemoryApplicability(ctx, &ordinary, "plain", "", "")
+	s.checkMemoryApplicability(t.Context(), &ordinary, "plain", "", "")
 	if ordinary.MemoryPlace[memoryapp.PlaceTask] != "plain" {
 		t.Fatalf("ordinary session task = %q, want plain", ordinary.MemoryPlace[memoryapp.PlaceTask])
 	}
 	on = false
 	setSettings(t, s, func(v *Settings) { v.MemoryApplicability = &on })
 	var off assembleFor
-	s.checkMemoryApplicability(ctx, &off, "seg-b", "", "")
+	s.checkMemoryApplicability(t.Context(), &off, "seg-b", "", "")
 	if off.MemoryCheck {
 		t.Fatal("applicability checks ran with assistant.memory_applicability=false")
 	}
