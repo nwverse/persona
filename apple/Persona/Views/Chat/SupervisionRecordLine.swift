@@ -20,8 +20,7 @@ struct SupervisionRecordLine: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: Theme.Space.s) {
-                ThemedIcon(Theme.Icon.disclosure)
-                    .rotationEffect(.degrees(open ? 90 : 0))
+                DisclosureChevron(open: open)
                     .accessibilityHidden(true)
                 Text(verbatim: title)
                     .lineLimit(1)
@@ -68,9 +67,8 @@ struct SupervisionInputLine: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             if item.fullSize != nil, full == nil {
-                Button("Show Full Text") { showFull = true }
-                    .font(Theme.Font.caption)
-                    .lineLimit(1)
+                // The whole text opens in a sheet, as a card's long text does (`CardFold`; 3.10.1 `.full`, #23900).
+                FoldToggle(open: false, prefix: "supervision-input") { showFull = true }
                     .sheet(isPresented: $showFull) { FullOutputSheet(itemID: item.id, load: loadFullText) }
             }
         }
