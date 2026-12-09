@@ -1356,7 +1356,6 @@ struct InboxPage: View {
                 HStack(spacing: Theme.Space.sm) {
                     Text("\(title) · \(count)").font(Theme.Font.sectionHeader).foregroundStyle(key == "action" ? Color.primary : .secondary)
                     DisclosureChevron(open: folds.isOpen(key)).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
-                        .rotationEffect(.degrees(folds.isOpen(key) ? 90 : 0))
                     Spacer(minLength: 0)
                 }
                 .lineLimit(1)
