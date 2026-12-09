@@ -99,6 +99,8 @@ test('TasksKernel parses blocker target_title/target_status, blocks dependents, 
   assert.equal(formatPullRequestBlockerName('https://example.com/org/repo/-/merge_requests/18'), 'org/repo#18');
   assert.equal(formatPullRequestBlockerName('https://example.com/custom/review'), 'https://example.com/custom/review');
   assert.equal(safePullRequestBlockerUrl('https://example.com/org/repo/pull/42'), 'https://example.com/org/repo/pull/42');
+  assert.equal(safePullRequestBlockerUrl('http://example.com/org/repo/pull/42'), '');
+  assert.equal(canSubmitBlockerInput('pr_merged', 'http://example.com/org/repo/pull/42'), false);
   assert.equal(safePullRequestBlockerUrl('javascript:alert(1)'), '');
   assert.equal(safePullRequestBlockerUrl('not-a-url'), '');
 
