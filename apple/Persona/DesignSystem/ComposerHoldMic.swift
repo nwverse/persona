@@ -3,8 +3,7 @@ import BeautifulUI
 import SwiftUI
 
 /// What a held mic is doing, shared by the mic (which takes the finger) and the composer's box (which draws the hold's
-/// card and filled mic over itself, `ComposerHoldOverlay`). A hold on the unfocused field runs the same
-/// hold (`ComposerFieldHoldCatcher`, #26755): one voice entry, whichever of the two the finger is on.
+/// strip, wave and mic over itself, `ComposerHoldOverlay`). The mic is the composer's one voice entry (#27743).
 @MainActor @Observable
 final class ComposerHold {
     /// The finger is holding the mic and dictation is on; what is heard waits here, not in the draft.
@@ -15,8 +14,6 @@ final class ComposerHold {
     private(set) var since = Date.now
     /// The mic's frame in the box (`ComposerHold.space`); zero while no mic is on screen.
     var micFrame: CGRect = .zero
-    /// A finger is down on the unfocused field (`ComposerFieldHoldCatcher`): its well draws pressed (`ComposerHoldHint`).
-    private(set) var fieldPressed = false
     /// The draft when the hold began; what is heard goes after it.
     @ObservationIgnored private var draft = ""
     @ObservationIgnored private var run = UUID()
@@ -65,11 +62,6 @@ final class ComposerHold {
     /// now, what was heard kept after the draft, and the finger's later lift finds nothing to finish.
     func close(_ dictation: any DictationStarting, text: Binding<String>, reduceMotion: Bool) {
         finish(.keep, dictation, text: text, reduceMotion: reduceMotion)
-    }
-
-    /// The field's pressed look follows the finger; written only when it changes, so a move redraws nothing.
-    func setFieldPressed(_ pressed: Bool) {
-        if fieldPressed != pressed { fieldPressed = pressed }
     }
 
     #if DEBUG
@@ -162,12 +154,12 @@ private struct TranscriptTopFade: ViewModifier {
 
 /// Over the box while the mic is held (#26755): a card the box's width with what is heard so far, wrapped over as many
 /// lines as it takes (scrolling at the newest line past `Theme.Hold.transcriptMaxHeight`), above one calm row of the recording
-/// dot, the time and "Slide to cancel" level with the mic. The mic stays in its own slot, filled and only slightly
-/// larger (`DictationHold.micScale`), never over the words; the card grows upward when the words need more room.
+/// dot, the time, the voice's wave and "Slide to cancel" level with the mic. The mic stays in its own slot as the same thin
+/// glyph, tinted while held (no circle grows around it, #27743); the card grows upward when the words need more room.
 struct ComposerHoldOverlay: View {
     let hold: ComposerHold
+    let meter: DictationMeter
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.buiTheme) private var theme
     /// The most the words take before they scroll, following the text size.
     @ScaledMetric(relativeTo: .body) private var transcriptMax = Theme.Hold.transcriptMaxHeight
 
@@ -180,7 +172,7 @@ struct ComposerHoldOverlay: View {
                         .frame(width: box.size.width, height: box.size.height, alignment: .bottom)
                         .transition(.opacity)
                 }
-                // A field hold while no mic is on screen (voice and stop hold the line): the card alone.
+                // No mic on screen (it went with the box mid-hold): the card alone.
                 if hold.holding, hold.micFrame != .zero { mic }
             }
         }
@@ -244,10 +236,12 @@ struct ComposerHoldOverlay: View {
                 .font(Theme.Font.secondary.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize()
+            DictationWaveView(meter: meter, listening: hold.holding, id: "composer-hold-wave")
+                .frame(maxWidth: .infinity)
             slideLabel
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .clipped() // the label slides away under the time
+                .fixedSize()
         }
+        .clipped() // the label slides away under the wave
     }
 
     /// Telegram's: it follows the finger at half its pace and fades over the last points before the drop.
@@ -262,18 +256,16 @@ struct ComposerHoldOverlay: View {
         .opacity(DictationHold.labelOpacity(hold.translation))
     }
 
-    /// The mic where it is, filled while held; it eases a little smaller as the finger slides toward cancel.
+    /// The mic where it is, the idle face's size and weight, tinted while held: no filled circle grows over the row.
     private var mic: some View {
         let frame = hold.micFrame
-        let side = min(frame.width, frame.height)
         return ThemedIcon(Theme.Icon.dictating)
-            .font(Theme.Font.body)
-            .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.canvas : Theme.Shell.inkText)
-            .frame(width: side, height: side)
-            .background(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Theme.Shell.ink, in: .circle)
-            .scaleEffect(DictationHold.micScale(hold.translation))
+            .font(Theme.Font.heading)
+            .fontWeight(.medium)
+            .foregroundStyle(Theme.accent)
+            .frame(width: frame.width, height: frame.height)
             .position(x: frame.midX, y: frame.midY)
-            .transition(.scale(scale: Theme.Motion.holdAppearScale).combined(with: .opacity))
+            .transition(.opacity)
     }
 }
 

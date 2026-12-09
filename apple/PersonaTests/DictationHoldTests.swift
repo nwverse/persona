@@ -44,16 +44,6 @@ struct DictationHoldTests {
         #expect(DictationHold.labelOpacity(CGSize(width: -150, height: 0)) == 0)
     }
 
-    /// The held mic stays in its slot: only slightly emphasised, never the large circle that covered the words (#26755).
-    @Test func theHeldMicStaysNearItsSize() {
-        #expect(DictationHold.micScale(.zero) == Theme.Hold.micEmphasis)
-        #expect(abs(DictationHold.micScale(CGSize(width: -75, height: 0)) - 0.98) < 0.0001)
-        #expect(DictationHold.micScale(CGSize(width: -150, height: 0)) == Theme.Hold.micAtCancel)
-        #expect(DictationHold.micScale(CGSize(width: -1000, height: 0)) == Theme.Hold.micAtCancel)
-        #expect(DictationHold.micScale(CGSize(width: 0, height: -300)) == Theme.Hold.micEmphasis)
-        #expect(Theme.Hold.micEmphasis <= 1.1 && Theme.Hold.micAtCancel >= 0.8)
-    }
-
     @Test func whatWasHeardGoesAfterTheDraft() {
         #expect(DictationHold.joined("", "hello") == "hello")
         #expect(DictationHold.joined("Hi", "there") == "Hi there")

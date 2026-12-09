@@ -1032,7 +1032,6 @@ nonisolated enum Theme {
         static let composerAccessoryOut = Animation.easeInOut(duration: 0.2)
         /// Holding the mic: the circle under the finger springs up from a small one; the strip and the lock come with it.
         static let holdAppear = Animation.spring(duration: 0.5, bounce: 0.3)
-        static let holdAppearScale: CGFloat = 0.2
         static let holdLeave = Animation.easeOut(duration: 0.18)
         /// The 「+」 panel (`AttachSheet`, a system sheet): switching tabs, the old page fades out over the new.
         static let attachTabFade = Animation.easeInOut(duration: 0.23)
@@ -1177,9 +1176,6 @@ nonisolated enum Theme {
         static let labelDeadZone: CGFloat = 8
         static let labelFollow: CGFloat = 0.5
         static let labelFade: CGFloat = 10
-        /// The held mic stays in its slot (#26755): this much larger at rest, this size at the cancel distance.
-        static let micEmphasis: CGFloat = 1.06
-        static let micAtCancel: CGFloat = 0.9
         /// What is heard wraps above the status row up to this height (about four lines of body text at the default
         /// size, scaled with it), then scrolls, the newest line in view.
         static let transcriptMaxHeight: CGFloat = 92

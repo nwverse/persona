@@ -40,13 +40,6 @@ nonisolated enum DictationHold {
         return min(1, max(0, (atDrop - labelShift(translation)) / Theme.Hold.labelFade))
     }
 
-    /// The held mic, filled in its own slot: slightly larger at rest (`Theme.Hold.micEmphasis`), easing down to
-    /// `Theme.Hold.micAtCancel` as the finger reaches the cancel distance, never smaller.
-    static func micScale(_ translation: CGSize) -> CGFloat {
-        let progress = min(1, travel(translation) / Theme.Hold.cancelDistance)
-        return Theme.Hold.micEmphasis - (Theme.Hold.micEmphasis - Theme.Hold.micAtCancel) * progress
-    }
-
     /// The draft with what was heard after it, a space between when the draft does not end in one.
     static func joined(_ draft: String, _ heard: String) -> String {
         guard !heard.isEmpty else { return draft }
