@@ -287,7 +287,8 @@ func safeReadonlyGit(args []string, cwd string) bool {
 						j++
 					}
 				case "log", "shortlog", "show":
-					if (flag == "--grep" || flag == "--author" || flag == "--committer" || (sub != "shortlog" && flag == "--word-diff-regex")) && !hasVal {
+					// On git shortlog, --committer (-c) is a boolean grouping flag (not a pattern filter) and shortlog has no diff output.
+					if (flag == "--grep" || flag == "--author" || (sub != "shortlog" && (flag == "--committer" || flag == "--word-diff-regex"))) && !hasVal {
 						if j+1 >= len(rest) {
 							return false
 						}
