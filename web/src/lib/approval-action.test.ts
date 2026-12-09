@@ -215,7 +215,7 @@ describe("approval title consistency (N14)", () => {
 });
 
 describe("git output file writes", () => {
-  it.each(["diff", "log", "show"])("classifies git %s --output as a local write in both forms", (sub) => {
+  it.each(["diff", "log", "show", "blame", "shortlog"])("classifies git %s --output as a local write in both forms", (sub) => {
     const eq = approvalAction({ ...card, tool_input: { command: `git ${sub} --output=report.txt` } });
     expect(eq.verbs).toEqual(["write_files"]);
     expect(eq.impact).toBe("local_change");
@@ -224,8 +224,20 @@ describe("git output file writes", () => {
     expect(space.impact).toBe("local_change");
   });
 
-  it("keeps ordinary read-only git diff/log/show as reads", () => {
-    for (const command of ["git diff", "git log --oneline", "git show HEAD"]) {
+  it.each([
+    "git diff --output -",
+    "git diff --output -dashfile",
+    "git diff --output --stat",
+    "git log --output -dashfile",
+    "git show --output -p",
+  ])("treats a dash-prefixed --output value as the filename: %s", (command) => {
+    const action = approvalAction({ ...card, tool_input: { command } });
+    expect(action.verbs).toEqual(["write_files"]);
+    expect(action.impact).toBe("local_change");
+  });
+
+  it("keeps ordinary read-only git diff/log/show/blame/shortlog as reads", () => {
+    for (const command of ["git diff", "git log --oneline", "git show HEAD", "git blame file.ts", "git shortlog HEAD"]) {
       expect(approvalAction({ ...card, tool_input: { command } }).verbs).toEqual(["git_read"]);
     }
   });

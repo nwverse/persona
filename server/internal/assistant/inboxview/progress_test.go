@@ -141,6 +141,7 @@ func TestFormatTaskReceiptStatusMatchesTasksRow(t *testing.T) {
 		{"waiting blocked by one title en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "Organize the test data"}}}}, "Waiting · Blocked by Organize the test data"},
 		{"waiting blocked by more en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "Organize the test data"}, {Title: "Run checks"}}}}, "Waiting · Blocked by Organize the test data and 1 more"},
 		{"waiting blocked by zh", i18n.ZhHans, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "整理测试数据"}}}}, "等待中 · 被「整理测试数据」挡住"},
+		{"waiting blocked by ja", i18n.Ja, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindDependency, BlockedBy: []w.CoreTaskPrerequisite{{Title: "テストデータを整理"}}}}, "待機中 · 「テストデータを整理」にブロックされています"},
 		{"waiting external without reason en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting, Wait: &w.CoreTaskWait{Kind: w.TaskWaitKindExternal}}, "Waiting · Waiting externally"},
 		{"waiting bare en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseWaiting}, "Waiting"},
 		{"idle not started en", i18n.En, w.TaskSummary{Phase: w.CoreTaskPhaseIdle, Idle: &w.CoreTaskIdle{Reason: w.CoreTaskIdleReasonNotStarted}}, "Not started"},

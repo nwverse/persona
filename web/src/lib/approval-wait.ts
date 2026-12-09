@@ -84,21 +84,26 @@ export interface CallCandidate {
   useTs?: string;
 }
 
-/** Resolve the single call a card refers to among a session's calls. ID cards resolve uniquely. A command-only card
- *  ignores completed calls; with several identical unfinished calls it picks deterministically by timestamp/order and
- *  never labels an arbitrary completed row. Returns null when the match is ambiguous. */
-export function resolveAwaitingCall(ix: Interaction, calls: readonly CallCandidate[]): CallCandidate | null {
+/** Resolve the single call a card refers to among a session's calls. A finished call is never selected. ID cards
+ *  resolve by exact id among unfinished calls, falling back to the command when the candidate lacks an id. A
+ *  command-only card ignores completed calls; with several identical unfinished calls it applies a deterministic
+ *  policy (rank by start timestamp then occurrence order, prefer the latest at or before the card, otherwise the
+ *  latest overall; equal timestamps break by order), so the choice is stable rather than arbitrary. */
+export function resolveAwaitingCall<T extends CallCandidate>(ix: Interaction, calls: readonly T[]): T | null {
   if (ix.kind !== "permission") return null;
   // A result means the call finished, so never resolve to a completed candidate regardless of id.
   const live = calls.filter((c) => !c.hasResult);
   if (ix.tool_use_id) {
     const byId = live.filter((c) => c.toolUseId === ix.tool_use_id);
-    return byId.length === 1 ? byId[0]! : null;
+    if (byId.length === 1) return byId[0]!;
   }
   const command = cardCommand(ix);
   if (!command) return null;
+  // Command fallback covers an id-less card, or a card whose id is absent on the call side. When both sides carry an
+  // id they must be equal; a different-id call with the same command is not this card.
   const matches = live
     .filter((c) => (c.command ?? "").trim() === command)
+    .filter((c) => !ix.tool_use_id || !c.toolUseId || c.toolUseId === ix.tool_use_id)
     .map((c, order) => ({ c, order: c.order ?? order }))
     .sort((a, b) => {
       const ta = Date.parse(a.c.useTs ?? "") || 0;
@@ -123,11 +128,21 @@ export interface AwaitingStepCandidate extends CallCandidate {
 
 /** Assign every pending permission card to at most one unfinished tool step, one-to-one. ID cards are assigned first
  *  (exact and unique); command-only cards then take their deterministic unique candidate, skipping steps another card
- *  already claimed and leaving ambiguous ties unmarked. Returns the set of step keys that should show waiting. */
-export function assignAwaitingSteps(interactions: readonly Interaction[], steps: readonly AwaitingStepCandidate[]): Set<string> {
+ *  already claimed and leaving ambiguous ties unmarked. When `scope` is given, only cards for that session/machine are
+ *  considered. Returns the set of step keys that should show waiting. */
+export function assignAwaitingSteps(
+  interactions: readonly Interaction[],
+  steps: readonly AwaitingStepCandidate[],
+  scope?: { mid?: string; sid?: string },
+): Set<string> {
   const awaiting = new Set<string>();
   const claimed = new Set<string>();
-  const cards = interactions.filter((ix) => ix.kind === "permission" && ix.session_id);
+  const cards = interactions.filter((ix) => {
+    if (ix.kind !== "permission") return false;
+    if (scope?.sid && ix.session_id !== scope.sid) return false;
+    if (scope?.mid && ix.machine_id !== scope.mid) return false;
+    return true;
+  });
   // ID-bearing cards anchor the exact matches first; command-only cards resolve the remaining candidates.
   const ordered = [...cards].sort((a, b) => Number(Boolean(b.tool_use_id)) - Number(Boolean(a.tool_use_id)));
   for (const ix of ordered) {
@@ -138,4 +153,23 @@ export function assignAwaitingSteps(interactions: readonly Interaction[], steps:
     awaiting.add(chosen.key);
   }
   return awaiting;
+}
+
+/** Minimal tool-step shape needed to build assignment candidates. */
+export interface ToolStepLike {
+  id: string;
+  result?: Item;
+  use: Item;
+}
+
+/** Build assignment candidates from ToolStep-like rows in occurrence order. */
+export function candidatesFromToolSteps(steps: readonly ToolStepLike[]): AwaitingStepCandidate[] {
+  return steps.map((s, order) => ({
+    key: s.id,
+    toolUseId: s.use.tool_use_id,
+    command: commandFromToolInput((s.use.tool_input ?? {}) as Record<string, unknown>),
+    hasResult: Boolean(s.result),
+    order,
+    useTs: s.use.ts,
+  }));
 }

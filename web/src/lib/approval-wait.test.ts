@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { interactionAwaitsCall, resolveAwaitingCall, resultIsApprovalDenied } from "./approval-wait";
+import { assignAwaitingSteps, interactionAwaitsCall, resolveAwaitingCall, resultIsApprovalDenied } from "./approval-wait";
 import type { Interaction, Item } from "./types";
 
 const card = (over: Partial<Interaction> = {}): Interaction => ({
@@ -113,5 +113,67 @@ describe("resultIsApprovalDenied", () => {
   it("requires an error result and handles missing input", () => {
     expect(resultIsApprovalDenied(undefined)).toBe(false);
     expect(resultIsApprovalDenied({ id: "r", seq: 1, role: "assistant", kind: "tool_result", is_error: false, text: "The owner rejected this tool call from the Persona app." })).toBe(false);
+  });
+});
+
+describe("resolveAwaitingCall tie handling", () => {
+  const calls = [
+    { key: "a", command: "rm x", hasResult: false, order: 0, useTs: "2026-12-09T09:59:00Z" },
+    { key: "b", command: "rm x", hasResult: false, order: 1, useTs: "2026-12-09T10:00:02Z" },
+  ];
+  it("picks the latest call when the card has no timestamp", () => {
+    const ix = card({ tool_use_id: undefined, created_at: undefined, tool_input: { command: "rm x" } });
+    expect(resolveAwaitingCall(ix, calls)?.key).toBe("b");
+  });
+  it("picks by order when timestamps are equal", () => {
+    const equal = [
+      { key: "a", command: "rm x", hasResult: false, order: 0, useTs: "2026-12-09T10:00:00Z" },
+      { key: "b", command: "rm x", hasResult: false, order: 1, useTs: "2026-12-09T10:00:00Z" },
+    ];
+    const ix = card({ tool_use_id: undefined, created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } });
+    expect(resolveAwaitingCall(ix, equal)?.key).toBe("b");
+  });
+  it("falls back to the command when the card has an id but the candidate has none", () => {
+    const ix = card({ tool_use_id: "u_missing", created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } });
+    const c = [{ key: "k1", command: "rm x", hasResult: false }];
+    expect(resolveAwaitingCall(ix, c)?.key).toBe("k1");
+  });
+});
+
+describe("assignAwaitingSteps one-to-one", () => {
+  const steps = [
+    { key: "old", toolUseId: "u_old", command: "rm x", hasResult: false, order: 0, useTs: "2026-12-09T09:59:00Z" },
+    { key: "new", toolUseId: "u_new", command: "rm x", hasResult: false, order: 1, useTs: "2026-12-09T10:00:02Z" },
+  ];
+  it("assigns one command-only card to exactly one step", () => {
+    const ix = card({ id: "c1", tool_use_id: undefined, created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } });
+    const set = assignAwaitingSteps([ix], steps);
+    expect([...set]).toEqual(["new"]);
+  });
+  it("assigns two cards to both steps one-to-one", () => {
+    const cards = [
+      card({ id: "c1", tool_use_id: undefined, created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } }),
+      card({ id: "c2", tool_use_id: undefined, created_at: "2026-12-09T10:00:06Z", tool_input: { command: "rm x" } }),
+    ];
+    const set = assignAwaitingSteps(cards, steps);
+    expect(set.size).toBe(2);
+    expect(set.has("old")).toBe(true);
+    expect(set.has("new")).toBe(true);
+  });
+  it("gives ID cards exact ownership first", () => {
+    const idCard = card({ id: "c1", tool_use_id: "u_old" });
+    const commandCard = card({ id: "c2", tool_use_id: undefined, created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } });
+    const set = assignAwaitingSteps([commandCard, idCard], steps);
+    // idCard claims old; commandCard then gets the remaining new.
+    expect(set.has("old")).toBe(true);
+    expect(set.has("new")).toBe(true);
+  });
+  it("filters by session and machine via scope", () => {
+    const otherSession = card({ id: "c1", tool_use_id: undefined, session_id: "other", tool_input: { command: "rm x" } });
+    expect(assignAwaitingSteps([otherSession], steps, { sid: "s1", mid: "m1" }).size).toBe(0);
+    const wrongMachine = card({ id: "c2", machine_id: "m2", tool_use_id: undefined, tool_input: { command: "rm x" } });
+    expect(assignAwaitingSteps([wrongMachine], steps, { sid: "s1", mid: "m1" }).size).toBe(0);
+    const match = card({ id: "c3", tool_use_id: undefined, tool_input: { command: "rm x" } });
+    expect(assignAwaitingSteps([match], steps, { sid: "s1", mid: "m1" }).size).toBe(1);
   });
 });

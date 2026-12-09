@@ -1,7 +1,7 @@
 // One tool call in a work group (cindy's AgentActionRow): [status][verb][what it worked on][+N -N][›]. A command and
 // the like open in place (what went in, what came out, in full); an edit opens the changes side panel; a read opens
 // the file in the side panel.
-import { Fragment, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, lazy, memo, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useExpanded } from "./expanded";
 import { diffLines, type Op } from "../../lib/diff-lines";
 import { fileName, toolFile } from "../../lib/files";
@@ -9,6 +9,7 @@ import { bytes } from "../../lib/format";
 import { openPanel, useReadOnlyFile, type Panel } from "../../lib/panel";
 import { getSession, useStore } from "../../lib/store";
 import { interactionAwaitsCall, resultIsApprovalDenied } from "../../lib/approval-wait";
+import { AwaitingMapContext } from "../../lib/awaiting-context";
 import { taskBadge, type TaskIndex } from "../../lib/tasks";
 import { ownEntry, personaToolVerb, SUBJECT_KEYS, toolChip, toolDisplayName, toolLabel } from "../../lib/turns";
 import type { Item } from "../../lib/types";
@@ -480,12 +481,14 @@ function ActionRowView({
         ? taskBadge(tasks.notes.get(call) ?? [])
         : null;
   const error = Boolean(result?.is_error);
+  const sharedAwaiting = useContext(AwaitingMapContext);
   // A pending approval card for this call means it has not run yet: show waiting instead of the completed "Ran" check
   // (N13). A denial is an error result that names the refusing user, not an ordinary command failure.
   const storeAwaiting = useStore((s) => s.interactions.some((ix) =>
     interactionAwaitsCall(ix, { machineId: mid, sessionId: sid, toolUseId: call, command: p.param?.text, hasResult: Boolean(result) })));
-  // A parent that resolved command-only cards one-to-one passes the authoritative state; otherwise resolve per row.
-  const awaitingApproval = awaitingOverride ?? storeAwaiting;
+  // Precedence: an explicit positive force wins; a session/segment-shared one-to-one map is authoritative; otherwise
+  // resolve the row itself. An explicit `false` must not suppress the standalone fallback (legacy direct ActionRow use).
+  const awaitingApproval = awaitingOverride === true ? true : sharedAwaiting ? sharedAwaiting.has(step.id) : storeAwaiting;
   const denied = !awaitingApproval && resultIsApprovalDenied(result);
   const stateVerb = awaitingApproval
     ? t("chat-actionrow.status_awaiting_approval")

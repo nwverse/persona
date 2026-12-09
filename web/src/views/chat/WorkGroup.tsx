@@ -1,6 +1,6 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, type RefObject, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
 import type { Item } from "../../lib/types";
@@ -16,7 +16,11 @@ import { useReveal } from "./search-reveal";
 import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
 import { useStore } from "../../lib/store";
-import { assignAwaitingSteps, commandFromToolInput, type AwaitingStepCandidate } from "../../lib/approval-wait";
+import { assignAwaitingSteps, candidatesFromToolSteps } from "../../lib/approval-wait";
+import { AwaitingMapContext } from "../../lib/awaiting-context";
+
+/** Re-exported for callers/tests that resolve the shared map from the chat view module. */
+export { AwaitingMapContext };
 import { Answer } from "./SegmentView";
 import { NoticeRow, Thumb } from "./Steps";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
@@ -89,7 +93,7 @@ const SEARCH_TOOLS = new Set(["Grep", "Glob", "WebSearch", "WebFetch"]);
 const SUBAGENT_TOOLS = new Set(["Agent", "Task"]);
 
 /** Collect every tool call inside a list of work nodes or steps (including nested groups). */
-function collectToolSteps(items: readonly (WorkNode | Step)[]): ToolStep[] {
+export function collectToolSteps(items: readonly (WorkNode | Step)[]): ToolStep[] {
   const out: ToolStep[] = [];
   for (const item of items) {
     if (item.kind === "group") out.push(...collectToolSteps(item.children));
@@ -396,22 +400,17 @@ type TaskRun = { kind: "tasks"; steps: ToolStep[] };
 export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { nodes: WorkNode[]; p: WorkProps; live?: boolean; fade?: boolean; limit?: number; liveAnswerTarget?: RefObject<HTMLDivElement | null> }) {
   const { shown, limits } = withinBudget(nodes, limit);
   const interactions = useStore((s) => s.interactions);
+  const inheritedAwaiting = useContext(AwaitingMapContext);
   // Resolve command-only approval cards once against every tool step in this subtree, one-to-one, so two identical
-  // in-flight calls do not both read as waiting for the same card (review r2 blocking 1).
-  const awaitingKeys = useMemo(() => {
-    // Resolve against the full subtree (not the budget-limited visible slice) so a hidden step cannot change the assignment.
+  // in-flight calls do not both read as waiting for the same card (review r2/r3). When a parent already resolved the
+  // whole session/segment, share that map instead of reassigning.
+  const localAwaiting = useMemo(() => {
+    if (inheritedAwaiting) return inheritedAwaiting;
     const steps = collectToolSteps(nodes);
-    const candidates: AwaitingStepCandidate[] = steps.map((s, order) => ({
-      key: s.id,
-      toolUseId: s.use.tool_use_id,
-      command: commandFromToolInput((s.use.tool_input ?? {}) as Record<string, unknown>),
-      hasResult: Boolean(s.result),
-      order,
-      useTs: s.use.ts,
-    }));
-    const sessionCards = interactions.filter((ix) => ix.session_id === p.sid && (!p.mid || ix.machine_id === p.mid));
-    return assignAwaitingSteps(sessionCards, candidates);
-  }, [interactions, nodes, p.sid, p.mid]);
+    const candidates = candidatesFromToolSteps(steps);
+    return assignAwaitingSteps(interactions, candidates, { mid: p.mid, sid: p.sid });
+  }, [interactions, nodes, p.sid, p.mid, inheritedAwaiting]);
+  const awaitingKeys = inheritedAwaiting ?? localAwaiting;
   const runs: (WorkNode | ToolStep[] | TaskRun)[] = [];
   for (const n of shown) {
     const last = runs[runs.length - 1];
@@ -426,7 +425,8 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
     }
   }
   return (
-    <>
+    <AwaitingMapContext.Provider value={awaitingKeys}>
+      <>
       {runs.map((run) =>
         Array.isArray(run) ? (
           <div key={run[0].id} className="flex min-w-0 flex-col">
@@ -444,8 +444,21 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
           <StepView key={run.step.id} step={run.step} p={p} live={live} fade={fade} awaitingApproval={awaitingKeys.has(run.step.id)} />
         ),
       )}
-    </>
+      </>
+    </AwaitingMapContext.Provider>
   );
+}
+
+/** Session/segment-wide provider that resolves command-only cards once over every tool step and shares the resulting
+ *  set through {@link AwaitingMapContext}, so nested groups and adjacent segments/WorkNodes never re-claim a card. */
+export function SessionAwaitingProvider({ mid, sid, steps, children }: { mid: string; sid: string; steps: readonly Step[]; children: ReactNode }) {
+  const interactions = useStore((s) => s.interactions);
+  const value = useMemo(() => {
+    const toolSteps = steps.filter((s): s is ToolStep => s.kind === "tool");
+    const candidates = candidatesFromToolSteps(toolSteps);
+    return assignAwaitingSteps(interactions, candidates, { mid, sid });
+  }, [interactions, steps, mid, sid]);
+  return <AwaitingMapContext.Provider value={value}>{children}</AwaitingMapContext.Provider>;
 }
 
 /** Words that fade in if they just came in: each reads its own id in fresh-words.ts, so a new reply renders its own

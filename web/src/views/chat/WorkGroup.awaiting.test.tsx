@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { WorkNodes } from "./WorkGroup";
+import { WorkNodes, SessionAwaitingProvider, collectToolSteps } from "./WorkGroup";
+import { assignAwaitingSteps, candidatesFromToolSteps } from "../../lib/approval-wait";
 import { getState, reset } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Item } from "../../lib/types";
@@ -77,5 +78,80 @@ describe("WorkNodes command-only approval assignment (review r2)", () => {
     };
     const html = renderToStaticMarkup(<WorkNodes nodes={[{ kind: "step", step: finished }]} p={props} />);
     expect(html).not.toContain(t("chat-actionrow.status_awaiting_approval"));
+  });
+
+  it("command-matches a card that has an id to a step missing its id (mixed old data)", () => {
+    const idCard = { ...commandOnlyCard(), tool_use_id: "u_card" };
+    Object.assign(getState(), { interactions: [idCard] });
+    const base = step("noid", "toolu_x", 2);
+    const noIdStep: ToolStep = { ...base, use: { ...base.use, tool_use_id: undefined } };
+    const html = renderToStaticMarkup(<WorkNodes nodes={[{ kind: "step", step: noIdStep }]} p={props} />);
+    expect(html).toContain(t("chat-actionrow.status_awaiting_approval"));
+  });
+
+  it("shares one session assignment across two parallel WorkNodes (segments)", () => {
+    Object.assign(getState(), { interactions: [commandOnlyCard()] });
+    const a = step("a", "toolu_a", -5);
+    const b = step("b", "toolu_b", 2);
+    const html = renderToStaticMarkup(
+      <SessionAwaitingProvider mid="m" sid="s" steps={[a, b]}>
+        <WorkNodes nodes={[{ kind: "step", step: a }]} p={props} />
+        <WorkNodes nodes={[{ kind: "step", step: b }]} p={props} />
+      </SessionAwaitingProvider>,
+    );
+    const waiting = t("chat-actionrow.status_awaiting_approval");
+    expect(html.split(`>${waiting}</span>`).length - 1).toBe(1);
+    expect(rowFor(html, "toolu_b")?.textContent).toContain(waiting);
+    expect(rowFor(html, "toolu_a")?.textContent).not.toContain(waiting);
+  });
+
+  it("resolves one card once over identical calls in two nested run groups", () => {
+    const a = step("ga", "toolu_ga", -5);
+    const b = step("gb", "toolu_gb", 2);
+    // Two nested run groups, one identical command each, inside an outer group.
+    const nodes = [
+      {
+        kind: "group" as const, id: "outer", live: true, startedAt: T0, children: [
+          { kind: "group" as const, id: "inner-a", live: true, startedAt: T0, children: [{ kind: "step" as const, step: a }] },
+          { kind: "group" as const, id: "inner-b", live: true, startedAt: T0, children: [{ kind: "step" as const, step: b }] },
+        ],
+      },
+    ];
+    const collected = collectToolSteps(nodes as never);
+    expect(collected.map((s) => s.id)).toEqual(["ga", "gb"]);
+    const card = commandOnlyCard();
+    const set = assignAwaitingSteps([card], candidatesFromToolSteps(collected), { mid: "m", sid: "s" });
+    expect(set.size).toBe(1);
+    expect([...set]).toEqual(["gb"]);
+  });
+
+  it("renders only the selected row waiting across two nested run groups", () => {
+    Object.assign(getState(), { interactions: [commandOnlyCard()] });
+    const a = step("ga", "toolu_ga", -5);
+    const b = step("gb", "toolu_gb", 2);
+    const nodes = [
+      {
+        kind: "group" as const, id: "outer", live: true, startedAt: T0, children: [
+          { kind: "group" as const, id: "inner-a", live: true, startedAt: T0, children: [{ kind: "step" as const, step: a }] },
+          { kind: "group" as const, id: "inner-b", live: true, startedAt: T0, children: [{ kind: "step" as const, step: b }] },
+        ],
+      },
+    ];
+    const nestedProps = { ...props, nested: true, rowsLive: true } as unknown as WorkProps;
+    const html = renderToStaticMarkup(<WorkNodes nodes={nodes as never} p={nestedProps} />);
+    const waiting = t("chat-actionrow.status_awaiting_approval");
+    expect(rowFor(html, "toolu_gb")?.textContent).toContain(waiting);
+    expect(rowFor(html, "toolu_ga")?.textContent).not.toContain(waiting);
+    expect(html.split(`>${waiting}</span>`).length - 1).toBe(1);
+  });
+
+  it("assigns two cards to one call exactly once", () => {
+    const one = [{ key: "only", toolUseId: "u1", command: "rm /tmp/scratch.txt", hasResult: false, order: 0 }];
+    const cards = [
+      commandOnlyCard({ id: "c1", created_at: at(5) }),
+      commandOnlyCard({ id: "c2", created_at: at(6) }),
+    ];
+    const set = assignAwaitingSteps(cards, one, { mid: "m", sid: "s" });
+    expect([...set]).toEqual(["only"]);
   });
 });
