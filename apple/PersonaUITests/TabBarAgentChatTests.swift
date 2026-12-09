@@ -79,6 +79,9 @@ final class TabBarAgentChatTests: XCTestCase {
         composer.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "no keyboard")
         settle()
+        // A freshly erased simulator shows the system's one-time swipe-typing tip over the keyboard; it is not ours.
+        let tip = app.buttons.matching(NSPredicate(format: "label IN %@", ["Continue", "继续"])).firstMatch
+        if tip.exists { tip.tap(); settle() }
         XCTAssertFalse(bar.exists, "the bar stayed over the keyboard")
         shot("2-keyboard")
         app.swipeDown(velocity: .slow)
