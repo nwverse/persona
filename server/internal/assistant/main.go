@@ -505,8 +505,11 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext = extmgr.New(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
 		Store: database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token),
-		Logf: log.New(stderr, "extensions: ", log.LstdFlags).Printf,
-		Hub:  lazyHost{c: func() *bus.Client { return bh.Client() }, b: func() *BusHub { return bh }}, Devices: devs,
+		// Only the hub's child shares its loopback and may use hub.json's listener and token directly. A built-in
+		// manager running as a service of its own (including a separate container) or elsewhere uses the relay.
+		HubRemote: deploy != "child",
+		Logf:      log.New(stderr, "extensions: ", log.LstdFlags).Printf,
+		Hub:       lazyHost{c: func() *bus.Client { return bh.Client() }, b: func() *BusHub { return bh }}, Devices: devs,
 		Assistant: func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 			return bh.Answer(ctx, method, params)
 		},
