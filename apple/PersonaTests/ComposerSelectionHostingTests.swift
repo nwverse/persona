@@ -6,7 +6,7 @@ import Testing
 import UIKit
 
 @MainActor @Suite(.serialized) struct ComposerSelectionHostingTests {
-    @MainActor @Observable private final class Draft {
+    @MainActor @Observable final class Draft {
         var text = ""
         var selection: TextSelection?
     }
