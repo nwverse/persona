@@ -1147,7 +1147,7 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   (`Theme.Shell.tabBarSlot`), the row **narrower than the screen and centred**, and the chosen place on **a button's
   capsule** (`tabBarBackingWidth` × `tabBarBackingHeight` in `Theme.Fill.pressed`, the design system's selected fill,
   which reads in both modes). This is the user's own decision of 2026-12-08 (#26731), from a reference picture of
-  another app's bar: "宽度窄一点，然后有按钮样式衬底". It replaced the 2026-12-06 choice of symbols spread along the whole
+  another app's bar: a narrower bar, with a button-like backing behind the chosen item. It replaced the 2026-12-06 choice of symbols spread along the whole
   foot with no box around the chosen one. Five slots (Assistant, Agents, two pins, More — the most the bar holds) are
   320 pt, so a bar with pins looks the same, only longer. The chosen place's symbol is in the text
   color and the others in the quiet one; chosen Assistant shows the persona's face, as the Duo's bar does. A page's
