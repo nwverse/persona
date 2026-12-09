@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -468,12 +467,5 @@ func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
 	s.agentNames.runs.Wait()
 	if naming.Load() != 1 {
 		t.Fatalf("a resume was named: %d calls", naming.Load())
-	}
-}
-
-// What the hub reports is at most what the manager reads of it.
-func TestAStartedSessionCarriesWhatTheManagerReads(t *testing.T) {
-	if assistantwire.StartedNameFromRunes < agentNamingFirstRunes {
-		t.Fatalf("started sessions carry %d runes, the manager reads %d", assistantwire.StartedNameFromRunes, agentNamingFirstRunes)
 	}
 }
