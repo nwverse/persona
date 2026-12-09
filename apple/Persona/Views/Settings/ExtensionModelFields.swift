@@ -115,11 +115,15 @@ nonisolated enum ExtensionModelFields {
 
     // MARK: Siblings
 
-    /// A sibling field's text in the same object or list row; its default when the row has none; "" otherwise.
+    /// A sibling field's text in the same object or list row; when the row holds no text there (absent, null or not
+    /// a string), that field's default text; "" otherwise.
     static func sibling(_ name: String?, in scope: [String: JSONValue], fields: [ExtensionField]) -> String {
         guard let name, !name.isEmpty else { return "" }
-        if let value = scope[name] { return value.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-        return fields.first { $0.name == name }?.default?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if case .string(let value)? = scope[name] { return value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if case .string(let value)? = fields.first(where: { $0.name == name })?.default {
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
     }
 
     /// The list a model field reads: its launcher sibling's and, when it has one, its machine sibling's value.
@@ -137,22 +141,34 @@ nonisolated enum ExtensionModelFields {
 
     // MARK: Models
 
-    /// A model's display name beside its id ("Opus 5.5 (opus)"), or the id alone when they are the same.
+    /// A model's name as the web's `modelName` says it: the list's own name when it is not just the id (without a
+    /// context-window qualifier), else the id as people read it ("synth-alpha" → "Synth Alpha").
+    static func name(_ model: AgentModel) -> String {
+        let name = model.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? model.id : model.name
+        if name.lowercased() != model.id.lowercased() { return ModelNames.withoutContextQualifier(name).name }
+        let display = ModelNames.displayName(model.id)
+        return display.isEmpty ? model.id : display
+    }
+
+    /// A model's name beside its id ("Opus 5.5 (opus)"), or the id alone when they are the same.
     static func label(_ model: AgentModel) -> String {
-        let display = model.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = name(model).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !display.isEmpty, display.lowercased() != model.id.lowercased() else { return model.id }
         return "\(display) (\(model.id))"
     }
 
-    /// The models to offer: the list's own (no typed ones, no `default` placeholder), each id once.
+    /// The models to offer: the list's own (no typed ones, no `default` placeholder), each id once, trimmed.
     static func choices(_ catalog: LauncherModels?) -> [AgentModel] {
         var seen: Set<String> = []
-        return (catalog?.models ?? []).filter { m in
+        var out: [AgentModel] = []
+        for m in catalog?.models ?? [] {
             let id = m.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !m.custom, !id.isEmpty, id.lowercased() != "default", !seen.contains(id) else { return false }
-            seen.insert(id)
-            return true
+            guard !m.custom, !id.isEmpty, id.lowercased() != "default", seen.insert(id).inserted else { continue }
+            var choice = m
+            choice.id = id
+            out.append(choice)
         }
+        return out
     }
 
     /// The listed model `id` names: by id, then by a folded alias, then by the model an alias stands for.
@@ -192,7 +208,7 @@ nonisolated enum ExtensionModelFields {
             state.warning = .locked(launcher: launcher)
         } else if !model.isEmpty, catalog != nil, policy == .fixed, matched == nil {
             state.warning = .notOffered(model: model, launcher: launcher)
-        } else if entry?.error != nil, entry?.loading != true, catalog == nil {
+        } else if entry?.error?.isEmpty == false, entry?.loading != true, catalog == nil {
             state.warning = .loadFailed(launcher: launcher)
         }
         return state
@@ -253,8 +269,28 @@ nonisolated enum ExtensionModelFields {
 
     // MARK: Changes the user makes
 
-    private static func text(_ row: [String: JSONValue], _ key: String) -> String {
-        row[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    /// A row's text at key, trimmed; "" when it holds none (absent, null or not a string).
+    static func text(_ row: [String: JSONValue], _ key: String) -> String {
+        guard case .string(let value)? = row[key] else { return "" }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A launcher edit, picked from the hub's list or typed while that list is not in: what to set in its row now, and
+    /// the model list to read before the rest can be cleared (nil: nothing waits). Now: the launcher, and the model and
+    /// effort fields following it that no longer apply when its list is known or no launcher is left. Once `pending`
+    /// is read, `clearsAfterLauncherChange` names the rest, if the row still names that launcher (`text`).
+    static func launcherEdit(_ launcher: String?, field name: String, row: [String: JSONValue], fields: [ExtensionField],
+                             catalog: (ExtensionModelCatalogRef) -> LauncherModels?) -> (updates: [String: JSONValue?], pending: ExtensionModelCatalogRef?) {
+        var updates: [String: JSONValue?] = [name: launcher.flatMap { $0.isEmpty ? nil : JSONValue.string($0) }]
+        guard let model = fields.first(where: { $0.format == "model" && $0.launcherField == name }) else { return (updates, nil) }
+        let newLauncher = launcher?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ref = ExtensionModelCatalogRef(launcher: newLauncher, machine: sibling(model.machineField, in: row, fields: fields))
+        let known = newLauncher.isEmpty ? nil : catalog(ref)
+        guard newLauncher.isEmpty || known != nil else { return (updates, ref) }
+        for clear in clearsAfterLauncherChange(fields: fields, row: row, launcherField: name, newLauncher: newLauncher, catalog: known) {
+            updates.updateValue(nil, forKey: clear)
+        }
+        return (updates, nil)
     }
 
     /// The fields of a row (by name) to clear when the user picks `newLauncher` on `launcherField`: with no launcher,
@@ -354,7 +390,7 @@ nonisolated enum ExtensionModelFields {
             await read.value
             return
         }
-        if let entry = entries[ref], entry.error == nil, !entry.loading { return }
+        if let entry = entries[ref], (entry.error ?? "").isEmpty, !entry.loading { return }
         entries[ref] = ExtensionModelCatalogEntry(catalog: entries[ref]?.catalog, loading: true)
         let generation = generation
         let read = Task { [weak self] in

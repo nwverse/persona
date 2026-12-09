@@ -538,6 +538,11 @@ private struct ExtensionConfigEditorContent: View {
     /// The model lists the form's model and effort pickers read (#26266).
     @State private var catalogs = ExtensionModelCatalogs()
 
+    private struct CatalogTaskID: Equatable {
+        var manager: String?
+        var refs: [ExtensionModelCatalogRef]
+    }
+
     private struct PendingConfirmAction: Identifiable {
         var id: String
         var title: String
@@ -589,7 +594,7 @@ private struct ExtensionConfigEditorContent: View {
                                 pickModel(picked, at: path, scopeFields: scopeFields)
                             },
                             onPickLauncher: { path, picked, scopeFields in
-                                Task { await pickLauncher(picked, at: path, scopeFields: scopeFields) }
+                                editLauncher(picked, at: path, scopeFields: scopeFields)
                             },
                             onConfirmAction: { id, title, message, action in
                                 pendingConfirm = PendingConfirmAction(id: id, title: title, message: message, onConfirm: action)
@@ -632,7 +637,8 @@ private struct ExtensionConfigEditorContent: View {
             await loadLaunchersIfNeeded()
         }
         .onChange(of: scopedManagerID) { catalogs.reset() }
-        .task(id: ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig)) {
+        // Again when a launcher or computer changes, or the assistant (whose lists the reset dropped).
+        .task(id: CatalogTaskID(manager: scopedManagerID, refs: ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig))) {
             guard let load = catalogLoader else { return }
             await catalogs.ensureAll(ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig), load: load)
         }
@@ -724,38 +730,27 @@ private struct ExtensionConfigEditorContent: View {
         commit(Self.setting(updates, in: Array(path.dropLast()), of: config))
     }
 
-    /// Picks a launcher; the models and efforts that follow it and no longer apply are cleared once its list is known.
-    private func pickLauncher(_ picked: String?, at path: [String], scopeFields: [ExtensionField]) async {
-        guard let name = path.last,
-              let modelField = scopeFields.first(where: { $0.format == "model" && $0.launcherField == name }) else {
-            applyEdit(path: path, value: picked.map(JSONValue.string))
-            return
-        }
+    /// Every launcher edit, picked or typed (`ExtensionModelFields.launcherEdit`): the launcher now, and the models
+    /// and efforts that follow it and no longer apply once its list is known, if the row still names it then.
+    private func editLauncher(_ picked: String?, at path: [String], scopeFields: [ExtensionField]) {
+        guard let name = path.last else { return }
         let parent = Array(path.dropLast())
-        let newLauncher = picked?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let config = activeConfig
-        let machine = ExtensionModelFields.sibling(modelField.machineField, in: Self.scope(of: path, in: config), fields: scopeFields)
-        let ref = ExtensionModelCatalogRef(launcher: newLauncher, machine: machine)
-        let clears = { (config: [String: JSONValue], catalog: LauncherModels?) in
-            ExtensionModelFields.clearsAfterLauncherChange(fields: scopeFields, row: Self.scope(of: path, in: config), launcherField: name,
-                                                          newLauncher: newLauncher, catalog: catalog)
+        let edit = ExtensionModelFields.launcherEdit(picked, field: name, row: Self.scope(of: path, in: config), fields: scopeFields) {
+            catalogs.entry($0)?.catalog
         }
-        var updates: [String: JSONValue?] = [name: picked.map(JSONValue.string)]
-        let known = catalogs.entry(ref)?.catalog
-        if newLauncher.isEmpty || known != nil {
-            for clear in clears(config, known) { updates.updateValue(nil, forKey: clear) }
-            commit(Self.setting(updates, in: parent, of: config))
-            return
+        commit(Self.setting(edit.updates, in: parent, of: config))
+        guard let ref = edit.pending, let load = catalogLoader else { return }
+        Task {
+            await catalogs.ensure(ref, load: load)
+            let now = currentConfig
+            let row = Self.scope(of: path, in: now)
+            guard ExtensionModelFields.text(row, name) == ref.launcher, let catalog = catalogs.entry(ref)?.catalog else { return }
+            let later = ExtensionModelFields.clearsAfterLauncherChange(fields: scopeFields, row: row, launcherField: name,
+                                                                       newLauncher: ref.launcher, catalog: catalog)
+            guard !later.isEmpty else { return }
+            commit(Self.setting(Dictionary(uniqueKeysWithValues: later.map { ($0, JSONValue?.none) }), in: parent, of: now))
         }
-        commit(Self.setting(updates, in: parent, of: config))
-        guard let load = catalogLoader else { return }
-        await catalogs.ensure(ref, load: load)
-        let now = currentConfig
-        guard Self.scope(of: path, in: now)[name]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) == newLauncher,
-              let catalog = catalogs.entry(ref)?.catalog else { return }
-        let later = clears(now, catalog)
-        guard !later.isEmpty else { return }
-        commit(Self.setting(Dictionary(uniqueKeysWithValues: later.map { ($0, JSONValue?.none) }), in: parent, of: now))
     }
 }
 
@@ -948,15 +943,14 @@ private struct ExtensionConfigFieldSlice: View {
                         current: currentValue?.string,
                         launchers: launchers
                     )
-                    // A launcher a model field follows clears what it no longer offers (#26266).
-                    let followed = scopeFields.contains { $0.picksModel && $0.launcherField == field.name }
+                    // Through the launcher edit, as a typed one: its followers clear what no longer applies (#26266).
                     ExtensionStringChoicePickerControl(
                         label: field.label,
                         choices: pickerChoices,
                         value: currentValue?.string,
                         disabled: disabled,
                         fieldID: fieldID,
-                        onUpdate: { followed ? onPickLauncher(path, $0?.string, scopeFields) : onUpdate(path, $0) }
+                        onUpdate: { onPickLauncher(path, $0?.string, scopeFields) }
                     )
                 } else {
                     Text(field.label).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
@@ -964,7 +958,14 @@ private struct ExtensionConfigFieldSlice: View {
                         field.default?.string ?? field.label,
                         text: Binding(
                             get: { currentValue?.string ?? "" },
-                            set: { text in onUpdate(path, text.isEmpty ? nil : .string(text)) }
+                            set: { text in
+                                // A launcher typed while the hub's launchers are not in edits as a picked one does.
+                                if field.format == "launcher" {
+                                    onPickLauncher(path, text.isEmpty ? nil : text, scopeFields)
+                                } else {
+                                    onUpdate(path, text.isEmpty ? nil : .string(text))
+                                }
+                            }
                         )
                     )
                     .textInputAutocapitalization(.never)

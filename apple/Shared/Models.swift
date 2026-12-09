@@ -1069,7 +1069,7 @@ nonisolated struct LauncherModels: Codable, Hashable, Sendable {
     var supportsStartModel: Bool? = nil
     var localDefault: LocalCLIDefault? = nil
     /// How the launcher's channel treats a model it does not list (#26266): "fixed" takes only its own, "passthrough"
-    /// any ID. Absent from an older hub (`isFixedModelPolicy` then decides from `locked` and the agent).
+    /// any ID. Absent (or empty) from an older hub: `isFixedModelPolicy` then decides from `locked` and the agent.
     var modelPolicy: String? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -1092,7 +1092,8 @@ nonisolated struct LauncherModels: Codable, Hashable, Sendable {
     /// Only the listed models can be picked (the web's `isFixedModelPolicy`): the launcher passes its own model, the
     /// channel says it is fixed, or an older hub says nothing and the agent takes no typed ID.
     var isFixedModelPolicy: Bool {
-        locked?.isEmpty == false || modelPolicy == "fixed" || (modelPolicy == nil && !Self.takesTypedModel(agent: agent))
+        locked?.isEmpty == false || modelPolicy == "fixed"
+            || ((modelPolicy ?? "").isEmpty && !Self.takesTypedModel(agent: agent))
     }
 }
 

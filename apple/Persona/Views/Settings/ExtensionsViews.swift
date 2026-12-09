@@ -816,11 +816,10 @@ struct ExtensionFieldRow: View {
                                                                               machines: AssistantSettingsRequestScope(group: model.hub?.group ?? "", manager: page.manager, roster: model.managerRoster)
                                                                                 .machines(model).map { ($0.id, $0.name, $0.os) }))
             } else if field.picksLauncher, let launchers = page.launchers {
-                // A launcher a model field follows clears what it no longer offers (#26266).
-                let followed = scopeFields.contains { $0.picksModel && $0.launcherField == field.name }
+                // Through `editLauncher`, as a typed one: its model and effort followers clear what no longer applies (#26266).
                 ExtensionChoicePicker(title: title, placeholder: placeholder, path: path, page: page,
                                       choices: ExtensionPickerChoice.launchers(current: page.value(path)?.string, launchers: launchers),
-                                      onPick: followed ? { picked in Task { await page.pickLauncher(picked, at: path, scopeFields: scopeFields) } } : nil)
+                                      onPick: { picked in _ = page.editLauncher(picked, at: path, scopeFields: scopeFields) })
             } else if field.type == "integer" || field.type == "number" {
                 labeled {
                     HStack(spacing: Theme.Space.s) {
@@ -839,8 +838,7 @@ struct ExtensionFieldRow: View {
                 }
             } else {
                 labeled {
-                    TextField(placeholder, text: Binding(get: { page.value(path)?.string ?? "" },
-                                                         set: { page.set($0.isEmpty ? nil : .string($0), at: path) }))
+                    TextField(placeholder, text: page.textBinding(field, at: path, scopeFields: scopeFields))
                         .keyboardType(field.format == "uri" ? .URL : field.format == "email" ? .emailAddress : .default)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -908,6 +906,20 @@ struct ExtensionFieldRow: View {
             page.numberText[key] = text
             let t = text.trimmingCharacters(in: .whitespaces)
             if t.isEmpty { page.set(nil, at: path) } else if let n = Double(t) { page.set(.number(n), at: path) }
+        })
+    }
+}
+
+extension ExtensionModel {
+    /// What a typed field edits: its text, "" removing it. A launcher typed while the hub's launchers are not in goes
+    /// through `editLauncher`, as a picked one does, so its model and effort followers clear what no longer applies.
+    func textBinding(_ field: ExtensionField, at path: [String], scopeFields: [ExtensionField]) -> Binding<String> {
+        Binding(get: { self.value(path)?.string ?? "" }, set: { text in
+            if field.format == "launcher" {
+                self.editLauncher(text.isEmpty ? nil : text, at: path, scopeFields: scopeFields)
+            } else {
+                self.set(text.isEmpty ? nil : .string(text), at: path)
+            }
         })
     }
 }

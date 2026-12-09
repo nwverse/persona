@@ -49,6 +49,10 @@ struct ExtensionModelPicker: View {
             }
         }
         .onChange(of: launcher) { customOpen = false }
+        // As the web: a value the list has, or a channel that turns out fixed, closes the typed ID's field.
+        .onChange(of: state.matched == nil && state.policy == .passthrough, initial: true) { _, typedAllowed in
+            if !typedAllowed { customOpen = false }
+        }
     }
 
     @ViewBuilder private func picker(_ state: ExtensionModelFields.ModelState) -> some View {
