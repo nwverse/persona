@@ -15618,6 +15618,52 @@
         }
       }
     },
+    "%lld verified": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld verified"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld件を確認済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %1$lld 项"
+          }
+        }
+      }
+    },
+    "%lld verified · %lld still to review": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld verified · %2$lld still to review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld件を確認済み · 残り%2$lld件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %1$lld 项 · 还有 %2$lld 项待验收"
+          }
+        }
+      }
+    },
     "%lld videos [Queue Strip]": {
       "localizations": {
         "en": {
@@ -21136,6 +21182,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "録音から AI が作成しました。重要な内容は確認してください。"
+          }
+        }
+      }
+    },
+    "Accept %lld tasks?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accept %1$lld tasks?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld件のタスクを承認しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认通过 %1$lld 项待办？"
+          }
+        }
+      }
+    },
+    "Accept All": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accept All"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて承認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部通过"
+          }
+        }
+      }
+    },
+    "Accept All %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accept All %1$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld件をすべて承認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部通过 %1$lld 项"
+          }
+        }
+      }
+    },
+    "Accept All needs a hub update. You can still accept tasks one by one.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accept All needs a hub update. You can still accept tasks one by one."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一括承認にはハブの更新が必要です。タスクは個別に承認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新 Hub 后即可全部通过。你仍可逐项验收。"
           }
         }
       }
@@ -43867,6 +44005,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法加载网页数据"
+          }
+        }
+      }
+    },
+    "Couldn't accept tasks. Try again or accept them one by one.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't accept tasks. Try again or accept them one by one."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを承認できませんでした。もう一度試すか、個別に承認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能完成验收。请重试，或逐项验收。"
           }
         }
       }
@@ -84891,29 +85052,6 @@
       },
       "extractionState": "manual"
     },
-    "Double-tap to dictate, or switch back to the keyboard.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Double-tap to dictate, or switch back to the keyboard."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "轻点两下开始听写，或切换回键盘输入。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ダブルタップして音声入力を開始するか、キーボードに戻ります。"
-          }
-        }
-      }
-    },
     "Down": {
       "localizations": {
         "en": {
@@ -105883,29 +106021,6 @@
       },
       "extractionState": "manual"
     },
-    "Hold to Add Note": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to Add Note"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "按住 补充说明"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しして補足を追加"
-          }
-        }
-      }
-    },
     "Hold to Transcribe": {
       "extractionState": "manual",
       "localizations": {
@@ -105925,52 +106040,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "長押しして文字入力"
-          }
-        }
-      }
-    },
-    "Hold to add note": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to add note"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可按住 补充说明"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しで補足"
-          }
-        }
-      }
-    },
-    "Hold to speak": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to speak"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请按住说话"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しして話してください"
           }
         }
       }
@@ -133178,6 +133247,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Questions, decisions, and approvals still need individual attention.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Questions, decisions, and approvals still need individual attention."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "質問、判断、承認依頼は個別に対応してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "问题、决策和审批仍需逐项处理。"
+          }
+        }
+      }
     },
     "monitoring [Still Running]": {
       "comment": "One thing a closed task's Agent still runs, after “is still” (the web's todos.still_running_*)",
@@ -186470,98 +186562,6 @@
         }
       }
     },
-    "Release to Cancel": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Cancel"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 取消"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離してキャンセル"
-          }
-        }
-      }
-    },
-    "Release to Edit": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Edit"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 回填编辑"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離して編集"
-          }
-        }
-      }
-    },
-    "Release to Queue": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Queue"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 排队发送"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離してキューに追加"
-          }
-        }
-      }
-    },
-    "Release to Send": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Send"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 发送"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離して送信"
-          }
-        }
-      }
-    },
     "Released [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -213895,29 +213895,6 @@
         }
       }
     },
-    "Slide right to edit": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Slide right to edit"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "右上滑编辑"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "右上にスライドで編集"
-          }
-        }
-      }
-    },
     "Slide to cancel": {
       "localizations": {
         "en": {
@@ -213936,29 +213913,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "滑动取消"
-          }
-        }
-      }
-    },
-    "Slide up to cancel": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Slide up to cancel"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上滑取消"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上にスライドでキャンセル"
           }
         }
       }
@@ -215383,29 +215337,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Speak now…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Speak now…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请说话，正在实时转文字…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "話してください…"
-          }
-        }
-      }
     },
     "Speaker [Call Control]": {
       "localizations": {
@@ -223689,52 +223620,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换到 %1$@？"
-          }
-        }
-      }
-    },
-    "Switch to Hold to Talk": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch to Hold to Talk"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换为按住转文字"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押し音声入力に切り替え"
-          }
-        }
-      }
-    },
-    "Switch to Keyboard": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch to Keyboard"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换为键盘输入"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "キーボード入力に切り替え"
           }
         }
       }
