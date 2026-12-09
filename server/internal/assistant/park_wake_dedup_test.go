@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -107,5 +108,38 @@ func TestWakeParkWatchTagsReviewAsParkWake(t *testing.T) {
 	}
 	if !g.ParkWake {
 		t.Fatal("wakeParkWatch review missing ParkWake marker")
+	}
+}
+
+// applyParkWakeOn (a named external reply waking a someone_else park) is the same
+// external-event review round as a watch hit: its review must carry ParkWake so
+// an unchanged worker answer cannot swallow it (#26188 ma-review).
+func TestApplyParkWakeOnTagsReviewAsParkWake(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	holdDigest(s)
+	parkAt := time.Now().UTC()
+	wakeOn := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Since: parkAt.Add(-time.Hour)}
+	if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+		v.State = reviewParked
+		v.Reviews = append(v.Reviews, TaskReview{
+			At: parkAt, Verdict: reviewParked, WaitingOn: parkSomeoneElse,
+			Evidence: &ParkEvidence{Kind: "wake_on", WakeOn: wakeOn},
+		})
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.applyParkWakeOn(t.Context(), task.ID, parkAt, wakeOn,
+		&schedule.TaskWakeReplies{At: time.Now(), IDs: []string{"m1"}, Text: "done"}, time.Now())
+
+	b := &s.supervise
+	b.mu.Lock()
+	g, ok := b.pending[task.ID+"|"+sigReview]
+	b.mu.Unlock()
+	if !ok {
+		t.Fatal("applyParkWakeOn did not gather a sigReview")
+	}
+	if !g.ParkWake {
+		t.Fatal("applyParkWakeOn review missing ParkWake marker")
 	}
 }
