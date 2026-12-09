@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -20,7 +21,7 @@ import (
 func TestUrgentCallOffPushesInstead(t *testing.T) {
 	ct := newCallTest(t, false, nil)
 	out := ct.call(moneyLoss)
-	if !strings.Contains(out, "Did not ring") || !strings.Contains(out, skipOff) || ct.hub.ringCount() != 0 {
+	if !strings.Contains(out, "Did not ring") || !strings.Contains(out, urgentcall.SkipOff) || ct.hub.ringCount() != 0 {
 		t.Fatalf("answer %q, rings %d", out, ct.hub.ringCount())
 	}
 	ct.f.mu.Lock()
@@ -38,7 +39,7 @@ func TestUrgentCallRuleRings(t *testing.T) {
 		t.Fatalf("answer %q, rings %d", out, ct.hub.ringCount())
 	}
 	c := ct.st.only(t)
-	if c.State != callRinging || c.Attempt != 1 || c.Step != stepRingTimeout || c.RuleID != "money_loss" || c.RuleText == "" || c.Conversation != "conv" {
+	if c.State != urgentcall.CallRinging || c.Attempt != 1 || c.Step != urgentcall.StepRingTimeout || c.RuleID != "money_loss" || c.RuleText == "" || c.Conversation != "conv" {
 		t.Fatalf("call %+v", c)
 	}
 	if r := ct.hub.rings[0]; r.ID.String() != c.ID || r.Title != "云账单扣费失控" || r.ConversationID != "conv" || r.Attempt != 1 {
@@ -68,19 +69,19 @@ func TestUrgentCallGates(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		args   map[string]any
-		edit   func(*urgentCallSettings)
+		edit   func(*urgentcall.CallSettings)
 		reason string
 	}{
-		{"unknown rule", with(map[string]any{"rule": "weather"}), nil, skipNoRule},
-		{"deleted rule", moneyLoss, func(s *urgentCallSettings) { s.Rules = s.Rules[1:] }, skipNoRule},
-		{"no happening", with(map[string]any{"happening": "涨了"}), nil, skipNoHappening},
-		{"nothing to do", with(map[string]any{"body": nil}), nil, skipNoAction},
-		{"card not pending", with(map[string]any{"interaction_id": "ix_gone"}), nil, skipNoAction},
-		{"quiet hours", moneyLoss, func(s *urgentCallSettings) { s.Quiet = &urgentQuiet{Start: "00:00", End: "23:59"} }, skipQuiet},
+		{"unknown rule", with(map[string]any{"rule": "weather"}), nil, urgentcall.SkipNoRule},
+		{"deleted rule", moneyLoss, func(s *urgentcall.CallSettings) { s.Rules = s.Rules[1:] }, urgentcall.SkipNoRule},
+		{"no happening", with(map[string]any{"happening": "涨了"}), nil, urgentcall.SkipNoHappening},
+		{"nothing to do", with(map[string]any{"body": nil}), nil, urgentcall.SkipNoAction},
+		{"card not pending", with(map[string]any{"interaction_id": "ix_gone"}), nil, urgentcall.SkipNoAction},
+		{"quiet hours", moneyLoss, func(s *urgentcall.CallSettings) { s.Quiet = &urgentcall.Quiet{Start: "00:00", End: "23:59"} }, urgentcall.SkipQuiet},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ct := newCallTest(t, true, c.edit)
-			if c.name == "quiet hours" && (&urgentQuiet{Start: "00:00", End: "23:59"}).inQuiet(time.Now().In(ct.s.location(context.Background()))) == false {
+			if c.name == "quiet hours" && (&urgentcall.Quiet{Start: "00:00", End: "23:59"}).InQuiet(time.Now().In(ct.s.location(context.Background()))) == false {
 				t.Skip("the one minute outside the quiet hours")
 			}
 			out := ct.call(c.args)
@@ -96,7 +97,7 @@ func TestUrgentCallGates(t *testing.T) {
 func TestUrgentCallShortOwnerQuote(t *testing.T) {
 	ct := newCallTest(t, true, nil)
 	out := ct.call(map[string]any{"title": "部署出问题", "why": "owner_asked", "owner_quote": "打给", "body": "登录失败率 18%，要不要回滚？"})
-	if !strings.Contains(out, skipNoQuote) || ct.hub.ringCount() != 0 || len(ct.pushTitles()) != 1 {
+	if !strings.Contains(out, urgentcall.SkipNoQuote) || ct.hub.ringCount() != 0 || len(ct.pushTitles()) != 1 {
 		t.Fatalf("answer %q", out)
 	}
 }
@@ -104,18 +105,18 @@ func TestUrgentCallShortOwnerQuote(t *testing.T) {
 // TestUrgentCallCapAndRepeats: one matter rings once; the day's cap counts matters, and two matters keep 10 minutes
 // apart.
 func TestUrgentCallCapAndRepeats(t *testing.T) {
-	ct := newCallTest(t, true, func(s *urgentCallSettings) { s.DailyCap = 1 })
+	ct := newCallTest(t, true, func(s *urgentcall.CallSettings) { s.DailyCap = 1 })
 	ct.call(moneyLoss)
-	if out := ct.call(moneyLoss); !strings.Contains(out, skipAlreadyCalled) {
+	if out := ct.call(moneyLoss); !strings.Contains(out, urgentcall.SkipAlreadyCalled) {
 		t.Fatalf("same matter: %q", out)
 	}
 	other := map[string]any{"title": "删库", "why": "rule", "rule": "agent_disaster", "happening": "Agent 在生产库删了 users 表", "body": "已停掉它，要不要从备份恢复？"}
-	if out := ct.call(other); !strings.Contains(out, skipCap) {
+	if out := ct.call(other); !strings.Contains(out, urgentcall.SkipCap) {
 		t.Fatalf("over the cap: %q", out)
 	}
 	ct2 := newCallTest(t, true, nil)
 	ct2.call(moneyLoss)
-	if out := ct2.call(other); !strings.Contains(out, skipSpacing) {
+	if out := ct2.call(other); !strings.Contains(out, urgentcall.SkipSpacing) {
 		t.Fatalf("within 10 minutes: %q", out)
 	}
 }
@@ -128,7 +129,7 @@ func TestUrgentCallNoPhone(t *testing.T) {
 	if !strings.Contains(out, "Could not ring") || len(ct.pushTitles()) != 1 {
 		t.Fatalf("answer %q, pushes %v", out, ct.pushTitles())
 	}
-	if c := ct.st.only(t); c.State != callFailed || c.NextAt != nil {
+	if c := ct.st.only(t); c.State != urgentcall.CallFailed || c.NextAt != nil {
 		t.Fatalf("call %+v", c)
 	}
 	ct.hub.phones = 1
@@ -146,22 +147,22 @@ func TestUrgentCallMissedRetriesThenReminds(t *testing.T) {
 	id := ct.st.only(t).ID
 	ct.report(id, `{"state":"missed"}`)
 	c := ct.st.only(t)
-	if c.State != callMissed || c.Step != stepRetry || len(ct.pushTitles()) != 0 {
+	if c.State != urgentcall.CallMissed || c.Step != urgentcall.StepRetry || len(ct.pushTitles()) != 0 {
 		t.Fatalf("after the first miss %+v, pushes %v", c, ct.pushTitles())
 	}
-	ct.s.urgentDue(ctx, c.NextAt.Add(time.Second))
+	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second))
 	c = ct.st.only(t)
-	if c.State != callRinging || c.Attempt != 2 || ct.hub.ringCount() != 2 {
+	if c.State != urgentcall.CallRinging || c.Attempt != 2 || ct.hub.ringCount() != 2 {
 		t.Fatalf("the retry %+v, rings %d", c, ct.hub.ringCount())
 	}
 	ct.report(id, `{"state":"missed"}`)
 	c = ct.st.only(t)
-	if c.State != callMissed || c.Step != stepRemind || len(ct.pushTitles()) != 1 || !strings.Contains(ct.pushTitles()[0], "云账单扣费失控") {
+	if c.State != urgentcall.CallMissed || c.Step != urgentcall.StepRemind || len(ct.pushTitles()) != 1 || !strings.Contains(ct.pushTitles()[0], "云账单扣费失控") {
 		t.Fatalf("after the second miss %+v, pushes %v", c, ct.pushTitles())
 	}
-	ct.s.urgentDue(ctx, c.NextAt.Add(time.Second))
+	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second))
 	c = ct.st.only(t)
-	ct.s.urgentDue(ctx, c.NextAt.Add(time.Second))
+	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second))
 	c = ct.st.only(t)
 	if c.NextAt != nil || c.Reminders != 2 || len(ct.pushTitles()) != 3 || ct.hub.ringCount() != 2 {
 		t.Fatalf("after the reminders %+v, pushes %v, rings %d", c, ct.pushTitles(), ct.hub.ringCount())
@@ -173,8 +174,8 @@ func TestUrgentCallRingTimeout(t *testing.T) {
 	ct := newCallTest(t, true, nil)
 	ct.call(moneyLoss)
 	c := ct.st.only(t)
-	ct.s.urgentDue(context.Background(), c.NextAt.Add(time.Second))
-	if c = ct.st.only(t); c.State != callMissed || c.Step != stepRetry {
+	ct.s.urgentcall().Due(context.Background(), c.NextAt.Add(time.Second))
+	if c = ct.st.only(t); c.State != urgentcall.CallMissed || c.Step != urgentcall.StepRetry {
 		t.Fatalf("after the timeout %+v", c)
 	}
 }
@@ -186,7 +187,7 @@ func TestUrgentCallDeclinedAndAnswered(t *testing.T) {
 	ct.call(moneyLoss)
 	id := ct.st.only(t).ID
 	ct.report(id, `{"state":"declined"}`)
-	if c := ct.st.only(t); c.State != callDeclined || c.NextAt != nil || len(ct.pushTitles()) != 1 {
+	if c := ct.st.only(t); c.State != urgentcall.CallDeclined || c.NextAt != nil || len(ct.pushTitles()) != 1 {
 		t.Fatalf("declined %+v, pushes %v", c, ct.pushTitles())
 	}
 	if w := serve(ct.s, "POST", "/api/v1/assistant/calls/"+id+"/state", `{"state":"answered"}`); w.Code != 409 {
@@ -202,7 +203,7 @@ func TestUrgentCallDeclinedAndAnswered(t *testing.T) {
 	w := serve(ct.s, "GET", "/api/v1/assistant/calls/"+id, "")
 	var v map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &v)
-	if w.Code != 200 || v["state"] != callEnded || v["seconds"] != 125.0 || !strings.Contains(v["transcript"].(string), "停掉") || v["rule"] == nil {
+	if w.Code != 200 || v["state"] != urgentcall.CallEnded || v["seconds"] != 125.0 || !strings.Contains(v["transcript"].(string), "停掉") || v["rule"] == nil {
 		t.Fatalf("view %d %v", w.Code, v)
 	}
 	ct.f.mu.Lock()
@@ -232,13 +233,13 @@ func TestUrgentCardDone(t *testing.T) {
 	ct := newCallTest(t, true, nil)
 	now := time.Now()
 	ctx := context.Background()
-	c := db.UrgentCall{ID: "call_card", MachineID: "mac", Conversation: "conv", Matter: "ix:ix_1", Title: "t", Why: urgentWhyRule,
-		InteractionID: "ix_1", State: callRinging, Attempt: 1, CreatedAt: now}
-	if _, err := ct.s.ringNew(ctx, ct.st, &c, now); err != nil {
+	c := db.UrgentCall{ID: "call_card", MachineID: "mac", Conversation: "conv", Matter: "ix:ix_1", Title: "t", Why: urgentcall.WhyRule,
+		InteractionID: "ix_1", State: urgentcall.CallRinging, Attempt: 1, CreatedAt: now}
+	if _, err := ct.s.urgentcall().RingNew(ctx, ct.st, &c, now); err != nil {
 		t.Fatal(err)
 	}
-	ct.s.urgentCardDone("ix_1")
-	if got := ct.st.only(t); got.State != callCancelled || got.NextAt != nil {
+	ct.s.urgentcall().CardDone("ix_1")
+	if got := ct.st.only(t); got.State != urgentcall.CallCancelled || got.NextAt != nil {
 		t.Fatalf("after the card %+v", got)
 	}
 }
@@ -249,8 +250,8 @@ func TestUrgentSettingsRoutes(t *testing.T) {
 	ct := newCallTest(t, false, nil)
 	w := serve(ct.s, "GET", "/api/v1/assistant/urgent-call", "")
 	var got struct {
-		Settings urgentCallSettings `json:"settings"`
-		CanWrite bool               `json:"can_write"`
+		Settings urgentcall.CallSettings `json:"settings"`
+		CanWrite bool                    `json:"can_write"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &got)
 	if w.Code != 200 || got.Settings.Enabled || got.Settings.DailyCap != 3 || len(got.Settings.Rules) != 3 || !got.CanWrite {
@@ -268,7 +269,7 @@ func TestUrgentSettingsRoutes(t *testing.T) {
 	if tools := ct.s.Tools(context.Background()); slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == "urgent_call" }) {
 		t.Fatal("urgent_call listed while off")
 	}
-	if ct.s.urgentPrompt(context.Background()) != nil {
+	if ct.s.urgentcall().Prompt(context.Background()) != nil {
 		t.Fatal("instructions' section while off")
 	}
 	body := `{"enabled":true,"daily_cap":5,"rules":[{"id":"harm","builtin":true},{"id":"r_kids","text":"接孩子相关的事"}]}`
@@ -284,7 +285,7 @@ func TestUrgentSettingsRoutes(t *testing.T) {
 	if !told {
 		t.Fatal("the hub was not told the tools changed")
 	}
-	p := ct.s.urgentPrompt(context.Background())
+	p := ct.s.urgentcall().Prompt(context.Background())
 	if p == nil || len(p.Rules) != 2 || p.Rules[0].Text != prompts.UrgentRuleBuiltin("harm") || p.Rules[1].Text != "接孩子相关的事" {
 		t.Fatalf("prompt %+v", p)
 	}
@@ -323,15 +324,15 @@ func TestUrgentRulesSetting(t *testing.T) {
 	if out := apply("add", `{"text":"接孩子相关的事"}`); !strings.Contains(out, "already") {
 		t.Fatalf("added twice: %q", out)
 	}
-	set, _ := ct.s.urgentSettings(ctx)
+	set, _ := ct.s.urgentcall().Settings(ctx)
 	kids := set.Rules[len(set.Rules)-1]
 	if len(set.Rules) != 4 || kids.Text != "接孩子相关的事" || kids.Builtin {
 		t.Fatalf("rules %+v", set.Rules)
 	}
 	apply("update", `{"id":"money_loss","text":"信用卡出现陌生扣款"}`)
 	apply("remove", `{"id":"harm"}`)
-	set, _ = ct.s.urgentSettings(ctx)
-	if len(set.Rules) != 3 || set.Rules[0].Text != "信用卡出现陌生扣款" || slices.ContainsFunc(set.Rules, func(r urgentRule) bool { return r.ID == "harm" }) {
+	set, _ = ct.s.urgentcall().Settings(ctx)
+	if len(set.Rules) != 3 || set.Rules[0].Text != "信用卡出现陌生扣款" || slices.ContainsFunc(set.Rules, func(r urgentcall.Rule) bool { return r.ID == "harm" }) {
 		t.Fatalf("rules %+v", set.Rules)
 	}
 	if _, err := ct.s.changeUrgentRules(ctx, "remove", json.RawMessage(`{"id":"nope"}`)); err == nil {
@@ -350,12 +351,12 @@ func TestUrgentCallNorthStar(t *testing.T) {
 	now := time.Now()
 	q := northStarQuery{Since: now.Add(-time.Hour), Until: now.Add(time.Hour)}
 	events := []db.WorkEvent{
-		{At: now, MachineID: "mac", SessionID: "conv", Kind: urgentCallEvent, Detail: map[string]any{"why": urgentWhyRule}},
-		{At: now, MachineID: "mac", SessionID: "conv", Kind: urgentCallEvent, Detail: map[string]any{"why": urgentWhyTest, "test": true}},
-		{At: now, MachineID: "mac", SessionID: "conv", Kind: urgentSkippedEvent, Detail: map[string]any{"reason": skipCap}},
+		{At: now, MachineID: "mac", SessionID: "conv", Kind: urgentcall.CallEvent, Detail: map[string]any{"why": urgentcall.WhyRule}},
+		{At: now, MachineID: "mac", SessionID: "conv", Kind: urgentcall.CallEvent, Detail: map[string]any{"why": urgentcall.WhyTest, "test": true}},
+		{At: now, MachineID: "mac", SessionID: "conv", Kind: urgentcall.SkippedEvent, Detail: map[string]any{"reason": urgentcall.SkipCap}},
 	}
 	in := interruptions(q, convRoles{}, nil, events, func(time.Time) bool { return true })
-	if in.Categories[nsUrgentCall].Count != 1 || in.Total != 1 || in.Excluded.CallSkipped[skipCap] != 1 || in.Excluded.Probe != 1 {
+	if in.Categories[nsUrgentCall].Count != 1 || in.Total != 1 || in.Excluded.CallSkipped[urgentcall.SkipCap] != 1 || in.Excluded.Probe != 1 {
 		t.Fatalf("interruptions %+v (excluded %+v)", in, in.Excluded)
 	}
 }
@@ -377,7 +378,7 @@ func TestUrgentCallRingsTheComputers(t *testing.T) {
 	}
 
 	off := false
-	ct2 := newCallTest(t, true, func(s *urgentCallSettings) { s.RingComputers = &off })
+	ct2 := newCallTest(t, true, func(s *urgentcall.CallSettings) { s.RingComputers = &off })
 	ct2.hub.phones = 0
 	ct2.call(moneyLoss)
 	if r := ct2.hub.rings[0]; r.Computers {
@@ -399,7 +400,7 @@ func TestUrgentSettingsRingComputers(t *testing.T) {
 		t.Helper()
 		w := serve(ct.s, "GET", "/api/v1/assistant/urgent-call", "")
 		var got struct {
-			Settings urgentCallSettings `json:"settings"`
+			Settings urgentcall.CallSettings `json:"settings"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
 			t.Fatalf("get %d %s", w.Code, w.Body)

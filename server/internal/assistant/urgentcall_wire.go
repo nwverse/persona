@@ -2,15 +2,31 @@ package assistant
 
 import (
 	"context"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// The root's side of urgent calls (urgent_call.go, urgent_call_loop.go, urgent_call_tool.go): the hub's call.ring
-// and its tools-changed message, and the narrow reads urgent calls make of the rest of the package — whether a text
-// leaving a conversation or its track is redacted, the main conversation a test call rings for, the card source a
-// call's push carries, and the chat channels' copy of a matter that did not ring.
+// The urgent calls' side of the root package (internal/assistant/urgentcall): the component on first use, its Host,
+// and the hub's call.ring, which is a method of the root's BusHub. The owner's "what counts as urgent" list in
+// persona_settings stays in urgent_call_rules.go, with the settings tool's types it is built from.
+
+// urgentcall is the Service's urgent calls' component (internal/assistant/urgentcall). A Service gets it at its first
+// use, a Service a test builds as a literal too, with the loop's wake-up the Service's own field had before the move.
+func (s *Service) urgentcall() *urgentcall.Component {
+	if c := s.urgentcallComponent.Load(); c != nil {
+		return c
+	}
+	s.urgentcallComponent.CompareAndSwap(nil, urgentcall.New(urgentcallHost{s, s, s}))
+	return s.urgentcallComponent.Load()
+}
 
 // CallRing is call.ring: the hub rings the owner's phones once.
 func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assistantwire.CallRingResult, error) {
@@ -18,42 +34,79 @@ func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assist
 	return res, busError(err)
 }
 
-// urgentRinger is the hub's call.ring; nil for a hub without it, which rings nothing.
-func (s *Service) urgentRinger() callRinger {
-	r, _ := s.hub.(callRinger)
-	return r
+// urgentcallHost is the urgent calls' Host: the Service it forwards to, held in a field (platform_host.go says why).
+type urgentcallHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
 }
 
-// urgentToolsChanged tells the hub the assistant's tools changed (urgent_call comes with the switch): it asks for
-// them again, and conversations the node starts from then on list them.
-func (s *Service) urgentToolsChanged() {
-	if err := s.hub.Tell(assistantwire.EventToolsChanged, map[string]any{}); err != nil {
-		s.logf("assistant: %s: %v", assistantwire.EventToolsChanged, err)
-	}
-}
+var _ urgentcall.Host = urgentcallHost{}
 
-// urgentExitRedacts: text leaving conversation sid in space says only that there is news (exitPolicy).
-func (s *Service) urgentExitRedacts(ctx context.Context, text, sid, space string) bool {
-	return s.exitPolicy(ctx, text, sid, space).Redact
-}
-
-// urgentTrackRedacts: space's track redacts what leaves it, whatever the words (trackPolicy).
-func (s *Service) urgentTrackRedacts(ctx context.Context, space string) bool {
-	return s.trackPolicy(ctx, space).Redact
-}
-
-// urgentMainConversation is the assistant's machine and main conversation, which a test call rings for.
-func (s *Service) urgentMainConversation(ctx context.Context) (machine, conversation string) {
-	set := s.settings(ctx)
-	return set.MachineID, set.Main
-}
-
-// urgentCard is ctx with the urgent call's card source (card_layers.go), which a call's push carries.
-func (s *Service) urgentCard(ctx context.Context) context.Context {
+func (h urgentcallHost) CallCard(ctx context.Context) context.Context {
 	return withCard(ctx, cardUrgentCall)
 }
 
-// urgentChannelsCopied copies a matter that did not ring to the chat channels (channelsCopied).
-func (s *Service) urgentChannelsCopied(machine, session, title, body string) {
-	s.channelsCopied(machine, session, title, body)
+func (h urgentcallHost) ChannelsCopied(machine string, session string, title string, body string) {
+	h.s.channelsCopied(machine, session, title, body)
+}
+
+func (h urgentcallHost) ChannelsPushed(machine string, session string, title string, body string) {
+	h.s.channelsPushed(machine, session, title, body)
+}
+
+func (h urgentcallHost) ExitRedacts(ctx context.Context, text string, sid string, space string) bool {
+	return h.s.exitPolicy(ctx, text, sid, space).Redact
+}
+
+func (h urgentcallHost) JustMeNow(machine string, session string) bool {
+	return h.s.justMeNow(machine, session)
+}
+
+func (h urgentcallHost) MainConversation(ctx context.Context) (machine, conversation string) {
+	set := h.s.settings(ctx)
+	return set.MachineID, set.Main
+}
+
+func (h urgentcallHost) NorthStarNoted() { h.s.northStarNoted() }
+
+func (h urgentcallHost) PendingIx(id string) (proto.Interaction, bool) { return h.s.pendingIx(id) }
+
+func (h urgentcallHost) PushResult(ctx context.Context, n Notification) (NotifyResult, error) {
+	return h.s.pushResult(ctx, n)
+}
+
+func (h urgentcallHost) RecordNotify(ctx context.Context, machine string, session string, missed string) {
+	h.s.recordNotify(ctx, machine, session, missed)
+}
+
+func (h urgentcallHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
+	return h.s.redactedNotice(ctx, l, space)
+}
+
+func (h urgentcallHost) ReviewCallLive(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
+	h.s.reviewCallLive(ctx, c, state, device, now)
+}
+
+func (h urgentcallHost) Ringer() urgentcall.CallRinger {
+	r, _ := h.s.hub.(urgentcall.CallRinger)
+	return r
+}
+
+func (h urgentcallHost) SelfSpace(ctx context.Context, self string) (string, bool) {
+	return h.s.selfSpace(ctx, self)
+}
+
+func (h urgentcallHost) ToolsChanged() {
+	if err := h.s.hub.Tell(assistantwire.EventToolsChanged, map[string]any{}); err != nil {
+		h.s.logf("assistant: %s: %v", assistantwire.EventToolsChanged, err)
+	}
+}
+
+func (h urgentcallHost) TrackRedacts(ctx context.Context, space string) bool {
+	return h.s.trackPolicy(ctx, space).Redact
+}
+
+func (h urgentcallHost) WorkEvent(machine string, session string, kind string, detail map[string]any) {
+	h.s.workEvent(machine, session, kind, detail)
 }

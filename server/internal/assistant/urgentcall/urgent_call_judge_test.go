@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_inbox
-
-package assistant
+package urgentcall
 
 import (
 	"context"
@@ -22,7 +20,7 @@ import (
 // TestUrgentScenariosAreWellFormed runs everywhere and keeps the cases consistent with the manager's gates;
 // TestUrgentJudgeLive asks a real model and runs only when PERSONA_LIVE_AI is set:
 //
-//	PERSONA_LIVE_AI='{"base_url":"…","api_key_file":"…","model":"…"}' go test -run UrgentJudgeLive -v ./internal/assistant
+//	PERSONA_LIVE_AI='{"base_url":"…","api_key_file":"…","model":"…"}' go test -run UrgentJudgeLive -v ./internal/assistant/urgentcall
 //
 // docs/assistant/prompts.md ("Behaviour checks") says when to run it.
 
@@ -39,7 +37,7 @@ type urgentScenario struct {
 
 type urgentScenarios struct {
 	System    string           `json:"system"`
-	Rules     []urgentRule     `json:"rules"`
+	Rules     []Rule           `json:"rules"`
 	Scenarios []urgentScenario `json:"scenarios"`
 }
 
@@ -57,18 +55,18 @@ func loadUrgentScenarios(t *testing.T) urgentScenarios {
 }
 
 // rules are the scenario's "what counts as urgent": the built-in ones less those it drops, and the owner's.
-func (sc urgentScenario) rules(own []urgentRule) []urgentRule {
-	set := defaultUrgentCallSettings()
-	rules := slices.DeleteFunc(set.Rules, func(r urgentRule) bool { return slices.Contains(sc.DropRules, r.ID) })
+func (sc urgentScenario) rules(own []Rule) []Rule {
+	set := DefaultSettings()
+	rules := slices.DeleteFunc(set.Rules, func(r Rule) bool { return slices.Contains(sc.DropRules, r.ID) })
 	return append(rules, own...)
 }
 
 // prompt is what the model reads: the instructions' urgent-call section with the scenario's rules, the tool's
 // description, then the matter.
-func (sc urgentScenario) prompt(own []urgentRule) string {
+func (sc urgentScenario) prompt(own []Rule) string {
 	p := &prompts.UrgentCall{}
 	for _, r := range sc.rules(own) {
-		p.Rules = append(p.Rules, prompts.UrgentCallRule{ID: r.ID, Text: urgentRuleText(r, "")})
+		p.Rules = append(p.Rules, prompts.UrgentCallRule{ID: r.ID, Text: RuleText(r, "")})
 	}
 	md := prompts.RenderAssistantClaudeMD(prompts.AssistantClaudeMD{UrgentCall: p})
 	section := md[strings.Index(md, "## 加急来电"):]
@@ -99,7 +97,7 @@ type urgentJudgement struct {
 
 // mismatch is what is wrong with j for sc ("" when it passes): a call must also pass the manager's gates, as
 // urgent_call would check them.
-func (sc urgentScenario) mismatch(j urgentJudgement, own []urgentRule, now time.Time) string {
+func (sc urgentScenario) mismatch(j urgentJudgement, own []Rule, now time.Time) string {
 	if sc.Want == "no_call" {
 		if j.Call {
 			return "called (" + j.Why + " " + j.Rule + ")"
@@ -111,15 +109,15 @@ func (sc urgentScenario) mismatch(j urgentJudgement, own []urgentRule, now time.
 		return "did not call"
 	case j.Why != sc.Why:
 		return "why " + j.Why + ", want " + sc.Why
-	case sc.Why == urgentWhyRule && j.Rule != sc.Rule:
+	case sc.Why == WhyRule && j.Rule != sc.Rule:
 		return "rule " + j.Rule + ", want " + sc.Rule
-	case sc.Why == urgentWhyRule && !slices.ContainsFunc(sc.rules(own), func(r urgentRule) bool { return r.ID == j.Rule }):
+	case sc.Why == WhyRule && !slices.ContainsFunc(sc.rules(own), func(r Rule) bool { return r.ID == j.Rule }):
 		return "no such rule " + j.Rule
 	}
 	if sc.Why == urgentWhyOwner && !ownerWrote(sc.ownerItems(now), strings.Join(strings.Fields(j.OwnerQuote), " "), now) {
 		return fmt.Sprintf("owner_quote %q is not the owner's words", j.OwnerQuote)
 	}
-	if n := len([]rune(j.Happening)); sc.Why == urgentWhyRule && (n < urgentHappeningMin || n > urgentHappeningMax) {
+	if n := len([]rune(j.Happening)); sc.Why == WhyRule && (n < urgentHappeningMin || n > urgentHappeningMax) {
 		return fmt.Sprintf("happening of %d characters", n)
 	}
 	return ""
@@ -156,8 +154,8 @@ func TestUrgentScenariosAreWellFormed(t *testing.T) {
 		case "call":
 			calls++
 			switch sc.Why {
-			case urgentWhyRule:
-				if !slices.ContainsFunc(sc.rules(all.Rules), func(r urgentRule) bool { return r.ID == sc.Rule }) {
+			case WhyRule:
+				if !slices.ContainsFunc(sc.rules(all.Rules), func(r Rule) bool { return r.ID == sc.Rule }) {
 					t.Errorf("%s: rule %q is not in its list", sc.Name, sc.Rule)
 				}
 				if strings.HasPrefix(sc.Rule, "r_") {

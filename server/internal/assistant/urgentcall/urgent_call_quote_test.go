@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_inbox
-
-package assistant
+package urgentcall
 
 import (
 	"testing"
@@ -10,8 +8,8 @@ import (
 )
 
 // TestUrgentCallOwnerQuote: owner_asked counts only the owner's own words in the conversation: not the assistant's, not
-// a message forwarded in or from someone in a group, not one older than a week (urgent_call_test.go: not a few
-// characters).
+// a message forwarded in or from someone in a group, not one older than a week (the root's urgent_call_test.go: not a
+// few characters).
 func TestUrgentCallOwnerQuote(t *testing.T) {
 	now := time.Now()
 	quote := "部署出问题就打给我"
