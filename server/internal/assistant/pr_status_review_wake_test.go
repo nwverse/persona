@@ -264,7 +264,10 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 		t.Fatal("failed ledger write lost the saved observation or published a wake")
 	}
 	database.down.Store(false)
-	again, _ := restartedOn(t, database)
+	// The recovered wake is a Return signal: it goes out a gather after the sweep, past holdDigest. With the short
+	// gather (20 ms) a loaded machine delivered it to main between the two sweeps below, emptying the pending set
+	// this test reads; an hour's gather keeps it pending for the whole test.
+	again, _ := restartedOnTimed(t, database, heldSuperviseTimings())
 	holdDigest(again)
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
