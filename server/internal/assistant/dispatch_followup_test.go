@@ -9,8 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A nonempty declaration for the matched to-do is the separation choice and survives into the saved plan; a missing
-// or empty reason names that exact to-do instead of hiding behind a generic duplicate refusal.
+// A nonempty per-candidate declaration survives into the plan; missing or empty coverage names the exact to-do.
 func TestFollowupDispatchSeparationCoverage(t *testing.T) {
 	s, f, _ := briefService(t, "Continue the original work")
 	todo, err := s.createTodo(t.Context(), "Fix the landscape crash on login", "", "conv1", "")
@@ -22,10 +21,8 @@ func TestFollowupDispatchSeparationCoverage(t *testing.T) {
 	}
 	f.setSessions("box", proto.Session{SessionID: "original01", MachineID: "box", Status: proto.StatusIdle, State: proto.StateIdle, Agent: "claude"})
 	args := func(distinct []TaskDistinctFrom) map[string]any {
-		return briefTask(map[string]any{
-			"title": "Reproduce the landscape login crash", "prompt": "Reproduce the landscape login crash", "owner_step": "outward",
-			"distinct_from": distinct,
-		})
+		return briefTask(map[string]any{"title": "Reproduce the landscape login crash", "prompt": "Reproduce the landscape login crash",
+			"owner_step": "outward", "distinct_from": distinct})
 	}
 	for _, tc := range []struct {
 		name     string

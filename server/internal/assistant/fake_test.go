@@ -79,15 +79,14 @@ type fakeHub struct {
 	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
 	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
-	catalogNodes       bool
-	catalog            map[string][]proto.ManagedLauncher
-	ownServices        map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
-	presets            []assistantwire.LauncherPreset
-	voice              []assistantwire.VoicePlugin
-	modelExts          []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
-	needTriage         []string
-	ownModels          bool // the test sets hello.Models itself: no fake model
-	dispatchSeparation string
+	catalogNodes bool
+	catalog      map[string][]proto.ManagedLauncher
+	ownServices  map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
+	presets      []assistantwire.LauncherPreset
+	voice        []assistantwire.VoicePlugin
+	modelExts    []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
+	needTriage   []string
+	ownModels    bool // the test sets hello.Models itself: no fake model
 
 	dispatchMatch  string                       // optional response from the dispatch overlap judge
 	infoTagModel   bool                         // the service tags with information categories (Service.noInfoTag off)

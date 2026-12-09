@@ -131,7 +131,6 @@ func TestDispatchSeparationDoesNotHideOtherWork(t *testing.T) {
 				}
 				f.setSessions("box", sessions...)
 				f.mu.Lock()
-				f.dispatchSeparation = `{"separate":true,"evidence":"Independent validation in a separate checkout"}`
 				if match == "semantic" {
 					f.dispatchMatch = similarityReply
 				}
