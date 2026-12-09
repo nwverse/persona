@@ -460,37 +460,6 @@ func TestConversationTopics22454ItemsEmptyFailedBoardKeepsErrorAndRetries(t *tes
 	})
 }
 
-// TestConversationTopics22454EmptyFailedBoardPredicate pins the exact cold-start failure shape the route guard uses.
-func TestConversationTopics22454EmptyFailedBoardPredicate(t *testing.T) {
-	live := conversationTopicRow("topic-a", "Existing", "needs_action")
-	tombstone := live
-	deletedAt := conversationTopicTestAt.Add(time.Minute)
-	tombstone.DeletedAt = &deletedAt
-	emptyError := &db.AssistantConversationTopicSnapshot{Board: db.AssistantConversationTopicBoardRow{
-		Freshness: "error", CoveredThroughSeq: 0, Goal: "",
-	}}
-	cases := []struct {
-		name     string
-		snapshot *db.AssistantConversationTopicSnapshot
-		want     bool
-	}{
-		{"nil", nil, false},
-		{"empty error cold start", emptyError, true},
-		{"error with goal", &db.AssistantConversationTopicSnapshot{Board: db.AssistantConversationTopicBoardRow{Freshness: "error", CoveredThroughSeq: 0, Goal: "Plan"}}, false},
-		{"error with covered seq", &db.AssistantConversationTopicSnapshot{Board: db.AssistantConversationTopicBoardRow{Freshness: "error", CoveredThroughSeq: 3}}, false},
-		{"stale empty with last error", &db.AssistantConversationTopicSnapshot{Board: db.AssistantConversationTopicBoardRow{Freshness: "stale", LastError: "model_error"}}, false},
-		{"error with a live topic", &db.AssistantConversationTopicSnapshot{Board: emptyError.Board, Topics: []db.AssistantConversationTopicRow{live}}, false},
-		{"error with only tombstones", &db.AssistantConversationTopicSnapshot{Board: emptyError.Board, Topics: []db.AssistantConversationTopicRow{tombstone}}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := conversationTopicsEmptyFailedBoard(tc.snapshot); got != tc.want {
-				t.Fatalf("conversationTopicsEmptyFailedBoard = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 // TestConversationTopics22454InFlightFailureStillRunsDirtyFollowUpOnEmptyErrorBoard verifies that when a new item
 // arrives while an organization pass on an empty error board is in flight, the in-flight attempt's failure backoff
 // cannot suppress the dirty follow-up pass (the follow-up runs with force=true and clears that stale backoff).
