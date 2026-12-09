@@ -113,7 +113,8 @@ export function resolveAwaitingCall<T extends CallCandidate>(ix: Interaction, ca
     });
   if (matches.length === 0) return null;
   if (matches.length === 1) return matches[0]!.c;
-  // Several identical in-flight calls: choose the latest one that started at or before the card, else the earliest.
+  // Several identical in-flight calls: choose the latest one that started at or before the card; if none is at or
+  // before it (e.g. the card timestamp is missing or predates every call), take the latest overall.
   const cardAt = Date.parse(ix.created_at ?? "") || 0;
   const atOrBefore = matches.filter(({ c }) => (Date.parse(c.useTs ?? "") || 0) <= cardAt);
   const pool = atOrBefore.length ? atOrBefore : matches;
