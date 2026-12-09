@@ -19,34 +19,15 @@ import (
 // rings once, never again on its own, and the module, not this manager, tells the owner when nobody answered. The
 // phone walks the review page by page; what the owner asks goes to the call's own conversation, which holds the review.
 
+// A review meeting's call is an urgent call whose why is urgentWhyReview (urgent_call_tool.go); urgent_call.go reads
+// its review and the call's longest length (reviewOfCall, reviewCallMaxSeconds).
 const (
-	// urgentWhyReview is a review meeting's call (urgent_calls.why).
-	urgentWhyReview = "review"
 	// reviewCallBusy is how long a call that rang still counts as on while it says ringing or answered: one older than
 	// this is a call no phone reported the end of.
 	reviewCallBusy = 15 * time.Minute
 	// reviewCallReuse is how far back a call about the same review is looked for, so its conversation is used again.
 	reviewCallReuse = 14 * 24 * time.Hour
-	// reviewCallMaxSeconds is how long the phone lets a review call last (the owner's choice, 2026-12-02): Persona
-	// wraps up and hangs up then.
-	reviewCallMaxSeconds = 600
-	// reviewMatterPrefix starts a review call's matter; the review's id follows.
-	reviewMatterPrefix = "review:"
 )
-
-// urgentCounted: c counts as an urgent matter (the day's limit, the spacing between calls): a test call, a review
-// meeting's call and one that could not ring do not.
-func urgentCounted(c db.UrgentCall) bool {
-	return c.Why != urgentWhyTest && c.Why != urgentWhyReview && c.State != callFailed
-}
-
-// reviewOfCall is the weekly review a review meeting's call is about ("" for any other call).
-func reviewOfCall(c db.UrgentCall) assistantwire.WeeklyReviewID {
-	if c.Why != urgentWhyReview {
-		return ""
-	}
-	return assistantwire.WeeklyReviewID(strings.TrimPrefix(c.Matter, reviewMatterPrefix))
-}
 
 // CallMeeting rings the owner's iPhone for the review meeting now (modapi.WeeklyReviewPort).
 func (p weeklyReviewPort) CallMeeting(ctx context.Context, c modapi.WeeklyReviewCall) (modapi.WeeklyReviewCallResult, error) {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -30,14 +29,6 @@ func (s *Service) wakeUrgent() {
 	select {
 	case s.urgentWake <- struct{}{}:
 	default:
-	}
-}
-
-// urgentToolsChanged tells the hub the assistant's tools changed (urgent_call comes with the switch): it asks for
-// them again, and conversations the node starts from then on list them.
-func (s *Service) urgentToolsChanged() {
-	if err := s.hub.Tell(assistantwire.EventToolsChanged, map[string]any{}); err != nil {
-		s.logf("assistant: %s: %v", assistantwire.EventToolsChanged, err)
 	}
 }
 

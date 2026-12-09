@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -224,12 +223,6 @@ type callRinger interface {
 	CallRing(ctx context.Context, c assistantwire.CallRing) (assistantwire.CallRingResult, error)
 }
 
-// CallRing is call.ring: the hub rings the owner's phones once.
-func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assistantwire.CallRingResult, error) {
-	res, err := buswire.Call(ctx, b.client, assistantwire.CallRingMethod, assistantwire.CallRingRequest{Call: c})
-	return res, busError(err)
-}
-
 // startOfDay is when the owner's day began, in their time zone.
 func (s *Service) startOfDay(ctx context.Context, now time.Time) time.Time {
 	t := now.In(s.location(ctx))
@@ -326,6 +319,23 @@ func urgentCallView(c db.UrgentCall) map[string]any {
 		}
 	}
 	return v
+}
+
+// What urgent calls know of a review meeting's call (#19127; modules_weekly_review_call.go rings it).
+const (
+	// reviewCallMaxSeconds is how long the phone lets a review call last (the owner's choice, 2026-12-02): Persona
+	// wraps up and hangs up then.
+	reviewCallMaxSeconds = 600
+	// reviewMatterPrefix starts a review call's matter; the review's id follows.
+	reviewMatterPrefix = "review:"
+)
+
+// reviewOfCall is the weekly review a review meeting's call is about ("" for any other call).
+func reviewOfCall(c db.UrgentCall) assistantwire.WeeklyReviewID {
+	if c.Why != urgentWhyReview {
+		return ""
+	}
+	return assistantwire.WeeklyReviewID(strings.TrimPrefix(c.Matter, reviewMatterPrefix))
 }
 
 // urgentListDays and urgentListMax bound GET /api/v1/assistant/calls: the calls a conversation shows as record rows.
@@ -465,10 +475,10 @@ func (s *Service) postUrgentTest(w http.ResponseWriter, r *http.Request) {
 		urgentErr(w, 503, "store")
 		return
 	}
-	set := s.settings(r.Context())
+	machine, main := s.urgentMainConversation(r.Context())
 	l := s.lang(r.Context())
 	now := time.Now()
-	c := db.UrgentCall{ID: "call_" + randomHex(8), MachineID: set.MachineID, Conversation: set.Main, Matter: "test:" + randomHex(4),
+	c := db.UrgentCall{ID: "call_" + randomHex(8), MachineID: machine, Conversation: main, Matter: "test:" + randomHex(4),
 		Title: i18n.T(l, "assistant-urgent_call.test_title"), Body: i18n.T(l, "assistant-urgent_call.test_body"), Why: urgentWhyTest,
 		State: callRinging, Attempt: 1, CreatedAt: now}
 	res, err := s.ringNew(r.Context(), st, &c, now)
