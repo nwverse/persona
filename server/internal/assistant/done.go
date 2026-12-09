@@ -1137,13 +1137,7 @@ func sameRequest(ask, prompt string) bool {
 }
 
 // clipMiddle keeps a long text's first and last n runes: a final answer says what was done first and what is left last.
-func clipMiddle(s string, n int) string {
-	if utf8.RuneCountInString(s) <= 2*n {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
-}
+func clipMiddle(s string, n int) string { return textfmt.ClipMiddle(s, n) }
 
 // judgeTaskDone asks the judge model whether t's work is finished. An error: no model, or no answer to go by.
 func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, error) {
@@ -1189,7 +1183,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 			}
 			var merged []string
 			if err == nil {
-				merged, err = s.todoPrerequisiteMergedPRs(ctx, t, s.settings(ctx).todosV2On())
+				merged, err = s.todoPrerequisiteMergedPRs(ctx, t)
 			}
 			if err == nil && len(merged) > 0 {
 				d.State = deliveryMerged
