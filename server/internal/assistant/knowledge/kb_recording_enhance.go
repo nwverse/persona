@@ -33,8 +33,8 @@ const (
 
 // recordingID validates a recording id before any provider call. RecordingID accepts only the canonical UUID shape
 // (after trimming and lower-casing), so traversal-shaped input never becomes a path segment.
-func recordingID(method, raw string) (string, error) {
-	id, ok := recordingwire.RecordingID(raw)
+func recordingID(method string, raw recordingwire.ID) (string, error) {
+	id, ok := recordingwire.RecordingID(string(raw))
 	if !ok {
 		return "", kbInvalidParams(method, "id must be a recording UUID")
 	}
@@ -94,7 +94,7 @@ func (c *Component) kbExtensionPutSpeakerTurnsRPC(ctx context.Context, env assis
 	if err != nil {
 		return nil, c.kbRecordingEnhancementError(method, err)
 	}
-	return &assistantwire.KBPutSpeakerTurnsResult{ID: id, Changed: changed}, nil
+	return &assistantwire.KBPutSpeakerTurnsResult{ID: recordingwire.ID(id), Changed: changed}, nil
 }
 
 // kbReadRecordingAudioRPC is kb.read_recording_audio. It returns only bytes the recording module itself selected by
@@ -146,7 +146,7 @@ func (c *Component) kbReadRecordingAudioRPC(ctx context.Context, p assistantwire
 	}
 	cursor := from + float64(n/2)/recordingwire.AudioRate
 	return &assistantwire.KBReadRecordingAudioResult{
-		ID:              id,
+		ID:              recordingwire.ID(id),
 		Format:          "pcm_s16le",
 		SampleRate:      recordingwire.AudioRate,
 		Channels:        1,
@@ -205,7 +205,7 @@ func (c *Component) kbExtensionRegenerateRecapRPC(ctx context.Context, env assis
 		return nil, c.kbRecordingEnhancementError(method, err)
 	}
 	c.Wake()
-	return &assistantwire.KBRegenerateRecapResult{ID: id, State: "pending"}, nil
+	return &assistantwire.KBRegenerateRecapResult{ID: recordingwire.ID(id), State: recordingwire.MinutesPending}, nil
 }
 
 // kbBarePutSpeakerTurns refuses the unattributed public method on the assistant bus. The manager always sends the

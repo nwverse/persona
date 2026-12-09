@@ -43,7 +43,7 @@ const (
 // KBPutSpeakerTurnsParams is kb.put_speaker_turns' body. The extension cannot supply source, speaker names, embeddings
 // or arbitrary profile fields: the hub sets the source and the existing timeline rules assign speaker ids.
 type KBPutSpeakerTurnsParams struct {
-	ID      string                         `json:"id"`
+	ID      recordingwire.ID               `json:"id"`
 	Run     string                         `json:"run"`
 	Engine  string                         `json:"engine"`
 	Covered []recordingwire.SpeakerSpan    `json:"covered,omitempty"`
@@ -53,42 +53,42 @@ type KBPutSpeakerTurnsParams struct {
 // KBPutSpeakerTurnsResult says whether the import wrote a new timeline. An exact retry of the same run and body is
 // unchanged.
 type KBPutSpeakerTurnsResult struct {
-	ID      string `json:"id"`
-	Changed bool   `json:"changed"`
+	ID      recordingwire.ID `json:"id"`
+	Changed bool             `json:"changed"`
 }
 
 // KBReadRecordingAudioParams selects held audio from from_seconds. max_bytes caps the returned PCM bytes; zero uses
 // the default. Both the offset and the limit are validated before a file is opened.
 type KBReadRecordingAudioParams struct {
-	ID          string  `json:"id"`
-	FromSeconds float64 `json:"from_seconds,omitempty"`
-	MaxBytes    int     `json:"max_bytes,omitempty"`
+	ID          recordingwire.ID `json:"id"`
+	FromSeconds float64          `json:"from_seconds,omitempty"`
+	MaxBytes    int              `json:"max_bytes,omitempty"`
 }
 
 // KBReadRecordingAudioResult is one bounded contiguous run of raw PCM16 little-endian mono audio. data is standard
 // base64. held lists every held span in seconds; next_from_seconds is present when a later readable position exists.
 type KBReadRecordingAudioResult struct {
-	ID              string       `json:"id"`
-	Format          string       `json:"format"`
-	SampleRate      int          `json:"sample_rate"`
-	Channels        int          `json:"channels"`
-	FromSeconds     float64      `json:"from_seconds"`
-	Data            string       `json:"data"`
-	Bytes           int          `json:"bytes"`
-	Held            [][2]float64 `json:"held"`
-	NextFromSeconds *float64     `json:"next_from_seconds,omitempty"`
+	ID              recordingwire.ID `json:"id"`
+	Format          string           `json:"format"`
+	SampleRate      int              `json:"sample_rate"`
+	Channels        int              `json:"channels"`
+	FromSeconds     float64          `json:"from_seconds"`
+	Data            string           `json:"data"`
+	Bytes           int              `json:"bytes"`
+	Held            [][2]float64     `json:"held"`
+	NextFromSeconds *float64         `json:"next_from_seconds,omitempty"`
 }
 
 // KBRegenerateRecapParams names the recording whose minutes (a meeting) or day recap (an all-day recording) should be
 // made again.
 type KBRegenerateRecapParams struct {
-	ID string `json:"id"`
+	ID recordingwire.ID `json:"id"`
 }
 
 // KBRegenerateRecapResult acknowledges that the existing asynchronous round was asked to regenerate the recap.
 type KBRegenerateRecapResult struct {
-	ID    string `json:"id"`
-	State string `json:"state"`
+	ID    recordingwire.ID           `json:"id"`
+	State recordingwire.MinutesState `json:"state"`
 }
 
 var (
