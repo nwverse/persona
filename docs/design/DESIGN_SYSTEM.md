@@ -1485,6 +1485,13 @@ On the web a list keeps no standing search field of its own beside the app's one
 - **iOS Agents filter capsule** (#7033, owner-approved final E; whole labels, #9121): `CapsuleFilterBar` below search is one fully rounded surface (`Theme.card`, `Theme.cardStroke`, `Theme.Size.hairline`). Android's `JAgentFilterCapsule` (`AgentFilterCapsule.kt`, #7034) follows the same rule. Only the existing quick filters scroll horizontally; their availability, counts and defaults are unchanged. **Every filter shows its whole name, always**, in every language and at every text size: never two characters and an ellipsis, never a name cut to fit, and a chip is as wide chosen as not (no focus or width animation). A strip whose names do not fit scrolls; the web's quick filters show whole names too, wrapping onto more lines. An edge with more past it fades out over `Theme.Size.fadeEdge` (`.edgeFade()`, a mask, as the space tab strip's): the trailing edge while content lies past it, the leading edge once the strip has scrolled from its start, so a cut-off chip reads as "more"; where nothing is hidden the chips are drawn as they are. The chosen filter keeps its highlight (`Theme.FilterCapsule.selection`, `Theme.Motion.standard`) and scrolls to the strip's middle where it can; counts never truncate. Reduce Motion turns the highlight's animation and the scroll to a chosen filter into plain changes, and the fade has no animation of its own, so it snaps. At the trailing end, a 44 pt `Theme.Icon.capsuleGrouping` control stays fixed behind a hairline of `Theme.FilterCapsule.separatorHeight` (22 pt); its menu contains only `DevGrouping.offeredNow` and checks the current grouping. The former separate grouping pill is removed. Personal Agents keeps its separate navigation entry, outside the capsule. Spoken filter labels remain complete, including counts and selection. Why: the owner requested one compact row without mixing grouping choices into state filters; this serves people monitoring Agents, not Assistant. #9121 dropped the two-character label of #7033 and #7034: in Chinese and Japanese it saved no width and could change the meaning (完成未看, "done, not seen yet", read 完成…, "done"). The Mac's segmented control and the web are unchanged.
 - **iOS Agents Search In** (#7443): the list's ⋯ menu (beside Group By, Sort and Display) has a Search In submenu, its row naming the current scope under it, with the web's Filter › Search in scopes in its order and words, Full Text checked by default. A scope other than Full Text lives inside the search field as a system search token (`UISearchToken` on the phone's field, `searchable(tokens:)` on the iPad's), its scope's symbol and name at the field's start in place of the prompt, so a narrowed search shows at rest and while typing; deleting the token, as in any search field, or picking Full Text sets it back; × with words typed clears only the words. It narrows only a search: the closed search's list is whole. No chip, no change to the header's layout. The Sidebar layout's field searches chats and Agents together and cannot hold the token: it stays Full Text and its menu leaves Search In out.
 - **Inbox section bar** (#9053, `docs/assistant/inbox.md` "Section bar"; the To-dos list draws the same states as a Filter at its foot, 3.4, since it lands on all of them): a filter of states, drawn with each client's quick-filter component (iOS `CapsuleFilterBar`, Android `QuickFilterBar`, the web Agents filter bar's look) with Needs you, In progress, FYI, Done and All. Needs you and All always show; the others while they have rows or are chosen; Collapsed stays under All. Needs you carries the `.needs` `CountBadge`, In progress and FYI the neutral one, Done and All none. It opens on Needs you on each entry and is not kept across visits; All is the stacked page as before, the filter's reset. Grouping sits in the bar's trailing menu, not in a row of its own; on Android it is "Group by" in the Inbox's ⋯ sheet, since `QuickFilterBar` has no trailing control and its five choices already run past a phone's width (hidden while In progress or Done is chosen, as the menu is). Why: the stacked page put FYI and Done several screens below a long Needs you; a bar that lands on Needs you keeps what needs the user first and one tap from everything else (3.4 "Sessions that need the user": the Needs you count stays in sight from every choice).
+- The **Web Inbox** (#26818) shows one standard row per conversation in each Needs you and FYI section. The row opens
+  the newest matching item. Its labeled open-item count is distinct from the message count on that item.
+  For a conversation with several items in the current section and filters, the detail pane gives each item a link
+  labeled by sender and subject or time. The current link is highlighted and announced. The links scroll sideways
+  on touch and with a mouse wheel, with **Mark all done** fixed at the end. The row's checkbox and the detail action
+  cover the same set of items, and completion offers Undo. A single-item detail skips the strip so it opens directly
+  on what needs attention.
 - **Inbox | History** (#22964, `docs/assistant/inbox.md` "History tab"): the Inbox's two views, a segmented control (web `Segmented`, iOS `SegmentedChoice`) where the page's title was; the title stays for assistive technology (web `h1` `sr-only`, iOS `navigationTitle`). History replaces the list, its search and its own actions (Select, New email, the scope) and has one refresh of its own; each view is an address (`/inbox`, `/inbox?view=history`), and entering the Inbox shows the list. On iPhone the shell's floating pill says the hub's link while the switch has the title spot. Why a page switch and not a bar choice: the section bar filters the Inbox's items; History is another list, with its own filters, of what Persona told you.
 - **Resources tiles and sections (iPhone / iPad)** (#23628, the layout picked for #21802; `apple/Persona/Views/Machines/ResourcesSummaryViews.swift`): three equal-height summary tiles side by side (`.card`, `Theme.Space.m` inside, `Theme.Space.s` apart): today's usage (tokens) with a sparkline of today so far and its pace against a usual day, the computers (online of total, core-weighted CPU and used/total memory as two thin `MeterBar`s, how many are busy or offline) and the tightest subscription quota (what is left in its tone, its account and window, when it resets). Under them a `SegmentedChoice` (Usage | Computers | Quotas; Usage, not Tokens, as beginner copy names no tokens, #23679) shows one section at a time; a tile's tap selects its section, and VoiceOver reads the chosen tile as selected. Why not the web's stacked cards: on a phone the quotas sat more than a screen down; the tiles keep all three in view and each detail is one tap away. The web keeps its stacked layout.
 - **Inbox scope (web)** (#21259, `docs/assistant/inbox.md` "Channels and scopes"): a Scope control from the table above, for the channels an extension groups (such as what one Agent handles): a quiet button beside the Inbox title that names what the list shows (**All channels** or the scope) with the `chevron`, opening a menu of radio rows, All channels first, then each provider's scopes under a heading row when there are several. It shows only while the hub offers scopes, or one is picked, so an Inbox without such an extension is unchanged, and hides with the Select button where an opened item has the list's place. It narrows the rows; the section bar, the filters and the search work inside it and keep their own looks. A scope that cannot be checked keeps the rows shown and says so in the unread notice's look (`bg-field`, the `info` mark, `role="status"`) with **Retry** and **All channels**, and the button carries the `alertCircle` mark in the attention color; nothing open in a scope has its own neutral empty state with **All channels**, never the green All caught up. By channel joins By source and By time in the bar's grouping menu once an item names its channel. Why a menu and not a chip or a pill of the bar: a scope decides which part of the Inbox the list is ("Scope": a menu that names what is shown), not a state filter, and it combines with the bar's choices instead of replacing one.
@@ -2248,6 +2255,12 @@ like the iOS folded report: a short text preview stays in view until the reader 
 beside **Show full report** / **Show less**, which reuse the quiet button and shared chevron. The full report opens in its
 bounded scroll area below the control. On narrow panes the header and row actions wrap independently of their text.
 
+Compact handoffs (#26447) show the direction and summary first. The reading area uses chat body typography, with a
+capacity meter and the source references grouped underneath it. Execution details open separately. Changing engine
+or rerunning with another role uses outlined secondary buttons with a pressed state and keeps the preview before the
+confirmation. With Collaboration roles on in Labs, delegated roles appear at the same level as supervision.
+Both use the same disclosure row with the role name badge and background status. Other work stays in the work summary.
+
 ### Web skill mentions (#5357)
 
 Reuse the composer's existing `ComposerPanel` surface for `@` and `SlashPalette` surface for `/`, their neutral sliding
@@ -2259,6 +2272,12 @@ failure status stays secondary and never disables ordinary chat. No new primary 
 native client pattern is introduced. Use the existing surface/hover/ink/accent tokens in light/dark and narrow layouts.
 Ordinary Claude Code and Codex Agent chats use this same picker. The catalog belongs to the actual session;
 unsupported or unavailable environments show the existing quiet failure status while text and other references remain usable.
+
+Collaboration roles (#26447) use the same picker and load when it opens. A typed `@` places roles before attachment
+actions. Each role shows its display name and a line for its purpose, falling back to its model when the purpose is
+empty. A different handle stays visible beside them.
+Queries that match a handle or display name rank ahead of matches in the role's purpose text. The `+` menu keeps its
+attachment actions first, and both entry points insert the same handle into the draft.
 
 #### Inline references in the web composer (#15409)
 
@@ -2658,8 +2677,10 @@ requires a new user action. Earlier messages and cards open on request from the 
 oldest edge. An older message link opens a focused window without expanding the default transcript.
 
 For owners clearing routine verifications (#21863), **Accept all N** sits beside **All** in the main conversation's
-To verify tray (iOS: its Needs you tray) only when two or more plain verifications wait. Acceptance cannot be undone
-from the app, so it asks once (`askConfirm` on the web, a confirmation dialog on Apple) with the count in the title, a
+To Verify tray only when two or more plain verifications wait. On iOS (#26839) it sits beside **All Tasks** in the
+dedicated To Verify tray (#23511). The existing title and controls share one row when space permits. On a narrower
+layout, **Accept All N** and **All Tasks** sit together below the title so their labels stay intact. Acceptance cannot be undone
+from the app, so it asks once (`askConfirm` on the web, a native alert with visible Cancel on iOS) with the count in the title, a
 message saying decisions, questions and approvals stay for one-by-one answers, and a button that repeats the verb
 (**Accept all**). The button shows its busy state at once; the result toast says how many were accepted and how many
 are left to look at one by one. The hub decides which items qualify, so the client never widens the set.
@@ -5879,6 +5900,11 @@ own model). The everyday answer is the first page; each later page is one step m
   with `shadow-inset-field`, `text-meta`, and the accent ring on focus (`settingsInputClass` across a row,
   `settingsFieldClass` sized by its content, 44 px on touch); switches are `Switch`, choices of two to four are
   `Segmented`, checkboxes take the accent color. A prose box (About me) and a path box (mono) keep their own size.
+- **Collaboration roles (#26447)** sit in By purpose between the everyday model overview and model profiles. The
+  list leads with each role's name, handle and purpose, with execution details in a separate column when the card
+  has room and below the role on narrow screens. The existing Settings dialog opens on request with identity,
+  description, execution and an optional instruction. Backup choices stay collapsed until opened. The built-in
+  supervision role shares its settings with the background supervision purpose.
 
 ## Integrations & Extensions in web Settings
 

@@ -495,6 +495,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	settings = append(settings, s.staleTodoOwnSettings()...)
 	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
 	return append(settings, communicationSetting)
 }
@@ -2044,6 +2045,6 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 	}
 	return &ownChange{
 		cardText: proposal.CardText, apply: proposal.Apply,
-		revision: &revision, modelProfileWrite: true, profileAfter: after, applyChecksProposal: true,
+		revision: &revision, modelProfileWrite: !proposal.EditsLiveRoles(), profileAfter: after, applyChecksProposal: true,
 	}, nil
 }

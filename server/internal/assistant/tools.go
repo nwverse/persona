@@ -894,13 +894,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["relay_from"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), self, models.KindName(me.Agent)
 		}
 		inputID := ""
-		if handoff != nil {
+		switch {
+		case handoff != nil:
 			inputID = handoff.ID
-			params["client_msg_id"] = inputID
-		} else if wait > 0 {
+		case wait > 0:
 			inputID = "wait_" + randomHex(16)
-			params["client_msg_id"] = inputID
+		default:
+			// Every agent_send carries a route id: without one its transcript line looks like unmarked local typing.
+			inputID = "asend_" + randomHex(16)
 		}
+		params["client_msg_id"] = inputID
 		var handed handedAttachments
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Text, atts); len(atts)+len(mentioned) > 0 {
 			handed = s.handAttachments(ctx, machine, am.ID, atts, mentioned)
@@ -1226,7 +1229,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Pool != "" {
 			params["require_launcher"] = true // as fitted above: the node does not swap the pool's launcher either
 		}
-		prompt := a.Prompt
+		prompt := s.withRoleInstruction(ctx, fit.Agent, a.Prompt, tierChoice)
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
@@ -1469,6 +1472,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.nameStartedAgent(sctx, am.ID, res.Session, title)
 		s.nameAgentTabLater(agentTabNameStart(am.ID, res.Session, title, a.Prompt))
 		s.models().RecordStartSuccess(ctx, am.ID, models.RanLauncher(launcher, res.Instead, res.Session))
+		resolved.RequestedPreset, resolved.ActualModel = draftIn.Preset, res.Session.Model
+		if tierChoice != nil && !tierChoice.Bypass {
+			resolved.PresetDisplayName = tierChoice.Tier.DisplayName
+		}
 		s.recordCustodyResolvedLaunch(sctx, am.ID, res.Session.SessionID, resolved, launchCustodyMeta{
 			ParentKind: db.CustodyParentConversation, ParentSession: self, Origin: "assistant_start", TodoID: task.ID,
 		})
