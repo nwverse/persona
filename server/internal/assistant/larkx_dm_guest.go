@@ -209,9 +209,7 @@ func (s *Service) startLarkxDMSession(ctx context.Context, machine, id, key, pro
 
 func (s *Service) larkxDMAudit(ctx context.Context, action, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
 	// The manager owns plugin_audit; the assistant reports metadata through the existing extension event seam.
-	raw, _ := json.Marshal(assistantwire.LarkxDMGuestAudit{Action: action, Reason: reason, ChatID: turn.ChatID,
-		SenderID: turn.SenderID, Request: turn.RequestID, Session: session})
-	if local, ok := s.hub.(interface{ TellLocal(string, json.RawMessage) }); ok {
-		local.TellLocal("channels.larkx_guest_audit", raw)
-	}
+	_ = s.appCall(ctx, AppPlugins, assistantwire.PluginsLarkxDMAudit,
+		assistantwire.LarkxDMGuestAudit{Action: action, Reason: reason, ChatID: turn.ChatID,
+			SenderID: turn.SenderID, Request: turn.RequestID, Session: session}, nil)
 }

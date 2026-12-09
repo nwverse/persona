@@ -15,6 +15,9 @@ type LarkxDMSenderID string
 // The assistant keeps this path separate from channels.receive, whose messages act for the owner.
 const MethodLarkxDMGuest = "larkx.guest"
 
+// PluginsLarkxDMAudit is an assistant-to-manager app.call, never an extension HTTP route.
+const PluginsLarkxDMAudit = "plugins.larkx_dm_audit"
+
 // LarkxDMGuestTurn is one admitted visitor request. Policy and selected context settings come from the manager's
 // saved larkx configuration; none of these fields is accepted from an arbitrary extension token.
 type LarkxDMGuestTurn struct {

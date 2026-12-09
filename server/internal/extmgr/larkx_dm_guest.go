@@ -177,12 +177,6 @@ func larkxDMAdmission(c larkxDMGuestConfig, m larkxDMGuestMessage) string {
 // larkxDMState is process-local abuse protection. Message IDs are retained for a day; a manager restart can forget
 // them, while the assistant's own start/send idempotency still prevents most duplicate turns. Durable rate limits are
 // deliberately not claimed in the PR evidence.
-const larkxDMAuditEvent = "channels.larkx_guest_audit"
-
-func init() {
-	onAssistantEvent(larkxDMAuditEvent, (*Manager).larkxDMAuditEvent)
-}
-
 type larkxDMState struct {
 	mu      sync.Mutex
 	seen    map[string]time.Time
@@ -305,14 +299,9 @@ func larkxDMHasGuestMarker(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &in) == nil && len(in.Message.Guest) > 0 && string(in.Message.Guest) != "null"
 }
 
-// larkxDMAuditEvent is the assistant's metadata-only audit event.
-func (h *Manager) larkxDMAuditEvent(raw json.RawMessage) {
-	h.larkxDMAudit(raw)
-}
-
-func (h *Manager) larkxDMAudit(raw json.RawMessage) {
-	var a assistantwire.LarkxDMGuestAudit
-	if json.Unmarshal(raw, &a) != nil || a.Action == "" {
+// larkxDMAudit writes metadata only. Action is normalized to a fixed prefix; no question or draft is accepted.
+func (h *Manager) larkxDMAudit(a assistantwire.LarkxDMGuestAudit) {
+	if a.Action == "" || len(a.Action) > 40 {
 		return
 	}
 	h.audit(context.Background(), larkxDMChannel, "larkx_dm_"+a.Action, "", map[string]any{
