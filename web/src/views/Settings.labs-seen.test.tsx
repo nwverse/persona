@@ -222,6 +222,7 @@ it("opts out of default-on Settings v2 and restores it with Reset from the Labs 
     return json(view);
   };
   await render();
+  await act(() => vi.dynamicImportSettled());
   await vi.waitFor(() => expect(previewSwitch()?.getAttribute("aria-checked")).toBe("true"));
   const v2Labs = () => host.querySelector('[data-settings-v2-page="labs"]');
   const resetPreview = () => [...host.querySelectorAll<HTMLButtonElement>('[data-configuration-field="settings_v2"] button')]
