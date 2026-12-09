@@ -361,6 +361,7 @@ type fakeCaptureFeed struct {
 	seeks    []float64
 	roles    []fakeRoleEvent
 	speaking []fakeSpeakingEvent
+	canSpeak bool
 	done     chan struct{}
 }
 
@@ -397,6 +398,11 @@ func (f *fakeCaptureFeed) Speaking(on bool, at float64, text string) error {
 	f.speaking = append(f.speaking, fakeSpeakingEvent{on: on, at: at, text: text})
 	f.mu.Unlock()
 	return nil
+}
+func (f *fakeCaptureFeed) SetCanSpeak(canSpeak bool) {
+	f.mu.Lock()
+	f.canSpeak = canSpeak
+	f.mu.Unlock()
 }
 func (f *fakeCaptureFeed) End(at float64) error {
 	f.mu.Lock()
@@ -446,6 +452,8 @@ type fakeCapturePort struct {
 	liveTopics     map[string][]recordingwire.LiveTopic
 	liveHighlights map[string][]recordingwire.LiveHighlight
 	liveTitle      map[string]string
+	liveRooms      map[string]*recordingwire.RoomView
+	attendanceSet  map[string]string
 }
 
 func newFakeCapturePort(hubReady bool) *fakeCapturePort {
@@ -464,6 +472,8 @@ func newFakeCapturePort(hubReady bool) *fakeCapturePort {
 		liveTopics:     map[string][]recordingwire.LiveTopic{},
 		liveHighlights: map[string][]recordingwire.LiveHighlight{},
 		liveTitle:      map[string]string{},
+		liveRooms:      map[string]*recordingwire.RoomView{},
+		attendanceSet:  map[string]string{},
 	}
 }
 
@@ -572,6 +582,17 @@ func (c *fakeCapturePort) Stop(_ context.Context, id string) (recordingwire.Capt
 	return recordingwire.CaptureStopEnded, nil
 }
 
+func (c *fakeCapturePort) SetAttendance(_ context.Context, id, attendance string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attendanceSet[id] = attendance
+	if ac, ok := c.actives[id]; ok {
+		ac.Attendance = attendance
+		c.actives[id] = ac
+	}
+	return nil
+}
+
 func (c *fakeCapturePort) UpdateCapturePageToken(_ context.Context, id, pageToken string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -630,6 +651,10 @@ func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingw
 		CardChatID:     c.cardChatIDs[id],
 		Complete:       c.completed[id],
 		Stopped:        c.stopped[id],
+	}
+	if rm := c.liveRooms[id]; rm != nil {
+		cp := *rm
+		snap.Room = &cp
 	}
 	if ac, ok := c.actives[id]; ok {
 		if snap.Title == "" {
@@ -770,6 +795,7 @@ type fakeHost struct {
 	prefAtt        string
 	noMeetingAudio bool
 	dialAudio      func(ctx context.Context, kind string) (meetingAudioConn, error)
+	dialVoice      func(ctx context.Context) (meetingVoiceConn, error)
 	lang           i18n.Lang
 	loc            *time.Location
 	webBase        string
@@ -797,6 +823,12 @@ func (h *fakeHost) DialMeetingAudio(ctx context.Context, kind string) (meetingAu
 		return nil, errors.New("no meeting audio provider")
 	}
 	return newIdleMeetingAudioConn(), nil
+}
+func (h *fakeHost) DialVoice(ctx context.Context) (meetingVoiceConn, error) {
+	if h.dialVoice != nil {
+		return h.dialVoice(ctx)
+	}
+	return nil, errors.New("no voice extension")
 }
 func (h *fakeHost) MeetingPreferences(context.Context) (string, string) { return h.prefTr, h.prefAtt }
 func (h *fakeHost) RunContext() context.Context                         { return h.runCtx }
