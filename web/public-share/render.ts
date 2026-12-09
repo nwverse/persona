@@ -51,20 +51,24 @@ export function formatAgentDisplay(page: Pick<PublicSharePage, "agent" | "agent_
 /**
  * The visible speaker name for one message.
  *
- * A Persona assistant conversation carries no runtime agent id and is stamped with the
- * assistant name the header already shows (the brand "Persona" when the snapshot omits it).
- * An Agent-session share keeps the generic role word ("Agent" and its translations), even
- * though the header names the runtime ("Claude Code · …"). The owner's messages are "You".
+ * The server sends the authoritative `target_kind`. An assistant-conversation share
+ * is named with the same header name (`agent_label`, mapped runtime, then the brand
+ * "Persona"). An Agent-session share keeps the generic role word ("Agent" and its
+ * translations), even when the header names the runtime ("Claude Code · …").
+ *
+ * Older hubs omit `target_kind`. Absence of the runtime `agent` id is not evidence of
+ * an assistant share: Agent shares created before metadata existed, or whose session
+ * metadata was unavailable, also lack it — and an Agent share may carry `agent_label`
+ * without `agent`. So with no explicit assistant kind we fail safe to the generic word.
+ * The owner's messages are always "You".
  */
 export function speakerLabel(
-  page: Pick<PublicSharePage, "agent" | "agent_label"> | null | undefined,
+  page: Pick<PublicSharePage, "agent" | "agent_label" | "target_kind"> | null | undefined,
   role: PublicShareMessage["role"],
   t: Translator,
 ): string {
   if (role === "user") return t("public-share.user");
-  // No page metadata means the kind is unknown: keep the historical generic word.
-  if (!page) return t("public-share.assistant");
-  if (!page.agent?.trim()) return formatAgentName(page) || t("public-share.brand");
+  if (page?.target_kind === "assistant") return formatAgentName(page) || t("public-share.brand");
   return t("public-share.assistant");
 }
 

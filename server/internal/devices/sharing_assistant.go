@@ -524,6 +524,7 @@ func (d *Devices) assistantShareCatalog(w http.ResponseWriter, r *http.Request) 
 			"first_message_at":                firstAt,
 			"last_message_at":                 lastAt,
 			"recent_messages":                 recent,
+			"agent_label":                     assistantShareAgentLabel,
 			"automated_summary_warning":       snap.AutomatedSummaryWarning,
 			"requires_insecure_transport_ack": insecure,
 			"transport_warning":               transportWarning,
@@ -682,6 +683,7 @@ func assistantPreviewResponse(t *db.ShareTx, r *http.Request, actor, id string, 
 		"omissions":                       omissions,
 		"omission_counts":                 omissionCounts,
 		"automated_summary_warning":       v.Snapshot.AutomatedSummaryWarning,
+		"agent_label":                     assistantShareAgentLabel,
 		"messages":                        page,
 		"next_cursor":                     next,
 		"transport_warning":               warning,
@@ -942,7 +944,7 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 			TargetKind:         db.ShareTargetAssistant,
 			ConversationRole:   v.Snapshot.ConversationRole,
 			ConversationTitle:  title,
-			AgentLabel:         "Persona",
+			AgentLabel:         assistantShareAgentLabel,
 			Model:              model,
 			Owner:              db.SessionShareOwnership{Machine: req.Machine, SessionID: req.Session, Issuer: c.Issuer, Subject: c.OwnerSubject},
 			AssistantAuthority: &authCopy,
@@ -1109,7 +1111,7 @@ func (d *Devices) assistantShareMessages(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return err
 		}
-		body = map[string]any{"revision": s.Meta.Revision, "content_version": s.Meta.ContentVersion, "messages": page, "next_cursor": next}
+		body = map[string]any{"revision": s.Meta.Revision, "content_version": s.Meta.ContentVersion, "messages": page, "next_cursor": next, "agent_label": s.AgentLabel}
 		return nil
 	})
 	if err != nil {

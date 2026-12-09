@@ -349,18 +349,25 @@ describe("public-share language selection", () => {
 });
 
 describe("speaker labels by share kind", () => {
-  const assistantPage: PublicSharePage = {
-    revision: 1, content_version: 1, open_at: "start", publication_status: "live", poll_after_seconds: 15,
-    agent_label: "Persona", model: "seed-lite", messages: [], next_cursor: null,
+  const basePage = {
+    revision: 1, content_version: 1, open_at: "start" as const, publication_status: "live" as const, poll_after_seconds: 15,
+    model: "seed-lite", messages: [], next_cursor: null,
     before_cursor: null, after_cursor: null, has_older: false, has_newer: false,
   };
-  const agentPage: PublicSharePage = {
-    ...assistantPage,
-    agent: "claude",
-    agent_label: "Claude Code",
-    model: "claude-sonnet-5",
+  const assistantPage: PublicSharePage = {
+    ...basePage, target_kind: "assistant", agent_label: "Persona",
+  };
+  const renamedAssistantPage: PublicSharePage = {
+    ...basePage, target_kind: "assistant", agent_label: "Nova",
   };
   const unnamedAssistantPage: PublicSharePage = { ...assistantPage, agent_label: undefined };
+  const agentPage: PublicSharePage = {
+    ...basePage, target_kind: "agent", agent: "claude", agent_label: "Claude Code", model: "claude-sonnet-5",
+  };
+  // Legacy Agent shares from before metadata/target_kind existed: no kind and no metadata.
+  const legacyAgentNoMeta: PublicSharePage = { ...basePage };
+  // A newer Agent share whose runtime label was captured but not its id.
+  const legacyAgentLabelOnly: PublicSharePage = { ...basePage, agent_label: "Claude Code" };
 
   it("names the Persona assistant with the header name on an assistant-conversation share", () => {
     expect(speakerLabel(assistantPage, "assistant", en)).toBe("Persona");
@@ -369,12 +376,23 @@ describe("speaker labels by share kind", () => {
     expect(speakerLabel(assistantPage, "user", en)).toBe("You");
   });
 
+  it("uses a non-Persona assistant snapshot name (renamed assistant), not a hard-coded brand", () => {
+    expect(speakerLabel(renamedAssistantPage, "assistant", en)).toBe("Nova");
+  });
+
   it("keeps the generic Agent word on an Agent-session share", () => {
     expect(speakerLabel(agentPage, "assistant", en)).toBe("Agent");
     expect(speakerLabel(agentPage, "user", en)).toBe("You");
   });
 
-  it("keeps the role words localized while the Persona name stays the brand", () => {
+  it("fails safe to Agent for old servers that omit target_kind, including metadata-less or label-only Agent shares", () => {
+    expect(speakerLabel(legacyAgentNoMeta, "assistant", en)).toBe("Agent");
+    expect(speakerLabel(legacyAgentLabelOnly, "assistant", en)).toBe("Agent");
+    // Even an explicit runtime label without the kind must not become the speaker name.
+    expect(speakerLabel(legacyAgentLabelOnly, "assistant", ja)).toBe("エージェント");
+  });
+
+  it("keeps the role words localized while the assistant name stays the snapshot brand", () => {
     expect(speakerLabel(assistantPage, "assistant", ja)).toBe("Persona");
     expect(speakerLabel(agentPage, "assistant", ja)).toBe("エージェント");
     expect(speakerLabel(assistantPage, "assistant", zh)).toBe("Persona");
@@ -385,6 +403,7 @@ describe("speaker labels by share kind", () => {
   it("resolves one label set per page for the thread", () => {
     expect(speakerLabels(assistantPage, en)).toEqual({ user: "You", assistant: "Persona" });
     expect(speakerLabels(agentPage, en)).toEqual({ user: "You", assistant: "Agent" });
+    expect(speakerLabels(legacyAgentNoMeta, en)).toEqual({ user: "You", assistant: "Agent" });
   });
 
   it("renders the resolved speaker name as the visible heading of each message", () => {
@@ -402,5 +421,16 @@ describe("speaker labels by share kind", () => {
   it("defaults to the generic role word when no page labels are supplied", () => {
     const assistant = messageView({ message_id: "a-1", role: "assistant", text: "Done." }, en);
     expect(assistant.querySelector("h2")?.textContent).toBe("Agent");
+  });
+
+  it("parses the authoritative target_kind and drops unknown values", () => {
+    const base = {
+      revision: 1, content_version: 1, open_at: "start", publication_status: "live", poll_after_seconds: 15,
+      messages: [], next_cursor: null,
+    };
+    expect(publicPage({ ...base, target_kind: "assistant" }).target_kind).toBe("assistant");
+    expect(publicPage({ ...base, target_kind: "agent" }).target_kind).toBe("agent");
+    expect(publicPage({ ...base }).target_kind).toBeUndefined();
+    expect(publicPage({ ...base, target_kind: "something-new" }).target_kind).toBeUndefined();
   });
 });

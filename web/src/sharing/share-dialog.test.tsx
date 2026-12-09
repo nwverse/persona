@@ -363,6 +363,20 @@ describe("the Share dialog", () => {
     }
   });
 
+  it("uses the frozen snapshot assistant name from the catalog instead of a hard-coded brand", async () => {
+    await initI18n("en");
+    hub({ catalog: catalog({ agent_label: "Nova" }) });
+    const view = await render("assistant");
+    try {
+      await vi.waitFor(() => expect(document.querySelector("[data-sharing-recent] .share-snippet-role")).not.toBeNull());
+      const roles = [...document.querySelectorAll<HTMLElement>("[data-sharing-recent] .share-snippet-role")].map((el) => el.textContent);
+      expect(roles).toContain("Nova");
+      expect(roles).not.toContain("Persona");
+    } finally {
+      await view.cleanup();
+    }
+  });
+
   it("renders message previews as Markdown without losing a character", async () => {
     await initI18n("en");
     hub();

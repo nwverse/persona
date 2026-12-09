@@ -111,6 +111,8 @@ describe("sharing uses the frozen HTTP contract", () => {
     try {
       await act(async () => root.render(createElement(PlainMessage, { message, kind: "assistant" })));
       expect(host.querySelector(".share-label")?.textContent).toBe("Persona");
+      await act(async () => root.render(createElement(PlainMessage, { message, kind: "assistant", assistantName: "Nova" })));
+      expect(host.querySelector(".share-label")?.textContent).toBe("Nova");
       await act(async () => root.render(createElement(PlainMessage, { message, kind: "agent" })));
       expect(host.querySelector(".share-label")?.textContent).toBe("Agent");
     } finally {

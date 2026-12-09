@@ -219,17 +219,17 @@ body {
 /* ── Speaker Label ─────────────────────────────────────────────────────── */
 
 .share-speaker {
-  margin: 0 0 var(--share-space-xs, 0.25rem);
-  font-size: var(--share-caption, 0.8125rem);
-  font-weight: var(--share-emphasis, 600);
+  margin: 0 0 var(--share-space-xs);
+  font-size: var(--share-caption);
+  font-weight: var(--share-emphasis);
   line-height: 1.4;
-  letter-spacing: var(--share-tracking, -0.02em);
+  letter-spacing: var(--share-tracking);
   color: var(--ink-2);
 }
 
 .share-speaker-user {
   text-align: right;
-  margin-bottom: var(--share-space-s, 0.5rem);
+  margin-bottom: var(--share-space-s);
 }
 
 /* Tighten gap between a user message and the assistant's immediate reply */
