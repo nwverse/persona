@@ -174,7 +174,7 @@ func SanitizeDisplay(s string, maxRunes int) string {
 
 // SanitizeOwnerDenyNote strips ANSI/CSI/OSC, C0/C1 controls, NUL, BiDi
 // controls, and invalid UTF-8 from an owner's rejection note and bounds it to
-// at most maxRunes runes (the root's clarify question bound) before forwarding it to the agent.
+// at most maxRunes runes (at least 1; the root's clarify question bound) before forwarding it to the agent.
 func SanitizeOwnerDenyNote(raw string, maxRunes int) string {
 	clean := strings.Join(strings.Fields(stripUnsafeOutboundDisplay(raw)), " ")
 	runes := []rune(clean)

@@ -129,6 +129,12 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 	return false
 }
 
+// sanitizeOwnerDenyNote cleans an owner's deny note for the agent and bounds it to the clarify question bound, as it
+// did before the checks moved: both deny paths and their test go through it, so the bound they use is tested.
+func sanitizeOwnerDenyNote(raw string) string {
+	return outboundtext.SanitizeOwnerDenyNote(raw, clarifyQuestionRunes)
+}
+
 // The names the files #19908's lane owns read the outbound text checks by, each forwarding to outboundtext so that
 // those files compile unchanged: they go once those files can name the package themselves.
 type parsedOutboundMessage = outboundtext.Message // self_check.go

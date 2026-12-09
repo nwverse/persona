@@ -286,7 +286,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 
 	t.Run("deny note sanitizes controls and caps at 1000 runes", func(t *testing.T) {
 		dirty := "Stop\n\x1b]0;spoof\x07\x1b[31m\u202e\x00now " + strings.Repeat("界", 1200)
-		cleaned := outboundtext.SanitizeOwnerDenyNote(dirty, clarifyQuestionRunes)
+		cleaned := sanitizeOwnerDenyNote(dirty)
 		if strings.ContainsAny(cleaned, "\x1b\x07\x00\u202e\n\r") {
 			t.Fatalf("sanitizeOwnerDenyNote leaked control/BiDi chars: %q", cleaned)
 		}
@@ -296,7 +296,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if got := utf8.RuneCountInString(cleaned); got > clarifyQuestionRunes {
 			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, clarifyQuestionRunes)
 		}
-		if got := outboundtext.SanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t", clarifyQuestionRunes); got != "" {
+		if got := sanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t"); got != "" {
 			t.Fatalf("control-only note = %q, want empty", got)
 		}
 
