@@ -123,7 +123,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil ||
-		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -444,6 +444,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
 		save = saveSettingsWithAttentionDigest
 	}
+	if minutes := in.HerdrTerminalGraceMinutes; minutes != nil && (*minutes < 1 || *minutes > 1440) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("herdr_terminal_grace_minutes must be between 1 and 1440"))
+		return
+	}
 	if retentionTouched {
 		save = s.workspaceRetentionWriter(in.WorkspaceCleanupRetention, in.TodosV2DigestWindowMinutes != nil)
 	}
@@ -559,6 +563,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.StartRequestedTasks != nil {
 			v.StartRequestedTasks = in.StartRequestedTasks
+		}
+		if in.HerdrTerminalReclaim != nil {
+			v.HerdrTerminalReclaim = in.HerdrTerminalReclaim
+		}
+		if in.HerdrTerminalGraceMinutes != nil {
+			v.HerdrTerminalGraceMinutes = in.HerdrTerminalGraceMinutes
 		}
 		if in.TaskWorkspacePreference != "" {
 			v.TaskWorkspacePreference = in.TaskWorkspacePreference
@@ -763,6 +773,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.MemoryApplicability != nil {
 			v.MemoryApplicability = in.MemoryApplicability
+		}
+		if in.MemoryHandoffStanding != nil {
+			v.MemoryHandoffStanding = in.MemoryHandoffStanding
 		}
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals

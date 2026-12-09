@@ -1927,7 +1927,10 @@ nonisolated struct APIClient: Sendable {
         try await post(sp(k) + "/modes", body: ModesBody(permissionMode: nil, effort: nil, ultracodeDismissLost: true), timeout: 60)
     }
 
-    struct QueueEdit: Encodable { var keep: [Int] }
+    struct QueueEdit: Encodable {
+        var keep: [Int]
+        var expected_queue: [String]? = nil
+    }
     struct QueueResponse: Decodable {
         var queue: [String]
         /// Photos for each returned queue item; a Persona chat includes them so take-back can restore the composer.
@@ -1945,8 +1948,8 @@ nonisolated struct APIClient: Sendable {
         }
     }
     /// Pulls the queued input back out of claude and re-queues the indexes in `keep`; returns what was queued.
-    func editQueue(_ k: SessionKey, keep: [Int]) async throws -> QueueResponse {
-        try await post(sp(k) + "/queue", body: QueueEdit(keep: keep), as: QueueResponse.self)
+    func editQueue(_ k: SessionKey, keep: [Int], expectedQueue: [String]? = nil) async throws -> QueueResponse {
+        try await post(sp(k) + "/queue", body: QueueEdit(keep: keep, expected_queue: expectedQueue), as: QueueResponse.self)
     }
 
     /// Gives the agent what waits in its queue now (#6088, Claude Code's own send-now: a command it runs moves to the
@@ -2036,6 +2039,8 @@ nonisolated struct APIClient: Sendable {
         var agentTasks: Bool?
         /// Close an Agent's terminal tab when its session ends (#10355). Off by default.
         var closeEndedTerminals: Bool?
+        var herdrTerminalReclaim: Bool?
+        var herdrTerminalGraceMinutes: Int?
         /// Hours an idle Agent Persona started runs before it is stopped, its terminal kept (#4754): 0 is never, at
         /// most 8760; 12 by default.
         var idleCloseHours: Int?
@@ -2069,6 +2074,8 @@ nonisolated struct APIClient: Sendable {
         var autopullIdleDirections: Bool?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
+        /// Experimental worktree build cache switch (#26264, #26378); off by default, nil from an older hub.
+        var worktreeBuildCache: Bool?
         /// Settings preview Labs switch (#24134); off by default, nil from an older hub.
         var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
@@ -2095,6 +2102,8 @@ nonisolated struct APIClient: Sendable {
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
             case closeEndedTerminals = "close_ended_terminals"
+            case herdrTerminalReclaim = "herdr_terminal_reclaim"
+            case herdrTerminalGraceMinutes = "herdr_terminal_grace_minutes"
             case agentAutoNaming = "agent_auto_naming", agentAutoNamingMax = "agent_auto_naming_max"
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
@@ -2107,6 +2116,7 @@ nonisolated struct APIClient: Sendable {
             case autoSupervisionMessages = "auto_supervision_messages"
             case autopullIdleDirections = "autopull_idle_directions"
             case agentsHighlights = "agents_highlights"
+            case worktreeBuildCache = "worktree_build_cache"
             case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
@@ -2267,6 +2277,8 @@ nonisolated struct APIClient: Sendable {
         var taskWorkspacePreference: String?
         var agentTasks: Bool?
         var closeEndedTerminals: Bool?
+        var herdrTerminalReclaim: Bool?
+        var herdrTerminalGraceMinutes: Int?
         var idleCloseHours: Int?
         var archiveClosedDays: Int?
         var agentAutoNaming: Bool?
@@ -2287,6 +2299,9 @@ nonisolated struct APIClient: Sendable {
         /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
         var agentsHighlights: Bool?
         var expectedAgentsHighlights: Bool?
+        /// Experimental worktree build cache Labs switch with optimistic lock (#26264, #26378).
+        var worktreeBuildCache: Bool?
+        var expectedWorktreeBuildCache: Bool?
         var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
         var interjectBackground: Bool?
@@ -2309,6 +2324,8 @@ nonisolated struct APIClient: Sendable {
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
             case closeEndedTerminals = "close_ended_terminals"
+            case herdrTerminalReclaim = "herdr_terminal_reclaim"
+            case herdrTerminalGraceMinutes = "herdr_terminal_grace_minutes"
             case agentAutoNaming = "agent_auto_naming", agentAutoNamingMax = "agent_auto_naming_max"
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
@@ -2317,6 +2334,8 @@ nonisolated struct APIClient: Sendable {
             case orchestrationPolicy = "orchestration_policy", confirmAutonomous = "confirm_autonomous"
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
+            case worktreeBuildCache = "worktree_build_cache"
+            case expectedWorktreeBuildCache = "expected_worktree_build_cache"
             case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"

@@ -140,8 +140,10 @@ type Settings struct {
 	IdleReleaseMinutes        *int  `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
 	// StartRequestedTasks: a task_plan task the user asked for in so many words starts without the card's "Start"
 	// (#2559). nil is on (the default).
-	StartRequestedTasks     *bool  `json:"start_requested_tasks,omitempty"`
-	TaskWorkspacePreference string `json:"task_workspace_preference,omitempty"`
+	StartRequestedTasks       *bool  `json:"start_requested_tasks,omitempty"`
+	HerdrTerminalReclaim      *bool  `json:"herdr_terminal_reclaim,omitempty"`
+	HerdrTerminalGraceMinutes *int   `json:"herdr_terminal_grace_minutes,omitempty"`
+	TaskWorkspacePreference   string `json:"task_workspace_preference,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// OrchestrationPolicy selects the autonomy tier: "guided" (conservative default),
@@ -272,9 +274,9 @@ type Settings struct {
 	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
 	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
 	// one-step rollback. Read on every assembly, so a change applies from the next message.
-	MemoryEntityNonMain *bool `json:"memory_entity_non_main,omitempty"`
-	// MemoryApplicability enables H2 triple checks and the id-only delivery journal; nil/false is the unchanged default.
-	MemoryApplicability *bool `json:"memory_applicability,omitempty"`
+	MemoryEntityNonMain   *bool `json:"memory_entity_non_main,omitempty"`
+	MemoryApplicability   *bool `json:"memory_applicability,omitempty"`
+	MemoryHandoffStanding *bool `json:"memory_handoff_standing,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
 	// MeetingAttendanceDefault: the role a meeting recording pre-selects on the phone (off, listener, participant;
@@ -1239,6 +1241,8 @@ type assistantView struct {
 	IdleReleaseMinutes         int                `json:"idle_release_minutes"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
 	StartRequestedTasks             bool   `json:"start_requested_tasks"`
+	HerdrTerminalReclaim            bool   `json:"herdr_terminal_reclaim"`
+	HerdrTerminalGraceMinutes       int    `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference         string `json:"task_workspace_preference"`
 	ReadonlyMode                    string `json:"readonly_mode"`
 	OrchestrationPolicy             string `json:"orchestration_policy"`
@@ -1289,8 +1293,9 @@ type assistantView struct {
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
 	// owner's direction leaders, space/track and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
-	// MemoryApplicability is in effect (default false): H2 triple checks and id-only delivery journaling.
-	MemoryApplicability bool `json:"memory_applicability"`
+	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved H3 switch (active only with H2).
+	MemoryApplicability   bool `json:"memory_applicability"`
+	MemoryHandoffStanding bool `json:"memory_handoff_standing"`
 	// MeetingAttendanceDefault is in effect (off until changed).
 	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
 	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
@@ -1401,7 +1406,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ApprovalMirrorMain:   quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools:  approvalMirrorToolNames(v),
 		StartRequestedTasks:  quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
-		RecordingTextDays: recordingTextDaysOf(v), MinutesDays: kb.MinutesDaysFor(minutesDaysSetting(v), recordingTextDaysOf(v)),
+		HerdrTerminalReclaim:      quietOn(v.HerdrTerminalReclaim),
+		HerdrTerminalGraceMinutes: herdrTerminalGraceMinutes(v),
+		RecordingTextDays:         recordingTextDaysOf(v), MinutesDays: kb.MinutesDaysFor(minutesDaysSetting(v), recordingTextDaysOf(v)),
 		IdleAutoCompact: idleAutoCompactOf(v), IdleAutoCompactMinutes: idleAutoCompactMinutesOf(v), IdleAutoCompactTokens: idleAutoCompactTokensOf(v),
 		MainAutoCompactTokens: mainAutoCompactTokensOf(v),
 		IdleAutoRotate:        rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
@@ -1445,6 +1452,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
+		MemoryHandoffStanding:           s.memoryHandoffStandingOn(ctx),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),

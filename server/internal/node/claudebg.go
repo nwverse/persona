@@ -272,7 +272,17 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 		}
 		hasActiveCard := n.activeAsks.active(id) || n.ccPlugins.hasActivePermission(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
-		if hasActiveCard || hasPublishedAsk {
+		// Reconcile the pane-less held records before deriving the card capability (#26490): a record whose
+		// message was taken or whose Held-dialog episode ended on the computer is pruned, so the Approve grant
+		// below and the session.screen projection both stop reviving the stale card.
+		if s.PaneID == "" && n.heldSends.hasRecords(id) {
+			n.reconcileHeldSends(id, c)
+		}
+		// A pane-less desktop/IDE Claude with a transcript-confirmed held peer message has the read-only held card
+		// (#25972); its only phone action is Dismiss (hand back to the computer), which the clients' answer gate
+		// admits only with the session's approve capability, exactly as for the clq_ question cards.
+		hasReadOnlyHeld := s.PaneID == "" && n.heldSends.hasConfirmed(id, time.Now())
+		if hasActiveCard || hasPublishedAsk || hasReadOnlyHeld {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true}
 			}
@@ -514,7 +524,11 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 		return true, uncertain(err)
 	}
 	if !p.voice.owner {
-		n.heldSends.add(id, text, relayFromOf(ctx), time.Now()) // its card names the sender and shows all of it (#25941)
+		// The hold notice (when Claude writes one) names why and is the evidence the message is actually held: keep
+		// both with the record so the pane-less read-only card can show the same grey reason line as the terminal's
+		// held dialog and is only projected once the notice exists (#25972).
+		cause, held := peerHeldNotice(n.transcriptPath(id), offset)
+		n.heldSends.add(id, text, relayFromOf(ctx), cause, held, time.Now(), offset) // its card names the sender and shows all of it (#25941)
 	}
 	if peerHeldSeen(n.transcriptPath(id), offset) {
 		log.Printf("send %s: written to claude %d's inbox, not taken within %s: it holds it for approval at the computer", id, c.pid, peerConfirmWait)

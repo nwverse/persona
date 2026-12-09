@@ -77,10 +77,11 @@ type MachineConfig struct {
 // connector's stream (kind service), or a stream through a member hub (a derived machine).
 type Machine struct {
 	callCount atomic.Uint64 // calls that worked, for sampling their log lines (calllog.go)
-	// callLogMu guards offlineLogged (when an offline call was last logged) and offlineSkipped (how many since were not).
+	// callLogMu guards offlineLogged, offlineSkipped and refusalLog, which track log times and skipped counts.
 	callLogMu      sync.Mutex
 	offlineLogged  time.Time
 	offlineSkipped int
+	refusalLog     map[string]callRefusal
 	cfg            MachineConfig
 	// named is what the computer is called now: cfg.Name until the hub renames it, which changes nothing else of the
 	// running machine (startMachines); read through name().
@@ -1458,7 +1459,7 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
 func managerOnly(method string) bool {
-	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait
+	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.

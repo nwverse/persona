@@ -1,4 +1,5 @@
 import AppKit
+import Dispatch
 import Foundation
 import LoomCore
 import LoomUI
@@ -22,6 +23,7 @@ final class AppController {
     private(set) var client: HubClient?
     private let windowShell: NSWindow
     private var socket: HubSocket?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private(set) var counts = CountsBook()
     private(set) var link: HubLink = .signedOut
     private(set) var sessions: [Value] = []
@@ -60,6 +62,19 @@ final class AppController {
         notifier.start()
         if account == nil { window.showSetup() } else { connect(); window.show(route: .persona) }
         applySettings()
+        installMemoryPressureHandler()
+    }
+
+    private func installMemoryPressureHandler() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.window.isVisible else { return }
+                self.window.releaseHiddenScreen()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
     }
 
     // MARK: Hub

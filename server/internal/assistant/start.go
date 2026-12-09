@@ -1392,7 +1392,7 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 	return startops.ReconcileNodeStart(ctx, lang, cmp.Or(app.Start.MachineID, s.settings(ctx).MachineID), opID,
 		app.Start.Space, firstNonEmpty(app.Start.Origin, OriginUser), app.Start.OriginRef, app.OpenedBy,
 		func(cctx context.Context, m string, params proto.StartStatusParams, out *proto.StartStatus) error {
-			return s.call(cctx, m, proto.MethodStartStatus, params, out)
+			return startops.UntilConnected(cctx, func() error { return s.call(cctx, m, proto.MethodStartStatus, params, out) })
 		}, s.session, func(cctx context.Context, sess proto.Session) {
 			s.originSet(cctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
 			s.noteConversationSpaces(cctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: app.Start.Space}})
@@ -1943,7 +1943,7 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 			return err
 		}
 	}
-	l, pick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)
+	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)
 	if err != nil {
 		return err
 	}
@@ -2026,7 +2026,7 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 	if err := s.models().FinishAndCheckSendModel(ctx, machine, purpose, p, pickedLauncher, picked); err != nil {
 		return err
 	}
-	if asked || picked {
+	if (hasPick || s.larkAgentConversation(ctx, machine, sid)) && (asked || picked) {
 		s.models().KeepSendPick(ctx, machine, sid, l, asked, picked, p)
 	}
 	return nil

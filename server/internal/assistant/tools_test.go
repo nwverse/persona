@@ -856,6 +856,7 @@ func TestAgentStartUnknownLinksDelayedCreationIDAfterTaskClosed(t *testing.T) {
 func TestAgentStartDelayedCreationKeepsOriginalRun(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retried=%t", retry), func(t *testing.T) {
+			agentStartTimeoutOf(t, agentStartTimeout) // the start's own wait; the pause before adopting's second list 5 ms
 			ctx := t.Context()
 			database := taskRecoveryDatabase(t)
 			s, f := newQuietServiceOn(t, database)
@@ -1148,9 +1149,7 @@ func TestAgentStartConfirmationAcknowledgesOtherSignalsAfterSuccessfulHead(t *te
 					s.relays.doubted = nil // a real process restart loses the in-memory doubt book too
 					s.relays.mu.Unlock()
 				}
-				f.mu.Lock()
-				f.items = append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()})
-				f.mu.Unlock()
+				f.setItems(append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()})...)
 				s.drainRelays("server", []proto.Session{idle})
 				waitFor(t, "the landed withdrawn head to leave the queue", func() bool { return s.queuedFor("conv1") == 0 })
 			}
@@ -1340,6 +1339,7 @@ func TestSendDeadlineBeforeDispatch(t *testing.T) {
 
 // The adoption filter: new, hub-started, non-assistant, same launcher and directory, fresh sign of life.
 func TestAdoptStartedSessionFilters(t *testing.T) {
+	shortAgentStartTimeout(t) // each session it does not adopt waits out the pause before a second list
 	s, f := newTaskService(t)
 	now := time.Now().UTC()
 	mk := func(id string, fn func(*proto.Session)) proto.Session {

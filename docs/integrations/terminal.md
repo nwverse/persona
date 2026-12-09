@@ -708,7 +708,10 @@ Correct implementation needs node to include herdr scroll offset in frames or a 
 - Output URLs: `@xterm/addon-web-links`, http(s) only, click through `openLink`; no simultaneous `terminal_click` (`linkHit`).
 - Context menu: Copy / Paste / Select All / Find… / Clear Selection, existing `Menu` in `ui/atoms.tsx` unchanged. Since `Menu` anchors only to elements, a zero-size fixed element is placed at the mouse position. Blur xterm while menu is open (focused xterm swallows keys; Esc goes to program instead of closing menu).
 - Mac line-editing keys: ⌘⌫ → `\x15`, ⌘← → `\x01`, ⌘→ → `\x05`, only while controlling and with ⌘ alone (`lineEditBytes`).
-- Options: cursor style, blink; `persona.terminal.cursorStyle / cursorBlink`, defaults don't write keys. The renderer (`@xterm/addon-webgl`, dynamically loaded only for a terminal opened with WebGL chosen; context loss / no WebGL disposes it, falls back to DOM and sets the choice back to Standard) is chosen in Settings › Labs and read when a terminal opens (`docs/web/web.md`, "Labs"); the key `persona.terminal.webgl` is unchanged. Appearance (light / dark apart from the page) is section 29.
+- Options include cursor shape, cursor blink, renderer and appearance. Cursor defaults leave their storage keys unset
+  (`persona.terminal.cursorStyle` and `persona.terminal.cursorBlink`). Both terminal modes show the current renderer under
+  Terminal settings and can open Labs without leaving the page. See section 27 for renderer and width behavior, and
+  section 29 for appearance.
 - Focus: under control, clicking panel or refocusing window returns keyboard to terminal unless text is selected, a dialog/menu/popover is open, focus is in another input (including Find) or outside-panel control, or terminal is hidden beneath another retained terminal (`inert`).
 
 ### Verification
@@ -924,17 +927,18 @@ target
 
 ### Warm build caches in a new worktree (#26264)
 
-Opt-in behind **Settings › Labs** (`worktree_build_cache`, off by default), persisted in assistant settings with `expected_worktree_build_cache` compare-and-swap (`server/internal/assistant/profile.go`, `server/internal/assistant/profile_write.go`) and pushed to connected nodes via `node.configure` (`server/internal/assistant/idle_compact_settings.go`, `server/internal/node/node.go`, `web/src/lib/labs-worktree-build-cache.ts`).
+Opt-in behind **Settings › Labs** (`worktree_build_cache`, off by default), persisted in assistant settings with `expected_worktree_build_cache` compare-and-swap (`server/internal/assistant/profile.go`, `server/internal/assistant/profile_write.go`), surfaced across Web and Apple clients (`web/src/lib/labs-worktree-build-cache.ts`, `apple/Shared/APIClient.swift`, `apple/Persona/Views/Settings/LabsSettingsView.swift`), and pushed to connected nodes via `node.configure` (`server/internal/assistant/idle_compact_settings.go`, `server/internal/node/node.go`).
 
-- **Where**: stores per-repository caches keyed by `Cargo.lock` (`cargo-<hash>`) and package lockfile (`node-<hash>`, at repo root or 1-level subdirectories, such as the `node_modules` under `web/`) under `<git-common-dir>/persona-worktree-cache` (keeping at most `maxWarmTargetCaches = 2` entries per kind and pruning abandoned staging directories older than 1 hour), with `flock` locking on Unix (`server/internal/node/worktree_target_cache_unix.go`, `server/internal/node/worktree_target_cache_other.go`). Seeds new checkouts right after `.worktreeclone` (`server/internal/node/worktree_include.go`), so an explicit `.worktreeclone` entry still takes precedence.
+- **Where & proactive cache governance (`server/internal/node/worktree_cache_gc.go`)**: stores per-repository caches keyed by `Cargo.lock` (`cargo-<hash>`, or `cargo-ws-<dirhash>-<hash>` for nested Cargo workspaces up to depth 3) and package lockfile (`node-<hash>`, at repo root or 1-level subdirectories such as `<package>/node_modules`) under `<git-common-dir>/persona-worktree-cache` with `flock` locking on Unix (`server/internal/node/worktree_target_cache_unix.go`, `server/internal/node/worktree_target_cache_other.go`). Marks the cache root and seeded `node_modules/` with `com.apple.metadata:com_apple_backup_excludeItem` on macOS (`server/internal/node/worktree_cache_darwin.go`, `server/internal/node/worktree_cache_nondarwin.go`) so Time Machine skips redundant backup copies. Retains at most `maxWarmTargetCaches = 1` entry per workspace bucket per repository, enforces a 7-day LRU TTL (`targetCacheMaxAge`, refreshed via `meta.json` mtime on cache hits), counts only unique-inode physical blocks (`nlink == 1`) under a global cap of `min(4 GiB, 5% of free disk)` (`targetCacheDefaultBudget`, dropping to `0` budget and skipping harvests/ext4 live copies below `10 GiB` free disk), runs a startup, post-harvest, and 6-hour sweep loop, immediately purges registered caches when toggled off, and cleans redundant caches when the last linked worktree closes. Seeds new checkouts right after `.worktreeclone` (`server/internal/node/worktree_include.go`), so an explicit `.worktreeclone` entry still takes precedence.
+- **CoW tracked checkout (`server/internal/node/worktree_cow_checkout.go`)**: when `worktree_build_cache` is enabled on copy-on-write filesystems (APFS `clonefileat`, Linux Btrfs/XFS reflink via direct `IoctlFileClone` for regular files and cached per-device unsupported results), `addWorktree` (`server/internal/node/worktree_links.go`) runs `git worktree add --no-checkout`, clones clean tracked subtrees in O(1), materializes dirty, untracked (`--untracked-files=normal`), ignored, or branch-diffed paths via `git checkout-index -f -z --stdin` (skipped when zero paths differ), and verifies the populated destination is pristine via `git status` before finishing (falling back to plain `git worktree add` on unsupported filesystems, submodules, smudge filters, or concurrent root modifications).
 - **Cargo `target/` (`server/internal/node/worktree_target_cache.go`)**:
-  - `cow-full`: on copy-on-write filesystems (APFS `clonefileat`, Btrfs/XFS reflink via `cloneEntry`), clones `target/`, strips lock files via `removeCloneLocks`, and updates mtimes on files changed between the cached base commit and `HEAD` (`git diff --name-only`).
-  - `ext4-3p-ro`: on non-CoW Unix filesystems on the same device, parses `[package]`/`[workspace.members]` in `Cargo.toml`, `*.d` dependency files (including `# env-dep:OUT_DIR` markers), and Cargo `.fingerprint/*.json` dependency graphs to exclude workspace crates plus any `OUT_DIR`-tainted crates and their transitive dependents across both classic (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`) and fine-grained per-unit (`build/<crate>/<hash>/{out,fingerprint,run}`) layouts; keeps artifact directories `0755` writable for workspace compilation, freezes regular third-party artifacts read-only (`mode &^ 0222`), hardlinks them into the new worktree, and copies writable `*.d` depinfo and third-party `fingerprint`/`run` directories with preserved mtimes so Cargo reuses dependencies safely without read-only collisions on same-hash rebuilds.
+  - `cow-full`: on copy-on-write filesystems, clones `target/` (at repo root or nested workspaces up to depth 3), strips `<profile>/incremental/` directories and lock files via `removeCloneLocks`, relocates `SourceTargetRoots` -> destination `target/` inside `*.d`, `root-output`, `output`, and per-unit `run/stdout` while preserving mtimes, and updates mtimes on files changed between the cached base commit and `HEAD` (`git diff --name-only`).
+  - `ext4-3p-ro`: on non-CoW Unix filesystems on the same device, parses `[package]`/`[workspace.members]` in `Cargo.toml`, `*.d` dependency files (ignoring `# env-dep:OUT_DIR` paths inside `targetRoots` so third-party `build.rs` crates stay shareable), and Cargo `.fingerprint/*.json` dependency graphs to exclude workspace crates and any workspace-tainted crates transitively across both classic (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`) and per-unit (`build/<crate>/<hash>/{out,fingerprint,run}`) layouts; keeps artifact directories `0755` writable, writes one private frozen read-only (`mode &^ 0222`) 3p copy into the cache on live bootstrap so source `main` permissions are never altered, hardlinks cached 3p files across `wt1..wtN` on the same device, and copies writable `*.d`, `root-output`, `output`, `invoked.timestamp`, and `fingerprint`/`run` metadata with inline `target/` relocation and preserved mtimes.
 - **Node `node_modules/` (`server/internal/node/worktree_node_cache.go`)**:
   - `cow-full`: clones `node_modules` via `cloneEntry`, strips mutable tool caches (`.vite`, `.vite-temp`, `.cache`, `.tmp`, `.turbo`, `.parcel-cache`, `.next`, `.eslintcache`), and strips lock files.
-  - `ext4-3p-ro`: freezes regular package files read-only (`mode &^ 0222`, preserving `+x`), copies top-level `.package-lock.json` writable, recreates safe internal relative symlinks (such as `.bin/*`) while dropping any symlink escaping `node_modules`, skips mutable tool caches, and hardlinks packages across worktrees on the same device.
-- **Harvest & lossless rollback**: when worktrees are deleted or reclaimed (`server/internal/node/agentworktree.go`, `server/internal/node/hostherdr_workspace_delete.go`, `server/internal/node/worktree_composer_delete.go`, `server/internal/node/task_workspace_reclaim.go`), warm caches are harvested before removal when `worktree_build_cache` is on. Turning the Labs switch off is lossless: existing checkouts keep working and cleanup removes seeded `.persona-worktree-cache` targets cleanly even after the setting is disabled.
-- **Tests**: `server/internal/assistant/worktree_build_cache_test.go`, `server/internal/node/worktree_target_cache_test.go`, and `server/internal/node/worktree_node_cache_test.go`.
+  - `ext4-3p-ro`: creates one private frozen cache snapshot (`mode &^ 0222`, preserving `+x`) from live checkouts without changing `main` permissions, keeps top-level `.package-lock.json` writable and unshared, recreates safe internal relative symlinks (such as `.bin/*`) while dropping escaping symlinks, skips mutable tool caches, and hardlinks immutable package files from the cache into `wt1..wtN`.
+- **Harvest, closed-task reclaim & lossless rollback**: when worktrees are deleted or reclaimed (`server/internal/node/agentworktree.go`, `server/internal/node/hostherdr_workspace_delete.go`, `server/internal/node/worktree_composer_delete.go`, `server/internal/node/task_workspace_reclaim.go`), warm caches are harvested before removal when `worktree_build_cache` is on and `.persona-worktree-cache`-marked directories (including nested Cargo workspace targets up to depth 3) do not block closed-worktree reclaim (`server/internal/node/managedworkspace/reclaim.go`). Turning the Labs switch off purges shared repository caches and leaves existing checkouts functional with clean rollback removal (`removeTreeForced` deletes directly and only chmods directories on permission error without ever modifying regular-file modes).
+- **Tests**: `server/internal/assistant/worktree_build_cache_test.go`, `server/internal/node/worktree_target_cache_test.go`, `server/internal/node/worktree_node_cache_test.go`, `server/internal/node/worktree_cow_checkout_test.go`, `server/internal/node/worktree_cache_gc_test.go`, and `server/internal/node/managedworkspace/reclaim_test.go`.
 
 ### Local files in a new worktree (#20492)
 
@@ -1267,16 +1271,16 @@ Shared `views/session/terminal/transfer.ts` (`FileTransfer`, also used by Single
 User screenshot: Claude table rows containing Chinese/fullwidth punctuation shift right border by 1–2 cells, adjacent fish pane's left border becomes jagged `||`. Moshi web lacks the issue, so its implementation was checked:
 
 - Moshi registers no Unicode-width addon (xterm default Unicode 6), no CJK font handling. Uses WebGL cell-grid rendering, bundled JetBrainsMono Nerd Font Mono, waiting on `document.fonts.load` before opening.
-- Persona Full view uses DOM renderer (Single pane WebGL optional in Settings › Labs, off by default), font stack `"JetBrains Mono", "SF Mono", ui-monospace, …`; fonts and CJK fallback (`cjk.ts`, `size-adjust` to exactly two cells) already existed, with `terminalFontReady` before opening.
+- At the time of the alignment investigation, Persona used DOM by default. Its font stack was `"JetBrains Mono", "SF Mono", ui-monospace, …`; fonts and CJK fallback (`cjk.ts`, `size-adjust` to exactly two cells) already existed, with `terminalFontReady` before opening.
 
-So rather than copy "switch to WebGL", measurements were taken in a temporary session first.
+The investigation measured both renderers in a temporary session.
 
 ### Cause
 
 - herdr positions the cursor before each wide glyph, so xterm's width decisions never shift buffer columns; they leave dirty cells instead.
 - In the DOM renderer, the browser's `text-spacing-trim: normal` (Chrome 123+ default) compresses fullwidth punctuation, and xterm's letter-spacing correction then draws `「` `」` `）` `，` about three cells wide, so borders after them drift.
 - xterm's default Unicode 6 width table disagrees with herdr on emoji (herdr draws them two cells wide and skips the second); Unicode 15 with grapheme clusters leaves only characters added after Unicode 15.
-- Font fallback is ruled out (`cjk.ts` already sizes CJK glyphs to exactly two cells). WebGL draws the borders straight but changes the default look, so it stays off.
+- Font fallback did not explain the drift. The CJK fallback in `cjk.ts` already sized its glyphs to two cells. WebGL drew the borders straight.
 
 The measurements (a temporary herdr session, headless Chrome) are in `docs/archive/integrations/terminal-records.md`.
 
@@ -1285,6 +1289,26 @@ The measurements (a temporary herdr session, headless Chrome) are in `docs/archi
 - `terminal.css`: `.xterm { text-spacing-trim: space-all; text-autospace: no-autospace }`. First fixes the measured cause; second (automatic CJK/Latin spacing) already defaults to `no-autospace` in Chrome 156, with no observed impact, but set explicitly because it also changes widths and browser-version defaults vary. **Not verified on a browser exhibiting that second issue**. Shared by Full view/Single pane, so both benefit. Safari `text-spacing-trim` support wasn't tested on a real Mac.
 - `widths.ts` (`matchHerdrWidths`, exported by `xterm.ts`): both xterms load `@xterm/addon-unicode-graphemes` (pinned 0.4.0, MIT, 34 KB mjs, dynamically loaded with xterm, not main bundle), activating `15-graphemes`.
 - Font stack, line height, `document.fonts.load`, `cjk.ts` unchanged: measurements ruled them out; no new bundled font/CJK fallback needed (Moshi bundles JetBrainsMono Nerd Font; Persona `--font-mono` falls back to system monospace if missing, cell width measured by xterm, border columns independent of font).
+
+### Renderer selection and recovery
+
+WebGL2 is the default for Single pane and Full view. During the Labs default rollout, choose **Standard** in
+**Settings › Labs › Terminal renderer** to use the DOM renderer for newly opened terminals in this browser. The
+saved `persona.terminal.webgl` value is `0` for Standard and `1` for WebGL. Reset removes the override.
+See [the Labs lifecycle](../web/web.md#labs).
+
+The shared WebGL manager loads the xterm addon on demand and keeps up to eight active contexts per page.
+A kept surface gives up its context when it is hidden or inert. A visible terminal that needs a slot can evict the
+least recently used renderer. Switching back or interacting with a visible evicted terminal lets it request a context
+again. Closing a surface or giving up a slot disposes the addon and releases its context through `WEBGL_lose_context`
+when the browser exposes that extension.
+Full view pauses WebGL when the shared machine terminal changes containers. It fits and redraws the existing xterm
+in the new container before attaching a fresh WebGL renderer.
+
+If the browser loses the context, the DOM renderer redraws the same buffer immediately, and the terminal tries
+WebGL again after 100 ms and, if needed, after 200 ms. If WebGL2 is unavailable or the retries fail, that terminal
+continues to use the DOM renderer. The saved preference still applies to other terminals. Both renderers use the
+same buffer, Unicode widths, input handlers, search and selection.
 
 ### Unresolved / caveats
 
@@ -1295,6 +1319,9 @@ The measurements (a temporary herdr session, headless Chrome) are in `docs/archi
 ### Tests
 
 - `cd web && npm test`: new `widths.test.ts` (default 😀 ✅ width 1; with addon, emoji/ZWJ family/flags/`❤️` width 2; ideographs/fullwidth punctuation 2; Latin/borders/`⌘ ✓ ★ →` 1).
+- After building the web app, run `npx playwright test --project=webgl` from `web/`. The mock-hub suite uses real
+  Chromium WebGL2 contexts to check release, recovery, both terminal modes, atlas paging and sharing, and grid
+  alignment at DPR 1, 1.25 and 2. It also exercises links, search and selection.
 - `scripts/test/web_herdr_full_cjk_e2e.py` (fake hub acting as client, positions each wide glyph like real herdr): four `│` borders per row within 0.25 cells of ASCII row (after fix max 0.08, without CSS max 4.77); second emoji cell has no previous-frame residue (without width table, `Z` remains); light/dark each once.
 - `scripts/test/web_herdr_full_live.py` / `web_herdr_full_conflicts_live.py` use same approach with real temporary herdr session; the archived measurements (`docs/archive/integrations/terminal-records.md`) used it.
 
