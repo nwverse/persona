@@ -1118,7 +1118,10 @@ export interface Question {
   recommend?: string;
   multi_select?: boolean;
   /** Missing or null for a question asked in free text (Codex request_user_input; a Go nil slice, #1573). */
-  options?: { label: string; description?: string; action?: "defer" | (string & {}) }[] | null;
+  options?: { label: string; description?: string; action?: "defer" | (string & {});
+    /** What the option would look like, as the asker drew it (Claude Code's AskUserQuestion `preview`): plain text
+     *  shown whole in monospace under the option. Absent from an older hub and when the asker gave none. */
+    preview?: string }[] | null;
 }
 
 export interface DialogOption {
@@ -1531,7 +1534,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   collaboration_roles?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
-  /** Settings preview Labs toggle (#23352). On by default and absent from older hubs. */
+  /** Legacy Settings preview value that older hubs can still include in their profiles. */
   settings_v2?: boolean;
   /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
   visual_answers_density?: "auto" | "compact" | "text_only";

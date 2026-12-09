@@ -63059,6 +63059,29 @@
       },
       "extractionState": "manual"
     },
+    "Conversation Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话操作"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Contacts": {
       "localizations": {
         "en": {
@@ -166242,6 +166265,29 @@
         }
       }
     },
+    "Opens the profile. Touch and hold for conversation actions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the profile. Touch and hold for conversation actions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロフィールを開きます。長押しすると会話の操作を表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开个人主页。长按可显示会话操作。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Opens the sidebar": {
       "localizations": {
         "en": {
@@ -176083,6 +176129,53 @@
           "stringUnit": {
             "state": "translated",
             "value": "照片"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "attachment.tab.context": {
+      "comment": "Tab for adding a file mention, chat mention, note, to-do or Inbox item to the draft",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテキスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用上下文"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Photos & Files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos & Files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写真とファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照片与文件"
           }
         }
       },
@@ -260946,6 +261039,29 @@
         }
       }
     },
+    "Touch and hold for conversation actions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touch and hold for conversation actions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しすると会話の操作を表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按可显示会话操作。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Try Again": {
       "localizations": {
         "en": {
@@ -298028,6 +298144,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "— herdr 只保留最近约 1000 行，更早的过程在「对话」里 —"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "“%@” %@ [Queue Strip]": {
+      "comment": "A quote a queued message leads with, for VoiceOver and the folded queue: what it quotes, then the note on it (#27291).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」%2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” %2$@"
           }
         }
       },
