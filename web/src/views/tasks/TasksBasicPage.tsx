@@ -40,7 +40,7 @@ import {
   taskStatusLabel,
   tasksSearchOnHub,
   taskPhaseTone,
-  taskWaitKey,
+  taskWaitWords,
   type TaskListFilter,
   type TaskSummary,
 } from "../../features/tasks";
@@ -80,11 +80,7 @@ function writeTasksViewPref(mode: TasksViewMode): void {
 }
 
 function waitSummary(task: TaskSummary): string {
-  if (!task.wait) return "";
-  const reason = task.wait.reason?.trim();
-  if (reason) return reason;
-  const kind = taskWaitKey(task.wait);
-  return kind ? t(`tasks-core.wait_${kind}`) : "";
+  return taskWaitWords(task.wait);
 }
 
 export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSidebar }: TasksBasicPageProps) {
@@ -654,7 +650,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                 <SegmentedTrack
                   role="radiogroup"
                   label={t("tasks-core.filter_label")}
-                  className="grid grid-cols-3 rounded-control bg-inset p-0.5 shadow-hairline"
+                  className="tasks-core-filter-track rounded-control bg-inset p-0.5 shadow-hairline"
                   thumbClassName="rounded-chip bg-surface shadow-btn"
                 >
                   {filters.map((item, i) => {
@@ -670,11 +666,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         onClick={() => setFilter(item.id)}
                         onKeyDown={(e) => onSegmentKey(e, i, filters.length, (j) => setFilter(filters[j]!.id))}
                         className={cx(
-                          "relative z-[1] flex min-w-0 items-center justify-center gap-1.5 rounded-chip px-2 py-1.5 text-label font-medium transition-colors whitespace-nowrap",
+                          "relative z-[1] flex items-center justify-center gap-1.5 rounded-chip px-2 py-1.5 text-label font-medium transition-colors whitespace-nowrap",
                           selected ? "text-ink" : "text-ink-2 hover:text-ink",
                         )}
                       >
-                        <span className="truncate">{item.label}</span>
+                        <span className="tasks-core-filter-label">{item.label}</span>
                         <span
                           className={cx(
                             "text-submeta tabular-nums",
@@ -850,7 +846,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                                 {waitText && (
                                   <>
                                     <span className="tasks-core-meta-sep" aria-hidden="true">·</span>
-                                    <span className="min-w-0 truncate text-ink-2">{waitText}</span>
+                                    <span className="min-w-0 truncate text-ink-2" title={waitText}>{waitText}</span>
                                   </>
                                 )}
                                 {agentCount > 0 && (

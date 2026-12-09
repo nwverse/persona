@@ -59,7 +59,7 @@ const settingsFresh = 5 * time.Second
 // modelSettings are the settings in effect as the models read them (settingsView).
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
-	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks)
+	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks, v.collaborationRolesOn())
 }
 
 // savedLauncher is the main chat's launcher as saved ("": none); false while the settings cannot be read.
@@ -258,7 +258,9 @@ type Settings struct {
 	// AgentsHighlights enables the experimental Agents Highlights tab (#18803). nil is off (the default).
 	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
 	// TimelineHighlights enables experimental important-turn markers on the chat timeline (#18813). nil is off (the default).
-	TimelineHighlights   *bool  `json:"timeline_highlights,omitempty"`
+	TimelineHighlights *bool `json:"timeline_highlights,omitempty"`
+	// CollaborationRoles opts this assistant into collaboration roles and compact handoff (#26447).
+	CollaborationRoles   *bool  `json:"collaboration_roles,omitempty"`
 	VisualAnswersDensity string `json:"visual_answers_density,omitempty"`
 	IntelligentUIV1      *bool  `json:"intelligent_ui_v1,omitempty"`
 	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
@@ -273,9 +275,9 @@ type Settings struct {
 	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
 	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
 	// one-step rollback. Read on every assembly, so a change applies from the next message.
-	MemoryEntityNonMain *bool `json:"memory_entity_non_main,omitempty"`
-	// MemoryApplicability enables H2 triple checks and the id-only delivery journal; nil/false is the unchanged default.
-	MemoryApplicability *bool `json:"memory_applicability,omitempty"`
+	MemoryEntityNonMain   *bool `json:"memory_entity_non_main,omitempty"`
+	MemoryApplicability   *bool `json:"memory_applicability,omitempty"`
+	MemoryHandoffStanding *bool `json:"memory_handoff_standing,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
 	// MeetingAttendanceDefault: the role a meeting recording pre-selects on the phone (off, listener, participant;
@@ -450,6 +452,14 @@ type Settings struct {
 	SupervisionTodoIntervalMinutes *int `json:"supervision_todo_interval_minutes,omitempty"`
 	// SupervisionDedupWindowMinutes bounds elapsed-time semantic fingerprint suppression while the digest is on.
 	SupervisionDedupWindowMinutes *int `json:"supervision_dedup_window_minutes,omitempty"`
+	// StaleTodoEnabled defaults on. False suppresses supervisor, briefing and owner-escalation stale paths.
+	StaleTodoEnabled *bool `json:"stale_todo_enabled,omitempty"`
+	// StaleTodoAfterMinutes is the first no-next-step supervisor threshold (#25853). Nil uses 1440 minutes.
+	StaleTodoAfterMinutes *int `json:"stale_todo_after_minutes,omitempty"`
+	// StaleTodoBriefAfterMinutes and StaleTodoOwnerAfterMinutes are the briefing and owner-escalation levels.
+	// Defaults are 4320 (72h) and 10080 (7d); the complete ladder must be ordered and within 1–10080.
+	StaleTodoBriefAfterMinutes *int `json:"stale_todo_brief_after_minutes,omitempty"`
+	StaleTodoOwnerAfterMinutes *int `json:"stale_todo_owner_after_minutes,omitempty"`
 	// QuestionTimeoutMinutes: an Agent's question that is none of the owner's six decisions and stays unanswered this
 	// long is answered with "go on with your best judgment and state your assumption" (ask_timeout.go). Nil or 0 is
 	// off (the default): such a question waits as before.
@@ -679,6 +689,15 @@ func (v Settings) agentsHighlightsOn() bool {
 }
 func (v Settings) timelineHighlightsOn() bool {
 	return v.TimelineHighlights != nil && *v.TimelineHighlights
+}
+
+func (v Settings) collaborationRolesOn() bool {
+	return settings.BoolOn(v.CollaborationRoles)
+}
+
+func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
+	v, _ := s.settingsLastGood(ctx)
+	return v.collaborationRolesOn()
 }
 
 // labsPreference distinguishes an omitted Labs preference from an explicit opt-out.
@@ -1282,6 +1301,7 @@ type assistantView struct {
 	IntegrationsV2               bool     `json:"integrations_v2"`
 	AgentsHighlights             bool     `json:"agents_highlights"`
 	TimelineHighlights           bool     `json:"timeline_highlights"`
+	CollaborationRoles           bool     `json:"collaboration_roles"`
 	VisualAnswersDensity         string   `json:"visual_answers_density"`
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
 	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
@@ -1292,8 +1312,9 @@ type assistantView struct {
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
 	// owner's direction leaders, space/track and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
-	// MemoryApplicability is in effect (default false): H2 triple checks and id-only delivery journaling.
-	MemoryApplicability bool `json:"memory_applicability"`
+	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved H3 switch (active only with H2).
+	MemoryApplicability   bool `json:"memory_applicability"`
+	MemoryHandoffStanding bool `json:"memory_handoff_standing"`
 	// MeetingAttendanceDefault is in effect (off until changed).
 	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
 	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
@@ -1352,6 +1373,10 @@ type assistantView struct {
 	SupervisionDigestEnabled       bool `json:"supervision_digest_enabled"`
 	SupervisionTodoIntervalMinutes int  `json:"supervision_todo_interval_minutes"`
 	SupervisionDedupWindowMinutes  int  `json:"supervision_dedup_window_minutes"`
+	StaleTodoEnabled               bool `json:"stale_todo_enabled"`
+	StaleTodoAfterMinutes          int  `json:"stale_todo_after_minutes"`
+	StaleTodoBriefAfterMinutes     int  `json:"stale_todo_brief_after_minutes"`
+	StaleTodoOwnerAfterMinutes     int  `json:"stale_todo_owner_after_minutes"`
 	// QuestionTimeoutMinutes is in effect: 0 when off.
 	QuestionTimeoutMinutes int `json:"question_timeout_minutes"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
@@ -1397,6 +1422,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	_, machineHandoffs := s.store().(machineHandoffStore)
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
+	staleThresholds := staleTodoThresholdsOf(v)
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		TodoReadMetadata:     todoReadMetadataOf(v),
 		ApprovalPlainExplain: v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1443,6 +1469,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntegrationsV2:                  integrationsV2CompatibilityValue,
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		TimelineHighlights:              v.timelineHighlightsOn(),
+		CollaborationRoles:              v.collaborationRolesOn(),
 		VisualAnswersDensity:            settings.VisualAnswersDensityMode(v.VisualAnswersDensity),
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
@@ -1450,6 +1477,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
+		MemoryHandoffStanding:           s.memoryHandoffStandingOn(ctx),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
@@ -1478,6 +1506,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionDigestEnabled:       supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes: supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:  supervisionDedupWindowMinutesOf(v),
+		StaleTodoEnabled:               staleTodoEnabled(v),
+		StaleTodoAfterMinutes:          int(staleThresholds.Supervisor / time.Minute),
+		StaleTodoBriefAfterMinutes:     int(staleThresholds.Brief / time.Minute),
+		StaleTodoOwnerAfterMinutes:     int(staleThresholds.Owner / time.Minute),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
 		AutoSupervisionMode:            supervisionModeOf(v),

@@ -213,12 +213,8 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 	h := newSpawnHarnessOn(t, st)
 	h.f.hello.Locale = string(i18n.En) // assertions below match the English refusal catalog
 	d := &dispatchPolicyHarness{
-		spawnHarness: h,
-		mainID:       "main-dp-1",
-		leaderID:     "leader-dp-1",
-		bgID:         "bg-dp-1",
-		patrolID:     "patrol-dp-1",
-		sideID:       "side-dp-1",
+		spawnHarness: h, mainID: "main-dp-1", leaderID: "leader-dp-1", bgID: "bg-dp-1", patrolID: "patrol-dp-1",
+		sideID: "side-dp-1",
 	}
 	setSettings(t, h.s, func(v *Settings) {
 		v.Main = d.mainID
@@ -1538,8 +1534,15 @@ func shortTurnRetries(t *testing.T, base time.Duration) {
 // second time. The test's first manager is not stopped the way a process is, and what it still runs reads them.
 func restartedOn(t *testing.T, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return restartedOnTimed(t, st, shortSuperviseTimings)
+}
+
+// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
+// digest can go out from there on.
+func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
+	t.Helper()
 	s, f := newTaskServiceOn(t, st)
-	shortSupervise(t, s)
+	superviseTimed(t, s, times)
 	f.mu.Lock()
 	f.hello.Assistant.MachineID = "server"
 	f.known["conv1"] = true
@@ -1707,13 +1710,9 @@ type containerWorkspaceMemStore struct {
 
 func newContainerWorkspaceMemStore() *containerWorkspaceMemStore {
 	return &containerWorkspaceMemStore{
-		memRepoStore: newMemRepoStore(),
-		rules:        map[string]repositorystore.WorkspaceRulesRecord{},
-		naming:       map[string]workspacenaming.Plan{},
-		workspaces:   map[string]*taskworkspace.Record{},
-		heads:        map[string]string{},
-		todos:        map[string]db.TodoRow{},
-		feed:         map[string][]db.FeedRow{},
+		memRepoStore: newMemRepoStore(), rules: map[string]repositorystore.WorkspaceRulesRecord{},
+		naming: map[string]workspacenaming.Plan{}, workspaces: map[string]*taskworkspace.Record{},
+		heads: map[string]string{}, todos: map[string]db.TodoRow{}, feed: map[string][]db.FeedRow{},
 	}
 }
 
@@ -1997,15 +1996,9 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 		return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 	}
 	r := &taskworkspace.Record{
-		SchemaVersion: 1,
-		WorkspaceID:   "ws_" + taskworkspace.Hash([]string{manager, todo, op})[:24],
-		OperationID:   op,
-		Plan:          plan,
-		InputDigest:   taskworkspace.InputKey(plan),
-		State:         "preparing",
-		Repositories:  []taskworkspace.Instance{},
-		Revision:      1,
-		Uses:          []string{},
+		SchemaVersion: 1, WorkspaceID: "ws_" + taskworkspace.Hash([]string{manager, todo, op})[:24], OperationID: op,
+		Plan: plan, InputDigest: taskworkspace.InputKey(plan), State: "preparing",
+		Repositories: []taskworkspace.Instance{}, Revision: 1, Uses: []string{},
 	}
 	// As repositorystore: a cancelled head hands its Node receipt to the new operation.
 	if current != nil && current.State == "cancelled" {
@@ -2094,9 +2087,7 @@ func seedContainerCatalog(t *testing.T, st Store, repos ...struct{ id, url strin
 			t.Fatal(err)
 		}
 		doc.Repositories = append(doc.Repositories, RepositoryBinding{
-			Identity:   id,
-			ID:         r.id,
-			VerifiedAt: time.Now().UTC(),
+			Identity: id, ID: r.id, VerifiedAt: time.Now().UTC(),
 		})
 	}
 	if err := st.PutSetting(context.Background(), repositoriesKey, doc); err != nil {
@@ -2148,10 +2139,7 @@ func newWorkspaceTestHarness(t *testing.T, st workspaceFixtureStore) *containerT
 
 func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *containerTestHarness {
 	h := &containerTestHarness{
-		s:        s,
-		f:        f,
-		st:       st,
-		physical: map[string]*taskworkspace.Record{},
+		s: s, f: f, st: st, physical: map[string]*taskworkspace.Record{},
 	}
 	f.nodes = map[string]nodeAnswer{
 		"worktree.status": func(string, json.RawMessage) (any, error) {
@@ -2179,14 +2167,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 			h.prepareCalls++
 			h.lastPrepare = req
 			r := taskworkspace.Record{
-				SchemaVersion:   1,
-				WorkspaceID:     req.WorkspaceID,
-				OperationID:     req.OperationID,
-				NodeOperationID: req.OperationID,
-				Plan:            req.Plan,
-				InputDigest:     taskworkspace.InputKey(req.Plan),
-				State:           "ready",
-				Uses:            []string{},
+				SchemaVersion: 1, WorkspaceID: req.WorkspaceID, OperationID: req.OperationID,
+				NodeOperationID: req.OperationID, Plan: req.Plan, InputDigest: taskworkspace.InputKey(req.Plan),
+				State: "ready", Uses: []string{},
 			}
 			for i, p := range req.Plan.Repositories {
 				commit := strings.Repeat(fmt.Sprintf("%x", i+1), 40)
@@ -2196,15 +2179,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 					commit, common = input.Local.Commit, input.Local.CommonDir
 				}
 				r.Repositories = append(r.Repositories, taskworkspace.Instance{
-					RepoID:         p.RepoID,
-					Input:          input,
-					RelativePath:   p.RelativePath,
-					Path:           p.AbsolutePath,
-					CommonDir:      common,
-					TaskBranch:     p.TaskBranch,
-					ResolvedRef:    "refs/heads/main",
-					ResolvedCommit: commit,
-					State:          "ready",
+					RepoID: p.RepoID, Input: input, RelativePath: p.RelativePath, Path: p.AbsolutePath,
+					CommonDir: common, TaskBranch: p.TaskBranch, ResolvedRef: "refs/heads/main", ResolvedCommit: commit,
+					State: "ready",
 				})
 			}
 			h.physical[req.OperationID] = &r

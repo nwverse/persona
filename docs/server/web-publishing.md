@@ -147,7 +147,7 @@ Every `text/html` file of a published page or preview gets one inline `<script>`
 
 The owner is recognized on the publishing origin by the cookie `__Host-persona_owner` (`HttpOnly; Secure; SameSite=Lax; Path=/`, host-only, 30 days, renewed with the same value when more than an hour passed since the last renewal); on a plain-HTTP loopback publishing origin in development it is `persona_owner_dev` without `Secure`. The database keeps only hashes. The HTML is identical for the owner and visitors; the runtime asks `__state/_session`.
 
-1. **Opening a page from Persona**: the app calls `POST /api/v1/artifacts/owner-session` with `{"artifact_id"}` and opens the returned `claim_url`; sharing and copying use `public_url` only.
+1. **Opening a page from Persona**: the app calls `POST /api/v1/artifacts/owner-session` with `{"artifact_id"}` and opens the returned `claim_url`; sharing and copying use `public_url` only. The iPhone app (#26631) opens live pages in its own web view with one persistent data store of a fixed identity (previews keep a throwaway one), so the sign-in and the pages' browser data survive relaunches; when a page's own sign-in asks for the owner inside that view, the app mints a session for the asked `return_to` and loads it instead of leaving for the web app, "Open in Safari as Owner" hands Safari a fresh `claim_url`, and "Sign Out of All Pages" also clears that store.
 2. **Signing in from a page** (a new browser): the page's sign-in sends the browser to `GET /s/<token>/__persona/login?return_to=…`, which redirects (`302`) to the Persona web app's `/artifacts/sign-in?return_to=…`; the app calls `owner-session` with `{"return_to"}` (signing in first if needed) and replaces the location with `claim_url`. Through an entry hub, the redirect goes to that hub's web app, where the owner is already signed in.
 3. **Claim**: `GET /s/<token>/__persona/claim?c=<code>` consumes the code only on a top-level navigation (`Sec-Fetch-Dest: document`, not a prefetch); anything else, or a used, expired or revoked code, is a `303` to the page as a visitor. Success sets a new 256-bit session id as the cookie (never the code) with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, and redirects (`303`) to `return_to`.
 
@@ -209,6 +209,24 @@ Live interactive owner device only (as every owner artifact endpoint), answered 
 | `PATCH` | `/api/v1/artifacts/{id}` | `owner_state_locked: bool` (with `expected_revision`, like every field) | the artifact |
 
 Artifact DTOs (`GET /api/v1/artifacts`, `GET /api/v1/artifacts/{id}` and every owner mutation) carry `state_bytes`, `state_key_count` and `owner_state_locked`. Hub Admin's listing carries per-page `state_bytes` and `state_key_count` and the hub's totals, never keys or values.
+
+### New versions and update drafts
+
+A new version of a live page is a draft with `target_artifact_id`: an upload (`POST /api/v1/artifact-drafts` with the HTML or
+ZIP bytes and the options in the query, or JSON with `html`), or a `web_publish` call that names the page. The hub refuses a
+page that was taken down or expired (`409 not_active`). What the request leaves out comes from the page: its title,
+summary, network level and downloads, and its expiry: the draft's `suggested_expiry_days` is `-1` (keep the current expiry),
+and its DTO and confirmation card carry the page's `current_expires_at`, or `current_expiry_long_term` for a page without
+one. Publishing it without `expires_in_days` (or with `-1`) keeps the expiry; any other value replaces it. `draft_id` (query
+or JSON) updates that pending `owner_upload` draft in place (`200` instead of `201`, a new revision), so a client whose owner
+goes back to edit leaves no second draft; a client declines its uncommitted draft when the owner cancels.
+`POST /api/v1/artifacts/{id}/restore` also answers `409 not_active` on a page that is not online (#26812).
+
+The clients (web `web/src/views/artifacts/PublishedPages.tsx`; iPhone `apple/Persona/Views/WebPublishing/UploadArtifactSheet.swift`
+with `UploadArtifactModel.swift`, #26825) use one upload form for a new page and a new version: an HTML file, a ZIP or pasted
+HTML, the lifetime in the same step (Keep current first for a new version, with a line that says the expiry stays or what it
+changes from and to), and Publish directly or Preview first; a draft with warnings always goes to review. Restore is offered
+only on a page that is online, after a confirmation that it makes a new version from the old one at the same link.
 
 ### Store API for assistant actions
 
