@@ -160,11 +160,11 @@ nonisolated extension TodoCalendar {
                 let fits = all.count == shown(all.count, hour)
                 let drawn = fits ? all : Array(all.prefix(m.lines - 1))
                 let slots = drawn.count + (fits ? 0 : 1)
-                // the moment's line in today's column, after the lines already due
+                // the moment's line in today's column, after the lines already due (one due this minute is)
                 var split = slots
                 var after = part.top
                 if d == today, hour == nowHour {
-                    split = drawn.filter { $0.start < now }.count
+                    split = drawn.filter { $0.start <= now }.count
                     let low = part.top + m.pad + m.step * Double(split) + m.nowAbove
                     let high = part.bottom - m.pad - m.step * Double(slots - split) - (m.now - m.nowAbove)
                     let falls = part.top + (minutes(now, in: days[d], calendar: calendar) - Double(hour * 60)) / 60 * part.height

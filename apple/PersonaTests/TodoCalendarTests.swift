@@ -158,6 +158,9 @@ struct TodoCalendarTests {
         #expect(hour.height == 94)
         #expect(axis.now == hour.top + 59)
         #expect(axis.lines[0].map { $0.top - hour.top } == [3, 29, 65])
+        // due this very minute (the minute's tick is the moment): already due, above the line
+        let onTheMinute = TodoCalendar.axis(days: [at(9, 0)], todos: todos, now: at(9, 16), metrics: web, calendar: cal)
+        #expect(onTheMinute.now == onTheMinute.part(hour: 16)!.top + 59)
         // the moment's hour with nothing in it: never folded, the line where it falls
         let empty = TodoCalendar.axis(days: [at(9, 0)], todos: [], now: at(9, 14, 30), metrics: web, calendar: cal)
         #expect(empty.parts.map(\.band) == [true, false, true])
