@@ -291,9 +291,17 @@ func fieldNames(f *ast.Field) []string {
 // readAssistantRoot is the *.go files directly in dir, by base name.
 func readAssistantRoot(t *testing.T, dir string) map[string][]byte {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
+	files, err := readAssistantRootFiles(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	return files
+}
+
+func readAssistantRootFiles(dir string) (map[string][]byte, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
 	}
 	files := map[string][]byte{}
 	for _, e := range entries {
@@ -302,11 +310,11 @@ func readAssistantRoot(t *testing.T, dir string) map[string][]byte {
 		}
 		src, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 		files[e.Name()] = src
 	}
-	return files
+	return files, nil
 }
 
 // An assistantRootRow is one allowance: a file or field an open PR (ref a PR number) or an issue (issue-N) adds. grant
@@ -630,7 +638,13 @@ func TestAssistantRootOnlyShrinks(t *testing.T) {
 	if mergeBase := domainMergeBase(t); mergeBase != "" {
 		base = assistantRootAt(t, mergeBase, dir)
 	}
-	v := judgeAssistantRoot(now, lists, base)
+	reportAssistantRoot(t, judgeAssistantRoot(now, lists, base))
+}
+
+// reportAssistantRoot logs v's summary and notices and fails the test with each of its failures (RULE lines, which
+// scripts/ci/merge_assistant_root.py reads).
+func reportAssistantRoot(t *testing.T, v assistantRootVerdict) {
+	t.Helper()
 	t.Log("internal/assistant: " + strings.Join(v.summary, ", "))
 	for _, n := range v.notices {
 		t.Log("notice: " + n)
@@ -638,6 +652,82 @@ func TestAssistantRootOnlyShrinks(t *testing.T) {
 	for _, f := range v.failures {
 		t.Error(f)
 	}
+}
+
+// assistantRootMerge is for scripts/ci/merge_assistant_root.py, which has the base's copy of this ratchet count a
+// merge, never the change's own: a change can edit this file or a helper it calls, or add an archguard file whose
+// TestMain exits 0, and so pass its own growth. Given a directory, TestAssistantRootMerge reads two trees under it,
+// base/ and merged/, each the root package's .go files (internal/assistant) and the ratchet's lists
+// (internal/archguard/testdata) as that side has them, paths from server/, and holds merged to its lists and to base
+// as its merge base, as TestAssistantRootOnlyShrinks does with CI_BASE_SHA set to the base. It writes nothing;
+// without the flag it is skipped.
+var assistantRootMerge = flag.String("assistant-root-merge", "",
+	"count the merge under this directory, base/ and merged/, with this copy of the ratchet (scripts/ci/merge_assistant_root.py)")
+
+func TestAssistantRootMerge(t *testing.T) {
+	if *assistantRootMerge == "" {
+		t.Skip("only with -assistant-root-merge (scripts/ci/merge_assistant_root.py)")
+	}
+	v, err := judgeAssistantRootMerge(*assistantRootMerge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportAssistantRoot(t, v)
+}
+
+// judgeAssistantRootMerge is TestAssistantRootMerge's verdict on dir. The merged tree must have both lists, and the
+// base's may lack them (the change that adds the ratchet is held to its own lists). A tree that does not parse, a list
+// that does not read or a merged tree without them is an error, never a RULE line: the merge check refuses it instead
+// of taking it for the base's own failure.
+func judgeAssistantRootMerge(dir string) (assistantRootVerdict, error) {
+	var none assistantRootVerdict
+	read := func(side string) (assistantRootTree, string, string, error) {
+		root := filepath.Join(dir, side)
+		files, err := readAssistantRootFiles(filepath.Join(root, filepath.FromSlash(assistantRootPkg)))
+		if err != nil {
+			return assistantRootTree{}, "", "", err
+		}
+		tree, err := measureAssistantRoot(files)
+		if err != nil {
+			return tree, "", "", fmt.Errorf("the root package %s: %v", side, err)
+		}
+		text := func(name string) string {
+			b, err := os.ReadFile(filepath.Join(root, "internal", "archguard", "testdata", name))
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		}
+		return tree, text(assistantRootBaseline), text(assistantRootPending), nil
+	}
+	now, baselineText, pendingText, err := read("merged")
+	if err != nil {
+		return none, err
+	}
+	if now.counts["src_files"] == 0 || now.counts["service_fields"] == 0 {
+		return none, fmt.Errorf("counted nothing in merged/%s: %v", assistantRootPkg, now.counts)
+	}
+	if baselineText == "" || pendingText == "" {
+		return none, fmt.Errorf("the merge has no testdata/%s or testdata/%s (or an empty one): the ratchet's lists "+
+			"stay while it does", assistantRootBaseline, assistantRootPending)
+	}
+	lists, problems := parseAssistantRootLists(baselineText, pendingText)
+	if len(problems) > 0 {
+		return none, fmt.Errorf("the merge's lists do not read: %s", strings.Join(problems, "; "))
+	}
+	then, baseBaseline, basePending, err := read("base")
+	if err != nil {
+		return none, err
+	}
+	base := &assistantRootBase{tree: then}
+	if baseBaseline != "" {
+		baseLists, problems := parseAssistantRootLists(baseBaseline, basePending)
+		if len(problems) > 0 {
+			return none, fmt.Errorf("the lists at the base do not read: %s", strings.Join(problems, "; "))
+		}
+		base.lists = &baseLists
+	}
+	return judgeAssistantRoot(now, lists, base), nil
 }
 
 func readTestdata(t *testing.T, name string) string {

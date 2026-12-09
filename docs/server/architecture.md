@@ -1500,13 +1500,17 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
   state structs it holds (the books) are not counted, and the line counts hold those. When a line count turned hard,
   its baseline took the merge base's count, no more. `Service` methods are printed only, and turn hard when the
-  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` runs it on the merge result
-  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. With `CI_BASE_SHA`, which
-  check-fast's diff mode sets, the counts are held to the
-  merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
-  landed (a fold). A line count has no allowance rows. A
-  count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
-  baseline ("Count ratchets" in `docs/operations/testing.md`).
+  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` counts the merge result
+  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. The base's copy of the ratchet
+  counts it, never the PR's own: the root package's files and the lists, at the base and as the merge leaves them, go
+  to a temporary directory that the base's `TestAssistantRootMerge` reads, so a PR that edits the ratchet, or adds an
+  archguard `TestMain` that exits 0, cannot pass its own growth; a PR that changes archguard's code is told that the
+  base's code counted it. With `CI_BASE_SHA`, which check-fast's diff mode sets, the counts are held to the merge base's
+  too, the message names the new files or fields, or says how many lines a line count gained over the merge base's
+  count (whatever room its baseline had left: "above its limit" only when the count is), and the baseline may rise only
+  by the allowances that landed (a fold). A line count has no allowance rows. A count that falls passes with a notice:
+  `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the baseline ("Count ratchets" in
+  `docs/operations/testing.md`).
 - **A component's `Host` only narrows**: `TestAssistantHostWidthOnlyShrinks`
   (`server/internal/archguard/assistant_host_width_test.go`, #24451) counts every `type Host interface` under
   `server/internal/assistant` with `go/parser`, every file whatever its build constraints, against
