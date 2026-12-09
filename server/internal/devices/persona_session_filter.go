@@ -192,9 +192,8 @@ type machinePersonaSessionFilterState struct {
 	TotalCount  *int                                  `json:"total_count,omitempty"`
 }
 
-// notePersonaFilterCounts stores the node's latest Persona-filter accounting from a sessions.list reply. A nil
-// personaFilterCountsTTL is how long a cached count may serve GETs before a client-triggered GET schedules a
-// background refresh. Tests override it to force immediate refreshes.
+// personaFilterCountsTTL is the maximum age of a cached hidden-count accounting before a client-triggered GET
+// schedules a coalesced background refresh. Tests override it to force immediate refreshes.
 var personaFilterCountsTTL = 15 * time.Second
 
 // notePersonaFilterCounts stores the node's latest Persona-filter accounting from a sessions.list reply. A nil
