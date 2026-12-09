@@ -528,10 +528,10 @@ In `hub.json`: `"public_url": "https://hub.example.com/persona"`. To verify: ope
 ## Sign-in
 
 The sign-in page does not teach the command line (#3356, `docs/assistant/onboarding.md` 4.2). The primary field is **Paste a sign-in or pairing link** (masked like a secret, since the value carries a token); a client-side shape check (`lib/login-link.ts`) separates a typo or a foreign page from a link the hub rejects (401 / `invalid token` → "invalid or already used, single-use and short-lived, make a new one on a signed-in device"; a 403 such as `master_token_local_only` keeps the server wording). The check requires a non-empty `token` for `?token=`/`#token=` and `persona://` links, accepts `http://` for LAN hubs and long bare credentials, and reports accurate copy. An auth rejection clears the spent value from the field; transport/server failures keep it for retry. The link error occupies a reserved two-line slot so showing it never pushes the method row.
-The **Phone scan** panel is the default first screen (the WhatsApp/Telegram pattern, UX review G4): on load it requests a QR code *this browser* generates for the Persona phone app to scan, with the one-line heading "Scan this code with Persona on your phone". The other method buttons are **Help** (the step-by-step path list) and **Key** (the hub's master-key field, folded advanced); clicking Phone scan toggles the QR panel. The Help panel lists the current per-platform Settings paths from shared `login.path_*_devices` keys that the QR hint also composes: on Web, **Settings › Advanced › Devices**; on iPhone or iPad, **Settings › Advanced › Devices & Pairing › Devices**; on Android, **Settings › Advanced › Devices**. Step two is **Connect a new device › Browser › Copy sign-in link**; phones / tablets can instead use **Scan browser sign-in code** on the phone's Devices screen (reducing the phone-side path to ≤2 levels is a native-app follow-up, tracked in the review report).
+The **Phone scan** panel is the default first screen (the WhatsApp/Telegram pattern, UX review G4): on load it requests a QR code *this browser* generates for the Persona phone app to scan, with the one-line heading "Scan this code with Persona on your phone". The other method buttons are **Help** (the step-by-step path list) and **Key** (the hub's master-key field, folded advanced); clicking Phone scan toggles the QR panel. The Help panel lists the current per-platform Settings paths for the copy-a-sign-in-link flow from the `login.path_*_devices` keys: on Web, **Settings › Advanced › Devices**; on iPhone or iPad, **Settings › Advanced › Devices & Pairing › Devices**; on Android, **Settings › Advanced › Devices**. Step two is **Connect a new device › Browser › Copy sign-in link**. The QR hint instead composes the split `login.path_apple_scan_signin` key for iPhone/iPad: the one-tap **Scan to sign in on the web** row at the top of the iOS Settings root (#26595), which presents the same `BrowserLoginSheet` the Devices page keeps under the same entry name. Android still composes `login.path_android_devices` and uses its own **Scan browser sign-in code** entry on the Devices screen (that app's button name is unchanged).
 Pasting a `persona://pair` link extracts its token and signs in to the hub serving the current page. The browser leaves `url`, `alt`, and `via` unused for navigation, requests, and its saved hub list. To change hubs, open the intended hub's web address or use **Switch hub**.
 The Key panel keeps the plain master-key warning and the token field; it no longer prints the `personad hub pair --legacy` / `jq` recipes or any file path (those stay in the operations docs, e.g. `docs/operations/network.md`), and it offers a button that opens the Help steps.
-The page's header shows which hub it signs in to, in two non-truncating lines: the neutral `Sign in to {hub}` line uses the hub's `hub_name` from the unauthenticated `GET /api/v1/auth/password/state` (the same call that detects password mode; `location.host` is the pre-fetch fallback), and the authoritative address — `here()` = `location.origin` plus the reverse-proxy `BASE` sub-path — is its own wrapping mono line with `dir="ltr"` and no ellipsis, so a long deceptive suffix or a prefixed hub cannot be clipped away. The same top-anchored shell and header render in connection-password mode (`PasswordLogin` is embedded via its `embedded` prop), so the D2 stability and D3 identity apply there too. The layout is top-anchored so opening Help / Phone scan / Key only changes the panel region; the logo and title keep one position (a vertically centered column used to move the logo by ~200 px as panels opened).
+The page's header shows which hub it signs in to, in two non-truncating lines: the hub identity line shows the hub icon and the hub's `hub_name` from the unauthenticated `GET /api/v1/auth/password/state` (the same call that detects password mode and forwards through entry/member hubs to the primary hub; `location.host` is the pre-fetch fallback), without repeating the heading's "Sign in to" verb, and the authoritative address — `here()` = `location.origin` plus the reverse-proxy `BASE` sub-path — is its own wrapping mono line with `dir="ltr"` and no ellipsis, so a long deceptive suffix or a prefixed hub cannot be clipped away. The same top-anchored shell and header render in connection-password mode (`PasswordLogin` is embedded via its `embedded` prop), so the D2 stability and D3 identity apply there too. The layout is top-anchored so opening Help / Phone scan / Key only changes the panel region; the logo and title keep one position (a vertically centered column used to move the logo by ~200 px as panels opened).
 **Don't have a hub yet?** expands into an in-page explanation (what a hub is, what to do if you install it yourself, who to ask if someone else installed it). It does not link to GitHub docs: the web app cannot read the site URL from the build config (`publish.site_url`).
 
 A pairing token the web app receives is first exchanged for its own device token (`POST /api/v1/auth/tokens`, `kind: web`, role full; older hubs store it as `other`). From then on only its own token is used,
@@ -543,7 +543,7 @@ Only a 404 from the exchange route permits the legacy fallback of keeping the or
 For browsers signed in before the upgrade, the hub stored `other` (the same kind as the Mac desktop app's credential, so they cannot be told apart), and the first sign-in again does not replace it; older same-named devices have to be revoked by hand in **Settings › Advanced › Devices**.
 Each form says what went wrong under its own button (the link form's error sits in a reserved two-line slot so the method row does not move; the master key's under **Connect** inside **Advanced**), and editing that form's field takes its error away (`views/Login.tsx`); the pasted link field is masked and its value is cleared after a 401 so a spent token is not left on screen. Before the first login fix, the master key's error appeared under the link form, about 300px away on a phone.
 A credential the hub stops taking while the page is open (revoked in **Settings › Advanced › Devices**, or a hub that forgot it) refuses the socket's handshake, and a browser can't read why a WebSocket handshake failed. So after an attempt that closed without a hello, once the health probe shows the hub itself answered (`probeEdge`'s `answered`, `lib/edge-auth.ts`), the page reads `GET /api/v1/machines` once (`probeCredential` in `lib/store.ts`): a 401 goes through `api()` to the sign-in page with "This browser was signed out", instead of retrying for up to a minute as if the hub were out of reach. A hub that is really out of reach, or a proxy's 502/503/504 for a hub that is down (a health answer of 500 or more is not the hub's), is asked nothing more; any other answer changes nothing and the socket keeps retrying.
-Step one of the sign-in page points to the signed-in device's pairing controls, with the same path strings in the Help panel and the QR hint. On Web, open **Settings › Advanced › Devices › Connect a new device › Browser**. On Apple (iPhone or iPad), open **Settings › Advanced › Devices & Pairing › Devices › Connect New Device › Browser** (the phone-side scan entry is **Scan Browser Sign-in Code** on that Devices page). On Android, open **Settings › Advanced › Devices › Connect a new device** (the scan entry is **Scan browser sign-in code**).
+Step one of the sign-in page points to the signed-in device's pairing controls: the Help panel's `login.path_*_devices` strings serve the copy-a-link flow, while the QR hint uses the separate `login.path_apple_scan_signin` key for Apple's scanner shortcut. On Web, open **Settings › Advanced › Devices › Connect a new device › Browser**. On Apple (iPhone or iPad), the link flow is **Settings › Advanced › Devices & Pairing › Devices › Connect New Device › Browser**; for QR scanning there is also the one-tap **Scan to sign in on the web** row at the top of the Settings root (the Devices page keeps the same entry name). On Android, open **Settings › Advanced › Devices › Connect a new device** (the scan entry is **Scan browser sign-in code**).
 **Sign in by link** (2026-10-31): opening `<hub address>/?token=<hub token>` (any page path works; `#token=` is also accepted, and is not sent to the server) signs you in directly, no pasting.
 On page load the token is first wiped from the address bar (`history.replaceState`, before React renders), so it is not in history, bookmarks or copied links; then it is exchanged for this browser's own
 device token as usual. If the page is already open on the sign-in screen and the link is pasted into the address bar (only the fragment changes, so no load runs the module-scope take), App's `hashchange` listener runs the same `takeToken` helper and wipes the URL with `replaceState` **before** the shared in-flight join guard: a second token pasted while the first join is pending is still removed from the address bar (the redundant join is skipped), and empty `token=` fragments are cleaned too. The load-time effect and the hash listener share one `joinToken` path; a rejected token lands on the Login page's error line.
@@ -657,7 +657,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   **To-dos, Personal To-dos and Tasks** (#24893, #25201, `lib/todos-split.ts`, `views/TodosSplitGate.tsx`, `views/PersonalTodosStarting.tsx`). Supporting hubs enable the Task Kernel by default. The sidebar shows **Tasks** with the needs-you badge from To-dos. **Personal To-dos** joins it when the selected assistant serves the module and this browser shows it. The two pages take the default position To-dos had (`top`).
   Turning on **Settings › Labs › New To-dos: Personal To-dos and Tasks** also sets up Personal To-dos unless the user turned that module off. The Web and iPhone Labs cards show progress when the assistant needs to restart. **To-dos Page: New Layout** (`todos_v2`) only changes the layout of the To-dos page.
   Direct Personal To-dos links show the step the user can take. **Show in This Browser** clears the browser's hide preference. **Turn On Personal To-dos** saves the module switch and restarts the assistant. **Restart Assistant** applies a saved switch that is waiting for a restart. The page shows progress and offers **Try Again** on failure, including when the module is still unavailable after 90 seconds. Its checklist or calendar takes over once available.
-  `/todos?id=<id>` opens the matching Personal To-dos item or Task, using `GET /api/v1/modules/personal-todos/items/{id}` while the module is available or `GET /api/v1/todos/{id}` otherwise. A task with a personal schedule opens in Tasks. `/todos?view=calendar` opens the Personal To-dos calendar. Other To-dos addresses and the saved To-dos start page open Tasks. These redirects replace the old address so Back skips it.
+  `/todos?id=<id>` opens the matching Personal To-dos item or Task, using `GET /api/v1/modules/personal-todos/items/{id}` while the module is available. While it is not, every to-do opens in Tasks, which then lists them all (#26743), never on a page that only offers to turn the module on. A task with a personal schedule opens in Tasks.
+  A task's page says what it waits for under **Blocked by** and what waits for it under **Blocks** (#26743, `views/tasks/TaskBlockers.tsx`): each task by its title as a link to its page (the hub's `target_title` and `blocks`), a pull request by its name and link, and something the owner marks done with **Mark as done**; never a raw id, a gate or an epoch. **Add blocker** picks a task by its title from the open tasks (searched here as the owner types, and by the hub when there are more than one page), or takes a pull request's link or a few words. The list row of a task waiting on others says **Blocked by <title>** (the wait's `blocked_by`). Browser check: start the mock hub with `MOCK_CORE_TASKS=1 MOCK_TASK_BLOCKERS=1 MOCK_PERSONAL_TODOS=off` and `npx vite`, then run `node web/e2e/task-blockers.mjs <web URL> [--shots <dir>] [--lang zh-Hans]` (wide / phone × light / dark; `MOCK_TASK_BLOCKERS=before` with `--before` takes the same screenshots of an app from before). `/todos?view=calendar` opens the Personal To-dos calendar. Other To-dos addresses and the saved To-dos start page open Tasks. These redirects replace the old address so Back skips it.
   Turning off the Labs switch returns the sidebar and `/todos` to standard To-dos immediately. **Reset** restores the Tasks view and keeps the optional module settings. Older hubs that omit the Task Kernel setting keep standard To-dos.
   **Start page** (#9071, `lib/start-page.ts`, `views/settings/StartPage.tsx`): Persona opens on its main chat, as it always has, unless **Settings › General › Start page › Open on** names another page: Overview or any page of the sidebar, an extension's page (`nav_page`) included, listed in the sidebar's order with the extension's name after its page's.
   Only an opening at the root address goes there (a new tab, the installed app, the hub's address typed, `/` with no query): a reload and Back / Forward stay on the page they were on (`PerformanceNavigationTiming.type`), and a link to a page, `/persona` and the sidebar's Persona row still open what they name. It happens before the first paint, from this browser's copy of the choice (`localStorage` `persona.startPage`), so nothing is drawn first and replaced.
@@ -1733,7 +1734,10 @@ Relayed conversations, scheduled patrols, follow-ups and supervision use the opt
 neutral source block with an `@` title, never a user bubble. Consecutive messages from the same source share the title;
 a reply, user input or different source resets it. Long content folds to three lines with an accessible Expand / Collapse
 control. No group-chat header, member list or per-source avatar is added. Quiet supervision rounds retain their existing
-folded trace, now labeled with their source mention.
+folded trace, now labeled with their source mention. A `scheduled_task` input is a compact right-aligned card instead
+(`ScheduledTaskMessage.tsx`): a clock and its title over two folded lines. It reads its words through `parseUserText` like
+every other bubble, so a script's send typed into a terminal shows its leading message-source block only as that title,
+and a context it quotes is a chip (#26843).
 
 **Background rounds** (#4314, leaders in #6595, `docs/assistant/assistant.md` "Background rounds"): in the main
 conversation and the leader conversations (`AssistantInfo.leaders`), while `main_background_folded` is on
@@ -2131,7 +2135,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
     Terminal settings › Mouse › Local selection restores the original drag-selection / context-menu behavior, with Shift passing to the program. ⌘ and touch remain local. No hover events sent. Feature `terminal_mouse`.
   - **Mac line-editing keys** (while in control, in xterm's custom key handler, `lineEdit`): ⌘⌫ → ^U, ⌘← → ^A, ⌘→ → ^E, alongside existing Shift+Enter (ESC CR); combinations with extra modifiers are unchanged.
   - **New terminal settings**: cursor style (Block / Bar / Underline) and cursor blink, stored as `persona.terminal.cursorStyle` / `cursorBlink`; defaults (block, no blink) write no keys and leave default appearance pixel-identical. Cursor style only affects xterm's cursor; the page-drawn cursor in Wrap mode is unchanged.
-    The renderer (DOM or WebGL, `persona.terminal.webgl`) is chosen in Settings › Labs ("Labs" above, #9877); Terminal settings shows this terminal's renderer and links there.
+    Both terminal views use WebGL by default. Terminal settings shows which renderer is active and links to the Standard fallback in Settings › Labs ([Terminal renderer](#labs), #9877).
   - **Focus policy**: while in control, clicking anywhere in the panel or regaining window focus returns the keyboard to the terminal, unless text is selected, a dialog / menu / overlay is open, focus is in another input (including search), focus is on a control outside the panel, or this terminal is covered by another (`shouldRefocus` in `lib/terminal-details.ts`; page facts in `terminal/focus.ts`). View only never steals focus.
   - **Search** (`terminal/FindBar.tsx`, `@xterm/addon-search`): with terminal focus, ⌘F (Mac) / Ctrl+Shift+F (other OS; Ctrl+F also works when not in control, while ^F belongs to the program in control) opens a find bar at the top of the panel: search as you type, Enter next, Shift+Enter previous, Aa case-sensitive, Esc or × closes (Esc not sent to the program).
     A selected line becomes the initial query. The find bar only acts within the panel and registers no global shortcut. Search scope is in `docs/integrations/terminal.md` section 20.
@@ -2756,29 +2760,33 @@ uniform timeline rail immediately and stops all background model calls with zero
 Older hubs that omit boolean `timeline_highlights` degrade to a read-only row with an update hint. Graduation or
 removal is tracked in #18813.
 
-**Terminal renderer** (`web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). Single pane terminals
-(`views/session/terminal/feed.ts`) draw with xterm's DOM renderer (Standard, the default) or WebGL (`@xterm/addon-webgl`,
-its own chunk, loaded only when chosen). Full view always uses the DOM renderer and is not affected. It is kept by this
-browser (`localStorage`) because GPU support differs per browser and machine; it never reaches the hub, another browser,
-device or user. Its document has one segmented choice with details for scope, activation and rollback. No request
-leaves the page.
-- Storage: the key `persona.terminal.webgl` with WebGL as `1`, the Terminal settings switch's from before Labs, so a saved
-  choice keeps working and an older build reads the same value back. Standard writes nothing. A value this build doesn't
-  recognize reads as Standard, is left in place and is named in a notice until a choice replaces it; storage the page
-  can't read shows Standard with a notice. A write the browser throws on or doesn't read back fails with the module's
-  message, which says only that the save couldn't be confirmed (the stored value may or may not have changed). The
-  revision follows what is stored, so a choice made in another tab is a conflict for a stale page, and the page follows
-  other tabs through `subscribe`.
-- A terminal reads the choice when it is made (`rendererChosen`); a change in Labs leaves open terminals, and what was
-  typed in them, as they are; the next terminal opened (or the page after a reload) uses it.
-- Terminal settings has no WebGL switch of its own: its Renderer row says what draws this terminal (Standard, WebGL, or
-  Standard after WebGL stopped) and has a Labs button. It opens the same Labs page in a dialog over the page (a sheet on a
-  phone; `LabsDialog`, loaded on first open), as Edit shortcuts opens its editor, never Settings in place of the page:
-  the chat beside the terminal stays mounted with its unsent draft and any open image editor.
-- If WebGL cannot start or its GPU context is lost, that terminal disposes the addon, xterm repaints with the DOM renderer
-  from its unchanged buffer, input keeps flowing, and the choice is set back to Standard so the next terminal does not fail
-  the same way. A toast says so; if Standard could not be saved, it says that instead. A terminal that fell back stays on
-  Standard until it is opened again.
+**Collaboration roles** (#26447, `web/src/lib/labs-collaboration-roles.ts`) is an opt-in trial for the selected Assistant.
+It defaults to off. `GET /api/v1/assistant` reports the boolean `collaboration_roles`. Settings saves it for that
+explicit manager with `PUT /api/v1/assistant` and checks `expected_collaboration_roles` to avoid overwriting another
+save. An older manager that omits the boolean shows a read-only switch. The `assistant_settings` event updates open
+clients when the save takes effect.
+
+Turning it on shows the role editor in Models & Engines › By purpose and enables role suggestions in the composer.
+Role dispatches appear as folded rows in the transcript, alongside background supervision. Other tool calls stay in
+the turn's work summary. The assistant can read the roles in its snapshot, use one to start a child task, or pass its
+work to a different model or role with a Compact handoff. Turning it off restores the ordinary picker and transcript
+layout, model profile tiers, inherited child launches, and the existing cross-engine handoff workflow. It keeps saved
+roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after verification of role
+selection, legible transcript grouping and a lossless return to the previous behavior.
+
+**Terminal renderer** (#9877, #14468, `web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). WebGL now draws both
+Single pane and Full view terminals by default. The addon loads when a visible terminal needs it. During Stage 2, choose
+**Standard** in Settings › Labs to use xterm's DOM renderer. Keep this opt-out in Labs for at least one stable release
+that ships the new default. The choice stays in this browser because GPU support varies by browser and computer.
+- The browser keeps the override under `persona.terminal.webgl`. A saved `1` still selects WebGL, an explicit `0` selects
+  Standard, and Reset removes the key so the default applies. Older web builds draw in Standard for `0` and leave the
+  value in place on read. A storage value this version cannot read or recognize shows the default with a notice. A write
+  that throws or fails to read back reports an unconfirmed save. The revision follows the stored value and the form
+  follows changes in other browser tabs.
+- A new terminal reads the choice at creation. Reload the page to apply a change to an open terminal. The Renderer row
+  in Terminal settings opens the same Labs form over the page, so the chat beside the terminal keeps its unsent draft.
+- If WebGL is unavailable or recovery fails, the affected terminal draws the same buffer with Standard and continues to
+  accept input. The saved renderer choice remains available to newly opened terminals.
 
 **Agents Highlights tab** (#18803, #18806, #18807, `web/src/lib/labs-agents-highlights.ts`,
 `web/src/lib/agent-highlights.ts`, `web/src/views/agents/HighlightsList.tsx`). This assistant-scoped switch applies across
@@ -3149,6 +3157,16 @@ It renders escaped plain text (no HTML, links, images or cards), keeps work deta
 (live) or 30 seconds (static), pauses in hidden tabs and hides old content until it revalidates, and clears on a
 404 or at local expiry. It stores neither the link nor the content. The main app's service worker passes `/share`,
 `/share-assets` and `/public-share` through untouched, so an installed app never answers a share link with its shell.
+Tool executions keep one stable wire contract: the server's `ShareExecution` JSON always encodes a `results` array for
+a tool call (an empty array when the call has no result yet — shared while running, interrupted, or a result that
+never arrived), and the viewer also accepts an omitted field or an explicit `null` from older snapshots instead of
+rejecting the page. Each tool row is a readable verb/target summary; a call with zero result entries gets an amber
+pending dot and a localized **Not finished** badge (`public-share.tool_unfinished` in en, zh-Hans and ja), while
+output-detected failures keep the red **Failed** badge. A result record that exists but has no publishable text (for
+example an image-only or empty-content MCP result) is a completed call: the projection records one empty result entry
+and the row is not marked unfinished. In Agent-session shares a result-less call is shown like every other tool and
+never blanks the page; assistant-conversation shares continue to omit result-less calls during projection, because
+that pipeline publishes only calls with at least one result.
 
 ## Subscription usage (bottom of the sidebar, #2432)
 

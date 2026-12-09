@@ -295,12 +295,18 @@ describe("PublishedPages", () => {
     await flush();
     expect(requests.some((r) => r.method === "PATCH" && r.path === "/api/v1/artifacts/art_1" && (r.body as { auto_update_enabled?: boolean }).auto_update_enabled === false && (r.body as { expected_revision?: number }).expected_revision === 6)).toBe(true);
 
-    // 3) Open versions and restore v1
+    // 3) Open versions and restore v1 (asks for confirmation first, then restores)
     const versionsBtn = host.querySelector<HTMLButtonElement>('[data-action="versions"][data-artifact-id="art_1"]')!;
     act(() => versionsBtn.click());
     await flush();
     const restoreV1 = host.querySelector<HTMLButtonElement>('[data-action="restore-version"][data-version="1"]')!;
     act(() => restoreV1.click());
+    await flush();
+    expect(requests.some((r) => r.method === "POST" && r.path === "/api/v1/artifacts/art_1/restore")).toBe(false);
+    const confirmRestoreV1 = document.body.querySelector<HTMLButtonElement>('[data-action="confirm-restore-version"][data-version="1"]')!;
+    expect(confirmRestoreV1).not.toBeNull();
+    expect(document.body.textContent).toContain(t("artifacts.restore_confirm_body", { version: 1, nextVersion: 3 }));
+    act(() => confirmRestoreV1.click());
     await flush();
     expect(requests.some((r) => r.method === "POST" && r.path === "/api/v1/artifacts/art_1/restore" && (r.body as { version?: number; expected_revision?: number }).version === 1 && (r.body as { expected_revision?: number }).expected_revision === 7)).toBe(true);
     expect(host.textContent).toContain("v3");
@@ -322,7 +328,7 @@ describe("PublishedPages", () => {
     expect(host.textContent).toContain("https://pages.example.com/s/new_tok_999/");
   });
 
-  it("opens preview on the separate publishing origin without allow-same-origin", async () => {
+  it("opens preview on the separate publishing origin with allow-same-origin and no top navigation", async () => {
     vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
       const url = new URL(input, "http://hub.example.com");
       const method = (init?.method ?? "GET").toUpperCase();
@@ -347,7 +353,8 @@ describe("PublishedPages", () => {
     expect(iframe?.getAttribute("src")).toBe("https://pages.example.com/p/prev_tok_1/");
     const sandbox = iframe?.getAttribute("sandbox") ?? "";
     expect(sandbox).toContain("allow-scripts");
-    expect(sandbox).not.toContain("allow-same-origin");
+    expect(sandbox).toContain("allow-same-origin");
+    expect(sandbox).not.toContain("allow-top-navigation");
     expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
   });
 
@@ -424,7 +431,8 @@ describe("PublishedPages", () => {
     expect(document.body.textContent).toContain("sk_live_****");
     const iframe = document.body.querySelector<HTMLIFrameElement>('iframe[data-artifact-preview-frame]');
     expect(iframe?.getAttribute("src")).toBe("https://pages.example.com/p/upload_prev_1/");
-    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(iframe?.getAttribute("sandbox")).toContain("allow-same-origin");
+    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-top-navigation");
 
     const confirmPublishBtn = document.body.querySelector<HTMLButtonElement>('[data-action="confirm-draft-publish"]')!;
     act(() => confirmPublishBtn.click());
@@ -711,10 +719,13 @@ describe("PublishedPages", () => {
     act(() => Array.from(dialog.querySelectorAll("button")).find((b) => b.textContent?.includes(t("artifacts.done")))!.click());
     await flush();
 
-    // Version history shows new owner-published v3 and supports rollback to v2.
+    // Version history shows new owner-published v3 and supports rollback to v2 after confirmation.
     expect(host.textContent).toContain("v3");
     expect(host.textContent).toContain(t("artifacts.version_by_owner"));
     act(() => host.querySelector<HTMLButtonElement>('[data-action="restore-version"][data-version="2"]')!.click());
+    await flush();
+    expect(requests.some((r) => r.method === "POST" && r.path === "/api/v1/artifacts/art_1/restore")).toBe(false);
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-action="confirm-restore-version"][data-version="2"]')!.click());
     await flush();
     expect(requests.some((r) => r.method === "POST" && r.path === "/api/v1/artifacts/art_1/restore" && (r.body as { version?: number }).version === 2)).toBe(true);
     expect(host.textContent).toContain("v4");
@@ -789,5 +800,367 @@ describe("PublishedPages", () => {
     await flush();
 
     expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("This published page is not active.");
+  });
+
+  it("opens pages via owner-session claim_url with noopener/noreferrer, copies only public_url, signs out of all pages, shows data totals and rollback note, and warns with Export first on permanent delete", async () => {
+    const requests: { method: string; path: string; search: string; body?: unknown }[] = [];
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const createObjUrl = vi.fn(() => "blob:mock-del-export");
+    const revokeObjUrl = vi.fn();
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: createObjUrl, revokeObjectURL: revokeObjUrl }));
+
+    const activeWithData: ArtifactDTO = {
+      ...ACTIVE_ARTIFACT,
+      state_bytes: 18_432,
+      state_key_count: 14,
+      owner_state_locked: true,
+    };
+    const revokedWithData: ArtifactDTO = {
+      ...REVOKED_BY_ADMIN,
+      state_bytes: 9_216,
+      state_key_count: 8,
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://hub.example.com");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body });
+
+      if (url.pathname === "/api/v1/artifacts/config") return jsonResponse(BASE_CONFIG);
+      if (url.pathname === "/api/v1/artifacts" && method === "GET") {
+        return jsonResponse({ artifacts: [activeWithData, revokedWithData, EXPIRED_ARTIFACT], globally_paused: false });
+      }
+      if (url.pathname === "/api/v1/artifact-drafts" && method === "GET") return jsonResponse({ drafts: [] });
+      if (url.pathname === "/api/v1/artifacts/owner-session" && method === "POST") {
+        return jsonResponse({
+          public_url: "https://pages.example.com/s/pub_tok_1/",
+          claim_url: "https://pages.example.com/s/pub_tok_1/__persona/claim?c=secret_claim_1",
+          claim_expires_at: "2026-12-09T00:01:00Z",
+        });
+      }
+      if (url.pathname === "/api/v1/artifacts/art_1/link" && method === "GET") {
+        return jsonResponse({ url: "https://pages.example.com/s/pub_tok_1/" });
+      }
+      if (url.pathname === "/api/v1/artifacts/owner-sessions/revoke-all" && method === "POST") {
+        return jsonResponse({ revoked: 3 });
+      }
+      if (url.pathname === "/api/v1/artifacts/art_1/versions" && method === "GET") {
+        return jsonResponse({
+          versions: [
+            { version: 2, title: "Weekly Dashboard", network_level: "standard", allow_downloads: false, content_sha256: "a", total_bytes: 12480, file_count: 4, by_kind: "owner", created_at: "2026-12-06T12:00:00Z" },
+            { version: 1, title: "Weekly Dashboard", network_level: "standard", allow_downloads: false, content_sha256: "b", total_bytes: 10000, file_count: 3, by_kind: "owner", created_at: "2026-12-01T10:00:00Z" },
+          ],
+        });
+      }
+      if (url.pathname === "/api/v1/artifacts/art_2/state/export" && method === "GET") {
+        return jsonResponse({ format: "persona.artifact.state.v1", scopes: {} });
+      }
+      if (url.pathname === "/api/v1/artifacts/art_3/state" && method === "GET") {
+        return jsonResponse({
+          items: [],
+          next_cursor: null,
+          usage: { mine_bytes: 0, mine_keys: 0, public_read_bytes: 0, public_read_keys: 0 },
+          owner_bytes: 27_648,
+          limits: { max_value_bytes: 262_144, max_page_bytes: 10_485_760, max_page_keys: 5000, max_owner_bytes: 104_857_600 },
+          locked: false,
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    act(() => root.render(<PublishedPages />));
+    await flush();
+
+    // Cards display data size and read-only badge
+    expect(host.querySelector('[data-artifact-data-size="art_1"]')?.textContent).toContain("18 KB");
+    expect(host.textContent).toContain(t("artifacts.state_locked_badge"));
+
+    // Open page mints owner-session and opens claim_url with noopener,noreferrer
+    const openBtn = host.querySelector<HTMLButtonElement>('[data-action="open-page"][data-artifact-id="art_1"]')!;
+    act(() => openBtn.click());
+    await flush();
+    expect(requests.some((r) => r.method === "POST" && r.path === "/api/v1/artifacts/owner-session" && (r.body as { artifact_id?: string }).artifact_id === "art_1")).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://pages.example.com/s/pub_tok_1/__persona/claim?c=secret_claim_1",
+      "_blank",
+      "noopener,noreferrer",
+    );
+
+    // Copy link copies ONLY public_url, never claim_url
+    const copyBtn = host.querySelector<HTMLButtonElement>('[data-action="copy-link"][data-artifact-id="art_1"]')!;
+    act(() => copyBtn.click());
+    await flush();
+    expect(writeText).toHaveBeenCalledWith("https://pages.example.com/s/pub_tok_1/");
+
+    // Sign out of all pages confirms then calls revoke-all
+    const revokeAllBtn = host.querySelector<HTMLButtonElement>('[data-action="revoke-all-sessions"]')!;
+    act(() => revokeAllBtn.click());
+    await flush();
+    const confirmRevokeAll = document.body.querySelector<HTMLButtonElement>('[data-action="confirm-revoke-all-sessions"]')!;
+    act(() => confirmRevokeAll.click());
+    await flush();
+    expect(requests.some((r) => r.method === "POST" && r.path === "/api/v1/artifacts/owner-sessions/revoke-all")).toBe(true);
+
+    // Version history shows rollback note explaining saved data is not rolled back
+    const versionsBtn = host.querySelector<HTMLButtonElement>('[data-action="versions"][data-artifact-id="art_1"]')!;
+    act(() => versionsBtn.click());
+    await flush();
+    expect(host.textContent).toContain(t("artifacts.restore_hint"));
+
+    // Data dialog opens on expired (and active/revoked) pages too
+    const expiredDataBtn = host.querySelector<HTMLButtonElement>('[data-action="open-state"][data-artifact-id="art_3"]')!;
+    act(() => expiredDataBtn.click());
+    await flush();
+    expect(document.body.querySelector('[data-artifact-state-dialog]')).not.toBeNull();
+    const closeBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find((b) => b.textContent?.includes(t("artifacts.close")))!;
+    act(() => closeBtn.click());
+    await flush();
+
+    // Permanent delete warning shows key count, size, and Export first button
+    const permDelBtn = host.querySelector<HTMLButtonElement>('[data-action="permanent-delete"][data-artifact-id="art_2"]')!;
+    act(() => permDelBtn.click());
+    await flush();
+    const warn = document.body.querySelector('[data-delete-data-warning]');
+    expect(warn).not.toBeNull();
+    expect(warn?.textContent).toContain("8");
+    expect(warn?.textContent).toContain("9.0 KB");
+    const exportFirstBtn = document.body.querySelector<HTMLButtonElement>('[data-action="export-before-delete"]')!;
+    act(() => exportFirstBtn.click());
+    await flush();
+    expect(requests.some((r) => r.method === "GET" && r.path === "/api/v1/artifacts/art_2/state/export" && r.search === "?scope=all")).toBe(true);
+    expect(createObjUrl).toHaveBeenCalled();
+  });
+
+  it("hides Restore on revoked and expired pages and confirms before rolling back active pages (D12)", async () => {
+    const requests: { method: string; path: string; body?: unknown }[] = [];
+    const revokedWithHistory: ArtifactDTO = { ...REVOKED_BY_ADMIN, current_version: 2 };
+    const expiredWithHistory: ArtifactDTO = { ...EXPIRED_ARTIFACT, current_version: 2 };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://hub.example.com");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, body });
+
+      if (url.pathname === "/api/v1/artifacts/config") return jsonResponse(BASE_CONFIG);
+      if (url.pathname === "/api/v1/artifacts") {
+        return jsonResponse({ artifacts: [ACTIVE_ARTIFACT, revokedWithHistory, expiredWithHistory], globally_paused: false });
+      }
+      if (url.pathname === "/api/v1/artifact-drafts") return jsonResponse({ drafts: [] });
+      if (url.pathname.endsWith("/versions")) {
+        return jsonResponse({
+          versions: [
+            { version: 2, title: "Page", network_level: "standard", allow_downloads: false, content_sha256: "222", total_bytes: 512, file_count: 1, by_kind: "owner", created_at: "2026-12-06T12:00:00Z" },
+            { version: 1, title: "Page", network_level: "standard", allow_downloads: false, content_sha256: "111", total_bytes: 400, file_count: 1, by_kind: "owner", created_at: "2026-12-01T10:00:00Z" },
+          ],
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    act(() => root.render(<PublishedPages />));
+    await flush();
+
+    // Open versions on revoked (art_2) and expired (art_3): NO Restore buttons!
+    act(() => host.querySelector<HTMLButtonElement>('[data-action="versions"][data-artifact-id="art_2"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-action="versions"][data-artifact-id="art_3"]')!.click());
+    await flush();
+    expect(host.querySelectorAll('[data-action="restore-version"]').length).toBe(0);
+
+    // Open versions on active (art_1): Restore button appears, opens confirmation dialog, and Cancel leaves server untouched.
+    act(() => host.querySelector<HTMLButtonElement>('[data-action="versions"][data-artifact-id="art_1"]')!.click());
+    await flush();
+    const restoreBtn = host.querySelector<HTMLButtonElement>('[data-action="restore-version"][data-version="1"]');
+    expect(restoreBtn).not.toBeNull();
+    act(() => restoreBtn!.click());
+    await flush();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain(t("artifacts.restore_confirm_title", { version: 1 }));
+    expect(requests.some((r) => r.path.endsWith("/restore"))).toBe(false);
+
+    const cancelBtn = Array.from(dialog!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes(t("common.cancel")))!;
+    act(() => cancelBtn.click());
+    await flush();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(requests.some((r) => r.path.endsWith("/restore"))).toBe(false);
+  });
+
+  it("reuses the same draft across Back -> Preview -> Publish and cleans up on Cancel (G7)", async () => {
+    const draftCalls: { method: string; path: string; body?: unknown }[] = [];
+    let rev = 0;
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://hub.example.com");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      if (url.pathname.startsWith("/api/v1/artifact-drafts") && method === "POST") {
+        draftCalls.push({ method, path: url.pathname, body });
+      }
+      if (url.pathname === "/api/v1/artifacts/config") return jsonResponse(BASE_CONFIG);
+      if (url.pathname === "/api/v1/artifacts") return jsonResponse({ artifacts: [], globally_paused: false });
+      if (url.pathname === "/api/v1/artifact-drafts" && method === "GET") return jsonResponse({ drafts: [] });
+      if (url.pathname === "/api/v1/artifact-drafts" && method === "POST") {
+        rev += 1;
+        return jsonResponse({
+          draft: {
+            draft_id: "drf_reused_1",
+            source_kind: "owner_upload",
+            allow_auto_update_opt_in: false,
+            status: "pending",
+            title: "Reuse Page",
+            network_level: "standard",
+            allow_downloads: false,
+            entry_path: "index.html",
+            content_sha256: `sha_rev_${rev}`,
+            total_bytes: 256,
+            file_count: 1,
+            warnings: [],
+            suggested_expiry_days: 30,
+            revision: rev,
+            expires_at: "2026-12-13T00:00:00Z",
+            created_at: "2026-12-06T00:00:00Z",
+            updated_at: "2026-12-06T00:00:00Z",
+          },
+          preview_url: `https://pages.example.com/p/prev_rev_${rev}/`,
+        }, rev === 1 ? 201 : 200);
+      }
+      if (url.pathname === "/api/v1/artifact-drafts/drf_reused_1/publish" && method === "POST") {
+        return jsonResponse({
+          artifact: { ...ACTIVE_ARTIFACT, artifact_id: "art_reused", title: "Reuse Page", url: "https://pages.example.com/s/reused/" },
+        });
+      }
+      if (url.pathname === "/api/v1/artifact-drafts/drf_reused_1/decline" && method === "POST") {
+        return jsonResponse({ draft: { draft_id: "drf_reused_1", status: "declined", revision: rev + 1 } });
+      }
+      return jsonResponse({});
+    }));
+
+    act(() => root.render(<PublishedPages />));
+    await flush();
+
+    // Open Upload & publish, pick 30 days on step 1, paste HTML, click Preview -> Back -> Preview -> Publish.
+    act(() => host.querySelector<HTMLButtonElement>('[data-action="open-upload"]')!.click());
+    await flush();
+    expect(document.body.querySelector('[data-upload-dropzone]')).not.toBeNull();
+    expect(document.body.querySelector('[data-upload-missing-hint]')?.textContent).toContain(t("artifacts.upload_missing_content_hint"));
+
+    const htmlInput = document.body.querySelector<HTMLTextAreaElement>('[data-upload-html]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(htmlInput, "<!doctype html><h1>v1</h1>");
+      htmlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-upload-expiry="30"]')!.click());
+    await flush();
+    expect(document.body.querySelector('[data-upload-missing-hint]')).toBeNull();
+
+    // First Preview creates drf_reused_1 (no draft_id sent)
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-action="create-draft"]')!.click());
+    await flush();
+    expect((draftCalls[0]?.body as Record<string, unknown>).draft_id).toBeUndefined();
+    expect((draftCalls[0]?.body as Record<string, unknown>).suggested_expiry_days).toBe(30);
+
+    // Click Back -> edit HTML -> Preview again -> MUST pass draft_id: "drf_reused_1"
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-action="upload-back"]')!.click());
+    await flush();
+    const htmlInput2 = document.body.querySelector<HTMLTextAreaElement>('[data-upload-html]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(htmlInput2, "<!doctype html><h1>v1 edited</h1>");
+      htmlInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-action="create-draft"]')!.click());
+    await flush();
+    expect((draftCalls[1]?.body as Record<string, unknown>).draft_id).toBe("drf_reused_1");
+
+    // Publish uses revision 2 and chosen 30-day lifetime from step 1
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-action="confirm-draft-publish"]')!.click());
+    await flush();
+    const pubCall = draftCalls.find((c) => c.path === "/api/v1/artifact-drafts/drf_reused_1/publish");
+    expect(pubCall?.body).toMatchObject({ expected_revision: 2, content_sha256: "sha_rev_2", expires_in_days: 30 });
+  });
+
+  it("supports drop zone file selection, single-step expiry, expiry-change notice on updates, and one-click publish (G5, G8)", async () => {
+    const calls: { method: string; path: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://hub.example.com");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path: url.pathname, body });
+
+      if (url.pathname === "/api/v1/artifacts/config") return jsonResponse(BASE_CONFIG);
+      if (url.pathname === "/api/v1/artifacts") return jsonResponse({ artifacts: [ACTIVE_ARTIFACT], globally_paused: false });
+      if (url.pathname === "/api/v1/artifact-drafts" && method === "GET") return jsonResponse({ drafts: [] });
+      if (url.pathname === "/api/v1/artifact-drafts" && method === "POST") {
+        return jsonResponse({
+          draft: {
+            draft_id: "drf_direct_1",
+            source_kind: "owner_upload",
+            allow_auto_update_opt_in: false,
+            target_artifact_id: "art_1",
+            status: "pending",
+            title: "Weekly Dashboard",
+            network_level: "standard",
+            allow_downloads: false,
+            entry_path: "index.html",
+            content_sha256: "sha_direct_1",
+            total_bytes: 120,
+            file_count: 1,
+            warnings: [],
+            suggested_expiry_days: 30,
+            current_expires_at: ACTIVE_ARTIFACT.expires_at,
+            revision: 1,
+            expires_at: "2026-12-13T00:00:00Z",
+            created_at: "2026-12-06T00:00:00Z",
+            updated_at: "2026-12-06T00:00:00Z",
+          },
+          preview_url: "https://pages.example.com/p/direct_prev/",
+        }, 201);
+      }
+      if (url.pathname === "/api/v1/artifact-drafts/drf_direct_1/publish" && method === "POST") {
+        return jsonResponse({
+          artifact: { ...ACTIVE_ARTIFACT, current_version: 3, revision: 6, url: "https://pages.example.com/s/direct_live/" },
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    act(() => root.render(<PublishedPages />));
+    await flush();
+
+    // Open "Upload new version" on art_1
+    act(() => host.querySelector<HTMLButtonElement>('[data-action="upload-new-version"][data-artifact-id="art_1"]')!.click());
+    await flush();
+
+    // Step 1 shows Keep current by default with keep note
+    expect(document.body.querySelector('[data-upload-expiry="keep"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.body.querySelector('[data-expiry-note="keep"]')).not.toBeNull();
+
+    // Switching to 30 days shows plain "Expiry changes from ... to 30 days" notice on step 1
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-upload-expiry="30"]')!.click());
+    await flush();
+    const changeNote = document.body.querySelector('[data-expiry-note="change"]');
+    expect(changeNote).not.toBeNull();
+    expect(changeNote?.textContent).toContain(t("artifacts.expiry_30d"));
+
+    // Selecting an HTML file displays the selected file card; clicking Publish publishes directly in one step!
+    const htmlFile = new File(["<!doctype html><h1>Direct</h1>"], "update.html", { type: "text/html" });
+    const fileInput = document.body.querySelector<HTMLInputElement>('[data-upload-file]')!;
+    act(() => {
+      Object.defineProperty(fileInput, "files", { configurable: true, value: [htmlFile] });
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector('[data-upload-selected-file]')?.textContent).toContain("update.html");
+
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-action="upload-and-publish"]')!.click());
+    await flush();
+
+    const pubCall = calls.find((c) => c.path === "/api/v1/artifact-drafts/drf_direct_1/publish");
+    expect(pubCall?.body).toMatchObject({ confirmed: true, expires_in_days: 30 });
+    expect(document.body.textContent).toContain("https://pages.example.com/s/direct_live/");
   });
 });

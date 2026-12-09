@@ -90,7 +90,7 @@ afterEach(() => {
 });
 
 describe("ArtifactDraftCard", () => {
-  it("renders preview iframe on separate origin without allow-same-origin, warnings, fallback reason, and auto-update opt-in", async () => {
+  it("renders preview iframe on separate origin with allow-same-origin, warnings, fallback reason, and auto-update opt-in", async () => {
     const ix = makeInteraction();
     act(() => root.render(<ArtifactDraftCard ix={ix} fallback={<div>fallback</div>} />));
     await flush();
@@ -103,8 +103,8 @@ describe("ArtifactDraftCard", () => {
     const iframe = host.querySelector<HTMLIFrameElement>('iframe[data-artifact-preview-frame]');
     expect(iframe).not.toBeNull();
     expect(iframe?.getAttribute("src")).toBe("https://pages.example.com/p/tok_preview_1/");
-    expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts allow-forms allow-modals");
-    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin allow-forms allow-modals");
+    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-top-navigation");
     expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
 
     expect(host.querySelector<HTMLInputElement>('[data-draft-auto-update]')).not.toBeNull();
@@ -158,8 +158,16 @@ describe("ArtifactDraftCard", () => {
           },
         });
       }
+      if (url.pathname === "/api/v1/artifacts/owner-session" && method === "POST") {
+        return jsonResponse({
+          public_url: "https://pages.example.com/s/pub_tok_42/",
+          claim_url: "https://pages.example.com/s/pub_tok_42/__persona/claim?c=claim_code_42",
+          claim_expires_at: "2026-12-06T00:01:00Z",
+        });
+      }
       return jsonResponse({});
     }));
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
 
     const ix = makeInteraction();
     act(() => root.render(<ArtifactDraftCard ix={ix} fallback={<div>fallback</div>} />));
@@ -188,6 +196,17 @@ describe("ArtifactDraftCard", () => {
       },
     });
     expect(host.textContent).toContain("https://pages.example.com/s/pub_tok_42/");
+
+    // Open page mints an owner session and opens claim_url with noopener,noreferrer.
+    const openBtn = host.querySelector<HTMLButtonElement>('[data-action="open-page"]')!;
+    act(() => openBtn.click());
+    await flush();
+    expect(calls.some((c) => c.method === "POST" && c.path === "/api/v1/artifacts/owner-session" && (c.body as { artifact_id?: string })?.artifact_id === "art_live_1")).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://pages.example.com/s/pub_tok_42/__persona/claim?c=claim_code_42",
+      "_blank",
+      "noopener,noreferrer",
+    );
   });
 
   it("handles 409 draft_changed by reloading latest draft and preview before republishing", async () => {
@@ -340,5 +359,80 @@ describe("ArtifactDraftCard", () => {
 
     expect(host.textContent).toContain(t("artifacts.auto_update_opt_in_agent"));
     expect(host.textContent).not.toContain(t("artifacts.auto_update_opt_in"));
+  });
+
+  it("keeps current expiry and summary on update drafts and shows plain expiry-change notice when changed (G5)", async () => {
+    const calls: { method: string; path: string; body?: unknown }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://hub.example.com");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path: url.pathname, body });
+      if (url.pathname === "/api/v1/artifact-drafts/drf_upd_1/publish" && method === "POST") {
+        return jsonResponse({
+          artifact: {
+            artifact_id: "art_existing_1",
+            title: "Release Notes",
+            summary: "Quarterly summary",
+            status: "active",
+            expired: false,
+            current_version: 2,
+            revision: 2,
+            network_level: "standard",
+            allow_downloads: false,
+            entry_path: "index.html",
+            content_sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            total_bytes: 512,
+            file_count: 1,
+            auto_update_enabled: false,
+            can_toggle_auto_update: true,
+            expires_at: "2026-12-10T01:00:00Z",
+            view_count: 5,
+            url: "https://pages.example.com/s/pub_tok_existing/",
+            created_at: "2026-12-09T01:00:00Z",
+            updated_at: "2026-12-09T01:30:00Z",
+          },
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    const ix = makeInteraction({
+      draft_id: "drf_upd_1",
+      target_artifact_id: "art_existing_1",
+      title: "Release Notes",
+      summary: "Quarterly summary",
+      suggested_expiry_days: -1,
+      current_expires_at: "2026-12-10T01:00:00Z",
+      warnings: [],
+    });
+
+    act(() => root.render(<ArtifactDraftCard ix={ix} fallback={<div>fallback</div>} />));
+    await flush();
+
+    // Summary is shown and "Keep current" is selected by default (NOT 7 days).
+    expect(host.textContent).toContain("Quarterly summary");
+    const keepBtn = host.querySelector<HTMLButtonElement>('[data-draft-expiry="keep"]')!;
+    expect(keepBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-expiry-note="keep"]')).not.toBeNull();
+    expect(host.querySelector('[data-expiry-note="change"]')).toBeNull();
+
+    // Selecting 7 days displays plain "Expiry changes from ... to 7 days."
+    const btn7 = host.querySelector<HTMLButtonElement>('[data-draft-expiry="7"]')!;
+    act(() => btn7.click());
+    await flush();
+    expect(btn7.getAttribute("aria-pressed")).toBe("true");
+    const changeNote = host.querySelector('[data-expiry-note="change"]');
+    expect(changeNote).not.toBeNull();
+    expect(changeNote?.textContent).toContain(t("artifacts.expiry_7d"));
+
+    // Switching back to Keep current omits expires_in_days when publishing.
+    act(() => keepBtn.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-action="confirm-draft-publish"]')!.click());
+    await flush();
+
+    expect(calls[0]?.path).toBe("/api/v1/artifact-drafts/drf_upd_1/publish");
+    expect((calls[0]?.body as Record<string, unknown>).expires_in_days).toBeUndefined();
   });
 });

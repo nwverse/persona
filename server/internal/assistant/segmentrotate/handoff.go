@@ -21,18 +21,19 @@ import (
 // prevents snowball growth across repeated rotations while staying coordinated with live
 // snapshots, Conversation Topics, and RecoveryOnly compaction recovery.
 const (
-	SummaryMaxBytes         = textfmt.HandoffSummaryMaxBytes
-	RecentMaxTurns          = 12
-	RecentTurnMaxBytes      = 1200
-	RecentTotalMaxBytes     = 6000
-	OpenTodosMaxBytes       = 2048
-	OpenTodoIDMaxBytes      = 64
-	OpenTodoStatusMaxBytes  = 32
-	OpenTodoTitleMaxBytes   = 120
-	OpenTodoBlockerMaxBytes = 120
-	// BlockMaxBytes covers a maximum summary, the bounded recent turns and open to-dos,
-	// execution metadata, and the localized template wrapper.
-	BlockMaxBytes = SummaryMaxBytes + RecentTotalMaxBytes + OpenTodosMaxBytes + 4096
+	SummaryMaxBytes          = textfmt.HandoffSummaryMaxBytes
+	RecentMaxTurns           = 12
+	RecentTurnMaxBytes       = 1200
+	RecentTotalMaxBytes      = 6000
+	OpenTodosMaxBytes        = 2048
+	OpenTodoIDMaxBytes       = 64
+	OpenTodoStatusMaxBytes   = 32
+	OpenTodoTitleMaxBytes    = 120
+	OpenTodoBlockerMaxBytes  = 120
+	WorkflowProtocolMaxBytes = 512
+	// BlockMaxBytes covers a maximum summary, the bounded recent turns, open to-dos,
+	// loaded workflow protocols, execution metadata, and the localized template wrapper.
+	BlockMaxBytes = SummaryMaxBytes + RecentTotalMaxBytes + OpenTodosMaxBytes + WorkflowProtocolMaxBytes + 4096
 	MetaMaxBytes  = 256
 )
 
@@ -187,6 +188,52 @@ func BoundOpenTodos(openTodos string) string {
 	}
 	if len(clean) > OpenTodosMaxBytes {
 		return ClipUTF8Bytes(clean, OpenTodosMaxBytes)
+	}
+	return clean
+}
+
+// DefaultWorkGuideProtocolSummary returns a concise, bounded workflow protocol summary for built-in
+// persona-work so post-compaction and cross-segment turns do not repeatedly re-read the skill index.
+// The wording is the prompt template assistant/work_guide_protocol, in the owner's language.
+func DefaultWorkGuideProtocolSummary(language string) string {
+	return prompts.RenderWorkGuideProtocol(strings.TrimSpace(language))
+}
+
+// FormatWorkflowProtocols formats bounded, sanitized workflow protocol lines (<= WorkflowProtocolMaxBytes).
+// Returns "" when entries has no usable lines so conversations without loaded protocols incur zero overhead.
+func FormatWorkflowProtocols(entries []string) string {
+	seen := map[string]bool{}
+	var out string
+	for _, raw := range entries {
+		line := cleanOneLine(raw)
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		item := "- " + line
+		if out == "" {
+			if len(item) > WorkflowProtocolMaxBytes {
+				return ClipUTF8Bytes(item, WorkflowProtocolMaxBytes)
+			}
+			out = item
+			continue
+		}
+		if len(out)+1+len(item) > WorkflowProtocolMaxBytes {
+			break
+		}
+		out += "\n" + item
+	}
+	return out
+}
+
+// BoundWorkflowProtocols sanitizes a workflow protocol block and enforces <= WorkflowProtocolMaxBytes.
+func BoundWorkflowProtocols(raw string) string {
+	clean := SanitizeText(raw)
+	if clean == "" {
+		return ""
+	}
+	if len(clean) > WorkflowProtocolMaxBytes {
+		return ClipUTF8Bytes(clean, WorkflowProtocolMaxBytes)
 	}
 	return clean
 }
@@ -348,29 +395,37 @@ func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.Hand
 // <= OpenTodosMaxBytes, the injected <persona-context> block never exceeds BlockMaxBytes valid UTF-8
 // bytes, and user text is never truncated.
 func RenderBoundedHandoff(language, fromLauncher, fromModel, summary string, recent []prompts.HandoffTurn, openTodos string, partial bool, text string) string {
+	return RenderBoundedHandoffWithProtocols(language, fromLauncher, fromModel, summary, recent, openTodos, "", partial, text)
+}
+
+// RenderBoundedHandoffWithProtocols renders prompts.RenderSegmentHandoff with an optional bounded
+// loaded-protocol summary (<= WorkflowProtocolMaxBytes) alongside open to-dos.
+func RenderBoundedHandoffWithProtocols(language, fromLauncher, fromModel, summary string, recent []prompts.HandoffTurn, openTodos, workflowProtocols string, partial bool, text string) string {
 	launcher, model, cleanSummary, cleanRecent, isPartial := BoundHandoff(fromLauncher, fromModel, summary, recent, partial)
 	cleanOpenTodos := BoundOpenTodos(openTodos)
-	renderBlock := func(curSummary string, curRecent []prompts.HandoffTurn, curTodos string, curPartial bool, body string) string {
+	cleanProtocols := BoundWorkflowProtocols(workflowProtocols)
+	renderBlock := func(curSummary string, curRecent []prompts.HandoffTurn, curTodos, curProtocols string, curPartial bool, body string) string {
 		return prompts.RenderSegmentHandoff(prompts.SegmentHandoff{
-			Language:     language,
-			FromLauncher: launcher,
-			FromModel:    model,
-			Summary:      curSummary,
-			Recent:       curRecent,
-			OpenTodos:    curTodos,
-			Text:         body,
-			Partial:      curPartial,
+			Language:          language,
+			FromLauncher:      launcher,
+			FromModel:         model,
+			Summary:           curSummary,
+			Recent:            curRecent,
+			OpenTodos:         curTodos,
+			WorkflowProtocols: curProtocols,
+			Text:              body,
+			Partial:           curPartial,
 		})
 	}
-	if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, isPartial, "")) > BlockMaxBytes {
+	if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes {
 		isPartial = true
-		for len(cleanRecent) > 0 && len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, isPartial, "")) > BlockMaxBytes {
+		for len(cleanRecent) > 0 && len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes {
 			cleanRecent = cleanRecent[1:]
 		}
-		if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, isPartial, "")) > BlockMaxBytes && cleanSummary != "" {
+		if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes && cleanSummary != "" {
 			orig := cleanSummary
 			firstTooLong := sort.Search(len(orig)+1, func(budget int) bool {
-				return len(renderBlock(ClipSummaryUTF8Bytes(orig, budget), cleanRecent, cleanOpenTodos, isPartial, "")) > BlockMaxBytes
+				return len(renderBlock(ClipSummaryUTF8Bytes(orig, budget), cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes
 			})
 			if firstTooLong > 0 {
 				cleanSummary = ClipSummaryUTF8Bytes(orig, firstTooLong-1)
@@ -378,10 +433,10 @@ func RenderBoundedHandoff(language, fromLauncher, fromModel, summary string, rec
 				cleanSummary = ""
 			}
 		}
-		if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, isPartial, "")) > BlockMaxBytes && cleanOpenTodos != "" {
+		if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes && cleanOpenTodos != "" {
 			orig := cleanOpenTodos
 			firstTooLong := sort.Search(len(orig)+1, func(budget int) bool {
-				return len(renderBlock(cleanSummary, cleanRecent, ClipUTF8Bytes(orig, budget), isPartial, "")) > BlockMaxBytes
+				return len(renderBlock(cleanSummary, cleanRecent, ClipUTF8Bytes(orig, budget), cleanProtocols, isPartial, "")) > BlockMaxBytes
 			})
 			if firstTooLong > 0 {
 				cleanOpenTodos = ClipUTF8Bytes(orig, firstTooLong-1)
@@ -389,6 +444,17 @@ func RenderBoundedHandoff(language, fromLauncher, fromModel, summary string, rec
 				cleanOpenTodos = ""
 			}
 		}
+		if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes && cleanProtocols != "" {
+			orig := cleanProtocols
+			firstTooLong := sort.Search(len(orig)+1, func(budget int) bool {
+				return len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, ClipUTF8Bytes(orig, budget), isPartial, "")) > BlockMaxBytes
+			})
+			if firstTooLong > 0 {
+				cleanProtocols = ClipUTF8Bytes(orig, firstTooLong-1)
+			} else {
+				cleanProtocols = ""
+			}
+		}
 	}
-	return renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, isPartial, text)
+	return renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, text)
 }

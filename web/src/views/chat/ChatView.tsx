@@ -21,6 +21,7 @@ import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroun
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { sidebarRail, sidebarShown, useLayout } from "../../lib/layout";
 import { hasModes, isMuted, listedModesOf, toggleMute } from "../../lib/session-actions";
+import { detectAutoClassifierFailure } from "../../lib/auto-classifier-failure";
 import { canMarkAgentSeen, flipPin, interruptAgent } from "../../lib/agent-actions";
 import { isPinned } from "../../lib/pins";
 import { acknowledgeLaunch } from "../../lib/new-agent";
@@ -117,7 +118,7 @@ import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, is
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
-import { ApprovalHostChat, ChatContext, LiveClockContext, type ChatContextValue } from "./chat-context";
+import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
 import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflows";
 import { backgroundTurn, waitingOnSubagents } from "../../lib/background-work";
@@ -253,6 +254,7 @@ const SessionReviewMenuItem = lazyPage(() => import("./SessionReviewMenuItem").t
 const TimelineHighlightsMenuItem = lazyPage(() => import("./TimelineHighlightsMenuItem").then((m) => m.default));
 const UndeliveredBubble = lazyPage(() => import("./UndeliveredBubbles").then((m) => m.UndeliveredBubble));
 const DeliveryBanner = lazyPage(() => import("./UndeliveredBubbles").then((m) => m.DeliveryBanner));
+const AutoClassifierBanner = lazyPage(() => import("./AutoClassifierBanner").then((m) => m.AutoClassifierBanner));
 const BackgroundActivity = lazyDialog(() => import("./BackgroundActivity").then((m) => m.default));
 // In-place editing and read-only history branch viewer load lazily off the first screen (#18238).
 const RewindEditController = lazy(() => import("./RewindEditController"));
@@ -637,7 +639,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the space's other agents, its child sessions folded into their parents (#5120: a child is never one of them)
   const siblings = useStore((s) => (session?.space_id ? foldRows(s.sessions[mid] ?? []).filter((x) => x.space_id === session.space_id && activityOf(x) !== "offline") : []));
   const shownManager = useShownManager();
-  const skillManager = useStore((s) => session?.manager ?? s.machines.find((m) => m.id === mid)?.manager) ?? shownManager;
+  const skillManager = useStore((s) => session?.manager ?? assistantManager ?? s.machines.find((m) => m.id === mid)?.manager) ?? shownManager;
+  const collaborationRoles = collaborationRolesEnabled(assistantInfo, skillManager);
   // its own requests and those of the child sessions folded under it (#5120, including cross-machine children via
   // folded_under_machine_id): a child's are answered here, in the order they came, each saying which child asks; a
   // side session's chat (#7944) takes the cards of the rows that belong to it; main chat also surfaces user-facing cards
@@ -1181,8 +1184,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const skillEnvironment = JSON.stringify([session?.launcher, session?.model_pick, session?.pending_switch, session?.source_kind, assistantLauncher]);
   const mention = useMemo(() => ({ cwd: session?.cwd, self: draftKey, files: () => chatFiles(items.current), workspaces: Boolean(assistant),
     repositories: assistant ? skillManager : undefined,
+    roles: collaborationRoles ? skillManager || true as const : undefined,
     skills: { manager: skillManager, session: sid, launcher: assistant ? skillLauncher : undefined, environment: skillEnvironment, agent: !assistant },
-  }), [session?.cwd, skillManager, draftKey, assistant, sid, skillLauncher, skillEnvironment]);
+  }), [session?.cwd, skillManager, draftKey, assistant, sid, skillLauncher, skillEnvironment, collaborationRoles]);
   const reviewSource = useMemo(() => ({ sid: session?.session_id, assistant: Boolean(assistant) }), [session?.session_id, assistant]);
 
   // a sent message stays as a "sending" bubble until the transcript has it (lib/echo.ts): an item the hub tied to it
@@ -2623,8 +2627,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // what the latest replies were picked to run on, for their footers (#26534): never the pick for the next message
   const askedModel = session?.requested_model || undefined;
   const allLines = useMemo(
-    () => stabilizeLines(lastLines.current, chatLines(displayItems, { live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, foldRoutineRelayReplies, latestReplyNeedsAttention, stale, needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail, asked: askedModel })),
-    [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, foldRoutineRelayReplies, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown, compactingTail, askedModel],
+    () => stabilizeLines(lastLines.current, chatLines(displayItems, { live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, collaborationRoles, foldRoutineRelayReplies, latestReplyNeedsAttention, stale, needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail, asked: askedModel })),
+    [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, collaborationRoles, foldRoutineRelayReplies, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown, compactingTail, askedModel],
   );
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
@@ -3242,8 +3246,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),
-    [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded, segs.length, windowDrawn, registerJumpSettled],
+    () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),
+    [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded, segs.length, windowDrawn, registerJumpSettled],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -3826,6 +3830,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // `isAssistantChat`, not the page's `assistant` prop: a direction leader's conversation and an embedded chat
   // (`session.assistant`, the Team/Sides panel) reach here without the prop and are Persona conversations all the same.
   const modesOn = Boolean(session) && (isAssistantChat || (hasModes(session) && activityOf(session!) !== "offline"));
+  const autoClassifierFailure = useMemo(() => detectAutoClassifierFailure(session, live.items), [session, live.items]);
+  const [dismissedClassifierId, setDismissedClassifierId] = useState<string | null>(null);
+  const showAutoClassifierBanner = Boolean(session && autoClassifierFailure && dismissedClassifierId !== autoClassifierFailure.id);
   const listedOn = Boolean(session) && !isAssistantChat && Boolean(listedModesOf(session)) && activityOf(session!) !== "offline";
   const leading = useMemo(() => (session && (modesOn || listedOn) ? <PermissionPicker session={session} assistant={isAssistantChat} /> : null), [session, modesOn, listedOn, isAssistantChat]);
   const planMode = usePlanMode(modesOn ? session : undefined, isAssistantChat);
@@ -4206,6 +4213,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         />
       )}
       {!embedded && banner}
+      {showAutoClassifierBanner && session && autoClassifierFailure && (
+        <Suspense fallback={null}>
+          <AutoClassifierBanner
+            session={session}
+            canSwitch={modesOn}
+            onDismiss={() => setDismissedClassifierId(autoClassifierFailure.id)}
+          />
+        </Suspense>
+      )}
       {backPage && (cameFrom ? <Suspense fallback={null}><HandoffBack onDismiss={() => setCameFrom(null)} /></Suspense> : cameFrom === undefined ? <Suspense fallback={null}><InboxBack key={`${mid}/${sid}`} mid={mid} sid={sid} session={session} /></Suspense> : null)}
       {/* a known session keeps its chat: a failed background read is retried quietly (runtime-session.ts) */}
       {archivedHere ? <Suspense><ArchivedNotice session={archivedHere} /></Suspense> : notFound ? <Suspense fallback={null}><LazyNotFoundNotice assistant={Boolean(assistant)} retry={retryDetail} /></Suspense> : noDetails && <SessionDetailNotice error={detail.error} retry={retryDetail} />}
@@ -4757,7 +4773,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       </div>
 
-      <BackgroundActivity open={activityOpen} onClose={() => setActivityOpen(false)} mid={mid} sid={sid} updatedAt={session?.updated_at} rev={session?.rev} live={lastLive && !outgoing} />
+      <BackgroundActivity open={activityOpen} onClose={() => setActivityOpen(false)} mid={mid} sid={sid} updatedAt={session?.updated_at} rev={session?.rev} live={lastLive && !outgoing} collaborationRoles={collaborationRoles} />
       <ChatSearch
         open={search.open}
         query={search.query}

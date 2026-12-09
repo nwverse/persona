@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -165,6 +167,15 @@ function makeRichDetail(overrides: Record<string, unknown> = {}) {
         created_at: "2026-12-01T08:10:00Z",
         updated_at: "2026-12-01T08:10:00Z",
       },
+      {
+        id: "blk_2",
+        kind: "manual_wait",
+        target: "Legal sign-off",
+        state: "active",
+        edge_epoch: 1,
+        created_at: "2026-12-01T08:11:00Z",
+        updated_at: "2026-12-01T08:11:00Z",
+      },
     ],
     links: [
       {
@@ -254,6 +265,78 @@ afterEach(() => {
 });
 
 describe("TasksBasicPage", () => {
+  // Round 2 review finding 5: a three-digit Needs-you count must not clip the label or overflow the
+  // track at the narrow pane widths (about 260 px) and 390 px. jsdom performs no layout, so this
+  // component/DOM assertion pins the rendered content and the CSS grid contract that guarantees fit;
+  // real-browser scrollWidth/clientWidth measurements are captured by the round-2 Playwright probe.
+  it.each([260, 390])(
+    "renders the 123 Needs-you count whole with the non-shrinking filter track at %spx",
+    async (width) => {
+      setRoster({
+        default: "assistant",
+        managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: string) => {
+          const url = String(input);
+          if (url === "/api/v1/managers") {
+            return json({
+              default: "assistant",
+              managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+            });
+          }
+          if (url.includes("/api/v1/tasks")) {
+            return json({
+              tasks: [
+                {
+                  id: "todo_123",
+                  manager: "assistant",
+                  title: "Awaiting your decision on the rollout",
+                  phase: "needs_you",
+                  updated_at: "2026-12-01T10:00:00Z",
+                },
+              ],
+              counts: { open: 3, needs_you: 123, closed: 5 },
+            });
+          }
+          return json({});
+        }),
+      );
+
+      host.style.width = `${width}px`;
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+
+      const track = host.querySelector<HTMLElement>(".tasks-core-filter-track[role='radiogroup']");
+      expect(track).not.toBeNull();
+      expect(track?.getAttribute("aria-label")).toBe(t("tasks-core.filter_label"));
+
+      const needsButton = [...track!.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) =>
+        b.textContent?.includes(t("tasks-core.filter_needs_you")),
+      )!;
+      expect(needsButton).toBeTruthy();
+
+      const label = needsButton.querySelector<HTMLElement>(".tasks-core-filter-label")!;
+      const count = needsButton.querySelectorAll("span")[1]!;
+      expect(label.textContent?.trim()).toBe(t("tasks-core.filter_needs_you"));
+      expect(count.textContent?.trim()).toBe("123");
+      // The label keeps its nowrap class and never gets an ellipsis/truncation treatment.
+      expect(label.className).toContain("tasks-core-filter-label");
+      expect(label.className).not.toMatch(/truncate|ellipsis|text-overflow/);
+
+      // The stylesheet contract: columns are at least max-content (the old equal thirds with min-w-0
+      // and truncate forced "Needs you" to ellipsize), and labels never wrap.
+      const css = readFileSync(join(__dirname, "tasks-core.css"), "utf8");
+      expect(css).toMatch(
+        /\.tasks-core-filter-track\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(max-content,\s*1fr\)\)/s,
+      );
+      expect(css).toMatch(/\.tasks-core-filter-label\s*\{\s*white-space:\s*nowrap;\s*\}/);
+      // The narrow breakpoint tightens button padding/gap so the 260 px pane still fits.
+      expect(css).toMatch(/@media\s*\(max-width:\s*420px\)[\s\S]*?\.tasks-core-filter-track button/);
+    },
+  );
+
   it.each([
     { scope: "a single assistant", target: null },
     { scope: "the default assistant on a mixed-capability hub", target: "assistant" },
@@ -1178,7 +1261,11 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelector('[data-testid="task-decisions-section"]')?.textContent).toContain("Target icon");
 
     // Loop 4: Gates, 3 link roles (delivery/reference/context), timeline with cause_ref, images
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/20112");
+    // a pull request by its name and link; only the thing the owner marks done has Mark as done (#26743)
+    const gatesSection = host.querySelector<HTMLElement>('[data-testid="task-gates-section"]')!;
+    expect(gatesSection.textContent).toContain("nwverse/persona#20112");
+    expect(gatesSection.querySelector('a[href="https://github.com/nwverse/persona/pull/20112"]')).not.toBeNull();
+    expect(gatesSection.querySelectorAll('[data-kind="pr_merged"] button')).toHaveLength(1);
     expect(host.querySelector('[data-link-role="delivery"]')?.textContent).toContain("P2-9 Web Core PR");
     expect(host.querySelector('[data-link-role="reference"]')?.textContent).toContain("Architecture Spec");
     expect(host.querySelector('[data-link-role="context"]')?.textContent).toContain("Tasks Evolution Context");
@@ -1200,7 +1287,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const satisfyBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.gate_satisfy"))!;
     act(() => satisfyBtn.click());
     await flush();
-    expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/gates/blk_1/satisfy")).toBe(true);
+    expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/gates/blk_2/satisfy")).toBe(true);
 
     // Trigger Loop 5 open agent navigation
     const openAgentBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.agent_open")))!;
@@ -2406,6 +2493,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
               id: "blk_done",
               kind: "todo_done",
               target: "todo_prereq_1",
+              target_title: "Draft the release notes",
+              target_status: "done",
               state: "satisfied",
               edge_epoch: 1,
               created_at: "2026-12-01T07:00:00Z",
@@ -2461,13 +2550,14 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     }
 
     // Active gate is promoted in Tier 1; satisfied historical gate is folded at bottom near timeline.
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/22512");
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("todo_prereq_1");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("nwverse/persona#22512");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("Draft the release notes");
     const gatesHistory = host.querySelector<HTMLElement>('[data-testid="task-gates-history"]')!;
     const gatesHeader = gatesHistory.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
     expect(gatesHeader.getAttribute("aria-expanded")).toBe("false");
     act(() => gatesHeader.click()); // the past gates mount when the fold opens
-    expect(gatesHistory.textContent).toContain("todo_prereq_1");
+    expect(gatesHistory.textContent).toContain("Draft the release notes"); // by its title, never its id (#26743)
+    expect(gatesHistory.textContent).not.toContain("todo_prereq_1");
 
     // 3. Tier 2: GitHub & GitLab grouped repo cards + Feishu/Web typed cards + quick-paste URL mount.
     const repoGroups = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-repo-group"]')];

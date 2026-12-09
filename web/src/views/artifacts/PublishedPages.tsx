@@ -5,6 +5,7 @@ import {
   createArtifactDraftJSON,
   createArtifactDraftUpload,
   declineArtifactDraft,
+  downloadArtifactStateExport,
   EXPIRY_CHOICES,
   formatArtifactBytes,
   getArtifactDraft,
@@ -16,16 +17,20 @@ import {
   listArtifactVersions,
   mintArtifactPreviewToken,
   NETWORK_CHOICES,
+  normalizeDraftExpiryChoice,
   normalizeExpiryDays,
+  openArtifactAsOwner,
   permanentDeleteArtifact,
   publishArtifactDraft,
   republishArtifact,
   restoreArtifactVersion,
+  revokeAllArtifactOwnerSessions,
   revokeArtifact,
   updateArtifact,
   type ArtifactConfigResponse,
   type ArtifactDraftDTO,
   type ArtifactDTO,
+  type ArtifactExpiryChoice,
   type ArtifactExpiryDays,
   type ArtifactNetworkLevel,
   type ArtifactVersionDTO,
@@ -36,7 +41,8 @@ import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import { onSegmentKey } from "../../ui/Segmented";
 import { ArtifactPreviewFrame } from "./ArtifactPreviewFrame";
-import { ArtifactOriginLine, DraftWarningsBox, expiryChoiceLabel, networkHint, networkLabel, NetworkBadge, versionKindLabel } from "./artifact-labels";
+import { ArtifactStateDialog } from "./ArtifactStateDialog";
+import { ArtifactOriginLine, DraftWarningsBox, expiryChoiceLabel, ExpirySelectionNote, networkHint, networkLabel, NetworkBadge, versionKindLabel } from "./artifact-labels";
 
 type StatusFilter = "all" | "active" | "expired" | "revoked";
 
@@ -75,9 +81,26 @@ export function PublishedPages({
   // Pending draft review modal
   const [reviewDraft, setReviewDraft] = useState<{ draft: ArtifactDraftDTO; previewUrl: string } | null>(null);
   // Permanent delete confirmation modal (revoked pages only)
-  const [deletingArtifact, setDeletingArtifact] = useState<ArtifactDTO | null>(null);
+  const [deletingArtifactId, setDeletingArtifactId] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteExportBusy, setDeleteExportBusy] = useState(false);
+  const [deleteExportDone, setDeleteExportDone] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  // Page data inspection dialog (online, expired, and revoked pages)
+  const [stateArtifactId, setStateArtifactId] = useState<string | null>(null);
+  // Sign out of all published pages confirmation modal
+  const [revokeAllOpen, setRevokeAllOpen] = useState(false);
+  const [revokeAllBusy, setRevokeAllBusy] = useState(false);
+  const [revokeAllError, setRevokeAllError] = useState("");
+
+  const deletingArtifact = useMemo(
+    () => (deletingArtifactId ? artifacts.find((a) => a.artifact_id === deletingArtifactId) ?? null : null),
+    [artifacts, deletingArtifactId],
+  );
+  const stateArtifact = useMemo(
+    () => (stateArtifactId ? artifacts.find((a) => a.artifact_id === stateArtifactId) ?? null : null),
+    [artifacts, stateArtifactId],
+  );
 
   const loadAll = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -131,6 +154,16 @@ export function PublishedPages({
         ? prev.map((a) => (a.artifact_id === updated.artifact_id ? updated : a))
         : [updated, ...prev];
     });
+  }, []);
+
+  const updateArtifactStateSummary = useCallback((artifactId: string, stateBytes: number, stateKeyCount: number, locked: boolean) => {
+    setArtifacts((prev) =>
+      prev.map((a) =>
+        a.artifact_id === artifactId
+          ? { ...a, state_bytes: stateBytes, state_key_count: stateKeyCount, owner_state_locked: locked }
+          : a,
+      ),
+    );
   }, []);
 
   const filtered = useMemo(() => {
@@ -194,7 +227,8 @@ export function PublishedPages({
       const deletedId = deletingArtifact.artifact_id;
       setArtifacts((prev) => prev.filter((a) => a.artifact_id !== deletedId));
       setDrafts((prev) => prev.filter((d) => d.target_artifact_id !== deletedId));
-      setDeletingArtifact(null);
+      setDeletingArtifactId(null);
+      setDeleteExportDone(false);
       toast(t("artifacts.permanent_deleted_toast"), "ok");
     } catch (e) {
       setDeleteError(errorText(e));
@@ -206,6 +240,36 @@ export function PublishedPages({
     }
   };
 
+  const handleExportBeforeDelete = async () => {
+    if (!deletingArtifact || deleteExportBusy) return;
+    setDeleteExportBusy(true);
+    setDeleteError("");
+    try {
+      await downloadArtifactStateExport(deletingArtifact.artifact_id, "all");
+      setDeleteExportDone(true);
+      toast(t("artifacts.state_exported_toast"), "ok");
+    } catch (e) {
+      setDeleteError(errorText(e));
+    } finally {
+      setDeleteExportBusy(false);
+    }
+  };
+
+  const handleConfirmRevokeAllSessions = async () => {
+    if (revokeAllBusy) return;
+    setRevokeAllBusy(true);
+    setRevokeAllError("");
+    try {
+      await revokeAllArtifactOwnerSessions();
+      setRevokeAllOpen(false);
+      toast(t("artifacts.sign_out_all_pages_toast"), "ok");
+    } catch (e) {
+      setRevokeAllError(errorText(e));
+    } finally {
+      setRevokeAllBusy(false);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-page">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 sm:px-4">
@@ -213,17 +277,34 @@ export function PublishedPages({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <h1 className="truncate text-base font-semibold text-ink">{t("artifacts.page_title")}</h1>
           {config?.enabled && config.public_origin && (
-            <span className="hidden truncate rounded-full bg-field px-2.5 py-0.5 font-mono text-submeta text-ink-2 sm:inline-block">
+            <span className="hidden truncate rounded-full bg-field px-2.5 py-0.5 font-mono text-submeta text-ink-2 md:inline-block">
               {config.public_origin}
             </span>
           )}
         </div>
-        {config?.enabled && (
-          <Button tone="primary" icon="plus" data-action="open-upload" onClick={() => setUploadOpen(true)}>
-            {t("artifacts.upload_action")}
-          </Button>
-        )}
-        <IconButton icon="retry" label={t("artifacts.refresh")} disabled={loading || refreshing} onClick={() => void loadAll(true)} />
+        <div className="flex shrink-0 items-center gap-1.5">
+          {config?.enabled && (
+            <>
+              <span className="hidden sm:inline-flex">
+                <Button
+                  tone="secondary"
+                  icon="logout"
+                  data-action="revoke-all-sessions"
+                  onClick={() => {
+                    setRevokeAllError("");
+                    setRevokeAllOpen(true);
+                  }}
+                >
+                  {t("artifacts.sign_out_all_pages_action")}
+                </Button>
+              </span>
+              <Button tone="primary" icon="plus" data-action="open-upload" onClick={() => setUploadOpen(true)}>
+                {t("artifacts.upload_action")}
+              </Button>
+            </>
+          )}
+          <IconButton icon="retry" label={t("artifacts.refresh")} disabled={loading || refreshing} onClick={() => void loadAll(true)} />
+        </div>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -253,6 +334,28 @@ export function PublishedPages({
 
           {!loading && config?.enabled && (
             <>
+              <div className="flex flex-wrap items-center justify-between gap-2 sm:hidden">
+                {config.public_origin ? (
+                  <span className="min-w-0 truncate rounded-full bg-field px-2.5 py-0.5 font-mono text-submeta text-ink-2">
+                    {config.public_origin}
+                  </span>
+                ) : (
+                  <span />
+                )}
+                <Button
+                  size="sm"
+                  tone="secondary"
+                  icon="logout"
+                  data-action="revoke-all-sessions-mobile"
+                  onClick={() => {
+                    setRevokeAllError("");
+                    setRevokeAllOpen(true);
+                  }}
+                >
+                  {t("artifacts.sign_out_all_pages_action")}
+                </Button>
+              </div>
+
               {globallyPaused && (
                 <div role="status" className="flex items-start gap-2.5 rounded-card border border-orange/40 bg-orange-tint/40 px-4 py-3 text-sm text-ink">
                   <Icon name="shieldAlert" size={18} className="mt-0.5 shrink-0 text-orange" />
@@ -347,9 +450,11 @@ export function PublishedPages({
                       artifact={art}
                       onUpdated={replaceArtifact}
                       onPreview={() => void openPreview(art)}
+                      onOpenState={() => setStateArtifactId(art.artifact_id)}
                       onUploadNewVersion={() => setUpdatingArtifact(art)}
                       onRequestPermanentDelete={() => {
-                        setDeletingArtifact(art);
+                        setDeletingArtifactId(art.artifact_id);
+                        setDeleteExportDone(false);
                         setDeleteError("");
                       }}
                     />
@@ -391,8 +496,12 @@ export function PublishedPages({
             setUploadOpen(false);
             setUpdatingArtifact(null);
           }}
-          onPublished={(art) => {
+          onPublished={(art, draftId) => {
             replaceArtifact(art);
+            if (draftId) setDrafts((prev) => prev.filter((d) => d.draft_id !== draftId));
+          }}
+          onDraftDiscarded={(draftId) => {
+            setDrafts((prev) => prev.filter((d) => d.draft_id !== draftId));
           }}
         />
       )}
@@ -413,22 +522,67 @@ export function PublishedPages({
         />
       )}
 
+      {stateArtifact && (
+        <ArtifactStateDialog
+          artifact={stateArtifact}
+          onClose={() => setStateArtifactId(null)}
+          onArtifactUpdated={replaceArtifact}
+          onUsageChanged={updateArtifactStateSummary}
+        />
+      )}
+
+      {revokeAllOpen && (
+        <Dialog
+          open
+          title={t("artifacts.sign_out_all_pages_dialog_title")}
+          width={440}
+          onClose={() => !revokeAllBusy && setRevokeAllOpen(false)}
+          footer={
+            <>
+              <Button tone="quiet" disabled={revokeAllBusy} onClick={() => setRevokeAllOpen(false)}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                tone="danger"
+                data-action="confirm-revoke-all-sessions"
+                busy={revokeAllBusy}
+                disabled={revokeAllBusy}
+                onClick={() => void handleConfirmRevokeAllSessions()}
+              >
+                {t("artifacts.sign_out_all_pages_confirm")}
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-3">
+            <p className="text-sm leading-relaxed text-ink-2">
+              {t("artifacts.sign_out_all_pages_dialog_body")}
+            </p>
+            {revokeAllError && (
+              <p role="alert" className="text-xs text-red">
+                {revokeAllError}
+              </p>
+            )}
+          </div>
+        </Dialog>
+      )}
+
       {deletingArtifact && (
         <Dialog
           open
           title={t("artifacts.permanent_delete_dialog_title")}
-          width={440}
-          onClose={() => !deleteBusy && setDeletingArtifact(null)}
+          width={460}
+          onClose={() => !deleteBusy && !deleteExportBusy && setDeletingArtifactId(null)}
           footer={
             <>
-              <Button tone="quiet" disabled={deleteBusy} onClick={() => setDeletingArtifact(null)}>
+              <Button tone="quiet" disabled={deleteBusy || deleteExportBusy} onClick={() => setDeletingArtifactId(null)}>
                 {t("common.cancel")}
               </Button>
               <Button
                 tone="danger"
                 data-action="confirm-permanent-delete"
                 busy={deleteBusy}
-                disabled={deleteBusy}
+                disabled={deleteBusy || deleteExportBusy}
                 onClick={() => void handleConfirmPermanentDelete()}
               >
                 {t("artifacts.permanent_delete_confirm")}
@@ -440,6 +594,42 @@ export function PublishedPages({
             <p className="text-sm leading-relaxed text-ink-2">
               {t("artifacts.permanent_delete_dialog_body", { title: deletingArtifact.title })}
             </p>
+            {((deletingArtifact.state_key_count ?? 0) > 0 || (deletingArtifact.state_bytes ?? 0) > 0) && (
+              <div
+                role="status"
+                data-delete-data-warning=""
+                className="flex flex-col gap-2.5 rounded-control border border-orange/40 bg-orange-tint/40 px-3.5 py-3"
+              >
+                <div className="flex items-start gap-2 text-xs text-ink">
+                  <Icon name="warning" size={16} className="mt-0.5 shrink-0 text-orange" />
+                  <p className="min-w-0 leading-relaxed">
+                    {t("artifacts.permanent_delete_data_warning", {
+                      count: deletingArtifact.state_key_count ?? 0,
+                      size: formatArtifactBytes(deletingArtifact.state_bytes ?? 0),
+                    })}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    tone="secondary"
+                    icon="download"
+                    data-action="export-before-delete"
+                    busy={deleteExportBusy}
+                    disabled={deleteBusy || deleteExportBusy}
+                    onClick={() => void handleExportBeforeDelete()}
+                  >
+                    {t("artifacts.permanent_delete_export_first")}
+                  </Button>
+                  {deleteExportDone && (
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-green">
+                      <Icon name="check" size={13} />
+                      {t("artifacts.permanent_delete_exported_note")}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
             {deleteError && (
               <p role="alert" className="text-xs text-red">
                 {deleteError}
@@ -456,12 +646,14 @@ function ArtifactCard({
   artifact,
   onUpdated,
   onPreview,
+  onOpenState,
   onUploadNewVersion,
   onRequestPermanentDelete,
 }: {
   artifact: ArtifactDTO;
   onUpdated: (updated: ArtifactDTO) => void;
   onPreview: () => void;
+  onOpenState: () => void;
   onUploadNewVersion: () => void;
   onRequestPermanentDelete: () => void;
 }) {
@@ -470,10 +662,27 @@ function ArtifactCard({
   const [actionError, setActionError] = useState("");
   const [republishedUrl, setRepublishedUrl] = useState("");
   const [confirmingRevoke, setConfirmingRevoke] = useState(false);
+  const [confirmRestoreVersion, setConfirmRestoreVersion] = useState<ArtifactVersionDTO | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [versions, setVersions] = useState<ArtifactVersionDTO[] | null>(null);
   const [versionsLoading, setVersionsLoading] = useState(false);
   const prevVersionRef = useRef(artifact.current_version);
+
+  const handleOpenPage = async () => {
+    setBusy("open");
+    setActionError("");
+    try {
+      await openArtifactAsOwner(artifact.artifact_id);
+    } catch (e) {
+      if (isArtifactErrorCode(e, "link_key_unavailable")) {
+        setActionError(t("artifacts.link_key_unavailable"));
+      } else {
+        setActionError(errorText(e));
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const handleCopyLink = async () => {
     setBusy("copy");
@@ -533,6 +742,7 @@ function ArtifactCard({
       const res = await revokeArtifact(artifact.artifact_id, artifact.revision);
       onUpdated(res.artifact);
       setConfirmingRevoke(false);
+      setConfirmRestoreVersion(null);
       setRepublishedUrl("");
       toast(t("artifacts.revoked_toast"), "ok");
     } catch (e) {
@@ -592,6 +802,7 @@ function ArtifactCard({
     try {
       const res = await restoreArtifactVersion(artifact.artifact_id, version, artifact.revision);
       onUpdated(res.artifact);
+      setConfirmRestoreVersion(null);
       toast(t("artifacts.restored_toast", { version }), "ok");
       void loadVersions();
     } catch (e) {
@@ -642,11 +853,25 @@ function ArtifactCard({
                   {t("artifacts.auto_update_on_badge")}
                 </span>
               )}
+              {artifact.owner_state_locked && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-orange-tint px-2 py-0.5 text-submeta font-medium text-orange">
+                  <Icon name="lock" size={11} />
+                  {t("artifacts.state_locked_badge")}
+                </span>
+              )}
             </div>
             {artifact.summary && <p className="mt-1 text-xs text-ink-2">{artifact.summary}</p>}
             <ArtifactOriginLine origin={artifact} variant="published" className="mt-1.5" />
             <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
               <span>{t("artifacts.files_and_size", { count: artifact.file_count, size: formatArtifactBytes(artifact.total_bytes) })}</span>
+              <span data-artifact-data-size={artifact.artifact_id}>
+                {(artifact.state_key_count ?? 0) > 0 || (artifact.state_bytes ?? 0) > 0
+                  ? t("artifacts.card_data_summary", {
+                    count: artifact.state_key_count ?? 0,
+                    size: formatArtifactBytes(artifact.state_bytes ?? 0),
+                  })
+                  : t("artifacts.card_data_empty")}
+              </span>
               <span>{t("artifacts.views_count", { count: artifact.view_count })}</span>
               <span>
                 {artifact.expires_at
@@ -675,7 +900,14 @@ function ArtifactCard({
               <Button size="sm" tone="secondary" icon="copy" onClick={() => void copyText(republishedUrl, { done: t("artifacts.link_copied") })}>
                 {t("artifacts.copy_link")}
               </Button>
-              <Button size="sm" tone="primary" icon="external" href={republishedUrl}>
+              <Button
+                size="sm"
+                tone="primary"
+                icon="external"
+                busy={busy === "open"}
+                disabled={busy !== null}
+                onClick={() => void handleOpenPage()}
+              >
                 {t("artifacts.open_page")}
               </Button>
             </div>
@@ -684,19 +916,47 @@ function ArtifactCard({
 
         <div className="flex flex-wrap items-center gap-1.5">
           {status === "active" && (
-            <Button
-              size="sm"
-              tone="secondary"
-              icon="copy"
-              data-action="copy-link"
-              data-artifact-id={artifact.artifact_id}
-              busy={busy === "copy"}
-              disabled={busy !== null}
-              onClick={() => void handleCopyLink()}
-            >
-              {t("artifacts.copy_link")}
-            </Button>
+            <>
+              <Button
+                size="sm"
+                tone="primary"
+                icon="external"
+                data-action="open-page"
+                data-artifact-id={artifact.artifact_id}
+                busy={busy === "open"}
+                disabled={busy !== null}
+                onClick={() => void handleOpenPage()}
+              >
+                {t("artifacts.open_page")}
+              </Button>
+              <Button
+                size="sm"
+                tone="secondary"
+                icon="copy"
+                data-action="copy-link"
+                data-artifact-id={artifact.artifact_id}
+                busy={busy === "copy"}
+                disabled={busy !== null}
+                onClick={() => void handleCopyLink()}
+              >
+                {t("artifacts.copy_link")}
+              </Button>
+            </>
           )}
+
+          <Button
+            size="sm"
+            tone="secondary"
+            icon="layers"
+            data-action="open-state"
+            data-artifact-id={artifact.artifact_id}
+            disabled={busy !== null}
+            onClick={onOpenState}
+          >
+            {(artifact.state_key_count ?? 0) > 0
+              ? t("artifacts.data_action_count", { count: artifact.state_key_count ?? 0 })
+              : t("artifacts.data_action")}
+          </Button>
 
           <Button
             size="sm"
@@ -840,9 +1100,9 @@ function ArtifactCard({
 
         {versionsOpen && (
           <div className="rounded-control border border-line bg-inset px-3 py-2.5">
-            <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
               <h3 className="text-xs font-semibold text-ink">{t("artifacts.versions_heading")}</h3>
-              <span className="text-submeta text-ink-3">{t("artifacts.restore_hint")}</span>
+              {status === "active" && <span className="text-submeta text-ink-3">{t("artifacts.restore_hint")}</span>}
             </div>
             {versionsLoading ? (
               <Loading />
@@ -871,7 +1131,7 @@ function ArtifactCard({
                         <span className="rounded-full bg-green-tint px-2 py-0.5 text-submeta font-medium text-green">
                           {t("artifacts.current_version")}
                         </span>
-                      ) : (
+                      ) : status === "active" ? (
                         <Button
                           size="sm"
                           tone="secondary"
@@ -880,11 +1140,11 @@ function ArtifactCard({
                           data-version={String(v.version)}
                           busy={busy === `restore-${v.version}`}
                           disabled={busy !== null}
-                          onClick={() => void handleRestore(v.version)}
+                          onClick={() => setConfirmRestoreVersion(v)}
                         >
                           {t("artifacts.restore_action")}
                         </Button>
-                      )}
+                      ) : null}
                     </li>
                   );
                 })}
@@ -892,8 +1152,74 @@ function ArtifactCard({
             )}
           </div>
         )}
+
+        {confirmRestoreVersion && status === "active" && (
+          <Dialog
+            open
+            title={t("artifacts.restore_confirm_title", { version: confirmRestoreVersion.version })}
+            width={440}
+            onClose={() => !busy && setConfirmRestoreVersion(null)}
+            footer={
+              <>
+                <Button tone="quiet" disabled={busy !== null} onClick={() => setConfirmRestoreVersion(null)}>
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  tone="primary"
+                  icon="undo"
+                  data-action="confirm-restore-version"
+                  data-version={String(confirmRestoreVersion.version)}
+                  busy={busy === `restore-${confirmRestoreVersion.version}`}
+                  disabled={busy !== null}
+                  onClick={() => void handleRestore(confirmRestoreVersion.version)}
+                >
+                  {t("artifacts.restore_confirm_action", { version: confirmRestoreVersion.version })}
+                </Button>
+              </>
+            }
+          >
+            <div className="flex flex-col gap-2.5">
+              <p className="text-sm leading-relaxed text-ink-2">
+                {t("artifacts.restore_confirm_body", {
+                  version: confirmRestoreVersion.version,
+                  nextVersion: artifact.current_version + 1,
+                })}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 rounded-control border border-line bg-inset px-3 py-2 text-xs text-ink-2">
+                <span className="font-mono font-semibold text-ink">v{confirmRestoreVersion.version}</span>
+                <span>{versionKindLabel(confirmRestoreVersion.by_kind)}</span>
+                <span>·</span>
+                <span>{shortTime(confirmRestoreVersion.created_at)}</span>
+                <span>·</span>
+                <span>
+                  {t("artifacts.files_and_size", {
+                    count: confirmRestoreVersion.file_count,
+                    size: formatArtifactBytes(confirmRestoreVersion.total_bytes),
+                  })}
+                </span>
+              </div>
+              {actionError && (
+                <p role="alert" className="text-xs text-red">
+                  {actionError}
+                </p>
+              )}
+            </div>
+          </Dialog>
+        )}
       </article>
     </li>
+  );
+}
+
+function isSupportedArtifactFile(candidate: File): boolean {
+  const lower = candidate.name.toLowerCase();
+  return (
+    lower.endsWith(".html")
+    || lower.endsWith(".htm")
+    || lower.endsWith(".zip")
+    || candidate.type === "text/html"
+    || candidate.type === "application/zip"
+    || candidate.type === "application/x-zip-compressed"
   );
 }
 
@@ -902,11 +1228,13 @@ function UploadDraftDialog({
   targetArtifact,
   onClose,
   onPublished,
+  onDraftDiscarded,
 }: {
   config: ArtifactConfigResponse;
   targetArtifact?: ArtifactDTO;
   onClose: () => void;
-  onPublished: (artifact: ArtifactDTO) => void;
+  onPublished: (artifact: ArtifactDTO, draftId?: string) => void;
+  onDraftDiscarded?: (draftId: string) => void;
 }) {
   const isUpdate = Boolean(targetArtifact);
   const [title, setTitle] = useState(targetArtifact?.title ?? "");
@@ -914,46 +1242,191 @@ function UploadDraftDialog({
   const [network, setNetwork] = useState<ArtifactNetworkLevel>(targetArtifact?.network_level ?? config.default_network);
   const [allowDownloads, setAllowDownloads] = useState(targetArtifact?.allow_downloads ?? config.default_allow_downloads);
   const [expiryDays, setExpiryDays] = useState<ArtifactExpiryDays>(normalizeExpiryDays(config.default_expiry_days));
-  const [expiryOverride, setExpiryOverride] = useState<ArtifactExpiryDays | null>(null);
+  const [expiryOverride, setExpiryOverride] = useState<ArtifactExpiryChoice>(null);
   const [file, setFile] = useState<File | null>(null);
+  const [fileError, setFileError] = useState("");
+  const [isDragging, setIsDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [htmlText, setHtmlText] = useState("");
+  const [step, setStep] = useState<"form" | "preview" | "published">("form");
   const [draft, setDraft] = useState<ArtifactDraftDTO | null>(null);
   const [previewUrl, setPreviewUrl] = useState("");
   const [published, setPublished] = useState<ArtifactDTO | null>(null);
+  const [openingPublished, setOpeningPublished] = useState(false);
   const [busy, setBusy] = useState<"draft" | "publish" | null>(null);
   const [error, setError] = useState("");
+
+  // Guard near-miss drops while the upload form is visible so the browser never navigates away.
+  useEffect(() => {
+    if (step !== "form") return;
+    const stopNav = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", stopNav);
+    window.addEventListener("drop", stopNav);
+    return () => {
+      window.removeEventListener("dragover", stopNav);
+      window.removeEventListener("drop", stopNav);
+    };
+  }, [step]);
+
+  const selectFile = (candidate: File | null) => {
+    setFileError("");
+    setError("");
+    if (!candidate) {
+      setFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+    if (!isSupportedArtifactFile(candidate)) {
+      setFileError(t("artifacts.dropzone_invalid_type"));
+      return;
+    }
+    setFile(candidate);
+  };
+
+  const handleDropZoneDragEnter = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDropZoneDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDropZoneDragLeave = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDropZoneDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    const dropped = e.dataTransfer.files?.[0] ?? null;
+    if (dropped) selectFile(dropped);
+  };
+
+  const handleClose = () => {
+    if (busy !== null) return;
+    if (draft && step !== "published") {
+      const discardId = draft.draft_id;
+      const discardRev = draft.revision;
+      void declineArtifactDraft(discardId, discardRev).catch(() => {});
+      onDraftDiscarded?.(discardId);
+    }
+    onClose();
+  };
+
+  const handleOpenPublished = async () => {
+    if (!published || openingPublished) return;
+    setOpeningPublished(true);
+    try {
+      await openArtifactAsOwner(published.artifact_id);
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setOpeningPublished(false);
+    }
+  };
+
+  const createOrUpdateDraft = async (reuseDraftId?: string): Promise<{ draft: ArtifactDraftDTO; preview_url: string }> => {
+    const effectiveTitle = title.trim() || targetArtifact?.title || file?.name.replace(/\.(html?|zip)$/i, "") || t("artifacts.untitled_page");
+    const trimmedSummary = summary.trim();
+    const effectiveExpiry = isUpdate ? expiryOverride : expiryDays;
+    if (file) {
+      const isZip = file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip" || file.type === "application/x-zip-compressed";
+      return createArtifactDraftUpload(file, isZip ? "application/zip" : "text/html", {
+        ...(reuseDraftId ? { draft_id: reuseDraftId } : {}),
+        title: effectiveTitle,
+        summary: isUpdate ? trimmedSummary : (trimmedSummary || undefined),
+        network_level: network,
+        allow_downloads: allowDownloads,
+        ...(effectiveExpiry !== null ? { expires_in_days: effectiveExpiry } : {}),
+        ...(targetArtifact ? { target_artifact_id: targetArtifact.artifact_id } : {}),
+      });
+    }
+    return createArtifactDraftJSON({
+      ...(reuseDraftId ? { draft_id: reuseDraftId } : {}),
+      title: effectiveTitle,
+      summary: isUpdate ? trimmedSummary : (trimmedSummary || undefined),
+      network_level: network,
+      allow_downloads: allowDownloads,
+      ...(effectiveExpiry !== null ? { suggested_expiry_days: effectiveExpiry } : {}),
+      ...(targetArtifact ? { target_artifact_id: targetArtifact.artifact_id } : {}),
+      html: htmlText,
+    });
+  };
+
+  const saveDraftReusingExisting = async (): Promise<{ draft: ArtifactDraftDTO; preview_url: string }> => {
+    const existingId = draft?.draft_id;
+    try {
+      return await createOrUpdateDraft(existingId);
+    } catch (e) {
+      if (existingId && (isArtifactErrorCode(e, "draft_changed") || isArtifactErrorCode(e, "not_found"))) {
+        setDraft(null);
+        return createOrUpdateDraft(undefined);
+      }
+      throw e;
+    }
+  };
 
   const handleCreateDraft = async () => {
     setBusy("draft");
     setError("");
     try {
-      const effectiveTitle = title.trim() || targetArtifact?.title || file?.name.replace(/\.(html?|zip)$/i, "") || t("artifacts.untitled_page");
-      const trimmedSummary = summary.trim();
-      const effectiveExpiry = isUpdate ? expiryOverride : expiryDays;
-      let res: { draft: ArtifactDraftDTO; preview_url: string };
-      if (file) {
-        const isZip = file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip" || file.type === "application/x-zip-compressed";
-        res = await createArtifactDraftUpload(file, isZip ? "application/zip" : "text/html", {
-          title: effectiveTitle,
-          summary: isUpdate ? trimmedSummary : (trimmedSummary || undefined),
-          network_level: network,
-          allow_downloads: allowDownloads,
-          ...(effectiveExpiry !== null ? { expires_in_days: effectiveExpiry } : {}),
-          ...(targetArtifact ? { target_artifact_id: targetArtifact.artifact_id } : {}),
-        });
-      } else {
-        res = await createArtifactDraftJSON({
-          title: effectiveTitle,
-          summary: isUpdate ? trimmedSummary : (trimmedSummary || undefined),
-          network_level: network,
-          allow_downloads: allowDownloads,
-          ...(effectiveExpiry !== null ? { suggested_expiry_days: effectiveExpiry } : {}),
-          ...(targetArtifact ? { target_artifact_id: targetArtifact.artifact_id } : {}),
-          html: htmlText,
-        });
-      }
+      const res = await saveDraftReusingExisting();
       setDraft(res.draft);
       setPreviewUrl(res.preview_url);
+      setStep("preview");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const publishGivenDraft = async (targetDraft: ArtifactDraftDTO) => {
+    const effectiveExpiry = isUpdate ? expiryOverride : expiryDays;
+    const res = await publishArtifactDraft(targetDraft.draft_id, {
+      expected_revision: targetDraft.revision,
+      content_sha256: targetDraft.content_sha256,
+      confirmed: true,
+      ...(effectiveExpiry !== null ? { expires_in_days: effectiveExpiry } : {}),
+      auto_update: false,
+    });
+    setPublished(res.artifact);
+    setStep("published");
+    onPublished(res.artifact, targetDraft.draft_id);
+    toast(
+      isUpdate
+        ? t("artifacts.version_published_toast", { version: res.artifact.current_version })
+        : t("artifacts.published_toast"),
+      "ok",
+    );
+  };
+
+  const handleDirectPublish = async () => {
+    setBusy("publish");
+    setError("");
+    try {
+      const res = await saveDraftReusingExisting();
+      setDraft(res.draft);
+      setPreviewUrl(res.preview_url);
+      if (res.draft.warnings.length > 0) {
+        setStep("preview");
+        return;
+      }
+      await publishGivenDraft(res.draft);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -966,22 +1439,7 @@ function UploadDraftDialog({
     setBusy("publish");
     setError("");
     try {
-      const effectiveExpiry = isUpdate ? expiryOverride : expiryDays;
-      const res = await publishArtifactDraft(draft.draft_id, {
-        expected_revision: draft.revision,
-        content_sha256: draft.content_sha256,
-        confirmed: true,
-        ...(effectiveExpiry !== null ? { expires_in_days: effectiveExpiry } : {}),
-        auto_update: false,
-      });
-      setPublished(res.artifact);
-      onPublished(res.artifact);
-      toast(
-        isUpdate
-          ? t("artifacts.version_published_toast", { version: res.artifact.current_version })
-          : t("artifacts.published_toast"),
-        "ok",
-      );
+      await publishGivenDraft(draft);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -990,21 +1448,82 @@ function UploadDraftDialog({
   };
 
   const canCreate = Boolean(file || htmlText.trim());
+  const selectedExpiry: ArtifactExpiryChoice = isUpdate ? expiryOverride : expiryDays;
+  const currentExpiresAt = targetArtifact?.expires_at ?? draft?.current_expires_at;
+  const currentExpiryLongTerm = targetArtifact ? !targetArtifact.expires_at : draft?.current_expiry_long_term;
+
+  const lifetimePicker = (
+    <div className="flex flex-col gap-2 rounded-control border border-line bg-inset px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium text-ink">{t("artifacts.lifetime_label")}</span>
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("artifacts.lifetime_label")}>
+          {isUpdate && (
+            <button
+              type="button"
+              data-upload-expiry="keep"
+              aria-pressed={expiryOverride === null}
+              disabled={busy !== null}
+              onClick={() => setExpiryOverride(null)}
+              className={cx(
+                "rounded-control px-2 py-1 text-xs font-medium transition-colors",
+                expiryOverride === null ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
+              )}
+            >
+              {t("artifacts.keep_current_lifetime")}
+            </button>
+          )}
+          {EXPIRY_CHOICES.map((days) => {
+            const selected = selectedExpiry === days;
+            return (
+              <button
+                key={days}
+                type="button"
+                data-upload-expiry={String(days)}
+                aria-pressed={selected}
+                disabled={busy !== null}
+                onClick={() => (isUpdate ? setExpiryOverride(days) : setExpiryDays(days))}
+                className={cx(
+                  "rounded-control px-2 py-1 text-xs font-medium transition-colors",
+                  selected ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
+                )}
+              >
+                {expiryChoiceLabel(days)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <ExpirySelectionNote
+        isUpdate={isUpdate}
+        selected={selectedExpiry}
+        currentExpiresAt={currentExpiresAt}
+        currentExpiryLongTerm={currentExpiryLongTerm}
+      />
+    </div>
+  );
 
   return (
     <Dialog
       open
       title={isUpdate ? t("artifacts.upload_new_version_title") : t("artifacts.upload_dialog_title")}
       width={720}
-      onClose={onClose}
+      onClose={handleClose}
       footer={
-        published ? (
+        step === "published" && published ? (
           <Button tone="primary" onClick={onClose}>
             {t("artifacts.done")}
           </Button>
-        ) : draft ? (
+        ) : step === "preview" && draft ? (
           <>
-            <Button tone="quiet" disabled={busy !== null} onClick={() => { setDraft(null); setPreviewUrl(""); }}>
+            <Button
+              tone="quiet"
+              data-action="upload-back"
+              disabled={busy !== null}
+              onClick={() => {
+                setError("");
+                setStep("form");
+              }}
+            >
               {t("artifacts.back")}
             </Button>
             <Button
@@ -1019,24 +1538,40 @@ function UploadDraftDialog({
             </Button>
           </>
         ) : (
-          <>
-            <Button tone="quiet" disabled={busy !== null} onClick={onClose}>
+          <div className="flex w-full flex-wrap items-center justify-end gap-2">
+            {!canCreate && (
+              <span data-upload-missing-hint="" className="mr-auto text-xs text-ink-3">
+                {t("artifacts.upload_missing_content_hint")}
+              </span>
+            )}
+            <Button tone="quiet" disabled={busy !== null} onClick={handleClose}>
               {t("common.cancel")}
             </Button>
             <Button
-              tone="primary"
+              tone="secondary"
+              icon="eye"
               data-action="create-draft"
               busy={busy === "draft"}
               disabled={!canCreate || busy !== null}
               onClick={() => void handleCreateDraft()}
             >
-              {t("artifacts.create_preview_action")}
+              {t("artifacts.preview_action")}
             </Button>
-          </>
+            <Button
+              tone="primary"
+              icon="web"
+              data-action="upload-and-publish"
+              busy={busy === "publish"}
+              disabled={!canCreate || busy !== null}
+              onClick={() => void handleDirectPublish()}
+            >
+              {t("artifacts.publish_action")}
+            </Button>
+          </div>
         )
       }
     >
-      {published ? (
+      {step === "published" && published ? (
         <div className="flex flex-col gap-3">
           <p className="text-sm font-medium text-green">
             {isUpdate
@@ -1052,14 +1587,20 @@ function UploadDraftDialog({
                 <Button tone="secondary" icon="copy" onClick={() => void copyText(published.url!, { done: t("artifacts.link_copied") })}>
                   {t("artifacts.copy_link")}
                 </Button>
-                <Button tone="primary" icon="external" href={published.url}>
+                <Button
+                  tone="primary"
+                  icon="external"
+                  busy={openingPublished}
+                  disabled={openingPublished}
+                  onClick={() => void handleOpenPublished()}
+                >
                   {t("artifacts.open_page")}
                 </Button>
               </div>
             </>
           )}
         </div>
-      ) : draft ? (
+      ) : step === "preview" && draft ? (
         <div className="flex flex-col gap-3">
           {isUpdate && (
             <p className="rounded-control border border-line bg-inset px-3 py-2 text-xs text-ink-2">
@@ -1073,47 +1614,13 @@ function UploadDraftDialog({
             <span>{t("artifacts.files_and_size", { count: draft.file_count, size: formatArtifactBytes(draft.total_bytes) })}</span>
           </div>
           {draft.warnings.length > 0 && <DraftWarningsBox warnings={draft.warnings} />}
+          {lifetimePicker}
           <ArtifactPreviewFrame
             previewUrl={previewUrl}
             title={draft.title}
             allowDownloads={draft.allow_downloads}
-            heightClass="h-72"
+            heightClass="h-64"
           />
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-inset px-3 py-2">
-            <span className="text-xs font-medium text-ink">{t("artifacts.lifetime_label")}</span>
-            <div className="flex flex-wrap items-center gap-1">
-              {isUpdate && (
-                <button
-                  type="button"
-                  aria-pressed={expiryOverride === null}
-                  onClick={() => setExpiryOverride(null)}
-                  className={cx(
-                    "rounded-control px-2 py-1 text-xs font-medium",
-                    expiryOverride === null ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover",
-                  )}
-                >
-                  {t("artifacts.keep_current_lifetime")}
-                </button>
-              )}
-              {EXPIRY_CHOICES.map((days) => {
-                const selected = isUpdate ? expiryOverride === days : expiryDays === days;
-                return (
-                  <button
-                    key={days}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => (isUpdate ? setExpiryOverride(days) : setExpiryDays(days))}
-                    className={cx(
-                      "rounded-control px-2 py-1 text-xs font-medium",
-                      selected ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover",
-                    )}
-                  >
-                    {expiryChoiceLabel(days)}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
           {error && <p role="alert" className="text-xs text-red">{error}</p>}
         </div>
       ) : (
@@ -1123,47 +1630,122 @@ function UploadDraftDialog({
               {t("artifacts.upload_new_version_hint")}
             </p>
           )}
-          <label className="flex flex-col gap-1 text-xs">
-            <span className="font-medium text-ink">{t("artifacts.field_title")}</span>
-            <input
-              type="text"
-              data-upload-title=""
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder={t("artifacts.field_title_placeholder")}
-              className="h-9 rounded-control border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-accent-ink"
-            />
-          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-ink">{t("artifacts.field_title")}</span>
+              <input
+                type="text"
+                data-upload-title=""
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder={t("artifacts.field_title_placeholder")}
+                className="h-9 rounded-control border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-accent-ink"
+              />
+            </label>
 
-          <label className="flex flex-col gap-1 text-xs">
-            <span className="font-medium text-ink">{t("artifacts.field_summary")}</span>
-            <input
-              type="text"
-              value={summary}
-              onChange={(e) => setSummary(e.target.value)}
-              placeholder={t("artifacts.field_summary_placeholder")}
-              className="h-9 rounded-control border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-accent-ink"
-            />
-          </label>
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-ink">{t("artifacts.field_summary")}</span>
+              <input
+                type="text"
+                value={summary}
+                onChange={(e) => setSummary(e.target.value)}
+                placeholder={t("artifacts.field_summary_placeholder")}
+                className="h-9 rounded-control border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-accent-ink"
+              />
+            </label>
+          </div>
 
-          <label className="flex flex-col gap-1 text-xs">
+          <div className="flex flex-col gap-1 text-xs">
             <span className="font-medium text-ink">{t("artifacts.field_file")}</span>
             <input
+              ref={fileInputRef}
               type="file"
               data-upload-file=""
               accept=".html,.htm,.zip,text/html,application/zip"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-              className="rounded-control border border-line bg-inset px-2.5 py-2 text-xs text-ink"
+              onChange={(e) => selectFile(e.target.files?.[0] ?? null)}
+              className="sr-only"
             />
-            <span className="text-submeta text-ink-3">{t("artifacts.field_file_hint")}</span>
-          </label>
+            {file ? (
+              <div
+                data-upload-dropzone=""
+                data-upload-selected-file=""
+                onDragEnter={handleDropZoneDragEnter}
+                onDragOver={handleDropZoneDragOver}
+                onDragLeave={handleDropZoneDragLeave}
+                onDrop={handleDropZoneDrop}
+                className={cx(
+                  "flex items-center justify-between gap-3 rounded-control border px-3 py-2.5 transition-colors",
+                  isDragging ? "border-accent bg-accent-tint/50" : "border-line bg-inset",
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-surface text-ink-2 shadow-hairline">
+                    <Icon name="read" size={15} />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-ink" title={file.name}>{file.name}</p>
+                    <p className="text-submeta text-ink-3">{formatArtifactBytes(file.size)}</p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    size="sm"
+                    tone="quiet"
+                    disabled={busy !== null}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    {t("artifacts.dropzone_replace")}
+                  </Button>
+                  <IconButton
+                    icon="x"
+                    label={t("artifacts.dropzone_remove")}
+                    disabled={busy !== null}
+                    onClick={() => selectFile(null)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div
+                role="button"
+                tabIndex={0}
+                data-upload-dropzone=""
+                aria-label={t("artifacts.dropzone_prompt")}
+                onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragEnter={handleDropZoneDragEnter}
+                onDragOver={handleDropZoneDragOver}
+                onDragLeave={handleDropZoneDragLeave}
+                onDrop={handleDropZoneDrop}
+                className={cx(
+                  "flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-card border border-dashed px-4 py-5 text-center transition-colors outline-none focus-visible:border-accent-ink",
+                  isDragging
+                    ? "border-accent bg-accent-tint/50"
+                    : "border-line bg-inset/60 hover:border-ink-3 hover:bg-inset",
+                )}
+              >
+                <span className="flex size-9 items-center justify-center rounded-full bg-surface text-ink-2 shadow-hairline">
+                  <Icon name="upload" size={16} />
+                </span>
+                <span className="text-xs font-medium text-ink">
+                  {isDragging ? t("artifacts.dropzone_drop_now") : t("artifacts.dropzone_prompt")}
+                </span>
+                <span className="max-w-sm text-submeta text-ink-3">{t("artifacts.field_file_hint")}</span>
+              </div>
+            )}
+            {fileError && <p role="alert" className="text-xs text-red">{fileError}</p>}
+          </div>
 
           {!file && (
             <label className="flex flex-col gap-1 text-xs">
               <span className="font-medium text-ink">{t("artifacts.field_html")}</span>
               <textarea
                 data-upload-html=""
-                rows={5}
+                rows={4}
                 value={htmlText}
                 onChange={(e) => setHtmlText(e.target.value)}
                 placeholder={t("artifacts.field_html_placeholder")}
@@ -1174,7 +1756,7 @@ function UploadDraftDialog({
 
           <div className="flex flex-col gap-1.5 text-xs">
             <span className="font-medium text-ink">{t("artifacts.network_label")}</span>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
               {NETWORK_CHOICES.map((lvl) => (
                 <button
                   key={lvl}
@@ -1194,6 +1776,8 @@ function UploadDraftDialog({
               ))}
             </div>
           </div>
+
+          {lifetimePicker}
 
           <label className="flex cursor-pointer items-center gap-2 text-xs text-ink">
             <input
@@ -1227,11 +1811,27 @@ function ReviewDraftDialog({
 }) {
   const [draft, setDraft] = useState(initialDraft);
   const [previewUrl, setPreviewUrl] = useState(initialPreviewUrl);
-  const [expiryDays, setExpiryDays] = useState<ArtifactExpiryDays>(() => normalizeExpiryDays(initialDraft.suggested_expiry_days));
+  const [expiryChoice, setExpiryChoice] = useState<ArtifactExpiryChoice>(() =>
+    normalizeDraftExpiryChoice(initialDraft.suggested_expiry_days, Boolean(initialDraft.target_artifact_id)),
+  );
   const [autoUpdate, setAutoUpdate] = useState(false);
   const [published, setPublished] = useState<ArtifactDTO | null>(null);
+  const [openingPublished, setOpeningPublished] = useState(false);
   const [busy, setBusy] = useState<"publish" | "decline" | null>(null);
   const [error, setError] = useState("");
+  const isUpdate = Boolean(draft.target_artifact_id);
+
+  const handleOpenPublished = async () => {
+    if (!published || openingPublished) return;
+    setOpeningPublished(true);
+    try {
+      await openArtifactAsOwner(published.artifact_id);
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setOpeningPublished(false);
+    }
+  };
 
   const handlePublish = async () => {
     setBusy("publish");
@@ -1241,7 +1841,7 @@ function ReviewDraftDialog({
         expected_revision: draft.revision,
         content_sha256: draft.content_sha256,
         confirmed: true,
-        expires_in_days: expiryDays,
+        ...(expiryChoice !== null ? { expires_in_days: expiryChoice } : {}),
         auto_update: draft.allow_auto_update_opt_in ? autoUpdate : false,
       });
       setPublished(res.artifact);
@@ -1311,7 +1911,13 @@ function ReviewDraftDialog({
                 <Button tone="secondary" icon="copy" onClick={() => void copyText(published.url!, { done: t("artifacts.link_copied") })}>
                   {t("artifacts.copy_link")}
                 </Button>
-                <Button tone="primary" icon="external" href={published.url}>
+                <Button
+                  tone="primary"
+                  icon="external"
+                  busy={openingPublished}
+                  disabled={openingPublished}
+                  onClick={() => void handleOpenPublished()}
+                >
                   {t("artifacts.open_page")}
                 </Button>
               </div>
@@ -1327,25 +1933,34 @@ function ReviewDraftDialog({
             <span>{draft.allow_downloads ? t("artifacts.downloads_on") : t("artifacts.downloads_off")}</span>
           </div>
           {draft.warnings.length > 0 && <DraftWarningsBox warnings={draft.warnings} />}
-          <ArtifactPreviewFrame
-            previewUrl={previewUrl}
-            title={draft.title}
-            allowDownloads={draft.allow_downloads}
-            heightClass="h-60"
-          />
           <div className="flex flex-col gap-2 rounded-control border border-line bg-inset px-3 py-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-ink">{t("artifacts.lifetime_label")}</span>
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("artifacts.lifetime_label")}>
+                {isUpdate && (
+                  <button
+                    type="button"
+                    data-review-expiry="keep"
+                    aria-pressed={expiryChoice === null}
+                    onClick={() => setExpiryChoice(null)}
+                    className={cx(
+                      "rounded-control px-2 py-1 text-xs font-medium",
+                      expiryChoice === null ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover",
+                    )}
+                  >
+                    {t("artifacts.keep_current_lifetime")}
+                  </button>
+                )}
                 {EXPIRY_CHOICES.map((days) => (
                   <button
                     key={days}
                     type="button"
-                    aria-pressed={expiryDays === days}
-                    onClick={() => setExpiryDays(days)}
+                    data-review-expiry={String(days)}
+                    aria-pressed={expiryChoice === days}
+                    onClick={() => setExpiryChoice(days)}
                     className={cx(
                       "rounded-control px-2 py-1 text-xs font-medium",
-                      expiryDays === days ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover",
+                      expiryChoice === days ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover",
                     )}
                   >
                     {expiryChoiceLabel(days)}
@@ -1353,6 +1968,12 @@ function ReviewDraftDialog({
                 ))}
               </div>
             </div>
+            <ExpirySelectionNote
+              isUpdate={isUpdate}
+              selected={expiryChoice}
+              currentExpiresAt={draft.current_expires_at}
+              currentExpiryLongTerm={draft.current_expiry_long_term}
+            />
             {draft.allow_auto_update_opt_in && (
               <label className="flex cursor-pointer items-start gap-2 pt-1 text-xs text-ink">
                 <input
@@ -1376,6 +1997,12 @@ function ReviewDraftDialog({
               </label>
             )}
           </div>
+          <ArtifactPreviewFrame
+            previewUrl={previewUrl}
+            title={draft.title}
+            allowDownloads={draft.allow_downloads}
+            heightClass="h-60"
+          />
           {error && <p role="alert" className="text-xs text-red">{error}</p>}
         </div>
       )}

@@ -167,6 +167,10 @@ const SHARED_INDEX: SearchGroup[] = [
     ["auto_supervision_mode", "auto-supervision-mode"],
     ["supervision_triage", "supervision-triage"],
     ["supervision_digest", "supervision-digest"],
+    ["stale_todo_enabled", "stale-todo-enabled"],
+    ["stale_todo_supervisor", "stale-todo-after-minutes"],
+    ["stale_todo_brief", "stale-todo-brief-after-minutes"],
+    ["stale_todo_owner", "stale-todo-owner-after-minutes"],
     ["delivery_gate", "delivery-gate"],
     ["claude_interactive", "claude-interactive"],
   ] as const).map(([key, anchor]): SearchGroup => ({
@@ -280,6 +284,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.todos_v2_title")), anchor: "configuration-assistant-todos-v2-todos_v2" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.tasks_kernel_title")), hint: t("settings-labs.personal_todos_module_title"), anchor: "configuration-assistant-tasks-kernel-tasks_kernel" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
+  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.collaboration_roles_title")), anchor: "configuration-assistant-collaboration-roles-collaboration_roles" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), anchor: "configuration-assistant-agents-highlights-agents_highlights" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.worktree_build_cache_title")), hint: t("settings-labs.worktree_build_cache_hint"), anchor: "configuration-assistant-worktree-build-cache-worktree_build_cache" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_renderer")), hint: words(t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")), anchor: "configuration-terminal-renderer" },

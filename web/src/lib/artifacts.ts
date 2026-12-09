@@ -1,12 +1,18 @@
 // Typed client and domain helpers for Web Publishing (/api/v1/artifacts* and /api/v1/artifact-drafts*).
 // Imported only by lazy PublishedPages, ArtifactDraftCard, and on-demand HtmlPreview publish action.
-import { api, ApiError, enc } from "./api";
+import { api, apiBlob, ApiError, enc } from "./api";
 
 export type ArtifactNetworkLevel = "offline" | "standard" | "open";
 export type ArtifactExpiryDays = 0 | 1 | 7 | 30;
+export const ARTIFACT_EXPIRY_KEEP_CURRENT = -1 as const;
+export type ArtifactDraftSuggestedExpiry = ArtifactExpiryDays | typeof ARTIFACT_EXPIRY_KEEP_CURRENT;
+export type ArtifactExpiryChoice = ArtifactExpiryDays | null;
 export type ArtifactStatus = "active" | "revoked";
 export type ArtifactDraftStatus = "pending" | "published" | "declined" | "withdrawn" | "expired";
 export type ArtifactSourceKind = "owner_upload" | "assistant_tool" | "agent_session";
+export type ArtifactStateScope = "mine" | "public-read";
+export type ArtifactStateExportScope = "all" | ArtifactStateScope;
+export type ArtifactStateWriter = "owner_page" | "owner_app" | "assistant";
 
 export interface ArtifactWarning {
   kind: "secret_suspected" | "absolute_asset_path" | string;
@@ -32,6 +38,13 @@ export interface ArtifactLimits {
   max_versions_per_site: number;
   max_pending_drafts_per_owner: number;
   max_total_hub_bytes: number;
+  max_state_value_bytes?: number;
+  max_state_bytes_per_page?: number;
+  max_state_keys_per_page?: number;
+  max_state_bytes_per_owner?: number;
+  max_state_total_hub_bytes?: number;
+  max_preview_state_bytes?: number;
+  max_preview_state_keys?: number;
 }
 
 export interface ArtifactConfigResponse {
@@ -83,6 +96,48 @@ export interface ArtifactDTO {
   files?: ArtifactFileEntry[];
   created_at: string;
   updated_at: string;
+  state_bytes?: number;
+  state_key_count?: number;
+  owner_state_locked?: boolean;
+}
+
+export interface ArtifactOwnerSessionResponse {
+  public_url: string;
+  claim_url: string;
+  claim_expires_at: string;
+}
+
+export interface ArtifactStateItemDTO {
+  key: string;
+  scope: ArtifactStateScope;
+  value?: unknown;
+  rev: number;
+  bytes: number;
+  updated_at: string;
+  updated_by?: ArtifactStateWriter | string;
+}
+
+export interface ArtifactStateUsageDTO {
+  mine_bytes: number;
+  mine_keys: number;
+  public_read_bytes: number;
+  public_read_keys: number;
+}
+
+export interface ArtifactStateLimitsDTO {
+  max_value_bytes: number;
+  max_page_bytes: number;
+  max_page_keys: number;
+  max_owner_bytes: number;
+}
+
+export interface ArtifactStateListResponse {
+  items: ArtifactStateItemDTO[];
+  next_cursor: string | null;
+  usage: ArtifactStateUsageDTO;
+  owner_bytes: number;
+  limits: ArtifactStateLimitsDTO;
+  locked: boolean;
 }
 
 export interface ArtifactDraftDTO {
@@ -107,7 +162,9 @@ export interface ArtifactDraftDTO {
   total_bytes: number;
   file_count: number;
   warnings: ArtifactWarning[];
-  suggested_expiry_days: ArtifactExpiryDays;
+  suggested_expiry_days: ArtifactDraftSuggestedExpiry;
+  current_expires_at?: string;
+  current_expiry_long_term?: boolean;
   fallback_reason?: string;
   revision: number;
   published_artifact_id?: string;
@@ -117,6 +174,48 @@ export interface ArtifactDraftDTO {
   expires_at: string;
   created_at: string;
   updated_at: string;
+  state_bytes?: number;
+  state_key_count?: number;
+  owner_state_locked?: boolean;
+}
+
+export interface ArtifactOwnerSessionResponse {
+  public_url: string;
+  claim_url: string;
+  claim_expires_at: string;
+}
+
+export interface ArtifactStateItemDTO {
+  key: string;
+  scope: ArtifactStateScope;
+  value?: unknown;
+  rev: number;
+  bytes: number;
+  updated_at: string;
+  updated_by?: ArtifactStateWriter | string;
+}
+
+export interface ArtifactStateUsageDTO {
+  mine_bytes: number;
+  mine_keys: number;
+  public_read_bytes: number;
+  public_read_keys: number;
+}
+
+export interface ArtifactStateLimitsDTO {
+  max_value_bytes: number;
+  max_page_bytes: number;
+  max_page_keys: number;
+  max_owner_bytes: number;
+}
+
+export interface ArtifactStateListResponse {
+  items: ArtifactStateItemDTO[];
+  next_cursor: string | null;
+  usage: ArtifactStateUsageDTO;
+  owner_bytes: number;
+  limits: ArtifactStateLimitsDTO;
+  locked: boolean;
 }
 
 export interface ArtifactVersionDTO {
@@ -143,7 +242,9 @@ export interface ArtifactConfirmCardPayload {
   target_artifact_id?: string;
   network_level: ArtifactNetworkLevel;
   allow_downloads: boolean;
-  suggested_expiry_days: ArtifactExpiryDays;
+  suggested_expiry_days: ArtifactDraftSuggestedExpiry;
+  current_expires_at?: string;
+  current_expiry_long_term?: boolean;
   allow_auto_update_opt_in: boolean;
   file_count: number;
   total_bytes: number;
@@ -165,6 +266,26 @@ export function normalizeExpiryDays(days: unknown): ArtifactExpiryDays {
   return days === 0 || days === 1 || days === 7 || days === 30 ? days : 7;
 }
 
+export function normalizeDraftExpiryChoice(
+  suggestedDays: unknown,
+  isUpdate: boolean,
+): ArtifactExpiryChoice {
+  if (isUpdate && (suggestedDays === ARTIFACT_EXPIRY_KEEP_CURRENT || suggestedDays === undefined || suggestedDays === null)) {
+    return null;
+  }
+  return normalizeExpiryDays(suggestedDays);
+}
+
+export function normalizeDraftSuggestedExpiry(
+  suggestedDays: unknown,
+  isUpdate: boolean,
+): ArtifactDraftSuggestedExpiry {
+  if (isUpdate && suggestedDays === ARTIFACT_EXPIRY_KEEP_CURRENT) {
+    return ARTIFACT_EXPIRY_KEEP_CURRENT;
+  }
+  return normalizeExpiryDays(suggestedDays);
+}
+
 export function normalizeNetworkLevel(level: unknown): ArtifactNetworkLevel {
   return level === "offline" || level === "open" ? level : "standard";
 }
@@ -183,6 +304,7 @@ export function parseArtifactConfirmPayload(raw: unknown): ArtifactConfirmCardPa
   const warnings = Array.isArray(o.warnings)
     ? o.warnings.filter((w): w is ArtifactWarning => Boolean(w && typeof w === "object" && typeof (w as ArtifactWarning).kind === "string"))
     : undefined;
+  const targetArtifactId = typeof o.target_artifact_id === "string" && o.target_artifact_id ? o.target_artifact_id : undefined;
   return {
     draft_id: o.draft_id,
     revision: o.revision,
@@ -190,10 +312,12 @@ export function parseArtifactConfirmPayload(raw: unknown): ArtifactConfirmCardPa
     preview_url: typeof o.preview_url === "string" ? o.preview_url : "",
     title: o.title,
     summary: typeof o.summary === "string" ? o.summary : undefined,
-    target_artifact_id: typeof o.target_artifact_id === "string" ? o.target_artifact_id : undefined,
+    target_artifact_id: targetArtifactId,
     network_level: normalizeNetworkLevel(o.network_level),
     allow_downloads: o.allow_downloads === true,
-    suggested_expiry_days: normalizeExpiryDays(o.suggested_expiry_days),
+    suggested_expiry_days: normalizeDraftSuggestedExpiry(o.suggested_expiry_days, Boolean(targetArtifactId)),
+    current_expires_at: typeof o.current_expires_at === "string" && o.current_expires_at ? o.current_expires_at : undefined,
+    current_expiry_long_term: o.current_expiry_long_term === true ? true : undefined,
     allow_auto_update_opt_in: o.allow_auto_update_opt_in === true,
     file_count: typeof o.file_count === "number" && Number.isFinite(o.file_count) ? o.file_count : 1,
     total_bytes: typeof o.total_bytes === "number" && Number.isFinite(o.total_bytes) ? o.total_bytes : 0,
@@ -228,20 +352,58 @@ export function isSafePreviewUrl(rawUrl: string, appOrigin = typeof window !== "
 }
 
 /**
+ * Verifies that an owner-session claim URL is an http(s) URL on a separate publishing origin
+ * targeting `/s/<token>/__persona/claim`.
+ */
+export function isSafeArtifactClaimUrl(
+  rawUrl: string,
+  appOrigin = typeof window !== "undefined" ? window.location.origin : "",
+): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+  if (appOrigin && parsed.origin.toLowerCase() === appOrigin.toLowerCase()) return false;
+  return /^\/s\/[^/]+\/__persona\/claim$/.test(parsed.pathname) && Boolean(parsed.searchParams.get("c"));
+}
+
+/**
+ * Verifies that a sign-in `return_to` path is a clean relative path under `/s/<token>/...`
+ * (never protocol-relative, never escaping the path).
+ */
+export function isSafeArtifactReturnTo(rawReturnTo: string | null | undefined): boolean {
+  if (!rawReturnTo) return false;
+  const trimmed = rawReturnTo.trim();
+  if (!trimmed.startsWith("/s/") || trimmed.startsWith("//") || trimmed.includes("\\")) return false;
+  const [pathOnly] = trimmed.split(/[?#]/, 1);
+  const parts = pathOnly!.split("/");
+  if (parts.length < 4 || !parts[2]) return false;
+  if (parts.some((seg) => seg === "..")) return false;
+  return true;
+}
+
+/**
  * Sandbox tokens for preview iframes on the publishing origin.
- * Intentionally omits `allow-same-origin` and `allow-top-navigation`.
+ * Includes `allow-same-origin` so preview pages can use browser storage and temporary preview `__state`
+ * on the separate publishing origin (guaranteed by `isSafePreviewUrl`), while still omitting `allow-top-navigation`.
  */
 export function previewSandbox(allowDownloads: boolean): string {
   return allowDownloads
-    ? "allow-scripts allow-forms allow-modals allow-downloads"
-    : "allow-scripts allow-forms allow-modals";
+    ? "allow-scripts allow-same-origin allow-forms allow-modals allow-downloads"
+    : "allow-scripts allow-same-origin allow-forms allow-modals";
 }
 
 export function formatArtifactBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function isArtifactErrorCode(err: unknown, code: string): boolean {
@@ -281,12 +443,135 @@ export function updateArtifact(
     network_level?: ArtifactNetworkLevel;
     allow_downloads?: boolean;
     expiry_reminder_muted?: boolean;
+    owner_state_locked?: boolean;
   },
 ): Promise<{ artifact: ArtifactDTO }> {
   return api<{ artifact: ArtifactDTO }>(`/artifacts/${enc(id)}`, {
     method: "PATCH",
     json: patch,
   });
+}
+
+export function mintArtifactOwnerSession(
+  body: { artifact_id: string } | { return_to: string },
+): Promise<ArtifactOwnerSessionResponse> {
+  return api<ArtifactOwnerSessionResponse>("/artifacts/owner-session", {
+    method: "POST",
+    json: body,
+  });
+}
+
+/**
+ * Mints a one-time owner claim link for a published page and opens it in a new tab
+ * without leaking opener or referrer. Sharing/copying still uses `public_url` only.
+ */
+export async function openArtifactAsOwner(artifactId: string): Promise<ArtifactOwnerSessionResponse> {
+  const session = await mintArtifactOwnerSession({ artifact_id: artifactId });
+  if (!isSafeArtifactClaimUrl(session.claim_url)) {
+    throw new Error("Unsafe page sign-in URL");
+  }
+  window.open(session.claim_url, "_blank", "noopener,noreferrer");
+  return session;
+}
+
+export function revokeAllArtifactOwnerSessions(): Promise<{ revoked: number }> {
+  return api<{ revoked: number }>("/artifacts/owner-sessions/revoke-all", {
+    method: "POST",
+  });
+}
+
+export function listArtifactState(
+  id: string,
+  opts: {
+    scope?: ArtifactStateScope;
+    prefix?: string;
+    limit?: number;
+    cursor?: string;
+    include_values?: boolean;
+  } = {},
+): Promise<ArtifactStateListResponse> {
+  const query: Record<string, string> = {};
+  if (opts.scope) query.scope = opts.scope;
+  if (opts.prefix) query.prefix = opts.prefix;
+  if (opts.limit !== undefined) query.limit = String(opts.limit);
+  if (opts.cursor) query.cursor = opts.cursor;
+  if (opts.include_values) query.include_values = "1";
+  return api<ArtifactStateListResponse>(`/artifacts/${enc(id)}/state`, {
+    query,
+    dedupe: false,
+  });
+}
+
+export function getArtifactStateItem(
+  id: string,
+  scope: ArtifactStateScope,
+  key: string,
+): Promise<{ item: ArtifactStateItemDTO }> {
+  return api<{ item: ArtifactStateItemDTO }>(`/artifacts/${enc(id)}/state/item`, {
+    query: { scope, key },
+    dedupe: false,
+  });
+}
+
+export function deleteArtifactStateItem(
+  id: string,
+  scope: ArtifactStateScope,
+  key: string,
+  ifMatch?: number,
+): Promise<{ deleted: boolean }> {
+  return api<{ deleted: boolean }>(`/artifacts/${enc(id)}/state/item`, {
+    method: "DELETE",
+    query: { scope, key },
+    headers: ifMatch !== undefined ? { "If-Match": `"${ifMatch}"` } : undefined,
+  });
+}
+
+export function clearArtifactState(
+  id: string,
+  scope: ArtifactStateExportScope = "all",
+): Promise<{ deleted: number }> {
+  return api<{ deleted: number }>(`/artifacts/${enc(id)}/state`, {
+    method: "DELETE",
+    query: { scope },
+  });
+}
+
+function parseDownloadFilename(contentDisposition: string | null, fallback: string): string {
+  if (!contentDisposition) return fallback;
+  const match = /filename="([^"]+)"/i.exec(contentDisposition) ?? /filename=([^\s;]+)/i.exec(contentDisposition);
+  const raw = match?.[1]?.trim();
+  if (!raw || raw.includes("/") || raw.includes("\\")) return fallback;
+  return raw;
+}
+
+export async function exportArtifactState(
+  id: string,
+  scope: ArtifactStateExportScope = "all",
+): Promise<{ blob: Blob; filename: string }> {
+  let filename = `page-data-${id}.json`;
+  const blob = await apiBlob(`/artifacts/${enc(id)}/state/export`, {
+    query: { scope },
+    onResponse: (headers) => {
+      filename = parseDownloadFilename(headers.get("Content-Disposition"), filename);
+    },
+  });
+  return { blob, filename };
+}
+
+export async function downloadArtifactStateExport(
+  id: string,
+  scope: ArtifactStateExportScope = "all",
+): Promise<string> {
+  const { blob, filename } = await exportArtifactState(id, scope);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  return filename;
 }
 
 export function revokeArtifact(id: string, expectedRevision: number): Promise<{ artifact: ArtifactDTO }> {
@@ -339,12 +624,13 @@ export function getArtifactDraft(draftId: string): Promise<{ draft: ArtifactDraf
 }
 
 export function createArtifactDraftJSON(payload: {
+  draft_id?: string;
   title: string;
   summary?: string;
   network_level?: ArtifactNetworkLevel;
   allow_downloads?: boolean;
   target_artifact_id?: string;
-  suggested_expiry_days?: ArtifactExpiryDays;
+  suggested_expiry_days?: ArtifactDraftSuggestedExpiry;
   html: string;
 }): Promise<{ draft: ArtifactDraftDTO; preview_url: string }> {
   return api<{ draft: ArtifactDraftDTO; preview_url: string }>("/artifact-drafts", {
@@ -357,15 +643,17 @@ export function createArtifactDraftUpload(
   file: Blob,
   contentType: "application/zip" | "text/html",
   params: {
+    draft_id?: string;
     title: string;
     summary?: string;
     network_level?: ArtifactNetworkLevel;
     allow_downloads?: boolean;
-    expires_in_days?: ArtifactExpiryDays;
+    expires_in_days?: ArtifactDraftSuggestedExpiry;
     target_artifact_id?: string;
   },
 ): Promise<{ draft: ArtifactDraftDTO; preview_url: string }> {
   const query: Record<string, string> = { title: params.title };
+  if (params.draft_id) query.draft_id = params.draft_id;
   if (params.summary !== undefined) query.summary = params.summary;
   if (params.network_level) query.network = params.network_level;
   if (params.allow_downloads !== undefined) query.allow_downloads = String(params.allow_downloads);

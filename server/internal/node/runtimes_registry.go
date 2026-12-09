@@ -218,10 +218,11 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 		names[l.Name] = i
 	}
 	out := slices.Clone(shell)
-	agyAssistant := false
+	var agyRuntime *proto.Launcher
 	for _, l := range runtime {
 		if l.Source == agyAgent && l.Name == agyAgent && l.Agent == agyAgent && l.Assistant && b.discoveredAgyAssistant() != nil {
-			agyAssistant = true
+			cp := l
+			agyRuntime = &cp
 		}
 		if i, exists := names[l.Name]; exists {
 			if shell[i].RuntimeFallback || pathWrapperOf(shell[i], l) {
@@ -236,10 +237,18 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 		}
 		out = append(out, l)
 	}
-	if agyAssistant {
+	if agyRuntime != nil {
 		for i, l := range out {
-			if l.Name != agyAgent && l.Agent == agyAgent && !l.RemoteAgent && !l.Assistant && hasDiscoveredAgyWrapperEnv(l.Name) {
+			if l.Agent == agyAgent && !l.RemoteAgent && !l.Assistant && hasDiscoveredAgyWrapperEnv(l.Name) {
 				out[i].Assistant = true
+				if l.Name == agyAgent {
+					if out[i].Model == "" && agyRuntime.Model != "" {
+						out[i].Model = agyRuntime.Model
+					}
+					if out[i].PermissionModes == 0 && agyRuntime.PermissionModes != 0 {
+						out[i].PermissionModes = agyRuntime.PermissionModes
+					}
+				}
 			}
 		}
 	}
@@ -2436,7 +2445,7 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	return rewatch, driven
 }
 
-// assistantRuntimeByPrefix returns the newest ready assistant runtime whose runtime id prefixes id ("<runtime>-...").
+// assistantRuntimeByPrefix returns the newest ready assistant runtime matching id's session prefix.
 func (b *runtimeRegistry) assistantRuntimeByPrefix(id string) (*runtimeConn, bool) {
 	if b == nil || id == "" {
 		return nil, false
@@ -2446,7 +2455,7 @@ func (b *runtimeRegistry) assistantRuntimeByPrefix(id string) (*runtimeConn, boo
 	var best *runtimeConn
 	for _, h := range b.conns {
 		h.mu.Lock()
-		ok := h.ready && h.hello.Caps.Assistant && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
+		ok := h.ready && h.hello.Caps.Assistant && runtimeSessionPrefixMatches(h.hello, id)
 		h.mu.Unlock()
 		if ok && (best == nil || h.serial > best.serial) {
 			best = h
@@ -2931,7 +2940,41 @@ func (b *runtimeRegistry) rowOf(id string) (proto.Session, *runtimeConn, bool) {
 	return s, h, ok
 }
 
-// unlistedRuntimeByPrefix reports a ready runtime matching id's "<runtime>-" prefix that has not pushed its first
+const (
+	agyRemoteRuntimeID = "agy-remote"
+	agyRemotePrefix    = "agyr-"
+)
+
+// runtimeSessionPrefixMatches reports whether session id belongs to runtime hello's session ID namespace.
+// Most runtimes prefix sessions with "<runtime>-", while Antigravity Desktop ("antigravity-desktop") uses
+// "desktop-agy-" and Antigravity Remote ("agy-remote") uses "agyr-".
+func runtimeSessionPrefixMatches(hello runtimeHello, id string) bool {
+	if id == "" || hello.Runtime == "" {
+		return false
+	}
+	if strings.HasPrefix(id, hello.Runtime+"-") {
+		return true
+	}
+	if isAgyDesktopRuntimeHello(hello) && strings.HasPrefix(id, agyDesktopPrefix) {
+		return true
+	}
+	if hello.Runtime == agyRemoteRuntimeID && strings.HasPrefix(id, agyRemotePrefix) {
+		return true
+	}
+	return false
+}
+
+func (h *runtimeConn) ownsSessionPrefix(id string) bool {
+	if h == nil || id == "" {
+		return false
+	}
+	h.mu.Lock()
+	hello := h.hello
+	h.mu.Unlock()
+	return runtimeSessionPrefixMatches(hello, id)
+}
+
+// unlistedRuntimeByPrefix reports a ready runtime matching id's session prefix that has not pushed its first
 // runtime.sessions list yet.
 func (b *runtimeRegistry) unlistedRuntimeByPrefix(id string) (string, bool) {
 	if b == nil || id == "" {
@@ -2943,7 +2986,7 @@ func (b *runtimeRegistry) unlistedRuntimeByPrefix(id string) (string, bool) {
 	var label string
 	for _, h := range b.conns {
 		h.mu.Lock()
-		pending := h.ready && !h.sessionsListed && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
+		pending := h.ready && !h.sessionsListed && runtimeSessionPrefixMatches(h.hello, id)
 		name := h.hello.Name
 		if name == "" {
 			name = h.hello.Runtime
@@ -2959,13 +3002,13 @@ func (b *runtimeRegistry) unlistedRuntimeByPrefix(id string) (string, bool) {
 	return label, true
 }
 
-// hasListedRuntimePrefix reports whether any ready connected runtime using id's "<runtime>-" prefix has already
+// hasListedRuntimePrefix reports whether any ready connected runtime matching id's session prefix has already
 // pushed its initial runtime.sessions list.
 func (b *runtimeRegistry) hasListedRuntimePrefix(id string) bool {
 	return len(b.listedByPrefix(id)) > 0
 }
 
-// listedByPrefix returns ready connected runtimes using id's "<runtime>-" prefix that have already pushed their
+// listedByPrefix returns ready connected runtimes matching id's session prefix that have already pushed their
 // initial runtime.sessions list.
 func (b *runtimeRegistry) listedByPrefix(id string) []*runtimeConn {
 	if b == nil || id == "" {
@@ -2976,7 +3019,7 @@ func (b *runtimeRegistry) listedByPrefix(id string) []*runtimeConn {
 	var out []*runtimeConn
 	for _, h := range b.conns {
 		h.mu.Lock()
-		listed := h.ready && h.sessionsListed && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
+		listed := h.ready && h.sessionsListed && runtimeSessionPrefixMatches(h.hello, id)
 		h.mu.Unlock()
 		if listed {
 			out = append(out, h)

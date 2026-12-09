@@ -1579,6 +1579,100 @@
         }
       }
     },
+    "%@ of %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ of %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@"
+          }
+        }
+      }
+    },
+    "%@ of %@ · %lld of %lld items [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ of %2$@ · %3$lld of %4$lld items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@・%3$lld / %4$lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@ · %3$lld / %4$lld 项"
+          }
+        }
+      }
+    },
+    "%@ runs with other permissions than this session, so you look first.": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): why the session held it; the sender's name",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ runs with other permissions than this session, so you look first."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の権限モードがこのセッションと異なるため、先に確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 的权限模式和这个会话不同，所以要你看过再放行。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@ sent a message, and the Claude on the computer held it": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the title; the sender's name",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ sent a message, and the Claude on the computer held it"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ からのメッセージを、コンピューターの Claude が保留しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 发来一条消息，电脑上的 Claude 先扣下了"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%@ The next message rewrites about %@ tokens and costs much more than usual.": {
       "comment": "The expired prompt cache line without a price: the first sentence (idle for how long), the tokens",
       "localizations": {
@@ -8023,6 +8117,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "已选 %1$lld"
+          }
+        }
+      }
+    },
+    "%lld saved items · %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld saved items · %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存データ %1$lld 件・%2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 项已保存的数据 · %2$@"
           }
         }
       }
@@ -17607,6 +17724,29 @@
         }
       }
     },
+    "1 saved item · %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 saved item · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存データ 1 件・%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 项已保存的数据 · %@"
+          }
+        }
+      }
+    },
     "1 to 36500 days. Empty adds no deletion date.": {
       "extractionState": "manual",
       "localizations": {
@@ -20996,6 +21136,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "録音から AI が作成しました。重要な内容は確認してください。"
+          }
+        }
+      }
+    },
+    "All Your Pages [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Your Pages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのページ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的所有网页"
+          }
+        }
+      }
+    },
+    "Anyone with the link can see this data. Only you can change it. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anyone with the link can see this data. Only you can change it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンクを知っている人は誰でもこのデータを見られます。変更できるのはあなただけです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拿到链接的人都能看到这些数据，只有你能修改。"
           }
         }
       }
@@ -43132,6 +43318,75 @@
       },
       "extractionState": "manual"
     },
+    "Changed by the assistant [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changed by the assistant"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントが変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手修改"
+          }
+        }
+      }
+    },
+    "Changed by the page [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changed by the page"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページが変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页修改"
+          }
+        }
+      }
+    },
+    "Changed by you in Persona [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changed by you in Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona であなたが変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在 Persona 中修改"
+          }
+        }
+      }
+    },
     "Choice recorded. Delivering it to the Agent… [To-dos Answers]": {
       "extractionState": "manual",
       "localizations": {
@@ -43151,6 +43406,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择已记录，正在送到 Agent…"
+          }
+        }
+      }
+    },
+    "Clear [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消去"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        }
+      }
+    },
+    "Clear My Data… [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear My Data…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自分のデータを消去…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空我的数据…"
+          }
+        }
+      }
+    },
+    "Clear Public Data… [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Public Data…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開データを消去…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空公开数据…"
           }
         }
       }
@@ -43523,6 +43847,52 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Couldn't Load Page Data [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't Load Page Data"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページのデータを読み込めませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载网页数据"
+          }
+        }
+      }
+    },
+    "Couldn't sign you in to this page. Try again. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't sign you in to this page. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページにサインインできませんでした。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法以主人身份登录这个网页，请重试。"
+          }
+        }
+      }
     },
     "CPU %@": {
       "extractionState": "manual",
@@ -52905,7 +53275,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chosen · Hide"
+            "value": "Chosen · Show Less"
           }
         },
         "ja": {
@@ -52927,7 +53297,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chosen · Show full text"
+            "value": "Chosen · Show Full Text"
           }
         },
         "ja": {
@@ -74605,6 +74975,29 @@
         }
       }
     },
+    "Data [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "データ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据"
+          }
+        }
+      }
+    },
     "Databases %lld/%lld": {
       "localizations": {
         "en": {
@@ -74623,6 +75016,261 @@
           "stringUnit": {
             "state": "translated",
             "value": "数据库 %1$lld/%2$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Delete [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除"
+          }
+        }
+      }
+    },
+    "Delete This Item [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete This Item"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この項目を削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除这一项"
+          }
+        }
+      }
+    },
+    "Delete This Item? [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete This Item?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この項目を削除しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除这一项？"
+          }
+        }
+      }
+    },
+    "Deleted %lld items [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %lld items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件を削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除 %lld 项"
+          }
+        }
+      }
+    },
+    "Deleted 1 item [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted 1 item"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 件を削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除 1 项"
+          }
+        }
+      }
+    },
+    "Deletes all %lld items the page keeps for you. This can't be undone. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes all %lld items the page keeps for you. This can't be undone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページがあなたのために保存している %lld 件をすべて削除します。元に戻せません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除网页为你保存的全部 %lld 项，无法撤销。"
+          }
+        }
+      }
+    },
+    "Deletes all %lld public items; visitors stop seeing them at once. This can't be undone. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes all %lld public items; visitors stop seeing them at once. This can't be undone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開データ %lld 件をすべて削除します。訪問者からはすぐに見えなくなります。元に戻せません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除全部 %lld 项公开数据，访客会立即看不到。无法撤销。"
+          }
+        }
+      }
+    },
+    "Deletes the 1 item the page keeps for you. This can't be undone. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes the 1 item the page keeps for you. This can't be undone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページがあなたのために保存している 1 件を削除します。元に戻せません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除网页为你保存的 1 项，无法撤销。"
+          }
+        }
+      }
+    },
+    "Deletes the 1 public item; visitors stop seeing it at once. This can't be undone. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes the 1 public item; visitors stop seeing it at once. This can't be undone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開データ 1 件を削除します。訪問者からはすぐに見えなくなります。元に戻せません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除这 1 项公开数据，访客会立即看不到。无法撤销。"
+          }
+        }
+      }
+    },
+    "Delivered [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): how it was answered (lib-answered.held_delivered)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivered"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "届けました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已送达"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Deliver [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the button that lets the message in (chat-heldmessage.deliver)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deliver"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "届ける"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送达"
           }
         }
       },
@@ -82746,6 +83394,30 @@
       },
       "extractionState": "manual"
     },
+    "Don't Deliver [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the button that keeps it out (chat-heldmessage.deny)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Don't Deliver"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "届けない"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不送"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Don't Merge by Itself": {
       "extractionState": "manual",
       "localizations": {
@@ -84218,29 +84890,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Double-tap to dictate, or switch back to the keyboard.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Double-tap to dictate, or switch back to the keyboard."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "轻点两下开始听写，或切换回键盘输入。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ダブルタップして音声入力を開始するか、キーボードに戻ります。"
-          }
-        }
-      }
     },
     "Down": {
       "localizations": {
@@ -92655,6 +93304,52 @@
       },
       "extractionState": "manual"
     },
+    "Export Data [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Data"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "データを書き出す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出数据"
+          }
+        }
+      }
+    },
+    "Export Data First [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Data First"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先にデータを書き出す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先导出数据"
+          }
+        }
+      }
+    },
     "Export Diagnostics": {
       "extractionState": "manual",
       "localizations": {
@@ -93634,6 +94329,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "文件 %1$lld/%2$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "From [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): before the sender's name",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自"
           }
         }
       },
@@ -105141,29 +105860,6 @@
       },
       "extractionState": "manual"
     },
-    "Hold to Add Note": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to Add Note"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "按住 补充说明"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しして補足を追加"
-          }
-        }
-      }
-    },
     "Hold to Transcribe": {
       "extractionState": "manual",
       "localizations": {
@@ -105183,52 +105879,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "長押しして文字入力"
-          }
-        }
-      }
-    },
-    "Hold to add note": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to add note"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可按住 补充说明"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しで補足"
-          }
-        }
-      }
-    },
-    "Hold to speak": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to speak"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请按住说话"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しして話してください"
           }
         }
       }
@@ -114334,6 +114984,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Item names use only letters, digits and . _ : / - [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Item names use only letters, digits and . _ : / -"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目名には英字、数字と . _ : / - だけが使えます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称只包含字母、数字和 . _ : / -"
+          }
+        }
+      }
     },
     "Items %lld/%lld": {
       "localizations": {
@@ -129363,6 +130036,30 @@
         }
       }
     },
+    "Message [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the title of the whole message's sheet",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Message Agent": {
       "localizations": {
         "en": {
@@ -134713,6 +135410,29 @@
       },
       "extractionState": "manual"
     },
+    "My Data [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "My Data"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自分のデータ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我的数据"
+          }
+        }
+      }
+    },
     "My Role [Knowledge Map]": {
       "extractionState": "manual",
       "localizations": {
@@ -135466,6 +136186,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Names starting with… [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Names starting with…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名前の先頭…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称开头是…"
+          }
+        }
+      }
     },
     "Native and simple": {
       "localizations": {
@@ -140374,6 +141117,29 @@
         }
       }
     },
+    "No item name starts with this. Try a shorter start. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No item name starts with this. Try a shorter start."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この先頭で始まる項目名はありません。もっと短くしてお試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有名称以此开头的项。试试短一点的开头。"
+          }
+        }
+      }
+    },
     "No Link": {
       "localizations": {
         "en": {
@@ -140484,6 +141250,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无匹配的集成"
+          }
+        }
+      }
+    },
+    "No Matching Items [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Matching Items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一致する項目はありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的项"
           }
         }
       }
@@ -146998,6 +147787,30 @@
         }
       }
     },
+    "Not delivered [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): how it was answered (lib-answered.held_declined)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not delivered"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "届けませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有送达"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Not Installed": {
       "localizations": {
         "en": {
@@ -151174,6 +151987,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有保存内容"
+          }
+        }
+      }
+    },
+    "Nothing Saved Yet [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing Saved Yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだ何も保存されていません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有保存任何内容"
           }
         }
       }
@@ -158474,6 +159310,29 @@
         }
       }
     },
+    "Only the start is shown here. Export the data to see all of it. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the start is shown here. Export the data to see all of it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここには先頭だけが表示されます。すべて見るにはデータを書き出してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里只显示开头部分。导出数据可以看到完整内容。"
+          }
+        }
+      }
+    },
     "Only the text and timestamps go into Knowledge; the original audio isn't uploaded. After the retention period (%lld days) it's cleared from this device and Knowledge.": {
       "localizations": {
         "en": {
@@ -158870,6 +159729,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "只有你能打开，而且只能在这台 iPhone 上打开。"
+          }
+        }
+      }
+    },
+    "Only you can see and change this data. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only you can see and change this data."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このデータを見て変更できるのはあなただけです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些数据只有你能看、能改。"
           }
         }
       }
@@ -159492,6 +160374,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Open ID"
+          }
+        }
+      }
+    },
+    "Open in Safari as Owner [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open in Safari as Owner"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オーナーとして Safari で開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以主人身份在 Safari 中打开"
           }
         }
       }
@@ -165248,6 +166153,29 @@
       },
       "extractionState": "manual"
     },
+    "Page Data [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page Data"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページのデータ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页数据"
+          }
+        }
+      }
+    },
     "Passed: “%@”. Agent “%@” is still %@ [Still Running]": {
       "comment": "After the owner closed a task whose Agent still runs something (the web's todos.still_running_*): passed; the task's title, the Agent's name, then what still runs",
       "localizations": {
@@ -165361,6 +166289,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "待开始"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Persona can't press this dialog's keys from here: deliver or deny it on the computer.": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): in place of the buttons when the hub could not work out their keys",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona can't press this dialog's keys from here: deliver or deny it on the computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona からはこのダイアログのキーを押せません。コンピューターで届けるか拒否してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 在这里按不了这个对话框的键：回电脑上送达或拒绝。"
           }
         }
       },
@@ -177460,6 +178412,29 @@
       },
       "extractionState": "manual"
     },
+    "Public Data [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Public Data"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開データ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公开数据"
+          }
+        }
+      }
+    },
     "Public Text": {
       "localizations": {
         "en": {
@@ -179858,6 +180833,29 @@
       },
       "extractionState": "manual"
     },
+    "Read-Only [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み取り専用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读"
+          }
+        }
+      }
+    },
     "Recorded “%@”, but it didn't reach the Agent [To-dos Answers]": {
       "extractionState": "manual",
       "localizations": {
@@ -180223,6 +181221,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "解析结果"
+          }
+        }
+      }
+    },
+    "Restoring creates a new version and turns auto-update off. Saved page data stays as it is. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restoring creates a new version and turns auto-update off. Saved page data stays as it is."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復元すると新しいバージョンが作成され、自動更新はオフになります。保存済みのページのデータはそのまま残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回滚会创建新版本并关闭自动更新。已保存的网页数据不会回滚。"
           }
         }
       }
@@ -183463,6 +184484,144 @@
       },
       "extractionState": "manual"
     },
+    "Sign Out [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign Out"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サインアウト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出登录"
+          }
+        }
+      }
+    },
+    "Sign Out of All Pages [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign Out of All Pages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのページからサインアウト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出所有网页登录"
+          }
+        }
+      }
+    },
+    "Sign Out of All Pages? [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign Out of All Pages?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのページからサインアウトしますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出所有网页登录？"
+          }
+        }
+      }
+    },
+    "Signed out of all pages [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed out of all pages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのページからサインアウトしました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已退出所有网页登录"
+          }
+        }
+      }
+    },
+    "Size [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Size"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイズ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "大小"
+          }
+        }
+      }
+    },
+    "Storage [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Storage"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ストレージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存储空间"
+          }
+        }
+      }
+    },
     "Terminal Reclaim Grace Period": {
       "localizations": {
         "en": {
@@ -185227,98 +186386,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "发布 2.4"
-          }
-        }
-      }
-    },
-    "Release to Cancel": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Cancel"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 取消"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離してキャンセル"
-          }
-        }
-      }
-    },
-    "Release to Edit": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Edit"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 回填编辑"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離して編集"
-          }
-        }
-      }
-    },
-    "Release to Queue": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Queue"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 排队发送"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離してキューに追加"
-          }
-        }
-      }
-    },
-    "Release to Send": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Release to Send"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "松开 发送"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "離して送信"
           }
         }
       }
@@ -198983,24 +200050,167 @@
         }
       }
     },
-    "Scan Browser Sign-in Code": {
+    "Scan to sign in on the web": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scan Browser Sign-in Code"
+            "value": "Scan to sign in on the web"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ブラウザのログインコードを読み取る"
+            "value": "Webログインをスキャン"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "扫描网页登录码"
+            "value": "扫码登录网页"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "This session's settings hold messages from other sessions until you look.": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): why the session held it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This session's settings hold messages from other sessions until you look."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このセッションの設定で、ほかのセッションからのメッセージは確認してから届けることになっています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个会话的设置要求别的会话发来的消息先经你过目。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The sender runs with other permissions than this session, so you look first.": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): why the session held it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The sender runs with other permissions than this session, so you look first."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信元の権限モードがこのセッションと異なるため、先に確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发件方的权限模式和这个会话不同，所以要你看过再放行。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "This session runs without permission prompts, and the sender didn't say what permissions it has, so you look first.": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): why the session held it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This session runs without permission prompts, and the sender didn't say what permissions it has, so you look first."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このセッションは権限の確認を省略していて、送信元が自分の権限を示していないため、先に確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个会话跳过权限确认，发件方没说明自己的权限，所以要你看过再放行。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "This session runs without permission prompts, and %@ didn't say what permissions it has, so you look first.": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): why the session held it; the sender's name",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This session runs without permission prompts, and %@ didn't say what permissions it has, so you look first."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このセッションは権限の確認を省略していて、%@ が自分の権限を示していないため、先に確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个会话跳过权限确认，%@ 没说明自己的权限，所以要你看过再放行。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The Claude on the computer held a message": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the title when the sender is not known",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Claude on the computer held a message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピューターの Claude がメッセージを保留しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑上的 Claude 扣下了一条消息"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "To sign in a browser, open Settings › Scan to sign in on the web and scan its code there.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To sign in a browser, open Settings › Scan to sign in on the web and scan its code there."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザにログインするには、「設定 › Webログインをスキャン」を開き、そこでコードを読み取ってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要登录网页浏览器，请打开「设置 › 扫码登录网页」，在那里扫描二维码。"
           }
         }
       },
@@ -212513,29 +213723,6 @@
         }
       }
     },
-    "Slide right to edit": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Slide right to edit"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "右上滑编辑"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "右上にスライドで編集"
-          }
-        }
-      }
-    },
     "Slide to cancel": {
       "localizations": {
         "en": {
@@ -212554,29 +213741,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "滑动取消"
-          }
-        }
-      }
-    },
-    "Slide up to cancel": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Slide up to cancel"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上滑取消"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上にスライドでキャンセル"
           }
         }
       }
@@ -214001,29 +215165,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Speak now…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Speak now…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请说话，正在实时转文字…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "話してください…"
-          }
-        }
-      }
     },
     "Speaker [Call Control]": {
       "localizations": {
@@ -222311,52 +223452,6 @@
         }
       }
     },
-    "Switch to Hold to Talk": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch to Hold to Talk"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换为按住转文字"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押し音声入力に切り替え"
-          }
-        }
-      }
-    },
-    "Switch to Keyboard": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch to Keyboard"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换为键盘输入"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "キーボード入力に切り替え"
-          }
-        }
-      }
-    },
     "Switch to Persona Link…": {
       "localizations": {
         "en": {
@@ -228611,6 +229706,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "The page loses this value. This can't be undone. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The page loses this value. This can't be undone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページからこの値が失われます。元に戻せません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页会失去这个值，无法撤销。"
+          }
+        }
+      }
     },
     "The Picture in Picture button next to Close floats the screen over other apps and the Home Screen; tap it to come back here. Picture in Picture is view-only, and closing it disconnects.": {
       "localizations": {
@@ -242037,6 +243155,29 @@
         }
       }
     },
+    "This item changed since it was shown. Check its new value and try again. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This item changed since it was shown. Check its new value and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示後にこの項目が変更されました。新しい値を確認してから、もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这一项在显示之后被改过了。先看看新的值，再试一次。"
+          }
+        }
+      }
+    },
     "This Item Is No Longer in the Inbox": {
       "localizations": {
         "en": {
@@ -242059,6 +243200,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "This item no longer exists. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This item no longer exists."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この項目はもうありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这一项已经不存在了。"
+          }
+        }
+      }
     },
     "This Lark gateway version has no personal agents yet. Upgrade the Lark gateway and try again.": {
       "localizations": {
@@ -242354,6 +243518,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "就是这台"
+          }
+        }
+      }
+    },
+    "This Page [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Page"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个网页"
+          }
+        }
+      }
+    },
+    "This page also keeps %lld saved items (%@), which are deleted with it. Export them first to keep a copy. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page also keeps %1$lld saved items (%2$@), which are deleted with it. Export them first to keep a copy."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページには保存データが %1$lld 件（%2$@）あり、一緒に削除されます。控えを残すには先に書き出してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个网页还保存了 %1$lld 项数据（%2$@），会一起删除。想留一份就先导出。"
+          }
+        }
+      }
+    },
+    "This page also keeps 1 saved item (%@), which is deleted with it. Export it first to keep a copy. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page also keeps 1 saved item (%@), which is deleted with it. Export it first to keep a copy."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページには保存データが 1 件（%@）あり、一緒に削除されます。控えを残すには先に書き出してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个网页还保存了 1 项数据（%@），会一起删除。想留一份就先导出。"
           }
         }
       }
@@ -253537,29 +254770,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ブラウザでログインするには、「設定 › 詳細設定 › デバイスとペアリング › デバイス › ブラウザのログインコードを読み取る」でコードを読み取ってください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "要让浏览器登录，请在「设置 › 高级 › 设备与配对 › 设备 › 扫描网页登录码」里扫它的码。"
-          }
-        }
-      }
     },
     "To switch back to %@, type /model in Claude Code and choose it. This may also change the default model for new sessions.": {
       "extractionState": "manual",
@@ -265120,6 +266330,29 @@
       },
       "extractionState": "manual"
     },
+    "Updated [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新日時"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新时间"
+          }
+        }
+      }
+    },
     "Updated at %@": {
       "localizations": {
         "en": {
@@ -267652,6 +268885,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "「%1$@」を使用中"
+          }
+        }
+      }
+    },
+    "Value (JSON) [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Value (JSON)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "値（JSON）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "值（JSON）"
           }
         }
       }
@@ -271817,6 +273073,30 @@
         }
       }
     },
+    "Waiting for Your Review [Held Message]": {
+      "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the card's header (chat-heldmessage.kicker)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Your Review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等你过目"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Waiting for {who} [Inbox Now]": {
       "extractionState": "manual",
       "localizations": {
@@ -273858,6 +275138,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "以你的名义发出过什么、为什么放行"
+          }
+        }
+      }
+    },
+    "What the page saves in this place shows up here. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What the page saves in this place shows up here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ページがここに保存した内容がここに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页在这里保存的内容会显示在这里。"
           }
         }
       }
@@ -276706,6 +278009,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "どのテストフレームワークを使いますか？Swift Testing をおすすめします。"
+          }
+        }
+      }
+    },
+    "While it's on, the page and the assistant can't change this page's data. You can still delete it here. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "While it's on, the page and the assistant can't change this page's data. You can still delete it here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンの間は、ページもアシスタントもこのページのデータを変更できません。ここから削除することはできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开后，网页和助手都不能改这个网页的数据。你仍可以在这里删除。"
           }
         }
       }
@@ -281858,6 +283184,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Your published pages stop recognizing you in every browser and in this app. Visitors are not affected. You can sign in again from any page. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your published pages stop recognizing you in every browser and in this app. Visitors are not affected. You can sign in again from any page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのブラウザとこのアプリで、公開したページがあなたを認識しなくなります。訪問者には影響しません。どのページからでも再びサインインできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有浏览器和这个 App 里，你发布的网页都不会再认出你。访客不受影响。之后可以在任一网页里重新登录。"
+          }
+        }
+      }
     },
     "Your recent personal agent sessions and how many unread messages each has.": {
       "localizations": {

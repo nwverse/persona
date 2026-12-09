@@ -168,6 +168,9 @@ type busConn struct {
 	deletedSettled atomic.Bool
 	// clientsSettled: likewise, and it was told what the apps can take (fleet.clients, clientsSettle).
 	clientsSettled atomic.Bool
+	// devicesHelloPending: number of in-flight managerHello calls on c that have accepted c into bus.current
+	// and are still preparing its initial devices config.
+	devicesHelloPending atomic.Int32
 
 	// proofKey authenticates extension requests relayed by this connection.
 	proofKey string
@@ -462,6 +465,16 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 	}
 	capabilities, cut := capabilityList(p.Capabilities)
 	features, featuresCut := capabilityList(p.Features)
+	helloPending := false
+	if c.ident.Role == bus.RoleManager {
+		c.devicesHelloPending.Add(1)
+		helloPending = true
+		defer func() {
+			if helloPending {
+				c.devicesHelloPending.Add(-1)
+			}
+		}()
+	}
 	if err := h.busAccept(ctx, c, busPresence{Host: clip(p.Host, 200), MachineUID: clip(strings.TrimSpace(p.MachineUID), 80),
 		OS: clip(p.OS, 40), Arch: clip(p.Arch, 40), Deploy: clip(p.Deploy, 40), Version: clip(p.Version, 80),
 		PendingRestart: p.PendingRestart, Capabilities: capabilities, Features: features}); err != nil {
@@ -496,8 +509,10 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 				"does not open; update it", c.ident.ID, assistantwire.CapabilityConfigOwn)
 		}
 	}
+	devices := h.devicesHelloForConn(c.ident.ID, c, helloPending)
+	helloPending = false
 	reply := busHelloReply{Name: c.ident.Name, Role: c.ident.Role, Managers: h.busManagers(ctx), Hello: h.assistantHelloFor(ctx, c.ident.ID),
-		Devices: h.devicesHello(c.ident.ID)}
+		Devices: devices}
 	if c.ident.ID == assistantwire.AssistantID && p.Deploy != "child" { // elsewhere, or a service of its own
 		reply.LegacyConfig = h.legacyConfig()
 	}
@@ -610,6 +625,7 @@ func (h *Hub) busEnded(c *busConn) {
 	h.bus.mu.Unlock()
 	// Each of its connections, a replaced one too: a token its manager dropped while this one went could not be told.
 	h.dropLeftManager(c.ident.ID)
+	h.forgetDevicesSentConn(c)
 	h.retireRelays(c.ident.ID, c) // its idle relay streams (extensions_relays.go)
 	if current {
 		h.extLost.lost(c.ident.ID, time.Now()) // its extensions may still call for a while (extensions_proof.go)
@@ -648,30 +664,44 @@ func (h *Hub) busRoster() []busPresence {
 	return out
 }
 
-// busManagers are the managers the hub has tokens for, and which of them are connected.
-func (h *Hub) busManagers(ctx context.Context) []busManagerBrief {
+// busManagersList returns the managers the hub has tokens for, and which of them are connected.
+// Store errors are returned rather than substituted with an empty roster.
+func (h *Hub) busManagersList(ctx context.Context) ([]busManagerBrief, error) {
 	out := []busManagerBrief{}
 	s := h.busStore()
 	if s == nil {
-		return out
+		return out, nil
 	}
 	list, err := h.busIdentities(ctx, s)
 	if err != nil {
 		h.logf("bus: identities: %v", err)
+		return nil, err
 	}
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	for _, b := range list {
 		out = append(out, busManagerBrief{ID: b.ID, Name: b.Name, Role: b.Role, Online: h.bus.current[b.ID] != nil})
 	}
-	return out
+	return out, nil
+}
+
+// busManagers are the managers the hub has tokens for, and which of them are connected.
+func (h *Hub) busManagers(ctx context.Context) []busManagerBrief {
+	list, err := h.busManagersList(ctx)
+	if err != nil {
+		return []busManagerBrief{}
+	}
+	return list
 }
 
 // busRosterChanged publishes a numbered roster to every connection except the one receiving its hello.
 func (h *Hub) busRosterChanged(ctx context.Context, except *busConn) {
 	gen := h.bus.rosterGen.Add(1) // before the list: the list of a later change sees every change before it
 	h.forgetIdentities()          // and it is read afresh
-	list := h.busManagers(ctx)
+	list, err := h.busManagersList(ctx)
+	if err != nil {
+		return
+	}
 	h.bus.mu.Lock()
 	var to []*busConn
 	for _, c := range h.bus.current {
@@ -709,8 +739,11 @@ func (c *busConn) rosterSender() {
 		r.sent = r.want
 		list := r.list
 		r.mu.Unlock()
-		_ = c.peer.NotifyContext(ctx, "managers", map[string]any{"managers": list})
+		err := c.peer.NotifyContext(ctx, "managers", map[string]any{"managers": list})
 		r.mu.Lock()
+		if err != nil {
+			break
+		}
 	}
 	r.sending = false
 	r.mu.Unlock()

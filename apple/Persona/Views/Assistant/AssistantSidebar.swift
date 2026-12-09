@@ -1497,7 +1497,7 @@ extension AssistantSidebar {
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @ViewBuilder private func shellSyncedPages(openInbox: @escaping () -> Void, onMachines: @escaping () -> Void) -> some View {
-        let extensionPlaces = (onOpenExtension != nil && ExtensionSlots.shared.available) ? ExtensionSlots.shared.pages : []
+        let extensionPlaces = onOpenExtension == nil ? [] : ExtensionSlots.shared.pages
         let extensionByID = Dictionary(uniqueKeysWithValues: extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: openMessages != nil,
@@ -1573,8 +1573,8 @@ extension AssistantSidebar {
         case SidebarNavigationCatalog.machines:
             action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
         default:
-            if let onOpenExtension, let place = extensionByID[id] {
-                extensionRow(place) { onOpenExtension(ExtensionNavRoute(place)) }
+            if let onOpenExtension, let place = extensionByID[id], let route = ExtensionSlots.shared.route(for: place) {
+                extensionRow(place, route: route) { onOpenExtension(route) }
             }
         }
     }
@@ -1632,21 +1632,22 @@ extension AssistantSidebar {
     /// The extensions' pages on the main navigation (nav_page, docs/extensions/extensions.md「UI slots」): one row each, its icon,
     /// title and badge, in the hub's order. Nothing with a hub without slots.
     @ViewBuilder private var extensionRows: some View {
-        if let onOpenExtension, ExtensionSlots.shared.available {
+        if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
             ForEach(ExtensionSlots.shared.pages, id: \.scopedID) { p in
-                extensionRow(p) { onOpenExtension(ExtensionNavRoute(p)) }
+                let route = ExtensionNavRoute(p, scope: scope)
+                extensionRow(p, route: route) { onOpenExtension(route) }
             }
         }
     }
 
-    nonisolated static func isExtensionSelected(_ place: ExtensionUIPlace, shown: ShellPage?) -> Bool {
+    nonisolated static func isExtensionSelected(_ candidate: ExtensionNavRoute, shown: ShellPage?) -> Bool {
         guard case .extensionPage(let route) = shown else { return false }
-        return route.id == place.scopedID
+        return route.id == candidate.id
     }
 
-    @ViewBuilder private func extensionRow(_ p: ExtensionUIPlace, run: @escaping () -> Void) -> some View {
+    @ViewBuilder private func extensionRow(_ p: ExtensionUIPlace, route: ExtensionNavRoute, run: @escaping () -> Void) -> some View {
         let symbol = ExtensionSlots.icon(p.icon)
-        let selected = Self.isExtensionSelected(p, shown: shownPlace)
+        let selected = Self.isExtensionSelected(route, shown: shownPlace)
         Group {
             if AppStyle.current.usesBeautifulUI {
                 BUISidebarRow(p.title, symbol: Theme.Icon.styled(symbol), isActive: selected, action: run) {
@@ -1684,50 +1685,71 @@ extension AssistantSidebar {
 
 
     /// The Tab Bar layout's places over the chats (#24480, variant B): the same list the bar holds, in the same order
-    /// (`ShellTabBar.Item.places`), so the drawer and the foot never say different things. Assistant goes back to the
-    /// main conversation, which is why this drawer has no Main Chat row of its own; the place in front is shaded as
+    /// (`ShellTabBar.Item.places`), with the pages pinned to the bar between Agents and More as the bar has them
+    /// (`TabPins`, #24480's third batch), so the drawer and the foot never say different things. Assistant goes back to
+    /// the main conversation, which is why this drawer has no Main Chat row of its own; the place in front is shaded as
     /// the open conversation's row is.
     @ViewBuilder private var tabPlaceRows: some View {
         if let shell {
-            ForEach(ShellTabBar.Item.places(messages: MessagesPreference.shared.shows), id: \.self) { item in
-                let selected = inFront(item, shell: shell)
-                Button {
+            let places = ShellTabBar.Item.places(messages: MessagesPreference.shared.shows)
+            ForEach(places.filter { $0 != .more }, id: \.self) { item in
+                placeRow(item, shell: shell)
+            }
+            ForEach(TabPins.shown(model: model)) { pin in
+                tabPlaceRow(symbol: pin.symbol, title: pin.title, selected: shell.pinShown == pin.id,
+                            id: "pin-" + pin.id) {
                     drawer?.close()
-                    switch item {
-                    case .agents: shell.leaveMore(); shell.select(1)
-                    case .assistant:
-                        shell.leaveMore()
-                        shell.select(0)
-                        if let key = model.assistantMain { open(key) }
-                    case .messages: shell.leaveMore(); shell.select(2)
-                    case .more: shell.showMore()
-                    }
-                } label: {
-                    HStack(spacing: Theme.Sidebar.gap) {
-                        ThemedIcon(ShellTabBar.symbol(item))
-                            .font(Theme.Font.body)
-                            .fontWeight(.medium)
-                            .foregroundStyle(Color.primary)
-                            .scaledFrame(width: Theme.Sidebar.glyph, height: Theme.Sidebar.glyph)
-                            .scaledFrame(width: Theme.Sidebar.glyphColumn)
-                        Text(ShellTabBar.title(item)).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Sidebar.rowPadding)
-                    .scaledFrame(minHeight: Theme.Sidebar.row)
-                    .background { if selected { SidebarSelectedShade() } }
-                    .contentShape(.rect)
+                    shell.showPin(pin.id)
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("sidebar-place-" + ShellTabBar.id(item)) // not the title: the tests run in zh-Hans
+            }
+            if places.contains(.more) { placeRow(.more, shell: shell) }
+        }
+    }
+
+    private func placeRow(_ item: ShellTabBar.Item, shell: ShellState) -> some View {
+        tabPlaceRow(symbol: ShellTabBar.symbol(item), title: ShellTabBar.title(item), selected: inFront(item, shell: shell),
+                    id: ShellTabBar.id(item)) {
+            drawer?.close()
+            switch item {
+            case .agents: shell.leaveMore(); shell.select(1)
+            case .assistant:
+                shell.leaveMore()
+                shell.select(0)
+                if let key = model.assistantMain { open(key) }
+            case .messages: shell.leaveMore(); shell.select(2)
+            case .more: shell.showMore()
             }
         }
     }
 
-    /// Whether a place of the bar is the one in front, for the drawer's shade.
+    /// One of those rows: the place's symbol and name, shaded while it is in front.
+    private func tabPlaceRow(symbol: String, title: String, selected: Bool, id: String,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Sidebar.gap) {
+                ThemedIcon(symbol)
+                    .font(Theme.Font.body)
+                    .fontWeight(.medium)
+                    .foregroundStyle(Color.primary)
+                    .scaledFrame(width: Theme.Sidebar.glyph, height: Theme.Sidebar.glyph)
+                    .scaledFrame(width: Theme.Sidebar.glyphColumn)
+                Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .background { if selected { SidebarSelectedShade() } }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("sidebar-place-" + id) // not the title: the tests run in zh-Hans
+    }
+
+    /// Whether a place of the bar is the one in front, for the drawer's shade. None of them while a pin is.
     private func inFront(_ item: ShellTabBar.Item, shell: ShellState) -> Bool {
+        if shell.pinShown != nil { return false }
         if shell.moreShown { return item == .more }
         switch item {
         case .agents: return shell.page == 1
