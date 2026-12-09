@@ -19,7 +19,7 @@ import (
 // task_plan refuses a writable task without criteria and a read-only one without a goal. Missing time is automatic;
 // a negative override is still invalid. Refusals name what is missing and plan nothing.
 func TestTaskPlanRequiresABrief(t *testing.T) {
-	s, f, _ := briefService(t, "please fix the login crash")
+	s, _, _ := briefService(t, "please fix the login crash")
 	for _, c := range []struct {
 		name string
 		over map[string]any
