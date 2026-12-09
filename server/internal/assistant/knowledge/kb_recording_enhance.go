@@ -78,7 +78,7 @@ func (c *Component) kbExtensionPutSpeakerTurnsRPC(ctx context.Context, env assis
 	}
 	e, err := c.Get(ctx)
 	if err != nil {
-		return nil, kbRPCError(err)
+		return nil, c.kbRecordingEnhancementError(method, err)
 	}
 	provider, err := enhancementProvider(e, method)
 	if err != nil {
@@ -121,7 +121,7 @@ func (c *Component) kbReadRecordingAudioRPC(ctx context.Context, p assistantwire
 
 	e, err := c.Get(ctx)
 	if err != nil {
-		return nil, kbRPCError(err)
+		return nil, c.kbRecordingEnhancementError(method, err)
 	}
 	provider, err := enhancementProvider(e, method)
 	if err != nil {
@@ -195,7 +195,7 @@ func (c *Component) kbExtensionRegenerateRecapRPC(ctx context.Context, env assis
 	}
 	e, err := c.Get(ctx)
 	if err != nil {
-		return nil, kbRPCError(err)
+		return nil, c.kbRecordingEnhancementError(method, err)
 	}
 	provider, err := enhancementProvider(e, method)
 	if err != nil {
