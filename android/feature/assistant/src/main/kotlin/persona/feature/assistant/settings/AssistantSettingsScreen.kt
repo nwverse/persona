@@ -260,6 +260,7 @@ private fun AssistantSettingsDetails(
             digestMinutes = { field, minutes -> scope.launch { controller.setSupervisionDigestMinutes(field, minutes) } },
             standingMemory = { scope.launch { controller.setStandingMemoryBytes(it) } },
             closeEndedTerminals = { scope.launch { controller.setCloseEndedTerminals(it) } },
+            parkWatchAutoApprove = { scope.launch { controller.setParkWatchAutoApprove(it) } },
             ownerApproval = { scope.launch { controller.setOwnerReplyApproval(it) } },
             persistentOwnerCards = { scope.launch { controller.setPersistentOwnerActionCards(it) } },
             ownerApprovalPhrases = { scope.launch { controller.setOwnerApprovalPhrases(it) } },
@@ -459,6 +460,7 @@ private fun SettingsHome(
     digestMinutes: (SupervisionDigestMinutesField, Int) -> Unit = { _, _ -> },
     standingMemory: (StandingMemoryBytes) -> Unit = {},
     closeEndedTerminals: (Boolean) -> Unit = {},
+    parkWatchAutoApprove: (Boolean) -> Unit,
     ownerApproval: (Boolean) -> Unit = {},
     persistentOwnerCards: (Boolean) -> Unit = {},
     ownerApprovalPhrases: (List<String>) -> Unit = {},
@@ -751,6 +753,11 @@ private fun SettingsHome(
             if (governance != null) {
                 assistantGovernanceSections(state, config, owner, governance)
             }
+            parkWatchAutoApproveSection(
+                config = config,
+                busy = state.busy,
+                onToggle = parkWatchAutoApprove,
+            )
 
             item("zone") { JSectionHeader(stringResource(R.string.assistant_settings_zone)) }
             val hubZone = config.timezone?.takeIf { it.isNotBlank() }

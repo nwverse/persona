@@ -623,7 +623,7 @@ func setTaskViewer(t *testing.T, s *Service, machine, session string, viewing bo
 }
 
 type reviewActivityStore struct {
-	*db.DB
+	DB                 *db.DB
 	beforeCommit       func()
 	beforeActivitySave func()
 }
@@ -1202,7 +1202,7 @@ func assertAnswerDismissal(t *testing.T, s *Service, st Store, id string, want t
 	}
 }
 
-func dismissalEnv(t *testing.T, st *memStore, at time.Time, ask bool) *todoEnv {
+func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 	t.Helper()
 	e := newTodoEnv(t, st)
 	e.s.todos.loaded = true
@@ -2353,7 +2353,7 @@ func taskInboxArgs(items ...string) json.RawMessage {
 }
 
 type taskInboxFailStore struct {
-	*db.DB
+	DB           *db.DB
 	failCreate   atomic.Bool
 	failEdit     atomic.Bool
 	failInbox    atomic.Bool

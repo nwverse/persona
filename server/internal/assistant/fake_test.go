@@ -80,15 +80,14 @@ type fakeHub struct {
 	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
 	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
-	catalogNodes       bool
-	catalog            map[string][]proto.ManagedLauncher
-	ownServices        map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
-	presets            []assistantwire.LauncherPreset
-	voice              []assistantwire.VoicePlugin
-	modelExts          []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
-	needTriage         []string
-	ownModels          bool // the test sets hello.Models itself: no fake model
-	dispatchSeparation string
+	catalogNodes bool
+	catalog      map[string][]proto.ManagedLauncher
+	ownServices  map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
+	presets      []assistantwire.LauncherPreset
+	voice        []assistantwire.VoicePlugin
+	modelExts    []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
+	needTriage   []string
+	ownModels    bool // the test sets hello.Models itself: no fake model
 
 	dispatchMatch  string                       // optional response from the dispatch overlap judge
 	infoTagModel   bool                         // the service tags with information categories (Service.noInfoTag off)
@@ -1158,6 +1157,19 @@ func (f *fakeHub) setSessions(machine string, list ...proto.Session) {
 	f.mu.Unlock()
 }
 
+// listSession adds an idle row for each of ids machine's node does not list yet, as a session that exists before a
+// test links it: PUT …/agents/{mid}/{sid} refuses one that a computer that is on does not list (#27110).
+func (f *fakeHub) listSession(machine string, ids ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range ids {
+		if !slices.ContainsFunc(f.sessions[machine], func(s proto.Session) bool { return s.SessionID == id }) {
+			f.sessions[machine] = append(f.sessions[machine], proto.Session{MachineID: machine, SessionID: id,
+				Status: proto.StatusIdle, State: proto.StateIdle})
+		}
+	}
+}
+
 func init() { hookPromptSyncWait = 2 * time.Second } // a hook whose prompt never reaches a fake transcript waits this long
 
 func (f *fakeHub) setItems(items ...proto.Item) {
@@ -1840,8 +1852,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
-		case strings.HasPrefix(in.System, strings.TrimSpace(prompts.RenderDispatchSeparation())):
-			reply = cmp.Or(f.dispatchSeparation, `{"separate":false}`)
 		case strings.HasPrefix(in.System, dispatchReuse):
 			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):

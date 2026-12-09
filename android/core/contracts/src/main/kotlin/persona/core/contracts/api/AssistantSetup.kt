@@ -132,12 +132,6 @@ data class AssistantConfig(
     /** Routine supervision batching interval in minutes (`supervision_batch_minutes` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int? = null,
     /**
-     * Unified Integrations & Extensions (`integrations_v2` on `GET` / `PUT /api/v1/assistant`, #14802 / #17954):
-     * modern hubs report `true` by default (or `false` when opted out); null from an older hub that omits it.
-     */
-    @Serializable(with = StrictOptionalBooleanSerializer::class)
-    @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
-    /**
      * Unified To-dos & Tasks workflow (`todos_v2` on `GET` / `PUT /api/v1/assistant`, #14538):
      * modern hubs report `true` by default (or `false` when opted out); null from an older hub that omits it.
      */
@@ -155,6 +149,8 @@ data class AssistantConfig(
      */
     @Serializable(with = StrictOptionalBooleanSerializer::class)
     @SerialName("agents_highlights") val agentsHighlights: Boolean? = null,
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("collaboration_roles") val collaborationRoles: Boolean? = null,
     /**
      * Visual answers density preference (`visual_answers_density` on `GET` / `PUT /api/v1/assistant`):
      * `auto` (default), `compact` (collapse complex visuals behind an expand control), or `text_only` (plain-text fallback).
@@ -187,6 +183,8 @@ data class AssistantConfig(
     /** Follow-up behavior while replying (`interject_background`, #3278, #23266): false = queue (default), true = send immediately; null on older hubs. */
     @SerialName("interject_background") val interjectBackground: Boolean? = null,
     // High-frequency governance settings (all nullable: omitted by older hubs, hidden when null).
+    /** Opt-in: non-forbidden command watches need no approval card; null on older hubs. */
+    @SerialName("park_watch_auto_approve") val parkWatchAutoApprove: Boolean? = null,
     @SerialName("readonly_mode") val readonlyMode: String? = null,
     @SerialName("start_requested_tasks") val startRequestedTasks: Boolean? = null,
     @SerialName("delivery_gate") val deliveryGate: String? = null,
@@ -244,9 +242,6 @@ data class AssistantConfig(
             if (supervisionBatchMinutes != null && supervisionBatchMinutes != 15) count++
             return count
         }
-
-    /** Whether unified Integrations & Extensions is active; safely degrades to false when omitted by an older hub. */
-    val unifiedIntegrationsEnabled: Boolean get() = integrationsV2 == true
 
     /** Whether unified To-dos & Tasks is active; safely degrades to false when omitted by an older hub. */
     val todosV2Enabled: Boolean get() = todosV2 == true
@@ -339,10 +334,6 @@ data class AssistantConfigUpdate(
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
     /** Explicit owner confirmation flag required by the hub when escalating `orchestration_policy` to `autonomous`. */
     @SerialName("confirm_autonomous") val confirmAutonomous: Boolean? = null,
-    /** Unified Integrations & Extensions toggle (`integrations_v2`, #14802); null leaves the setting unchanged. */
-    @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
-    /** Optimistic-lock expected current value for `integrations_v2`; serialized only when non-null. */
-    @SerialName("expected_integrations_v2") val expectedIntegrationsV2: Boolean? = null,
     /** Unified To-dos & Tasks toggle (`todos_v2`, #14538); null leaves the setting unchanged. */
     @SerialName("todos_v2") val todosV2: Boolean? = null,
     /** Optimistic-lock expected current value for `todos_v2`; serialized only when non-null. */
@@ -355,6 +346,8 @@ data class AssistantConfigUpdate(
     @SerialName("agents_highlights") val agentsHighlights: Boolean? = null,
     /** Optimistic-lock expected current value for `agents_highlights`; serialized only when non-null. */
     @SerialName("expected_agents_highlights") val expectedAgentsHighlights: Boolean? = null,
+    @SerialName("collaboration_roles") val collaborationRoles: Boolean? = null,
+    @SerialName("expected_collaboration_roles") val expectedCollaborationRoles: Boolean? = null,
     /** Visual answers density (`auto` / `compact` / `text_only`); null leaves the setting unchanged. */
     @SerialName("visual_answers_density") val visualAnswersDensity: String? = null,
     /** Optimistic-lock expected current value for `visual_answers_density`. */
@@ -379,6 +372,8 @@ data class AssistantConfigUpdate(
     @SerialName("todos_v2_digest_window_minutes") val todosV2DigestWindowMinutes: Int? = null,
     /** Follow-up behavior while replying (`interject_background`, #3278, #23266); null leaves unchanged. */
     @SerialName("interject_background") val interjectBackground: Boolean? = null,
+    /** Opt-in: non-forbidden command watches need no approval card; null on older hubs. */
+    @SerialName("park_watch_auto_approve") val parkWatchAutoApprove: Boolean? = null,
     @SerialName("readonly_mode") val readonlyMode: String? = null,
     @SerialName("start_requested_tasks") val startRequestedTasks: Boolean? = null,
     @SerialName("delivery_gate") val deliveryGate: String? = null,

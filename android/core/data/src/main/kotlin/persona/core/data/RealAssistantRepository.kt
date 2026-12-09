@@ -2,6 +2,7 @@ package persona.core.data
 
 import persona.core.contracts.CoreText
 import persona.core.contracts.CoreText.Key
+import persona.core.contracts.AssistantSettingsChangedEvent
 import persona.core.contracts.Direction
 import persona.core.contracts.DirectionAgent
 import persona.core.contracts.DirectionCounts
@@ -62,6 +63,7 @@ class RealAssistantRepository(
     private var refreshVersion = 0L
     private val mutationVersions = mutableMapOf<String, Long>()
     private val appliedVersions = mutableMapOf<String, Long>()
+    private val roleSettingsVersions = mutableMapOf<String, Long>()
     private val activeRefreshes = mutableMapOf<Long, ActiveRefresh>()
     private var archiveIntentVersion = 0L
     private val pendingArchives = mutableMapOf<String, MutableMap<SessionKey, PendingArchive>>()
@@ -120,12 +122,12 @@ class RealAssistantRepository(
             conversationTagFilters = data["conversation_tag_filters"]?.let {
                 JsonCodec.decodeFromJsonElement<ConversationTagFilters>(it)
             } ?: ConversationTagFilters.Unsupported,
-            integrationsV2 = data.strictBooleanOrNull("integrations_v2"),
             todosV2 = data.strictBooleanOrNull("todos_v2"),
             timelineHighlights = data.strictBooleanOrNull("timeline_highlights"),
             agentsHighlights = data.strictBooleanOrNull("agents_highlights"),
             visualAnswersDensity = (data["visual_answers_density"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
             intelligentUiV1 = data.strictBooleanOrNull("intelligent_ui_v1"),
+            collaborationRoles = data.strictBooleanOrNull("collaboration_roles"),
         )
     }
 
@@ -175,13 +177,14 @@ class RealAssistantRepository(
         if (!selected(request) || restoredScope == request.key) return
         // The selected page changes before disk or network work, so old conversations cannot stay actionable.
         restoredScope = request.key
-        publish(cached[request.key]?.copy(manager = request.manager) ?: AssistantSnapshot(manager = request.manager, managerId = request.owner))
+        publish(cached[request.key]?.copy(manager = request.manager, collaborationRoles = null)
+            ?: AssistantSnapshot(manager = request.manager, managerId = request.owner))
         currentPins.value = preferences?.preferences?.value?.pins?.sessions?.mapNotNull(::sessionPath)?.toSet().orEmpty()
         if (request.key !in cached) {
             try {
                 val data = snapshots.restore<JsonObject>(request.key)
                 if (data != null && selected(request)) {
-                    val snapshot = applyPendingArchives(request.key, decode(data, request))
+                    val snapshot = applyPendingArchives(request.key, decode(data, request).copy(collaborationRoles = null))
                     cached[request.key] = snapshot
                     publish(snapshot)
                 }
@@ -223,6 +226,22 @@ class RealAssistantRepository(
                     Logger.getLogger(RealAssistantRepository::class.java.name).log(
                         Level.WARNING, "Assistant detail refresh failed; the list stands", e,
                     )
+                }
+            }
+        }
+        scope.launch {
+            events.filterIsInstance<AssistantSettingsChangedEvent>().mapNotNull { event ->
+                val transport = connection.current.value ?: return@mapNotNull null
+                val request = Request(transport, AssistantManagerChoice.current.value)
+                val owner = event.manager?.takeIf(String::isNotBlank)
+                request.takeIf { if (owner == null) it.manager == null else it.owner == owner }
+            }.collectLatest { request ->
+                try {
+                    refreshCollaborationRoles(request)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.getLogger(RealAssistantRepository::class.java.name).log(Level.WARNING, "Assistant settings refresh failed", e)
                 }
             }
         }
@@ -509,12 +528,12 @@ class RealAssistantRepository(
             val isSelected = connection.current.value === transport && currentChoice.shown == targetOwner
             val snapshot = if (isSelected) base else cached[key] ?: return@withLock
             val updated = snapshot.copy(
-                integrationsV2 = config.integrationsV2,
                 todosV2 = config.todosV2,
                 timelineHighlights = config.timelineHighlights,
                 agentsHighlights = config.agentsHighlights,
                 visualAnswersDensity = config.visualAnswersDensity ?: snapshot.visualAnswersDensity,
                 intelligentUiV1 = config.intelligentUiV1 ?: snapshot.intelligentUiV1,
+                collaborationRoles = config.collaborationRoles,
             )
             cached[key] = updated
             val version = ++refreshVersion
@@ -523,6 +542,23 @@ class RealAssistantRepository(
             if (isSelected) {
                 publish(updated)
             }
+        }
+    }
+
+    private suspend fun refreshCollaborationRoles(request: Request) {
+        val version = lock.withLock {
+            if (!selected(request) || restoredScope != request.key) return
+            ++refreshVersion
+        }
+        val data = request.transport.assistantOf(request.owner)
+        lock.withLock {
+            if (!selected(request) || restoredScope != request.key ||
+                version < maxOf(mutationVersions[request.key] ?: 0L, appliedVersions[request.key] ?: 0L)
+            ) return
+            val updated = base.copy(collaborationRoles = data.strictBooleanOrNull("collaboration_roles"))
+            roleSettingsVersions[request.key] = version
+            cached[request.key] = updated
+            publish(updated)
         }
     }
 
@@ -729,6 +765,9 @@ class RealAssistantRepository(
                                 directionNames = info.names,
                                 directionTree = info.tree,
                                 externalDirections = info.external,
+                                collaborationRoles = if ((roleSettingsVersions[request.key] ?: 0L) > version) {
+                                    base.collaborationRoles
+                                } else fresh.collaborationRoles,
                             )
                             val snapshot = applyPendingArchives(request.key, rawSnapshot)
                             pruneConvergedArchives(request.key)
@@ -847,7 +886,6 @@ class RealAssistantRepository(
                 put("main", snapshot.mainSession?.sessionId.orEmpty())
                 put("conversations", JsonArray(snapshot.conversations.map { JsonCodec.encodeToJsonElement(it) }))
                 snapshot.backgroundSupervisor?.let { put("background_supervisor", it) }
-                snapshot.integrationsV2?.let { put("integrations_v2", it) }
                 snapshot.todosV2?.let { put("todos_v2", it) }
                 snapshot.timelineHighlights?.let { put("timeline_highlights", it) }
                 snapshot.agentsHighlights?.let { put("agents_highlights", it) }

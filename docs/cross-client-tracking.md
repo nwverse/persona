@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
@@ -30,7 +31,7 @@
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
-| [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
+| [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [agent-engine-switch](#agent-engine-switch) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -52,10 +53,30 @@
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
-| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
-| [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
+| [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### park-watch-auto-approve
+
+**Title:** Default-off automatic command-watch approval · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Expose `assistant.park_watch_auto_approve` through `persona_settings` and the sparse Assistant settings API.
+   - Show a reversible advanced Agent-automation switch on Web, Apple and Android with localized forbidden-command boundaries.
+2. **Impact**: Owners can reduce repeated watch approval cards without relaxing Persona's forbidden-command rules.
+3. **Rollout**: Default off. When on, non-forbidden watch commands are admitted without reviewer or owner cards; forbidden commands, timeouts and round scoping are unchanged. Draft PR pending deployment and native visual verification.
+4. **Client status**:
+   - **Server** (`experiment`): Admission and restored-execution checks enforce the switch and log automatic admissions; focused regression and mutation checks pass. Pending integration deployment.
+   - **Web** (`experiment`): Standard and Settings v2 automation rows save and read back the switch; focused settings tests and typecheck pass. Light/dark visual review remains.
+   - **iOS** (`experiment`): Agent Follow-Up exposes the switch and sparse write; localized catalog check passes. Xcode build, simulator screenshots and Watch visual verification remain on a macOS host.
+   - **Android** (`experiment`): Assistant governance exposes the switch with en/zh-Hans/ja resources; translation check passes. JDK 21/Gradle compilation and visual verification remain.
+   - **Harmony** (`gap`): No native switch yet; the shared server setting remains available through `persona_settings` and other clients.
+5. **Exit bar**: Deploy the server setting, verify App/Web/Android controls in light and dark, and either add the Harmony control or record its product decision.
+6. **Evidence**:
+   - Issues: [#26458](https://github.com/nwverse/persona/issues/26458)
+   - Paths: `server/internal/assistant/park_watch.go`, `server/internal/assistant/profile.go`, `web/src/views/settings-v2/AutomationPage.tsx`, `apple/Persona/Views/Assistant/AgentFollowUp.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/settings/AssistantGovernanceSections.kt`
 
 ### task-dependencies-and-one-todo-home
 
@@ -70,13 +91,13 @@
 4. **Client status**:
    - **Server** (`gap`): Tasks lists every owner to-do while Personal To-dos is not loaded; after names any to-do; Core reads carry the prerequisite titles. Pending release.
    - **Web** (`gap`): Blocked by and Blocks sections with links, a task picker for Add blocker, plain wording, and to-do addresses opening in Tasks while Personal To-dos is off. Pending release.
-   - **iOS** (`gap`): Show blocked_by, gate titles and blocks, add a blocker picker, and route to-dos to Tasks while Personal To-dos is off.
+   - **iOS** (`gap`): Blocked by <title> on list rows, Blocked by and Blocks sections with links on the task page, an Add Blocker sheet with a task picker, and to-do links opening in Tasks while Personal To-dos is off (#26928). Pending release.
    - **Android** (`gap`): Android shows to-dos through the legacy list; prerequisites by title and the routing rule come with the Tasks split.
    - **Harmony** (`gap`): The task page still draws gates as kind, raw target and state; replace with Blocked by and Blocks.
 5. **Exit bar**: Every client shows a task's prerequisites by title with a link, lets the owner add one by picking a task, and opens every to-do where its list shows it.
 6. **Evidence**:
-   - Issues: [#26743](https://github.com/nwverse/persona/issues/26743), [#26774](https://github.com/nwverse/persona/issues/26774), [#26775](https://github.com/nwverse/persona/issues/26775)
-   - Paths: `docs/assistant/todos.md`, `schema/wire/task-wait.schema.json`, `web/src/views/tasks/TaskBlockers.tsx`, `server/internal/assistant/todo_pieces.go`
+   - Issues: [#26743](https://github.com/nwverse/persona/issues/26743), [#26774](https://github.com/nwverse/persona/issues/26774), [#26775](https://github.com/nwverse/persona/issues/26775), [#26928](https://github.com/nwverse/persona/issues/26928)
+   - Paths: `docs/assistant/todos.md`, `schema/wire/task-wait.schema.json`, `web/src/views/tasks/TaskBlockers.tsx`, `apple/Persona/Features/TasksKernel/CoreTaskBlockers.swift`, `server/internal/assistant/todo_pieces.go`
 
 ### automatic-memory-organization
 
@@ -295,13 +316,13 @@
 4. **Client status**:
    - **Server** (`shipped`): Supports `agent_session_archives`, archive origin metadata, and `include_archived=1` on exact session lookup and ranked search.
    - **Web** (`shipped`): Resolves cold-start archived deep links via `include_archived=1` (`runtime-session.ts`), renders archive views (`AgentArchives.tsx`), and includes archived rows in unified search (`runtime-search.ts`).
-   - **iOS** (`gap`): Renders `ArchivedAgentsView` for archive browsing, but lacks cold-start `include_archived=1` deep-link resolution and unified archived search parity.
+   - **iOS** (`shipped`): Resolves cold-start archive links, including short IDs, with archive-aware exact lookup and an older-hub `/info` fallback. Unified Agents search includes archived matches, and the archive list, transcript, and Session Overview show localized archive provenance.
    - **Android** (`gap`): Provides `AgentArchivesScreen` browsing, but lacks `include_archived=1` cold-start deep-link resolution and unified archived search parity.
    - **Harmony** (`shipped`): `AssistantSearch.ts`, `ClientModel.ets`, `AgentWorkspace.ets`, and `Conversation.ets` resolve cold-start archived deep links via `include_archived=1` (with `/info` fallback), render archive origin metadata, and include archived matches in unified search.
 5. **Exit bar**: Cold-start deep links to archived Agents open directly with origin metadata, and unified search returns archived matches via `include_archived=1` on iOS, Android, and Harmony.
 6. **Evidence**:
    - Issues: [#19902](https://github.com/nwverse/persona/issues/19902)
-   - Paths: `server/internal/hub/sessions_archived.go`, `server/internal/sessionlist/index.go`, `server/internal/sessionlist/params.go`, `web/src/lib/runtime-session.ts`, `web/src/lib/runtime-search.ts`, `web/src/views/agents/AgentArchives.tsx`, `apple/Persona/Views/Chats/ArchivedAgentsView.swift`, `android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt`, `harmony/entry/src/main/ets/core/AssistantSearch.ts`, `harmony/entry/src/main/ets/models/AgentWorkspace.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
+   - Paths: `server/internal/hub/sessions_archived.go`, `server/internal/sessionlist/index.go`, `server/internal/sessionlist/params.go`, `web/src/lib/runtime-session.ts`, `web/src/lib/runtime-search.ts`, `web/src/views/agents/AgentArchives.tsx`, `apple/Persona/App/HubPageRouting.swift`, `apple/Persona/Views/Assistant/AssistantFullSearch.swift`, `apple/Persona/Views/Chats/ArchivedAgentsView.swift`, `android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt`, `harmony/entry/src/main/ets/core/AssistantSearch.ts`, `harmony/entry/src/main/ets/models/AgentWorkspace.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
 
 ### remote-file-conflict-edit-zip
 
@@ -747,13 +768,13 @@
 4. **Client status**:
    - **Server** (`shipped`): First-share enrollment (`AutoEnrollFirstShareDevice`), the sharing site setting (`server/internal/hub/sharing_site.go`) and `show_tools` for Persona conversation shares (#26515).
    - **Web** (`shipped`): `web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the header Share button and menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515).
-   - **iOS** (`gap`): `AgentSharingSheet` and `AssistantTopBar` still follow the earlier flow; the changes are listed in #26515's PR.
+   - **iOS** (`shipped`): `AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899).
    - **Android** (`gap`): `AgentShareSheet` still follows the earlier flow (#26554).
    - **Harmony** (`gap`): `AgentSharingSheet.ets` still follows the earlier flow (#26555).
 5. **Exit bar**: Every client opens one Share sheet from the conversation header that lists missing prerequisites with their fixes, sets the sharing address, shows links with Stop sharing, and previews Markdown losslessly.
 6. **Evidence**:
-   - Issues: [#26515](https://github.com/nwverse/persona/issues/26515), [#26554](https://github.com/nwverse/persona/issues/26554), [#26555](https://github.com/nwverse/persona/issues/26555)
-   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/db/owner_subjects.go`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingSheet.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareSheet.kt`, `harmony/entry/src/main/ets/components/AgentSharingSheet.ets`
+   - Issues: [#26515](https://github.com/nwverse/persona/issues/26515), [#26554](https://github.com/nwverse/persona/issues/26554), [#26555](https://github.com/nwverse/persona/issues/26555), [#26838](https://github.com/nwverse/persona/issues/26838)
+   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/db/owner_subjects.go`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingSheet.swift`, `apple/Persona/Views/Settings/SharingSiteSettingsView.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareSheet.kt`, `harmony/entry/src/main/ets/components/AgentSharingSheet.ets`
 
 ### share-default-hub-address
 
@@ -769,10 +790,10 @@
 4. **Client status**:
    - **Server** (`shipped`): Defaults conversation sharing to the hub's or entry hub's public address, propagates sharing dispatch targets across mesh entry hubs, and keeps strict CSP/noindex/no-credential protections (#26752).
    - **Web** (`shipped`): Accepts same-origin share links (`web/src/sharing/model.ts`), adds private-network guidance and one-click fix (`web/src/sharing/SharingDialog.tsx`), and makes separate sharing address optional with revert (`web/src/views/settings/SharingSiteSettings.tsx`) (#26752).
-   - **iOS** (`gap`): `AgentSharePublicURLValidator` in `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift` still rejects same-origin URLs and the sharing UI needs #26752 updates (listed in #26752's PR).
+   - **iOS** (`shipped`): Accepts same-origin share links (`AgentSharePublicURLValidator`), reads `default_origin`/`private_network`/`source`, guides private-network hubs with one-click Use this address, and makes separate sharing address optional with Use hub address revert in Settings › Hub › Sharing links (#26838, #26899).
    - **Android** (`gap`): `AgentShareModel` and `AgentShareSheet` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26768).
    - **Harmony** (`gap`): `AgentSharing.ts` and `AgentSharingSheet.ets` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26769).
 5. **Exit bar**: Every client accepts same-origin share links, shares out of the box when the hub has a public address, treats a separate sharing address as optional, and explains private-network hubs with a one-click fix where available.
 6. **Evidence**:
-   - Issues: [#26752](https://github.com/nwverse/persona/issues/26752), [#26768](https://github.com/nwverse/persona/issues/26768), [#26769](https://github.com/nwverse/persona/issues/26769)
-   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/hub/sharing_http.go`, `web/src/sharing/model.ts`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareModel.kt`, `harmony/entry/src/main/ets/core/AgentSharing.ts`
+   - Issues: [#26752](https://github.com/nwverse/persona/issues/26752), [#26768](https://github.com/nwverse/persona/issues/26768), [#26769](https://github.com/nwverse/persona/issues/26769), [#26838](https://github.com/nwverse/persona/issues/26838)
+   - Paths: `server/internal/hub/sharing_site.go`, `server/internal/hub/sharing_http.go`, `web/src/sharing/model.ts`, `web/src/sharing/SharingDialog.tsx`, `web/src/views/settings/SharingSiteSettings.tsx`, `docs/server/agent-sharing.md`, `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift`, `apple/Persona/Views/Settings/SharingSiteSettingsView.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareModel.kt`, `harmony/entry/src/main/ets/core/AgentSharing.ts`

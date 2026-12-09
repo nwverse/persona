@@ -52,7 +52,7 @@ type AssistantMachine struct {
 
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
-	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects the runtime-neutral form when slim.
+	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects runtime-neutral guidance.
 	PromptRuntimeSlim bool
 	NonClaude         bool
 
@@ -1103,6 +1103,8 @@ type Relay struct {
 	Hop, MaxHops      int
 	Language          string
 	Text              string
+	// Priority is optional ("urgent" or "p0"); empty leaves the rendered prompt byte-identical.
+	Priority string
 	// Quote: the owner's own message the sender carried, as the hub verified it (#3822); nil sends none.
 	Quote *RelayQuote
 }

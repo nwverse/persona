@@ -42,7 +42,8 @@ import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
-import { BYPASS_MODE, BYPASS_WARNING, effortTitle, listedModeOption, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
+import { permissionModeLook, permissionModeToneClass } from "../lib/header-mode";
+import { BYPASS_MODE, bypassWarning, effortTitle, listedModeOption, modeTitle, permissionModes } from "../lib/session-actions";
 import {
   clearRecentSetups, forgetSetup, formHolds, loadRecentSetups, machineModel, recentCards, rememberSetup, setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../lib/recent-setups";
@@ -856,7 +857,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // its runtime narrows permission_modes), or the permission modes a launcher lists (Paseo's other providers) and the
   // efforts its model lists, or Codex's reported efforts alone
   const { agyModes, claudeModes, providerModes } = launcherPermissionKinds(agent, listEntry, nativeOmp);
-  const claudeModeOptions = agyModes ? PERMISSION_MODES.filter((m) => agyModes.includes(m.id)) : PERMISSION_MODES;
+  const claudeModeOptions = agyModes ? permissionModes().filter((m) => agyModes.includes(m.id)) : permissionModes();
   const effectiveClaudeMode = agyModes && mode && !agyModes.includes(mode) ? "" : mode;
   const resolvedDefaultPermissionMode = (!explicitRoute ? (followed?.permission_mode || listEntry?.default_permission_mode) : listEntry?.default_permission_mode) || "";
   const resolvedClaudeDefault = resolvedDefaultPermissionMode && (!agyModes || agyModes.includes(resolvedDefaultPermissionMode)) ? resolvedDefaultPermissionMode : "";
@@ -1967,14 +1968,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               </div>
               <p className={cx("mt-1.5 text-[11.5px]", resolvedClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
                 {effectiveClaudeMode === BYPASS_MODE
-                  ? BYPASS_WARNING
+                  ? bypassWarning()
                   : effectiveClaudeMode
                     ? claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")
                     : resolvedClaudeDefault
                       ? t("newagent.permission_mode_resolved", {
                         mode: modeTitle(resolvedClaudeDefault),
                         detail: resolvedClaudeDefault === BYPASS_MODE
-                          ? BYPASS_WARNING
+                          ? bypassWarning()
                           : claudeModeOptions.find((m) => m.id === resolvedClaudeDefault)?.detail ?? t("newagent.permission_mode_hint"),
                       })
                       : t("newagent.permission_mode_hint")}
@@ -1998,7 +1999,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               </div>
               <p className={cx("mt-1.5 text-submeta", resolvedProviderMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
                 {resolvedProviderMode === BYPASS_MODE
-                  ? BYPASS_WARNING
+                  ? bypassWarning()
                   : !providerMode && resolvedProviderDefault
                     ? t("newagent.permission_mode_resolved", {
                       mode: listedModeOption(resolvedProviderDefault).title,
@@ -2093,15 +2094,16 @@ function RecentSetups({ cards, machines, names, picked, onPick, onForget, onClea
           const s = c.setup;
           const on = picked === setupKey(s);
           const claude = s.agent_type === "claude";
+          const bypassLook = permissionModeLook(BYPASS_MODE);
           // the launcher by its display name (#5029), its startup ID in the card's tooltip; an rc alias keeps its ID in mono
           const runsOn = s.launcher ? namedLauncher(s.launcher, names) : null;
           const runsId = runsOn ? providerIdNote(runsOn) : "";
           const parts: React.ReactNode[] = [
             runsOn ? <span key="l" className={cx(!runsId && "font-mono")}>{providerTitle(runsOn)}</span> : t("newagent.follow_model_settings"),
             s.model && <span key="m" className="font-mono">{s.model}</span>,
-            // "Allow everything" said with the warning it has in the form
+            // "Allow everything" uses the shared mode glyph and tone, not a hard-coded colour (#27077)
             claude && s.mode && (s.mode === BYPASS_MODE
-              ? <span key="p" className="inline-flex items-center gap-0.5 font-medium text-orange"><Icon name="warning" size={11} className="shrink-0" />{modeTitle(s.mode)}</span>
+              ? <span key="p" className={cx("inline-flex items-center gap-0.5 font-medium", permissionModeToneClass(bypassLook.tone))}><Icon name={bypassLook.icon} size={11} className="shrink-0" />{modeTitle(s.mode)}</span>
               : modeTitle(s.mode)),
             claude && s.effort && effortTitle(s.effort),
             !c.online && t("machines.offline"),

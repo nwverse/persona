@@ -154,6 +154,7 @@ todos.write          DELETE /api/v1/tasks/{id}/external-run
 -                    DELETE /api/v1/todos/{id}
 todos.write          DELETE /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    DELETE /api/v1/todos/{id}/blockers/{blockerId}
+-                    DELETE /api/v1/todos/{id}/decision-later
 todos.write          DELETE /api/v1/todos/{id}/external-run
 -                    DELETE /api/v1/todos/{id}/seen
 -                    DELETE /api/v1/todos/{id}/someday
@@ -223,6 +224,7 @@ assistant.ask        GET /api/v1/assistant
 -                    GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview/{preview_id}
 -                    GET /api/v1/assistant-shares/{share_id}
 -                    GET /api/v1/assistant-shares/{share_id}/messages
+-                    GET /api/v1/assistant/admission
 -                    GET /api/v1/assistant/ai-search/models
 -                    GET /api/v1/assistant/attention
 -                    GET /api/v1/assistant/autonomy/audit
@@ -1205,6 +1207,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/agents/triage
 -                    PUT /api/v1/agents/turn-changes/settings
 -                    PUT /api/v1/assistant
+-                    PUT /api/v1/assistant/admission
 -                    PUT /api/v1/assistant/attention
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/group
@@ -1344,6 +1347,7 @@ todos.write          PUT /api/v1/tasks/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    PUT /api/v1/todos/{id}/category
 -                    PUT /api/v1/todos/{id}/category/rule
+-                    PUT /api/v1/todos/{id}/decision-later
 todos.write          PUT /api/v1/todos/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/repositories
 todos.write          PUT /api/v1/todos/{id}/repositories/{repo_id}/links

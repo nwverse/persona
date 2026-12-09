@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	DiscoveredOptInKey  = "execution.discovered_opt_in"
-	PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+	DiscoveredOptInKey      = "execution.discovered_opt_in"
+	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
+	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
 )
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
@@ -135,6 +136,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Set a token count to override that threshold explicitly, or 0 to restore the 75% default. " +
 				"Independent of assistant.idle_auto_compact_tokens, which governs idle-time and pre-release compaction",
 			Value: "0 (default 75% of effective window), or a whole number from 10000 to 10000000",
+		},
+		"assistant.main_auto_compact_turn_end": {
+			Title: "Compact main chat at turn end before supervision wakes",
+			About: "off (the default): keeps the standard settle delay and waits for queued relays to clear before post-turn " +
+				"auto-compaction. When on (with assistant.idle_auto_compact enabled), an over-threshold main chat compacts " +
+				"shortly after turn end (5s settle cap) and ahead of queued or direct unattended supervision wakes, " +
+				"without interrupting owner messages or card answers. Pair with assistant.main_auto_compact_tokens (down to 10000) " +
+				"for a lower threshold",
+			Value: "true or false",
 		},
 		"assistant.agy_idle_auto_compact": {
 			Title: "Compact idle Antigravity sessions",
@@ -581,6 +591,18 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next check (every 30 seconds), to questions already waiting too",
 			Value: "a whole number from 0 to 1440 minutes",
 		},
+		ParkWatchAutoApproveKey: {
+			Title: "Allow all permitted command watches without approval",
+			About: "off (the default): command watches keep the usual reviewer and owner approval cards, except built-in " +
+				"read-only queries and commands already approved for the same computer and exact command. on: every watch " +
+				"command except the commands Persona already forbids is admitted without a card, including commands that " +
+				"would otherwise need the owner. Forbidden credential and secret-path reads, destructive or privileged " +
+				"operations, redirection and shell pipelines stay refused. The switch applies to new admissions and restored " +
+				"watches at their next execution; turning it off restores the usual approval requirement. Only the owner " +
+				"can change this key: even in autonomous mode persona_settings asks for the owner's card. Execution timeouts " +
+				"and watch round limits never change. Each automatic admission is written to the hub log",
+			Value: "true or false",
+		},
 		"assistant.background_supervisor_keeps_context": {
 			Title: "The background supervisor keeps every round in context",
 			About: "off (the default): each round of the background supervisor starts from its first turn, in the same conversation: " +
@@ -600,6 +622,21 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"messages, patrols, follow-ups, task notices) are left out, so the next conversation starts lighter. The " +
 				"summary is carried over either way, and nothing is deleted. Applies from the next new main conversation",
 			Value: "true or false",
+		},
+		"assistant.urgent_relay": {
+			Title: "Urgent inter-conversation messages",
+			About: "off (the default): conversation_send messages keep standard FIFO queueing and the 2-minute post-user quiet wait. " +
+				"on: urgent and p0 conversation_send messages jump ahead of normal queued relays and skip the 2-minute quiet window; " +
+				"authorized interrupt: true requests (from main or carrying verified owner words) reuse native Interject preemption on " +
+				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
+			Value: "true or false",
+		},
+		"assistant.relay_queue_alert_minutes": {
+			Title: "Queue-wait timeout reminder for conversation messages",
+			About: "0 (the default): queued wake-intended conversation_send messages wait silently until delivered. " +
+				"A number of minutes (1-1440): sends a single observable reminder back to the sender once a queued message waits " +
+				"at least that long without delivery, naming the target conversation's current wait reason and elapsed wait",
+			Value: "a whole number from 0 to 1440 minutes",
 		},
 		"assistant.chat_reply_relay": {
 			Title: "Tell chats where it wrote as me about new replies",
@@ -831,6 +868,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.idle_auto_compact_minutes":           "title_idle_auto_compact_minutes",
 	"assistant.idle_auto_compact_tokens":            "title_idle_auto_compact_tokens",
 	"assistant.main_auto_compact_tokens":            "title_main_auto_compact_tokens",
+	"assistant.main_auto_compact_turn_end":          "title_main_auto_compact_turn_end",
 	"assistant.agy_idle_auto_compact":               "title_agy_idle_auto_compact",
 	"assistant.agy_idle_auto_compact_minutes":       "title_agy_idle_auto_compact_minutes",
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
@@ -886,6 +924,9 @@ var CardTitleKeys = map[string]string{
 	"assistant.stale_todo_brief_after_minutes":      "title_stale_todo_brief_after_minutes",
 	"assistant.stale_todo_owner_after_minutes":      "title_stale_todo_owner_after_minutes",
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
+	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
+	"assistant.urgent_relay":                        "title_urgent_relay",
+	"assistant.relay_queue_alert_minutes":           "title_relay_queue_alert_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
 	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",

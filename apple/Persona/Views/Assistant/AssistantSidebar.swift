@@ -1069,8 +1069,7 @@ struct AssistantSidebar: View {
             } label: {
                 HStack(spacing: Theme.Space.xs) {
                     Text(text).font(Theme.Font.captionStrong).foregroundStyle(.secondary).lineLimit(1)
-                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.label).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(folded.wrappedValue ? 0 : 90))
+                    DisclosureChevron(open: !folded.wrappedValue).font(Theme.Font.label).foregroundStyle(Theme.accent)
                     Spacer(minLength: 0)
                 }
                 .modifier(SidebarHeadingBox())
@@ -1973,6 +1972,8 @@ extension AssistantSidebar {
         let directions = AssistantSidebarGroups.directions(
             all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
         if !directions.isEmpty {
+            let directionIDs = directions.map(\.id)
+            let canReorderDirections = directions.count > 1
             heading(String(localized: "Directions")) { EmptyView() }
             // Each tappable direction folds open to its to-dos (#4352). A targetless outside direction is deliberately
             // plain content: no button, disclosure, conversation menu or swipe (#8236). The secretary group has no row.
@@ -1983,14 +1984,17 @@ extension AssistantSidebar {
                 AssistantSidebarDirection(
                     direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
                     id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
-                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key) { shades in
+                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key,
+                    canMove: canReorderDirections) { shades in
                     if let session = entry.session {
-                        row(session, named: model.directionNames[entry.id], drawsShade: shades)
+                        row(session, named: model.directionNames[entry.id], drawsShade: shades,
+                            leaderOrder: canReorderDirections ? directionIDs : nil)
                     } else {
                         outsideRow(entry, named: name, selected: selected, drawsShade: shades)
                     }
                 }
             }
+            .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
         let recent = AssistantSidebarGroups.recent(all, leaders: model.assistantLeaders, main: main,
                                                    background: model.assistantConfig?.backgroundSupervisor,
@@ -2164,11 +2168,9 @@ extension AssistantSidebar {
                 // The Tab Bar layout's drawer keeps the fold's chevron by the name, as the web's Recent does (#24480);
                 // the heading still folds from anywhere across the row.
                 if !tabDrawer { Spacer(minLength: 0) }
-                ThemedIcon(Theme.Icon.disclosure)
+                DisclosureChevron(open: open)
                     .font(Theme.Font.captionStrong)
-                    .foregroundStyle(Color.secondary)
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .animation(Theme.Motion.state, value: open)
+                    .foregroundStyle(Theme.accent)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Theme.Space.m)
@@ -2207,8 +2209,9 @@ extension AssistantSidebar {
     /// `drawsShade` false: a direction's row with its fold chevron beside it, which draws the shade across both (#4352).
     /// `said`: the message a search found it by (#6284), shown under its title and opened at.
     /// `among`: the ids of the list the user can arrange it in (Recent, #23285): its menu moves it up and down there.
+    /// `leaderOrder`: the visible pinned direction ids (#26887): its menu moves it up and down among Directions.
     private func row(_ s: Session, named: String? = nil, drawsShade: Bool = true, said: AssistantSearchAnswer.Hit? = nil,
-                     among: [String]? = nil) -> some View {
+                     among: [String]? = nil, leaderOrder: [String]? = nil) -> some View {
         let selected = s.key == current
         let isMain = s.key == model.assistantMain
         // The main conversation and the hub's built-in background supervisor (#5083) stay: no Archive, Pin or End.
@@ -2283,7 +2286,7 @@ extension AssistantSidebar {
         }
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
-        .modifier(SidebarRowMenu(arranges: among != nil, menu: {
+        .modifier(SidebarRowMenu(arranges: among != nil || leaderOrder != nil, menu: {
             if model.manualRead(in: s.key.group), s.state == .unread {
                 Button { model.markSeen(s.key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
             }
@@ -2308,6 +2311,7 @@ extension AssistantSidebar {
                 }
             }
             if !kept, let among { ConversationOrderMenu(id: s.sessionID, shown: among) }
+            if !kept, let leaderOrder { LeaderOrderMenu(id: s.sessionID, shown: leaderOrder) }
             Button {
                 UIPasteboard.general.string = s.sessionID
                 model.toast = Toast(String(localized: "Session ID Copied"), style: .success)
@@ -2780,8 +2784,8 @@ private struct AssistantSidebarSpace<Conversation: View>: View {
                         .scaledFrame(width: Theme.Sidebar.glyphColumn)
                     Text(track.name).font(Theme.Font.labelStrong).lineLimit(1)
                     Spacer(minLength: Theme.Space.xs)
-                    ThemedIcon(Theme.Icon.disclosure)
-                        .rotationEffect(.degrees(folded ? 0 : 90))
+                    DisclosureChevron(open: !folded)
+                        .foregroundStyle(Theme.accent)
                 }
                 .padding(Theme.Space.m)
                 .tapTargetHeight()

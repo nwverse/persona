@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -318,6 +319,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_question_timeout_minutes"))
 		return
 	}
+	if m := in.RelayQueueAlertMinutes; m != nil && (*m < 0 || *m > relaypriority.MaxQueueAlertMinutes) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_relay_queue_alert_minutes"))
+		return
+	}
 	if n := in.IdleAutoCompactTokens; n != nil && (*n < minIdleAutoCompactTokens || *n > maxIdleAutoCompactTokens) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_tokens"))
 		return
@@ -571,6 +576,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 				n := *in.MainAutoCompactTokens
 				v.MainAutoCompactTokens = &n
 			}
+		}
+		if in.MainAutoCompactTurnEnd != nil {
+			v.MainAutoCompactTurnEnd = in.MainAutoCompactTurnEnd
 		}
 		applyIdleAutoRotate(v, in.Settings)
 		if in.AgyIdleAutoCompact != nil {
@@ -871,6 +879,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.QuestionTimeoutMinutes != nil {
 			v.QuestionTimeoutMinutes = in.QuestionTimeoutMinutes
+		}
+		if in.ParkWatchAutoApprove != nil {
+			v.ParkWatchAutoApprove = in.ParkWatchAutoApprove
+		}
+		if in.RelayQueueAlertMinutes != nil {
+			v.RelayQueueAlertMinutes = in.RelayQueueAlertMinutes
 		}
 		if in.SupervisionTriage != nil {
 			v.SupervisionTriage = in.SupervisionTriage

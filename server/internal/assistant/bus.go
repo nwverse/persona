@@ -206,12 +206,13 @@ func NewBusHub(o BusOptions) *BusHub {
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
 				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes}
 			capabilities = append(capabilities, taskCapabilities()...)
+			capabilities = append(capabilities, assistantwire.CapabilityTodoDecisionLater)
 			if reviewEnabled {
 				capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 			}
 			capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityFeedTail,
 				assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
-				assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles)
+				assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, devicewire.CapabilityTerminalOutput)
 			b.mu.Lock()
 			svc := b.svc
 			b.mu.Unlock()
@@ -908,6 +909,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return map[string]any{}, s.larkModule().Guest(ctx, p)
 	case assistantwire.MethodFeishuView:
 		return s.FeishuView(ctx), nil
+	case assistantwire.MethodFeishuMenu:
+		var p FeishuMenu
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		return map[string]any{}, s.FeishuMenu(ctx, p)
 	case assistantwire.MethodFleetAsk:
 		return handleBusRequest(ctx, assistantwire.FleetAskMethod, decode, func(ctx context.Context, p assistantwire.FleetAskParams) (proto.Resolution, error) {
 			return s.askHub(ctx, p.Interaction)

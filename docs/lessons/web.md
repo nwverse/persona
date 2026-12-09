@@ -1,5 +1,14 @@
 # Lessons: web UI and interactions
 
+## A box that scrolls itself needs every ancestor to stop growing (#27121)
+
+Personal To-dos put the shared calendar in a page container with `overflow-y-auto` and a child without `min-h-0`, so
+the day's 1,152 px axis stretched the page instead of scrolling inside its own box. Nothing looked broken in a test:
+the calendar's `scrollTop = …` (open at the moment or the first to-do) silently hit a box with nothing to scroll, the
+day opened at 0:00, and its head and All day row scrolled away with the page. A view that scrolls inside itself (an
+axis, a board) needs `min-h-0` on every flex ancestor and no scrolling ancestor; check it in a browser by comparing the
+inner box's `scrollHeight` with its `clientHeight` after the page loads.
+
 ## Apply Markdown rendering limits to blocks (#26219)
 
 An oversized card can make a reply exceed the parser's budget even when its prose is short. Split card fences with the Hub's
@@ -2056,3 +2065,12 @@ test: the fixture gave a due bucket's `todo_ids` as plain strings, and `TodoBoar
 branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run typecheck`; build wire ids in fixtures
 with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
 written.
+
+## A verdict on the session row reaches only the latest turn (#27007)
+
+The hub classifies a failed turn on the session row (`turn_error_kind`, `turn_error_resets_at`), and the chat draws that
+verdict on its last error line only. An earlier turn has just its transcript item. Since #26970 an Antigravity quota
+refusal is such an item (`API Error: Individual quota reached. … Resets in 91h5m36s.`): the latest turn read "Usage limit
+· resets …" while the one before it read the generic "Model request failed". When the hub reads a meaning from an
+error's text, the client reads the item's text with the same rule (`assistantwire.AgyQuotaText` and `agyQuotaLimit` in
+`web/src/lib/api-errors.ts`), and a relative reset counts from the item's own time, not from now.

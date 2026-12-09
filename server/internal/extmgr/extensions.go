@@ -113,10 +113,15 @@ type ExtensionView struct {
 	// MarketSignature: how an extension installed from a market was verified (extension_market_keys.go).
 	// State: official | signed | key_removed | unsigned | market_invalid.
 	MarketSignature *MarketSignatureView `json:"market_signature,omitempty"`
+	// ShadowedMarket: a registered market offering the same ID as a locally installed non-market extension.
+	ShadowedMarket *ExtensionShadowedMarket `json:"shadowed_market,omitempty"`
 
 	// manifest carries the immutable declaration used for this view into detailOut.
 	manifest *extension.Manifest
 }
+
+// ExtensionShadowedMarket aliases the contract wire shape describing a shadowed market entry.
+type ExtensionShadowedMarket = extwire.ExtensionShadowedMarket
 
 // ExtensionAttached is how an attached extension is connected (docs/extensions/extensions.md "Attached extensions").
 type ExtensionAttached struct {
@@ -495,6 +500,7 @@ func (ps *extensions) view(ctx context.Context, p *extension.Extension) Extensio
 		ps.h.extensionUpgrades().decorate(ctx, &v, p)
 		ps.h.decorateMarketMetadata(ctx, &v, p)
 		v.MarketSignature = ps.h.marketSignatureOf(ctx, p)
+		v.ShadowedMarket = ps.h.shadowedMarketOf(ctx, p)
 		ps.h.decorateInstalledLogo(&v, p)
 	}
 	if v.Auth = ps.authView(p, ps.h.contextLang(ctx)); v.Auth != nil && ps.h != nil {
@@ -1473,7 +1479,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return ps.kbProviderCall(ctx, p, hp, settingsEpoch, method, params)
 		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc":
 			return ps.extensionKBCall(ctx, id, method, params)
-		case "assistant.conversations", "assistant.messages", "assistant.memory", assistantwire.MethodAssistantEntriesList,
+		case "assistant.conversations", "assistant.messages", assistantwire.MethodAssistantSessionPlaces, "assistant.memory", assistantwire.MethodAssistantEntriesList,
 			assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantMemoryDeliveriesList: // assistant.read, assistant.memory.read, assistant.entries.read (extension_assistant_read.go)
 			return ps.extensionAssistantCall(ctx, id, method, params)
 		case assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw: // assistant.entries.write (rulebook_tokens.go)

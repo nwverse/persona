@@ -104,7 +104,7 @@ enum SettingsV2Registry {
             case .models, .modelConfiguration: self = .models
             case .agents, .templates, .claude, .codex, .agy, .repositories: self = .agents
             case .integrations: self = .integrations
-            case .pairing, .phoneData, .computers, .hubs, .hub, .publishedPages: self = .devices
+            case .pairing, .phoneData, .computers, .hubs, .hub, .sharingLinks, .publishedPages: self = .devices
             case .about, .labs: self = .labs
             default: return nil
             }

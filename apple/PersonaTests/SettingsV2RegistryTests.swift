@@ -28,7 +28,8 @@ struct SettingsV2RegistryTests {
 
         #expect(categories.filter(\.assistantScoped) == [.models, .assistant, .automation, .agents, .integrations])
 
-        #expect(Set(Registry.entries(in: .devices, for: model).map(\.page)).isSuperset(of: [.pairing, .phoneData, .computers, .hubs, .hub]))
+        let devicePages = Set(Registry.entries(in: .devices, for: model).map(\.page))
+        #expect(devicePages.isSuperset(of: [.pairing, .phoneData, .computers, .hubs, .hub, .sharingLinks]))
         #expect(Set(Registry.entries(in: .labs, for: model).map(\.page)) == [.about, .labs])
         #expect(Set(Registry.links(to: [.persona, .managers, .knowledgeSelection, .skills], for: model).map(\.page)) ==
                 [.persona, .managers, .knowledgeSelection, .skills])
@@ -158,7 +159,7 @@ struct SettingsV2RegistryTests {
         let model = try makeModel(demo: true)
         let devices = Registry.entries(in: .devices, for: model).map(\.page)
         #expect(devices.contains(.pairing))
-        #expect(!devices.contains(.hub) && !devices.contains(.hubs))
+        #expect(Set(devices).isDisjoint(with: [.hub, .hubs, .sharingLinks]))
         #expect(Registry.destination(for: .labs, model: model) == .about)
         #expect(Registry.links(to: [.managers, .repositories], for: model).isEmpty)
         #expect(!Registry.entries(in: .automation, for: model).contains { $0.page == .sent })

@@ -27,7 +27,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
   ]],
   ["persona", { category: "automation" }, [
-    "inbox-twin", "routines", "watches", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
+    "inbox-twin", "routines", "watches", "park-watch-auto-approve", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
     "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust",
     "agents", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "delivery-gate", "orchestration-policy", "claude-interactive", "main-auto-rotate", "triage", "triage-decide",
@@ -72,6 +72,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "configuration-assistant-collaboration-roles-collaboration_roles",
     "configuration-assistant-agents-highlights-agents_highlights",
     "configuration-assistant-worktree-build-cache-worktree_build_cache", "configuration-terminal-renderer",
+    "configuration-terminal-local-output-local_output",
     "configuration-sidebar-derived-nav-derived_nav",
   ]],
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
@@ -125,8 +126,8 @@ describe("Settings v2 search destinations", () => {
     const extraOwners: Record<string, SettingsV2Route["category"]> = {
       // AppearanceCustomization + AppearancePage
       "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance",
-      // MemoryPage, RepositoriesPage, SkillsPage
-      knows: "memory", repositories: "repositories", "cli-skills": "skills", "saved-prompts": "skills",
+      // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
+      knows: "memory", repositories: "repositories", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation",
     };
     expect(new Set(V2_EXTRA_SEARCH.map(({ anchor }) => anchor))).toEqual(new Set(Object.keys(extraOwners)));
     for (const { anchor, labelKey } of V2_EXTRA_SEARCH) {

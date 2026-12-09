@@ -67,7 +67,7 @@ type Node struct {
 	managerNetTunnel          atomic.Bool
 	managerRouteLeases        atomic.Bool
 	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
-	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries
+	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
 	worktreeCacheSweepRunning atomic.Bool
 	routeFences               routeFenceState
 	netTunnels                netTunnelState
@@ -243,6 +243,7 @@ type Node struct {
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
 	agyMetas        *lru[string, *agyMetaEntry]
+	agyScreenErrs   *lru[string, *agyScreenErrors] // conversation -> errors agy showed only on its screen (agyscreenerror.go)
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
@@ -294,6 +295,7 @@ type Node struct {
 	heldSends           heldSendLog                       // messages outside Claudes held, by session (heldsend.go)
 	heldScans           heldScanCache                     // memoized transcript-take verdicts for held records (held_scan_cache.go)
 	terms               map[string]*termStream            // session id -> its terminal streaming to the hub (terminal.go)
+	termOutput          localTermOutput                   // local read-only sockets attached to a Hub watch
 	fulls               map[string]*fullClient            // client id -> a full herdr client running for the web (fullclient.go)
 	focus               focusState                        // focus sync for the full views (focus.go)
 	suggests            map[string]*suggestState          // session id -> Claude's suggested next message (suggestion.go)
@@ -348,7 +350,7 @@ type Node struct {
 	channelStarts   channelStartBook  // receipts for plugin-channel first turns
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
 	typing          typingLocks       // one send at a time per session (sendsafe_turns.go)
-	goalGuard       codexGoalGuards   // Codex goals paused while their Agent waits (codex_goal_guard.go)
+	goalSync        codexGoalSyncBook // one pause/resume attempt per task wait generation (codex_goal_sync.go)
 	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
 	recovery        typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
 	sendOrder       sendQueue         // sends waiting for a start, in the order they came (sendsafe_turns.go)
@@ -740,8 +742,9 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
 	n.peer.ReadLimit = nodeproto.RPCReadLimit
-	// What the node sends hides the values handed to Agent starts (secretenv.go): every line, as it goes out.
-	n.peer.LineFilter = n.handoffs().scrub.filter
+	// Every outbound line hides values handed to Agent starts (secretenv.go).
+	// Terminal frames have already been scrubbed for both output paths.
+	n.peer.LineFilter = n.scrubRPCLine
 	if n.updater != nil {
 		n.peer.LineWritten = updateResponseWritten(n.updater.ResponseWritten)
 	}
@@ -752,6 +755,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	if n.resumeWindow > 0 { // a resident node's: the connection outlives a transport that ends (attach_resume.go)
 		n.peer.EnableResume(n.resumeWindow)
 		n.peer.OnLost = func(err error) {
+			n.revokeLostTerminalOutput()
 			n.logger.Printf("connection lost (%v): kept %s for the manager to resume", err, n.resumeWindow)
 		}
 	}
@@ -769,7 +773,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		if closer, ok := r.(io.Closer); ok {
 			_ = closer.Close()
 		}
-	})
+	}, n.termOutput.revokeAll)
 	defer n.reload.peer(n.peer, nil)
 	// A tool call whose caller went away (the assistant's turn stopped, a hook killed) ends on the hub too: an
 	// approval it was waiting on is withdrawn, not left to run the call when allowed later (#2597).
@@ -867,6 +871,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer n.switches().leave(n) // the records of a switch still running go to the next connection's Node
 	// First once the connection ended: the hook events it never sent are in the spool before the next one replays it.
 	defer n.hookOut.wait(5 * time.Second)
+	defer n.termOutput.revokeAll()
 	return n.peer.Serve(ctx, r)
 }
 
@@ -1163,6 +1168,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return r, err
 	}
 	switch method {
+	case devicewire.MethodTerminalOutputGrant, devicewire.MethodTerminalOutputUpdate:
+		return n.terminalOutputRPC(ctx, method, params)
 	case "session.share_projection":
 		return n.shareProjection(ctx, params)
 	case devicewire.MethodCloseTaskTerminal:
@@ -1229,6 +1236,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ResumeSessionID         string                         `json:"resume_session_id"`
 		ResumeAutomatic         bool                           `json:"resume_automatic"`
 		A2AWakeOnSend           bool                           `json:"a2a_wake_on_send"`
+		A2APriority             string                         `json:"a2a_priority"`
+		A2AInterrupt            bool                           `json:"a2a_interrupt"`
 		ResumeOutsideHealth     bool                           `json:"resume_outside_health"` // session.start: an extension's resume the hub does not list (resumeOutsideHealth)
 		Host                    string                         `json:"host"`                  // session.start: the enabled host to open in ("" the default host, #2576)
 		TaskID                  string                         `json:"task_id"`
@@ -1380,10 +1389,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// This path is called by the manager's delivery queue. The separate
 		// method prevents older nodes from ignoring the idle-only guard.
 		id := n.resolveSessionAlias("session.send", p.SessionID)
-		if err := n.a2aSessionReady(ctx, id, p.A2AWakeOnSend, true); err != nil {
+		a2aOpt := a2aPriorityOpts{Priority: p.A2APriority, Interrupt: p.A2AInterrupt}
+		if err := n.a2aSessionReadyFor(ctx, id, p.A2AWakeOnSend, true, a2aOpt); err != nil {
 			return nil, err
 		}
-		return n.handleMethod(context.WithValue(ctx, a2aIdleKey{}, p.A2AWakeOnSend), "session.send", params)
+		sctx := context.WithValue(ctx, a2aIdleKey{}, p.A2AWakeOnSend)
+		if a2aOpt.urgent() || a2aOpt.Interrupt {
+			sctx = withA2APriority(sctx, a2aOpt)
+		}
+		return n.handleMethod(sctx, "session.send", params)
 	}
 	if method == "session.a2a.wake" {
 		id := n.resolveAlias(p.SessionID)
@@ -2016,7 +2030,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.MachineID != "" {
 			n.mu.Lock()
-			n.machineID = c.MachineID
+			if n.machineID != c.MachineID {
+				n.termOutput.revokeAll()
+				n.machineID = c.MachineID
+			}
 			n.mu.Unlock()
 			transcript.LocalMachine.Store(c.MachineID)
 		}
@@ -2950,7 +2967,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					if !syntheticSegment {
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 					}
-					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole))
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject || a2aPriorityFrom(ctx).Interrupt, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole))
 					return err
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
@@ -3201,11 +3218,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return res, err
 	case "terminal.watch":
 		var a struct {
-			Control *termControl            `json:"control"`
-			Pace    devicewire.TerminalPace `json:"pace"`
+			Control       *termControl                     `json:"control"`
+			Pace          devicewire.TerminalPace          `json:"pace"`
+			OutputWatchID devicewire.TerminalOutputWatchID `json:"output_watch_id"`
 		}
 		_ = json.Unmarshal(params, &a)
-		return n.terminalWatch(ctx, p.SessionID, a.Control, a.Pace)
+		return n.terminalWatchWithOutput(ctx, p.SessionID, a.Control, a.Pace, n.terminalOutputWatch(ctx, a.OutputWatchID))
 	case devicewire.MethodTerminalPace:
 		var a devicewire.TerminalPaceParams
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -3814,7 +3832,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
 			ViewsGuideMD      string                      `json:"views_guide_md"`
 			SettingsV2        bool                        `json:"settings_v2"`
-			// NonClaude carries runtime-neutral instructions on opt-in managers.
+			// NonClaude carries runtime-neutral instructions.
 			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
