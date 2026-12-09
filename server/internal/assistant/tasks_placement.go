@@ -661,14 +661,14 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err != nil {
 			return "", "", err
 		}
-		if handoff == nil || handoff.TodoID != t.TodoID {
+		if handoff == nil || handoff.TodoID.String() != t.TodoID {
 			return "", "", errors.New("the saved handoff for this to-do is unavailable")
 		}
 		if err := checkHandoffBrief(t, *handoff); err != nil {
 			return "", "", err
 		}
 		if !retry {
-			params["op_id"] = handoff.ID
+			params["op_id"] = string(handoff.ID)
 		}
 		freshRerun = handoff.Strategy == handoffStrategyOriginalRerun
 		if freshRerun {
@@ -682,10 +682,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if handoff.Budget != nil && s.collaborationRolesEnabled(ctx) {
 			handoffContext = strings.TrimSpace(prompts.RenderEngineHandoffMessage(prompts.EngineHandoffMessage{
 				From: handoff.SourceAgent, To: handoff.TargetAgent, Model: handoff.TargetModel,
-				FromTier: handoff.SourceTier, ToTier: handoff.TargetTier, HandoffID: handoff.ID, TodoID: handoff.TodoID,
+				FromTier: handoff.SourceTier, ToTier: handoff.TargetTier, HandoffID: string(handoff.ID), TodoID: handoff.TodoID.String(),
 				Text: handoffContext,
 			}))
-			params["compact_handoff_id"] = handoff.ID
+			params["compact_handoff_id"] = string(handoff.ID)
 		}
 		prompt = agentprompt.WithContext(fit.Agent, prompt, handoffContext)
 	}

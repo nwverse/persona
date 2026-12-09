@@ -235,7 +235,7 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	if !created {
 		return replayOwnerHandoff(saved, req.Rerun)
 	}
-	task.HandoffID = saved.ID
+	task.HandoffID = string(saved.ID)
 	todo, err = s.recheckContinuationSnapshot(ctx, task, saved)
 	if err != nil {
 		return s.finishOwnerHandoff(ctx, saved, handoffLaunchResult{
@@ -319,7 +319,7 @@ func (s *Service) finishOwnerHandoff(ctx context.Context, saved TodoContextHando
 	}
 	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
-	updated, err := s.recordTodoHandoffDelivery(write, saved.ID, result.machine, result.session, result.agent, status, detail)
+	updated, err := s.recordTodoHandoffDelivery(write, string(saved.ID), result.machine, result.session, result.agent, status, detail)
 	if err != nil {
 		return &saved, http.StatusServiceUnavailable, "handoff_delivery_record_failed",
 			errors.Join(result.err, fmt.Errorf("record handoff delivery: %w", err))
@@ -339,7 +339,7 @@ func continuationBlockerCode(err error, fallback string) string {
 }
 
 func (s *Service) continuationSnapshot(ctx context.Context, todo Todo, pred todoPredecessorInfo, task PlanTask, launcher, agent string) TodoContextHandoff {
-	var supersedes string
+	var supersedes assistantwire.TodoHandoffID
 	if prev := s.latestTodoContextHandoff(ctx, todo.ID); prev != nil {
 		supersedes = prev.ID
 	}
@@ -403,7 +403,7 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 	if err != nil {
 		return nil, err
 	}
-	task.HandoffID = saved.ID
+	task.HandoffID = string(saved.ID)
 	return &saved, nil
 }
 
@@ -446,7 +446,7 @@ func (s *Service) rejectPlannedHandoff(ctx context.Context, task *PlanTask, caus
 }
 
 func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTask, snapshot TodoContextHandoff) (Todo, error) {
-	todo, ok := s.todoNow(snapshot.TodoID)
+	todo, ok := s.todoNow(snapshot.TodoID.String())
 	if !ok {
 		return Todo{}, errors.New("to-do disappeared during handoff")
 	}

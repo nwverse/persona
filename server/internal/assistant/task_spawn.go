@@ -1,14 +1,10 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -31,32 +27,9 @@ func (s *Service) withRoleInstruction(ctx context.Context, agent, prompt string,
 // taskSpawn keeps a separate coding session on its caller's task. Unlike a leader's task_plan, it creates no task,
 // role or supervision level. The node supplies the caller; none of those identities come from tool arguments.
 func (s *Service) taskSpawn(ctx context.Context, machine, session string, args json.RawMessage) (string, error) {
-	type inheritedInput struct {
-		Title  string `json:"title"`
-		Prompt string `json:"prompt"`
-	}
-	var a struct {
-		inheritedInput
-		Tier   string `json:"tier"`
-		Model  string `json:"model"`
-		Effort string `json:"effort"`
-		Speed  string `json:"speed"`
-	}
-	var dst any = &a.inheritedInput
-	if s.collaborationRolesEnabled(ctx) {
-		dst = &a
-	}
-	dec := json.NewDecoder(bytes.NewReader(args))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return "", fmt.Errorf("task_spawn arguments: %w", err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return "", errors.New("task_spawn expects one JSON object")
-	}
-	a.Title, a.Prompt = strings.TrimSpace(a.Title), strings.TrimSpace(a.Prompt)
-	if a.Title == "" || a.Prompt == "" {
-		return "", errors.New("task_spawn requires title and prompt; nothing was started")
+	a, err := assistantwire.DecodeTaskSpawn(args, s.collaborationRolesEnabled(ctx))
+	if err != nil {
+		return "", err
 	}
 	machine = s.canonical(machine)
 	t, ok := s.spawnTask(ctx, machine, session)
@@ -126,17 +99,17 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		Launcher: parent.Launcher, Model: parentDefaults.Model, Effort: parent.Effort,
 		Permission: mode, Readonly: mode == "plan", preservePermission: true,
 		LauncherDefaultModel: launcherDefault}
-	child.Tier = strings.TrimPrefix(strings.TrimSpace(a.Tier), "@")
-	override := child.Tier != "" || strings.TrimSpace(a.Model) != "" || strings.TrimSpace(a.Effort) != "" || strings.TrimSpace(a.Speed) != ""
+	child.Tier = a.Tier
+	override := a.OverridesExecution()
 	if override {
 		if child.Tier != "" {
 			child.Launcher, child.Model, child.Effort = "", "", ""
 			child.LauncherDefaultModel = false
 		}
-		if model := strings.TrimSpace(a.Model); model != "" {
-			child.Model, child.LauncherDefaultModel = model, false
+		if a.Model != "" {
+			child.Model, child.LauncherDefaultModel = a.Model, false
 		}
-		child.Effort, child.Speed = firstNonEmpty(strings.TrimSpace(a.Effort), child.Effort), strings.TrimSpace(a.Speed)
+		child.Effort, child.Speed = firstNonEmpty(a.Effort, child.Effort), a.Speed
 	} else if resolved, _, rerr := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
 		Draft:   assistantwire.LaunchDraftInput{Machine: machine, Workdir: parent.Cwd, Todo: t.ID, LegacyPermissionMode: mode, ReadonlyWork: mode == "plan"},
 		DraftFn: launchadapt.DraftFromTaskSpawn, SpaceDefaults: &parentDefaults,
@@ -206,40 +179,7 @@ func (s *Service) taskSpawnModel(ctx context.Context, machine string, parent pro
 			return assignment.Model
 		}
 	}
-	if parent.RequestedModel != nil {
-		return *parent.RequestedModel
-	}
-	if !proto.ValidModelID(parent.Model) {
-		return parent.Model
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if parent.Host != "" {
-		ctx = context.WithValue(ctx, models.LauncherModelHostKey{}, parent.Host)
-	}
-	catalog, err := s.models().LauncherModelRows(ctx, machine, parent.Launcher, false)
-	if err != nil {
-		return parent.Model
-	}
-	// Use the launcher's original rows: the picker folds rows that run the same model. An exact ID always
-	// wins, and separate routes or context windows with the same reported resolution are ambiguous.
-	match := ""
-	for _, row := range catalog.Models {
-		if row.ID == parent.Model || row.ResolvedOffered && row.Resolved == parent.Model || slices.Contains(row.Aliases, parent.Model) {
-			return parent.Model
-		}
-		if row.Resolved != parent.Model || !proto.ValidModelID(row.ID) || row.ID == "default" || slices.Contains(models.UnfoldedAliases, strings.TrimSuffix(strings.ToLower(row.ID), "[1m]")) {
-			continue
-		}
-		if match != "" && match != row.ID {
-			return parent.Model
-		}
-		match = row.ID
-	}
-	if match == "" || s.models().DeclaredSpawnModel(ctx, machine, parent) {
-		return parent.Model
-	}
-	return match
+	return s.models().InheritedSpawnModel(ctx, machine, parent)
 }
 
 func (s *Service) spawnTask(ctx context.Context, machine, session string) (Todo, bool) {

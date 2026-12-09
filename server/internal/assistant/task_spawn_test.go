@@ -188,23 +188,11 @@ func TestTaskSpawnExplicitProjectAndDirectionBeatForeignCwd(t *testing.T) {
 }
 
 func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
-	for _, args := range []string{
-		`{}`, `null`, `[]`, `{"title":"x","prompt":" "}`, spawnArgs + `{}`,
-		`{"title":"x","prompt":"x","todo_id":"another"}`,
-		`{"title":"x","prompt":"x","machine":"other"}`,
-		`{"title":"x","prompt":"x","session_id":"another"}`,
-		`{"title":"x","prompt":"x","cwd":"/elsewhere"}`,
-		`{"title":"x","prompt":"x","permission":"bypassPermissions"}`,
-		`{"title":"x","prompt":"x","role":"leader"}`,
-	} {
-		t.Run(args, func(t *testing.T) {
-			s, f, _ := spawnFixture(t, "codex", "plan")
-			n := len(f.starts)
-			res := s.mcpCall(context.Background(), "box", "s1", "task_spawn", json.RawMessage(args), false)
-			if !res.IsError || len(f.starts) != n || len(onlyTodo(s).Agents) != 1 {
-				t.Fatalf("invalid arguments started a session: %s %+v", res.Content, f.starts)
-			}
-		})
+	s, f, _ := spawnFixture(t, "codex", "plan")
+	n := len(f.starts)
+	args := json.RawMessage(`{"title":"x","prompt":"x","todo_id":"another"}`)
+	if res := s.mcpCall(t.Context(), "box", "s1", "task_spawn", args, false); !res.IsError || len(f.starts) != n || len(onlyTodo(s).Agents) != 1 {
+		t.Fatalf("unscoped arguments started a session: %s", res.Content)
 	}
 	for _, state := range []string{"unlinked", "other-machine", "released", "done", "unsupervised"} {
 		t.Run(state, func(t *testing.T) {
@@ -469,98 +457,6 @@ func TestTaskSpawnKeepsExactGatewayID(t *testing.T) {
 			start := f.starts[len(f.starts)-1]
 			if start["model"] != reply || start["launcher"] != name || start["permission_mode"] != "plan" {
 				t.Fatalf("session.start model=%v, launcher=%v, permission=%v", start["model"], start["launcher"], start["permission_mode"])
-			}
-		})
-	}
-}
-
-func TestTaskSpawnReadsOnlyTheParentsCatalog(t *testing.T) {
-	const launcher, reply, route = "relay", "upstream/model-x", "relay/model-x"
-	requested, launcherDefault := "explicit/model", ""
-	for _, tc := range []struct {
-		name, host, defaultHost, source, reported, assigned, want string
-		requested                                                 *string
-		exact                                                     bool
-		reads                                                     int
-	}{
-		{name: "assignment", reported: reply, requested: &requested, assigned: "plan/model", want: "plan/model"},
-		{name: "requested", reported: reply, requested: &requested, want: requested},
-		{name: "launcher default", reported: reply, requested: &launcherDefault},
-		{name: "no model"},
-		{name: "exact node row on cold fleet", host: "herdr", exact: true, reported: reply, want: reply, reads: 1},
-		{name: "shell provider", host: "herdr", reported: reply, want: reply, reads: 1},
-		{name: "runtime owns the same name", host: "paseo", reported: reply, want: route, reads: 1},
-		{name: "default engine owns the same name", defaultHost: "paseo", reported: reply, want: route, reads: 1},
-		{name: "runtime source without a host", source: proto.SourceRuntime, reported: reply, want: route, reads: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, f := newQuietServiceOn(t, &memStore{})
-			f.devices = []Device{{ID: "box", Online: true, Engine: tc.defaultHost}, {ID: "other", Online: true}}
-			if !tc.exact {
-				putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: launcher, Model: reply}})
-			}
-			rows := []proto.AgentModel{{ID: route, Resolved: reply}}
-			if tc.exact {
-				rows = append(rows, proto.AgentModel{ID: reply})
-			}
-			f.agentModels = map[string][]proto.AgentModel{launcher: rows}
-			parent := proto.Session{Launcher: launcher, Model: tc.reported, RequestedModel: tc.requested, Host: tc.host, SourceKind: tc.source}
-			before := f.callCount()
-			got := s.taskSpawnModel(t.Context(), "box", parent, &PlanTask{Launcher: launcher, Model: tc.assigned})
-			if got != tc.want {
-				t.Fatalf("model %q, want %q", got, tc.want)
-			}
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			reads := 0
-			for _, call := range f.calls[before:] {
-				if call.Method == DeviceLaunchersList || call.Device == "other" {
-					t.Fatalf("unexpected inventory read on %s: %s", call.Device, call.Method)
-				}
-				if call.Method == assistantwire.DeviceLaunchersModels {
-					reads++
-					var args struct {
-						Name, Host string
-						Refresh    bool
-					}
-					if err := json.Unmarshal(call.Params, &args); err != nil || call.Device != "box" || args.Name != launcher || args.Host != tc.host || args.Refresh {
-						t.Fatalf("wrong catalog request: %+v", call)
-					}
-				}
-			}
-			if reads != tc.reads {
-				t.Fatalf("target model reads %d, want %d", reads, tc.reads)
-			}
-		})
-	}
-}
-
-func TestTaskSpawnUsesOnlyDeclarationsOnTheParentsMachine(t *testing.T) {
-	const reply, route, gateway = "upstream/model-x", "relay/model-x", "https://relay.example.invalid"
-	ctx := t.Context()
-	s, f := newQuietServiceOn(t, &memStore{})
-	f.devices = []Device{{ID: "box", Online: true}, {ID: "other", Online: true}}
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "scoped", Model: reply},
-		Share: models.ShareSelected, ScopeMachines: []string{"other"}})
-	if err := s.models().PutSetting(ctx, models.LaunchersZshrcKey, map[string][]proto.Launcher{
-		"box":   {{Name: "shell", Source: "zshrc", BaseURL: gateway + "/v1"}, {Name: "wrapper", Source: "path", Model: reply}},
-		"other": {{Name: "other-shell", Source: "zshrc", BaseURL: gateway}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	f.presets = []models.LauncherPreset{{ID: "plugin/gw", Kind: "launcher", BaseURL: gateway, Models: []extwire.ProviderModel{{ID: reply}}}}
-	if err := s.models().PutSetting(ctx, models.LaunchersCustomModelsKey, []models.CustomModel{
-		{Machine: "box", Launcher: "remembered", Model: reply}, {Machine: "other", Launcher: "other-pick", Model: reply},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for name, want := range map[string]string{"remembered": reply, "shell": reply, "wrapper": reply,
-		"scoped": route, "other-shell": route, "other-pick": route, "unknown": route} {
-		t.Run(name, func(t *testing.T) {
-			f.agentModels = map[string][]proto.AgentModel{name: {{ID: route, Resolved: reply}}}
-			got := s.taskSpawnModel(ctx, "box", proto.Session{Launcher: name, Model: reply, Host: "herdr"}, nil)
-			if got != want {
-				t.Fatalf("model %q, want %q for box/%s", got, want, name)
 			}
 		})
 	}

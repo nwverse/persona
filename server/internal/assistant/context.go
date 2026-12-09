@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -228,7 +226,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 			out.ModelProfile.Lookup = lookup()
 		}
 	}
-	out.DefaultCodingAgent = s.defaultCodingAgentSummary(ctx)
+	out.DefaultCodingAgent = s.models().DefaultCodingAgentSummary(ctx)
 	// The recently notified list is read live (the cached snapshot may be 45 s behind), from the log's in-memory view
 	// (never waiting for its lock), and numbered with the read: overlapping sends to one conversation may arrive out of
 	// order, and the node drops the older answer (node/assistant_context.go).
@@ -259,60 +257,7 @@ func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
 		return
 	}
 	out.Language = answerLanguage(s.hello(ctx).Locale)
-	out.ModelProfile = nil
-	if profile.ID != "" {
-		out.ModelProfile = &prompts.SnapshotProfile{ID: profile.ID, Name: profile.Name, Gone: profile.Name == ""}
-	}
-	out.Roles = make([]prompts.SnapshotRole, 0, len(profile.Tiers))
-	for _, handle := range slices.Sorted(maps.Keys(profile.Tiers)) {
-		tier := profile.Tiers[handle]
-		binding := tier.First()
-		display := clip(oneLine(tier.DisplayName), 36)
-		if strings.EqualFold(display, handle) {
-			display = ""
-		}
-		out.Roles = append(out.Roles, prompts.SnapshotRole{
-			Handle: handle, Name: display, Description: clip(oneLine(tier.Description), 100),
-			Launcher: clip(oneLine(binding.Launcher), 32), Model: clip(oneLine(binding.Model), 44),
-			Effort: binding.Effort, Speed: binding.Speed,
-		})
-	}
-}
-
-// defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
-// bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
-func (s *Service) defaultCodingAgentSummary(ctx context.Context) string {
-	b, err := s.models().ResolveModel(ctx, "agent.new")
-	if err != nil || b.Provider == "" {
-		return ""
-	}
-	name, ok := strings.CutPrefix(b.Provider, "launcher.")
-	if !ok || name == "" {
-		return ""
-	}
-	label := name
-	if managed, ok := s.models().ManagedNamed(ctx, name); ok {
-		display := cmp.Or(managed.DisplayName, name)
-		if agent := models.AgentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
-			label = display + " (" + agent + ")"
-		} else {
-			label = display
-		}
-	} else if agent := models.AgentDisplayName(models.InferAgentFromLauncherName(name)); agent != "" {
-		if strings.EqualFold(name, agent) {
-			label = agent
-		} else {
-			label = agent + " (" + name + ")"
-		}
-	}
-	parts := []string{label}
-	if b.Model != "" {
-		parts = append(parts, b.Model)
-	}
-	if b.Effort != "" && !proto.IsOrchestratorModelID(b.Model) {
-		parts = append(parts, b.Effort)
-	}
-	return strings.Join(parts, " · ")
+	out.SetRoleCatalog(*profile)
 }
 
 // backgroundSnapshot is snap for the background supervisor (#7315): without what only the main conversation acts on,

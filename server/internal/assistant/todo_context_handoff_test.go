@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/wireids"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -161,8 +162,8 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			sentPrompt, _ := starts[0]["prompt"].(string)
 			handoffIdx := strings.Index(sentPrompt, prompts.ContextBody(h.Summary))
 			taskIdx := strings.Index(sentPrompt, "Finish the remaining auth refresh test")
-			if !strings.HasPrefix(sentPrompt, `<persona-context kind="engine-switch"`) || !strings.Contains(sentPrompt, `handoff_id="`+h.ID+`"`) ||
-				starts[0]["compact_handoff_id"] != h.ID || handoffIdx < 0 || taskIdx <= handoffIdx {
+			if !strings.HasPrefix(sentPrompt, `<persona-context kind="engine-switch"`) || !strings.Contains(sentPrompt, `handoff_id="`+string(h.ID)+`"`) ||
+				starts[0]["compact_handoff_id"] != string(h.ID) || handoffIdx < 0 || taskIdx <= handoffIdx {
 				t.Fatalf("saved handoff was not injected before the task prompt: handoffIdx=%d taskIdx=%d", handoffIdx, taskIdx)
 			}
 			if starts[0]["permission_mode"] != "acceptEdits" {
@@ -302,7 +303,7 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 	prompt, _ := got["prompt"].(string)
 	if strings.Count(prompt, original) != 1 || !strings.Contains(prompt, "Run the focused tests before the full suite.") ||
 		strings.Contains(prompt, "Identified the race in refreshLocked") || strings.Contains(prompt, `kind="engine-switch"`) ||
-		got["compact_handoff_id"] != nil || got["op_id"] != saved.ID || got["cwd"] != "/code/app" || got["permission_mode"] != "default" {
+		got["compact_handoff_id"] != nil || got["op_id"] != string(saved.ID) || got["cwd"] != "/code/app" || got["permission_mode"] != "default" {
 		t.Fatalf("rerun received the wrong prompt or launch settings: %+v", got)
 	}
 	current := todoNow(e.s, todo.ID)
@@ -1365,7 +1366,7 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 		SessionID: "agent01", Status: proto.StatusWorking, State: proto.StateWorking, TurnError: "pre-stop failure",
 	})
 	prior, _, err := e.s.persistTodoContextHandoff(t.Context(), TodoContextHandoff{
-		ID: "handoff_prior", OperationID: "op_prior", TodoID: todo.ID, Summary: "prior handoff",
+		ID: "handoff_prior", OperationID: "op_prior", TodoID: wireids.TodoID(todo.ID), Summary: "prior handoff",
 		DeliveryStatus: handoffDeliveryRejected,
 	})
 	if err != nil {
@@ -1397,8 +1398,8 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if seen == nil || seen.ID != result.Handoff.ID || seen.DeliveryStatus != handoffDeliveryPending ||
-		seen.BriefRevision != handoffBriefRevision(&brief) || seen.SupersedesID != prior.ID ||
+	if seen == nil || seen.ID != string(result.Handoff.ID) || seen.DeliveryStatus != handoffDeliveryPending ||
+		seen.BriefRevision != handoffBriefRevision(&brief) || seen.SupersedesID != string(prior.ID) ||
 		seen.Summary != result.Handoff.Summary || !strings.Contains(seen.Summary, "pre-stop failure") ||
 		strings.Contains(seen.Summary, "post-stop failure") {
 		t.Fatalf("snapshot visible at stop = %+v", seen)
@@ -1923,7 +1924,7 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 							continue
 						}
 						h := e.s.latestTodoContextHandoff(ctx, task.TodoID)
-						if task.TodoID != task.Continues || h == nil || h.ID != task.HandoffID || h.OperationID != task.HandoffOperationID || h.DeliveryStatus != handoffDeliveryAccepted || len(h.SourceRanges) == 0 || h.DiffRef == nil {
+						if task.TodoID != task.Continues || h == nil || string(h.ID) != task.HandoffID || string(h.OperationID) != task.HandoffOperationID || h.DeliveryStatus != handoffDeliveryAccepted || len(h.SourceRanges) == 0 || h.DiffRef == nil {
 							t.Fatalf("continuation audit broken: task=%+v handoff=%+v", task, h)
 						}
 					}
