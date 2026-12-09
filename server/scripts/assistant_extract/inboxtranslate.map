@@ -1,6 +1,6 @@
-# The inbox translation component's mappings (internal/assistant/inboxtranslate): the manager's translation of short
-# texts, of a mail by reference and of a reply block by block as it is written. Replay it from server/ on the commit
-# before the move, after the two preparation commits (put the inbox's side of translation in the root's
+# The inbox translation component's mappings (internal/assistant/inboxtranslate, #7891): the manager's translation
+# of short texts, of a mail by reference and of a reply block by block as it is written. Replay it from server/ on the
+# commit before the move, after the two preparation commits (put the inbox's side of translation in the root's
 # inboxtranslate_wire.go, with the translation cache on the Service and a mail folder's generation behind a method;
 # give the busy-wait test a file of its own):
 #   go run ./scripts/assistant_extract -tests -export-members -trim translate \

@@ -1501,8 +1501,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   and the log. Two one-line forwarders there, `parsedOutboundMessage` and `isUnsafeOutboundBidiRune`, let
   `self_check.go` and `supervise_drift.go`, which #19908's lane owns, compile unchanged; they go once those files can
   name the package. The `message_send` tests' cases that need no `Service` are the package's own.
-- **The translation component** is `assistant/inboxtranslate`: the manager's translation of short texts, of a mail by
-  reference and of a reply block by block as it is written, three files moved with the same codemod
+- **The translation component** is `assistant/inboxtranslate` (#7891): the manager's translation of short texts, of
+  a mail by reference and of a reply block by block as it is written, three files moved with the same codemod
   (`server/scripts/assistant_extract/inboxtranslate.map` has the replay command). Its state (the replies being
   translated and the translations made) is the component's, which the inbox's book holds where the cache was, so
   `service.go` names nothing of it and the `Service` loses a field; the root reaches it through `s.inboxtranslate()`
