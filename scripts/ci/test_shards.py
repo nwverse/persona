@@ -649,6 +649,7 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(download["if"],
                          main_dispatch + " && matrix.shard == 'node' && steps.go-mod-cache.outputs.cache-hit != 'true'")
         self.assertTrue(download["continue-on-error"])
+        self.assertIs(module_save.get("continue-on-error"), True)
         self.assertEqual(module_save["if"], "${{ !cancelled() && steps.go-mod-download.outcome == 'success' }}")
         self.assertLess(steps.index(module_restore), steps.index(download))
         self.assertLess(steps.index(download), steps.index(module_save))

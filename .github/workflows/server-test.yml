@@ -58,6 +58,8 @@ jobs:
       - name: Save shared Go modules before running tests
         # Only a successful download in the main writer can seed modules, even if the shard later times out.
         if: ${{ !cancelled() && steps.go-mod-download.outcome == 'success' }}
+        # Keep the tests runnable if the upload fails.
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ~/go/pkg/mod

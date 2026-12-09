@@ -7,8 +7,6 @@ import subprocess
 import tempfile
 import unittest
 
-import yaml
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SPEC = importlib.util.spec_from_file_location("android_shards", HERE / "android-shards.py")
@@ -142,29 +140,36 @@ class ShardTests(unittest.TestCase):
         self.assertIn("if-no-files-found: error", aggregate)
 
     def test_gradle_dependencies_have_one_successful_main_writer(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/android-test.yml").read_text())
-        steps = workflow["jobs"]["android"]["steps"]
-        setup = next(step for step in steps if step.get("uses") == "gradle/actions/setup-gradle@v4")
-        self.assertIs(setup["with"].get("cache-disabled"), True)
-        restore = next(step for step in steps if step.get("id") == "gradle-deps")
+        # The portable Android lane runs these checks with the Python standard library.
+        workflow = (ROOT / ".github/workflows/android-test.yml").read_text()
+        lane = workflow.split("\n  result:\n", 1)[0]
+        steps = lane.split("\n      - ")[1:]
+        setup = next(step for step in steps if step.startswith("uses: gradle/actions/setup-gradle@v4\n"))
+        restore = next(step for step in steps if "\n        id: gradle-deps\n" in step)
         save = steps[-1]
-        self.assertEqual(restore["uses"], "actions/cache/restore@v4")
-        self.assertEqual(save["uses"], "actions/cache/save@v4")
-        self.assertNotIn("if", restore)
-        self.assertNotIn("restore-keys", restore["with"])
-        self.assertNotIn("matrix.", restore["with"]["key"])
-        self.assertNotIn("github.sha", restore["with"]["key"])
-        self.assertEqual(restore["with"]["path"].split(), [
-            "~/.gradle/caches/modules-2/files-2.1",
-            "~/.gradle/caches/modules-2/metadata-*",
-            "~/.gradle/wrapper/dists",
-        ])
-        self.assertEqual(save["with"]["path"], restore["with"]["path"])
-        self.assertEqual(save["with"]["key"], "${{ steps.gradle-deps.outputs.cache-primary-key }}")
-        self.assertEqual(save["if"],
-                         "success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && "
-                         "steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' && "
-                         "steps.gradle-deps.outputs.cache-hit != 'true'")
+        self.assertIn("          cache-disabled: true", setup.splitlines())
+        self.assertNotRegex(restore, r"(?m)^\s+(if|restore-keys):")
+        paths = (
+            "          path: |\n"
+            "            ~/.gradle/caches/modules-2/files-2.1\n"
+            "            ~/.gradle/caches/modules-2/metadata-*\n"
+            "            ~/.gradle/wrapper/dists\n"
+        )
+        for step, action in ((restore, "restore"), (save, "save")):
+            self.assertIn(f"\n        uses: actions/cache/{action}@v4\n", step)
+            self.assertIn(paths + "          key: ", step)
+        key = restore.split("\n          key: ", 1)[1].splitlines()[0]
+        self.assertNotIn("matrix.", key)
+        self.assertNotIn("github.sha", key)
+        self.assertIn("\n          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}\n", save)
+        self.assertIn(
+            "\n        if: >-\n"
+            "          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&\n"
+            "          steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' &&\n"
+            "          steps.gradle-deps.outputs.cache-hit != 'true'\n"
+            "        uses: ",
+            save,
+        )
 
 
 class ShellLaneTests(unittest.TestCase):
