@@ -199,7 +199,7 @@ func TestWebPublishToolDescriptionSchemaAndStateDecode(t *testing.T) {
 	tool := host.tools[modapi.WebPublishToolName]
 
 	// 1. Description covers design 10.1 guidance while staying compact.
-	if len(tool.Description) > 1800 {
+	if len(tool.Description) > 2000 {
 		t.Fatalf("web_publish description grew too large (%d bytes)", len(tool.Description))
 	}
 	for _, want := range []string{
@@ -223,6 +223,15 @@ func TestWebPublishToolDescriptionSchemaAndStateDecode(t *testing.T) {
 		"state_get",
 		"state_set",
 		"state_delete",
+		"'guest-append'",
+		"append('guest-append',",
+		"canAppend",
+		"guest_append",
+		"VALUE_TOO_LARGE",
+		"RATE_LIMITED",
+		"retryAfter",
+		"QUOTA_EXCEEDED",
+		"GUEST_APPEND_DISABLED",
 	} {
 		if !strings.Contains(tool.Description, want) {
 			t.Errorf("web_publish description missing %q", want)
@@ -304,5 +313,24 @@ func TestWebPublishToolDescriptionSchemaAndStateDecode(t *testing.T) {
 		Args:    modapi.ToolArgs(`{"action":"state_get","target_artifact_id":"art_1","scope":"mine","key":"k1","confirm_auto":true}`),
 	}); err == nil {
 		t.Fatal("expected unknown field confirm_auto to be rejected")
+	}
+
+	// 4. The guest-append switch and scope (#27556).
+	if _, err := tool.Run(context.Background(), modapi.ToolCall{
+		Machine: "m1",
+		Session: "s1",
+		Args:    modapi.ToolArgs(`{"action":"guest_append","target_artifact_id":"art_1","enabled":false}`),
+	}); err != nil {
+		t.Fatalf("guest_append Run: %v", err)
+	}
+	if port.lastReq.Action != modapi.WebPublishActionGuestAppend || port.lastReq.Enabled == nil || *port.lastReq.Enabled {
+		t.Fatalf("unexpected guest_append req: %+v", port.lastReq)
+	}
+	if _, err := tool.Run(context.Background(), modapi.ToolCall{
+		Machine: "m1",
+		Session: "s1",
+		Args:    modapi.ToolArgs(`{"action":"state_list","target_artifact_id":"art_1","scope":"guest-append","prefix":"c/"}`),
+	}); err != nil || port.lastReq.Scope != assistantwire.ArtifactStateScopeGuestAppend {
+		t.Fatalf("state_list guest-append Run: %v (%+v)", err, port.lastReq)
 	}
 }
