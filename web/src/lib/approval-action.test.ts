@@ -176,8 +176,40 @@ describe("approval title consistency (N14)", () => {
     expect(approvalAction({ ...card, tool_input: { command: "wc -l < notes.txt" } })).toEqual({ verbs: ["unknown"], impact: "unknown", complex: true });
   });
 
+  it.each([
+    "echo hi >&1.pwned",
+    'echo hi >&1"pwned"',
+    "ls >/dev/null.pwned",
+    'ls >/dev/null"x"',
+  ])("treats a suffixed redirect as a real file and requires a second confirmation: %s", (command) => {
+    const ix = { ...card, tool_input: { command } };
+    const action = approvalAction(ix);
+    expect(action.verbs).toEqual(["unknown"]);
+    expect(action.complex).toBe(true);
+    expect(confirmationImpact(ix)).toBe("unknown");
+  });
+
+  it.each([
+    "echo hi >| out",
+    "cat <<EOF\nhello\nEOF",
+    "cat <(echo hi)",
+    "echo hi >(cat)",
+    "cat a | tee b",
+    "go test ./... 2>&1 >out.log",
+  ])("fails closed (complex + second confirmation) for shell effects: %s", (command) => {
+    const ix = { ...card, tool_input: { command } };
+    const action = approvalAction(ix);
+    expect(action.complex).toBe(true);
+    expect(confirmationImpact(ix)).not.toBeNull();
+  });
+
   it("sentence-cases every phrase after the first", () => {
     expect(sentenceCaseActions(["Inspect local files", "Display text"])).toEqual(["Inspect local files", "display text"]);
     expect(sentenceCaseActions(["查看本地文件", "显示文本"])).toEqual(["查看本地文件", "显示文本"]);
+  });
+
+  it("keeps acronyms and CamelCase brands capitalized", () => {
+    expect(sentenceCaseActions(["Call GitHub API", "MCP servers"])).toEqual(["Call GitHub API", "MCP servers"]);
+    expect(sentenceCaseActions(["Inspect files", "Push GitHub changes"])).toEqual(["Inspect files", "push GitHub changes"]);
   });
 });

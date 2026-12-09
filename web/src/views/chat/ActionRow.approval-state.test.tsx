@@ -12,7 +12,14 @@ const useItem = (): Item => ({
   tool_use_id: "toolu_rm", tool_input: { command: "rm /tmp/scratch.txt" },
 });
 const pendingRm: ToolStep = { kind: "tool", id: "rm#0", use: useItem(), result: undefined, images: [] };
-const deniedResult: Item = { id: "rm-r#0", seq: 2, role: "user", kind: "tool_result", tool_use_id: "toolu_rm", is_error: true, text: "The user denied this" };
+const deniedResult: Item = {
+  id: "rm-r#0", seq: 2, role: "user", kind: "tool_result", tool_use_id: "toolu_rm", is_error: true,
+  text: "The owner rejected this tool call from the Persona app.",
+};
+const deniedOutcomeResult: Item = {
+  id: "rm-r#1", seq: 3, role: "user", kind: "tool_result", tool_use_id: "toolu_rm", is_error: true,
+  text: "denied by rule", outcome: { status: "denied" },
+};
 const deniedStep: ToolStep = { kind: "tool", id: "rm#0", use: useItem(), result: deniedResult, images: [] };
 
 const card: Interaction = {
@@ -45,11 +52,44 @@ describe("ActionRow approval states (N13)", () => {
     expect(html).not.toContain(t("chat-actionrow.status_awaiting_approval"));
   });
 
-  it("shows Denied for an approval-denied error result", () => {
+  it("shows Denied for an approval-denied error result (real receipt prefix)", () => {
     Object.assign(getState(), { interactions: [] });
     const html = renderToStaticMarkup(<ActionRow step={deniedStep} running={false} mid="m" sid="s" />);
     expect(html).toContain(t("chat-actionrow.verb_denied"));
     expect(html).not.toContain(`>${ranVerb()}<`);
+  });
+
+  it("shows Denied from the structured outcome even without a receipt prefix", () => {
+    Object.assign(getState(), { interactions: [] });
+    const step: ToolStep = { ...deniedStep, result: deniedOutcomeResult };
+    const html = renderToStaticMarkup(<ActionRow step={step} running={false} mid="m" sid="s" />);
+    expect(html).toContain(t("chat-actionrow.verb_denied"));
+  });
+
+  it("does not label a localized OS permission error as Denied", () => {
+    Object.assign(getState(), { interactions: [] });
+    const osError: Item = { id: "r", seq: 2, role: "user", kind: "tool_result", tool_use_id: "toolu_rm", is_error: true, text: "用户权限不足，拒绝访问该文件。" };
+    const step: ToolStep = { ...deniedStep, result: osError };
+    const html = renderToStaticMarkup(<ActionRow step={step} running={false} mid="m" sid="s" />);
+    expect(html).not.toContain(t("chat-actionrow.verb_denied"));
+  });
+
+  it("does not mark a completed same-command duplicate as waiting", () => {
+    const commandOnlyCard = { ...card, tool_use_id: undefined };
+    Object.assign(getState(), { interactions: [commandOnlyCard] });
+    const done: ToolStep = {
+      ...pendingRm,
+      result: { id: "rm-r#0", seq: 2, role: "user", kind: "tool_result", tool_use_id: "toolu_rm", text: "removed" },
+    };
+    const html = renderToStaticMarkup(<ActionRow step={done} running={false} mid="m" sid="s" />);
+    expect(html).not.toContain(t("chat-actionrow.status_awaiting_approval"));
+  });
+
+  it("matches an id-less card to a step that has an id via command while unfinished", () => {
+    const commandOnlyCard = { ...card, tool_use_id: undefined };
+    Object.assign(getState(), { interactions: [commandOnlyCard] });
+    const html = renderToStaticMarkup(<ActionRow step={pendingRm} running={false} mid="m" sid="s" />);
+    expect(html).toContain(t("chat-actionrow.status_awaiting_approval"));
   });
 
   it("does not mark a pending card from another session", () => {

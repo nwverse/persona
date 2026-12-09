@@ -31,22 +31,89 @@ const basename = (program: string) => program.split(/[\\/]/).at(-1)?.replace(/\.
 
 /** A redirection that only discards output or duplicates a descriptor (`2>/dev/null`, `&>/dev/null`, `2>&1`). It adds
  *  no file effect of its own, so it is transparent to action classification. Every other redirection (to a real file,
- *  `< file`, substitution) is left for the parser to reject, keeping the conservative "needs review" path. */
-const BENIGN_REDIRECT_TOKEN = /^(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null\b|&[12]\b)$/;
+ *  including suffixed tricks such as `>&1.pwned`, `< file`, heredocs and process substitution) makes the source fail
+ *  closed to the conservative "needs review" path. */
+
+/** Remove shell quote/escape framing from one redirect target word (the scanner already split on quotes). */
+function unquoteRedirectTarget(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "'" || c === '"') {
+      const quote = c;
+      const end = raw.indexOf(quote, i + 1);
+      if (end === -1) return raw; // unterminated quote: fail closed via a non-exact target
+      out += raw.slice(i + 1, end);
+      i = end;
+    } else if (c === "\\" && i + 1 < raw.length) {
+      out += raw[i + 1];
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+/** Quote-aware scan of output redirections. Returns true when any unquoted redirect's COMPLETE target word, after
+ *  quote/escape removal, is not exactly `/dev/null` or an fd descriptor (`&1`/`&2`). A suffix after the descriptor or
+ *  path (`.pwned`, `"x"`, a glob) is a real file target and must not be treated as benign. Input redirects (`<`),
+ *  heredocs and process substitution are always rejected. */
+function hasUnsafeRedirect(source: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < source.length; ) {
+    const c = source[i];
+    if (quote) {
+      if (c === "\\") { i += 2; continue; }
+      if (c === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; i++; continue; }
+    if (c === "\\") { i += 2; continue; }
+    if (c === "<") return true;
+    if (c !== ">") { i++; continue; }
+    let j = i + 1;
+    if (source[j] === ">") j++; // >> append
+    if (source[j] === "|") j++; // >| force-clobber: always a real file
+    while (j < source.length && (source[j] === " " || source[j] === "\t")) j++;
+    // Consume the whole target word, honouring adjacent quoted/escaped/glob segments. Stop at an unquoted separator.
+    let raw = "";
+    let targetQuote: "'" | '"' | null = null;
+    while (j < source.length) {
+      const ch = source[j];
+      if (targetQuote) {
+        if (ch === "\\") { raw += ch + (source[j + 1] ?? ""); j += 2; continue; }
+        if (ch === targetQuote) { targetQuote = null; j++; continue; }
+        raw += ch; j++; continue;
+      }
+      if (ch === "'" || ch === '"') { targetQuote = ch; j++; continue; }
+      if (ch === "\\") { raw += ch + (source[j + 1] ?? ""); j += 2; continue; }
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === ";" || ch === "|" || ch === "<" || ch === ">") break;
+      raw += ch; j++;
+    }
+    const target = unquoteRedirectTarget(raw);
+    const benign = target === "/dev/null" || target === "&1" || target === "&2";
+    if (!benign) return true;
+    i = j;
+  }
+  return false;
+}
 
 /** Tokenizes literal shell commands for presentation and proportional confirmation, allowing home-relative `~` paths
  *  and output-to-null/descriptor redirections while rejecting substitution, real-file redirection, and shell evaluation. */
 function literalActionCommands(source: string): string[][] | null {
-  // The benign-redirection alternative consumes the whole construct (operator plus target) as one token so it can be
-  // skipped without treating /dev/null or &1 as a command word.
-  const tokens = /[ \t]+|&&|\|\||[;|\n]|(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null\b|&[12]\b)|(?:[\w~./:@%,+=*-]+|'[^']*'|"[^"\\$`]*"|\\[\w-])+/gy;
+  if (hasUnsafeRedirect(source)) return null;
+  // The benign-redirection alternative consumes the whole construct (operator plus exact target) as one token so it can
+  // be skipped without treating /dev/null or &1 as a command word. The strict lookahead rejects any adjacent suffix.
+  const tokens = /[ \t]+|&&|\|\||[;|\n]|(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null|&[12])(?=$|[\s;|&<>])|(?:[\w~./:@%,+=*-]+|'[^']*'|"[^"\\$`]*"|\\[\w-])+/gy;
   const commands: string[][] = [];
   let words: string[] = [];
   let offset = 0;
   for (const [token] of source.matchAll(tokens)) {
     offset += token.length;
     if (/^[ \t]/.test(token)) continue;
-    if (BENIGN_REDIRECT_TOKEN.test(token)) continue;
+    if (/^(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null|&[12])$/.test(token)) continue;
     if (/^[;&|\n]/.test(token)) {
       if (!words.length) return null;
       commands.push(words);
@@ -61,10 +128,15 @@ function literalActionCommands(source: string): string[][] | null {
 }
 
 /** Sentence-case a joined list of translated action phrases: only the first phrase keeps its leading capital; every
- *  later phrase loses it ("Inspect local files and display text."). CJK scripts have no case, so lowercasing the first
- *  letter is a no-op for them. */
+ *  later ordinary phrase loses it ("Inspect local files and display text."). CJK scripts have no case, so lowercasing
+ *  the first letter is a no-op for them. Acronyms and CamelCase brands ("MCP", "GitHub") keep their first letter. */
 export function sentenceCaseActions(labels: string[]): string[] {
-  return labels.map((label, index) => (index === 0 ? label : label.charAt(0).toLowerCase() + label.slice(1)));
+  return labels.map((label, index) => {
+    if (index === 0) return label;
+    const firstWord = label.split(/\s+/)[0] ?? label;
+    if (/^[A-Z0-9]+$/.test(firstWord) || /[a-z][A-Z]/.test(firstWord)) return label;
+    return label.charAt(0).toLowerCase() + label.slice(1);
+  });
 }
 
 export function approvalCommand(ix: Interaction): string | string[] | undefined {

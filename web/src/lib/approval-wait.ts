@@ -1,5 +1,5 @@
 // Whether a tool step is still blocked on an approval card, and whether a finished result was an approval denial.
-// The step row uses these to show a waiting/denied state instead of a completed "Ran" check.
+// The step row uses these to show a waiting/denied state instead of a completed "Ran" check (#27785, review r1).
 import type { Interaction, Item } from "./types";
 
 interface CallRef {
@@ -9,6 +9,8 @@ interface CallRef {
   toolUseId?: string;
   /** The normalized command for older cards that do not carry a tool_use id. */
   command?: string;
+  /** Whether the call already has a result item (i.e. it has finished). */
+  hasResult: boolean;
 }
 
 function cardCommand(ix: Interaction): string {
@@ -18,23 +20,89 @@ function cardCommand(ix: Interaction): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-/** True when a pending permission card is the one that raised this tool call. A card stays in the pending store
- *  until it is answered or withdrawn, so its presence means the call has not run yet. */
+/** Exact shipped agent-receipts denial prefixes (server/internal/i18n/locales/<lang>/agent-receipts.json,
+ *  `cardreceipt.Prefix` perm_prefix keys for owner/dispatcher/chain/policy). They are long and actor-specific, so an
+ *  operating-system "permission denied" error never matches. The timeout `perm_prefix_default` is intentionally absent. */
+const DENIAL_PREFIXES: readonly string[] = [
+  // en
+  "The owner rejected this tool call from the Persona app.",
+  "The conversation that dispatched you — your supervising conversation — rejected this tool call.",
+  "A supervising conversation above your dispatching conversation on the custody chain rejected this tool call.",
+  "Your resolved capability level automatically denied this tool call before any card was created; this is a capability-policy decision, not an action by the owner.",
+  // zh-Hans
+  "用户本人在 Persona 客户端上拒绝了这次工具调用。",
+  "派出你的对话（你的督办方）拒绝了这次工具调用。",
+  "在归属链上，派出你的对话的上一级督办对话拒绝了这次工具调用。",
+  "你解析出的能力等级在生成卡片之前自动拒绝了这次工具调用；这是能力策略决定，不是用户本人的操作。",
+  // ja
+  "オーナーが Persona アプリからこのツール呼び出しを拒否しました。",
+  "あなたを派遣した会話（監督元の会話）がこのツール呼び出しを拒否しました。",
+  "所有権チェーン上で、あなたを派遣した会話の一段上の監督会話がこのツール呼び出しを拒否しました。",
+  "解決された能力レベルにより、カードが作成される前にこのツール呼び出しが自動的に拒否されました。これは能力ポリシーの判定であり、オーナーの操作ではありません。",
+];
+
+/** True when a tool result is an approval denial rather than an ordinary command error. The node records the outcome
+ *  structurally for current runtimes; older nodes only carry the exact localized receipt prefix in the text. Text
+ *  matching is limited to error results so a successful output that merely quotes the sentence is not relabelled. */
+export function resultIsApprovalDenied(result: Item | undefined): boolean {
+  if (!result) return false;
+  if (result.outcome?.status === "denied") return true;
+  if (!result.is_error) return false;
+  const text = result.text ?? "";
+  return DENIAL_PREFIXES.some((prefix) => text.includes(prefix));
+}
+
+/** True when a pending permission card is the one that raised this specific tool call.
+ *
+ *  IDs are compared only when both the card and the call carry one. When an id is missing on either side we fall back to
+ *  the command, but only for an unfinished call: a completed row with the same command is a duplicate, not this card. */
 export function interactionAwaitsCall(ix: Interaction, ref: CallRef): boolean {
   if (ix.kind !== "permission" || ix.session_id !== ref.sessionId) return false;
   if (ref.machineId && ix.machine_id !== ref.machineId) return false;
-  if (ref.toolUseId) return ix.tool_use_id === ref.toolUseId;
+  const ixId = ix.tool_use_id;
+  const callId = ref.toolUseId;
+  if (ixId && callId) return ixId === callId;
+  if (ref.hasResult) return false;
   const command = ref.command?.trim();
   return Boolean(command) && cardCommand(ix) === command;
 }
 
-// Approval denials name the person who refused, unlike an operating-system "Permission denied" on a failing command.
-// Match Persona's own localized deny receipt and the common runtime refusal phrasings, in the web's three languages.
-const DENIED_APPROVAL = /(?:user|owner)\s+(?:has\s+)?(?:denied|declined|rejected)|denied\s+by\s+(?:the\s+)?(?:user|owner)|permission\s+to\s+use[^\n]{0,80}denied|用户[^。\n]{0,6}拒绝|ユーザー[^。\n]{0,10}拒否/i;
+/** A candidate tool call when resolving a command-only card across several identical commands. */
+export interface CallCandidate {
+  toolUseId?: string;
+  command?: string;
+  hasResult: boolean;
+  /** Stable occurrence order within the transcript. */
+  order?: number;
+  /** The call's timestamp (ISO), for order disambiguation. */
+  useTs?: string;
+}
 
-/** True when a tool result is an approval denial rather than an ordinary command error. Only call this on an
- *  is_error result; an OS "Permission denied" from the command itself does not match because it names no user. */
-export function resultIsApprovalDenied(result: Item | undefined): boolean {
-  if (!result?.is_error) return false;
-  return DENIED_APPROVAL.test(result.text ?? "");
+/** Resolve the single call a card refers to among a session's calls. ID cards resolve uniquely. A command-only card
+ *  ignores completed calls; with several identical unfinished calls it picks deterministically by timestamp/order and
+ *  never labels an arbitrary completed row. Returns null when the match is ambiguous. */
+export function resolveAwaitingCall(ix: Interaction, calls: readonly CallCandidate[]): CallCandidate | null {
+  if (ix.kind !== "permission") return null;
+  if (ix.tool_use_id) {
+    const byId = calls.filter((c) => c.toolUseId === ix.tool_use_id);
+    return byId.length === 1 ? byId[0]! : null;
+  }
+  const command = cardCommand(ix);
+  if (!command) return null;
+  const matches = calls
+    .filter((c) => !c.hasResult && (c.command ?? "").trim() === command)
+    .map((c, order) => ({ c, order: c.order ?? order }))
+    .sort((a, b) => {
+      const ta = Date.parse(a.c.useTs ?? "") || 0;
+      const tb = Date.parse(b.c.useTs ?? "") || 0;
+      if (ta !== tb) return ta - tb;
+      return a.order - b.order;
+    });
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0]!.c;
+  // Several identical in-flight calls: choose the latest one that started at or before the card, else the earliest.
+  const cardAt = Date.parse(ix.created_at ?? "") || 0;
+  const atOrBefore = matches.filter(({ c }) => (Date.parse(c.useTs ?? "") || 0) <= cardAt);
+  const pool = atOrBefore.length ? atOrBefore : matches;
+  return pool[pool.length - 1]!.c;
 }

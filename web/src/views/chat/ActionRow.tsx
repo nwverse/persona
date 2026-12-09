@@ -480,7 +480,7 @@ function ActionRowView({
   // A pending approval card for this call means it has not run yet: show waiting instead of the completed "Ran" check
   // (N13). A denial is an error result that names the refusing user, not an ordinary command failure.
   const awaitingApproval = useStore((s) => s.interactions.some((ix) =>
-    interactionAwaitsCall(ix, { machineId: mid, sessionId: sid, toolUseId: call, command: p.param?.text })));
+    interactionAwaitsCall(ix, { machineId: mid, sessionId: sid, toolUseId: call, command: p.param?.text, hasResult: Boolean(result) })));
   const denied = !awaitingApproval && resultIsApprovalDenied(result);
   const stateVerb = awaitingApproval
     ? t("chat-actionrow.status_awaiting_approval")
