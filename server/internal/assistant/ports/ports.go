@@ -133,11 +133,13 @@ type Devices interface {
 	HeldRetry(ctx context.Context, sid, msg string) (found bool, err error)
 	HeldDelete(ctx context.Context, sid, msg string) (found bool, err error)
 	// AgentTransfer moves a file or a folder from one computer to another for file_transfer (devices agent_transfer.go,
-	// the assistant's file_transfer.go), answering once the target has it; the error is a *devices.AgentTransferError when it
-	// did not happen.
+	// file_transfer.go), answering once the target has it; the error is a *devices.AgentTransferError when it did not
+	// happen.
 	AgentTransfer(ctx context.Context, t devices.AgentTransfer) (devices.AgentTransferResult, error)
 }
 
+// LogicalConversationStore is the store's logical conversations (internal/db's DB): their rows and aliases, the
+// execution leases and epochs, a switch's segments, and the inputs queued for a conversation.
 type LogicalConversationStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
@@ -160,6 +162,9 @@ type LogicalConversationStore interface {
 	ResolveConversationInput(context.Context, string, string, string, string) error
 }
 
+// LogicalSwitchStore is LogicalConversationStore with what a conversation's switch, its delivery and its handoff read
+// and write: the prepared candidates, preparations and sessions, the handoffs, the inputs still pending, accepting or
+// cancelling a switch, and the closures.
 type LogicalSwitchStore interface {
 	ResolveConversationDelivery(context.Context, string, string, string, int64, string, string) error
 	RequeueConversationInput(context.Context, string, string, string, int64, string) error
