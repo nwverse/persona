@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"html"
 	"strings"
 	"time"
 
@@ -92,13 +91,7 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 		return false
 	}
 	if mode != privacyModel {
-		normalized := strings.Map(func(r rune) rune {
-			if r >= '！' && r <= '～' {
-				return r - '！' + '!'
-			}
-			return r
-		}, html.UnescapeString(text))
-		hit := hasOutboundPrivacySignal(normalized)
+		hit := outboundtext.PrivacySignal(text)
 		if !hit {
 			result = "rules_clear"
 			return false
