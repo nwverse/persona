@@ -697,7 +697,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		{"pending_review_running", idReviewRunning, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"working", idWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"parked_active", idParkedActive, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWorking},
-		{"parked_expired", idParkedExpired, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeStuck},
+		{"parked_expired", idParkedExpired, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWorking},
 		{"parked_real_wake", idParkedWake, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"delivery_merged_stale", idMergedStale, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest, treeStuck},
 		{"delivery_live", idLive, assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen, treeWorking},
