@@ -388,3 +388,23 @@ func TestAssistantRootGoodPathsExist(t *testing.T) {
 		}
 	}
 }
+
+// A line count within its limit but above the merge base's is the change's rise, and the message says so: "above its
+// limit" only when the count is.
+func TestAssistantRootSaysWhatRoseOverTheMergeBase(t *testing.T) {
+	roomy := plantedLists(t, strings.Replace(plantedBaseline, "src_lines 15", "src_lines 30", 1), "")
+	files := plantedRoot()
+	files["service.go"] = append(files["service.go"], "// x\n"...)
+	base := &assistantRootBase{tree: plantedTree(t, plantedRoot())}
+	v := judgeAssistantRoot(plantedTree(t, files), roomy, base)
+	failuresWith(t, v, "RULE assistant-root-src-lines internal/assistant gained 1 source lines over the merge base's 15 "+
+		"(16 now; limit 30: baseline 30 + 0 allowances in the tree). WHY ")
+	if strings.Contains(v.failures[0], "above its limit") {
+		t.Errorf("a count within its limit said to be above it: %s", v.failures[0])
+	}
+	// Above the limit it stays "above its limit", the merge base's count beside it.
+	failuresWith(t, judgeAssistantRoot(plantedTree(t, files), plantedLists(t, plantedBaseline, ""), base),
+		plantedSrcLines+"16 source lines, above its limit 15: baseline 15 + 0 allowances in the tree; 15 at the merge base. WHY ")
+	// Without a merge base only the limit is held, and room under it passes.
+	failuresWith(t, judgeAssistantRoot(plantedTree(t, files), roomy, nil))
+}

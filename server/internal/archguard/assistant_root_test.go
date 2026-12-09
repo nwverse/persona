@@ -503,11 +503,19 @@ func judgeAssistantRoot(now assistantRootTree, lists assistantRootLists, base *a
 				why += fmt.Sprintf("; %d at the merge base", base.tree.counts[k.key])
 			}
 			what := fmt.Sprintf("internal/assistant gained %s (%d %s, %s)", strings.Join(gained, ", "), count, k.what, why)
-			if len(gained) == 0 {
+			switch {
+			case len(gained) > 0:
+			case count > limit:
 				what = fmt.Sprintf("internal/assistant has %d %s, above its %s", count, k.what, why)
 				if baseLimit < 0 {
 					what += " (with CI_BASE_SHA set to the merge base, as check-fast's diff mode sets it, this names the new ones)"
 				}
+			default:
+				// Within its limit but above the merge base's count (a line count, which names nothing): the change
+				// added them, whatever room the baseline had left, so the message says that and not "above its limit".
+				was := base.tree.counts[k.key]
+				what = fmt.Sprintf("internal/assistant gained %d %s over the merge base's %d (%d now; limit %d: "+
+					"baseline %d + %d allowances in the tree)", count-was, k.what, was, count, limit, baseline, admitted)
 			}
 			v.failures = append(v.failures, assistantRootMessage(k, what))
 		}
