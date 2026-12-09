@@ -885,7 +885,7 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 	// Even if Assistant was not set in incoming raw session, tryAgentName checks m.isAssistant and rejects naming.
 	rawRoomSess := roomSess
 	rawRoomSess.Assistant = false
-	if s.tryAgentName(ctx, "server", rawRoomSess, time.Now()) {
+	if s.agentNaming().TryName(ctx, "server", rawRoomSess, time.Now()) {
 		t.Error("tryAgentName returned true for meeting room session, want false")
 	}
 

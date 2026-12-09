@@ -1,17 +1,16 @@
-//go:build !assistant_shard || assistant_fleet
-
-package assistant
+package agentnaming
 
 import (
 	"encoding/json"
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // The naming tests that go into the agent naming component with its code (#7891): the receipt's card match and its
-// ledger snapshot, and what a started session carries. Only the ledger snapshot's builds a Service, for its store.
+// ledger snapshot, and what a started session carries.
 
 func TestAgentAutonameReceiptOriginalTwoFieldCardLayouts(t *testing.T) {
 	for _, input := range []string{
@@ -49,13 +48,14 @@ func TestAgentAutonameReceiptLedgerReadFailureAndCorruption(t *testing.T) {
 		{"corrupt ledger", "{", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := newFleetMem()
+			base := platformtest.NewBase(t)
+			st := base.MemStore()
 			if tc.fail {
-				st.FailKey(agentNamingKey, errors.New("ledger unavailable"))
+				st.FailKey(LedgerKey, errors.New("ledger unavailable"))
 			} else {
-				st.SetRaw(agentNamingKey, []byte(tc.ledger))
+				st.SetRaw(LedgerKey, []byte(tc.ledger))
 			}
-			s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
+			s := New(fakeHost{base})
 			if _, err := s.autonameReceiptNaming(t.Context(), "mac", "target-agent"); err == nil {
 				t.Fatal("a failed or corrupt ledger was presented as a usable naming snapshot")
 			}
@@ -68,7 +68,7 @@ func TestAgentAutonameReceiptLedgerReadFailureAndCorruption(t *testing.T) {
 
 // What the hub reports is at most what the manager reads of it.
 func TestAStartedSessionCarriesWhatTheManagerReads(t *testing.T) {
-	if assistantwire.StartedNameFromRunes < agentNamingFirstRunes {
-		t.Fatalf("started sessions carry %d runes, the manager reads %d", assistantwire.StartedNameFromRunes, agentNamingFirstRunes)
+	if assistantwire.StartedNameFromRunes < FirstRunes {
+		t.Fatalf("started sessions carry %d runes, the manager reads %d", assistantwire.StartedNameFromRunes, FirstRunes)
 	}
 }
