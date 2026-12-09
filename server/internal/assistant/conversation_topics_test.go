@@ -57,7 +57,7 @@ func TestConversationTopicsPagedHistoryBudgetRewindsCoverage(t *testing.T) {
 			Text: strings.Repeat("x", topics.ItemRunes)}
 	}
 	runtime.items = items
-	resolved, err := s.topics().Resolve(t.Context(), "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(t.Context(), "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestConversationTopicsPagedHistoryBudgetRewindsCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, truncated, budgetCutoff := topics.Materials(items)
+	_, truncated, budgetCutoff := topics.TopicMaterials(items)
 	if !truncated || budgetCutoff == 0 {
 		t.Fatalf("test input did not exceed the rune budget: cutoff=%d", budgetCutoff)
 	}
@@ -87,7 +87,7 @@ func TestConversationTopicsOversizeGoalCommitsFailure(t *testing.T) {
 		{Goal: "Keep the existing goal", Topics: []topics.ModelTopic{topic}},
 		{Goal: strings.Repeat("界", 501), Topics: []topics.ModelTopic{topic}},
 	}
-	resolved, err := s.topics().Resolve(t.Context(), "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(t.Context(), "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestConversationTopicsOversizeGoalCommitsFailure(t *testing.T) {
 func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 	s, _, d, _, _ := conversationTopicIntegrationFixture(t)
 	ctx := t.Context()
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
 	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
 	ctx := t.Context()
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,8 +154,8 @@ func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := model.LastRequest()
-	if !req.DisableThinking || !req.BoundOutput || req.MaxTokens != topics.MaxTokens {
-		t.Fatalf("model request = %+v, want DisableThinking=true BoundOutput=true MaxTokens=%d", req, topics.MaxTokens)
+	if !req.DisableThinking || !req.BoundOutput || req.MaxTokens != topics.TopicsMaxTokens {
+		t.Fatalf("model request = %+v, want DisableThinking=true BoundOutput=true MaxTokens=%d", req, topics.TopicsMaxTokens)
 	}
 	snap, err := d.AssistantConversationTopics(ctx, resolved.Key)
 	if err != nil || snap == nil || snap.Board.Freshness != "error" || snap.Board.LastError != string(assistantwire.ConversationTopicModelTruncated) || snap.Board.CoveredThroughSeq != 0 {
@@ -226,7 +226,7 @@ func TestConversationTopicsErrorBackoffAndImmediateWake(t *testing.T) {
 	now := conversationTopicTestAt
 	s.topics().WorkersState().Now = func() time.Time { return now }
 
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,10 +369,10 @@ func TestConversationTopicsDeterministicLimitBackoff(t *testing.T) {
 
 	// Backoff holds well past the normal 30s base and even across changed history signatures while all 30 live rows stay user_override.
 	now = now.Add(5 * time.Minute)
-	if !s.topics().BackoffActive(key, "sig-1", pinnedSnap, false) {
+	if !s.topics().TopicsBackoffActive(key, "sig-1", pinnedSnap, false) {
 		t.Fatal("pinned-limit backoff did not hold at 5m")
 	}
-	if !s.topics().BackoffActive(key, "sig-2-new-turn", pinnedSnap, false) {
+	if !s.topics().TopicsBackoffActive(key, "sig-2-new-turn", pinnedSnap, false) {
 		t.Fatal("pinned-limit backoff did not hold across new history signature")
 	}
 
@@ -386,15 +386,15 @@ func TestConversationTopicsDeterministicLimitBackoff(t *testing.T) {
 		Board:  pinnedSnap.Board,
 		Topics: unpinnedTopics,
 	}
-	if s.topics().BackoffActive(key, "sig-2-new-turn", unpinnedSnap, false) {
+	if s.topics().TopicsBackoffActive(key, "sig-2-new-turn", unpinnedSnap, false) {
 		t.Fatal("pinned-limit backoff did not release after an owner topic was deleted")
 	}
 
 	// Manual force refresh clears the backoff immediately even while still pinned.
-	if s.topics().BackoffActive(key, "sig-1", pinnedSnap, true) {
+	if s.topics().TopicsBackoffActive(key, "sig-1", pinnedSnap, true) {
 		t.Fatal("force refresh did not bypass pinned-limit backoff")
 	}
-	if s.topics().BackoffActive(key, "sig-1", pinnedSnap, false) {
+	if s.topics().TopicsBackoffActive(key, "sig-1", pinnedSnap, false) {
 		t.Fatal("force refresh did not clear stored backoff entry")
 	}
 
@@ -404,10 +404,10 @@ func TestConversationTopicsDeterministicLimitBackoff(t *testing.T) {
 	if delay != topics.ErrorBackoffMax {
 		t.Fatalf("non-pinned limit failure delay = %s, want %s", delay, topics.ErrorBackoffMax)
 	}
-	if !s.topics().BackoffActive(key, "sig-1", unpinnedSnap, false) {
+	if !s.topics().TopicsBackoffActive(key, "sig-1", unpinnedSnap, false) {
 		t.Fatal("non-pinned limit backoff did not hold for identical signature")
 	}
-	if s.topics().BackoffActive(key, "sig-2-new-turn", unpinnedSnap, false) {
+	if s.topics().TopicsBackoffActive(key, "sig-2-new-turn", unpinnedSnap, false) {
 		t.Fatal("non-pinned limit backoff should release on a new signature")
 	}
 

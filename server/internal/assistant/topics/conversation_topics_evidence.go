@@ -154,10 +154,10 @@ func (c *Component) conversationTopicProof(ctx context.Context, resolved Convers
 		return "none", nil
 	}
 	items := c.conversationTopicProofItems(ctx, resolved, topic.SourceItemID)
-	return c.ProofFromItems(ctx, resolved, current, topic, items), nil
+	return c.conversationTopicProofFromItems(ctx, resolved, current, topic, items), nil
 }
 
-func (c *Component) ProofFromItems(ctx context.Context, resolved ConversationTopicResolved,
+func (c *Component) conversationTopicProofFromItems(ctx context.Context, resolved ConversationTopicResolved,
 	current *db.AssistantConversationTopicSnapshot, topic db.AssistantConversationTopicRow, items []proto.Item) string {
 	if topic.Status != "handed_off" {
 		return "none"

@@ -1602,8 +1602,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the settings or the to-dos themselves. The `Host`'s history reads take the component's `LogicalStore`, the root's
   logical conversation store method for method, until that interface moves to a package both can name.
   `profile.go` (Settings v2) compiles unchanged through five one-line forwarders in `topics_wire.go`. The root's
-  integration tests of the topics stay in the root while they build a `Service` and set the worker book and the model
-  through `hooks.go`; the tests that need no root production code are the component's own.
+  integration tests of the topics stay in the root while they build a `Service`. They set the worker book and the
+  model, run the organization's steps and backoffs and read its limits through `hooks.go`; outside that file the
+  component exports no function or constant only those tests use. The tests that need no root production code are
+  the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

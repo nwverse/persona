@@ -19,6 +19,11 @@
 # the package uses, and the root names no such type); the parameter of TodoViews in topics_wire.go and one test's
 # local variable, renamed so they do not shadow the package; and the five names profile.go uses, which keep one-line
 # root forwarders in topics_wire.go so profile.go does not change.
+# A later hand commit keeps the component's surface to what root production code uses: it takes the names the export
+# lines under "What the root's integration tests use" give (all but ModelTopic) back to their root names, and gives
+# the root's tests one-line wrappers in topics/hooks.go under the same names, except where production code selects the
+# plain name for something else: ResolveTopics, TopicsFromRequest, ScheduleTopics, TopicsBackoffActive,
+# TopicMaterials and TopicsMaxTokens. Those hooks go as the tests that use them move into the component.
 #
 # What stays in the root, and why:
 # - The topics' reads of the to-do clusters' and the direction's state (conversation_topics_todo_routes.go,
@@ -90,7 +95,7 @@ export conversationTopicModelResult ConversationTopicModelResult
 export conversationTopicResolved ConversationTopicResolved
 export conversationTopicWorkerBook ConversationTopicWorkerBook
 
-# What the root's integration tests use of the set, under the component's names.
+# What the root's integration tests use of the set, under the names the move gives them (see the later commit above).
 export applyConversationTopicsItemsSnapshot ApplyItemsSnapshot
 export commitConversationTopicFailure CommitFailure
 export conversationTopicBackoffDelay BackoffDelay

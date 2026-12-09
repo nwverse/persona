@@ -152,7 +152,7 @@ func TestConversationTopicsReconcileAtLimitEvictsOldestAutomaticResolvedAndPrese
 		conversationTopicRow("new-topic-1", "New decision 1", "needs_action"),
 		conversationTopicRow("new-topic-2", "New decision 2", "needs_action"),
 	}
-	res, err := ReconcileWithRemovals(current, proposed, nil, map[string]string{
+	res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, map[string]string{
 		"new-topic-1": "none",
 		"new-topic-2": "none",
 	})
@@ -205,7 +205,7 @@ func TestConversationTopicsReconcileModelMergeShrinksAndProtectsOverrides(t *tes
 	}
 	// Model requests removing duplicate topic-b, plus erroneously lists topic-a (kept), topic-owner, and tombstone.
 	removed := []string{"topic-b", "topic-a", "topic-owner", "topic-tombstone", "nonexistent-id"}
-	res, err := ReconcileWithRemovals(current, proposed, removed, map[string]string{"topic-a": "none"})
+	res, err := reconcileConversationTopicsWithRemovals(current, proposed, removed, map[string]string{"topic-a": "none"})
 	if err != nil {
 		t.Fatalf("merge shrink failed: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			row.UserOverride = true
 			current[i] = row
 		}
-		_, err := ReconcileWithRemovals(current, []db.AssistantConversationTopicRow{
+		_, err := reconcileConversationTopicsWithRemovals(current, []db.AssistantConversationTopicRow{
 			conversationTopicRow("auto-overflow", "New auto topic", "needs_action"),
 		}, nil, map[string]string{"auto-overflow": "none"})
 		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
@@ -254,7 +254,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			row.UpdatedAt = conversationTopicTestAt.Add(time.Duration(i) * time.Second)
 			current[i] = row
 		}
-		res, err := ReconcileWithRemovals(current, []db.AssistantConversationTopicRow{
+		res, err := reconcileConversationTopicsWithRemovals(current, []db.AssistantConversationTopicRow{
 			conversationTopicRow("new-active", "Recent active topic", "needs_action"),
 		}, nil, map[string]string{"new-active": "none"})
 		if err != nil {
@@ -329,7 +329,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			t.Fatalf("precondition failed: len(proposed) = %d, want 35", len(proposed))
 		}
 
-		res, err := ReconcileWithRemovals(current, proposed, nil, evidence)
+		res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
 		if err != nil {
 			t.Fatalf("full-board over-cap proposal failed: %v", err)
 		}
@@ -389,7 +389,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			proposed = append(proposed, row)
 			evidence[id] = "none"
 		}
-		res, err := ReconcileWithRemovals(current, proposed, nil, evidence)
+		res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
 		if err != nil {
 			t.Fatalf("echoed active eviction failed: %v", err)
 		}
@@ -413,7 +413,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 		overflow := conversationTopicRow("auto-overflow", "New auto topic", "needs_action")
 		proposed = append(proposed, overflow)
 		evidence[overflow.ID] = "none"
-		_, err := ReconcileWithRemovals(current, proposed, nil, evidence)
+		_, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
 		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
 			t.Fatalf("echoed overflow against 30 user_override rows = %v, want ErrAssistantConversationTopicLimit", err)
 		}
@@ -429,7 +429,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			proposed[i] = conversationTopicRow(id, "Brand new", "needs_action")
 			evidence[id] = "none"
 		}
-		_, err := ReconcileWithRemovals(current, proposed, nil, evidence)
+		_, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
 		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
 			t.Fatalf("31 brand-new topics against existing board = %v, want ErrAssistantConversationTopicLimit", err)
 		}
@@ -440,9 +440,9 @@ func TestConversationTopicsInputBudgetDoesNotCoverTheUnreadTail(t *testing.T) {
 	items := make([]proto.Item, 14)
 	for i := range items {
 		items[i] = proto.Item{ID: fmt.Sprintf("item-%d", i+1), Seq: i + 1, Role: "user", Kind: proto.KindText,
-			Text: strings.Repeat("x", ItemRunes)}
+			Text: strings.Repeat("x", conversationTopicItemRunes)}
 	}
-	materials, truncated, cutoff := Materials(items)
+	materials, truncated, cutoff := conversationTopicMaterials(items)
 	if !truncated || cutoff == 0 || len(materials) == 0 {
 		t.Fatalf("budget result: materials=%d truncated=%v cutoff=%d", len(materials), truncated, cutoff)
 	}
@@ -473,7 +473,7 @@ func TestConversationTopicsMaterialsAttachConversationSendResult(t *testing.T) {
 		{ID: "r3", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu-other",
 			Text: "unrelated tool output"},
 	}
-	materials, truncated, cutoff := Materials(items)
+	materials, truncated, cutoff := conversationTopicMaterials(items)
 	if truncated || cutoff != 0 || len(materials) != 3 {
 		t.Fatalf("materials = %d truncated=%v cutoff=%d", len(materials), truncated, cutoff)
 	}
@@ -525,7 +525,7 @@ func TestConversationTopicsSourceIndexShortRefsAndCompatibility(t *testing.T) {
 		},
 	}
 
-	idx := NewSourceIndex(current, history)
+	idx := newConversationTopicSourceIndex(current, history)
 
 	// 1. Model-facing new_history and current_topics use short monotonic refs instead of long opaque IDs.
 	if len(idx.modelNew) != 5 || idx.modelNew[0].ItemID != "m1" || idx.modelNew[1].ItemID != "m2" || idx.modelNew[2].ItemID != "m3" {

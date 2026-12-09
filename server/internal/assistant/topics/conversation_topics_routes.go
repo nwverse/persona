@@ -46,7 +46,7 @@ type ConversationTopicResolved struct {
 	Store   conversationTopicStore           `json:"-"`
 }
 
-func (c *Component) Resolve(ctx context.Context, machine, id string) (ConversationTopicResolved, error) {
+func (c *Component) resolveConversationTopics(ctx context.Context, machine, id string) (ConversationTopicResolved, error) {
 	return c.resolveConversationTopicsMode(ctx, machine, id, false)
 }
 
@@ -149,8 +149,8 @@ func (s *Component) resolveConversationTopicsMode(ctx context.Context, machine, 
 		LogicalConversationID: key.LogicalConversationID}, Logical: c, Store: st}, nil
 }
 
-func (c *Component) FromRequest(ctx context.Context, id string) (ConversationTopicResolved, error) {
-	return c.Resolve(ctx, c.host.RequestMachine(ctx, id), id)
+func (c *Component) conversationTopicsFromRequest(ctx context.Context, id string) (ConversationTopicResolved, error) {
+	return c.resolveConversationTopics(ctx, c.host.RequestMachine(ctx, id), id)
 }
 
 func (c *Component) conversationTopicsFromRequestEnsuringLogical(ctx context.Context, id string) (ConversationTopicResolved, error) {
@@ -282,7 +282,7 @@ func (c *Component) Routes() {
 	c.host.Handle("GET /api/v1/assistant/conversations/{id}/topics", func(w http.ResponseWriter, r *http.Request) {
 		ctx := c.host.WithRequestDeviceMemo(r.Context())
 		id := r.PathValue("id")
-		resolved, err := c.FromRequest(ctx, id)
+		resolved, err := c.conversationTopicsFromRequest(ctx, id)
 		if errors.Is(err, errConversationTopicsNotFound) {
 			machine := c.host.RequestMachine(ctx, id)
 			if validSessionID(id) && c.host.HistoryEligible(ctx, machine, id) {
@@ -373,7 +373,7 @@ func (c *Component) Routes() {
 			return
 		}
 		ctx := c.host.WithRequestDeviceMemo(r.Context())
-		resolved, err := c.FromRequest(ctx, r.PathValue("id"))
+		resolved, err := c.conversationTopicsFromRequest(ctx, r.PathValue("id"))
 		if err != nil {
 			WriteError(w, err)
 			return
@@ -452,7 +452,7 @@ func (c *Component) Routes() {
 			WriteError(w, err)
 			return
 		}
-		c.ClearBackoff(resolved.Key)
+		c.conversationTopicsClearBackoff(resolved.Key)
 		c.conversationTopicsChanged(resolved.Key, snapshot.Board.Version)
 		c.conversationTopicsDirty(resolved.Key)
 		apierr.WriteJSON(w, c.conversationTopicsRead(ctx, resolved, snapshot))
@@ -503,7 +503,7 @@ func (c *Component) ItemsChanged(machine string, raw json.RawMessage) {
 	if json.Unmarshal(raw, &in) != nil || strings.TrimSpace(in.SessionID) == "" || !c.host.HistoryEligible(ctx, machine, in.SessionID) {
 		return
 	}
-	resolved, err := c.Resolve(ctx, machine, in.SessionID)
+	resolved, err := c.resolveConversationTopics(ctx, machine, in.SessionID)
 	if err != nil {
 		if !errors.Is(err, errConversationTopicsNotFound) {
 			c.host.Logf("conversation topics: items invalidation resolve failed for %s on %s: %v", textfmt.Short(in.SessionID), textfmt.Short(machine), err)
@@ -516,17 +516,17 @@ func (c *Component) ItemsChanged(machine string, raw json.RawMessage) {
 	}
 	if snapshot != nil && snapshot.Board.Freshness == "error" &&
 		snapshot.Board.LastError == string(assistantwire.ConversationTopicReconcileFailed) &&
-		AllUserOverridesAtLimit(snapshot.Topics) {
+		conversationTopicsAllUserOverridesAtLimit(snapshot.Topics) {
 		return
 	}
-	c.ApplyItemsSnapshot(ctx, resolved, snapshot)
+	c.applyConversationTopicsItemsSnapshot(ctx, resolved, snapshot)
 }
 
-// ApplyItemsSnapshot reacts to a new runtime item for a resolved conversation. It clears the
+// applyConversationTopicsItemsSnapshot reacts to a new runtime item for a resolved conversation. It clears the
 // topic backoff and wakes a running organization; a board with real content is marked stale so the next pass covers
 // the new item. A never-successful empty error board is a failed cold start: its error state is kept and only the
 // worker is woken, so the empty failure is not relabeled as a stale board.
-func (c *Component) ApplyItemsSnapshot(ctx context.Context, resolved ConversationTopicResolved,
+func (c *Component) applyConversationTopicsItemsSnapshot(ctx context.Context, resolved ConversationTopicResolved,
 	snapshot *db.AssistantConversationTopicSnapshot) {
 	if conversationTopicsEmptyFailedBoard(snapshot) {
 		// A never-successful empty error board is a failed cold start. Keep freshness="error" and its last_error so
@@ -535,7 +535,7 @@ func (c *Component) ApplyItemsSnapshot(ctx context.Context, resolved Conversatio
 		c.conversationTopicsClearBackoffAndDirtyForce(resolved.Key)
 		return
 	}
-	c.ClearBackoff(resolved.Key)
+	c.conversationTopicsClearBackoff(resolved.Key)
 	if snapshot == nil || (snapshot.Board.Freshness == "stale" && snapshot.Board.LastError == "") {
 		return
 	}

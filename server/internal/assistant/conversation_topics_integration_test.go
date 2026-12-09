@@ -119,13 +119,13 @@ func TestConversationTopicsRealPostgresManagerEndToEnd(t *testing.T) {
 		{Goal: "Late replacement", Topics: []topics.ModelTopic{{Title: "Resurrected", Status: "needs_action", SourceItemID: "item-1"}}},
 		{Goal: "Plan the release", Topics: []topics.ModelTopic{{ID: "topic-c", Title: "Ask the release conversation", Status: "handed_off", TargetConversationID: "target-chat", SourceItemID: "call-1"}}},
 	}
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
 	organize := func() {
 		t.Helper()
-		latest, err := s.topics().Resolve(ctx, "server", "side-chat")
+		latest, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,7 +245,7 @@ func TestConversationTopicsMainConversationUsesBoundMachine(t *testing.T) {
 	}
 	f.setSessions("other", proto.Session{SessionID: "remote-main", MachineID: "other", Assistant: true, Archived: true, Rev: 100})
 	setSettings(t, s, func(cfg *Settings) { cfg.MachineID, cfg.Main, cfg.MainMachineID = "server", "remote-main", "other" })
-	resolved, err := s.topics().FromRequest(ctx, "remote-main")
+	resolved, err := s.topics().TopicsFromRequest(ctx, "remote-main")
 	if err != nil || resolved.Key.MachineID != "other" {
 		t.Fatalf("main conversation resolved to %+v, %v", resolved.Key, err)
 	}
@@ -416,7 +416,7 @@ func TestConversationTopicsManualAddAndRefresh(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("refresh: %d %s", w.Code, w.Body)
 	}
-	resolved, err := s.topics().Resolve(t.Context(), "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(t.Context(), "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,7 @@ func TestConversationTopicsUnavailableReadHasNoBoard(t *testing.T) {
 func TestConversationTopicsQuietFirstTurnsCreateNoBoard(t *testing.T) {
 	t.Run("greeting judged empty", func(t *testing.T) {
 		s, _, d, _, model := conversationTopicIntegrationFixture(t)
-		resolved, err := s.topics().Resolve(t.Context(), "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(t.Context(), "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -471,7 +471,7 @@ func TestConversationTopicsQuietFirstTurnsCreateNoBoard(t *testing.T) {
 			{ID: "receipt", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent","summary":"Handled."}`},
 			{ID: "close", Seq: 4, Kind: "turn_duration", TS: time.Now().UTC()},
 		}
-		resolved, err := s.topics().Resolve(t.Context(), "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(t.Context(), "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -683,7 +683,7 @@ func TestConversationTopicsAppendOnlyProgressionVsRewindAndContinuation(t *testi
 			{Goal: "Ship release", Topics: []topics.ModelTopic{{ID: "topic-a", Title: "Choose the release date", Status: "needs_action", SourceItemID: "item-1"}}},
 			{Goal: "Ship release", Topics: []topics.ModelTopic{{ID: "topic-b", Title: "Confirm release owner", Status: "needs_action", SourceItemID: "item-3"}}},
 		}
-		resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -706,7 +706,7 @@ func TestConversationTopicsAppendOnlyProgressionVsRewindAndContinuation(t *testi
 			t.Fatal(err)
 		}
 
-		resolved2, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved2, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -771,7 +771,7 @@ func TestConversationTopicsAppendOnlyProgressionVsRewindAndContinuation(t *testi
 				{ID: "topic-c", Title: "Rewound topic C", Status: "needs_action", SourceItemID: "rewound-1"},
 			}},
 		}
-		resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -800,7 +800,7 @@ func TestConversationTopicsAppendOnlyProgressionVsRewindAndContinuation(t *testi
 		if err := d.ObserveConversationSource(ctx, "server", "side-chat", "h-rewound"); err != nil {
 			t.Fatal(err)
 		}
-		resolved2, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved2, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -867,11 +867,11 @@ func TestConversationTopicsAppendOnlyProgressionVsRewindAndContinuation(t *testi
 				}},
 			}, nil
 		}
-		resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.topics().Schedule(resolved)
+		s.topics().ScheduleTopics(resolved)
 		waitForCondition(t, 10*time.Second, "bounded continuation to reach final seq", func() bool {
 			snap, err := d.AssistantConversationTopics(ctx, resolved.Key)
 			return err == nil && snap != nil && snap.Board.Freshness == "fresh" && snap.Board.CoveredThroughSeq == totalItems
@@ -959,7 +959,7 @@ func TestConversationTopicsSendReceiptsAndTargetNormalization(t *testing.T) {
 		},
 	}}
 
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1044,7 +1044,7 @@ func TestConversationTopicsShortRefsAndOwnerOverrideSourceProtection(t *testing.
 			{ID: "t-handoff", Title: "Rollout sent to Alpha", Status: "handed_off", TargetConversationID: targetID, SourceItemID: "m2"},
 		},
 	}}
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1131,7 +1131,7 @@ func TestConversationTopicsTransientHistoryNotReadyPreservesHealthyBoardAndRetri
 			{Goal: "Ship release", Topics: []topics.ModelTopic{{ID: "topic-a", Title: "Choose release date", Status: "needs_action", SourceItemID: "m1"}}},
 			{Goal: "Ship release", Topics: []topics.ModelTopic{{ID: "topic-b", Title: "Verify canary", Status: "needs_action", SourceItemID: "m1"}}},
 		}
-		resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1234,7 +1234,7 @@ func TestConversationTopicsTransientHistoryNotReadyPreservesHealthyBoardAndRetri
 		runtime.mu.Lock()
 		runtime.history = ""
 		runtime.mu.Unlock()
-		resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+		resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1256,7 +1256,7 @@ func TestConversationTopicsFullBoardAdvancesCompactsAndProtectsOverrides(t *test
 	runtime.items = []proto.Item{
 		{ID: "item-1", Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: "Initial batch"},
 	}
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1453,7 +1453,7 @@ func TestConversationTopicsLongConversationColdStartUsesRecentWindow(t *testing.
 		}, nil
 	}
 
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1493,7 +1493,7 @@ func TestConversationTopicsRestoreAtCapIsRejected(t *testing.T) {
 	ctx := t.Context()
 	now := conversationTopicTestAt
 
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1625,7 +1625,7 @@ func TestConversationTopicsFullBoardEchoedOverCapAdvancesInPostgres(t *testing.T
 	runtime.items = []proto.Item{
 		{ID: "item-1", Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: "Initial batch"},
 	}
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1772,7 +1772,7 @@ func TestConversationTopicsAllUserOverridesLimitBackoffAndOwnerRecovery(t *testi
 	runtime.items = []proto.Item{
 		{ID: "item-1", Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: "Initial batch"},
 	}
-	resolved, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1847,7 +1847,7 @@ func TestConversationTopicsAllUserOverridesLimitBackoffAndOwnerRecovery(t *testi
 	if err != nil || snapStillError.Board.Freshness != "error" || snapStillError.Board.LastError != string(assistantwire.ConversationTopicReconcileFailed) {
 		t.Fatalf("session.items cleared pinned limit error prematurely: %+v, %v", snapStillError, err)
 	}
-	resolved2, err := s.topics().Resolve(ctx, "server", "side-chat")
+	resolved2, err := s.topics().ResolveTopics(ctx, "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}

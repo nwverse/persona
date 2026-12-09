@@ -26,28 +26,28 @@ import (
 )
 
 const (
-	conversationTopicHistoryPages       = 8
-	conversationTopicPageSize           = 200
-	InitialWindowSeqs                   = conversationTopicHistoryPages * conversationTopicPageSize
-	conversationTopicInputRunes         = 24000
-	ItemRunes                           = 2000
-	conversationTopicSendResultRunes    = 300
-	IDMaxRunes                          = 64
-	TitleMaxRunes                       = 160
-	ResolutionMaxRunes                  = 1000
-	RefMaxRunes                         = 512
-	MaxTokens                           = 4000
-	conversationTopicContinuationPasses = 8
-	ErrorBackoffBase                    = 30 * time.Second
-	ErrorBackoffMax                     = 15 * time.Minute
-	NotReadyBackoffBase                 = 5 * time.Second
-	conversationTopicNotReadyBackoffMax = 5 * time.Minute
-	PausedBackoffMax                    = 24 * time.Hour
-	NotReadyMaxRetries                  = 5
-	// FailureWriteTimeout bounds the detached failure-board write. The organizer context has a
+	conversationTopicHistoryPages        = 8
+	conversationTopicPageSize            = 200
+	conversationTopicInitialWindowSeqs   = conversationTopicHistoryPages * conversationTopicPageSize
+	conversationTopicInputRunes          = 24000
+	conversationTopicItemRunes           = 2000
+	conversationTopicSendResultRunes     = 300
+	conversationTopicIDMaxRunes          = 64
+	conversationTopicTitleMaxRunes       = 160
+	conversationTopicResolutionMaxRunes  = 1000
+	conversationTopicRefMaxRunes         = 512
+	conversationTopicMaxTokens           = 4000
+	conversationTopicContinuationPasses  = 8
+	conversationTopicErrorBackoffBase    = 30 * time.Second
+	conversationTopicErrorBackoffMax     = 15 * time.Minute
+	conversationTopicNotReadyBackoffBase = 5 * time.Second
+	conversationTopicNotReadyBackoffMax  = 5 * time.Minute
+	conversationTopicPausedBackoffMax    = 24 * time.Hour
+	conversationTopicNotReadyMaxRetries  = 5
+	// conversationTopicFailureWriteTimeout bounds the detached failure-board write. The organizer context has a
 	// three-minute deadline and may already be expired when a real model deadline lands, so the failure commit must
 	// not inherit that expired context.
-	FailureWriteTimeout = 5 * time.Second
+	conversationTopicFailureWriteTimeout = 5 * time.Second
 )
 
 type JSONModel interface {
@@ -81,7 +81,7 @@ type conversationTopicJob struct {
 	force   bool
 }
 
-func JobKey(key db.AssistantConversationTopicKey) string {
+func conversationTopicJobKey(key db.AssistantConversationTopicKey) string {
 	return key.MachineID + "\x00" + key.LogicalConversationID
 }
 
@@ -110,15 +110,15 @@ func conversationTopicScaledBackoff(failures int, base, ceiling time.Duration) t
 	return delay
 }
 
-func BackoffDelay(failures int) time.Duration {
-	return conversationTopicScaledBackoff(failures, ErrorBackoffBase, ErrorBackoffMax)
+func conversationTopicBackoffDelay(failures int) time.Duration {
+	return conversationTopicScaledBackoff(failures, conversationTopicErrorBackoffBase, conversationTopicErrorBackoffMax)
 }
 
 func conversationTopicNotReadyDelay(failures int) time.Duration {
-	return conversationTopicScaledBackoff(failures, NotReadyBackoffBase, conversationTopicNotReadyBackoffMax)
+	return conversationTopicScaledBackoff(failures, conversationTopicNotReadyBackoffBase, conversationTopicNotReadyBackoffMax)
 }
 
-func FailureSignature(resolved ConversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) string {
+func conversationTopicFailureSignature(resolved ConversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) string {
 	coveredSeq, coveredID := 0, ""
 	if snapshot != nil {
 		coveredSeq = snapshot.Board.CoveredThroughSeq
@@ -139,7 +139,7 @@ func (b *ConversationTopicWorkerBook) stopTimerLocked(jobKey string) {
 	}
 }
 
-func AllUserOverridesAtLimit(topics []db.AssistantConversationTopicRow) bool {
+func conversationTopicsAllUserOverridesAtLimit(topics []db.AssistantConversationTopicRow) bool {
 	overrides := 0
 	for _, row := range topics {
 		if row.DeletedAt == nil && row.UserOverride {
@@ -149,8 +149,8 @@ func AllUserOverridesAtLimit(topics []db.AssistantConversationTopicRow) bool {
 	return overrides >= db.AssistantConversationTopicsMost
 }
 
-func (c *Component) BackoffActive(key db.AssistantConversationTopicKey, signature string, snapshot *db.AssistantConversationTopicSnapshot, force bool) bool {
-	jobKey := JobKey(key)
+func (c *Component) conversationTopicsBackoffActive(key db.AssistantConversationTopicKey, signature string, snapshot *db.AssistantConversationTopicSnapshot, force bool) bool {
+	jobKey := conversationTopicJobKey(key)
 	b := &c.conversationTopicWorkers
 	if force {
 		b.Mu.Lock()
@@ -167,7 +167,7 @@ func (c *Component) BackoffActive(key db.AssistantConversationTopicKey, signatur
 		return false
 	}
 	if entry.pinnedLimit {
-		return snapshot != nil && snapshot.Board.Freshness == "error" && AllUserOverridesAtLimit(snapshot.Topics)
+		return snapshot != nil && snapshot.Board.Freshness == "error" && conversationTopicsAllUserOverridesAtLimit(snapshot.Topics)
 	}
 	if entry.Signature != signature {
 		return false
@@ -178,8 +178,8 @@ func (c *Component) BackoffActive(key db.AssistantConversationTopicKey, signatur
 	return true
 }
 
-func (c *Component) RecordError(key db.AssistantConversationTopicKey, signature string, minDelay time.Duration, pinnedLimit bool) time.Duration {
-	jobKey := JobKey(key)
+func (c *Component) conversationTopicsRecordError(key db.AssistantConversationTopicKey, signature string, minDelay time.Duration, pinnedLimit bool) time.Duration {
+	jobKey := conversationTopicJobKey(key)
 	now := c.conversationTopicsNow()
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
@@ -199,7 +199,7 @@ func (c *Component) RecordError(key db.AssistantConversationTopicKey, signature 
 		entry.Paused = false
 		entry.pinnedLimit = pinnedLimit
 	}
-	delay := BackoffDelay(entry.Failures)
+	delay := conversationTopicBackoffDelay(entry.Failures)
 	if minDelay > delay {
 		delay = minDelay
 	}
@@ -209,12 +209,12 @@ func (c *Component) RecordError(key db.AssistantConversationTopicKey, signature 
 	return delay
 }
 
-func (c *Component) RecordTransient(key db.AssistantConversationTopicKey, signature string) (int, time.Duration) {
+func (c *Component) conversationTopicsRecordTransient(key db.AssistantConversationTopicKey, signature string) (int, time.Duration) {
 	return c.conversationTopicsRecordTransientWithBounds(key, signature, false, 0, conversationTopicNotReadyBackoffMax)
 }
 
 func (c *Component) conversationTopicsRecordTransientWithBounds(key db.AssistantConversationTopicKey, signature string, paused bool, minDelay, maxDelay time.Duration) (int, time.Duration) {
-	jobKey := JobKey(key)
+	jobKey := conversationTopicJobKey(key)
 	now := c.conversationTopicsNow()
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
@@ -249,7 +249,7 @@ func (c *Component) scheduleConversationTopicRetry(key db.AssistantConversationT
 	if c.host.RunCtx().Err() != nil {
 		return
 	}
-	jobKey := JobKey(key)
+	jobKey := conversationTopicJobKey(key)
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
 	b.stopTimerLocked(jobKey)
@@ -293,8 +293,8 @@ func (c *Component) scheduleConversationTopicRetry(key db.AssistantConversationT
 	b.Mu.Unlock()
 }
 
-func (c *Component) ClearBackoff(key db.AssistantConversationTopicKey) {
-	jobKey := JobKey(key)
+func (c *Component) conversationTopicsClearBackoff(key db.AssistantConversationTopicKey) {
+	jobKey := conversationTopicJobKey(key)
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
 	delete(b.Backoff, jobKey)
@@ -304,15 +304,15 @@ func (c *Component) ClearBackoff(key db.AssistantConversationTopicKey) {
 
 func (c *Component) deferConversationTopicHistoryNotReady(resolved ConversationTopicResolved,
 	snapshot *db.AssistantConversationTopicSnapshot, cause error) {
-	failures, delay := c.RecordTransient(resolved.Key, FailureSignature(resolved, snapshot))
-	if failures <= NotReadyMaxRetries {
+	failures, delay := c.conversationTopicsRecordTransient(resolved.Key, conversationTopicFailureSignature(resolved, snapshot))
+	if failures <= conversationTopicNotReadyMaxRetries {
 		c.host.Logf("conversation topics: history not ready for %s (retry %d/%d in %s): %v",
-			textfmt.Short(resolved.Key.LogicalConversationID), failures, NotReadyMaxRetries, delay, cause)
+			textfmt.Short(resolved.Key.LogicalConversationID), failures, conversationTopicNotReadyMaxRetries, delay, cause)
 		c.scheduleConversationTopicRetry(resolved.Key, delay)
 		return
 	}
 	c.host.Logf("conversation topics: history not ready for %s (retry limit %d reached; waiting for next event): %v",
-		textfmt.Short(resolved.Key.LogicalConversationID), NotReadyMaxRetries, cause)
+		textfmt.Short(resolved.Key.LogicalConversationID), conversationTopicNotReadyMaxRetries, cause)
 }
 
 // deferConversationTopicPaused puts a model request the ai gate put off (connection held or no slot under the cap)
@@ -328,27 +328,27 @@ func (c *Component) deferConversationTopicPaused(resolved ConversationTopicResol
 	}
 	failures, delay := c.conversationTopicsRecordTransientWithBounds(
 		resolved.Key,
-		FailureSignature(resolved, snapshot),
+		conversationTopicFailureSignature(resolved, snapshot),
 		true,
 		minDelay,
-		PausedBackoffMax,
+		conversationTopicPausedBackoffMax,
 	)
-	if failures <= NotReadyMaxRetries {
+	if failures <= conversationTopicNotReadyMaxRetries {
 		c.host.Logf("conversation topics: model paused for %s (retry %d/%d in %s): %v",
-			textfmt.Short(resolved.Key.LogicalConversationID), failures, NotReadyMaxRetries, delay, paused)
+			textfmt.Short(resolved.Key.LogicalConversationID), failures, conversationTopicNotReadyMaxRetries, delay, paused)
 		c.scheduleConversationTopicRetry(resolved.Key, delay)
 		return
 	}
 	c.host.Logf("conversation topics: model paused for %s (retry limit %d reached; waiting for next event): %v",
-		textfmt.Short(resolved.Key.LogicalConversationID), NotReadyMaxRetries, paused)
+		textfmt.Short(resolved.Key.LogicalConversationID), conversationTopicNotReadyMaxRetries, paused)
 }
 
-func (c *Component) Schedule(resolved ConversationTopicResolved) {
+func (c *Component) scheduleConversationTopics(resolved ConversationTopicResolved) {
 	c.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.Key.MachineID, id: resolved.Key.LogicalConversationID})
 }
 
 func (c *Component) refreshConversationTopics(resolved ConversationTopicResolved) {
-	c.ClearBackoff(resolved.Key)
+	c.conversationTopicsClearBackoff(resolved.Key)
 	c.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.Key.MachineID, id: resolved.Key.LogicalConversationID, force: true})
 }
 
@@ -382,7 +382,7 @@ func (c *Component) enqueueConversationTopicJob(job conversationTopicJob) {
 }
 
 func (c *Component) conversationTopicsDirty(key db.AssistantConversationTopicKey) {
-	id := JobKey(key)
+	id := conversationTopicJobKey(key)
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
 	if b.Running[id] {
@@ -395,7 +395,7 @@ func (c *Component) conversationTopicsDirty(key db.AssistantConversationTopicKey
 // currently running, marks it dirty+force under the same lock so an exiting worker cannot slip a new backoff in
 // between clearing backoff and checking running.
 func (c *Component) conversationTopicsClearBackoffAndDirtyForce(key db.AssistantConversationTopicKey) {
-	id := JobKey(key)
+	id := conversationTopicJobKey(key)
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
 	delete(b.Backoff, id)
@@ -425,10 +425,10 @@ func (c *Component) runConversationTopicJob(job conversationTopicJob) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		resolved, err := c.Resolve(ctx, job.machine, job.id)
+		resolved, err := c.resolveConversationTopics(ctx, job.machine, job.id)
 		continued := false
 		if err == nil {
-			continued, err = c.OrganizeWithOptions(ctx, resolved, force)
+			continued, err = c.organizeConversationTopicsWithOptions(ctx, resolved, force)
 		}
 		cancel()
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -469,7 +469,7 @@ func (c *Component) TurnSettled(ctx context.Context, machine, sid string) {
 		c.host.Logf("conversation topics: skip %s on %s: %v", textfmt.Short(sid), textfmt.Short(machine), err)
 		return
 	}
-	c.Schedule(resolved)
+	c.scheduleConversationTopics(resolved)
 }
 
 type ConversationTopicMaterial struct {
@@ -498,7 +498,7 @@ func conversationTopicClip(raw string, limit int) (string, bool) {
 	return string(runes[:limit]), true
 }
 
-func Materials(items []proto.Item) ([]ConversationTopicMaterial, bool, int) {
+func conversationTopicMaterials(items []proto.Item) ([]ConversationTopicMaterial, bool, int) {
 	if len(items) == 0 || transcript.CompletedSilentSupervisionRound(items) {
 		return nil, false, 0
 	}
@@ -548,7 +548,7 @@ func Materials(items []proto.Item) ([]ConversationTopicMaterial, bool, int) {
 		if text == "" {
 			continue
 		}
-		text, clipped := conversationTopicClip(text, ItemRunes)
+		text, clipped := conversationTopicClip(text, conversationTopicItemRunes)
 		truncated = truncated || clipped || item.FullSize > len(item.Text)
 		if used+utf8.RuneCountInString(text) > conversationTopicInputRunes {
 			truncated = true
@@ -604,7 +604,7 @@ func (c *Component) conversationTopicAnchorIntact(ctx context.Context, resolved 
 	return false, nil
 }
 
-func (c *Component) ReadHistory(ctx context.Context, resolved ConversationTopicResolved,
+func (c *Component) readConversationTopicHistory(ctx context.Context, resolved ConversationTopicResolved,
 	snapshot *db.AssistantConversationTopicSnapshot) (ConversationTopicHistory, error) {
 	return c.readConversationTopicHistoryResolved(ctx, &resolved, snapshot)
 }
@@ -666,8 +666,8 @@ func (c *Component) readConversationTopicHistoryOnce(ctx context.Context, resolv
 		if err != nil {
 			return out, err
 		}
-		if tail.ToSeq != nil && *tail.ToSeq > InitialWindowSeqs {
-			after = *tail.ToSeq - InitialWindowSeqs
+		if tail.ToSeq != nil && *tail.ToSeq > conversationTopicInitialWindowSeqs {
+			after = *tail.ToSeq - conversationTopicInitialWindowSeqs
 		}
 	}
 	for pageIndex := 0; pageIndex < conversationTopicHistoryPages; pageIndex++ {
@@ -701,7 +701,7 @@ func (c *Component) readConversationTopicHistoryOnce(ctx context.Context, resolv
 		}
 		after = next
 	}
-	materials, clipped, budgetCutoff := Materials(out.Items)
+	materials, clipped, budgetCutoff := conversationTopicMaterials(out.Items)
 	out.Materials = materials
 	out.incomplete = out.incomplete || clipped
 	if budgetCutoff > 0 {
@@ -741,7 +741,7 @@ type conversationTopicSourceIndex struct {
 	modelNew             []ConversationTopicMaterial
 }
 
-func NewSourceIndex(current []db.AssistantConversationTopicRow, history ConversationTopicHistory) conversationTopicSourceIndex {
+func newConversationTopicSourceIndex(current []db.AssistantConversationTopicRow, history ConversationTopicHistory) conversationTopicSourceIndex {
 	idx := conversationTopicSourceIndex{
 		refToCanonical:       make(map[string]string, len(history.Materials)+len(current)),
 		canonicalToRef:       make(map[string]string, len(history.Materials)+len(current)),
@@ -910,8 +910,8 @@ func (idx conversationTopicSourceIndex) Resolve(candidate ModelTopic) (string, b
 	return "", false
 }
 
-// SanitizeProposals is the root adapter for the Conversation Topics component's bounded sanitizer.
-func (c *Component) SanitizeProposals(ctx context.Context, resolved ConversationTopicResolved,
+// sanitizeConversationTopicProposals is this package's adapter for topicprogress's bounded sanitizer.
+func (c *Component) sanitizeConversationTopicProposals(ctx context.Context, resolved ConversationTopicResolved,
 	sourceIdx conversationTopicSourceIndex, history ConversationTopicHistory, rawTopics []ModelTopic, now time.Time) (
 	[]db.AssistantConversationTopicRow, assistantwire.ConversationTopicFailure, error) {
 	return topicprogress.Sanitize(ctx, resolved.Key.LogicalConversationID, sourceIdx, history.Items, sourceIdx.historyIDs, rawTopics, now,
@@ -934,32 +934,32 @@ func (c *Component) conversationTopicModel() JSONModel {
 	return c.host.Models().PurposeModel("kb")
 }
 
-func (c *Component) Organize(ctx context.Context, resolved ConversationTopicResolved) error {
-	_, err := c.OrganizeWithOptions(ctx, resolved, false)
+func (c *Component) organizeConversationTopics(ctx context.Context, resolved ConversationTopicResolved) error {
+	_, err := c.organizeConversationTopicsWithOptions(ctx, resolved, false)
 	return err
 }
 
-func (c *Component) OrganizeWithOptions(ctx context.Context, resolved ConversationTopicResolved, force bool) (bool, error) {
+func (c *Component) organizeConversationTopicsWithOptions(ctx context.Context, resolved ConversationTopicResolved, force bool) (bool, error) {
 	snapshot, err := resolved.Store.AssistantConversationTopics(ctx, resolved.Key)
 	if err != nil {
 		return false, err
 	}
-	if c.BackoffActive(resolved.Key, FailureSignature(resolved, snapshot), snapshot, force) {
+	if c.conversationTopicsBackoffActive(resolved.Key, conversationTopicFailureSignature(resolved, snapshot), snapshot, force) {
 		return false, nil
 	}
 	history, err := c.readConversationTopicHistoryResolved(ctx, &resolved, snapshot)
 	if err != nil {
 		if durablehistory.IsConversationDeleted(err) {
-			c.ClearBackoff(resolved.Key)
+			c.conversationTopicsClearBackoff(resolved.Key)
 			return false, nil
 		}
 		if c.host.HistoryNotReady(ctx, err) {
 			c.deferConversationTopicHistoryNotReady(resolved, snapshot, err)
 			return false, nil
 		}
-		return false, c.CommitFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReadHistoryFailed, err)
+		return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReadHistoryFailed, err)
 	}
-	if c.BackoffActive(resolved.Key, FailureSignature(resolved, snapshot), snapshot, force) {
+	if c.conversationTopicsBackoffActive(resolved.Key, conversationTopicFailureSignature(resolved, snapshot), snapshot, force) {
 		return false, nil
 	}
 	if len(history.Items) == 0 && snapshot == nil {
@@ -982,7 +982,7 @@ func (c *Component) OrganizeWithOptions(ctx context.Context, resolved Conversati
 	proposed := []db.AssistantConversationTopicRow{}
 	var removedIDs []string
 	if len(history.Materials) > 0 {
-		sourceIdx := NewSourceIndex(current, history)
+		sourceIdx := newConversationTopicSourceIndex(current, history)
 		input, err := json.Marshal(ConversationTopicModelInput{Current: sourceIdx.modelCurrent, New: sourceIdx.modelNew})
 		if err != nil {
 			return false, err
@@ -992,7 +992,7 @@ func (c *Component) OrganizeWithOptions(ctx context.Context, resolved Conversati
 		req := ai.Request{
 			System:          system,
 			Messages:        []ai.Message{{Role: ai.RoleUser, Content: string(input)}},
-			MaxTokens:       MaxTokens,
+			MaxTokens:       conversationTopicMaxTokens,
 			DisableThinking: true,
 			BoundOutput:     true,
 		}
@@ -1004,7 +1004,7 @@ func (c *Component) OrganizeWithOptions(ctx context.Context, resolved Conversati
 				c.deferConversationTopicPaused(resolved, snapshot, paused)
 				return false, nil
 			}
-			return false, c.CommitFailure(ctx, resolved, snapshot, conversationTopicModelFailure(err), err)
+			return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, conversationTopicModelFailure(err), err)
 		}
 		if strings.TrimSpace(result.Goal) != "" {
 			goal = strings.TrimSpace(result.Goal)
@@ -1015,18 +1015,18 @@ func (c *Component) OrganizeWithOptions(ctx context.Context, resolved Conversati
 		removedIDs = result.RemovedTopicIDs
 		now := time.Now().UTC()
 		var failCode assistantwire.ConversationTopicFailure
-		proposed, failCode, err = c.SanitizeProposals(ctx, resolved, sourceIdx, history, result.Topics, now)
+		proposed, failCode, err = c.sanitizeConversationTopicProposals(ctx, resolved, sourceIdx, history, result.Topics, now)
 		if err != nil {
-			return false, c.CommitFailure(ctx, resolved, snapshot, failCode, err)
+			return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, failCode, err)
 		}
 	}
 	evidence := map[string]string{}
 	for _, candidate := range proposed {
-		evidence[candidate.ID] = c.ProofFromItems(ctx, resolved, snapshot, candidate, history.Items)
+		evidence[candidate.ID] = c.conversationTopicProofFromItems(ctx, resolved, snapshot, candidate, history.Items)
 	}
-	reconciled, err := ReconcileWithRemovals(current, proposed, removedIDs, evidence)
+	reconciled, err := reconcileConversationTopicsWithRemovals(current, proposed, removedIDs, evidence)
 	if err != nil {
-		return false, c.CommitFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReconcileFailed, err)
+		return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReconcileFailed, err)
 	}
 	reconciled.Topics = topicprogress.AttachProgress(current, proposed, reconciled.Topics)
 	freshness, err := conversationtopicsadapt.OrganizationFreshness("complete")
@@ -1047,7 +1047,7 @@ func (c *Component) OrganizeWithOptions(ctx context.Context, resolved Conversati
 		LogicalConversationID: board.LogicalConversationID, Goal: board.Goal, CoveredThroughItemID: board.CoveredThroughItemID,
 		CoveredThroughSeq: board.CoveredThroughSeq, History: board.History, Epoch: board.Epoch, ProjectionVersion: board.ProjectionVersion,
 		Freshness: board.Freshness, UpdatedAt: board.UpdatedAt}); err != nil {
-		return false, c.CommitFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicBoardInvalid, err)
+		return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicBoardInvalid, err)
 	}
 	topicprogress.Enrich(ctx, history.Items, reconciled.Topics, board, c.host.TodoJourney)
 	updated, err := topicprogress.Apply(ctx, resolved.Store, resolved.Key, expected, board, reconciled.Topics, reconciled.pruned...)
@@ -1058,12 +1058,12 @@ func (c *Component) OrganizeWithOptions(ctx context.Context, resolved Conversati
 	if err != nil {
 		return false, err
 	}
-	c.ClearBackoff(resolved.Key)
+	c.conversationTopicsClearBackoff(resolved.Key)
 	c.conversationTopicsChanged(resolved.Key, updated.Board.Version)
 	return freshness.Freshness == "incomplete" && history.hasMoreTail && history.ThroughSeq > history.previousSeq, nil
 }
 
-func (c *Component) CommitFailure(ctx context.Context, resolved ConversationTopicResolved,
+func (c *Component) commitConversationTopicFailure(ctx context.Context, resolved ConversationTopicResolved,
 	snapshot *db.AssistantConversationTopicSnapshot, code assistantwire.ConversationTopicFailure, cause error) error {
 	if code == "" {
 		code = assistantwire.ConversationTopicOrganizationFailed
@@ -1071,10 +1071,10 @@ func (c *Component) CommitFailure(ctx context.Context, resolved ConversationTopi
 	var minDelay time.Duration
 	var pinnedLimit bool
 	if errors.Is(cause, db.ErrAssistantConversationTopicLimit) {
-		minDelay = ErrorBackoffMax
-		pinnedLimit = snapshot != nil && AllUserOverridesAtLimit(snapshot.Topics)
+		minDelay = conversationTopicErrorBackoffMax
+		pinnedLimit = snapshot != nil && conversationTopicsAllUserOverridesAtLimit(snapshot.Topics)
 	}
-	delay := c.RecordError(resolved.Key, FailureSignature(resolved, snapshot), minDelay, pinnedLimit)
+	delay := c.conversationTopicsRecordError(resolved.Key, conversationTopicFailureSignature(resolved, snapshot), minDelay, pinnedLimit)
 	c.host.Logf("conversation topics: %s failed for %s (backoff %s): %v", code, textfmt.Short(resolved.Key.LogicalConversationID), delay, cause)
 	expected := int64(0)
 	board := db.AssistantConversationTopicBoardRow{LogicalConversationID: resolved.Key.LogicalConversationID,
@@ -1098,7 +1098,7 @@ func (c *Component) CommitFailure(ctx context.Context, resolved ConversationTopi
 			return err
 		}
 	}
-	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), FailureWriteTimeout)
+	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), conversationTopicFailureWriteTimeout)
 	defer cancelWrite()
 	if runCtx := c.host.RunCtx(); runCtx != nil {
 		stopShutdownCancel := context.AfterFunc(runCtx, cancelWrite)
@@ -1106,7 +1106,7 @@ func (c *Component) CommitFailure(ctx context.Context, resolved ConversationTopi
 	}
 	updated, err := resolved.Store.ApplyAssistantConversationTopicsAutomatic(writeCtx, resolved.Key, expected, board, nil)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {
-		c.ClearBackoff(resolved.Key)
+		c.conversationTopicsClearBackoff(resolved.Key)
 		c.conversationTopicsDirty(resolved.Key)
 		return nil
 	}
