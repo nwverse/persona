@@ -657,7 +657,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   **To-dos, Personal To-dos and Tasks** (#24893, #25201, `lib/todos-split.ts`, `views/TodosSplitGate.tsx`, `views/PersonalTodosStarting.tsx`). Supporting hubs enable the Task Kernel by default. The sidebar shows **Tasks** with the needs-you badge from To-dos. **Personal To-dos** joins it when the selected assistant serves the module and this browser shows it. The two pages take the default position To-dos had (`top`).
   Turning on **Settings › Labs › New To-dos: Personal To-dos and Tasks** also sets up Personal To-dos unless the user turned that module off. The Web and iPhone Labs cards show progress when the assistant needs to restart. **To-dos Page: New Layout** (`todos_v2`) only changes the layout of the To-dos page.
   Direct Personal To-dos links show the step the user can take. **Show in This Browser** clears the browser's hide preference. **Turn On Personal To-dos** saves the module switch and restarts the assistant. **Restart Assistant** applies a saved switch that is waiting for a restart. The page shows progress and offers **Try Again** on failure, including when the module is still unavailable after 90 seconds. Its checklist or calendar takes over once available.
-  `/todos?id=<id>` opens the matching Personal To-dos item or Task, using `GET /api/v1/modules/personal-todos/items/{id}` while the module is available or `GET /api/v1/todos/{id}` otherwise. A task with a personal schedule opens in Tasks. `/todos?view=calendar` opens the Personal To-dos calendar. Other To-dos addresses and the saved To-dos start page open Tasks. These redirects replace the old address so Back skips it.
+  `/todos?id=<id>` opens the matching Personal To-dos item or Task, using `GET /api/v1/modules/personal-todos/items/{id}` while the module is available. While it is not, every to-do opens in Tasks, which then lists them all (#26743), never on a page that only offers to turn the module on. A task with a personal schedule opens in Tasks.
+  A task's page says what it waits for under **Blocked by** and what waits for it under **Blocks** (#26743, `views/tasks/TaskBlockers.tsx`): each task by its title as a link to its page (the hub's `target_title` and `blocks`), a pull request by its name and link, and something the owner marks done with **Mark as done**; never a raw id, a gate or an epoch. **Add blocker** picks a task by its title from the open tasks (searched here as the owner types, and by the hub when there are more than one page), or takes a pull request's link or a few words. The list row of a task waiting on others says **Blocked by <title>** (the wait's `blocked_by`). Browser check: start the mock hub with `MOCK_CORE_TASKS=1 MOCK_TASK_BLOCKERS=1 MOCK_PERSONAL_TODOS=off` and `npx vite`, then run `node web/e2e/task-blockers.mjs <web URL> [--shots <dir>] [--lang zh-Hans]` (wide / phone × light / dark; `MOCK_TASK_BLOCKERS=before` with `--before` takes the same screenshots of an app from before). `/todos?view=calendar` opens the Personal To-dos calendar. Other To-dos addresses and the saved To-dos start page open Tasks. These redirects replace the old address so Back skips it.
   Turning off the Labs switch returns the sidebar and `/todos` to standard To-dos immediately. **Reset** restores the Tasks view and keeps the optional module settings. Older hubs that omit the Task Kernel setting keep standard To-dos.
   **Start page** (#9071, `lib/start-page.ts`, `views/settings/StartPage.tsx`): Persona opens on its main chat, as it always has, unless **Settings › General › Start page › Open on** names another page: Overview or any page of the sidebar, an extension's page (`nav_page`) included, listed in the sidebar's order with the extension's name after its page's.
   Only an opening at the root address goes there (a new tab, the installed app, the hub's address typed, `/` with no query): a reload and Back / Forward stay on the page they were on (`PerformanceNavigationTiming.type`), and a link to a page, `/persona` and the sidebar's Persona row still open what they name. It happens before the first paint, from this browser's copy of the choice (`localStorage` `persona.startPage`), so nothing is drawn first and replaced.
@@ -1733,7 +1734,10 @@ Relayed conversations, scheduled patrols, follow-ups and supervision use the opt
 neutral source block with an `@` title, never a user bubble. Consecutive messages from the same source share the title;
 a reply, user input or different source resets it. Long content folds to three lines with an accessible Expand / Collapse
 control. No group-chat header, member list or per-source avatar is added. Quiet supervision rounds retain their existing
-folded trace, now labeled with their source mention.
+folded trace, now labeled with their source mention. A `scheduled_task` input is a compact right-aligned card instead
+(`ScheduledTaskMessage.tsx`): a clock and its title over two folded lines. It reads its words through `parseUserText` like
+every other bubble, so a script's send typed into a terminal shows its leading message-source block only as that title,
+and a context it quotes is a chip (#26843).
 
 **Background rounds** (#4314, leaders in #6595, `docs/assistant/assistant.md` "Background rounds"): in the main
 conversation and the leader conversations (`AssistantInfo.leaders`), while `main_background_folded` is on
@@ -2756,6 +2760,20 @@ uniform timeline rail immediately and stops all background model calls with zero
 Older hubs that omit boolean `timeline_highlights` degrade to a read-only row with an update hint. Graduation or
 removal is tracked in #18813.
 
+**Collaboration roles** (#26447, `web/src/lib/labs-collaboration-roles.ts`) is an opt-in trial for the selected Assistant.
+It defaults to off. `GET /api/v1/assistant` reports the boolean `collaboration_roles`. Settings saves it for that
+explicit manager with `PUT /api/v1/assistant` and checks `expected_collaboration_roles` to avoid overwriting another
+save. An older manager that omits the boolean shows a read-only switch. The `assistant_settings` event updates open
+clients when the save takes effect.
+
+Turning it on shows the role editor in Models & Engines › By purpose and enables role suggestions in the composer.
+Role dispatches appear as folded rows in the transcript, alongside background supervision. Other tool calls stay in
+the turn's work summary. The assistant can read the roles in its snapshot, use one to start a child task, or pass its
+work to a different model or role with a Compact handoff. Turning it off restores the ordinary picker and transcript
+layout, model profile tiers, inherited child launches, and the existing cross-engine handoff workflow. It keeps saved
+roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after verification of role
+selection, legible transcript grouping and a lossless return to the previous behavior.
+
 **Terminal renderer** (#9877, #14468, `web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). WebGL now draws both
 Single pane and Full view terminals by default. The addon loads when a visible terminal needs it. During Stage 2, choose
 **Standard** in Settings › Labs to use xterm's DOM renderer. Keep this opt-out in Labs for at least one stable release
@@ -3139,6 +3157,16 @@ It renders escaped plain text (no HTML, links, images or cards), keeps work deta
 (live) or 30 seconds (static), pauses in hidden tabs and hides old content until it revalidates, and clears on a
 404 or at local expiry. It stores neither the link nor the content. The main app's service worker passes `/share`,
 `/share-assets` and `/public-share` through untouched, so an installed app never answers a share link with its shell.
+Tool executions keep one stable wire contract: the server's `ShareExecution` JSON always encodes a `results` array for
+a tool call (an empty array when the call has no result yet — shared while running, interrupted, or a result that
+never arrived), and the viewer also accepts an omitted field or an explicit `null` from older snapshots instead of
+rejecting the page. Each tool row is a readable verb/target summary; a call with zero result entries gets an amber
+pending dot and a localized **Not finished** badge (`public-share.tool_unfinished` in en, zh-Hans and ja), while
+output-detected failures keep the red **Failed** badge. A result record that exists but has no publishable text (for
+example an image-only or empty-content MCP result) is a completed call: the projection records one empty result entry
+and the row is not marked unfinished. In Agent-session shares a result-less call is shown like every other tool and
+never blanks the page; assistant-conversation shares continue to omit result-less calls during projection, because
+that pipeline publishes only calls with at least one result.
 
 ## Subscription usage (bottom of the sidebar, #2432)
 

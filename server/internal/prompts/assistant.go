@@ -375,6 +375,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	Language           string
+	Roles              []SnapshotRole
 	SourceSyncHeading  string
 	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
@@ -1381,14 +1383,15 @@ func RenderTodoDirection(d DirectionNotes) string {
 
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
-	Language     string
-	FromLauncher string
-	FromModel    string
-	Summary      string
-	Recent       []HandoffTurn
-	OpenTodos    string
-	Text         string
-	Partial      bool
+	Language          string
+	FromLauncher      string
+	FromModel         string
+	Summary           string
+	Recent            []HandoffTurn
+	OpenTodos         string
+	WorkflowProtocols string
+	Text              string
+	Partial           bool
 }
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }

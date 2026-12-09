@@ -36,7 +36,6 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
     },
     "findings_review": {
       "type": "object",
-      "description": "findings",
       "required": ["version"],
       "properties": {
         "version": {"type":"integer","minimum":1},
@@ -175,6 +174,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
       "type": "boolean",
       "description": "close silently"
     },
+    "delivery_review_key": { "type":"string", "description":"Latest changed-delivery review request key; preserves owner Pass" },
     "user_check": {
       "type": "boolean",
       "description": "owner Pass"
@@ -182,7 +182,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "Accepted only. Without follow_up_todo_id: keep an open needs_user decision if user_check is false; else guided rejects, model-led advises."
+      "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
     },
     "follow_up_todo_id": { "type": "string" },
     "reversible": {
@@ -197,7 +197,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
           "enum": ["person_reply", "merge_review", "external_event", "date", "watch"]
         },
         "target": {"type": "string", "maxLength": 200},
-        "wake": {"type": "string", "maxLength": 600, "description": "change ending wait"},
+        "wake": {"type": "string", "maxLength": 600},
         "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "internal date: consent; owner: needs_user"},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},

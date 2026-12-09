@@ -46,15 +46,17 @@ import (
 )
 
 type Node struct {
-	cacheWarm           *assistantCachePool
-	agyOutside          agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
-	agyModelPool        *agyModelRunPool
-	segmentStarts       segmentStarts
-	segmentInputs       segmentInputs
-	segmentAuth         segmentAuthLocks
-	runtimeUsage        runtimeUsageReports
-	runtimeItemsFlights runtimeItemsFlightGroup
-	runtimeBackfillGate runtimeReadGate // yields bulk runtime backfills to foreground reads/watches (runtime_read_sched.go)
+	cacheWarm                *assistantCachePool
+	pollExists               pollExistsCache
+	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
+	agyModelPool             *agyModelRunPool
+	segmentStarts            segmentStarts
+	segmentInputs            segmentInputs
+	segmentAuth              segmentAuthLocks
+	runtimeUsage             runtimeUsageReports
+	runtimeItemsFlights      runtimeItemsFlightGroup
+	runtimeUserInputsFlights runtimeUserInputsFlightGroup
+	runtimeBackfillGate      runtimeReadGate // yields bulk runtime backfills to foreground reads/watches (runtime_read_sched.go)
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
 	usageDirs usageDirsOn
 
@@ -65,7 +67,7 @@ type Node struct {
 	managerNetTunnel          atomic.Bool
 	managerRouteLeases        atomic.Bool
 	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
-	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries
+	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
 	worktreeCacheSweepRunning atomic.Bool
 	routeFences               routeFenceState
 	netTunnels                netTunnelState
@@ -241,6 +243,7 @@ type Node struct {
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
 	agyMetas        *lru[string, *agyMetaEntry]
+	agyScreenErrs   *lru[string, *agyScreenErrors] // conversation -> errors agy showed only on its screen (agyscreenerror.go)
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
@@ -346,7 +349,7 @@ type Node struct {
 	channelStarts   channelStartBook  // receipts for plugin-channel first turns
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
 	typing          typingLocks       // one send at a time per session (sendsafe_turns.go)
-	goalGuard       codexGoalGuards   // Codex goals paused while their Agent waits (codex_goal_guard.go)
+	goalSync        codexGoalSyncBook // one pause/resume attempt per task wait generation (codex_goal_sync.go)
 	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
 	recovery        typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
 	sendOrder       sendQueue         // sends waiting for a start, in the order they came (sendsafe_turns.go)
@@ -1223,6 +1226,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		StoppedBackgroundTasks  []string                       `json:"stopped_background_tasks"`
 		ConfigDir               string                         `json:"config_dir"`
 		Prompt                  string                         `json:"prompt"`
+		CompactHandoffID        string                         `json:"compact_handoff_id"`
 		ResumeSessionID         string                         `json:"resume_session_id"`
 		ResumeAutomatic         bool                           `json:"resume_automatic"`
 		A2AWakeOnSend           bool                           `json:"a2a_wake_on_send"`
@@ -1603,13 +1607,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		case "session.queue.send_now":
 			// #21867 real-UI round 4: the manager leases the app_server route to a default /t pane Codex too
 			// (two live routes tie and app_server sorts first), so blacklisting this method here made the Web's
-			// Send now a guaranteed 409 even though sendQueuedNow -> sendCodexQueuedNow is the app-server
-			// reconcile (pinned owner/turn, full-page uniqueness, steer + queue/delete). An explicit
-			// app_server lease reaches that safe handler; only the un-routed external/read-only Codex stays
-			// refused here.
+			// Send now a guaranteed 409 even though sendCodexQueuedNow is the app-server reconcile (pinned
+			// owner/turn, full-page uniqueness, steer + queue/delete). Dispatch directly under an explicit
+			// app_server lease so app-server-only sessions without a pane agent work too; only the un-routed
+			// external/read-only Codex stays refused here.
 			if !forceAppServer {
 				return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
 			}
+			if err := n.sendCodexQueuedNow(ctx, p.SessionID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"sent": true}, nil
 		case "session.modes":
 			if err := p.Orchestrator.Validate(); err != nil {
 				return nil, refusal("invalid_orchestrator_model", err.Error(), nil)
@@ -2246,12 +2254,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		list := n.sessionList(ctx, true)
-		visible := n.visibleSessions(list)
+		visible, filterCounts := n.visibleSessionsWithCounts(list)
 		n.rememberSessionProbeList(visible)
 		// E1: the node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
-		return map[string]any{"sessions": visible}, nil
+		return map[string]any{"sessions": visible, "persona_filter": filterCounts}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -2614,6 +2622,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		r := resumed{cwd: p.Cwd, launcher: p.Launcher, mode: p.PermissionMode, effort: p.Effort, tab: tab,
 			taskID: p.TaskID, workspaceID: p.WorkspaceID, workspaceLabel: p.WorkspaceLabel,
 			execution: modelExecution{ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
+		if p.ResumeSessionID == "" {
+			r.execution.CompactHandoffID = p.CompactHandoffID
+		}
 		if p.ResumeSessionID != "" {
 			// A message carrying out a launcher switch quits the agent and starts it again in its terminal
 			// (launcher_switch.go): the Resume waits for it, then finds the agent running, or resumes it as it is.
@@ -3191,10 +3202,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return res, err
 	case "terminal.watch":
 		var a struct {
-			Control *termControl `json:"control"`
+			Control *termControl            `json:"control"`
+			Pace    devicewire.TerminalPace `json:"pace"`
 		}
 		_ = json.Unmarshal(params, &a)
-		return n.terminalWatch(ctx, p.SessionID, a.Control)
+		return n.terminalWatch(ctx, p.SessionID, a.Control, a.Pace)
+	case devicewire.MethodTerminalPace:
+		var a devicewire.TerminalPaceParams
+		if err := json.Unmarshal(params, &a); err != nil {
+			return nil, err
+		}
+		if s := n.termStreamOf(string(a.SessionID)); s != nil {
+			s.setPace(a.Pace)
+		}
+		return map[string]bool{"ok": true}, nil
 	case "panes.list": // the terminal browser: every workspace, tab and pane, agent or shell (panes.go)
 		n.configured()
 		res, err := n.listPanes(ctx)

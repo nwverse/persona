@@ -1,5 +1,73 @@
 schema_version: 1
 items:
+  - id: park-watch-auto-approve
+    title: Default-off automatic command-watch approval
+    priority: P2
+    kind: feature
+    client_changes:
+      - Expose `assistant.park_watch_auto_approve` through `persona_settings` and the sparse Assistant settings API.
+      - Show a reversible advanced Agent-automation switch on Web, Apple and Android with localized forbidden-command boundaries.
+    impact: Owners can reduce repeated watch approval cards without relaxing Persona's forbidden-command rules.
+    rollout: Default off. When on, non-forbidden watch commands are admitted without reviewer or owner cards; forbidden commands, timeouts and round scoping are unchanged. Draft PR pending deployment and native visual verification.
+    clients:
+      server:
+        status: experiment
+        note: Admission and restored-execution checks enforce the switch and log automatic admissions; focused regression and mutation checks pass. Pending integration deployment.
+      web:
+        status: experiment
+        note: Standard and Settings v2 automation rows save and read back the switch; focused settings tests and typecheck pass. Light/dark visual review remains.
+      ios:
+        status: experiment
+        note: Agent Follow-Up exposes the switch and sparse write; localized catalog check passes. Xcode build, simulator screenshots and Watch visual verification remain on a macOS host.
+      android:
+        status: experiment
+        note: Assistant governance exposes the switch with en/zh-Hans/ja resources; translation check passes. JDK 21/Gradle compilation and visual verification remain.
+      harmony:
+        status: gap
+        note: No native switch yet; the shared server setting remains available through `persona_settings` and other clients.
+    exit_bar: Deploy the server setting, verify App/Web/Android controls in light and dark, and either add the Harmony control or record its product decision.
+    evidence:
+      issues: [26458]
+      paths:
+        - server/internal/assistant/park_watch.go
+        - server/internal/assistant/profile.go
+        - web/src/views/settings-v2/AutomationPage.tsx
+        - apple/Persona/Views/Assistant/AgentFollowUp.swift
+        - android/feature/assistant/src/main/kotlin/persona/feature/assistant/settings/AssistantGovernanceSections.kt
+  - id: task-dependencies-and-one-todo-home
+    title: Task dependencies by title, and one home for every to-do
+    priority: P1
+    kind: sync-fix
+    client_changes:
+      - With Personal To-dos not on, open every to-do in Tasks, which then lists them all.
+      - Show a task waiting on others as Blocked by the other task's title, linked, never a raw id or a gate.
+      - On a task page, list what blocks it and what it blocks, and add a blocker by picking a task by its title.
+    impact: A to-do the assistant makes is always where the owner looks, and dependencies read like a task tracker's.
+    rollout: The hub adds optional wire fields (wait blocked_by, gate target_title and target_status, detail blocks); older clients ignore them and keep their current display.
+    clients:
+      server:
+        status: gap
+        note: Tasks lists every owner to-do while Personal To-dos is not loaded; after names any to-do; Core reads carry the prerequisite titles. Pending release.
+      web:
+        status: gap
+        note: Blocked by and Blocks sections with links, a task picker for Add blocker, plain wording, and to-do addresses opening in Tasks while Personal To-dos is off. Pending release.
+      ios:
+        status: gap
+        note: Show blocked_by, gate titles and blocks, add a blocker picker, and route to-dos to Tasks while Personal To-dos is off.
+      android:
+        status: gap
+        note: Android shows to-dos through the legacy list; prerequisites by title and the routing rule come with the Tasks split.
+      harmony:
+        status: gap
+        note: The task page still draws gates as kind, raw target and state; replace with Blocked by and Blocks.
+    exit_bar: Every client shows a task's prerequisites by title with a link, lets the owner add one by picking a task, and opens every to-do where its list shows it.
+    evidence:
+      issues: [26743, 26774, 26775]
+      paths:
+        - docs/assistant/todos.md
+        - schema/wire/task-wait.schema.json
+        - web/src/views/tasks/TaskBlockers.tsx
+        - server/internal/assistant/todo_pieces.go
   - id: automatic-memory-organization
     title: Automatic memory organization status, history, and undo
     priority: P2
@@ -449,8 +517,8 @@ items:
         status: shipped
         note: Resolves cold-start archived deep links via `include_archived=1` (`runtime-session.ts`), renders archive views (`AgentArchives.tsx`), and includes archived rows in unified search (`runtime-search.ts`).
       ios:
-        status: gap
-        note: Renders `ArchivedAgentsView` for archive browsing, but lacks cold-start `include_archived=1` deep-link resolution and unified archived search parity.
+        status: shipped
+        note: Resolves cold-start archive links, including short IDs, with archive-aware exact lookup and an older-hub `/info` fallback. Unified Agents search includes archived matches, and the archive list, transcript, and Session Overview show localized archive provenance.
       android:
         status: gap
         note: Provides `AgentArchivesScreen` browsing, but lacks `include_archived=1` cold-start deep-link resolution and unified archived search parity.
@@ -467,6 +535,8 @@ items:
         - web/src/lib/runtime-session.ts
         - web/src/lib/runtime-search.ts
         - web/src/views/agents/AgentArchives.tsx
+        - apple/Persona/App/HubPageRouting.swift
+        - apple/Persona/Views/Assistant/AssistantFullSearch.swift
         - apple/Persona/Views/Chats/ArchivedAgentsView.swift
         - android/feature/agents/src/main/kotlin/persona/feature/agents/AgentArchivesScreen.kt
         - harmony/entry/src/main/ets/core/AssistantSearch.ts
@@ -911,8 +981,8 @@ items:
         status: shipped
         note: Accept all button in the main conversation's To verify tray.
       ios:
-        status: gap
-        note: Implementation drafted for the Needs You tray in a separate PR; it still needs an Xcode build and simulator screenshots.
+        status: shipped
+        note: Accept All in the main conversation's To Verify tray, with confirmation, result counts and a fallback on older hubs.
       android:
         status: gap
         note: Tray has no Accept all; owners verify one by one.
@@ -921,11 +991,14 @@ items:
         note: "`AcceptVerifications.ts`, `AssistantFeed.ets`, and `Conversation.ets` offer confirmed Accept all in the main conversation's verification tray calling `POST /api/v1/todos/accept-verifications`."
     exit_bar: iOS, Android and HarmonyOS offer Accept all in the main conversation's verification tray against the same hub route.
     evidence:
-      issues: [21863]
+      issues: [21863, 26839]
       paths:
         - server/internal/assistant/todo_accept_verifications.go
         - web/src/lib/accept-verifications.ts
         - web/src/views/assistant/AssistantTrayContents.tsx
+        - apple/Persona/Views/Assistant/Tasks/AcceptAllVerifications.swift
+        - apple/Persona/Views/Assistant/Tasks/AssistantActionBar.swift
+        - apple/PersonaTests/AcceptAllVerificationsTests.swift
         - harmony/entry/src/main/ets/core/AcceptVerifications.ts
         - harmony/entry/src/main/ets/models/AssistantFeed.ets
         - harmony/entry/src/main/ets/components/Conversation.ets
@@ -1390,3 +1463,43 @@ items:
         - apple/Persona/Features/AgentSharing/AgentSharingSheet.swift
         - android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareSheet.kt
         - harmony/entry/src/main/ets/components/AgentSharingSheet.ets
+  - id: share-default-hub-address
+    title: Default conversation sharing to the hub's own public address
+    priority: P1
+    kind: feature
+    client_changes:
+      - 'Accept valid same-origin `/share/<64-char-token>` URLs (do not reject links whose origin matches the hub''s own address).'
+      - 'Read `default_origin`, `private_network`, and `source: "default"` from `GET /api/v1/sharing/site`; open straight to creating links when ready without requiring a separate sharing domain.'
+      - 'Show a plain private-network notice when `private_network` is true with no active origin, offering a one-click "Use this address" action when connected through a public reverse-proxy URL and mapping `site_private_address`.'
+      - 'Present the separate sharing address in Settings › Hub › Sharing links as optional, with a one-click "Use hub address" revert when a custom address overrides a hub default.'
+    impact: Without it, iOS rejects same-origin share links returned by newly installed hubs and mobile sheets still prompt for a separate sharing address instead of treating it as optional.
+    rollout: 'Additive server fields (`default_origin`, `private_network`, `source: "default"`) and same-origin `/share/...` dispatch; separate `sharing.public_origin` deployments and published pages (`artifacts.public_origin`) keep existing behaviour.'
+    clients:
+      server:
+        status: shipped
+        note: "Defaults conversation sharing to the hub's or entry hub's public address, propagates sharing dispatch targets across mesh entry hubs, and keeps strict CSP/noindex/no-credential protections (#26752)."
+      web:
+        status: shipped
+        note: "Accepts same-origin share links (`web/src/sharing/model.ts`), adds private-network guidance and one-click fix (`web/src/sharing/SharingDialog.tsx`), and makes separate sharing address optional with revert (`web/src/views/settings/SharingSiteSettings.tsx`) (#26752)."
+      ios:
+        status: gap
+        note: "`AgentSharePublicURLValidator` in `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift` still rejects same-origin URLs and the sharing UI needs #26752 updates (listed in #26752's PR)."
+      android:
+        status: gap
+        note: "`AgentShareModel` and `AgentShareSheet` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26768)."
+      harmony:
+        status: gap
+        note: "`AgentSharing.ts` and `AgentSharingSheet.ets` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26769)."
+    exit_bar: Every client accepts same-origin share links, shares out of the box when the hub has a public address, treats a separate sharing address as optional, and explains private-network hubs with a one-click fix where available.
+    evidence:
+      issues: [26752, 26768, 26769]
+      paths:
+        - server/internal/hub/sharing_site.go
+        - server/internal/hub/sharing_http.go
+        - web/src/sharing/model.ts
+        - web/src/sharing/SharingDialog.tsx
+        - web/src/views/settings/SharingSiteSettings.tsx
+        - docs/server/agent-sharing.md
+        - apple/Persona/Features/AgentSharing/AgentSharingTypes.swift
+        - android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareModel.kt
+        - harmony/entry/src/main/ets/core/AgentSharing.ts

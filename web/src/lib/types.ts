@@ -926,6 +926,9 @@ export interface Item {
   branch_ref?: BranchRef;
   /** Client-only promotion evidence transferred from a removed Fold.supervision_user during an overlapping merge. */
   supervisionUser?: boolean;
+  /** The wire field behind it (proto.Item.SupervisionUser, `supervision_user`): a user's visible action folded into this
+   *  work item. Absent from older nodes; either spelling promotes a round. */
+  supervision_user?: boolean;
 }
 
 export type BranchKind = "edit" | "rewind";
@@ -1053,6 +1056,13 @@ export interface MessageSource {
   kind: "conversation" | "patrol" | "followup" | "supervision" | "extension" | (string & {});
   conversation_id?: string;
   title?: string;
+  /** A scheduled input's delivery mode, persisted with it (proto.MessageSource.Push): "asked" suppresses that run's
+   *  normal completion; absent keeps the every-answer behavior. */
+  push?: string;
+  /** Correlates a reference-only prompt with the scheduled run that sent it (proto.MessageSource.ScheduleRunID). */
+  schedule_run_id?: string;
+  /** On a dedicated task result wake in its originating conversation (proto.MessageSource.TaskResultTurnID). */
+  task_result_turn_id?: string;
 }
 
 /** What a message Persona wrote for the model is (docs/protocol/protocol.md "Messages injected by Persona"). */
@@ -1492,6 +1502,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   integrations_v2?: boolean;
   /** Experimental chat timeline highlights Labs toggle (#18813, #18863); off by default and absent from older hubs. */
   timeline_highlights?: boolean;
+  /** Experimental collaboration roles and compact handoffs (#26447); off by default and absent from older managers. */
+  collaboration_roles?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** Settings preview Labs toggle (#23352). On by default and absent from older hubs. */

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -33,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The assistant manages its own conversations (docs/assistant/assistant.md "Managing its own conversations", the user's ask on 2026-11-01):
@@ -405,6 +407,8 @@ type relayMsg struct {
 type relayHop struct {
 	Hop int       `json:"hop"`
 	At  time.Time `json:"at"`
+	// LastDeliveryID is the client message id of the delivered A2A event that wrote this hop, when there is one.
+	LastDeliveryID string `json:"last_delivery_id,omitempty"`
 	// From: the conversation whose request this one works on and has not answered yet (#7391); "" when its work is the
 	// user's, an answer, or a request it answered already. A version that does not know it drops it on its next
 	// save: the answer then costs a hop, as every message did.
@@ -520,6 +524,8 @@ type relayBook struct {
 	// before that are not counted. In memory like sent.
 	quoted     map[string]time.Time
 	roundsFrom map[string]time.Time
+	// external consumes verified local terminal turns; guarded by mu and not persisted.
+	external a2ahop.Ledger
 	// laterTrack holds bounded in-memory tracking for active owner carries, degraded read-outage sends, and recently
 	// consumed external quiet note keys (relay_later.go, keptwatch.CarryTrack).
 	laterTrack keptwatch.CarryTrack
@@ -762,13 +768,7 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 // are cut after 2 × relayMaxHops messages, however slowly they write. b.mu is held, the state loaded.
 func (b *relayBook) hopLocked(from, to string, now time.Time) (int, bool) {
 	hp, ok := b.st.Hops[from]
-	if !ok || now.Sub(hp.At) > relayHopMemory { // the user's own work (hop 0), or work they have moved on from
-		return 1, false
-	}
-	if hp.From != "" && hp.From == to {
-		return hp.Hop, true
-	}
-	return hp.Hop + 1, false
+	return a2ahop.NextHop(hp.Hop, hp.At, hp.From, ok, to, now, relayHopMemory)
 }
 
 // userSpoke: the user sent a message to the conversation, which works for them again (hop 0); what the system has
@@ -1745,6 +1745,13 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					retry = relayRetryGap
 				}
 			}
+			compactDeferred := false
+			compactTracked := false
+			if !stale && !keep && !landed {
+				if wait, hold, tracked := s.maybeCompactMainBeforeRelay(ctx, machine, id, msg, true); hold {
+					keep, retry, compactDeferred, compactTracked = true, wait, true, tracked
+				}
+			}
 			if !stale && !keep && !landed {
 				msg, retry, err = s.tryQueuedApprovalRelay(ctx, machine, id, &original)
 				keep = retry > 0
@@ -1939,7 +1946,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					q[0] = msg
 					s.saveRelayBestEffortLocked()
 				}
-				b.stuck[id] = msg // the next drain takes another one first (pickLocked)
+				if !compactDeferred {
+					b.stuck[id] = msg // the next drain takes another one first (pickLocked)
+				}
 			}
 			if retry > 0 {
 				s.drainAfterLocked(machine, id, retry)
@@ -1949,6 +1958,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			moreQueued := len(b.st.Queue[id]) > 0
 			headGone := taken || (stale && !slices.ContainsFunc(b.st.Queue[id], func(m relayMsg) bool { return relayMsgID(id, m) == relayMsgID(id, msg) }))
 			b.mu.Unlock()
+			if compactTracked && !s.mainAutoCompactInFlight(machine, id) {
+				s.drainAfter(machine, id, 0)
+			}
 			if len(replay) > 0 {
 				s.restoreDigest(replay, time.Time{}, time.Time{})
 			}
@@ -2335,6 +2347,9 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 		transcriptReadOptions
 	}
 	_ = json.Unmarshal(args, &a)
+	if _, err := textfmt.NormalizeTranscriptMode(a.Mode); err != nil {
+		return "", err
+	}
 	c, err := s.accessibleConversation(ctx, self, a.ID)
 	if err != nil {
 		return "", err
@@ -2797,6 +2812,24 @@ func (s *Service) queuedFor(id string) int {
 		return 0
 	}
 	return len(b.st.Queue[id])
+}
+
+func (s *Service) hasNonPreemptibleQueuedRelay(id string) bool {
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.draining[id] {
+		return true
+	}
+	if !s.relayLocked(context.Background()) {
+		return false
+	}
+	for _, msg := range b.st.Queue[id] {
+		if !isMainAutoCompactPreemptibleRelay(msg, true) {
+			return true
+		}
+	}
+	return false
 }
 
 // selfSpace is the space of conversation self ("" the assistant's own, and for a caller that is no conversation), and
