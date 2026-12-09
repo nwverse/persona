@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -1059,7 +1060,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || last.GoalTurn || nativeLoopStart(items).NativeLoopID != "", items, last) {
+		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
@@ -1254,7 +1255,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		}
 	}
 	if read && text != "" && !stopped && current.Supervision.state(current) == reviewParked &&
-		(last.Loop != nil || fire.NativeLoopID != "") && !last.GoalTurn {
+		(last.Loop != nil || fire.NativeLoopID != "") && !last.GoalTurn() {
 		began := since
 		if !fire.TS.IsZero() {
 			began = fire.TS
@@ -1739,7 +1740,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		s.logf("task %s: card message: %v", todoID, err)
 		return FeedItem{}, i18n.Err("assistant-tasks.route_not_kept")
 	}
-	params := map[string]any{"session_id": c.SessionID, "text": text}
+	params := map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
 	var clientMsgID string
 	if askedAt, ok := taskDecisionSend(ctx); ok {
 		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
