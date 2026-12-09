@@ -1407,7 +1407,7 @@ final class AppModel {
     /// both the route's health identity and the authenticated hello.
     func pair(_ link: PairingLink, ssh: SSHRoute? = nil, deviceID: String? = nil) async throws {
         guard link.usesMultiAddressPairing else {
-            try await pairLegacy(link.config, ssh: ssh, deviceID: deviceID)
+            try await pairLegacy(link.pairingPrimary, ssh: ssh, deviceID: deviceID)
             return
         }
         try await pairAcrossAddresses(link, ssh: ssh, deviceID: deviceID)

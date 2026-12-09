@@ -437,7 +437,9 @@ nonisolated struct PairingLink: Hashable, Sendable {
         tlsPort = items.first(where: { $0.name == "tls" })?.value.flatMap(Int.init).flatMap { (1...65535).contains($0) ? $0 : nil }
     }
 
-    private var pairingPrimary: ServerConfig {
+    /// `config` with the link's `fp` pin when the primary address is the hub's own TLS listener. Single-address
+    /// links pair with this too: `ServerConfig(pairURL:)` alone does not read `fp`.
+    var pairingPrimary: ServerConfig {
         var primary = config
         primary.spkiPin = pin(for: primary.url) ?? primary.spkiPin
         return primary

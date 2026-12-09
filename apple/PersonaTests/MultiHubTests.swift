@@ -1107,6 +1107,42 @@ struct PairingViaTests {
         }
     }
 
+    @MainActor @Test func singleAddressLinkPinsTheHubListenerFingerprint() async throws {
+        let fingerprint = String(repeating: "A", count: 43)
+        let expected = try #require(HubTLSPin(fingerprint))
+        let listener = "https://\(Self.ip(192, 168, 1, 25)):18662"
+        // (address, tls port, pinned): the hub's own listener is pinned; a reverse proxy keeps system trust.
+        let cases: [(String, Int?, Bool)] = [
+            (listener, 18662, true),
+            (listener, nil, true),
+            ("https://test-hub.local:18662", 18662, true),
+            ("https://hub.example.com", 18662, false)
+        ]
+        for (address, tlsPort, pinned) in cases {
+            let (model, _) = try freshModel()
+            let link = try #require(PairingLink(link: Self.makePairLink(url: address, hub: "hub-single",
+                                                                     fingerprint: fingerprint, tlsPort: tlsPort)))
+            #expect(!link.usesMultiAddressPairing)
+
+            let hub = FakeHub(url: address)
+            hub.on("GET", "/api/v1/machines", json: #"{"machines":[]}"#)
+            hub.on("GET", "/api/v1/health", json: #"{"ok":true,"hub_id":"hub-single","hub_name":"hub"}"#)
+            let pins = Counter()
+            model.pairingClientForTests = { config in
+                #expect(config.spkiPin == (pinned ? expected : nil), "pairing client pin for \(address)")
+                pins.bump()
+                var c = hub.client
+                c.config = config
+                return c
+            }
+
+            try await model.pair(link)
+            #expect(pins.count == 1)
+            #expect(model.registry.hubs.first?.config.url.absoluteString == address)
+            #expect(model.registry.hubs.first?.config.spkiPin == (pinned ? expected : nil), "saved pin for \(address)")
+        }
+    }
+
     @MainActor @Test func learningFromARelayKeepsBothRouteCandidates() async throws {
         let (model, _) = try freshModel()
         let centerURL = URL(string: "https://center.example.com")!
