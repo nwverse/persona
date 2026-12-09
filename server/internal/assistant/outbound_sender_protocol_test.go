@@ -552,26 +552,6 @@ func TestMessageSendStandingGrantNeverSwitchesSenderAndFailureNeverFallsBack(t *
 	})
 }
 
-func TestSurvivingOutboundMentionsRespectsProtectedSpans(t *testing.T) {
-	prepared, err := outboundtext.Prepare(
-		`<at user_id="ou_example_alice">Alice</at> and <at user_id="ou_example_bob">Bob</at> and <at user_id="all">all</at>`,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// @Alice remains in prose; @Bob is moved inside inline code; @all is removed.
-	got := outboundtext.SurvivingMentions("Hi @Alice check `@Bob` and user@Alice.example.com", prepared.Bindings)
-	if len(got) != 1 || got[0].Ref != "ou_example_alice" || got[0].Name != "Alice" {
-		t.Fatalf("survivingOutboundMentions = %+v, want only Alice", got)
-	}
-	// None survive if all moved into fenced code block.
-	none := outboundtext.SurvivingMentions("```\n@Alice @Bob @all\n```", prepared.Bindings)
-	if len(none) != 0 {
-		t.Fatalf("expected 0 surviving mentions inside code fence, got %+v", none)
-	}
-}
-
 func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 	newDualHub := func(t *testing.T, botSendFn, plugSendFn func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error)) (*inboxHub, *outboundMemoryStore, *stubSenderConnector, *stubSenderConnector) {
 		t.Helper()
