@@ -456,6 +456,10 @@ describe("captureSelectionSnapshot (#26108)", () => {
     const box = makeBox(`
       <style>.outside { color: red; }</style>
       <div data-mermaid="" class="group/code relative my-3">
+        <div data-mermaid-actions="">
+          <button type="button" data-mermaid-share="">Share as image</button>
+          <button type="button">Copy</button>
+        </div>
         <div data-mermaid-diagram="" class="rounded-[10px] border">
           <svg id="persona-mermaid-1" viewBox="0 0 300 120">
             <style>#persona-mermaid-1 .messageLine0{stroke-width:1.5;stroke:#333;} #persona-mermaid-1 .sequenceNumber{fill:white;}</style>
@@ -475,10 +479,13 @@ describe("captureSelectionSnapshot (#26108)", () => {
 
     const snap = captureSelectionSnapshot(range, { boundary: box })!;
     expect(snap).not.toBeNull();
+    expect(snap.hasPartialEdges).toBe(false);
+    expect(snap.expandedHtml).toBeUndefined();
 
     const dom = parseHtml(snap.html);
+    expect(dom.querySelector("p")).toBeNull();
     expect(dom.querySelector("[data-mermaid-diagram] svg#persona-mermaid-1")).not.toBeNull();
-    expect(dom.querySelectorAll("style")).toHaveLength(1);
+    expect(dom.querySelector("[data-mermaid-actions], button")).toBeNull();
     const svgStyle = dom.querySelector("svg > style");
     expect(svgStyle?.textContent).toContain(".messageLine0");
     expect(svgStyle?.textContent).toContain(".sequenceNumber");
@@ -515,5 +522,85 @@ describe("captureSelectionSnapshot (#26108)", () => {
     expect(styles[0]).not.toContain("evil.example");
     expect(dom.querySelector("svg line")?.hasAttribute("style")).toBe(false);
     expect(dom.querySelector("svg path")?.getAttribute("style")).toContain("url(#ok-1)");
+  });
+
+  it("captures whole Mermaid source, code block, and table via selectNode without chrome or duplicate headers (#27075)", () => {
+    const box = makeBox(`
+      <ul>
+        <li>
+          Preceding bullet text
+          <div data-mermaid="" class="group/code relative my-3">
+            <div data-mermaid-source-head="" class="code-sticky-head h-0">
+              <div data-mermaid-actions=""><button type="button" data-mermaid-share="">Share</button></div>
+            </div>
+            <pre><code>sequenceDiagram\n  autonumber\n  A-&gt;&gt;B: Ping</code></pre>
+          </div>
+          <div class="code-block group/code" data-code-block="">
+            <div data-code-head="">
+              <div data-code-bar="">
+                <span class="font-mono">ts</span>
+                <div>
+                  <button type="button" data-code-copy="">Copy</button>
+                  <button type="button" data-code-wrap="">Wrap</button>
+                  <button type="button" data-code-share="">Share</button>
+                </div>
+              </div>
+            </div>
+            <pre><code class="hljs language-ts">  const ok = true;\n  return ok;</code></pre>
+          </div>
+          <div class="code-block group/code" data-code-block="" data-no-lang="">
+            <div data-code-head="">
+              <div data-code-bar="">
+                <div><button type="button" data-code-share="">Share</button></div>
+              </div>
+            </div>
+            <pre><code>plain snippet</code></pre>
+          </div>
+          <div class="md-table group/table relative">
+            <table>
+              <thead><tr><th>Name</th><th>Status</th></tr></thead>
+              <tbody><tr><td>Sync</td><td>Ready</td></tr></tbody>
+            </table>
+            <span data-table-copy="">
+              <button type="button" data-table-share="">Share</button>
+              <button type="button">Copy table</button>
+            </span>
+          </div>
+        </li>
+      </ul>
+    `);
+
+    const captureNode = (el: Element) => {
+      const range = document.createRange();
+      range.selectNode(el);
+      return captureSelectionSnapshot(range, { boundary: box })!;
+    };
+
+    const mermaidSnap = captureNode(box.querySelector("[data-mermaid]")!);
+    expect(mermaidSnap.hasPartialEdges).toBe(false);
+    const mermaidDom = parseHtml(mermaidSnap.html);
+    expect(mermaidDom.querySelector("ul, li, button, [data-mermaid-source-head], [data-mermaid-actions]")).toBeNull();
+    expect(mermaidDom.querySelector("pre code")?.textContent).toContain("sequenceDiagram");
+
+    const codeSnap = captureNode(box.querySelector("[data-code-block]:not([data-no-lang])")!);
+    expect(codeSnap.hasPartialEdges).toBe(false);
+    const codeDom = parseHtml(codeSnap.html);
+    expect(codeDom.querySelectorAll("[data-code-head]")).toHaveLength(1);
+    expect(codeDom.querySelector("[data-code-bar]")?.textContent?.trim()).toBe("ts");
+    expect(codeDom.querySelector("button, [data-code-share], [data-code-copy], [data-code-wrap]")).toBeNull();
+    expect(codeDom.querySelector("pre code")?.textContent).toBe("  const ok = true;\n  return ok;");
+
+    const noLangSnap = captureNode(box.querySelector("[data-no-lang]")!);
+    expect(noLangSnap.hasPartialEdges).toBe(false);
+    const noLangDom = parseHtml(noLangSnap.html);
+    expect(noLangDom.querySelector("[data-code-head], [data-code-bar], button")).toBeNull();
+    expect(noLangDom.querySelector("pre code")?.textContent).toBe("plain snippet");
+
+    const tableSnap = captureNode(box.querySelector(".md-table")!);
+    expect(tableSnap.hasPartialEdges).toBe(false);
+    const tableDom = parseHtml(tableSnap.html);
+    expect(tableDom.querySelector("ul, li, [data-table-copy], [data-table-share], button")).toBeNull();
+    expect([...tableDom.querySelectorAll("table thead th")].map((th) => th.textContent)).toEqual(["Name", "Status"]);
+    expect([...tableDom.querySelectorAll("table tbody td")].map((td) => td.textContent)).toEqual(["Sync", "Ready"]);
   });
 });

@@ -29,7 +29,8 @@ export interface CaptureSelectionOptions {
 
 const SINGLE_BLOCK_TAGS = new Set(["LI", "P", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "TD", "TH", "DT", "DD"]);
 const TEXT_BLOCK_TAGS = new Set(["LI", "P", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE", "TD", "TH", "DT", "DD"]);
-const NESTED_BLOCK_SELECTOR = "p, ul, ol, li, pre, blockquote, table, h1, h2, h3, h4, h5, h6, hr, [data-code-block], .md-table";
+const NESTED_BLOCK_SELECTOR = "p, ul, ol, li, pre, blockquote, table, h1, h2, h3, h4, h5, h6, hr, [data-code-block], [data-mermaid], .md-table";
+const ATOMIC_BLOCK_SELECTOR = "[data-mermaid], [data-code-block], .code-block, .md-table, table";
 const NON_CONTENT_SELECTOR = [
   "script",
   "style",
@@ -48,8 +49,12 @@ const NON_CONTENT_SELECTOR = [
   "[data-comment-marks]",
   "[data-code-copy]",
   "[data-code-wrap]",
+  "[data-code-share]",
   "[data-code-notice]",
   "[data-table-copy]",
+  "[data-table-share]",
+  "[data-mermaid-actions]",
+  "[data-mermaid-source-head]",
   "[data-quote-copy]",
   "[data-quote-fold]",
   "[data-html-card-actions]",
@@ -74,6 +79,20 @@ function hasUnsafeSvgCss(raw: string): boolean {
   }
   const opened = (raw.match(/url\s*\(/gi) ?? []).length;
   return opened !== closed;
+}
+
+/** Returns the selected element when `range` wraps exactly one whole rich block (e.g. `range.selectNode(block)`). */
+function singleSelectedBlock(range: Range): Element | null {
+  if (
+    range.startContainer.nodeType !== Node.ELEMENT_NODE ||
+    range.startContainer !== range.endContainer ||
+    range.endOffset - range.startOffset !== 1
+  ) {
+    return null;
+  }
+  const node = range.startContainer.childNodes[range.startOffset];
+  if (!(node instanceof Element)) return null;
+  return node.matches(ATOMIC_BLOCK_SELECTOR) ? node : null;
 }
 
 function asElement(node: Node | null): Element | null {
@@ -545,8 +564,11 @@ function normalizeClonedStructure(
       const block = doc.createElement("div");
       block.className = "code-block";
       block.setAttribute("data-code-block", "");
-      const head = buildCleanCodeHead(anc, doc);
-      if (head) block.appendChild(head);
+      const hasCodeBar = wrapped instanceof Element && Boolean(wrapped.querySelector("[data-code-bar]"));
+      if (!hasCodeBar) {
+        const head = buildCleanCodeHead(anc, doc);
+        if (head) block.appendChild(head);
+      }
       wrapContentsIn(block);
     } else if (tag === "TBODY") {
       const tbody = doc.createElement("tbody");
@@ -738,6 +760,7 @@ function insertEllipsis(root: HTMLElement, side: "start" | "end"): void {
     if (
       ELLIPSIS_SKIP_TAGS.has(next.tagName) ||
       next.hasAttribute("data-code-block") ||
+      next.hasAttribute("data-mermaid") ||
       next.classList.contains("code-block") ||
       next.classList.contains("md-table") ||
       next.classList.contains("katex-display")
@@ -827,14 +850,20 @@ export function captureSelectionSnapshot(range: Range, options?: CaptureSelectio
   const boundary = options?.boundary ?? null;
   if (boundary && !clampToBoundary(working, boundary)) return null;
 
-  trimRangeEndpoints(working);
-  if (working.collapsed) return null;
+  const atomicBlock = singleSelectedBlock(working);
+  if (!atomicBlock) {
+    trimRangeEndpoints(working);
+    if (working.collapsed) return null;
 
-  snapComplexBoundaries(working, boundary);
-  if (working.collapsed) return null;
+    snapComplexBoundaries(working, boundary);
+    if (working.collapsed) return null;
+  }
 
-  const edges = detectPartialEdges(working, boundary);
-  const exact = renderRangeToHtml(working, boundary, {
+  const effectiveBoundary = atomicBlock && working.startContainer instanceof Element ? working.startContainer : boundary;
+  const edges = atomicBlock
+    ? { hasLeading: false, hasTrailing: false, startBlock: null, endBlock: null }
+    : detectPartialEdges(working, effectiveBoundary);
+  const exact = renderRangeToHtml(working, effectiveBoundary, {
     leading: edges.hasLeading,
     trailing: edges.hasTrailing,
   });
@@ -844,8 +873,8 @@ export function captureSelectionSnapshot(range: Range, options?: CaptureSelectio
   let expandedHtml: string | undefined;
 
   if (hasPartialEdges) {
-    const expandedRange = buildExpandedRange(working, boundary, edges);
-    const expanded = renderRangeToHtml(expandedRange, boundary, { leading: false, trailing: false });
+    const expandedRange = buildExpandedRange(working, effectiveBoundary, edges);
+    const expanded = renderRangeToHtml(expandedRange, effectiveBoundary, { leading: false, trailing: false });
     if (expanded && expanded.html !== exact.html) {
       expandedHtml = expanded.html;
     } else {
