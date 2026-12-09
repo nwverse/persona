@@ -1047,11 +1047,6 @@ Sections 1/11 rejected them because `terminal attach` occupies a pane's sole att
 its bytes draw the entire client UI (alternate screen + cursor positioning), exactly what browser xterm should display unchanged. Cost: shared layout with the computer's herdr window, measured below.
 Section 18's "OSC 52 only reaches full clients" is realized here.
 
-**Inline image output.** In isolated real sessions on herdr 0.9.4 and 0.9.5, the attached client received text before and
-after each probe and forwarded the OSC 52 control byte-for-byte. It emitted zero Sixel sequences and zero OSC 1337
-inline PNG sequences, with either BEL or ST termination. A browser image addon would have no image bytes to parse in
-Full view. [herdr's Sixel issue](https://github.com/herdrdev/herdr/issues/4330) describes the separate Kitty graphics path.
-
 ### Route
 
 ```

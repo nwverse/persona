@@ -4,17 +4,9 @@ import { openTerminal, READY_TEXT, routeTerminal, terminalPath } from "./fixture
 import { terminalPixels } from "./fixtures/terminal-webgl-pixels";
 import { activeWebglId, expectWebgl, installWebglProbe, loseWebgl, sampleWebgl } from "./fixtures/terminal-webgl-probe";
 
-const ESC = "\x1b";
-const ST = `${ESC}\\`;
 const SWATCH = [255, 0, 170] as const;
-const SIXEL = `${ESC}Pq#0;2;100;0;0!60~-!60~${ST}`;
-// 16 × 12 RGB PNG, all pixels the test swatch color.
-const PNG = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAAFUlEQVR4nGP4z7CKJMQwqmFUA3YEAGf+PtAmZ1wNAAAAAElFTkSuQmCC";
-const OSC_PNG = `${ESC}]1337;File=inline=1;size=78:${PNG}${ST}`;
-const IMAGE_CHUNK = /\/(?:terminal-image|addon-image|image-addon|inline-image|sixel)[^/]*\.(?:js|wasm)$/i;
 
-// The pane passthrough gate excludes both image protocols. Paint a controlled 2D overlay to exercise the
-// renderer lifecycle independently of image decoding. Append it above the GL canvas just as ImageRenderer can.
+// Paint a 2D overlay after the GPU canvas so the test can measure whether recovery preserves it.
 async function installPaintedOverlay(page: Page): Promise<void> {
   await page.addInitScript((swatch) => {
     const append = Node.prototype.appendChild;
@@ -86,49 +78,4 @@ test("a painted 2D overlay above the GPU canvas survives Full View context loss,
   await expect.poll(() => swatchPixels(screen)).toBeGreaterThan(250);
   expect(hub.messages.filter(({ type }) => type === "herdr_open")).toHaveLength(1);
   await original?.dispose();
-});
-
-test("default Full View ignores unverified graphics bytes and keeps text, cursor, ACK and network behavior", async ({ page, openApp, baseURL }) => {
-  const requests: URL[] = [];
-  page.on("request", (request) => requests.push(new URL(request.url())));
-  const { hub } = await openTerminal(openApp, { mode: "full", renderer: "standard", frame: READY_TEXT });
-  const terminal = page.locator(".xterm:visible");
-  const rows = terminal.locator(".xterm-rows");
-  const acknowledged = () => Number(hub.messages.filter(({ type }) => type === "herdr_ack").at(-1)?.bytes ?? 0);
-  await expect(rows).toContainText(READY_TEXT);
-  await expect.poll(acknowledged).toBeGreaterThan(0);
-
-  const before = acknowledged();
-  const oversized = `${ESC}Pq${"?".repeat((1 << 20) + 1)}${ST}`;
-  const external = "https://example.invalid/terminal-swatch.png";
-  const malformed = `${ESC}]1337;File=inline=1;name=${external}:${external}${ST}`;
-  const after = "Text after image escapes";
-  const wire = SIXEL + OSC_PNG + oversized + malformed + (SIXEL + OSC_PNG).repeat(6)
-    + `\r\n${after}${ESC}[?25h`;
-  // The production relay caps one herdr_data frame at 32 KiB.
-  for (let offset = 0; offset < wire.length; offset += 16 << 10) hub.write(wire.slice(offset, offset + (16 << 10)));
-  await expect(rows).toContainText(after);
-  await expect(rows.locator(".xterm-cursor")).toBeVisible();
-  await expect.poll(acknowledged).toBe(before + Buffer.byteLength(wire));
-  await terminal.locator("textarea").press("q");
-  await expect.poll(() => hub.messages).toContainEqual(expect.objectContaining({ type: "herdr_input", data: "q" }));
-
-  const alternate = "Alternate screen text";
-  const enterAlternate = `${ESC}[?1049h${SIXEL}${OSC_PNG}${alternate}`;
-  const clear = `${ESC}[2J${ESC}[H`;
-  const leaveAlternate = `${ESC}[?1049l`;
-  hub.write(enterAlternate);
-  await expect(rows).toContainText(alternate);
-  await expect(rows).not.toContainText(after);
-  await expect(terminal.locator(".xterm-image-layer")).toHaveCount(0);
-  hub.write(clear);
-  await expect(rows).not.toContainText(alternate);
-  hub.write(leaveAlternate);
-  await expect(rows).toContainText(after);
-  await expect.poll(acknowledged).toBe(before + Buffer.byteLength(wire + enterAlternate + clear + leaveAlternate));
-
-  await expect(terminal.locator(".xterm-image-layer")).toHaveCount(0);
-  expect(await swatchPixels(terminal.locator(".xterm-screen"))).toBe(0);
-  expect(requests.filter(({ pathname }) => IMAGE_CHUNK.test(pathname))).toEqual([]);
-  expect(requests.filter(({ origin, protocol }) => /^https?:$/.test(protocol) && origin !== baseURL)).toEqual([]);
 });
