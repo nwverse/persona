@@ -441,10 +441,10 @@ func TestDistBudget(t *testing.T) {
 	// (`integrations/antigravity/lib/runtime.js`, #27990) adds 181 B packed (496,678 B -> 496,859 B).
 	// Advertising fork: false for Antigravity Guest and Inbox sessions
 	// (`integrations/antigravity/lib/runtime.js`, #28011) adds 3 B packed (496,859 B -> 496,862 B).
-	// Honoring follow-up send model/effort overrides, deduplicating mixed-case UUIDs in listSessions,
+	// Honoring follow-up send model/effort overrides, canonicalizing mixed-case UUIDs in listSessions,
 	// and clearing archive caches/waiting asks (`integrations/antigravity/lib/desktop.js`, #28020)
-	// adds 283 B packed (496,862 B -> 497,145 B).
-	const budget = 497_145
+	// adds 381 B packed (496,862 B -> 497,243 B).
+	const budget = 497_243
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

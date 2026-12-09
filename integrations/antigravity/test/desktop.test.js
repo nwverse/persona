@@ -2285,10 +2285,14 @@ test('listSessions deduplicates mixed-case UUIDs and archive clears lowercase ve
   const upperId = 'AAAAAAAA-1111-4222-8333-444444444444'
   const lowerId = upperId.toLowerCase()
   const nowIso = new Date().toISOString()
+  mkdirSync(join(dir, 'brain', lowerId, '.system_generated', 'logs'), { recursive: true })
+  writeFileSync(join(dir, 'brain', lowerId, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Canonical transcript check' }) + '\n')
   let archived = false
   let omitFromList = false
   let releaseBlockedList = null
   let blockList = false
+  const updateCalls = []
 
   const waitingStep = {
     stepIndex: 1,
@@ -2330,6 +2334,7 @@ test('listSessions deduplicates mixed-case UUIDs and archive clears lowercase ve
         }
       }
       if (method === 'UpdateConversation') {
+        updateCalls.push(params)
         if (params?.annotations?.archived === true) archived = true
         return {}
       }
@@ -2373,13 +2378,19 @@ test('listSessions deduplicates mixed-case UUIDs and archive clears lowercase ve
   })
   const rows = node.last('runtime.sessions').sessions
   assert.equal(rows.length, 1, `expected 1 deduplicated session, got ${rows.map(r => r.session_id).join(', ')}`)
+  assert.equal(rows[0].session_id, 'desktop-agy-' + lowerId, 'mixed-case row must emit canonical lowercase session_id')
   assert.equal(rows[0].cwd, '/tmp/mixed-ws', 'case-mismatched trajectory workspace cwd should enrich listed row')
+  const itemsRes = await node.peer.call('session.items', { session_id: rows[0].session_id })
+  assert.equal(itemsRes.items[0]?.text, 'Canonical transcript check')
   const card = node.asked[0]
+  assert.equal(card.session_id, 'desktop-agy-' + lowerId)
 
-  // Archive using uppercase session_id: must cancel pending ask immediately before listSessions completes and clear lowercase verifiedActive.
+  // Archive using canonical lowercase session_id: must send retained hub ID to UpdateConversation,
+  // cancel pending ask immediately before listSessions completes, and clear lowercase verifiedActive.
   omitFromList = true
   blockList = true
-  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + upperId })
+  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + lowerId })
+  assert.deepEqual(updateCalls.at(-1), { conversationId: upperId, annotations: { archived: true } })
   await waitUntil('pending ask cancelled immediately on archive', () => node.last('interaction.cancel')?.id === card.id)
   releaseAsk?.({ dismiss: true })
   blockList = false
