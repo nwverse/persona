@@ -163,7 +163,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		return nil
 	}
 	if s.parkWatchAllowedBySetting(ctx, w) {
-		s.logf("watch approval automatically allowed by assistant.park_watch_auto_approve: computer %s, command %q", w.Machine, clip(w.Command, 500))
+		s.logf("watch approval automatically allowed by %s: computer %s, command %q", parkWatchAutoApproveKey, w.Machine, clip(w.Command, 500))
 		return nil
 	}
 	approved, err := st.ParkWatchApproved(ctx, w.Machine, w.Command)
@@ -351,7 +351,7 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 	}
 	settingAllowed := w.Risk != "low" && s.parkWatchAllowedBySetting(ctx, &w)
 	if settingAllowed {
-		s.logf("task %s: watch execution automatically allowed by assistant.park_watch_auto_approve: computer %s, command %q", row.TodoID, w.Machine, clip(w.Command, 500))
+		s.logf("task %s: watch execution automatically allowed by %s: computer %s, command %q", row.TodoID, parkWatchAutoApproveKey, w.Machine, clip(w.Command, 500))
 	}
 	if w.Risk != "low" && !settingAllowed {
 		approved, err := st.ParkWatchApproved(ctx, w.Machine, w.Command)
