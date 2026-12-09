@@ -16,7 +16,7 @@ import { backgroundFoldCategory, backgroundNewsNotice, foldsMainChatBackground, 
 import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
 import { attachedAgentNotices, taskCalls } from "./task-association";
 import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
-import type { Botmux, Injected, Item, MessageSource, Session, TokenUsage } from "./types";
+import type { Botmux, Injected, Item, MessageSource, ModelRefusal, Session, TokenUsage } from "./types";
 
 export type Step =
   | { kind: "tool"; id: string; use: Item; result?: Item; images: Item[] }
@@ -1113,8 +1113,8 @@ export interface ChatLinesOptions {
   asked?: string;
   /** The live engine, used only in the latest engine stretch when showing reply model details. */
   replyModelAgent?: string;
-  /** The live session records a fallback. Keep warnings in the latest reply era, where that state may apply. */
-  activeModelFallback?: boolean;
+  /** The live session's fallback record can corroborate the newest reply if its model matches the fallback target. */
+  activeModelFallback?: ModelRefusal;
 }
 
 const COMPACT_COMMAND_RE = /^\/compact(?:\s|$)/;

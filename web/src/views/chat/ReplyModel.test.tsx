@@ -100,33 +100,45 @@ describe("the reply's model label", () => {
   });
 });
 
-describe("repeated Orchestrator reply models", () => {
+describe("Orchestrator reply attribution", () => {
   const orchestratedModels = (items: Item[], opts?: ChatLinesOptions) =>
     replyModels(items, { replyModelAgent: "agy", ...opts });
-  const repeat = [...exchange(1, ANSWERED), ...exchange(3, ANSWERED)];
+  const other = "gemini-4-hydrogen-low";
+  const answers = [ANSWERED, other, ANSWERED, other];
+  const alternating = answers.flatMap((model, i) => exchange(i * 2 + 1, model));
+  const recorded = [switched(0, ORCHESTRATOR), ...alternating];
   const pair = { answered: ANSWERED, picked: ORCHESTRATOR };
+  const fallback = (model: string) =>
+    ({ subtype: "model_refusal_fallback", original_model: ORCHESTRATOR, fallback_model: model, scope: "session" });
+  const refusal = (seq: number, model: string): Item =>
+    ({ id: `n${seq}#0`, seq, role: "system", kind: "notice", text: "Upstream refused", model_refusal: fallback(model) });
 
-  it("warns once for the same pair and opens both exact IDs from the quiet label", async () => {
-    const html = draw(repeat, ORCHESTRATOR, "agy");
-    expect(html.match(/data-reply-model="off"/g)).toHaveLength(1);
-    expect(html).toContain('data-reply-model=""');
-    const models = orchestratedModels(repeat, { asked: ORCHESTRATOR });
-    expect(models).toEqual([{ ...pair, off: true }, pair]);
+  it("shows each alternating answer quietly under an explicit Orchestrator selection", () => {
+    expect(orchestratedModels(recorded)).toEqual(answers.map((answered) => ({ answered, picked: ORCHESTRATOR })));
+    const markup = draw(recorded, undefined, "agy");
+    expect(markup.match(/data-reply-model=""/g)).toHaveLength(4);
+    expect(markup).not.toContain('data-reply-model="off"');
+  });
 
+  it("opens both exact IDs from each quiet model label", async () => {
+    const models = orchestratedModels(recorded);
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     try {
-      await act(async () => root.render(<ReplyModelLabel model={models[1]!} />));
-      const button = host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]');
-      expect(button?.title).toBe(ANSWERED);
-      await act(async () => {
-        button?.click();
-        await import("./ReplyModelDetail");
-      });
-      const detail = document.querySelector('[data-reply-model-detail][role="dialog"]');
-      expect(Array.from(detail?.querySelectorAll("code") ?? [], (el) => el.textContent)).toEqual([ANSWERED, ORCHESTRATOR]);
-      expect(detail?.querySelector('button[aria-label]')).not.toBeNull();
+      await act(async () => root.render(<>{models.map((model, i) => <ReplyModelLabel key={i} model={model} />)}</>));
+      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="dialog"]'));
+      expect(buttons.map((button) => button.title)).toEqual(answers);
+      for (const [i, button] of buttons.entries()) {
+        await act(async () => {
+          button.click();
+          await import("./ReplyModelDetail");
+        });
+        const detail = document.querySelector('[data-reply-model-detail][role="dialog"]');
+        expect(Array.from(detail?.querySelectorAll("code") ?? [], (el) => el.textContent)).toEqual([answers[i], ORCHESTRATOR]);
+        expect(detail?.querySelector('button[aria-label]')).not.toBeNull();
+        await act(async () => button.click());
+      }
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -134,75 +146,76 @@ describe("repeated Orchestrator reply models", () => {
     }
   });
 
-  it("keeps ordinary mismatch warnings when another runtime uses the same selected ID", () => {
+  it("keeps ordinary mismatch warnings when another or an unknown runtime uses the same selected ID", () => {
+    const items = [...exchange(1, ANSWERED), ...exchange(3, ANSWERED)];
     for (const replyModelAgent of ["claude", undefined]) {
-      expect(replyModels(repeat, { asked: ORCHESTRATOR, replyModelAgent })).toEqual([
+      expect(replyModels(items, { asked: ORCHESTRATOR, replyModelAgent })).toEqual([
         { ...pair, off: true }, { ...pair, off: true },
       ]);
     }
   });
 
-  it("warns at a new answering ID, even when the two reported IDs share a display identity", () => {
-    const routed = `gateway/${ANSWERED}`;
-    const models = orchestratedModels([...repeat, ...exchange(5, routed), ...exchange(7, routed)], { asked: ORCHESTRATOR });
-    expect(models).toEqual([{ ...pair, off: true }, pair, { ...pair, answered: routed, off: true }, { ...pair, answered: routed }]);
-  });
-
-  it("starts a new warning on an explicit pick and keeps historical picks local to their era", () => {
+  it("keeps recorded picks across role-model changes and restores warnings when leaving Orchestrator", () => {
     const next = "gemini-pro-orchestrator-carbon";
-    const items = [switched(0, ORCHESTRATOR), ...repeat, switched(5, next), ...exchange(6, ANSWERED), ...exchange(8, ANSWERED)];
+    const direct = "gemini-4-argon-medium";
+    const items = [
+      ...recorded, switched(9, next), ...exchange(10, ANSWERED), ...exchange(12, other),
+      switched(14, direct), ...exchange(15, ANSWERED), ...exchange(17, ANSWERED),
+    ];
     expect(orchestratedModels(items, { asked: "another-model" })).toEqual([
-      { ...pair, switched: ORCHESTRATOR, off: true },
-      pair,
-      { answered: ANSWERED, picked: next, switched: next, off: true },
-      { answered: ANSWERED, picked: next },
-    ]);
-    expect(orchestratedModels([...repeat, switched(5, next)], { asked: next })).toEqual([
-      { answered: ANSWERED },
-      { answered: ANSWERED },
+      ...answers.map((answered) => ({ answered, picked: ORCHESTRATOR })),
+      { answered: ANSWERED, picked: next }, { answered: other, picked: next },
+      { answered: ANSWERED, picked: direct, switched: direct, off: true },
+      { answered: ANSWERED, picked: direct, off: true },
     ]);
   });
 
-  it("does not apply the latest Orchestrator pick to earlier replies with a different answering model", () => {
-    const previous = "gemini-4-hydrogen-low";
-    const models = orchestratedModels([...exchange(1, previous), ...exchange(3, previous), ...exchange(5, ANSWERED), ...exchange(7, ANSWERED)], {
-      asked: ORCHESTRATOR,
-    });
-    expect(models).toEqual([{ answered: previous }, { answered: previous }, { ...pair, off: true }, pair]);
+  it("uses a fresh live Orchestrator pick for the newest reply only", () => {
+    const historical = answers.map((answered) => ({ answered }));
+    expect(orchestratedModels(alternating, { asked: ORCHESTRATOR })).toEqual([
+      ...historical.slice(0, -1), { answered: other, picked: ORCHESTRATOR },
+    ]);
+    expect(orchestratedModels([...exchange(1, ANSWERED), ...exchange(3, ANSWERED)], { asked: ORCHESTRATOR })).toEqual([
+      { answered: ANSWERED }, pair,
+    ]);
+    expect(orchestratedModels(alternating, { asked: ORCHESTRATOR, stale: true })).toEqual(historical);
+    expect(orchestratedModels([...alternating, switched(9, ORCHESTRATOR)], { asked: ORCHESTRATOR })).toEqual(historical);
+    expect(orchestratedModels([...alternating, user(9, "Pending reply")], { asked: ORCHESTRATOR })).toEqual(historical);
   });
 
-  it("does not carry the current pick over an engine change with the same answering model", () => {
+  it("does not carry current attribution over an engine handoff, even when the answering model is the same", () => {
     const handoff = '<persona-context kind="engine-switch" from="claude" to="agy">Handoff</persona-context>';
-    const items = [...repeat, user(5, `${handoff}\n\nContinue here`), said(6, ANSWERED, "Continued"), ...exchange(7, ANSWERED)];
+    const items = [
+      switched(0, ORCHESTRATOR), ...exchange(1, ANSWERED),
+      user(3, `${handoff}\n\nContinue here`), said(4, ANSWERED, "Continued"), ...exchange(5, ANSWERED),
+    ];
     expect(orchestratedModels(items, { asked: ORCHESTRATOR })).toEqual([
-      { answered: ANSWERED }, { answered: ANSWERED }, { ...pair, off: true }, pair,
+      { ...pair, switched: ORCHESTRATOR, off: true }, { answered: ANSWERED }, pair,
     ]);
   });
 
-  it("keeps a warning after a reply without model evidence", () => {
-    const uncredited: Item = { id: "a4#0", seq: 4, role: "assistant", kind: "text", text: "No recorded model" };
-    const models = orchestratedModels([...exchange(1, ANSWERED), user(3, "Next question"), uncredited, ...exchange(5, ANSWERED)], { asked: ORCHESTRATOR });
-    expect(models).toEqual([{ ...pair, off: true }, { ...pair, off: true }]);
+  it.each([ANSWERED, other])("keeps the explicit fallback warning when the report is %s", (target) => {
+    const fallbackNotice = refusal(5, target);
+    const items = [switched(0, ORCHESTRATOR), ...exchange(1, ANSWERED), ...exchange(3, target), fallbackNotice, ...exchange(6, target)];
+    expect(orchestratedModels(items)).toEqual([
+      pair, { ...pair, answered: target, off: true }, { ...pair, answered: target, off: true },
+    ]);
+    expect(chatLines(items).some((l) => l.kind === "notice" && l.item.model_refusal === fallbackNotice.model_refusal)).toBe(true);
+    const next = target === ANSWERED ? other : ANSWERED;
+    expect(orchestratedModels([...items, ...exchange(8, next)]).at(-1)).toEqual({ ...pair, answered: next });
   });
 
-  it("keeps a recorded fallback loud on its exchange and later replies on that fallback", () => {
-    const refusal: Item = {
-      id: "n7#0", seq: 7, role: "system", kind: "notice", text: "Upstream refused",
-      model_refusal: { subtype: "model_refusal_fallback", original_model: ORCHESTRATOR, fallback_model: ANSWERED, scope: "session" },
-    };
-    const items = [...repeat, ...exchange(5, ANSWERED), refusal, ...exchange(8, ANSWERED), ...exchange(10, ANSWERED)];
-    expect(orchestratedModels(items, { asked: ORCHESTRATOR })).toEqual([
-      { ...pair, off: true }, pair, { ...pair, off: true }, { ...pair, off: true }, { ...pair, off: true },
+  it("applies a matching active fallback only to the newest reply and only when the transcript is current", () => {
+    expect(orchestratedModels(recorded, { activeModelFallback: fallback(other) })).toEqual([
+      ...answers.slice(0, -1).map((answered) => ({ ...pair, answered })),
+      { ...pair, answered: other, off: true },
     ]);
-    expect(chatLines(items, { asked: ORCHESTRATOR }).some((l) => l.kind === "notice" && l.item.model_refusal === refusal.model_refusal)).toBe(true);
-    expect(orchestratedModels(repeat, { asked: ORCHESTRATOR, activeModelFallback: true })).toEqual([
-      { ...pair, off: true }, { ...pair, off: true },
-    ]);
-
-    const later = [...items, ...exchange(12, "gemini-4-hydrogen-low"), ...exchange(14, ANSWERED), ...exchange(16, ANSWERED)];
-    expect(orchestratedModels(later, { asked: ORCHESTRATOR }).slice(-2)).toEqual([{ ...pair, off: true }, pair]);
-    expect(orchestratedModels([...later, switched(18, ORCHESTRATOR), ...exchange(19, ANSWERED), ...exchange(21, ANSWERED)]).slice(-2)).toEqual([
-      { ...pair, switched: ORCHESTRATOR, off: true }, pair,
+    for (const options of [{ activeModelFallback: fallback(ANSWERED) }, { activeModelFallback: fallback(other), stale: true }]) {
+      expect(orchestratedModels(recorded, options)).toEqual(answers.map((answered) => ({ ...pair, answered })));
+    }
+    expect(orchestratedModels(alternating, { asked: other, activeModelFallback: fallback(other) })).toEqual([
+      ...answers.slice(0, -1).map((answered) => ({ answered })),
+      { ...pair, answered: other, off: true },
     ]);
   });
 });

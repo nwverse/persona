@@ -2636,7 +2636,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const liveModelState = !viewingHistory && !detached;
   const askedModel = liveModelState ? session?.requested_model : undefined;
   const replyModelAgent = liveModelState ? session?.agent : undefined;
-  const activeModelFallback = liveModelState && Boolean(session?.model_fallback);
+  const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const allLines = useMemo(
     () => stabilizeLines(lastLines.current, chatLines(displayItems, { live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail, asked: askedModel, replyModelAgent, activeModelFallback })),
     [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown, compactingTail, askedModel, replyModelAgent, activeModelFallback],
