@@ -3639,7 +3639,6 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	ended, ran := c.WaitTurnEndTracked(ctx, m.ID, run.SessionID, nil, watch.rebuilt, watch.baseline)
 	if !ended {
 		if baseCtx.Err() != nil {
-			c.logWatchSettlement(run, t.StateRunKey, watchSettlement{exitReason: "manager_shutdown", promptStatus: promptStatusNotRead})
 			c.EndRound(m.ID, run.SessionID, t.ID)
 			return // manager is shutting down: keep the watching record in delayed_waits for the next manager
 		}
