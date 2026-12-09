@@ -80,6 +80,9 @@ final class ActionBarEntriesUITests: XCTestCase {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deny = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Don’t Allow", "Don't Allow", "不允许"])).firstMatch
         if deny.waitForExistence(timeout: 3) { deny.tap() }
+        // the system's "You have changed the icon" notice, as To Decide's tests take it away
+        let ok = springboard.alerts.buttons.matching(NSPredicate(format: "label IN %@", ["OK", "好"])).firstMatch
+        if ok.waitForExistence(timeout: 2) { ok.tap() }
     }
 
     @MainActor private func shot(_ name: String) {
