@@ -197,6 +197,67 @@ func TestSharePrivateKeyAcrossAssistantSegments(t *testing.T) {
 	}
 }
 
+// TestShareProjectionResultlessToolStaysPublishable reproduces the public share
+// page failure: an Agent turn closed by an interrupt while a tool call has no
+// result record yet used to publish the tool with an omitted "results" field
+// (omitempty). The standalone public viewer's response validator rejected that
+// shape for the whole page, so one pending call replaced the conversation with
+// the error state. The call stays in the projection with zero results and the
+// wire always encodes the array.
+func TestShareProjectionResultlessToolStaysPublishable(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"type":"user","uuid":"u1","origin":{"kind":"human"},"message":{"role":"user","content":"Run the long test suite"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"Starting the tests."},{"type":"tool_use","id":"run1","name":"Bash","input":{"command":"npm test -- --run"}}]}}`,
+		// The turn is interrupted before the tool result is recorded.
+		`{"type":"user","uuid":"int1","parentUuid":"a1","message":{"role":"user","content":"[Request interrupted by user]"}}`,
+		`{"type":"user","uuid":"u2","origin":{"kind":"human"},"message":{"role":"user","content":"Never mind, show the summary"}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"role":"assistant","content":[{"type":"text","text":"The interrupted run produced no result."}]}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"end2","parentUuid":"a2"}`,
+	}, "\n") + "\n")
+
+	out, err := ProjectShareBytes(context.Background(), data, "synthetic-resultless", "inc-1", nil)
+	if err != nil || !out.Complete {
+		t.Fatalf("projection failed: %+v %v", out, err)
+	}
+	// Chronology: u1, a1 (the interrupted turn with the pending tool), u2, a2.
+	if len(out.Messages) != 4 {
+		t.Fatalf("messages = %d, want 4: %+v", len(out.Messages), out.Messages)
+	}
+	firstAnswer := out.Messages[1].Message
+	if firstAnswer.Text != "Starting the tests." || len(firstAnswer.Execution) != 1 {
+		t.Fatalf("interrupted turn mismatch: %+v", firstAnswer)
+	}
+	tool := firstAnswer.Execution[0]
+	if tool.Kind != devicewire.ShareExecutionKindTool || tool.Name != "Bash" {
+		t.Fatalf("execution[0] = %+v, want the pending Bash tool", tool)
+	}
+	if len(tool.Results) != 0 {
+		t.Fatalf("pending tool results = %d, want zero entries", len(tool.Results))
+	}
+	// The published wire bytes must carry an explicit empty results array:
+	// the public viewer accepts a tool only with a results array.
+	raw, err := json.Marshal(firstAnswer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Execution []struct {
+			Kind    string `json:"kind"`
+			Name    string `json:"name"`
+			Results []any  `json:"results"`
+		} `json:"execution"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("wire not JSON: %v", err)
+	}
+	if len(wire.Execution) != 1 || wire.Execution[0].Results == nil {
+		t.Fatalf("wire execution must include a results array: %s", raw)
+	}
+	if len(wire.Execution[0].Results) != 0 {
+		t.Fatalf("wire results = %v, want []", wire.Execution[0].Results)
+	}
+}
+
 func TestShareCodexCompleteEventsAndFrontier(t *testing.T) {
 	data := []byte(`{"type":"session_meta","payload":{"id":"synthetic-thread"}}
 {"type":"event_msg","payload":{"type":"task_started","turn_id":"synthetic-turn"}}
