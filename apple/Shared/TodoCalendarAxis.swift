@@ -15,10 +15,8 @@ nonisolated struct CalendarAxisMetrics: Equatable, Sendable {
     var pad: Double
     /// A run of empty hours.
     var band: Double
-    /// What the moment's hour has more, and how far below the line before it the moment's line is at the least (the
-    /// rest of `now` is above the line after it).
+    /// What the moment's hour has more: its line half of it below the line before it and above the line after it.
     var now: Double
-    var nowAbove: Double
     /// At most this many lines an hour of a day: past it, one fewer and the pill that says how many more.
     var lines: Int
     /// Under the last hour.
@@ -89,6 +87,14 @@ nonisolated struct CalendarAxis: Equatable, Sendable {
     }
 }
 
+/// An hour of a day on the axis: its lines due by the moment (in the moment's hour), the rest shown, and those the
+/// pill stands for.
+private nonisolated struct Cell {
+    var before: [CalendarEntry]
+    var after: [CalendarEntry]
+    var hidden: [CalendarEntry]
+}
+
 nonisolated extension TodoCalendar {
     /// The hour of the day `date` is in, 0 to 23: its minutes from the day's start (a day of a clock change runs on).
     static func hourSlot(_ date: Date, in day: Date, calendar: Calendar) -> Int {
@@ -101,8 +107,9 @@ nonisolated extension TodoCalendar {
     ///
     /// An hour is as tall as the day shown with the most lines in it: `pad`, a `step` a line, `pad`, and `hour` at the
     /// least; the moment's hour `now` more. Lines stack in the drawing order; past `lines` in a day, one fewer and a
-    /// pill. A run of hours with nothing in any day shown is one band, never the moment's hour. In its hour the
-    /// moment's line is where it falls, moved only as far as the lines due before it (above) and after it (below) need.
+    /// pill. A run of hours with nothing in any day shown is one band, never the moment's hour. In its hour the lines
+    /// due by the moment's time of day (on each day shown) stack above its line and the rest below; the line is where
+    /// it falls, moved only as far as they need (the web's `planAxis`, #27121).
     static func axis(days: [Date], todos: [CalendarEntry], events: [CalendarEntry] = [], now: Date,
                      opened: Set<Int> = [], whole: Set<Int> = [], metrics m: CalendarAxisMetrics,
                      calendar: Calendar) -> CalendarAxis {
@@ -126,13 +133,27 @@ nonisolated extension TodoCalendar {
                 for h in first...last { busy[h] = true }
             }
         }
-        func shown(_ n: Int, _ h: Int) -> Int { n > m.lines && !whole.contains(h) ? m.lines : n }
-        let rows = (0..<24).map { h in byHour.map { shown($0[h].count, h) }.max() ?? 0 }
+        // each day's hours: the lines shown, those due by the moment's time of day apart in its hour (on every day
+        // shown, so the week's lines meet its faint line where they should), and those left for the pill
+        let nowAt = today.map { minutes(now, in: days[$0], calendar: calendar) }
+        let cells: [[Cell]] = zip(days, byHour).map { day, hours in
+            hours.enumerated().map { h, all in
+                let fits = all.count <= m.lines || whole.contains(h)
+                let shown = fits ? all : Array(all.prefix(m.lines - 1))
+                // due by the moment's minute (its tick is the minute's start): already due
+                let before = h == nowHour ? shown.filter { minutes($0.start, in: day, calendar: calendar) <= (nowAt ?? 0) } : []
+                return Cell(before: before, after: Array(shown.dropFirst(before.count)), hidden: fits ? [] : Array(all.dropFirst(shown.count)))
+            }
+        }
+        func most(_ h: Int, _ n: (Cell) -> Int) -> Int { cells.map { n($0[h]) }.max() ?? 0 }
+        let above = nowHour.map { most($0) { $0.before.count } } ?? 0
+        let below = nowHour.map { most($0) { $0.after.count + ($0.hidden.isEmpty ? 0 : 1) } } ?? 0
+        func slots(_ h: Int) -> Int { h == nowHour ? above + below : most(h) { $0.before.count + $0.after.count + ($0.hidden.isEmpty ? 0 : 1) } }
 
         var parts: [CalendarAxis.Part] = []
         var y = 0.0
         var h = 0
-        func empty(_ h: Int) -> Bool { rows[h] == 0 && !busy[h] && h != nowHour && !opened.contains(h) }
+        func empty(_ h: Int) -> Bool { h != nowHour && !opened.contains(h) && !busy[h] && slots(h) == 0 }
         while h < 24 {
             if empty(h) {
                 var end = h
@@ -141,43 +162,41 @@ nonisolated extension TodoCalendar {
                 y += m.band
                 h = end
             } else {
-                let height = max(m.hour, 2 * m.pad + m.step * Double(rows[h])) + (h == nowHour ? m.now : 0)
+                let height = max(m.hour, 2 * m.pad + m.step * Double(slots(h))) + (h == nowHour ? m.now : 0)
                 parts.append(.init(hours: h..<(h + 1), band: false, top: y, height: height))
                 y += height
                 h += 1
             }
         }
 
+        // the moment's line where it falls in its hour, kept half its room from the lines before it and after it
         var nowY: Double?
+        if let nowHour, let nowAt, let part = parts.first(where: { $0.id == nowHour }) {
+            let highest = part.top + m.pad + m.step * Double(above) + m.now / 2
+            let lowest = part.bottom - m.pad - m.step * Double(below) - m.now / 2
+            nowY = min(max(part.top + (nowAt - Double(nowHour * 60)) / 60 * part.height, highest), lowest)
+        }
+
         var lines: [[CalendarAxis.Line]] = []
         var more: [[CalendarAxis.More]] = []
-        for (d, hours) in byHour.enumerated() {
+        for hours in cells {
             var mine: [CalendarAxis.Line] = []
             var pills: [CalendarAxis.More] = []
             for part in parts where !part.band {
-                let hour = part.hours.lowerBound
-                let all = hours[hour]
-                let fits = all.count == shown(all.count, hour)
-                let drawn = fits ? all : Array(all.prefix(m.lines - 1))
-                let slots = drawn.count + (fits ? 0 : 1)
-                // the moment's line in today's column, after the lines already due (one due this minute is)
-                var split = slots
-                var after = part.top
-                if d == today, hour == nowHour {
-                    split = drawn.filter { $0.start <= now }.count
-                    let low = part.top + m.pad + m.step * Double(split) + m.nowAbove
-                    let high = part.bottom - m.pad - m.step * Double(slots - split) - (m.now - m.nowAbove)
-                    let falls = part.top + (minutes(now, in: days[d], calendar: calendar) - Double(hour * 60)) / 60 * part.height
-                    let line = max(low, min(falls, high))
-                    nowY = line
-                    after = line + m.now - m.nowAbove - m.step * Double(split)
+                let cell = hours[part.id]
+                var top = part.top + m.pad
+                for e in cell.before {
+                    mine.append(.init(entry: e, top: top))
+                    top += m.step
                 }
-                func top(_ i: Int) -> Double { i < split ? part.top + m.pad + m.step * Double(i) : after + m.step * Double(i) }
-                for (i, e) in drawn.enumerated() { mine.append(.init(entry: e, top: top(i))) }
-                if !fits {
-                    let hidden = all.dropFirst(drawn.count)
-                    pills.append(.init(hour: hour, top: top(drawn.count), count: hidden.count,
-                                       overdue: hidden.contains { $0.overdue && !$0.done }))
+                if part.id == nowHour, let nowY { top = nowY + m.now / 2 }
+                for e in cell.after {
+                    mine.append(.init(entry: e, top: top))
+                    top += m.step
+                }
+                if !cell.hidden.isEmpty {
+                    pills.append(.init(hour: part.id, top: top, count: cell.hidden.count,
+                                       overdue: cell.hidden.contains { $0.overdue && !$0.done }))
                 }
             }
             lines.append(mine)

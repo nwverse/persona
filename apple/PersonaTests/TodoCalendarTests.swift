@@ -121,7 +121,7 @@ struct TodoCalendarTests {
 
     /// The web's sizes (#27121): an hour 40 at the least, a line 26 from the next, 3 above the first, a band 20, the
     /// moment's hour 10 more, six lines an hour.
-    private let web = CalendarAxisMetrics(hour: 40, step: 26, pad: 3, band: 20, now: 10, nowAbove: 4, lines: 6, tail: 4)
+    private let web = CalendarAxisMetrics(hour: 40, step: 26, pad: 3, band: 20, now: 10, lines: 6, tail: 4)
 
     private func overdue(_ e: CalendarEntry) -> CalendarEntry {
         var e = e
@@ -143,9 +143,9 @@ struct TodoCalendarTests {
         #expect(axis.height == 434)
         #expect(axis.lines[0].map(\.entry.title) == ["landlord", "parcel", "insurance", "leave", "a-dentist", "b-receipts", "photos",
                                                       "groceries", "gym", "report"])
-        #expect(axis.lines[0].map(\.top) == [23, 83, 109, 171.5, 211, 237, 263, 315, 375, 401])
-        // 15:09, where it falls in its hour (a quarter of 50 down from 158 would be 165.5), above 15:30's line
-        #expect(axis.now == 165.5)
+        #expect(axis.lines[0].map(\.top) == [23, 83, 109, 171, 211, 237, 263, 315, 375, 401])
+        // 15:09 falls 165.5 down; kept half its room (5) under the hour's top room (3), at 166, above 15:30's line
+        #expect(axis.now == 166)
         #expect(axis.more == [[]])
     }
 
@@ -156,11 +156,19 @@ struct TodoCalendarTests {
         let axis = TodoCalendar.axis(days: [at(9, 0)], todos: todos, now: at(9, 16, 5), metrics: web, calendar: cal)
         let hour = axis.part(hour: 16)!
         #expect(hour.height == 94)
-        #expect(axis.now == hour.top + 59)
+        #expect(axis.now == hour.top + 60)
         #expect(axis.lines[0].map { $0.top - hour.top } == [3, 29, 65])
         // due this very minute (the minute's tick is the moment): already due, above the line
         let onTheMinute = TodoCalendar.axis(days: [at(9, 0)], todos: todos, now: at(9, 16), metrics: web, calendar: cal)
-        #expect(onTheMinute.now == onTheMinute.part(hour: 16)!.top + 59)
+        #expect(onTheMinute.now == onTheMinute.part(hour: 16)!.top + 60)
+        // a few days: each day's lines due by 16:05 above the line, the rest below; the hour holds the most of each
+        let days = [at(9, 0), at(10, 0)]
+        let both = TodoCalendar.axis(days: days, todos: todos + [entry("d", at(10, 16, 30)), entry("e", at(10, 16, 40))],
+                                     now: at(9, 16, 5), metrics: web, calendar: cal)
+        let shared = both.part(hour: 16)!
+        #expect(shared.height == 6 + 26 * 4 + 10)
+        #expect(both.now == shared.top + 3 + 52 + 5)
+        #expect(both.lines[1].map { $0.top - shared.top } == [65, 91])
         // the moment's hour with nothing in it: never folded, the line where it falls
         let empty = TodoCalendar.axis(days: [at(9, 0)], todos: [], now: at(9, 14, 30), metrics: web, calendar: cal)
         #expect(empty.parts.map(\.band) == [true, false, true])

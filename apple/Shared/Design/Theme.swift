@@ -844,9 +844,9 @@ nonisolated enum Theme {
         static let band: CGFloat = 20
         static let bandHatch: CGFloat = 7
         static let bandOpensAfter: Duration = .milliseconds(500)
-        /// The moment's hour has this much more room, its line at least `nowAbove` below the line before it.
+        /// The moment's hour has this much more room, its line in the middle of it, between the line before it and the
+        /// line after it.
         static let nowRoom: CGFloat = 10
-        static let nowAbove: CGFloat = 4
         /// How near the moment's line, or a dragged to-do's time, an hour's label gives way to its time.
         static let labelRoom: CGFloat = 13
         /// At most this many to-dos an hour of a day shows, and a day's All Day row (a week's day: `allDayWeekLines`):

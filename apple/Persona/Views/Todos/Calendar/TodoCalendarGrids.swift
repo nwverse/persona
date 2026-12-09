@@ -687,7 +687,7 @@ struct TodoCalendarTimeline: View {
     private var metrics: CalendarAxisMetrics {
         CalendarAxisMetrics(hour: Double(hour), step: Double(Theme.CalendarGrid.lineStep * textScale),
                             pad: Double(Theme.CalendarGrid.linePad * textScale), band: Double(Theme.CalendarGrid.band * textScale),
-                            now: Double(Theme.CalendarGrid.nowRoom * textScale), nowAbove: Double(Theme.CalendarGrid.nowAbove * textScale),
+                            now: Double(Theme.CalendarGrid.nowRoom * textScale),
                             lines: Theme.CalendarGrid.hourLines, tail: Double(Theme.Space.l))
     }
 

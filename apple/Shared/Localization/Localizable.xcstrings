@@ -8124,7 +8124,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ほか %lld 件のToDo"
+            "value": "他 %lld 件のToDo"
           }
         },
         "zh-Hans": {
