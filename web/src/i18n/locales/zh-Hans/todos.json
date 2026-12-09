@@ -318,6 +318,7 @@
   "section_todo": "待处理",
   "section_can_wait": "可以晚点处理",
   "section_check": "待你确认完成",
+  "section_someday": "以后再做",
   "section_shelved": "暂无进展",
   "section_done": "已完成",
   "shelved_hint": "超过 48 小时无进展且没有正在运行的 Agent。此类事项不计入未完成，所有数据均会保留。",

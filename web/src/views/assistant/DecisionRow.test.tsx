@@ -14,7 +14,7 @@ import { decisionLaterKey } from "../../lib/assistant-entries";
 import { storedValue } from "../../lib/compatibility";
 import { getQuotes, parseQuote, setQuotes, splitQuote, storeDraft, withQuoteBlock } from "../../lib/drafts";
 import { getState, putTodo, refresh, refreshTodos, reset } from "../../lib/store";
-import type { Todo, TodoAsk } from "../../lib/todos";
+import type { Todo, TodoAsk, TodoDecisionLaterReceipt } from "../../lib/todos";
 import { DecisionRow } from "./DecisionRow";
 import { AssistantActionBar } from "./Tasks";
 import * as atoms from "../../ui/atoms";
@@ -81,7 +81,7 @@ async function mount() {
       const body = JSON.parse(String(init.body));
       posts.push({ path, body });
       if (status !== 200) return Response.json({ error: "Unable to save" }, { status });
-      todo = { ...todo, decision_later: { round_at: body.round_at, later_until: deadline, receipt: "later-demo" } };
+      todo = { ...todo, decision_later: { round_at: body.round_at, later_until: deadline, receipt: "later-demo" as TodoDecisionLaterReceipt } };
       return Response.json(todo.decision_later);
     }
     if (path.endsWith("/decision-later") && init?.method === "DELETE") {

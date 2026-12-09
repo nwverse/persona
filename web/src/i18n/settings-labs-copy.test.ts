@@ -65,6 +65,7 @@ describe("Settings › Labs copy", () => {
   ] as const)("keeps external waits, quiet work and the two owner actions distinct", (todos, later, waiting, stale, someday, action) => {
     expect(todos.section_parked).toBe(waiting);
     expect(todos.section_shelved).toBe(stale);
+    expect(todos.section_someday).toBe(someday);
     expect(todos.detail_set_someday).toContain(someday);
     expect(later.later).toBe(action);
     expect(later.later_until).toContain("{time}");

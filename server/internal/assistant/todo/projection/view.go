@@ -74,7 +74,9 @@ func (r *reading) place() placement {
 		// The stored execution phase still holds the request. While it is deferred, use the independent live
 		// signals to place the row. This keeps a run's own question and a separate approval actionable.
 		if r.f.Canonical.ExecutionState == "waiting_owner" && r.f.DecisionLaterUntil.After(r.now) {
-			return r.legacyPlace()
+			facts := *r.f
+			facts.Canonical = nil
+			return read(&facts, r.now).legacyPlace()
 		}
 		return r.canonicalPlace()
 	}

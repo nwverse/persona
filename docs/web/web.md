@@ -60,7 +60,7 @@ The dock groups actions as **Pending / Progress / Agents**, with one bounded, sc
 retains planning, permission/question and owner-acceptance flows; `Todo.ask` uses the existing Accept action and the captured
 `asked_at`, so an in-flight old round cannot answer a newer one. Replies sent on the user's behalf remain separate,
 individual Send actions. Approval, tray navigation and filters never send a draft. Agents retains its existing filtering,
-TaskBoard and session/detail entry points. Quiet schedules have a separate Progress group.
+the shared To-dos list and session/detail entry points. Quiet schedules have a separate Progress group.
 
 **Needs you, In progress and Parked are peer entries, each thing in one only** (#9325)
 ([unified-entry.md](../assistant/unified-entry.md#needs-you-and-in-progress-each-thing-once-3387), `assistantEntries` in

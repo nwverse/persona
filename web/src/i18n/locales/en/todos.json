@@ -322,6 +322,7 @@
   "section_todo": "To do",
   "section_can_wait": "Can wait",
   "section_check": "Check and close",
+  "section_someday": "Someday",
   "section_shelved": "Inactive",
   "section_done": "Done",
   "shelved_hint": "No progress for 48 hours and nothing running. Not counted as open; nothing was deleted.",

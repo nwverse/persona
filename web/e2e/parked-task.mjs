@@ -22,7 +22,7 @@ mkdirSync(shots, { recursive: true });
 const watchdog = setTimeout(() => { console.error("TIMEOUT parked-task browser verification (180s)"); process.exit(124); }, 180_000);
 const sid = "parked-task-demo";
 const REASON = "The design team has to pick the icon set first";
-const group = { en: "Waiting", "zh-Hans": "等待", ja: "待機中" };
+const group = { en: "Waiting", "zh-Hans": "等待中", ja: "待機中" };
 const readings = [];
 
 function todos() {
@@ -173,7 +173,7 @@ async function run(browser, size, theme, language, textSize = "standard") {
       await detail.getByTestId("todo-repo-compact-empty").locator('[data-testid="todo-repo-quick-paste-input"]:enabled').waitFor();
     }
     assert.deepEqual(errors, []);
-    readings.push({ size, theme, language, textSize, needsYou: 1, inProgress: 1, parked: 2, boardParked: 2, listParked: 2, feedbackMs: feedback.ms, readyMs, groupApiReads });
+    readings.push({ size, theme, language, textSize, needsYou: 1, inProgress: 1, parked: 2, listParked: 2, feedbackMs: feedback.ms, readyMs, groupApiReads });
     console.log(`PASS ${size} ${theme} ${language} ${textSize}: needs_you=1, in_progress=1, parked=2, board=2, list=2, feedback=${feedback.ms.toFixed(1)}ms, ready=${readyMs.toFixed(1)}ms, group_api_reads=0`);
   } catch (error) {
     await page.screenshot({ path: name("failed") }).catch(() => {});

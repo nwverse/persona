@@ -1018,9 +1018,12 @@ export function TaskDetailView({
   const laterAction = useDecisionLater({
     id: task?.id, manager: targetManager, round,
     onSaved: (value) => {
-      setDetail((cur) => cur?.task.id === task?.id && cur && laterRound({
-        ask: cur.task.ask ?? undefined, decision_review: cur.task.decision_review ?? undefined,
-      }) === round ? { ...cur, task: { ...cur.task, decision_later: value } } : cur);
+      const cached = getCachedTaskDetail(targetManager, taskId)?.detail;
+      if (cached && laterRound({
+        ask: cached.task.ask ?? undefined, decision_review: cached.task.decision_review ?? undefined,
+      }) === round) {
+        setCachedTaskDetail(targetManager, taskId, { ...cached, task: { ...cached.task, decision_later: value } });
+      }
       onMutated?.();
       reload();
     },

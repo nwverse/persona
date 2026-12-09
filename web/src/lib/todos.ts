@@ -137,10 +137,12 @@ export interface PlanTaskPrerequisite {
   done: boolean;
 }
 
+export type TodoDecisionLaterReceipt = string & { readonly __brand: "TodoDecisionLaterReceipt" };
+
 export interface TodoDecisionLater {
   round_at: string;
   later_until: string;
-  receipt: string;
+  receipt: TodoDecisionLaterReceipt;
 }
 
 type DecisionRound = Pick<Todo, "ask" | "decision_review">;
