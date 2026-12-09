@@ -65,3 +65,28 @@ func TestFrozenSegmentContextAndCoverage(t *testing.T) {
 		t.Fatal("FrozenSegment should reject empty generation")
 	}
 }
+
+func TestPageMetaReachesTheNearestCaller(t *testing.T) {
+	RecordPageMeta(context.Background(), true, true) // nobody asked: nothing to tell, and no panic
+	var outer, inner [][2]bool
+	ctx := WithPageMeta(context.Background(), func(coverage, payload bool) { outer = append(outer, [2]bool{coverage, payload}) })
+	RecordPageMeta(ctx, true, false)
+	nested := WithPageMeta(ctx, func(coverage, payload bool) { inner = append(inner, [2]bool{coverage, payload}) })
+	RecordPageMeta(nested, false, true)
+	if len(outer) != 1 || outer[0] != [2]bool{true, false} {
+		t.Fatalf("outer caller was told %v, want one [true false]", outer)
+	}
+	if len(inner) != 1 || inner[0] != [2]bool{false, true} {
+		t.Fatalf("nested caller was told %v, want one [false true]", inner)
+	}
+}
+
+func TestReadMarksAreDistinctKeys(t *testing.T) {
+	ctx := context.WithValue(context.Background(), LogicalSourceKey{}, true)
+	if ctx.Value(LogicalSourceKey{}) == nil {
+		t.Fatal("LogicalSourceKey not found where it was set")
+	}
+	if ctx.Value(SourceKey{}) != nil || ctx.Value(LogicalHistoryOnlyKey{}) != nil {
+		t.Fatal("one read mark answered for another")
+	}
+}

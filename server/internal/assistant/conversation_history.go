@@ -138,8 +138,11 @@ type historyLook struct {
 	until    time.Time
 }
 
-// historySourceKey prevents a synchronization source read from reading itself from the database.
-type historySourceKey struct{}
+// The read marks durable history shares with the logical layer (histguard): a synchronization read of the source, a
+// call routed to one physical source of a logical conversation, a sweep that keeps only logical conversations' sources.
+type historySourceKey = histguard.SourceKey
+type logicalSourceKey = histguard.LogicalSourceKey
+type logicalHistoryOnlyKey = histguard.LogicalHistoryOnlyKey
 
 // liveHistoryRead and frozenSegmentRead delegate to histguard so internal/assistant stays thin.
 func withLiveHistoryRead(ctx context.Context) context.Context { return histguard.WithLiveRead(ctx) }
@@ -151,8 +154,6 @@ func withFrozenSegmentRead(ctx context.Context, history string, end int) context
 	return histguard.WithFrozenSegment(ctx, history, end)
 }
 
-type historyPageMetaKey struct{}
-
 // historyPageMeta separates coverage/staleness partiality from per-item payload
 // truncation on internal durable history reads without changing the wire semantics
 // of historyPage.Partial.
@@ -163,16 +164,14 @@ type historyPageMeta struct {
 }
 
 func withHistoryPageMeta(ctx context.Context, meta *historyPageMeta) context.Context {
-	return context.WithValue(ctx, historyPageMetaKey{}, meta)
+	return histguard.WithPageMeta(ctx, func(coveragePartial, payloadIncomplete bool) {
+		if meta != nil {
+			meta.observed, meta.coveragePartial, meta.payloadIncomplete = true, coveragePartial, payloadIncomplete
+		}
+	})
 }
 
-func recordHistoryPageMeta(ctx context.Context, coveragePartial, payloadIncomplete bool) {
-	if meta, ok := ctx.Value(historyPageMetaKey{}).(*historyPageMeta); ok && meta != nil {
-		meta.observed = true
-		meta.coveragePartial = coveragePartial
-		meta.payloadIncomplete = payloadIncomplete
-	}
-}
+var recordHistoryPageMeta = histguard.RecordPageMeta
 
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 	st := s.store()
