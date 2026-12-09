@@ -358,9 +358,15 @@ final class MultiHubTests: XCTestCase {
         relaunch.launchPinned()
         // The current assistant's agents: the mock's MacBook, and its 「补齐网络层的单元测试」, belong to another assistant.
         XCTAssertTrue(relaunch.buttons["agents.filter.all"].waitForExistence(timeout: 20), "no Agents list:\n\(relaunch.debugDescription)")
+        // An idle agent someone has seen folds into a quiet repository (the blog chat after
+        // testAChatsPicturesComeFromItsOwnHub, which marks it seen on the hub). Folded rows are opened on the way, so the
+        // agents are counted whether or not an earlier case read them.
+        let folded = relaunch.buttons["agents.quietSpace"].firstMatch
         for title in ["排查 /orders 接口变慢", "博客迁移到 Astro"] {
             let row = text(relaunch, containing: title)
-            for _ in 0..<5 where !row.waitForExistence(timeout: 3) { relaunch.swipeUp(velocity: .slow) }
+            for _ in 0..<6 where !row.waitForExistence(timeout: 3) {
+                if folded.exists && folded.isHittable { folded.tap() } else { relaunch.swipeUp(velocity: .slow) }
+            }
             XCTAssertTrue(row.exists, "no \(title): the first hub's agents are not all there:\n\(relaunch.debugDescription)")
         }
         XCTAssertFalse(text(relaunch, containing: "· Home").exists, "one group but rows still name it")
