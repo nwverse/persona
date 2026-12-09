@@ -327,7 +327,7 @@ class IntegrationsUnifiedTest {
             "Connectors" to SettingsPage.Connectors,
         )
         for ((label, _) in pages) {
-            rule.runOnIdle { query = label }
+            rule.runOnIdle { query = label.lowercase() }
             rule.onNodeWithText("Integrations & Extensions").assertExists()
             rule.onNodeWithText(label).performClick()
         }
