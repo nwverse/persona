@@ -28,7 +28,7 @@ import (
 // A reply's translation as it is written (#20453). POST /api/v1/translate/message with "stream": true splits the
 // reply into blocks (inbox_translate_segments.go), answers at once with their layout, and translates them in the
 // background with the model's own stream; the client then asks the same route for what came since its cursor
-// ({"id", "after"}), and the manager holds that request until there is more, for at most PollHold, so
+// ({"id", "after"}), and the manager holds that request until there is more, for at most translatePollHold, so
 // every piece reaches the reader one round trip after the model wrote it. Each block's translation is kept by the
 // model, target and text (the translation cache), so the same reply, or what is left of one that stopped,
 // is translated again only where it was not before.
@@ -36,7 +36,7 @@ import (
 // Polling rather than a stream through the hub: the manager's answers reach the apps whole (one http.request on the
 // bus), and the WebSocket's events go to every app and the hub's replay log. A held poll keeps the hub as it is and
 // answers only the client that asked, in order and at its own pace. It stays under the hub's slow-request log line
-// (2 s). A client that stops asking (a closed tab, a lost network) is noticed after ClientIdle and the model's
+// (2 s). A client that stops asking (a closed tab, a lost network) is noticed after translateIdle and the model's
 // request is cancelled; {"id", "cancel": true} cancels at once.
 
 const (
@@ -48,12 +48,12 @@ const (
 
 // Variables so tests can shorten them.
 var (
-	PollHold   = 1500 * time.Millisecond // the longest a poll waits for something new
-	ClientIdle = 10 * time.Second        // no poll for this long: the client is gone, the model is stopped
+	translatePollHold = 1500 * time.Millisecond // the longest a poll waits for something new
+	translateIdle     = 10 * time.Second        // no poll for this long: the client is gone, the model is stopped
 )
 
-// Event is one event of a reply's translation, in the order they happened.
-type Event struct {
+// ReplyEvent is one event of a reply's translation, in the order they happened.
+type ReplyEvent struct {
 	Type string `json:"type"` // start, delta, end, wait, error, done
 	// ID is the block's (delta, end).
 	ID string `json:"id,omitempty"`
@@ -81,12 +81,12 @@ type translateBlockView struct {
 	Cont   string `json:"cont,omitempty"`
 }
 
-// Poll is the route's answer while a translation runs: its id, the events after the client's cursor, and
+// ReplyPoll is the route's answer while a translation runs: its id, the events after the client's cursor, and
 // the cursor to send next.
-type Poll struct {
-	ID     string  `json:"id"`
-	Events []Event `json:"events"`
-	Next   int     `json:"next"`
+type ReplyPoll struct {
+	ID     string       `json:"id"`
+	Events []ReplyEvent `json:"events"`
+	Next   int          `json:"next"`
 }
 
 // replyTranslation is one reply's translation in the background.
@@ -96,11 +96,11 @@ type replyTranslation struct {
 	cancel context.CancelFunc
 
 	mu      sync.Mutex
-	events  []Event
+	events  []ReplyEvent
 	ended   bool          // done or error was the last event
 	wake    chan struct{} // closed and replaced when an event comes
 	polling int           // polls waiting now
-	idle    *time.Timer   // cancels the job when nobody asked for ClientIdle
+	idle    *time.Timer   // cancels the job when nobody asked for translateIdle
 	created time.Time
 	first   time.Time // when the first translated text was added (zero: none yet)
 	blocks  int       // the reply's blocks, and how many of them the cache had (set before it runs)
@@ -113,7 +113,7 @@ type replyTranslations struct {
 	jobs map[string]*replyTranslation
 }
 
-func (j *replyTranslation) add(ev Event) {
+func (j *replyTranslation) add(ev ReplyEvent) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.ended {
@@ -130,11 +130,11 @@ func (j *replyTranslation) add(ev Event) {
 
 // after is what came after cursor (consecutive deltas of one block as one), the cursor to send next, and whether the
 // translation has ended.
-func (j *replyTranslation) after(cursor int) ([]Event, int, bool, <-chan struct{}) {
+func (j *replyTranslation) after(cursor int) ([]ReplyEvent, int, bool, <-chan struct{}) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	cursor = max(0, min(cursor, len(j.events)))
-	var out []Event
+	var out []ReplyEvent
 	for _, ev := range j.events[cursor:] {
 		if n := len(out); ev.Type == "delta" && n > 0 && out[n-1].Type == "delta" && out[n-1].ID == ev.ID {
 			out[n-1].Text += ev.Text
@@ -143,7 +143,7 @@ func (j *replyTranslation) after(cursor int) ([]Event, int, bool, <-chan struct{
 		out = append(out, ev)
 	}
 	if out == nil {
-		out = []Event{}
+		out = []ReplyEvent{}
 	}
 	return out, len(j.events), j.ended, j.wake
 }
@@ -160,7 +160,7 @@ func (j *replyTranslation) seen(start bool) {
 	j.polling--
 	if j.polling <= 0 && !j.ended {
 		j.polling = 0
-		j.idle.Reset(ClientIdle)
+		j.idle.Reset(translateIdle)
 	}
 }
 
@@ -243,8 +243,8 @@ func (c *Component) startTranslation(w http.ResponseWriter, r *http.Request, in 
 	ctx, cancel := context.WithTimeout(i18n.With(c.host.RunCtx(), words), replyTranslationTime)
 	j := &replyTranslation{id: replyTranslationID(), device: r.Header.Get(assistantwire.DeviceIDHeader), cancel: cancel,
 		wake: make(chan struct{}), created: time.Now()}
-	j.idle = time.AfterFunc(ClientIdle, cancel)
-	start := Event{Type: "start", Target: in.Target, Blocks: make([]translateBlockView, len(reply.blocks)), Suffix: &reply.suffix}
+	j.idle = time.AfterFunc(translateIdle, cancel)
+	start := ReplyEvent{Type: "start", Target: in.Target, Blocks: make([]translateBlockView, len(reply.blocks)), Suffix: &reply.suffix}
 	for i, b := range reply.blocks {
 		start.Blocks[i] = translateBlockView{ID: b.id, Kind: b.kind, Prefix: b.prefix, Source: b.source, Cont: b.cont}
 	}
@@ -253,13 +253,13 @@ func (c *Component) startTranslation(w http.ResponseWriter, r *http.Request, in 
 	j.blocks, j.cached = len(reply.blocks), len(reply.blocks)-len(todo)
 	c.replyTranslations.put(j)
 	if len(todo) == 0 {
-		c.finishTranslation(j, Event{Type: "done"})
+		c.finishTranslation(j, ReplyEvent{Type: "done"})
 		c.endTranslation(j)
 	} else {
 		go c.runTranslation(ctx, j, todo, fingerprint, in.Target, lang, answerlang.Of(c.host.Hello(r.Context()).Locale))
 	}
 	events, next, _, _ := j.after(0)
-	apierr.WriteJSON(w, Poll{ID: j.id, Events: events, Next: next})
+	apierr.WriteJSON(w, ReplyPoll{ID: j.id, Events: events, Next: next})
 }
 
 func replyTranslationID() string {
@@ -268,7 +268,7 @@ func replyTranslationID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// pollTranslation answers a poll with what came after its cursor, waiting up to PollHold for something;
+// pollTranslation answers a poll with what came after its cursor, waiting up to translatePollHold for something;
 // a cancel stops the translation.
 func (c *Component) pollTranslation(w http.ResponseWriter, r *http.Request, in translateRequest) {
 	j := c.replyTranslations.get(in.ID)
@@ -279,14 +279,14 @@ func (c *Component) pollTranslation(w http.ResponseWriter, r *http.Request, in t
 	if in.Cancel {
 		j.cancel()
 		c.replyTranslations.drop(j)
-		apierr.WriteJSON(w, Poll{ID: j.id, Events: []Event{}, Next: in.After})
+		apierr.WriteJSON(w, ReplyPoll{ID: j.id, Events: []ReplyEvent{}, Next: in.After})
 		return
 	}
 	j.seen(true)
 	defer j.seen(false)
 	events, next, ended, wake := j.after(in.After)
 	if len(events) == 0 && !ended {
-		hold := time.NewTimer(PollHold)
+		hold := time.NewTimer(translatePollHold)
 		select {
 		case <-wake:
 		case <-hold.C:
@@ -295,19 +295,19 @@ func (c *Component) pollTranslation(w http.ResponseWriter, r *http.Request, in t
 		hold.Stop()
 		events, next, _, _ = j.after(in.After)
 	}
-	apierr.WriteJSON(w, Poll{ID: j.id, Events: events, Next: next})
+	apierr.WriteJSON(w, ReplyPoll{ID: j.id, Events: events, Next: next})
 }
 
 // finishTranslation ends j with its last event (done or error), first logging how long the reader waited for the
 // first translated text and for the whole (#21767), never any of the reply's text. The line comes before the event, so
 // a client that has seen the end finds it in the log.
-func (c *Component) finishTranslation(j *replyTranslation, last Event) {
+func (c *Component) finishTranslation(j *replyTranslation, last ReplyEvent) {
 	c.host.Logf("translate: message: %s", j.timing(last, time.Now()))
 	j.add(last)
 }
 
 // timing is how j ended (done, or the error's code) after how long, when its first text came, and its blocks.
-func (j *replyTranslation) timing(last Event, now time.Time) string {
+func (j *replyTranslation) timing(last ReplyEvent, now time.Time) string {
 	j.mu.Lock()
 	first := j.first
 	j.mu.Unlock()
@@ -351,11 +351,11 @@ func (c *Component) cachedSegments(j *replyTranslation, blocks []segBlock, finge
 }
 
 // segEnd is a block's end with its finished translation.
-func segEnd(b segBlock, finished string) Event {
+func segEnd(b segBlock, finished string) ReplyEvent {
 	if segSame(b, finished) {
-		return Event{Type: "end", ID: b.id, Kept: true}
+		return ReplyEvent{Type: "end", ID: b.id, Kept: true}
 	}
-	return Event{Type: "end", ID: b.id, Text: segRestore(finished, b.spans)}
+	return ReplyEvent{Type: "end", ID: b.id, Text: segRestore(finished, b.spans)}
 }
 
 // runTranslation translates the blocks not cached, a batch at a time, then once more the ones the model left out.
@@ -384,10 +384,10 @@ func (c *Component) runTranslation(ctx context.Context, j *replyTranslation, tod
 			return
 		}
 		for _, b := range left {
-			j.add(Event{Type: "end", ID: b.id, Kept: true})
+			j.add(ReplyEvent{Type: "end", ID: b.id, Kept: true})
 		}
 	}
-	c.finishTranslation(j, Event{Type: "done"})
+	c.finishTranslation(j, ReplyEvent{Type: "done"})
 }
 
 // segBatches splits blocks into model calls of at most translateBatchRunes characters (a longer block alone).
@@ -443,7 +443,7 @@ func (c *Component) translateBatch(ctx context.Context, j *replyTranslation, blo
 				restorers[id] = r
 			}
 			if shown := r.add(piece); shown != "" {
-				j.add(Event{Type: "delta", ID: id, Text: shown})
+				j.add(ReplyEvent{Type: "delta", ID: id, Text: shown})
 			}
 		}, func(id, whole string) {
 			b, ok := byID[id]
@@ -477,7 +477,7 @@ func (c *Component) translateBatch(ctx context.Context, j *replyTranslation, blo
 	if pause := busyPause(err); pause != nil && !told {
 		wait := time.Until(pause.Until)
 		if wait <= translateBusyWait {
-			j.add(Event{Type: "wait", Code: CodeModelBusy, RetryAfter: max(1, int(math.Ceil(wait.Seconds()))),
+			j.add(ReplyEvent{Type: "wait", Code: CodeModelBusy, RetryAfter: max(1, int(math.Ceil(wait.Seconds()))),
 				Error: i18n.Localize(i18n.ErrEnglish("inbox-errors.translation_busy"), i18n.From(ctx))})
 			c.host.Logf("translate: message: %s: %v; sent again when the pause ends", CodeModelBusy, err)
 			pauseEnds := time.NewTimer(max(wait, 0))
@@ -507,13 +507,13 @@ func (c *Component) translateBatch(ctx context.Context, j *replyTranslation, blo
 func (c *Component) failTranslation(ctx context.Context, j *replyTranslation, err error) {
 	if ctx.Err() != nil {
 		c.host.Logf("translate: message: stopped: %v", context.Cause(ctx))
-		c.finishTranslation(j, Event{Type: "error", Code: "cancelled"})
+		c.finishTranslation(j, ReplyEvent{Type: "error", Code: "cancelled"})
 		return
 	}
 	f := translateFailureOf(err)
 	code := cmp.Or(f.code, "internal")
 	c.host.Logf("translate: message: %s: %v", code, err)
-	ev := Event{Type: "error", Code: code, RetryAfter: f.retryAfter}
+	ev := ReplyEvent{Type: "error", Code: code, RetryAfter: f.retryAfter}
 	ev.Error, _ = apierr.LocalizedBody(f.status, f.code, f.words, i18n.From(ctx))["error"].(string)
 	c.finishTranslation(j, ev)
 }

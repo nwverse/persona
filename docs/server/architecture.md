@@ -1510,8 +1510,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   it on first use. The inbox's side of translation stays in that file, because it reads and writes the inbox's book
   under its lock: the background pass that translates new mail into its item, the translation an item keeps of a
   mail, which the component asks for through its `Host`, and a mail folder's generation. The root's integration
-  tests of translation stay in the root while they build a `Service`; the one that empties the cache does it through
-  `hooks.go`, and the busy-wait test, which needs no root production code, is the component's own.
+  tests of translation stay in the root while they build a `Service`; the one that empties the cache and the stream
+  tests that shorten a reply's two waits do it through `hooks.go`, and the busy-wait test, which needs no root
+  production code, is the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

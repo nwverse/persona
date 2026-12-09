@@ -12,8 +12,9 @@
 # the Service onto the inbox's book (inbox_book.go, where the cache was: service.go names nothing of the inbox,
 # archguard's inbox_kernel_test.go), the Host embeds platform.Routes,
 # inboxtranslate/host.go (the package doc, the layer and the Host), inboxtranslate/shared.go (the copy below),
-# inboxtranslate/hooks.go (the root test that empties the cache), the cache's type staying unexported, and the moved
-# test on the platform's fake.
+# inboxtranslate/hooks.go (the root test that empties the cache, and the two waits the root's stream tests shorten,
+# translatePollHold and translateIdle, which stay unexported behind ReplyTranslationWaits), the cache's type staying
+# unexported, and the moved test on the platform's fake.
 #
 # What stays in the root, and why: the inbox's side, which reads and writes the inbox's book under its lock — the
 # background pass that translates new mail into its item (translateInbox), the translation an item keeps of a mail
@@ -35,8 +36,11 @@ ident answerLanguage answerlang.Of github.com/nwverse/persona/server/internal/as
 # The model's held connection (inbox_hub.go), copied into inboxtranslate/shared.go, which names the root file it copies.
 ident modelPaused modelPaused
 
-# The limits' exported names: how long a text may be, and how long a reply's translation waits for its client's
-# next poll (the root declares Idle).
+# The limits' exported names: how long a text may be.
 export translateText ShortTextMax
 export translateMessageText MessageTextMax
-export translateIdle ClientIdle
+
+# The reply translation's records, which the root's stream tests decode: named for the reply, so the root keeps the
+# plain words Event and Poll.
+export translateEvent ReplyEvent
+export translatePoll ReplyPoll

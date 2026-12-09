@@ -480,7 +480,7 @@ func (m *streamModel) input(i int) string {
 }
 
 // translatePost sends POST /api/v1/translate/message as a device in a language.
-func translatePost(t *testing.T, s *Service, lang, device string, body any) (int, inboxtranslate.Poll, map[string]any) {
+func translatePost(t *testing.T, s *Service, lang, device string, body any) (int, inboxtranslate.ReplyPoll, map[string]any) {
 	t.Helper()
 	raw, _ := json.Marshal(body)
 	header := map[string][]string{}
@@ -494,7 +494,7 @@ func translatePost(t *testing.T, s *Service, lang, device string, body any) (int
 	if err != nil {
 		t.Fatal(err)
 	}
-	var poll inboxtranslate.Poll
+	var poll inboxtranslate.ReplyPoll
 	var plain map[string]any
 	_ = json.Unmarshal(res.Body, &poll)
 	_ = json.Unmarshal(res.Body, &plain)
@@ -505,16 +505,16 @@ func translatePost(t *testing.T, s *Service, lang, device string, body any) (int
 type translation struct {
 	id     string
 	next   int
-	start  *inboxtranslate.Event
+	start  *inboxtranslate.ReplyEvent
 	text   map[string]string // what the deltas said, then the end's text
 	ended  map[string]bool
 	kept   map[string]bool
-	events []inboxtranslate.Event
+	events []inboxtranslate.ReplyEvent
 	last   string // done or error
-	err    inboxtranslate.Event
+	err    inboxtranslate.ReplyEvent
 }
 
-func (tr *translation) take(p inboxtranslate.Poll) {
+func (tr *translation) take(p inboxtranslate.ReplyPoll) {
 	tr.id, tr.next = p.ID, p.Next
 	for _, ev := range p.Events {
 		tr.events = append(tr.events, ev)
@@ -629,7 +629,7 @@ func TestStreamTranslationFirstPieceBeforeTheModelEnds(t *testing.T) {
 	if status != http.StatusOK || len(p.Events) != 1 || p.Events[0].Type != "start" || len(p.Events[0].Blocks) != 2 {
 		t.Fatalf("start: %d %+v", status, p)
 	}
-	var first []inboxtranslate.Event
+	var first []inboxtranslate.ReplyEvent
 	for deadline := time.Now().Add(5 * time.Second); len(first) == 0 && time.Now().Before(deadline); {
 		_, q, _ := translatePost(t, h.Service, "en", "", map[string]any{"id": p.ID, "after": p.Next})
 		first, p.Next = q.Events, q.Next
@@ -648,11 +648,14 @@ func TestStreamTranslationFirstPieceBeforeTheModelEnds(t *testing.T) {
 	}
 }
 
-// A poll with nothing new waits at most inboxtranslate.PollHold and answers with no events and the same cursor.
+// The reply translation's waits, which the stream tests shorten (inboxtranslate/hooks.go).
+var translatePollHold, translateIdle = inboxtranslate.ReplyTranslationWaits()
+
+// A poll with nothing new waits at most translatePollHold and answers with no events and the same cursor.
 func TestStreamTranslationPollHoldsBriefly(t *testing.T) {
-	old := inboxtranslate.PollHold
-	inboxtranslate.PollHold = 200 * time.Millisecond
-	t.Cleanup(func() { inboxtranslate.PollHold = old })
+	old := *translatePollHold
+	*translatePollHold = 200 * time.Millisecond
+	t.Cleanup(func() { *translatePollHold = old })
 	h := newInboxHub(t)
 	m := &streamModel{gate: make(chan struct{})}
 	m.serve(t, h)
@@ -713,13 +716,13 @@ func TestStreamTranslationResumesAfterAFailure(t *testing.T) {
 	}
 }
 
-// Cancelling stops the model's request at once; a client that stops polling is noticed after inboxtranslate.ClientIdle.
+// Cancelling stops the model's request at once; a client that stops polling is noticed after translateIdle.
 func TestStreamTranslationCancelStopsTheModel(t *testing.T) {
 	for _, how := range []string{"cancel", "idle"} {
 		t.Run(how, func(t *testing.T) {
-			old := inboxtranslate.ClientIdle
-			inboxtranslate.ClientIdle = 300 * time.Millisecond
-			t.Cleanup(func() { inboxtranslate.ClientIdle = old })
+			old := *translateIdle
+			*translateIdle = 300 * time.Millisecond
+			t.Cleanup(func() { *translateIdle = old })
 			h := newInboxHub(t)
 			m := &streamModel{gate: make(chan struct{})}
 			m.serve(t, h)
@@ -774,7 +777,7 @@ func TestStreamTranslationBusyModel(t *testing.T) {
 	m.busy.Store(1)
 	m.serve(t, h)
 	tr := translateAll(t, h.Service, "Hello there, my friend.", "zh-Hans")
-	var wait *inboxtranslate.Event
+	var wait *inboxtranslate.ReplyEvent
 	for _, ev := range tr.events {
 		if ev.Type == "wait" {
 			e := ev
