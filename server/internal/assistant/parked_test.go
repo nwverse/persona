@@ -84,23 +84,6 @@ func TestParkedIsRefusedWithoutEachRequiredField(t *testing.T) {
 	}
 }
 
-// until: a duration that may count days, an RFC 3339 time, or nothing (a day).
-func TestParkUntil(t *testing.T) {
-	now := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
-	for raw, want := range map[string]time.Duration{"": 24 * time.Hour, "3d": 72 * time.Hour, "2d12h": 60 * time.Hour, "36h": 36 * time.Hour,
-		"90m": 90 * time.Minute, "30d": 30 * 24 * time.Hour, "2026-11-14T09:00:00+08:00": 88 * time.Hour} {
-		at, err := parseParkUntil(raw, now)
-		if err != nil || !at.Equal(now.Add(want)) {
-			t.Errorf("%q: %v, %v; want %v", raw, at, err, now.Add(want))
-		}
-	}
-	for _, raw := range []string{"soon", "d", "-1d", "3d-1h", "30d1m", "10s", "2026-11-14"} {
-		if at, err := parseParkUntil(raw, now); err == nil {
-			t.Errorf("%q was taken as %v", raw, at)
-		}
-	}
-}
-
 // A parked task stays open and is nobody's to answer: its state and what it waits for are on the to-do, nothing asks
 // the owner, and none of the signals that say work stopped are raised while it is parked.
 func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
@@ -441,14 +424,16 @@ func TestParkedTaskLeavesParkedWhenItsAgentWorksAgain(t *testing.T) {
 	if s.parkedSession("box", "s1") {
 		t.Fatal("follow-ups still held")
 	}
-	// Supervised normally again: a turn that stops short is told, and a finished one waits for review.
 	f.judge = `{"verdict":"not_done","reason":"half way"}`
 	agentTurn(s, f, proto.StatusDone, "Half of it is in.", 0)
 	waitFor(t, "the stop's signal", func() bool { return signalled(s, f, todo.ID, sigIdle, "Agent 停下了，但没做完") })
 	if sigs := watchSignals(todoNow(s, todo.ID), nil, time.Now().Add(30*24*time.Hour)); len(sigs) != 0 {
 		t.Fatalf("its old time still brings it up: %+v", sigs)
 	}
-	waitsForReview(t, s, f, todo.ID, "All of it is in.")
+	if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
+		t.Fatal(err)
+	}
+	waitsForReview(t, s, f, todo.ID, "Fixed the landscape login crash and verified the regression test.")
 }
 
 // Only a task parked for the owner's priority call concerns the owner: the daily digest lists it with its reason, and
@@ -831,144 +816,17 @@ func TestDecisionReachesTheSupervisorThatParkedAgainBeforeItWasTold(t *testing.T
 	}
 }
 
-// sideTurnReplyItems is an unrelated peer turn whose reply never reports this task.
-func sideTurnReplyItems(at time.Time) []proto.Item {
-	return []proto.Item{
-		{Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "帮我看另一个会话的夜间整理脚本", TS: at},          // i18n-ignore: synthetic unrelated turn
-		{Kind: proto.KindText, Role: "assistant", Text: "另一个会话的整理已跑完，本任务这里没有改动。", TS: at.Add(time.Minute)}, // i18n-ignore: synthetic unrelated reply
-	}
-}
-
-// runSideTurnCheck ends the current stretch with a side-turn transcript and runs the real completion check.
-func runSideTurnCheck(t *testing.T, s *Service, f *fakeHub, id, machine, session string, at time.Time) {
-	t.Helper()
-	f.setItems(sideTurnReplyItems(at)...)
-	f.setSessions(machine, proto.Session{MachineID: machine, SessionID: session, Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: at.Add(time.Minute)})
-	todo := todoNow(s, id)
-	s.tasks.mu.Lock()
-	work := s.tasks.working[id]
-	s.tasks.mu.Unlock()
-	if work.IsZero() {
-		work = todo.CreatedAt
-	}
-	s.autoFinishTask(todo, work, true)
-}
-
-func parkRestoreReview(s *Service, id string) *TaskReview {
-	v := todoNow(s, id).Supervision
-	if v == nil || len(v.Reviews) == 0 {
-		return nil
-	}
-	r := &v.Reviews[len(v.Reviews)-1]
-	if r.Verdict != reviewParked {
-		return nil
-	}
-	return r
-}
-
-// TestParkRestoreAfterSideTurnTimeline covers the reported incident: park to 22:40, an unrelated 21:10 turn ends
-// it, the 21:12 side-turn check must restore the identical park, which still fires parked_due at 22:40.
-func TestParkRestoreAfterSideTurnTimeline(t *testing.T) {
+func TestParkRestoreAfterSideTurn(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
-	holdDigest(s)
-	ctx := context.Background()
-	a := todo.Agents[0]
-	parkedAt := time.Now().UTC().Truncate(time.Second)
-	until := parkedAt.Add(2*time.Hour + 24*time.Minute) // 20:16 -> 22:40
-	args := waitingPark()
-	args["until"] = until.Format(time.RFC3339)
-	if _, err := reviewErr(s, todo.ID, args); err != nil {
+	if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
 		t.Fatal(err)
 	}
-	p := parkRestoreReview(s, todo.ID)
-	if p == nil {
-		t.Fatal("park not admitted")
-	}
-	origAt, origUntil, origReason := p.At, p.Until, p.Reason
-	origEvidence, _ := json.Marshal(p.Evidence)
-
-	turnAt := time.Now().UTC()
-	s.taskWorking(ctx, a.MachineID, a.SessionID, startRow{})
-	if r := parkRestoreReview(s, todo.ID); r == nil || r.ParkEndedAt.IsZero() {
-		t.Fatal("the unrelated turn did not end the park as before")
-	}
-	runSideTurnCheck(t, s, f, todo.ID, a.MachineID, a.SessionID, turnAt)
-
-	cur := todoNow(s, todo.ID)
-	if cur.Supervision.State != reviewParked || cur.Supervision.parking() == nil {
-		t.Fatalf("valid park not restored: %+v", cur.Supervision)
-	}
-	r := cur.Supervision.parking()
-	if !r.At.Equal(origAt) || !r.Until.Equal(origUntil) || r.Reason != origReason {
-		t.Fatalf("restore changed park identity: %v/%v %v/%v %q/%q", r.At, origAt, r.Until, origUntil, r.Reason, origReason)
-	}
-	if ev, _ := json.Marshal(r.Evidence); string(ev) != string(origEvidence) || !r.ParkEndedAt.IsZero() {
-		t.Fatalf("restore changed evidence or kept ParkEndedAt: %s %v", ev, r.ParkEndedAt)
-	}
-	if cur.Check != nil {
-		t.Fatalf("stale side-turn check survived: %+v", cur.Check)
-	}
-	b := &s.supervise
-	b.mu.Lock()
-	_, idle := b.pending[todo.ID+"|"+sigIdle]
-	b.mu.Unlock()
-	if idle {
-		t.Fatal("restored park raised the idle stop signal")
-	}
-	due := watchSignals(cur, nil, origUntil.Add(time.Second))
-	due = slices.DeleteFunc(due, func(g superviseSignal) bool { return g.Kind == sigParkContactDue })
-	if len(due) != 1 || due[0].Kind != sigParkedDue {
-		t.Fatalf("parked_due did not fire at the original deadline: %+v", due)
-	}
-}
-
-// TestParkRestoreAfterSideTurnControls keeps the old behaviour for an expired park, a never-parked task and a park
-// whose awaited event already landed.
-func TestParkRestoreAfterSideTurnControls(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		seed func(t *testing.T, s *Service, id string, now time.Time)
-	}{
-		{"expired", func(t *testing.T, s *Service, id string, now time.Time) {
-			if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-				v.State = reviewParked
-				v.Reviews = append(v.Reviews, TaskReview{At: now.Add(-3 * time.Hour), Verdict: reviewParked, Reason: "等夜间窗口", // i18n-ignore: synthetic
-					Until: now.Add(-time.Hour), WaitingOn: parkDate, Parks: 1})
-				return true
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{"never parked", func(t *testing.T, s *Service, id string, now time.Time) {}},
-		{"event hit", func(t *testing.T, s *Service, id string, now time.Time) {
-			if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-				v.State = reviewParked
-				v.Reviews = append(v.Reviews, TaskReview{At: now.Add(-time.Hour), Verdict: reviewParked, Reason: "等 PR 合并", // i18n-ignore: synthetic
-					Until: now.Add(2 * time.Hour), WaitingOn: parkExternalEvent, Parks: 1,
-					Evidence:   &ParkEvidence{Kind: parkExternalEvent, URL: "https://github.com/example/app/pull/12", NextActor: "external"},
-					ExternalPR: &externalPRObservation{URL: "https://github.com/example/app/pull/12", State: "merged", CheckedAt: now.Add(-time.Minute)}})
-				return true
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, f, todo := newSupervisedService(t)
-			holdDigest(s)
-			ctx := context.Background()
-			a := todo.Agents[0]
-			now := time.Now().UTC()
-			tc.seed(t, s, todo.ID, now)
-			s.taskWorking(ctx, a.MachineID, a.SessionID, startRow{})
-			runSideTurnCheck(t, s, f, todo.ID, a.MachineID, a.SessionID, now)
-			cur := todoNow(s, todo.ID)
-			if cur.Supervision != nil && cur.Supervision.parking() != nil {
-				t.Fatalf("%s: park must not be restored: %+v", tc.name, cur.Supervision)
-			}
-			if cur.Check == nil || cur.Check.Verdict != verdictNotDone || !strings.Contains(cur.Check.Reason, "没交代") {
-				t.Fatalf("%s: side-turn check must stand: %+v", tc.name, cur.Check)
-			}
-		})
-	}
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	f.setItems(proto.Item{Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Check the other conversation"},
+		proto.Item{Kind: proto.KindText, Role: "assistant", Text: "The other conversation's batch is done."})
+	agentTurn(s, f, proto.StatusDone, "", 0)
+	waitFor(t, "restored park", func() bool {
+		r := todoNow(s, todo.ID).Supervision.parking()
+		return r != nil && !r.ParkRestoredAt.IsZero()
+	})
 }

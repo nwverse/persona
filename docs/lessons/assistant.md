@@ -1682,11 +1682,10 @@ to the owner's Needs you even though the park's deadline and events were still p
 completion-check exit (`restoreParkAfterSideTurn` in `parked.go`, called from `applyTaskDone`), keyed only on
 that mechanical reason key (never on a model verdict or on judging relevance): when the ledger's last review is
 the park this stretch ended (`ParkEndedAt` at/after the judged `work`), its deadline is future and no observer
-trace landed, clear `ParkEndedAt`, set `State=parked`, and drop the side-turn `Check`. The same review keeps
-its `At/Until/Reason/Evidence`, so `parked_due` keeps the original key and fires at the original deadline. Do
-not re-append a review: that changes the park identity and the due key. Expired parks, parks an event already
-woke (Reply/ExternalPR/ExternalIssue/DeployObservation/WatchObservation/AgentWait/Handoff/WakeOn traces), tasks
-that were never parked, and model-judged not_done keep the old escalation. Verify with the full
+trace landed, clear `ParkEndedAt`, stamp `ParkRestoredAt`, set `State=parked`, and drop the side-turn `Check`.
+Restoring the same review preserves its `At/Until/Reason/Evidence` and its original `parked_due` key and
+deadline. Agent-owned waits, handoffs, expired parks, parks an event already woke, tasks that were never parked,
+and model-judged `not_done` follow their existing paths. Verify with the full
 20:16 park -> 21:10 unrelated turn -> 21:12 check -> 22:40 parked_due timeline, plus expired and never-parked
 controls; a mutation run with the `applyTaskDone` hook removed must fail the timeline test.
 

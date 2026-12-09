@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -45,11 +46,10 @@ const (
 
 var parkWaitingOn = []string{parkSomeoneElse, parkExternalEvent, parkDate}
 
-var (
-	// parkDefault: how long a task is parked when the review gives no time; parkMin and parkMax bound the time it gives.
-	parkDefault = 24 * time.Hour
-	parkMin     = time.Minute
-	parkMax     = 30 * 24 * time.Hour
+const (
+	parkDefault = taskapp.ParkDefault
+	parkMin     = taskapp.ParkMin
+	parkMax     = taskapp.ParkMax
 )
 
 // parkedDueResendAfter is how long a told parked_due waits for the supervisor's task_review before it is told again, and
@@ -145,47 +145,8 @@ func (v *Supervision) parked() *Parked {
 	return p
 }
 
-// parseParkUntil reads a park's time: a duration ("3d", "36h", "2d12h", "90m") or an RFC 3339 time; "" is parkDefault
-// from now. It must be parkMin to parkMax ahead.
 func parseParkUntil(raw string, now time.Time) (time.Time, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return now.Add(parkDefault).UTC(), nil
-	}
-	var at time.Time
-	if d, ok := parkDuration(raw); ok {
-		at = now.Add(d)
-	} else if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		at = t
-	} else {
-		return time.Time{}, fmt.Errorf("until %q: give a duration such as 3d, 36h or 90m, or an RFC 3339 time", raw)
-	}
-	if d := at.Sub(now); d < parkMin || d > parkMax {
-		return time.Time{}, fmt.Errorf("until %q: must be between 1 minute and 30 days from now", raw)
-	}
-	return at.UTC(), nil
-}
-
-// parkDuration reads a duration that may count days ("3d", "2d12h"), which time.ParseDuration does not.
-func parkDuration(raw string) (time.Duration, bool) {
-	days, rest, hasDays := strings.Cut(raw, "d")
-	if !hasDays {
-		d, err := time.ParseDuration(raw)
-		return d, err == nil
-	}
-	n, err := strconv.Atoi(days)
-	if err != nil || n < 0 || n > 365 {
-		return 0, false
-	}
-	d := time.Duration(n) * 24 * time.Hour
-	if rest != "" {
-		more, err := time.ParseDuration(rest)
-		if err != nil || more < 0 {
-			return 0, false
-		}
-		d += more
-	}
-	return d, true
+	return taskapp.ParseParkUntil(raw, now)
 }
 
 // parkElse is what a refused park is told to do instead.
@@ -291,16 +252,14 @@ func parkedDueSignal(t Todo, now time.Time) (superviseSignal, bool) {
 		return superviseSignal{}, false
 	}
 	r := v.parking()
-	if r == nil || r.Handoff != nil || now.Before(r.Until) {
+	if r == nil || r.Handoff != nil {
 		return superviseSignal{}, false
 	}
-	// Told already: a reminder the supervisor did not act on (no task_review since, the park is still this one) comes
-	// again after parkedDueResendAfter, at most maxParkedDueResends times. A supervision turn that ended on a model API
-	// error (a 429) writes no review, so such a turn does not count as handled.
-	if !r.DueAt.IsZero() && (r.DueResends >= maxParkedDueResends || now.Before(laterTime(r.DueAt, r.Until).Add(parkedDueResendAfter))) {
+	key, due := taskapp.ParkReminderDue(r.At, r.Until, r.DueAt, r.DueResends, maxParkedDueResends, parkedDueResendAfter, now)
+	if !due {
 		return superviseSignal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigParkedDue, Key: parkDueKey(r), Detail: r.Reason + parkProgressWarning(r),
+	return superviseSignal{Todo: t.ID, Kind: sigParkedDue, Key: key, Detail: r.Reason + parkProgressWarning(r),
 		Minutes: int(now.Sub(r.At).Minutes())}, true
 }
 
@@ -318,10 +277,7 @@ func parkKey(r *TaskReview) string { return "parked@" + r.At.UTC().Format(time.R
 // parkDueKey names one parked_due reminder of park r: the first carries parkKey, each resend after it adds its number,
 // so a resend is news to the supervision dedup and a reminder already told is not raised under its old key again.
 func parkDueKey(r *TaskReview) string {
-	if r.DueAt.IsZero() {
-		return parkKey(r)
-	}
-	return parkKey(r) + "#resend=" + strconv.Itoa(r.DueResends+1)
+	return taskapp.ParkReminderKey(r.At, r.DueAt, r.DueResends)
 }
 
 // parkedDueReminder accepts the next reminder or the latest one admitted to the
@@ -569,69 +525,30 @@ func parkedHealth(p *Parked, loc *time.Location) string {
 	return fmt.Sprintf("已搁置到 %s（%s）：%s", p.Until.In(loc).Format("01-02 15:04"), on, p.Reason) // i18n-ignore: the snapshot is the assistant's prompt
 }
 
-// restoreParkAfterSideTurn is the one completion-check exit that puts a still-valid park back after an unrelated
-// Agent turn. The verdict is the mechanical checkReasonSideTurn ("the last reply did not report this task"), never a
-// model judgment of relevance. A turn that actually reports work never reaches this verdict. Called inside
-// applyTaskDone's completion lock, before turnJudged/superviseJudged, so the restored park's parked branch stays
-// silent instead of escalating to Needs you. Idempotent: after restore ParkEndedAt is zero.
 func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
 	now := time.Now().UTC()
 	absorb := false
-	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	_, changed, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
 		if len(v.Reviews) == 0 {
 			return false
 		}
-		// The park this stretch ended is the last review: supervisedWorking clears State without appending. A newer
-		// review (needs_user, a fresh park) owns the task now and must not be overwritten.
 		r := &v.Reviews[len(v.Reviews)-1]
-		if r.Verdict != reviewParked || !parkWaitStillPending(r, now) {
-			return false
-		}
-		if v.State == reviewParked && v.parking() != nil {
-			absorb = true // already active (restored, or a watch no turn can end): absorb the check only
-			return false
-		}
-		// Only an end this stretch's start wrote is undone; an earlier event/decision end predates work and stands.
-		if r.ParkEndedAt.IsZero() || r.ParkEndedAt.Before(work) {
-			return false
-		}
-		r.ParkEndedAt = time.Time{} // same park again: At/Until/Reason/Evidence untouched, due key unchanged
-		v.State = reviewParked
-		absorb = true
-		return true
+		blocked := r.Verdict != reviewParked || r.AgentWait != nil || r.Handoff != nil || r.Decided != "" || r.Reply != nil ||
+			r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" ||
+			r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit ||
+			r.Evidence != nil && r.Evidence.WakeOn != nil && r.Evidence.WakeOn.Woke != nil
+		var restored bool
+		restored, absorb = taskapp.RestoreParkAfterSideTurn(&v.State, r.Until, work, now, &r.ParkEndedAt, &r.ParkRestoredAt, blocked)
+		return restored
 	})
 	if err != nil {
 		s.logf("task %s: restore park after unrelated side turn: %v", id, err)
 		return
 	}
 	if changed {
-		if t, ok := s.todoNow(id); ok {
-			if p := todoParking(t); p != nil {
-				s.logf("task %s: unrelated turn did not end the park; restored the same wait until %s (%s)",
-					id, p.Until.UTC().Format(time.RFC3339), clipOneLine(p.Reason, 120))
-			}
-		}
+		s.logf("task %s: unrelated turn ended; restored the original park", id)
 	}
 	if absorb && s.storeTaskCheck(ctx, id, nil) {
-		s.todosChanged(ctx) // drop the side-turn check written just before, so the stale reason cannot survive on the park
+		s.todosChanged(ctx)
 	}
-}
-
-// parkWaitStillPending reports whether park r's wait is still valid at now: deadline future and no durable observer
-// trace shows the awaited event landed. Traces are the ones the park observers already write; an unrecognized shape
-// fails closed to "pending" so a valid wait is restored.
-func parkWaitStillPending(r *TaskReview, now time.Time) bool {
-	if r == nil || !r.Until.IsZero() && !now.Before(r.Until) || r.Decided != "" || r.Reply != nil {
-		return false
-	}
-	if r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" {
-		return false
-	}
-	if r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit {
-		return false
-	}
-	if r.AgentWait != nil && r.AgentWait.Outcome != "" || r.Handoff != nil && r.Handoff.Result != "" {
-		return false
-	}
-	return r.Evidence == nil || r.Evidence.WakeOn == nil || r.Evidence.WakeOn.Woke == nil
 }
