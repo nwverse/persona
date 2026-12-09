@@ -86,7 +86,7 @@ type Component struct {
 func New(h Host) *Component { return &Component{host: h} }
 
 // Go runs f as one of the naming's background jobs, unless the assistant has stopped: a start's tab naming
-// (the root's agent_tab_start.go) is counted with the passes a stop drains and a test waits for.
+// (the root's agent_tab_start.go) is counted with the passes, which a test waits for before its store closes.
 func (c *Component) Go(f func()) {
 	b := &c.agentNames
 	b.mu.Lock()

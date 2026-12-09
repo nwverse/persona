@@ -293,7 +293,7 @@ func (s *Component) SessionsChanged(d assistantwire.DeviceSessions) {
 		return
 	}
 	if time.Now().Before(b.scanAfter) {
-		s.armagentNamesLocked()
+		s.armAgentNamesLocked()
 		b.mu.Unlock()
 		return
 	}
@@ -325,7 +325,7 @@ func (s *Component) SessionsChanged(d assistantwire.DeviceSessions) {
 				}
 			}
 			b.running = false
-			s.armagentNamesLocked()
+			s.armAgentNamesLocked()
 			b.mu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(s.host.RunCtx(), 2*time.Minute)
@@ -359,7 +359,7 @@ func (s *Component) SessionsChanged(d assistantwire.DeviceSessions) {
 }
 
 // b.mu is held. A generation retires an already-firing timer when a newer list starts the pass.
-func (c *Component) armagentNamesLocked() {
+func (c *Component) armAgentNamesLocked() {
 	b := &c.agentNames
 	if b.timer != nil || len(b.pending) == 0 || c.host.RunCtx().Err() != nil {
 		return

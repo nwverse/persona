@@ -82,8 +82,8 @@ func (c *Component) Routes() {
 // requestAgentName names machine's session sid with the model now, as the user asked. Requests for one session that
 // arrive while its call is out share that call and its answer: one model call, one ledger write, one list update.
 func (c *Component) requestAgentName(ctx context.Context, machine, sid string) (agentNameResult, error) {
-	if id, _, ok := c.host.FleetMachine(machine); ok {
-		machine = id // an id another one absorbed names that one
+	if canonical, _, ok := c.host.FleetMachine(machine); ok {
+		machine = canonical // an id another one absorbed names that one
 	} else if c.host.FleetOn() {
 		return agentNameResult{}, errAgentNameNoMachine
 	}

@@ -1556,7 +1556,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (the ledger, the names shown, the queued pass and the naming jobs under way) is the component's; the root reaches it
   through `s.agentNaming()` (`agentnaming_wire.go`, with its `Host`), which makes it on first use in the `Service`'s
   own `agentNames` field, so the move adds no field. A start's tab naming (`agent_tab_start.go`) stays in the root and
-  runs as one of the component's jobs (`Go`), so a stop drains it with the passes. The naming settings' bounds stay
+  runs as one of the component's jobs (`Go`): none starts once the assistant has stopped, and a test waits for it with
+  the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
   with the settings (`agent_naming_settings.go`), which hand the component its `Prefs`. The root keeps one forwarder,
   `nameAgentRow`, which the fleet's lists call and `dispatch_test.go` names (#19908's lane owns that file). The root's
   integration tests of the naming stay in the root while they build a `Service`, seeding and reading the ledger

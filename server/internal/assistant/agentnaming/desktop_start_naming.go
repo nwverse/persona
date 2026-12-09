@@ -15,9 +15,9 @@ import (
 // A new session in Claude's desktop app is seeded under a placeholder title, its folder's name
 // (node/claudedesktop_new.go, #13728): the app shows the title the transcript starts with, and the first message made
 // an unreadable one that said nothing of the task. Once the start has ended, the hub reports the session for an app's
-// start (StartEnded.Started), and the manager's own call says it for a start the manager sent (desktopStartCalled:
+// start (StartEnded.Started), and the manager's own call says it for a start the manager sent (DesktopStartCalled:
 // agent_start, dispatch and the others). The manager names it from what the start asked, off the start's path, with
-// the prompt, model and check of every automatic Agent name (agentNameFromDialogue) and in its ledger. The name stands
+// the prompt, model and check of every automatic Agent name (NameFromDialogue) and in its ledger. The name stands
 // over the placeholder in the apps' lists as a requested one does (agent_naming_request.go): nothing is typed into the
 // session, and a rename in the app or in Claude still wins.
 //
@@ -46,8 +46,8 @@ func (c *Component) NameDesktopStart(machine string, started assistantwire.Start
 		defer b.runs.Done()
 		ctx, cancel := context.WithTimeout(c.host.RunCtx(), agentNamingTimeout+15*time.Second)
 		defer cancel()
-		if id, _, ok := c.host.FleetMachine(machine); ok {
-			machine = id // an id another one absorbed names that one
+		if canonical, _, ok := c.host.FleetMachine(machine); ok {
+			machine = canonical // an id another one absorbed names that one
 		} else if c.host.FleetOn() {
 			return
 		}

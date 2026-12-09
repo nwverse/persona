@@ -371,7 +371,7 @@ func TestAgentNameSkipsAgentIntroducedAndSubagent(t *testing.T) {
 	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix export") })
 	f.setSessions("server", sub, intro)
 	if s.agentNaming().TryName(context.Background(), "server", sub, now) || s.agentNaming().TryName(context.Background(), "server", intro, now) {
-		t.Fatal("tryAgentName must skip subagent and agent_introduced sessions")
+		t.Fatal("TryName must skip subagent and agent_introduced sessions")
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("expected 0 model calls, got %d", calls.Load())
@@ -416,7 +416,7 @@ func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing
 		}
 	}
 
-	// 3. Even if activity advances > agentNamingFailureLimit times before dialogue appears, Failures stays 0
+	// 3. Even if activity advances > agentnaming.FailureLimit times before dialogue appears, Failures stays 0
 	// (never permanently blacklisted).
 	for step := 2; step <= agentnaming.FailureLimit+2; step++ {
 		c.Rev = int64(step)
