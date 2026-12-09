@@ -19,9 +19,10 @@ import (
 )
 
 // The store's logical conversations; a component names them from internal/assistant/ports.
-type logicalConversationStore = ports.LogicalConversationStore
-
-type logicalSwitchStore = ports.LogicalSwitchStore
+type (
+	logicalConversationStore = ports.LogicalConversationStore
+	logicalSwitchStore       = ports.LogicalSwitchStore
+)
 
 type logicalModesStore interface {
 	SetConversationSegmentModes(context.Context, string, string, int64, string, *string, *string, *string) error
