@@ -466,6 +466,9 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			w.Header()[name] = v
 		}
 	}
+	if signedURLOf(r.Context()) {
+		w.Header().Set("Cache-Control", signedNoStoreHeader)
+	}
 	if res.Status >= http.StatusBadRequest && strings.HasPrefix(r.URL.Path, "/api/v1/machines/") && strings.HasSuffix(r.URL.Path, "/deploy") {
 		res.Body = localizedDeploymentError(h.requestLang(r), res.Body)
 	}

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
+import { setCompatibilityFeatures } from "./compatibility";
 
 const state = vi.hoisted(() => ({
   apiMock: vi.fn(),
@@ -52,10 +53,12 @@ beforeEach(() => {
   state.apiMock.mockReset();
   state.currentToken = "jd_synthetic_device_token";
   state.currentOwner = "owner-a";
+  setCompatibilityFeatures([]);
   resetSignedURLCache();
 });
 
 afterEach(() => {
+  setCompatibilityFeatures([]);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -136,13 +139,15 @@ describe("url-sign", () => {
     expect(wsAuthProtocols("")).toBeUndefined();
   });
 
-  it("signs ws:// and wss:// hub socket URLs with a fresh sig and supports openSignedSocket", async () => {
+  it("signs ws:// and wss:// hub socket URLs on the hub origin and supports openSignedSocket", async () => {
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const targetWS = `${wsProto}//${location.host}/api/v1/machines/m1/ports/5900/connect`;
     state.apiMock.mockResolvedValue({
       urls: ["/api/v1/machines/m1/ports/5900/connect?sig=v1.ws"],
       expires_at: new Date(Date.now() + 60_000).toISOString(),
     });
-    const signed = await signSocketURL("wss://hub.example.com/api/v1/machines/m1/ports/5900/connect");
-    expect(signed).toBe("wss://hub.example.com/api/v1/machines/m1/ports/5900/connect?sig=v1.ws");
+    const signed = await signSocketURL(targetWS);
+    expect(signed).toBe(`${targetWS}?sig=v1.ws`);
     expect(signed).not.toContain(state.currentToken);
 
     const opened: string[] = [];
@@ -167,11 +172,148 @@ describe("url-sign", () => {
     }
     vi.stubGlobal("WebSocket", FakeWS);
 
-    const sock = openSignedSocket("wss://hub.example.com/api/v1/machines/m1/ports/5900/connect");
+    const sock = openSignedSocket(targetWS);
     sock.binaryType = "arraybuffer";
     await new Promise((r) => setTimeout(r, 10));
-    expect(opened).toEqual(["wss://hub.example.com/api/v1/machines/m1/ports/5900/connect?sig=v1.ws"]);
+    expect(opened).toEqual([`${targetWS}?sig=v1.ws`]);
     sock.close();
+  });
+
+  it("refuses to sign WebSocket URLs whose host does not match the hub origin", async () => {
+    state.apiMock.mockResolvedValue({
+      urls: ["/api/v1/machines/m1/ports/5900/connect?sig=v1.ws"],
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    await expect(signSocketURL("wss://evil.example.com/api/v1/machines/m1/ports/5900/connect")).rejects.toThrow(/non-hub origin/i);
+    await expect(signSocketURL("ws://localhost:9999/api/v1/machines/m1/ports/5900/connect")).rejects.toThrow(/non-hub origin/i);
+    await expect(signSocketURL(`ws://user@${location.host}/api/v1/machines/m1/ports/5900/connect`)).rejects.toThrow(/non-hub origin/i);
+    expect(state.apiMock).not.toHaveBeenCalled();
+
+    // Also refuses cross-origin hosts in older-hub fallback mode so legacy ?token= never leaks to another host.
+    setCompatibilityFeatures(["sessions_list"]);
+    await expect(signSocketURL("wss://evil.example.com/api/v1/machines/m1/ports/5900/connect")).rejects.toThrow(/non-hub origin/i);
+
+    // Refuses plaintext ws:// downgrade when the page itself is served over https://.
+    const httpsLoc = new URL("https://hub.example.com/");
+    vi.stubGlobal("location", httpsLoc);
+    await expect(signSocketURL("ws://hub.example.com/api/v1/machines/m1/ports/5900/connect")).rejects.toThrow(/non-hub origin/i);
+    vi.unstubAllGlobals();
+
+    // openSignedSocket fails closed without constructing a WebSocket.
+    const opened: string[] = [];
+    class FakeWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url: string) {
+        opened.push(url);
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWS);
+    let errored = false;
+    let closed = false;
+    const sock = openSignedSocket("wss://evil.example.com/api/v1/machines/m1/ports/5900/connect");
+    sock.onerror = () => { errored = true; };
+    sock.onclose = () => { closed = true; };
+    await new Promise((r) => setTimeout(r, 10));
+    expect(opened).toEqual([]);
+    expect(errored).toBe(true);
+    expect(closed).toBe(true);
+    expect(state.apiMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to Authorization-header fetching for media and legacy socket token only when hub lacks url_sign", async () => {
+    const mediaPath = "/api/v1/machines/m1/file/thumb?path=%2Fa.png&size=256";
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const targetWS = `${wsProto}//${location.host}/api/v1/machines/m1/ports/5900/connect`;
+
+    const fetchSpy = vi.fn().mockImplementation(async () => new Response(new Blob(["png-bytes"], { type: "image/png" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      const next = `blob:http://localhost/fallback-${created.length + 1}`;
+      created.push(next);
+      return next;
+    });
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation((u) => {
+      revoked.push(u);
+    });
+
+    // 1. Hub advertised features without url_sign: skips /auth/url-sign entirely.
+    setCompatibilityFeatures(["sessions_list", "file_thumb"]);
+    const resolved = await signURL(mediaPath);
+    expect(state.apiMock).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const authHdr = (fetchSpy.mock.calls[0][1]?.headers as Headers).get("Authorization");
+    expect(authHdr).toBe(`Bearer ${state.currentToken}`);
+    expect(resolved).toBe("blob:http://localhost/fallback-1");
+    expect(resolved).not.toContain(state.currentToken);
+    expect(peekSignedURL(mediaPath)).toBe("blob:http://localhost/fallback-1");
+
+    // Relayed sockets fall back to ?token= on the hub origin against the older hub.
+    const fallbackWS = await signSocketURL(targetWS);
+    expect(state.apiMock).not.toHaveBeenCalled();
+    expect(fallbackWS).toBe(`${targetWS}?token=${encodeURIComponent(state.currentToken)}`);
+
+    // Streaming downloads also fall back to Authorization-header blob downloads without putting tokens in href.
+    const dlClicks: { href: string; download: string }[] = [];
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function clickSpy(this: HTMLAnchorElement) {
+      dlClicks.push({ href: this.getAttribute("href") ?? "", download: this.download });
+    };
+    try {
+      await downloadHubFile("/api/v1/machines/m1/file/download?path=%2Fnotes.txt", "notes.txt");
+    } finally {
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+    expect(state.apiMock).not.toHaveBeenCalled();
+    expect(dlClicks).toHaveLength(1);
+    expect(dlClicks[0].href).toMatch(/^blob:/);
+    expect(dlClicks[0].href).not.toContain(state.currentToken);
+    expect(dlClicks[0].download).toBe("notes.txt");
+
+    // Once the hub upgrades and advertises url_sign, blob cache is revoked and signing resumes.
+    setCompatibilityFeatures(["sessions_list", "url_sign"]);
+    expect(revoked).toContain("blob:http://localhost/fallback-1");
+    expect(peekSignedURL(mediaPath)).toBeUndefined();
+    state.apiMock.mockResolvedValue({
+      urls: [`${mediaPath}&sig=v1.upgraded`],
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(await signURL(mediaPath)).toBe(`${mediaPath}&sig=v1.upgraded`);
+    expect(state.apiMock).toHaveBeenCalledTimes(1);
+
+    // 2. Unknown features (before hello) with 404 from /auth/url-sign: falls back to Authorization fetch and remembers.
+    setCompatibilityFeatures([]);
+    resetSignedURLCache();
+    state.apiMock.mockReset();
+    fetchSpy.mockClear();
+    state.apiMock.mockRejectedValue(new ApiError(404, "not found", {}, true));
+
+    const from404 = await signURL(mediaPath);
+    expect(state.apiMock).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(from404).toBe("blob:http://localhost/fallback-3");
+
+    // Subsequent socket sign reuses the cached unsupported state without another 404 POST.
+    const wsFrom404 = await signSocketURL(targetWS);
+    expect(state.apiMock).toHaveBeenCalledTimes(1);
+    expect(wsFrom404).toBe(`${targetWS}?token=${encodeURIComponent(state.currentToken)}`);
+
+    // 3. Modern hub 403/500 errors must NOT fall back to blob fetch or ?token=.
+    resetSignedURLCache();
+    state.apiMock.mockReset();
+    fetchSpy.mockClear();
+    state.apiMock.mockRejectedValue(new ApiError(403, "forbidden", {}, true));
+    await expect(signURL(mediaPath)).rejects.toThrow(ApiError);
+    await expect(signSocketURL(targetWS)).rejects.toThrow(ApiError);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    createSpy.mockRestore();
+    revokeSpy.mockRestore();
   });
 
   it("builds tokenless /file routes and triggers signed streaming downloads", async () => {

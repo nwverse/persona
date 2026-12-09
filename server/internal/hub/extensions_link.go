@@ -730,6 +730,9 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 					res.Header.Set(computerAppsOwnerHeader, id)
 				}
 			}
+			if signedURLOf(r.Context()) {
+				res.Header.Set("Cache-Control", signedNoStoreHeader)
+			}
 			return nil
 		},
 		Transport:     pool,

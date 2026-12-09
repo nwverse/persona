@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/compat"
 )
 
 // Short-lived, single-resource-scoped signed URLs (`POST /api/v1/auth/url-sign`, query `?sig=v1.<claims>.<mac>`).
@@ -23,16 +25,17 @@ import (
 // query, bound to the caller's principal and method-restricted to GET/HEAD. Long-lived device tokens never need to
 // appear in any URL, DOM attribute, copied link, browser history, or access log.
 const (
-	urlSignParam      = "sig"
-	urlSignVersion    = "v1"
-	urlSignDomain     = "persona-url-sign-v1"
-	urlSignTTL        = 5 * time.Minute
-	urlSignMaxBatch   = 64
-	urlSignMaxURLLen  = 4096
-	urlSignMaxBody    = 64 << 10
-	urlSignCacheFor   = 15 * time.Second
-	wsAuthSubprotocol = "persona"
-	wsAuthTokenPrefix = "persona-auth."
+	urlSignParam        = "sig"
+	urlSignVersion      = "v1"
+	urlSignDomain       = "persona-url-sign-v1"
+	urlSignTTL          = 5 * time.Minute
+	urlSignMaxBatch     = 64
+	urlSignMaxURLLen    = 4096
+	urlSignMaxBody      = 64 << 10
+	urlSignCacheFor     = 15 * time.Second
+	signedNoStoreHeader = "private, no-store"
+	wsAuthSubprotocol   = "persona"
+	wsAuthTokenPrefix   = "persona-auth."
 )
 
 type signedURLKey struct{}
@@ -40,6 +43,58 @@ type signedURLKey struct{}
 func signedURLOf(ctx context.Context) bool {
 	v, _ := ctx.Value(signedURLKey{}).(bool)
 	return v
+}
+
+// signedNoStoreWriter enforces Cache-Control: private, no-store on responses authenticated by a short-lived signed URL
+// so browser caches cannot continue serving a signed URL after it or its view link expires.
+type signedNoStoreWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *signedNoStoreWriter) enforce() {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.Header().Set("Cache-Control", signedNoStoreHeader)
+	}
+}
+
+func (w *signedNoStoreWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.enforce()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *signedNoStoreWriter) Write(b []byte) (int, error) {
+	w.enforce()
+	return w.ResponseWriter.Write(b)
+}
+
+// Flush delegates through ResponseController so streaming handlers that type-assert http.Flusher continue working.
+func (w *signedNoStoreWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Unwrap lets ResponseController and middleware reach the underlying Hijacker, Flusher, and NoteError.
+func (w *signedNoStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// hasSignedDisallowedHeader reports whether a signed request carries a resource-selecting header (such as
+// X-Persona-Manager or its legacy alias) that is not covered by the path+query MAC. Signed requests must select a
+// manager solely via the MAC-bound query parameter (?manager=).
+func hasSignedDisallowedHeader(h http.Header) bool {
+	legacyManager := compat.HeaderName(ManagerHeader)
+	for k, vals := range h {
+		if len(vals) == 0 {
+			continue
+		}
+		if strings.EqualFold(k, ManagerHeader) || strings.EqualFold(k, legacyManager) {
+			return true
+		}
+	}
+	return false
 }
 
 type urlSignState struct {
@@ -314,6 +369,9 @@ func hasQueryParam(rawQuery, name string) bool {
 
 func (h *Hub) verifySignedURL(r *http.Request) (principal, bool, error) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return principal{}, false, nil
+	}
+	if hasSignedDisallowedHeader(r.Header) {
 		return principal{}, false, nil
 	}
 	if !validSignedTargetPath(r.URL.Path, r.URL.RawPath) {

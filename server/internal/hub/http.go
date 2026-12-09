@@ -398,8 +398,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		// Live responses default to no-store. Media can opt back into caching.
-		w.Header().Set("Cache-Control", "no-store")
+		// Live responses default to no-store. Media can opt back into caching unless authenticated by a short-lived signed URL.
+		if signedAuth {
+			w.Header().Set("Cache-Control", signedNoStoreHeader)
+			w = &signedNoStoreWriter{ResponseWriter: w}
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		h.observeClientRequest(next, w, r, p)
 	})
 }
@@ -965,6 +970,9 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		}
 		tag = fmt.Sprintf("%q", fmt.Sprintf("original-%s-%s", contentType, img.ContentVersion()))
 	}
+	if signedURLOf(r.Context()) {
+		cache = signedNoStoreHeader
+	}
 	w.Header().Set("Cache-Control", cache)
 	w.Header().Set("ETag", tag)
 	if tagMatches(r.Header.Values("If-None-Match"), tag) {
@@ -985,7 +993,11 @@ func (h *Hub) sessionVisualization(w http.ResponseWriter, r *http.Request, m *Ma
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment")
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	vizCache := "private, max-age=31536000, immutable"
+	if signedURLOf(r.Context()) {
+		vizCache = signedNoStoreHeader
+	}
+	w.Header().Set("Cache-Control", vizCache)
 	_, _ = w.Write([]byte(html))
 }
 

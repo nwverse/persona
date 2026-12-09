@@ -5,6 +5,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { api, ApiError, credentialOwner, enc, getToken, onCredentialChange, subscribeCredentialOwner } from "./api";
 import { BASE } from "./base";
+import { compatibilityFeatures, onCompatibilityFeaturesChange, URL_SIGN_FEATURE } from "./compatibility";
 import { wsAuthProtocols as encodeWSAuthProtocols } from "./ws-auth";
 
 const MAX_BATCH = 64;
@@ -13,9 +14,10 @@ const MIN_CACHE_MS = 10_000;
 const MAX_CACHE_ENTRIES = 1024;
 
 interface CacheEntry {
-  signed: string; // relative `/api/v1/...&sig=...` (without BASE)
+  resolved: string; // `${BASE}/api/v1/...&sig=...` or `blob:...` (older-hub Authorization fallback)
   refreshAt: number;
   expiresAt: number;
+  isBlob?: boolean;
 }
 
 interface PendingSign {
@@ -27,13 +29,24 @@ interface PendingSign {
 }
 
 let cacheOwner = "";
+let urlSignUnsupportedOwner = "";
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<string>>();
 let queued: PendingSign[] = [];
 let flushScheduled = false;
 
+function revokeBlobURL(url: string | undefined) {
+  if (url?.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function clearCacheForOwner(nextOwner: string) {
   cacheOwner = nextOwner;
+  urlSignUnsupportedOwner = "";
+  for (const entry of cache.values()) {
+    if (entry.isBlob) revokeBlobURL(entry.resolved);
+  }
   cache.clear();
   inFlight.clear();
 }
@@ -42,6 +55,60 @@ if (typeof onCredentialChange === "function") {
   onCredentialChange((nextOwner) => {
     clearCacheForOwner(nextOwner);
   });
+}
+
+if (typeof onCompatibilityFeaturesChange === "function") {
+  onCompatibilityFeaturesChange((features) => {
+    if (features.includes(URL_SIGN_FEATURE)) {
+      urlSignUnsupportedOwner = "";
+      for (const [k, entry] of cache) {
+        if (entry.isBlob) {
+          revokeBlobURL(entry.resolved);
+          cache.delete(k);
+        }
+      }
+    }
+  });
+}
+
+function hubURLSignState(owner: string): "supported" | "unsupported" | "unknown" {
+  const features = typeof compatibilityFeatures === "function" ? compatibilityFeatures() : [];
+  if (features.includes(URL_SIGN_FEATURE)) return "supported";
+  if (features.length > 0) return "unsupported";
+  if (owner && urlSignUnsupportedOwner === owner) return "unsupported";
+  return "unknown";
+}
+
+function isURLSignUnsupportedError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501);
+}
+
+function withSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** Fetches a hub media/file resource using `Authorization: Bearer` into a local blob URL for older hubs without `url_sign`. */
+async function fetchAsBlobURL(apiPath: string, token: string, signal?: AbortSignal): Promise<string> {
+  const res = await fetch(`${BASE}${apiPath}`, { headers: authHeaders(undefined, token), signal });
+  if (!res.ok) throw new ApiError(res.status, res.statusText || `HTTP ${res.status}`, {}, false);
+  const blob = await res.blob();
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  return URL.createObjectURL(blob);
 }
 
 /** Test helper to clear cached signed URLs between test cases. */
@@ -86,18 +153,28 @@ function stripSigParam(apiPath: string): string {
   return rest ? `${apiPath.slice(0, q)}?${rest}` : apiPath.slice(0, q);
 }
 
-function putCache(owner: string, apiPath: string, signed: string, expiresAtMs: number) {
+function putCache(owner: string, apiPath: string, resolved: string, expiresAtMs: number, isBlob = false) {
   if (cacheOwner !== owner) clearCacheForOwner(owner);
+  const existing = cache.get(apiPath);
+  if (existing?.isBlob && existing.resolved !== resolved) revokeBlobURL(existing.resolved);
   const now = Date.now();
   const ttl = Math.max(MIN_CACHE_MS, expiresAtMs - now);
   const refreshAt = now + Math.max(MIN_CACHE_MS, Math.floor(ttl / 2));
   if (cache.size >= MAX_CACHE_ENTRIES) {
     for (const [k, v] of cache) {
-      if (now >= v.refreshAt) cache.delete(k);
+      if (now >= v.refreshAt) {
+        if (v.isBlob) revokeBlobURL(v.resolved);
+        cache.delete(k);
+      }
     }
-    if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      for (const v of cache.values()) {
+        if (v.isBlob) revokeBlobURL(v.resolved);
+      }
+      cache.clear();
+    }
   }
-  cache.set(apiPath, { signed, refreshAt, expiresAt: expiresAtMs });
+  cache.set(apiPath, { resolved, refreshAt, expiresAt: expiresAtMs, isBlob });
 }
 
 /** Returns a cached signed URL synchronously when warm, or the input unchanged for non-hub URLs. */
@@ -109,7 +186,7 @@ export function peekSignedURL(url: string | undefined): string | undefined {
   if (cacheOwner !== owner) return undefined;
   const entry = cache.get(toHubApiPath(url));
   if (!entry || Date.now() >= entry.refreshAt) return undefined;
-  return `${BASE}${entry.signed}`;
+  return entry.resolved;
 }
 
 async function requestSignBatch(owner: string, token: string, apiPaths: string[], explicitToken?: boolean): Promise<{ urls: string[]; expiresAtMs: number }> {
@@ -149,11 +226,27 @@ async function runBatch(items: PendingSign[]) {
     const { urls, expiresAtMs } = await requestSignBatch(owner, token, uniquePaths);
     uniquePaths.forEach((p, i) => {
       const signed = urls[i];
-      if (signed) putCache(owner, p, signed, expiresAtMs);
       const out = signed ? `${BASE}${signed}` : "";
+      if (out) putCache(owner, p, out, expiresAtMs);
       for (const w of waitersByPath.get(p) ?? []) w.resolve(out);
     });
   } catch (err) {
+    // Older hubs that do not advertise or implement `/auth/url-sign` fall back to Authorization-header fetching.
+    if (isURLSignUnsupportedError(err)) {
+      urlSignUnsupportedOwner = owner;
+      await Promise.all(
+        uniquePaths.map(async (p) => {
+          try {
+            const blobURL = await fetchAsBlobURL(p, token);
+            putCache(owner, p, blobURL, Date.now() + FALLBACK_TTL_MS, true);
+            for (const w of waitersByPath.get(p) ?? []) w.resolve(blobURL);
+          } catch (fetchErr) {
+            for (const w of waitersByPath.get(p) ?? []) w.reject(fetchErr);
+          }
+        }),
+      );
+      return;
+    }
     // If one forbidden URL poisoned a multi-URL batch (e.g. under a read-only view link), retry each URL alone.
     if (uniquePaths.length > 1 && err instanceof ApiError && (err.status === 400 || err.status === 403)) {
       await Promise.all(
@@ -161,8 +254,8 @@ async function runBatch(items: PendingSign[]) {
           try {
             const { urls, expiresAtMs } = await requestSignBatch(owner, token, [p]);
             const signed = urls[0];
-            if (signed) putCache(owner, p, signed, expiresAtMs);
             const out = signed ? `${BASE}${signed}` : "";
+            if (out) putCache(owner, p, out, expiresAtMs);
             for (const w of waitersByPath.get(p) ?? []) w.resolve(out);
           } catch (singleErr) {
             for (const w of waitersByPath.get(p) ?? []) w.reject(singleErr);
@@ -195,8 +288,13 @@ function flushQueue() {
   }
 }
 
-/** Mints (or returns a cached) short-lived single-resource signed URL for a hub `/api/v1/...` target. */
-export function signURL(url: string, opts?: { fresh?: boolean; signal?: AbortSignal; token?: string }): Promise<string> {
+/** Mints (or returns a cached) short-lived single-resource signed URL for a hub `/api/v1/...` target.
+ *  When paired with an older hub that does not advertise/support `url_sign`, falls back to fetching with
+ *  `Authorization: Bearer` into a local blob URL so long-lived tokens still stay out of URLs. */
+export function signURL(
+  url: string,
+  opts?: { fresh?: boolean; signal?: AbortSignal; token?: string; noCache?: boolean },
+): Promise<string> {
   if (!url) return Promise.resolve("");
   if (!isHubApiURL(url)) return Promise.resolve(url);
   if (!opts?.fresh && hasSigParam(url)) return Promise.resolve(url);
@@ -204,66 +302,58 @@ export function signURL(url: string, opts?: { fresh?: boolean; signal?: AbortSig
   const token = opts?.token ?? getToken();
   if (!token) return Promise.resolve("");
   const apiPath = stripSigParam(toHubApiPath(url));
-  if (explicitToken) {
-    const p = requestSignBatch("", token, [apiPath], true).then(({ urls }) => (urls[0] ? `${BASE}${urls[0]}` : ""));
-    const signal = opts?.signal;
-    if (!signal) return p;
-    if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    return new Promise<string>((resolve, reject) => {
-      const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-      signal.addEventListener("abort", onAbort, { once: true });
-      p.then(
-        (value) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(value);
-        },
-        (err) => {
-          signal.removeEventListener("abort", onAbort);
-          reject(err);
-        },
-      );
-    });
+  const owner = explicitToken ? "" : credentialOwner();
+  if (!explicitToken && cacheOwner !== owner) clearCacheForOwner(owner);
+
+  const unsupported = hubURLSignState(owner) === "unsupported";
+
+  if (explicitToken || opts?.noCache) {
+    if (unsupported) return fetchAsBlobURL(apiPath, token, opts?.signal);
+    const p = requestSignBatch(owner, token, [apiPath], explicitToken).then(
+      ({ urls }) => (urls[0] ? `${BASE}${urls[0]}` : ""),
+      (err) => {
+        if (isURLSignUnsupportedError(err)) {
+          if (!explicitToken) urlSignUnsupportedOwner = owner;
+          return fetchAsBlobURL(apiPath, token, opts?.signal);
+        }
+        throw err;
+      },
+    );
+    return withSignal(p, opts?.signal);
   }
-  const owner = credentialOwner();
-  if (cacheOwner !== owner) clearCacheForOwner(owner);
 
   if (!opts?.fresh) {
     const hit = cache.get(apiPath);
-    if (hit && Date.now() < hit.refreshAt) return Promise.resolve(`${BASE}${hit.signed}`);
+    if (hit && Date.now() < hit.refreshAt) return Promise.resolve(hit.resolved);
   }
 
   const key = `${owner}\0${apiPath}`;
   let promise = !opts?.fresh ? inFlight.get(key) : undefined;
   if (!promise) {
-    promise = new Promise<string>((resolve, reject) => {
-      queued.push({ owner, token, apiPath, resolve, reject });
-      if (!flushScheduled) {
-        flushScheduled = true;
-        queueMicrotask(flushQueue);
-      }
-    }).finally(() => {
-      if (inFlight.get(key) === promise) inFlight.delete(key);
-    });
+    if (unsupported) {
+      promise = fetchAsBlobURL(apiPath, token)
+        .then((blobURL) => {
+          putCache(owner, apiPath, blobURL, Date.now() + FALLBACK_TTL_MS, true);
+          return blobURL;
+        })
+        .finally(() => {
+          if (inFlight.get(key) === promise) inFlight.delete(key);
+        });
+    } else {
+      promise = new Promise<string>((resolve, reject) => {
+        queued.push({ owner, token, apiPath, resolve, reject });
+        if (!flushScheduled) {
+          flushScheduled = true;
+          queueMicrotask(flushQueue);
+        }
+      }).finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
+      });
+    }
     if (!opts?.fresh) inFlight.set(key, promise);
   }
 
-  const signal = opts?.signal;
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-  return new Promise<string>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
+  return withSignal(promise, opts?.signal);
 }
 
 /** React hook that resolves a hub `/api/v1/...` URL to a short-lived signed URL (non-hub URLs pass through synchronously). */
@@ -348,15 +438,64 @@ export function wsAuthProtocols(token = getToken()): string[] | undefined {
   return encodeWSAuthProtocols(token);
 }
 
-/** Signs a `ws://` or `wss://` hub WebSocket URL with a fresh short-lived `?sig=` parameter. */
+function hubSocketOrigin(): { host: string; requireTLS: boolean } | null {
+  if (typeof location === "undefined" || !location.host) return null;
+  try {
+    const loc = new URL(location.href);
+    if (!loc.host) return null;
+    return { host: loc.host, requireTLS: loc.protocol === "https:" };
+  } catch {
+    return { host: location.host.toLowerCase(), requireTLS: location.protocol === "https:" };
+  }
+}
+
+function isHubSocketURL(u: URL): boolean {
+  if (u.protocol !== "ws:" && u.protocol !== "wss:") return false;
+  if (u.username || u.password) return false;
+  const hub = hubSocketOrigin();
+  if (!hub) return false;
+  if (hub.requireTLS && u.protocol !== "wss:") return false;
+  return u.host === hub.host;
+}
+
+function appendLegacySocketToken(u: URL, token: string): string {
+  const next = new URL(u.toString());
+  next.searchParams.delete("sig");
+  next.searchParams.set("token", token);
+  return next.toString();
+}
+
+/** Signs a `ws://` or `wss://` hub WebSocket URL with a fresh short-lived `?sig=` parameter.
+ *  Refuses to sign when the target host does not match the hub origin (`location.host`), and falls back to the legacy
+ *  `?token=` parameter only when the hub explicitly does not support `url_sign`. */
 export async function signSocketURL(wsURL: string, opts?: AbortSignal | { signal?: AbortSignal; token?: string }): Promise<string> {
   const u = new URL(wsURL);
+  if (!isHubSocketURL(u)) {
+    throw new Error("Refusing to sign WebSocket URL for non-hub origin");
+  }
   const pathWithQuery = `${u.pathname}${u.search}`;
   if (!isHubApiURL(pathWithQuery)) return wsURL;
-  const signOpts = opts instanceof AbortSignal ? { fresh: true, signal: opts } : { fresh: true, signal: opts?.signal, token: opts?.token };
-  const signed = await signURL(pathWithQuery, signOpts);
-  if (!signed) return "";
-  return `${u.protocol}//${u.host}${signed}`;
+  const signal = opts instanceof AbortSignal ? opts : opts?.signal;
+  const optToken = opts instanceof AbortSignal ? undefined : opts?.token;
+  const explicitToken = optToken !== undefined && optToken !== getToken();
+  const token = optToken ?? getToken();
+  if (!token) return "";
+  const owner = explicitToken ? "" : credentialOwner();
+  if (!explicitToken && cacheOwner !== owner) clearCacheForOwner(owner);
+  if (hubURLSignState(owner) === "unsupported") {
+    return appendLegacySocketToken(u, token);
+  }
+  const apiPath = stripSigParam(toHubApiPath(pathWithQuery));
+  try {
+    const { urls } = await withSignal(requestSignBatch(owner, token, [apiPath], explicitToken), signal);
+    return urls[0] ? `${u.protocol}//${u.host}${BASE}${urls[0]}` : "";
+  } catch (err) {
+    if (isURLSignUnsupportedError(err)) {
+      if (!explicitToken) urlSignUnsupportedOwner = owner;
+      return appendLegacySocketToken(u, token);
+    }
+    throw err;
+  }
 }
 
 export interface SignedSocketLike {
@@ -466,7 +605,7 @@ export function fileOpenRoutePath(apiURL: string, opts?: { download?: boolean; n
 
 /** Triggers a native streaming browser download using a fresh short-lived single-file signed URL (supports large files). */
 export async function downloadHubFile(apiURL: string, filename?: string): Promise<void> {
-  const signed = isHubApiURL(apiURL) ? await signURL(apiURL, { fresh: true }) : apiURL;
+  const signed = isHubApiURL(apiURL) ? await signURL(apiURL, { fresh: true, noCache: true }) : apiURL;
   if (!signed) throw new Error("Unable to sign download URL");
   const a = document.createElement("a");
   a.href = signed;
@@ -475,6 +614,9 @@ export async function downloadHubFile(apiURL: string, filename?: string): Promis
   document.body.append(a);
   a.click();
   a.remove();
+  if (signed.startsWith("blob:")) {
+    window.setTimeout(() => revokeBlobURL(signed), 60_000);
+  }
 }
 
 /** Opens a hub file in a new tab synchronously via the tokenless `/file` SPA route (avoids popup blockers and token leaks). */
