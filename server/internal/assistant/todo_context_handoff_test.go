@@ -143,7 +143,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			if h.Generator != handoffGeneratorDeterministicV2 || h.Strategy != handoffStrategyFreshFull {
 				t.Fatalf("unexpected generator/strategy: %+v", h)
 			}
-			if h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession.String() != replacement.SessionID || h.DeliveredAt == nil {
+			if h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession.String() != replacement.SessionID || h.DeliveredAt.IsZero() {
 				t.Fatalf("delivery not recorded as accepted: %+v", h)
 			}
 			if h.SourceSession != "agent01" || h.SourceLauncher != "claude" || h.TargetLauncher != tc.targetLauncher {
