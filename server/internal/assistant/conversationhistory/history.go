@@ -239,6 +239,7 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 	}
 	out.Items = make([]assistantwire.AssistantSessionPlace, len(order))
 	usable := make([]bool, len(order))
+	logicalRows := make([]*db.LogicalConversation, len(order))
 	roots := make([]string, 0, len(order))
 	rootSeen := make(map[string]bool, len(order))
 	for i, id := range order {
@@ -251,6 +252,7 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 		case err != nil:
 			return out, err
 		}
+		logicalRows[i] = c
 		rootID := id
 		if c != nil {
 			item.LogicalID, item.Found = wireids.SessionID(c.SessionID), true
@@ -271,17 +273,62 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 			continue
 		}
 		e := &out.Items[i]
-		root := e.LogicalID.String()
-		if root == o.main {
-			e.Found, e.Main, e.Space, e.Project = true, true, "", ""
+		rawID, root := e.ID.String(), e.LogicalID.String()
+		c := logicalRows[i]
+		isMain := root == o.main
+		project, isLeader := leaders[root]
+		space, spaceKnown := spaces[root]
+		if isMain {
+			isLeader, space, project = false, "", ""
+		} else if isLeader {
+			space = ""
+		}
+		if c == nil && !isMain && !isLeader && !spaceKnown {
+			continue // not a known conversation: keep found=false and no coordinates
+		}
+
+		// The same deletion, guest and extension-trust walls as Run. A hidden item becomes byte-for-byte an unknown
+		// id, including its logical_id, so this lookup cannot reveal a private segment-to-root mapping.
+		machines := slices.Clone(o.machines)
+		if c != nil && c.MachineID != "" && !slices.Contains(machines, c.MachineID) {
+			machines = append(machines, c.MachineID)
+		}
+		hidden := false
+		for _, machine := range machines {
+			if o.deleted != nil && (o.deleted(ctx, machine, rawID) || o.deleted(ctx, machine, root)) {
+				hidden = true
+				break
+			}
+			if o.guest != nil && (o.guest(ctx, machine, rawID) || o.guest(ctx, machine, root)) {
+				hidden = true
+				break
+			}
+		}
+		if !hidden && o.hidden != nil {
+			probe := proto.Session{SessionID: root, Assistant: true, Space: space}
+			if c != nil {
+				probe.MachineID = c.MachineID
+			}
+			if !isMain && !isLeader && !spaceKnown {
+				// An unlocated logical row must fail closed in logicalRowSpace, never read as the main space.
+				probe.LogicalPlaceholder = true
+			}
+			hidden = o.hidden(ctx, probe)
+		}
+		if hidden {
+			out.Items[i] = assistantwire.AssistantSessionPlace{
+				ID: wireids.SessionID(rawID), LogicalID: wireids.SessionID(rawID),
+			}
 			continue
 		}
-		if project, ok := leaders[root]; ok {
-			e.Found, e.Space, e.Project = true, "", project
-			continue
-		}
-		if space, ok := spaces[root]; ok {
-			e.Found, e.Space = true, space
+		e.Found = true
+		switch {
+		case isMain:
+			e.Main, e.Space, e.Project = true, "", ""
+		case isLeader:
+			e.Space, e.Project = "", project
+		case spaceKnown:
+			e.Space = space
 		}
 	}
 	return out, nil

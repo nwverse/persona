@@ -145,6 +145,98 @@ func TestSessionPlacesResolutionFailures(t *testing.T) {
 	}
 }
 
+func requireUnknownSessionPlace(t *testing.T, got assistantwire.AssistantSessionPlace, raw string) {
+	t.Helper()
+	want := assistantwire.AssistantSessionPlace{ID: wireids.SessionID(raw), LogicalID: wireids.SessionID(raw)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hidden/unknown item = %+v, want exactly %+v", got, want)
+	}
+}
+
+// The extension-trust wall covers health spaces, logical segments, leaders and the main conversation. A denied
+// item is indistinguishable from an unknown id and its logical root is not disclosed.
+func TestSessionPlacesHiddenConversationIsUnknown(t *testing.T) {
+	rootHidden := logicalFixtureConversation("machine-a", "root-hidden", time.Time{}, false)
+	index := &logicalIndexFixture{convs: map[[2]string]*db.LogicalConversation{
+		{"machine-a", "root-hidden"}: rootHidden,
+		{"machine-a", "seg-hidden"}:  rootHidden,
+	}}
+	spaces := map[string]string{
+		"health-conv":   "health",
+		"leader-hidden": "",
+		"main-hidden":   "",
+		"visible-conv":  "qa-space",
+	}
+	leaders := map[string]string{"leader-hidden": "proj-secret"}
+	probes := map[string]proto.Session{}
+	o := sessionPlaceOptions(index, []string{"machine-a"}, func(_ context.Context, _ []string) (map[string]string, map[string]string) {
+		return spaces, leaders
+	}).Ledgers(nil, func(_ context.Context, c proto.Session) bool {
+		probes[c.SessionID] = c
+		return c.Space == "health" || c.SessionID == "root-hidden" || c.SessionID == "leader-hidden" || c.SessionID == "main-hidden"
+	}, nil, nil)
+	o.main = "main-hidden"
+	res, err := o.SessionPlaces(t.Context(), sessionIDs("health-conv", "seg-hidden", "leader-hidden", "main-hidden", "visible-conv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range []string{"health-conv", "seg-hidden", "leader-hidden", "main-hidden"} {
+		requireUnknownSessionPlace(t, res.Items[i], raw)
+	}
+	if got := res.Items[4]; !got.Found || got.Space != "qa-space" || got.LogicalID.String() != "visible-conv" {
+		t.Fatalf("visible conversation = %+v", got)
+	}
+	if p := probes["root-hidden"]; p.MachineID != "machine-a" || !p.Assistant || !p.LogicalPlaceholder || p.Space != "" {
+		t.Errorf("unlocated logical probe = %+v, want machine/assistant and LogicalPlaceholder with empty space", p)
+	}
+	if p := probes["health-conv"]; p.LogicalPlaceholder || p.Space != "health" {
+		t.Errorf("known health-space probe = %+v, want its known space without placeholder", p)
+	}
+	if p := probes["leader-hidden"]; p.LogicalPlaceholder || p.Space != "" {
+		t.Errorf("leader probe = %+v, want no placeholder and empty space", p)
+	}
+	if p := probes["main-hidden"]; p.LogicalPlaceholder || p.Space != "" {
+		t.Errorf("main probe = %+v, want no placeholder and empty space", p)
+	}
+}
+
+// Deletion and guest checks look at both the raw segment and the public root, and include the logical row's machine
+// even when it is not one of the scanned machine candidates.
+func TestSessionPlacesDeletedAndGuestSegmentsAreUnknown(t *testing.T) {
+	rootDeleted := logicalFixtureConversation("machine-b", "root-del", time.Time{}, false)
+	rootGuest := logicalFixtureConversation("machine-a", "root-guest", time.Time{}, false)
+	rootGood := logicalFixtureConversation("machine-a", "root-good", time.Time{}, false)
+	index := &logicalIndexFixture{convs: map[[2]string]*db.LogicalConversation{
+		{"machine-a", "seg-del"}:   rootDeleted,
+		{"machine-a", "seg-guest"}: rootGuest,
+		{"machine-a", "seg-good"}:  rootGood,
+	}}
+	sawDeletedRootOnRowMachine := false
+	o := sessionPlaceOptions(index, []string{"machine-a"}, nil).Ledgers(
+		func(_ context.Context, _ string, id string) bool { return id == "seg-guest" },
+		nil, nil,
+		func(_ context.Context, machine, id string) bool {
+			if machine == "machine-b" && id == "root-del" {
+				sawDeletedRootOnRowMachine = true
+				return true
+			}
+			return false
+		},
+	)
+	res, err := o.SessionPlaces(t.Context(), sessionIDs("seg-del", "seg-guest", "seg-good"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireUnknownSessionPlace(t, res.Items[0], "seg-del")
+	requireUnknownSessionPlace(t, res.Items[1], "seg-guest")
+	if !sawDeletedRootOnRowMachine {
+		t.Error("deletion check did not include the logical row's own machine")
+	}
+	if got := res.Items[2]; !got.Found || got.LogicalID.String() != "root-good" {
+		t.Fatalf("visible good segment = %+v", got)
+	}
+}
+
 // A segment switch changes the physical id but not the public root. Assembly must match the root id that
 // assistant.conversations published, and the deepest-cover reinclusion rules still apply on those coordinates.
 func TestLogicalRootDrivesMemoryApplicabilityAfterSegmentSwitch(t *testing.T) {
