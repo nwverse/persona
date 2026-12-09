@@ -26,6 +26,7 @@ import type { BackgroundTask, Session } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
 import { Collapse, cx, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { SignedImg } from "../../ui/SignedImg";
 import { t } from "../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector } from "./QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "./queue-entries";
@@ -872,7 +873,7 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, 
             className="relative inline-flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-field text-ink-3"
           >
             {src ? (
-              <img
+              <SignedImg
                 src={src}
                 alt=""
                 loading="lazy"
@@ -1080,7 +1081,7 @@ function QueueRow({
           data-queue-row-body
           data-queue-quoted
           onPointerEnter={fit}
-          className="@container/qrow relative top-px flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[13px] leading-[1.25] text-ink-2 transition-colors group-hover:text-ink group-focus-within:text-ink"
+          className="@container/qrow relative top-px flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-meta leading-[1.25] text-ink-2 transition-colors group-hover:text-ink group-focus-within:text-ink"
         >
           {quotes.slice(0, MAX_ROW_QUOTES).map((q, i) => i === 0 ? (
             <QuotePreview key={i} quote={q} className={QUOTE_PILL} />
