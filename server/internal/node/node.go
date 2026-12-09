@@ -325,7 +325,7 @@ type Node struct {
 	live           liveReplies // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
 	bgWait         bgWatch     // whether background commands only wait (bgwait.go)
 	codices        *codexRegistry
-	codexQueues    *codexQueueCache          // short-TTL app-server queue text projection (#21867)
+	codexQueues    codexQueueCache           // short-TTL app-server queue text projection (#21867)
 	codexHooks     map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
 
@@ -777,6 +777,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer n.netTunnels.reset()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
+	defer n.archiveStreams.closeAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
@@ -803,8 +804,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		} else {
 			ownRuntimeHost = rh
 			n.runtimeHost = rh
-			defer rh.setAgyBridge(false)
-			defer rh.setAgyDesktopBridge(false)
+			defer rh.stopBridges()
 		}
 	}
 	n.cdirs.report = func(dirs []string) { _ = n.peer.Notify("claude.dirs", map[string]any{"dirs": dirs}) }
