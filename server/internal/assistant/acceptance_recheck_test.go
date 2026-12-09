@@ -55,7 +55,24 @@ func TestChangedDeliveryPassPersistsReviewRequest(t *testing.T) {
 			if len(reviews) == 0 || len(reviews[len(reviews)-1].DeliveryReview) == 0 {
 				t.Fatalf("waiting state absent from task read projection: %s", rec.Body.String())
 			}
-			return
+			compact := httptest.NewRecorder()
+			s.ServeHTTP(compact, httptest.NewRequest(http.MethodGet, "/api/v1/todos?fields=list", nil))
+			body.Todos = nil
+			if err := json.Unmarshal(compact.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range body.Todos {
+				if row.ID == todo.ID {
+					if got := row.Supervision.Status; got == nil || *got != *task.Supervision.Status {
+						t.Fatalf("compact list lost waiting status: got %+v, want %+v", got, task.Supervision.Status)
+					}
+					if reviews := row.Supervision.Reviews; len(reviews) == 0 || len(reviews[len(reviews)-1].DeliveryReview) != 0 {
+						t.Fatal("compact list must keep the review without its delivery recheck ledger")
+					}
+					return
+				}
+			}
+			t.Fatal("task absent from compact list")
 		}
 	}
 	t.Fatalf("task absent from read projection: %s", rec.Body.String())
