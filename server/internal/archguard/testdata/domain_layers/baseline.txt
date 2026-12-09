@@ -28,7 +28,7 @@ internal/ai app-exported-record 6
 internal/ai app-named-primitive 1
 internal/apns app-exported-record 4
 internal/approval app-exported-record 2
-internal/assistant app-exported-record 115
+internal/assistant app-exported-record 106
 internal/assistant app-exported-record ConcernDirection #15068
 internal/assistant app-exported-record ConcernView #15068
 internal/assistant app-exported-record ConcernWord #15068
@@ -52,7 +52,7 @@ internal/assistant app-exported-record WatchSchedule #13882 #13914 #14029 #14104
 internal/assistant app-exported-record WatchTable #13882 #13914 #14029 #14104 #14362 #14995
 internal/assistant app-exported-record WatchView #13882 #13914 #14029 #14104 #14362 #14995
 internal/assistant app-lifecycle-write 29
-internal/assistant app-named-primitive 23
+internal/assistant app-named-primitive 22
 internal/assistant app-named-primitive ModelPurposeStatusCode #12300 #12307
 internal/assistant app-named-primitive launcherFit #12300 #12307
 internal/assistant app-named-primitive scopeHeadingKind #13820 #13912
@@ -67,6 +67,7 @@ internal/assistant/chatsearch core-package-var 15
 internal/assistant/chatsearch core-primitive-field 1
 internal/assistant/chatsearch core-primitive-signature 11
 internal/assistant/chatsearch core-test-package 1
+internal/assistant/inboxtranslate app-exported-record 3
 internal/assistant/kblark app-exported-record Config #13449
 internal/assistant/kblark app-exported-record Doc #13449
 internal/assistant/kblark app-exported-record Minute #13449
@@ -76,6 +77,7 @@ internal/assistant/knowledge app-exported-record 1
 internal/assistant/models app-exported-record 86
 internal/assistant/models app-named-primitive 1
 internal/assistant/navprefs app-exported-record 4
+internal/assistant/outboundtext app-exported-record 4
 internal/assistant/repository app-exported-record 10
 internal/assistant/repositorystore app-exported-record 2
 internal/assistant/saved app-exported-record 8
