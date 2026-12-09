@@ -834,7 +834,7 @@ func TestDecisionReachesTheSupervisorThatParkedAgainBeforeItWasTold(t *testing.T
 // sideTurnReplyItems is an unrelated peer turn whose reply never reports this task.
 func sideTurnReplyItems(at time.Time) []proto.Item {
 	return []proto.Item{
-		{Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "帮我看另一个会话的夜间整理脚本", TS: at}, // i18n-ignore: synthetic unrelated turn
+		{Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "帮我看另一个会话的夜间整理脚本", TS: at},          // i18n-ignore: synthetic unrelated turn
 		{Kind: proto.KindText, Role: "assistant", Text: "另一个会话的整理已跑完，本任务这里没有改动。", TS: at.Add(time.Minute)}, // i18n-ignore: synthetic unrelated reply
 	}
 }
