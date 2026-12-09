@@ -161,7 +161,7 @@ type Service struct {
 	a2aLogicalWrites   chan struct{}
 	a2aWakes           a2aWakeBook
 	a2aInTurn          inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
-	history            conversationHistoryBook
+	history            durableHistoryRef       // durable conversation history, made on first use (durablehistory_wire.go)
 	notifs             notificationBook
 	branches           branchBook
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
@@ -172,8 +172,6 @@ type Service struct {
 	herdrSessions HerdrSessions
 	// orcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go); nil: none.
 	orcaChats OrcaChats
-	// replyTranslations are the replies being translated block by block, and those just done (inbox_translate_stream.go).
-	replyTranslations replyTranslations
 	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,

@@ -1492,6 +1492,45 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
   while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
   code (the availability and the supervision read over a window of work events) are the component's own.
+- **The outbound text checks** are the library `assistant/outboundtext`: the @mention parsing and validation of a
+  `message_send` (the wire text, the owner's editable text and the bindings between them), the sanitizing of remote
+  metadata and owner notes before a card shows them, and the message size limits, moved with the same codemod
+  (`server/scripts/assistant_extract/outboundtext.map` has the replay command). It uses no `Service` member, so it is a
+  library: no `Host`, no wire file, no `Service` field. The root keeps `outbound_privacy.go` but for its text rule
+  (`outboundtext.PrivacySignal`), because the privacy screen's setting and its model check read the store, the models
+  and the log. Two one-line forwarders there, `parsedOutboundMessage` and `isUnsafeOutboundBidiRune`, let
+  `self_check.go` and `supervise_drift.go`, which #19908's lane owns, compile unchanged; they go once those files can
+  name the package. The `message_send` tests' cases that need no `Service` are the package's own.
+- **The translation component** is `assistant/inboxtranslate` (#7891): the manager's translation of short texts, of
+  a mail by reference and of a reply block by block as it is written, three files moved with the same codemod
+  (`server/scripts/assistant_extract/inboxtranslate.map` has the replay command). Its state (the replies being
+  translated and the translations made) is the component's, which the inbox's book holds where the cache was, so
+  `service.go` names nothing of it and the `Service` loses a field; the root reaches it through `s.inboxtranslate()`
+  (`inboxtranslate_wire.go`, with its `Host` of five methods over `platform.Base` and `platform.Routes`), which makes
+  it on first use. The inbox's side of translation stays in that file, because it reads and writes the inbox's book
+  under its lock: the background pass that translates new mail into its item, the translation an item keeps of a
+  mail, which the component asks for through its `Host`, and a mail folder's generation. The root's integration
+  tests of translation stay in the root while they build a `Service`; the one that empties the cache and the stream
+  tests that shorten a reply's two waits do it through `hooks.go`, and the busy-wait test, which needs no root
+  production code, is the component's own.
+- **The durable history component** is `assistant/durablehistory` (#7891): the reads the manager answers from its
+  durable copy of assistant conversations instead of the node, the background stores of what readers fetched, the
+  revision-driven sweep, the archived Antigravity generation's repair and the two `/api/v1/assistant/history` routes,
+  `conversation_history.go` and `conversation_history_archive.go` moved with the codemod
+  (`server/scripts/assistant_extract/durablehistory.map` has the replay command). Its book (the change counts, probes,
+  retries, settled revisions, last looks and the stores in flight) is the component's; the root reaches it through
+  `s.durableHistory()` (`durablehistory_wire.go`), made on first use. The shared read marks (a source read, a logical
+  conversation's physical source, a logical-only sweep, an inline view's read) and the page meta's channel are
+  `histguard`'s, so both sides set and read the same context keys and the component imports no other component; the
+  page meta itself stays in the root, since files of #19908's lane read its fields. What the component reads of the
+  rest stays behind its `Host` in its own words (a machine's listed sessions, the shadowed assistants, the logical
+  conversation store), and `historyLoop` stays in the root, since it also runs the logical, conversation-switch and
+  machine-fallback sweeps. The rest of the package keeps the names it had: the wire file forwards them (`historyWake`,
+  `historyCall`, `historyPage`, `conversationHistoryStore`…), so no file of #19908's lane changed; of the other callers
+  only `conversation_branches.go` did (its rewind mark goes through `historyChanged`), and the root's history tests,
+  which stay in the root and set the book through `hooks.go`. Those forwarders are the move's debt, listed in the map's
+  header: the ones #19908's files read go when that lane can name the component, the others as their callers are next
+  edited.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
