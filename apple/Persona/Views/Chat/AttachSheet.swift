@@ -611,11 +611,14 @@ private struct AttachContextList: View {
                 ForEach(AttachContextAction.all) { action in
                     Button { pick(action) } label: {
                         Label {
-                            Text(action.title).foregroundStyle(.primary).lineLimit(1)
+                            Text(action.title).foregroundStyle(Color.primary).lineLimit(1)
                         } icon: {
                             ThemedIcon(action.symbol).foregroundStyle(Theme.accent)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier(action.id)
                 }
             }
