@@ -227,13 +227,11 @@ func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
 		t.Fatalf("same model and role reported as a switch: %+v", got)
 	}
 	e, _, _ := setupHandoffFixture(t, nil, "claude", "claude", "default", proto.Session{SessionID: "agent01"})
-	if err := e.s.models().PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{
+	ctx := context.WithValue(t.Context(), models.ManagedSnapshotKey{}, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{
 		Name: "local", Model: "small", CompactWindow: 32000, MaxContext: 12000,
 		Models: []proto.ProviderModel{{ID: "small", ContextWindow: 8000}, {ID: "large", ContextWindow: 64000}},
-	}}}); err != nil {
-		t.Fatal(err)
-	}
-	if small, large := e.s.handoffTargetTokenCap(t.Context(), "local", ""), e.s.handoffTargetTokenCap(t.Context(), "local", "large"); small != 8000 || large != 12000 {
+	}}})
+	if small, large := e.s.handoffTargetTokenCap(ctx, "local", ""), e.s.handoffTargetTokenCap(ctx, "local", "large"); small != 8000 || large != 12000 {
 		t.Fatalf("destination context limits: default %d, explicit %d", small, large)
 	}
 	for _, destination := range []struct{ model, tier string }{{"large", "fast"}, {"small", "review"}} {

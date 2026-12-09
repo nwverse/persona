@@ -111,7 +111,7 @@ func TestAgentStartOnAnUnknownOrMissingTierStartsNothing(t *testing.T) {
 		{"dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review.","tier":"nope","message_id":"d-nope"}`, "d-nope"},
 	} {
 		res := presetsCall(ctx, s, parent, c.tool, c.args)
-		if text := resultText(res); !res.IsError || !strings.Contains(text, "has no tier nope") || !strings.Contains(text, "plain, review, supervise") ||
+		if text := resultText(res); !res.IsError || !strings.Contains(text, "has no tier nope") || !strings.Contains(text, "its tiers: plain, review;") ||
 			!strings.Contains(text, "nothing was started") {
 			t.Errorf("%s on an unknown tier: %s", c.tool, text)
 		}
