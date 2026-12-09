@@ -21,6 +21,8 @@ import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
 import { AutoCompactSettings, type AutoCompactProfile } from "./AutoCompactSettings";
+import { AutoFreshSegmentControl } from "./AutoFreshSegmentControl";
+import type { AutoFreshSegmentSettings } from "../../lib/types";
 import { aboutMeSaves } from "./about-me-saves";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
@@ -82,6 +84,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   idle_auto_rotate_minutes?: number;
   idle_auto_rotate_turns?: number;
   idle_auto_rotate_days?: number;
+  auto_fresh_segment?: AutoFreshSegmentSettings;
   work_guide?: boolean;
   /** Only once saved here (or in the app); `notes_effective` is what Persona is told (hub.json's otherwise). */
   notes?: string;
@@ -130,6 +133,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   /** "Learn from finished tasks" (#12295, docs/assistant/todos.md "Lessons from accepted tasks"): off by default;
    *  unset from a hub before it. */
   task_lessons?: boolean;
+  wait_until?: boolean;
   close_ended_terminals?: boolean;
   /** "Agents' cards come straight to me" as the older on/off switch (true when scope is "off"); a hub before
    *  `agent_card_supervision` sends only this one, a hub before both neither. */
@@ -286,6 +290,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const defaultId = useKnownDefault();
   const hasInboxSources = useInboxSourcesShown() === true;
   const machines = useStore((s) => s.machines);
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const [info, setInfo] = useState<AssistantState | null>(null);
   const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace");
   const [dictationBusy, setDictationBusy] = useState(false);
@@ -892,6 +897,21 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
   };
 
+  const [waitUntilBusy, setWaitUntilBusy] = useState(false);
+  const setWaitUntil = async (on: boolean) => {
+    setWaitUntilBusy(true);
+    setInfo((i) => (i ? { ...i, wait_until: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { wait_until: on } });
+      setInfo((i) => (i ? { ...i, wait_until: r.wait_until ?? on } : i));
+    } catch (e) {
+      setInfo((i) => (i ? { ...i, wait_until: !on } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setWaitUntilBusy(false);
+    }
+  };
+
   const [dreamingBusy, setDreamingBusy] = useState(false);
   const setMemoryDreaming = async (on: boolean) => {
     const before = info?.memory_dreaming;
@@ -1108,6 +1128,13 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Group>
       )}
 
+      {info?.auto_fresh_segment && (
+        <Group>
+          <AutoFreshSegmentControl manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || info.manager !== manager}
+            onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
+        </Group>
+      )}
+
       {typeof info?.fold_routine_relay_replies === "boolean" && (
         <Group footer={t("settings-assistantsettings.relay_replies_footer")} anchor="relay-replies">
           <Row label={t("settings-assistantsettings.relay_replies")}>
@@ -1221,6 +1248,11 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             </Row>
           )}
           {/* closing an Agent's terminal when its session ends (#10355): off by default, only from a hub that has it */}
+          {typeof info.wait_until === "boolean" && (
+            <Row anchor="wait-until" label={t("settings-assistantsettings.wait_until")} hint={t("settings-assistantsettings.wait_until_hint")} wrapHint>
+              <Switch on={info.wait_until} onChange={(on) => void setWaitUntil(on)} disabled={waitUntilBusy || info.manager !== manager} label={t("settings-assistantsettings.wait_until")} />
+            </Row>
+          )}
           {typeof info.close_ended_terminals === "boolean" && (
             <Row label={t("settings-assistantsettings.close_ended_terminals")} hint={t("settings-assistantsettings.close_ended_terminals_hint")} wrapHint>
               <Switch on={info.close_ended_terminals} onChange={(on) => void setAgents({ close_ended_terminals: on })} disabled={agentsBusy} label={t("settings-assistantsettings.close_ended_terminals")} />
