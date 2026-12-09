@@ -92,12 +92,13 @@ struct SettingsV2RegistryTests {
             LauncherQuotaSummary(try JSONDecoder().decode(LauncherQuotaAnswer.self, from: Data(json.utf8)))
         }
 
-        let card = try #require(summary(#"""
+        let usage = try summary(#"""
         {"quota":{"gateway":"example","gateway_name":"Example Gateway",
           "budget":[{"label":"Weekly budget","used_ratio":0.64}],
           "pools":[{"name":"Example account","windows":[{"label":"Five hours","used_ratio":0.82}],
             "models":[{"model":"example","windows":[{"label":"Daily model usage","used_ratio":0.75}]}]}]}}
-        """#))
+        """#)
+        let card = try #require(usage)
         #expect(card.gateway == "Example Gateway")
         #expect(card.window.label == "Five hours")
         #expect(card.window.usedRatio == 0.82)
