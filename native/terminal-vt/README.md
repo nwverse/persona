@@ -13,13 +13,14 @@ until the packaging step and use the same pinned dependencies and optimization.
 
 | Command | Outputs and prerequisites |
 | --- | --- |
-| `scripts/build-host.sh [output_dir]` | `libpersona_terminal_vt.a` and host JNI `.dylib` or `.so` under `build/host`. Requires Clang and JDK 21. The script checks `JAVA_HOME` first and Homebrew `openjdk@21` on macOS. |
+| `scripts/build-host.sh [output_dir]` | `libpersona_terminal_vt.a` and host JNI `.dylib` or `.so` under `build/host`. Requires Clang, JDK 21, and `readelf` on Linux to validate libc allocator imports. The script checks `JAVA_HOME` first and Homebrew `openjdk@21` on macOS. |
 | `scripts/build-apple.sh [--simulator] [--output DIR]` | `PersonaTerminalVTC.xcframework` with arm64 iOS, arm64 iOS simulator and arm64 macOS on macOS. Linux produces the two iOS slices with a portable writer. The default is `apple/Packages/PersonaTerminalVT/build/PersonaTerminalVTC.xcframework` from the repository root. `--simulator` produces a simulator-only bundle. |
 | `scripts/build-android.sh [output_dir] [symbols_dir] [reports_dir]` | Default outputs under `build/android`, `build/android-symbols` and `build/android-reports`. Set `ANDROID_NDK_HOME` or select the pinned NDK through `ANDROID_HOME`. The default `PERSONA_ANDROID_ABIS` is `arm64-v8a x86_64`. |
 
 Apple builds use Xcode on macOS. On Linux, point `APPLE_BUILD_SDK_ROOT` at imported iPhoneOS and
 iPhoneSimulator SDKs in Xcode's directory layout, or set `sdk_root` in
-`${XDG_CONFIG_HOME:-~/.config}/apple-build/config.json`. The Apple defaults are iOS 18.0 and macOS 15.0.
+`${XDG_CONFIG_HOME:-~/.config}/apple-build/config.json`. The script sets `PERSONA_TERMINAL_VT_APPLE_SDK`
+to the resolved SDK path for each slice's Ghostty build. The Apple defaults are iOS 18.0 and macOS 15.0.
 `IPHONEOS_DEPLOYMENT_TARGET` and `MACOSX_DEPLOYMENT_TARGET` override them. On macOS the build
 force-loads every archive into a C program and checks that libSystem is its only dynamic dependency.
 It compares the portable writer's iOS slice files and SHA-256 hashes and parsed plist metadata with Xcode output
