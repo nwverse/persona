@@ -5,9 +5,11 @@ package assistant
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -138,5 +140,51 @@ func TestSettleLedgerTurnClosesCompletedOwnerRow(t *testing.T) {
 		if row.ClientMsgID == "owner-done" {
 			t.Fatalf("completed owner row remained active: %+v", row)
 		}
+	}
+}
+
+func TestTurnResumeNewManagerSweepsPersistedRowOnce(t *testing.T) {
+	s1, f1, d, _ := logicalPair(t, "claude")
+	activatePair(t, d)
+	turn := turnResumeManagerRow(t, d, "owner-1")
+	f1.answerNode("assistant.execution", func(string, json.RawMessage) (any, error) {
+		return proto.AssistantExecution{State: proto.ExecutionStopped}, nil
+	})
+	f1.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) { return turnResumeNodePage(), nil })
+	calls := 0
+	f1.answerNode(assistantwire.DeviceAssistantResumeTurn, func(string, json.RawMessage) (any, error) {
+		calls++
+		return map[string]any{"ok": true}, nil
+	})
+	started := time.Now().Add(time.Minute) // rows predate this manager incarnation
+	if c, err := pgx.Connect(t.Context(), os.Getenv("PERSONA_TEST_DATABASE_URL")); err == nil {
+		_, err = c.Exec(t.Context(), `UPDATE conversation_turn_executions SET updated_at=now()-interval '1 minute' WHERE logical_machine='server' AND logical_session='side-chat'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close(t.Context())
+	} else {
+		t.Fatal(err)
+	}
+	s1.turnResumeSweep(t.Context(), started)
+	if calls != 1 {
+		t.Fatalf("new manager resume calls=%d, want 1", calls)
+	}
+	// A second manager instance sees the consumed one-shot row and cannot send again.
+	f2 := newFakeHub().withMachine()
+	s2 := newServiceOn(t, f2, d)
+	f2.setSessions("server", proto.Session{SessionID: "target-chat", Assistant: true, Agent: "claude", Rev: 100})
+	f2.answerNode("assistant.execution", func(string, json.RawMessage) (any, error) {
+		return proto.AssistantExecution{State: proto.ExecutionStopped}, nil
+	})
+	f2.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) { return turnResumeNodePage(), nil })
+	f2.answerNode(assistantwire.DeviceAssistantResumeTurn, func(string, json.RawMessage) (any, error) {
+		t.Fatal("second manager dispatched a consumed resume")
+		return nil, nil
+	})
+	s2.turnResumeSweep(t.Context(), started)
+	rows, err := d.RecoverableTurns(t.Context(), "server", "side-chat", 10)
+	if err != nil || len(rows) != 1 || rows[0].ClientMsgID != turn.ClientMsgID || rows[0].AutoResumeCount != 1 {
+		t.Fatalf("persisted claim rows=%+v err=%v", rows, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,6 +57,7 @@ func TestTurnResumeCurrentVerifiesBoundaryAndDeadProcess(t *testing.T) {
 	}
 	f.idle(t, id)
 	n.stopAssistantProcess(id)
+	waitTurnResumeTestRunner(t, n, id)
 	after, seq, hash := turnResumeTranscript(t, n, id, false)
 	req := &turnResumeRequest{OwnerID: "owner-1", After: after, Checkpoint: int64(seq), OwnerHash: hash, ClaimToken: "claim"}
 	if err := n.turnResumeCurrent(ctx, id, req); err != nil {
@@ -81,6 +83,7 @@ func TestTurnResumeCurrentRefusesDanglingToolAndWrongOwner(t *testing.T) {
 	}
 	f.idle(t, id)
 	n.stopAssistantProcess(id)
+	waitTurnResumeTestRunner(t, n, id)
 	after, seq, hash := turnResumeTranscript(t, n, id, true)
 	req := &turnResumeRequest{OwnerID: "owner-1", After: after, Checkpoint: int64(seq), OwnerHash: hash, ClaimToken: "claim"}
 	if err := n.turnResumeCurrent(ctx, id, req); err == nil {
@@ -122,4 +125,27 @@ func TestTurnResumeClaudeToolArgsDisableAllTools(t *testing.T) {
 			t.Fatalf("restricted args %q lack %q", args, want)
 		}
 	}
+}
+
+func waitTurnResumeTestRunner(t *testing.T, n *Node, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		n.mu.Lock()
+		p := n.procs[id]
+		alive := p != nil && p.alive()
+		n.mu.Unlock()
+		slot := runnerSlots.owner(id)
+		if !alive && (slot == nil || slot.childFinished()) {
+			if slot != nil {
+				select {
+				case <-slot.done:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("old assistant runner did not exit")
 }
