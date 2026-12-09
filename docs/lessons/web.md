@@ -9,6 +9,13 @@ only move the edge. The manager now proves the command with a real shell parser 
 sends `read_only_command`. The page follows the flag for what it cannot read, but keeps its own classification
 wherever it recognizes an effect (`rm`, `git push`).
 
+## Keep both assistant owners in conflicting Settings links (#27231)
+
+A Settings action can name its source assistant while its destination names another. Keep both claims in the
+URL and show the conflict before mounting the catalog, its scope bar, or extension discovery for Settings
+search. Rebuilding the unresolved link from the parsed view loses the conflict on reload and opens the current
+assistant's list.
+
 ## Wait for the sidebar to finish opening before scrolling to a row (#27217)
 
 An expanding sidebar can clip its full-width layer while the list inside already reports valid row geometry.

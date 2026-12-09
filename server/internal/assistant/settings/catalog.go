@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -12,6 +13,7 @@ import (
 )
 
 const (
+	AutoFreshSegmentKey     = "assistant.auto_fresh_segment"
 	DiscoveredOptInKey      = "execution.discovered_opt_in"
 	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
 	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
@@ -29,6 +31,11 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"assistant.wait_until": {
+			Title: "Let Agents wait for external results",
+			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
+			Value: "true or false (default false)",
+		},
 		"assistant.agent_communication": {
 			Title: "Agent communication",
 			About: "allow owner-confirmed, exact-session communication grants; disabled by default; no purchase, delete or approval actions",
@@ -115,6 +122,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached. " +
 				"Antigravity assistant chats (the main chat and leader chats among them) follow it and the two settings below too",
 			Value: "true or false",
+		},
+		AutoFreshSegmentKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_auto_fresh_segment"),
+			About: "Off by default. Start a new section within an idle long-running chat, keeping its earlier messages and carrying a summary forward. Only named fields change; the file still supplies the other policy settings.",
+			Value: fmt.Sprintf("partial object {enabled?, idle_minutes? (%d–%d, default %d), min_compactions? (0–%d, default %d)}",
+				segmentrotate.MinIdleMinutes, segmentrotate.MaxIdleMinutes, segmentrotate.DefaultIdleMinutes, segmentrotate.MaxMinCompactions, segmentrotate.DefaultMinCompactions),
 		},
 		"assistant.idle_auto_compact_minutes": {
 			Title: "Idle time before compaction",
@@ -904,6 +917,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.interject_background":                "title_interject_background",
 	"assistant.claude_interactive":                  "title_claude_interactive",
 	"assistant.agent_tasks":                         "title_agent_tasks",
+	"assistant.wait_until":                          "title_wait_until",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
