@@ -90,7 +90,7 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 				id, got, want.logical, want.found, want.main, want.space, want.project)
 		}
 	}
-	wantAsked := []string{"conv-main", "conv-space", "conv-leader", "conv-plain", "root-a"}
+	wantAsked := []string{"conv-main", "conv-space", "conv-leader", "conv-plain", "root-a", "missing"}
 	if len(asked) != 1 || !reflect.DeepEqual(asked[0], wantAsked) {
 		t.Fatalf("place facts asked = %v, want one batch %v", asked, wantAsked)
 	}
