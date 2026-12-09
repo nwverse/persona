@@ -365,10 +365,16 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if p.ProtocolVersion == "" {
 			p.ProtocolVersion = "2025-06-18"
 		}
-		instructions := "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
-			"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
-			"mail_send asks the user to approve on the phone before sending."
-		instructions = initializeInstructions(ctx, instructions, p.ClientInfo.Name)
+		var instructions string
+		if mcpScope() == nodeclient.MCPScopeDesktop {
+			instructions = "Persona Desktop tools let this Antigravity Desktop conversation publish web pages (web_publish) " +
+				"through the user's Persona hub. First publishes create a draft that waits for the owner's confirmation before going live."
+		} else {
+			instructions = "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
+				"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
+				"mail_send asks the user to approve on the phone before sending."
+			instructions = initializeInstructions(ctx, instructions, p.ClientInfo.Name)
+		}
 		return map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
@@ -472,6 +478,9 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		}
 		if set := toolSet(); set != "" {
 			call["tool_set"] = set // the node runs no tool outside the narrower set here (node/hooks.go)
+		}
+		if scope := mcpScope(); scope != "" {
+			call["mcp_scope"] = scope
 		}
 		if mcpWaitFrom(ctx) != nil {
 			call["wait_updates"] = true // an older node ignores this and returns only its final line
@@ -615,6 +624,9 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 	if set := toolSet(); set != "" {
 		req["tool_set"] = set // a supervision round's narrower set (node/assistant_round.go)
 	}
+	if scope := mcpScope(); scope != "" {
+		req["mcp_scope"] = scope
+	}
 	line, err := dialNode(ctx, req)
 	if err != nil {
 		return toolSnapshot{}, fmt.Errorf("Persona node is not reachable: %w", err)
@@ -743,6 +755,9 @@ func isGuest() bool { return identity.Getenv("PERSONA_GUEST") == "1" }
 // toolSet is the narrower tool set the process was started with (PERSONA_TOOL_SET: "supervise", a background
 // supervisor's round, node/assistant_round.go); "" for the whole list.
 func toolSet() string { return identity.Getenv("PERSONA_TOOL_SET") }
+
+// mcpScope names a scoped MCP server registration (PERSONA_MCP_SCOPE: "desktop" for Antigravity Desktop).
+func mcpScope() string { return strings.TrimSpace(identity.Getenv("PERSONA_MCP_SCOPE")) }
 
 func sessionID() string {
 	if id := identity.Getenv("PERSONA_SESSION_ID"); id != "" {

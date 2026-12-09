@@ -276,6 +276,17 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case assistantwire.NodeTerminalReclaim:
+		var q assistantwire.TerminalReclaimQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, true, err
+		}
+		return assistantwire.TerminalReclaimReply{
+			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
+		}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
 		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params)
 		return out, true, err
@@ -483,7 +494,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			delete(out, "tool_visibility")
 		}
 		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene (Agents too).
-		if tools, ok := out["tools"].([]proto.Tool); ok {
+		if tools, ok := out["tools"].([]proto.Tool); ok && p.ToolSet != assistantwire.ToolSetDesktop {
 			guest := p.Guest || s.isGuest(ctx, machine, session)
 			deferring := p.Assistant && !guest
 			if s.ToolFoldingOn(ctx) {
@@ -675,12 +686,9 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
-	case assistantwire.EventArtifactDraftSettled:
-		var ev assistantwire.ArtifactDraftSettledEvent
-		if json.Unmarshal(params, &ev) == nil {
-			if wp := s.modules.WebPublish(); wp != nil {
-				wp.OnDraftSettled(ev)
-			}
+	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
+		if wp := s.modules.WebPublish(); wp != nil {
+			wp.OnHubEvent(name, params)
 		}
 	default:
 		return false

@@ -33,6 +33,17 @@ final class AppModel {
     @ObservationIgnored private let hubSelectionDefaults: UserDefaults
     /// The credentials upgrade in flight (upgradeCredentials).
     @ObservationIgnored var credentialsUpgrade: Task<Void, Never>?
+    /// The overview section a chat opens on once, as it appears (a completion notice's View, #25811): read and cleared
+    /// by that chat (`takeOverviewRequest`). Not observed: no view redraws for it.
+    @ObservationIgnored private var overviewRequest: (key: SessionKey, focus: SessionOverviewSection)?
+
+    func requestOverview(_ key: SessionKey, focus: SessionOverviewSection) { overviewRequest = (key, focus) }
+
+    func takeOverviewRequest(for key: SessionKey) -> SessionOverviewSection? {
+        guard let r = overviewRequest, r.key == key else { return nil }
+        overviewRequest = nil
+        return r.focus
+    }
     /// Pairing tokens this launch traded for the device's own, to that token (DeviceCredentialTrade): a socket or a
     /// pairing link still on one goes on with the device's.
     @ObservationIgnored var tradedTokens: [String: String] = [:]
@@ -799,13 +810,13 @@ final class AppModel {
     /// reads on that alone and not on every push (#11516's page).
     private(set) var hubHellos = 0
     private(set) var healthIntakeRevision = 0
-    /// Reads the places again (`GET /api/v1/extensions/-/ui`, the default manager's): what `assistant_pages` and the
-    /// Dashboards switch run (#15017). The request and its decoding are the slots' own async work, off this call; tests
-    /// replace it.
-    @ObservationIgnored var reloadExtensionPlaces: @MainActor () async -> Void = { await ExtensionSlots.shared.reload() }
+    /// Reads the matching catalog again when the default assistant's Dashboards places change.
+    @ObservationIgnored var reloadExtensionPlaces: @MainActor (ExtensionSlots.Source) async -> Void = {
+        await ExtensionSlots.shared.reload(for: $0)
+    }
     /// A places read is under way, and another change came while it was: one more read follows it, never one per event.
     @ObservationIgnored private var extensionPlacesReading = false
-    @ObservationIgnored private var extensionPlacesAgain = false
+    @ObservationIgnored private var pendingExtensionPlaces: ExtensionSlots.Source?
     /// Numbers the tree reads in the order they were asked; `directionTreeLanded` is the newest one whose answer was
     /// taken. An answer older than that is dropped; a read that fails moves neither, so it never makes an earlier
     /// good answer count as stale.
@@ -2526,13 +2537,15 @@ final class AppModel {
     /// The places changed on the hub (`assistant_pages`, the Dashboards switch): read them again. A change that comes while
     /// a read is under way makes one more read after it, so a burst costs two reads and the last answer is the newest.
     func extensionPlacesChanged() {
-        guard !extensionPlacesReading else { extensionPlacesAgain = true; return }
+        guard assistantManagerID == nil else { return }
+        pendingExtensionPlaces = ExtensionSlots.source(self)
+        guard !extensionPlacesReading else { return }
         extensionPlacesReading = true
         Task {
-            repeat {
-                extensionPlacesAgain = false
-                await reloadExtensionPlaces()
-            } while extensionPlacesAgain
+            while let source = pendingExtensionPlaces {
+                pendingExtensionPlaces = nil
+                if source == ExtensionSlots.source(self) { await reloadExtensionPlaces(source) }
+            }
             extensionPlacesReading = false
         }
     }
@@ -2663,8 +2676,8 @@ final class AppModel {
     /// An Agent opened from inside a page (a Brief card, Knowledge, a to-do, a meeting, a card in a conversation): a
     /// drill-down (#9971, #12006). `push` puts the chat on top of that page, with Back to it, and the sidebar's selection
     /// stays: the conversation's path (`pushInboxChat`), or a page's own destination (`pushedAgentChat`). A folded child
-    /// opens as its parent with its card shown, as `open` does. With no `push` (the Agents tab's own list, the Mac, the
-    /// sidebar, a sheet), another hub's Agent or a Persona conversation, it opens as `open` does.
+    /// opens as its parent with its card shown, as `open` does. With no `push`, for another hub's Agent, or for a Persona
+    /// conversation, it opens as `open` does.
     func openInPage(_ key: SessionKey, push: ((SessionKey) -> Void)?) {
         guard let push, key.group == (hub?.group ?? ""), session(key)?.assistant != true, key != assistantMain else {
             open(key)
@@ -4799,8 +4812,7 @@ final class AppModel {
             if isHub, let hubAPI = api, assistantShows(nil) { Task { await refreshDirectionTree(hubAPI) } }
             if isHub, agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         case .assistantPages:
-            // The kept Dashboards pages changed (#15017): the drawer's and the sidebar's places are read again. Only the
-            // default manager of the hub shown has them (`ExtensionSlots.shared` names none).
+            // Dashboards pages belong to the default assistant of the Hub that sent the event.
             if isHub { extensionPlacesChanged() }
         case .navigation(let data):
             #if os(iOS) && canImport(PersonaNavigationSchedules)
@@ -4850,8 +4862,9 @@ final class AppModel {
         case .extensionAuth(let id, let auth, let manager):
             if isHub { ExtensionAuthStore.shared.received(id, auth, manager: pushedBy(manager)) }
         case .pluginBadge(let plugin, let id, let badge, let manager):
-            // The places are the default manager's (`…/-/ui` names none): another manager's badge is not theirs.
-            if isHub, pushedBy(manager) == nil { ExtensionSlots.shared.received(plugin: plugin, id: id, badge: badge) }
+            if isHub {
+                ExtensionSlots.shared.received(plugin: plugin, id: id, badge: badge, group: group, manager: pushedBy(manager))
+            }
         case .extensionInvalidate(let ext, let id):
             ExtensionUIRegistry.shared.invalidate(extension: ext, ui: id, group: group)
             if isHub, ext == textLookup.state.extensionID { textLookup.refresh() }
@@ -4982,8 +4995,8 @@ final class AppModel {
             interactionResolvedOccurrence(id, assistant: assistant, createdAt: createdAt, group: group)
         case .interactionReanswered(let id, let answers):
             noteReanswer(group.isEmpty ? id : group + "|" + id, answers)
-        case .toolCall(let callID, let name, let args):
-            Task { await runPhoneTool(callID: callID, name: name, args: args, group: group) }
+        case .toolCall(let callID, let name, let args, let autonomous):
+            Task { await runPhoneTool(callID: callID, name: name, args: args, autonomous: autonomous, group: group) }
         case .hookEvent:
             break
         case .error(let key, let message):
@@ -5101,7 +5114,9 @@ final class AppModel {
 
     // MARK: Phone tools
 
-    private func runPhoneTool(callID: String, name: String, args: JSONValue, group: String) async {
+    /// autonomous: the hub's full-autonomy flag; `PhoneToolRegistry.call` checks it again and only then skips the card,
+    /// so such a call never waits in `phoneConfirmations` behind another write's card.
+    private func runPhoneTool(callID: String, name: String, args: JSONValue, autonomous: Bool, group: String) async {
         #if DEBUG && (os(iOS) || os(visionOS))
         if name == RuntimeCLI.hubTool {
             let (text, isError) = await RuntimeCLI.runFromHub(args)
@@ -5110,7 +5125,7 @@ final class AppModel {
             return
         }
         #endif
-        let (content, isError) = await PhoneToolRegistry.call(name: name, args: args) { [weak self] summary in
+        let (content, isError) = await PhoneToolRegistry.call(name: name, args: args, autonomous: autonomous) { [weak self] summary in
             await self?.confirm(summary) ?? false
         }
         guard let data = try? JSON.encoder.encode(content), let arr = try? JSONSerialization.jsonObject(with: data) else { return }
@@ -5399,7 +5414,10 @@ final class AppModel {
         guard allowSend(key), let api = api(key.group), let session = session(key), let queue = session.queued,
               queue.indices.contains(index), index < session.ownQueuedCount else { return }
         do {
-            let response = try await api.editQueue(key, keep: queue.indices.filter { $0 < session.ownQueuedCount && $0 != index })
+            let response = try await api.editQueue(
+                key, keep: queue.indices.filter { $0 < session.ownQueuedCount && $0 != index },
+                expectedQueue: session.isCodex ? Array(queue.prefix(session.ownQueuedCount)) : nil
+            )
             let pulled = response.queue
             let taken = pulled.indices.contains(index) ? pulled[index] : nil
             // A Persona hub returns its photos with the queue. An Agent queue has only text, so use this phone's outbox.

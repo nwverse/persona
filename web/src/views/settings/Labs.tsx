@@ -1,5 +1,6 @@
 // Settings › Labs (#9877, docs/web/web.md "Labs") admits a temporary trial or a stable/new implementation choice.
-// Keep the stable default and a lossless rollback. Link a tracking issue with a plan to graduate or remove the trial.
+// Start with the stable default, and keep a lossless rollback for at least one stable release after the default flips.
+// Link a tracking issue with a plan to graduate or remove the trial.
 // Put permanent module switches in General and other lasting preferences in their owning category. Keep irreversible
 // changes, internal debug controls and placeholder demos out of Labs. ConfigurationForm draws each trial's source.
 import { useLayoutEffect, useState, useSyncExternalStore } from "react";
@@ -23,6 +24,7 @@ import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { settingsV2LabsSource } from "../../lib/labs-settings-v2";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { visualAnswersLabsSource } from "../../lib/labs-visual-answers";
+import { worktreeBuildCacheLabsSource } from "../../lib/labs-worktree-build-cache";
 import { getTodosV2State, subscribeTodosV2State, todosV2LabsSource } from "../../lib/labs-todos-v2";
 import { sameManager, shownManager, useChosenManager, useKnownDefault, useShownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
@@ -138,6 +140,9 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
             ? null : card(id, assistantSources[id](manager)))}
           <div key={`labs:assistant-visual-answers:${manager}`} className="mb-6">
             <ConfigurationForm source={visualAnswersLabsSource(manager)} tocTitle={labTocTitle} />
+          </div>
+          <div key={`labs:assistant-worktree-build-cache:${manager}`} className="mb-6">
+            <ConfigurationForm source={worktreeBuildCacheLabsSource(manager)} tocTitle={labTocTitle} />
           </div>
         </>
       ) : <Loading />}

@@ -1149,6 +1149,8 @@ func (f *fakeHub) setSessions(machine string, list ...proto.Session) {
 	f.mu.Unlock()
 }
 
+func init() { hookPromptSyncWait = 2 * time.Second } // a hook whose prompt never reaches a fake transcript waits this long
+
 func (f *fakeHub) setItems(items ...proto.Item) {
 	f.mu.Lock()
 	f.items = items
@@ -1224,8 +1226,8 @@ func (f *fakeHub) watcherReadAfter(from int, sid string) string {
 func runWatcherGoroutine() (string, bool) {
 	buf := make([]byte, 1<<14)
 	stack := string(buf[:runtime.Stack(buf, false)])
-	header, _, _ := strings.Cut(stack, " [")
-	return header, strings.Contains(stack, ".WatchScheduledRun(")
+	id, _, _ := strings.Cut(strings.TrimPrefix(stack, "goroutine "), " ") // the id alone: GOTRACEBACK=system adds a changing m=
+	return "goroutine " + id, strings.Contains(stack, ".WatchScheduledRun(")
 }
 
 func (f *fakeHub) callCount() int {

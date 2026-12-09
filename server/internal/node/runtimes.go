@@ -158,6 +158,12 @@ type runtimeHello struct {
 		// BinaryUpdate: runtime.binary_update updates the companion's CLI binary path in place so new sessions
 		// spawn on the updated binary immediately while active turns finish on their existing workers (#21106).
 		BinaryUpdate bool `json:"binary_update,omitempty"`
+		// VerifySession: session.verify checks on demand whether a session is currently active in the runtime
+		// (closing the Turn-1 polling gap and revoking archived/deleted sessions immediately).
+		VerifySession bool `json:"verify_session,omitempty"`
+		// ResolveCall: session.resolve_call correlates an active tool call to a single live session when MCP
+		// _meta or OS process environment is unavailable; fails closed on zero or multiple matches.
+		ResolveCall bool `json:"resolve_call,omitempty"`
 	} `json:"caps"`
 	// CodexClaims are the Codex app-server instances the runtime serves itself, which the node leaves to it
 	// (codex_instance_claims.go): a runtime on the socket's, never a daemon's.
@@ -196,10 +202,12 @@ type runtimeConn struct {
 	// pi in a herdr pane, pi.go), how the terminal engine resumes one it lists offline (resume_argv), the Claude
 	// session whose transcript holds a session's conversation (transcript: a runtime running Claude Code through its
 	// SDK, Paseo; runtimetranscript.go), and the Codex thread a session's conversation is (codex_thread: a runtime
-	// running Codex, Paseo; runtimecodex.go).
+	// running Codex, Paseo; runtimecodex.go), and the Claude sessions that conversation ran in before it
+	// (earlier_transcripts: a T3 Code thread whose provider thread was replaced; runtimetranscript.go).
 	panes       map[string]string
 	resume      map[string][]string
 	transcripts map[string]string
+	earlier     map[string][]string
 	// stopCauses are stop causes observed for runtime-owned sessions Persona did not start. They stay on this
 	// connection: such sessions have no node session record (see stateFile), and a reconnect loses this observation.
 	stopCauses map[string]proto.StopCause
@@ -238,9 +246,10 @@ type runtimeConn struct {
 	// pid is the process at the other end of the runtime socket; 0 when not known (a daemon's link, the Orca bridge,
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
 	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
-	pid      int
-	procID   osproc.ProcIdentity
-	hostPIDs []int
+	pid         int
+	procID      osproc.ProcIdentity
+	hostPIDs    []int
+	hostProcIDs map[int]osproc.ProcIdentity
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -309,6 +318,26 @@ func (h *runtimeConn) supportsBinaryUpdate() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.BinaryUpdate
+}
+
+// supportsVerifySession reports whether the runtime answers session.verify for on-demand liveness checks.
+func (h *runtimeConn) supportsVerifySession() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready && h.daemon == "" && h.hello.Caps.VerifySession
+}
+
+// supportsResolveCall reports whether the runtime answers session.resolve_call for live-step attribution.
+func (h *runtimeConn) supportsResolveCall() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready && h.daemon == "" && h.hello.Caps.ResolveCall
 }
 
 // agent is the agent its sessions run.

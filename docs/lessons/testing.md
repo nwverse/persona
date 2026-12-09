@@ -565,6 +565,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
 - pgx cancels a statement whose context ends: it sends Postgres a cancel request over a new connection, then closes the old one. A cleanup that must return by a deadline should stop waiting there, not cancel. A cancelled `DROP DATABASE` that was waiting on a checkpoint is lost, while Postgres finishes a statement whose client has gone (`client_connection_check_interval` 0). Until #20956, 9 of 11 run databases a hub deploy left behind were drops cancelled at the 30 s deadline (`dbtest.dropAll`).
+- In a run under `dbtest.Main`, `dbtest.Return` closes the test's sessions and renames the database before it returns, and checks and empties it after, while the next tests run (#26136). `Copy` waits for a check under way of the same template rather than hand out a database not yet checked, and `Main` waits for the checks before the run's `done` drops the databases. A test followed by tests with no database of their own no longer waits the check (about 0.1 s) in its cleanup; tests of one template back to back gain nothing, because the next `Copy` waits for it. A database refused then is reported only in `Main`'s `-v` summary, after the test ended: a fixture passes `dbtest.ForTest(ctx, t.Name())` to `Return` so that the summary names the test.
 
 ## An edit a watcher must see once is written whole (2026-11-13, #2174)
 
@@ -1607,3 +1608,21 @@ summary's `setup` / `environment` / `import` sums show where the time went.
 before `hubNodeBinary`, which builds a node with the go tool, skipped with "no go tool" on every machine, so its
 expectation went stale unnoticed (its node had since become a resident one, updated over the update protocol, not
 ssh). Build fixtures before replacing `PATH`, and read `-v` output for `SKIP` before counting a new test as run.
+
+## Ten iOS UI tests red on `main`, none of them a regression (2026-12-09, #26638–#26642, #26693)
+
+Every one had followed an intended change or never passed: the PRs that broke or added them said the native UI tests
+were not run (#4333, #14667, #18144). Before calling such a red a regression, undo only the suspected change on the
+same base and rerun the unchanged test. The traps that kept them red:
+
+- **Flags come from the file's comments.** A run that starts the mocks itself reads a class's `MOCK_*` flags from its
+  file's comments, the first value of each flag. A case that needs other flags than its class (the work line at the
+  oldest end wants `MOCK_LONG_HISTORY=oldest`) gets a file of its own (`UnfoldOldestTests`).
+- **The mock's MacBook agents belong to its second assistant** (`m-3fa21c`). With several assistants the Agents list
+  shows the current one's only (#5587), so a test that looks for the review or widget agent there runs against
+  `MOCK_MANAGERS=1` (`WorkflowUITests`, as `AgentsListTests`).
+- **A finished turn's tool calls fold into its work summary** (#2753), the Workflow call's card with them: open the
+  summary first. `-holdChromeOpen` only stops the chat's header folding by itself; a drag toward the newest still folds
+  it, so measure from whichever top is on screen.
+- **On a phone in the Separate layout** (what `launchPinned()` runs) the conversation menu is on the switch's Assistant
+  segment (`shell-assistant`), not `persona-avatar`, and that menu's items reach the accessibility tree by name only.

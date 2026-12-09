@@ -5,7 +5,7 @@ extension SettingsPage {
     @MainActor func belongsToCurrentAssistant(in model: AppModel) -> Bool {
         switch self {
         case .models, .agents, .labs, .assistant, .assistantProfile, .defaultPermissions, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
-             .integrations, .connectors, .plugins, .channels,
+             .integrations, .connectors, .plugins, .channels, .extensionSlot,
              .mail, .feishuBot, .sent, .skills,
              .knowledgeSelection, .pluginMarket, .marketExtension, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
             true
@@ -282,7 +282,7 @@ struct SettingsAboutPage: View {
             Section { LabeledContent("Version", value: version) }
             DevModeSection()
             Section {
-                DisclosureSection("Diagnostics", isExpanded: $diagnosticsOpen) {
+                DisclosureSection(isExpanded: $diagnosticsOpen) {
                     LabeledContent("Build") { Text(commit).font(Theme.Font.code).textSelection(.enabled) }
                     if let check {
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -291,8 +291,9 @@ struct SettingsAboutPage: View {
                         }
                         .accessibilityIdentifier("settings-new-chat-check")
                     }
+                } label: {
+                    Text("Diagnostics").accessibilityIdentifier("settings-diagnostics")
                 }
-                .accessibilityIdentifier("settings-diagnostics")
             }
             #if DEBUG
             DebugInfoSection()

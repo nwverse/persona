@@ -19,7 +19,8 @@ import { sendLinkText } from "../lib/drafts";
 import { LINK_TEXT_MAX, LINK_TEXT_PAGE, linkTextParam, readLinkText, withoutLinkText } from "../lib/link-text";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
 import { effectiveLauncher, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickedStartMachine, pickEffort, pickLauncher, pickServiceTier, pickStartMachine, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
-import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
+import { ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher } from "../lib/assistant-models";
+import { assistantLaunchers } from "../lib/session-models";
 import { adoptedConversation, noteSent, outboxMessage } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
 import { cx, EASE, IconButton, Loading, toast } from "../ui/atoms";
@@ -59,6 +60,18 @@ export const SLOW_START_MS = 8000;
 const MOVE_MS = 220;
 const NO_SESSIONS: never[] = [];
 const noop = () => {};
+
+/** The /persona/new page starts a standalone one-off conversation, so the top-right line must not report the main
+ *  chat's runtime ("Main chat hasn't started yet", UX review G21): it names the fresh conversation instead. */
+function NewChatStatus() {
+  return (
+    <div className="flex shrink-0 justify-end px-3 pb-1 sm:px-4">
+      <span data-new-chat-status className="rounded-control px-2 py-1 text-xs text-ink-3">
+        {t("personaassistant.new_chat_status")}
+      </span>
+    </div>
+  );
+}
 
 // @ in a new conversation: other sessions as context; no chat yet, so no files it touched (typed / and ~ paths still browse)
 
@@ -350,9 +363,16 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
 
   const startOnce = async (out: Outgoing): Promise<boolean> => {
     // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
-    const launcher = pickedLauncher(NEW_CONVERSATION);
+    const selected = pickedLauncher(NEW_CONVERSATION);
     const route = pickedExecutionRoute(NEW_CONVERSATION);
     const targetMachine = !main ? pickedStartMachine() : undefined;
+    const { info } = assistantLaunchers(targetMachine || assistant?.machine_id || "");
+    const offered = findAssistantLauncher(info, selected);
+    if (selected && info && !offered && canonicalLauncher(selected) !== "claude") {
+      setFailure({ code: "", error: t("chat-modelpill.draft_launcher_unavailable", { launcher: selected }) });
+      return false;
+    }
+    const launcher = offered?.name ?? (selected && canonicalLauncher(selected));
     const machine_id = targetMachine && targetMachine !== assistant?.machine_id ? targetMachine : undefined;
     // written for the manager shown now: its retries go there even if the switcher moves meanwhile
     const chosen = chosenManager() ?? undefined;
@@ -443,7 +463,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
         </button>
       </header>
       )}
-      <MainRuntimeSlot starting={Boolean(main && sending)} />
+      {main ? <MainRuntimeSlot starting={Boolean(main && sending)} /> : <NewChatStatus />}
       {main && <MainRotationNotice manager={manager} />}
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
         <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>

@@ -4,7 +4,7 @@
 // a task, quick results, the action bar above the composer and the route chip. The trays' rows, a row's actions, the
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
 import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
 import { withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
@@ -52,6 +52,7 @@ import { Button, Collapse, cx, Loading } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 // A morning/evening briefing card (views/assistant/Brief.tsx) loads with the first `brief` item, not with the first
 // screen; a task's open acceptance ask loads its AcceptRow through NeedsYouPart (TaskDecision.tsx already imports it).
@@ -614,15 +615,17 @@ const LazyDecisionDock = lazyPage(() => import("./DecisionPager").then((module) 
 const LazyAssistantTray = lazyPage(() => import("./AssistantTrayContents").then((module) => module.AssistantTrayContents));
 
 export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownAsks = NO_ASKS, turnAsks = NO_ASKS,
-  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying }: {
+  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying, onDecisionCardShownChange }: {
   conversation: string; ownAsks?: Interaction[]; turnAsks?: readonly Interaction[]; taskDecisions?: readonly DecisionCard[]; focusDecision?: string; inCall?: boolean;
   turnItems?: readonly Item[]; openDecisionSource?: (card: DecisionCard, target?: string) => void; sourceOpen?: boolean;
   decisionScroll?: React.RefObject<DecisionScroll | null>; jump?: ReactNode; replying?: boolean;
+  onDecisionCardShownChange?: (shown: boolean) => void;
 }) {
   const [tray, setTrayNow] = useState<AssistantTray | null>(null);
   // the Needs you rows opened in place (#5569), by key; every row is folded again when the tray changes
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
   const bar = useRef<HTMLDivElement>(null);
+  const entriesRow = useSidewaysRow();
   const lastOwn = useRef<string | null>(null);
   const clearTray = useCallback(() => {
     setTrayNow(null);
@@ -653,6 +656,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const summaryNow = useRef(summary); // what setTray reads, also from the listeners subscribed once per conversation
   summaryNow.current = summary;
   const hasDecisions = turnAsks.length > 0 || taskDecisions.length > 0;
+  const decisionCardShown = hasDecisions && pagerShown;
+  useLayoutEffect(() => {
+    onDecisionCardShownChange?.(decisionCardShown);
+  }, [onDecisionCardShownChange, decisionCardShown]);
+  useEffect(() => () => onDecisionCardShownChange?.(false), [onDecisionCardShownChange]);
   const revealDecision = useRef<((id: string) => boolean) | null>(null);
   const manager = useShownManager();
   const plans = useFeed((s) => s.plans);
@@ -748,6 +756,16 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   }, [conversation]);
   const clearerReview = useSyncExternalStore(subscribeReviewReportLab, reviewReportLab, () => false);
   const labels: Record<AssistantTray, string> = { needs: t("lib-state-labels.needs_you"), verify: t("assistant-tasks.tray_verify"), running: t("assistant-tasks.tray_running"), parked: t("todos.section_parked"), review: t(clearerReview ? "assistant-tasks.tray_review_assistant" : "assistant-tasks.tray_review"), finished: t("assistant-tasks.tray_finished"), wrapup: t("assistant-tasks.tray_wrapup"), summary: t("assistant-tasks.tray_summary") };
+  const tips: Record<AssistantTray, string> = {
+    needs: t("assistant-tasks.tray_tip_needs"),
+    running: t("assistant-tasks.tray_tip_running"),
+    verify: t("assistant-tasks.tray_tip_verify"),
+    parked: t("assistant-tasks.tray_tip_parked"),
+    review: t("assistant-tasks.tray_tip_review"),
+    finished: t("assistant-tasks.tray_tip_finished"),
+    wrapup: t("assistant-tasks.tray_tip_wrapup"),
+    summary: t("assistant-tasks.tray_tip_summary"),
+  };
   // Parked is a peer, not folded inside In progress; keep an emptied tray reachable until it closes. To verify
   // (`user_check`) sits beside In progress as a calm non-attention entry while present. Finished comes last, as what
   // just finished comes after the unfinished work on the To-dos page (#10922).
@@ -789,14 +807,16 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
             data-tray-entry={key}
             aria-expanded={open}
             aria-controls={open ? trayId : undefined}
+            title={tips[key]}
+            aria-description={tips[key]}
             onClick={() => setTray(open ? null : key)}
             // the open entry is the selected segment of the site's segmented control (the raised surface and its
             // hairline, #24551); what waits on you stands out by its mark and its count, on the same field as the rest
-            className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-surface text-ink shadow-btn" : quiet ? "bg-field text-ink-3 hover:bg-hover" : key === "verify" || key === "review" || key === "parked" || key === "finished" || key === "summary" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover",
+            className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-surface text-ink shadow-btn" : quiet ? "bg-inset/80 text-ink-3 shadow-hairline hover:bg-hover hover:text-ink-2" : key === "verify" || key === "review" || key === "parked" || key === "finished" || key === "summary" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover",
               fresh && !open && "shadow-ring-new")}
           >
             {/* In progress is the sidebar's Working mark (shape and color), so the same state reads the same in both */}
-            {key === "running" && !quiet ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3" : TRAY_DOT[key])} />}
+            {key === "running" && !quiet ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3 opacity-40" : TRAY_DOT[key])} />}
             <span>{labels[key]}</span>
             {counts[key] > 0 && <span data-tray-entry-count className={cx("tabular-nums", key === "needs" ? "font-semibold text-status-needs-ink" : "text-ink-2")}>{counts[key]}</span>}
             {fresh && <span data-summary-new className="size-1.5 shrink-0 rounded-full bg-accent"><span className="sr-only">{t("assistant-tasks.summary_new")}</span></span>}
@@ -813,7 +833,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       <Suspense fallback={<div className="flex h-11 shrink-0 items-center justify-center"><Loading /></div>}>
         <LazyDecisionDock turnAsks={turnAsks} taskDecisions={taskDecisions} focusDecision={focusDecision} clearTray={clearTray} decisionId={decisionId}
           turnItems={turnItems} conversation={conversation} openDecisionSource={openDecisionSource} inCall
-          sourceOpen={sourceOpen} trayOpen={Boolean(tray)} capsule={DOCK_CAPSULE} revealRef={revealDecision} ownEntry={ownDecisionEntry} />
+          sourceOpen={sourceOpen} trayOpen={Boolean(tray)} capsule={DOCK_CAPSULE} revealRef={revealDecision} ownEntry={ownDecisionEntry} onShownChange={setPagerShown} />
       </Suspense>
     );
   }
@@ -836,7 +856,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
           takes it back, as the dock's did for the focus ring, so a large font scrolls sideways instead of clipping
           either. */}
       <div className="flex shrink-0 items-center gap-2">
-        <div className="scrollbar-none -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1.5">
+        <div ref={entriesRow} className="scrollbar-none -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1.5">
           <span ref={setEntrySlot} className="contents" />
           {capsules}
         </div>

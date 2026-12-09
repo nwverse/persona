@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.",
+  "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -45,11 +45,11 @@
             },
             "skip_project_memory": {
               "type": "boolean",
-              "description": "default false; true skips project/direction memory in prompt"
+              "description": "default false; true: no project/direction memory in prompt"
             },
             "pool": {
               "type": "string",
-              "description": "pool id/alias"
+              "description": "id/alias"
             },
             "machine": {
               "type": "string",
@@ -84,8 +84,7 @@
                   }
                 },
                 "require_hub": {
-                  "type": "boolean",
-                  "description": "default false"
+                  "type": "boolean"
                 },
                 "workload": {
                   "type": "string",
@@ -113,7 +112,6 @@
                 "string",
                 "object"
               ],
-              "description": "new/none/scratch or object",
               "oneOf": [
                 {
                   "type": "string",
@@ -122,6 +120,32 @@
                     "none",
                     "scratch"
                   ]
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "none"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "none": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "scratch"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "scratch": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
                 },
                 {
                   "type": "object",
@@ -215,12 +239,10 @@
               ]
             },
             "runtime": {
-              "type": "string",
-              "description": "runtime"
+              "type": "string"
             },
             "channel": {
-              "type": "string",
-              "description": "channel"
+              "type": "string"
             },
             "capability": {
               "type": "string",
@@ -229,8 +251,7 @@
                 "plan",
                 "workspace",
                 "full"
-              ],
-              "description": "capability"
+              ]
             },
             "launcher": {
               "type": "string",
@@ -242,7 +263,7 @@
             },
             "model": {
               "type": "string",
-              "description": "model id/alias"
+              "description": "id/alias"
             },
             "model_aliases": {
               "type": "object",
@@ -259,8 +280,7 @@
                 "plan",
                 "auto",
                 "bypassPermissions"
-              ],
-              "description": "empty: default"
+              ]
             },
             "role": {
               "type": "string",
@@ -281,15 +301,15 @@
                 "goal",
                 "teamwork"
               ],
-              "description": "agy only; empty: none"
+              "description": "agy only"
             },
             "multi_issue_report": {
               "type": "boolean",
-              "description": "multi-issue; needs findings"
+              "description": "needs findings"
             },
             "readonly": {
               "type": "boolean",
-              "description": "true: no edits/writes"
+              "description": "true: no writes"
             },
             "work_mode": {
               "type": "string",
@@ -313,7 +333,7 @@
             },
             "user_requested": {
               "type": "boolean",
-              "description": "only if the latest user message asked"
+              "description": "only if the user's last message asked"
             },
             "owner_step": {
               "type": "string",
@@ -321,8 +341,7 @@
                 "money",
                 "outward",
                 "irreversible"
-              ],
-              "description": "needs owner Start"
+              ]
             },
             "why": {
               "type": "string",
@@ -334,7 +353,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable results in Chinese. Required for guided writes; model-led may omit (review against prompt)."
+              "description": "Checkable results (Chinese). Guided writes require; model-led optional."
             },
             "goal": {
               "type": "string",
@@ -346,11 +365,11 @@
               "items": {
                 "type": "string"
               },
-              "description": "Forbidden actions or areas, in Chinese."
+              "description": "Forbidden actions/areas (Chinese)."
             },
             "due": {
               "type": "string",
-              "description": "date, RFC3339 or 2h/3d"
+              "description": "RFC3339 or 2h/3d"
             },
             "continues": {
               "type": "string",
@@ -411,12 +430,10 @@
               "enum": [
                 "human",
                 "autonomous"
-              ],
-              "description": "to-do audience"
+              ]
             },
             "direction_id": {
-              "type": "string",
-              "description": "direction id"
+              "type": "string"
             },
             "part_of": {
               "type": "string",
@@ -439,7 +456,7 @@
             },
             "tier": {
               "type": "string",
-              "description": "optional preset; explicit launcher/model/effort/speed override"
+              "description": "preset; launcher/model/effort/speed win"
             },
             "speed": {
               "type": "string",

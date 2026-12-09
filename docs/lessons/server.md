@@ -740,6 +740,8 @@ Reject nonpublic paths before proxying and pin the upstream sharing authority;
 strip credentials in both directions and protect local gateway errors too.
 Changing `sharing.public_origin` on disk does not hot-reload the running hub.
 Use its normal release/configuration lifecycle, not an unrelated reload endpoint.
+The sharing site set in the app (#26515) is the live path: it is checked against the
+same rules and handed to the managers at once (docs/server/agent-sharing.md).
 A loopback proxy also shares the upstream's aggregate IP budget unless a separately
 reviewed trusted-address protocol is in place; do not silently trust X-Forwarded-For.
 
@@ -2898,6 +2900,22 @@ An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`,
 - A writer that knows the answer's size grows the bus recorder once (`recorder.Grow`) instead of letting the buffer double as the pieces come: at 400 items the GET allocates 594 KB for a 542 KB answer.
 - `BusHub.request` built `fleetHandler(d.Handler(s))`, two ServeMuxes with twenty routes, for every relayed request: 0.13 ms and 43 KB each. Route registration that only stores closures can be done once per service (`BusHub.httpHandler`); rebuild when the service changes and test that the new service is the one answering.
 
+## Hot paths: parsing the same Inbox task refs on every pass (2026-12-09, #26352)
+
+- A 60-second profile of an idle manager attributed about 670 ms of CPU (23%) to `linkInboxTaskURLs`. Parsing closing
+  claims took about 320 ms, and matching item refs took about 180 ms. String concatenation and copying accounted for
+  about 250 ms in that profile. On the devbox, `BenchmarkInboxTaskLinkPass` used 2,000 items and 200 tasks (`-count=5`).
+  The uncached pass took about 555 ms/op, 13.0 MB/op, and 23,636 allocs/op. The warm-cache pass took about
+  0.45 ms/op, 99 KB/op, and 667 allocs/op.
+- Keep parsed refs by item ID. Compare the original title, preview, context, URL, source, thread, and tags by value
+  before joining text. Parse from the saved inputs and keep an owned tag copy, since connector updates can edit tags
+  in place. On a hit, retain the current equal strings so the next comparison can share their backing bytes. Prune
+  deleted IDs on the next pass.
+- Build the task and closes indexes from current state. A PR's cached claims contribute only while the current
+  visibility check admits it. Manual rechecks also validate closing claims against the current items. The warm
+  lookup allocation test exercises both parsed results, and the pass benchmark builds the task index before timing
+  closes and matching.
+
 ## Embedded code: stored raw, copied per package, read whole on first use (2026-11-10, #3455)
 
 - `//go:embed` stores files as they are. The runtime packages (`server/internal/runtimepkg`) went into `personad`, `persona-node` and `persona-manager` raw: 1.63 MB, 1.06 MB of it one package's bundled bridge, and `runtime-sdk` three times over. Generate writes each `integrations/` directory a package takes as one gzipped tar, stored once however many packages take it: 425 KB. A release archive is gzipped anyway, so the download stays the same (within 0.1%); what shrinks is the binary on disk and in memory, by about 0.93 MB.
@@ -3614,3 +3632,27 @@ Scheduled cleanup and cross-machine dispatch both need a fresh identity and occu
 complete checkout. A cleanup retry can use the same operation after the Node records `Removed` for one member and
 a later removal fails. Check the remaining worktrees and send the original operation back to the Node. A test that
 calls Node cleanup directly misses the Manager gate that can prevent the retry from reaching the Node.
+
+## Searching a paged list, across managers that may not all search (2026-12-08, #25673)
+
+A client that filters the rows it has loaded misses everything on later pages: the Tasks list comes 50 a page, and a
+search over the loaded rows found almost nothing in Closed. The search went to the server (`GET /api/v1/tasks?q=`), and
+three choices kept it honest during rolling upgrades:
+
+- **A cursor names its search.** The page cursor carries a short digest of `q`, and a cursor read with other words is
+  `400 invalid_task_cursor`, so the pages of two searches never mix.
+- **A merged read refuses what it cannot answer whole.** An older manager ignores `q` and answers its whole list; merged
+  with a newer manager's filtered page, the client would show a page half searched. The hub checks every manager it would
+  ask and answers `409 task_search_unavailable` before asking any, and the clients fall back to searching the loaded rows
+  and say so. A roster read moments earlier does not rule this out: a manager can connect in between.
+- **Clients decide from the roster entries, not the hello.** An older hub forwards the default manager's hello features,
+  so its hello can name a capability its merge does not handle; its roster has no such field, so a client reading the
+  roster entries of the managers it reads stays on the safe side.
+
+## One rule on both sides of the module boundary: one fixture both tests read (2026-12-08, #25695)
+
+Personal To-dos needed the To-dos board's due buckets (overdue, due today, later) for its own list, but a module reaches
+the core only through `modapi` and cannot import `assistant/todo/duegroups`. The rule was written a second time in the
+module, and the board's table tests moved into `spec/fixtures/due-groups/cases.json`, which both packages' tests read
+(two time zones, the steps across a boundary, the machine's own zone, the empty answer's exact JSON). A change to either
+copy that the other does not make fails a test, which a note saying "keep these in step" would not do.

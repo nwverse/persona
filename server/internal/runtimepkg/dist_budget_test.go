@@ -338,7 +338,41 @@ func TestDistBudget(t *testing.T) {
 	// `pendingSends` promotion) across single/batch `invoke_subagent` receipts, `manage_subagents(list/kill/kill_all)`
 	// (including headered, spilled `output.txt` overflow preview, and truncated list outputs), and server restart
 	// notices (`antigravity/lib/{background,runtime}.js`) adds 1,068 B (463,496 B -> 464,564 B, measured with Go 1.27.1).
-	const budget = 464_564
+	// Keeping parked supervision intact across idle /compact and tracking delivery PRs through plain Worker replies
+	// (#26376, merge b0a04c81d7, closes #26344) extends the Antigravity session-row/report path in
+	// `antigravity/lib/runtime.js` with the standalone-compaction maintenance state and verified delivery-link
+	// fields (+6/-2 net lines; its compact.test.js change is a test file and is not packed). Measured in clean
+	// detached worktrees with Go 1.27.1: the #26376 parent 5653597612 is exactly 464,564 B (PASS), the #26376
+	// merge b0a04c81d7 is 464,643 B (over 464,564), and current main ecdaa48ac4 reproduces 464,643 B; the budget
+	// test file itself is unchanged in the interval and no other integrations/ packed file changed. Raise by the
+	// measured 79 B rather than weakening the gate (issue #26412).
+	// Prioritizing core leader supervision tools under the 26 KB folded-mode budget, validating wrongly nested
+	// top-level envelopes, forwarding `persona_call({query})`, and compacting default query search replies to <= 8 KiB
+	// in `integrations/antigravity/mcp-proxy.mjs` (#26405) adds 1,017 B (464,643 B -> 465,660 B, measured with Go 1.27.1).
+	// Classifying Antigravity HTTP 503 / "No capacity" errors as `turn_error_kind: "transient"` with
+	// `turn_error_code: "capacity_unavailable"` in `integrations/antigravity/lib/errors.js` (#26409) adds 26 B
+	// (465,660 B -> 465,686 B).
+	// Versioning supervision policy metadata (`.policy-meta.json`), refreshing stale templates on `!hasPolicy`
+	// resume while preserving direction notes, and startup/periodic orphan policy directory GC in
+	// `integrations/antigravity/lib/{policy,runtime}.js` (#26423) was first accounted as +2,204 B
+	// (465,686 B -> 467,890 B). That accounting omitted the already-merged #26520 growth below, and its
+	// increment against the actual #26520-inclusive tree measures 2,206 B.
+	// Scoped Persona tools (`web_publish`) for Antigravity Desktop conversations (#26520, merge 9ffa38e8)
+	// extends `integrations/antigravity/lib/desktop.js` (+243 lines) and
+	// `integrations/runtime-sdk/lib/runtime.js` (+39 lines; the added test files are not packed) by a measured
+	// 3,036 B (465,686 B -> 468,722 B, clean detached worktree, Go 1.27.1); the releasecheck-only gate did not
+	// run in ordinary PR CI so the ceiling was not moved in that PR.
+	// Correcting the chain to the measured generated size at the 2026-12-09 beta.10 preflight source
+	// (622cc99fa7, reproduced at main e263c54547): 468,722 B + 2,206 B = 470,928 B. Raise by the measured
+	// amount rather than weakening the gate (issue #26590).
+	// Clearing stale archivedIds in `integrations/antigravity/lib/desktop.js` when conversations are unarchived
+	// directly in Antigravity Desktop (#26705) adds 91 B (470,928 B -> 471,019 B).
+	// Throttling repeated/oscillating `summary_behind` unknown-status log churn, coalescing concurrent
+	// `createColdStartGate()` waits onto a single-flight window with adaptive cooldown backoff and busy-source
+	// reporting, attributing ACP `SIGTERM`/exit logs with explicit teardown reasons, and adding UTC RFC3339
+	// timestamps to `companion.mjs` (`antigravity/{companion.mjs,lib/{acp,runtime,start-gate}.js}`, #26408)
+	// adds 1,381 B (471,019 B -> 472,400 B, measured with Go 1.27.1).
+	const budget = 472_400
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
