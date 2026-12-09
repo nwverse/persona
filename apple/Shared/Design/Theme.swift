@@ -1180,10 +1180,11 @@ nonisolated enum Theme {
         static let labelDeadZone: CGFloat = 8
         static let labelFollow: CGFloat = 0.5
         static let labelFade: CGFloat = 10
-        /// The circle under the finger, and how small it gets as the finger slides toward cancel.
-        static let circle: CGFloat = 96
-        static let circleSlide: CGFloat = 300
-        static let circleSmallest: CGFloat = 0.4
+        /// The held mic stays in its slot (#26755): this much larger at rest, this size at the cancel distance.
+        static let micEmphasis: CGFloat = 1.06
+        static let micAtCancel: CGFloat = 0.9
+        /// What is heard wraps over at most this many lines above the status row, the newest words kept.
+        static let transcriptLines = 4
     }
 
     /// Categories with no meaning beyond telling them apart (memory types).
