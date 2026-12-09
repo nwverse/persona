@@ -953,13 +953,181 @@ extension Launcher {
     }
 }
 
-/// The launcher / model / effort picked for one of the assistant's conversations, which its next messages run on
-/// (#5033, `model_pick` on the session; docs/assistant/model-config.md "A conversation's own model"). Absent: the
-/// conversation follows Model configuration › Main chat (the main one) or keeps what it started with.
+/// The launcher / model / effort (and optional 4D runtime/channel route) picked for one of the assistant's conversations,
+/// which its next messages run on (#5033, `model_pick` on the session; docs/assistant/model-config.md "A conversation's own
+/// model"). Absent: the conversation follows its default rule or keeps what it started with.
+/// Stored behind an immutable copy-on-write box so `Session` stays lean on Debug stacks (`MainPagesStackTests`).
 nonisolated struct ModelPick: Codable, Hashable, Sendable {
-    var launcher: String
-    var model: String?
-    var effort: String?
+    private final class Storage: Hashable, Sendable {
+        let launcher: String
+        let model: String?
+        let effort: String?
+        let runtime: String?
+        let channel: String?
+
+        init(launcher: String, model: String?, effort: String?, runtime: String?, channel: String?) {
+            self.launcher = launcher
+            self.model = model
+            self.effort = effort
+            self.runtime = runtime
+            self.channel = channel
+        }
+
+        static func == (lhs: Storage, rhs: Storage) -> Bool {
+            lhs === rhs || (
+                lhs.launcher == rhs.launcher &&
+                lhs.model == rhs.model &&
+                lhs.effort == rhs.effort &&
+                lhs.runtime == rhs.runtime &&
+                lhs.channel == rhs.channel
+            )
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(launcher)
+            hasher.combine(model)
+            hasher.combine(effort)
+            hasher.combine(runtime)
+            hasher.combine(channel)
+        }
+    }
+
+    private var storage: Storage
+
+    var launcher: String {
+        get { storage.launcher }
+        set { storage = Storage(launcher: newValue, model: model, effort: effort, runtime: runtime, channel: channel) }
+    }
+    var model: String? {
+        get { storage.model }
+        set { storage = Storage(launcher: launcher, model: newValue, effort: effort, runtime: runtime, channel: channel) }
+    }
+    var effort: String? {
+        get { storage.effort }
+        set { storage = Storage(launcher: launcher, model: model, effort: newValue, runtime: runtime, channel: channel) }
+    }
+    var runtime: String? {
+        get { storage.runtime }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: newValue, channel: channel) }
+    }
+    var channel: String? {
+        get { storage.channel }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: newValue) }
+    }
+
+    init(launcher: String, model: String? = nil, effort: String? = nil,
+         runtime: String? = nil, channel: String? = nil) {
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+    }
+
+    enum CodingKeys: String, CodingKey { case launcher, model, effort, runtime, channel }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let launcher = try c.decode(String.self, forKey: .launcher)
+        let model = try c.decodeIfPresent(String.self, forKey: .model)
+        let effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        let runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        let channel = try c.decodeIfPresent(String.self, forKey: .channel)
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(launcher, forKey: .launcher)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
+        try c.encodeIfPresent(channel, forKey: .channel)
+    }
+
+    /// True when the pick names either a concrete launcher or an explicit execution route dimension.
+    var hasSelection: Bool {
+        !launcher.isEmpty || !(runtime ?? "").isEmpty || !(channel ?? "").isEmpty
+    }
+}
+
+/// Four-dimension execution spec (`server/internal/proto/execspec.go`). Empty dimensions are inherited.
+nonisolated struct ExecutionSpec: Codable, Hashable, Sendable {
+    var runtime: String? = nil
+    var channel: String? = nil
+    var model: String? = nil
+    var effort: String? = nil
+}
+
+/// One runtime declaration from `GET /api/v1/execution/catalog`.
+nonisolated struct ExecutionRuntimeCapability: Decodable, Hashable, Sendable {
+    var runtime: String
+    var protocols: [String]? = nil
+    var efforts: [String]? = nil
+    var managed: Bool? = nil
+}
+
+/// One protocol edge declared on a managed channel model.
+nonisolated struct ExecutionChannelEdge: Decodable, Hashable, Sendable {
+    var `protocol`: String
+    var tier: String
+}
+
+/// One model entry offered by a channel in `ExecutionCatalog`.
+nonisolated struct ExecutionChannelModel: Decodable, Hashable, Sendable {
+    var canonical: String
+    var name: String? = nil
+    var efforts: [String]? = nil
+    var defaultEffort: String? = nil
+    var edges: [ExecutionChannelEdge]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case canonical, name, efforts, edges
+        case defaultEffort = "default_effort"
+    }
+}
+
+/// Model-selection policy on a channel (`fixed` vs `passthrough`).
+nonisolated struct ExecutionModelPolicy: Decodable, Hashable, Sendable {
+    var mode: String
+}
+
+/// One channel supply from `GET /api/v1/execution/catalog`.
+nonisolated struct ExecutionChannelSupply: Decodable, Hashable, Sendable {
+    var name: String
+    var displayName: String? = nil
+    var kind: String
+    var runtime: String? = nil
+    var runtimes: [String]? = nil
+    var models: [ExecutionChannelModel]? = nil
+    var modelPolicy: ExecutionModelPolicy? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case name, kind, runtime, runtimes, models
+        case displayName = "display_name", modelPolicy = "model_policy"
+    }
+}
+
+/// Machine readiness entry in `ExecutionCatalog`.
+nonisolated struct ExecutionMachineReadiness: Decodable, Hashable, Sendable {
+    var machine: String
+    var name: String? = nil
+    var online: Bool
+    var known: Bool
+    var runtimes: [String]? = nil
+    var channels: [String]? = nil
+}
+
+/// Verdict for a `(runtime, channel, model, effort)` combination on a machine.
+nonisolated struct ExecutionCombinationVerdict: Decodable, Hashable, Sendable {
+    var spec: ExecutionSpec
+    var level: String
+    var tier: String? = nil
+    var recommended: Bool? = nil
+}
+
+/// `GET /api/v1/execution/catalog` response (`server/internal/proto/execspec.go`).
+nonisolated struct ExecutionCatalog: Decodable, Hashable, Sendable {
+    var runtimes: [ExecutionRuntimeCapability]
+    var channels: [ExecutionChannelSupply]
+    var machines: [ExecutionMachineReadiness]
+    var verdicts: [ExecutionCombinationVerdict]? = nil
 }
 
 /// A launcher or provider the main chat can't run on a machine, and why in the hub's words
@@ -1215,6 +1383,11 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
     var permissionModes: [String]?
+    /// The node's word on Send Now for this session's queue (`queue_send_now`, #27885; web `QueuePanel.tsx` `takesNow`):
+    /// true for an Antigravity CLI pane, a Codex pane with a live app-server route or a Claude Code it drives, false for
+    /// an external Codex owner or Codex Desktop. Nil from an older node, or a value this app cannot read: the app keeps
+    /// its agent-based fallback (`Session.steersQueue`).
+    var queueSendNow: Bool?
 
     enum CodingKeys: String, CodingKey {
         case read, send, interrupt, approve, terminal, attach, modes, takeover, close, rename, model, rewind
@@ -1222,6 +1395,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
         case permissionModes = "permission_modes"
+        case queueSendNow = "queue_send_now"
     }
 
     init(from decoder: Decoder) throws {
@@ -1242,6 +1416,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
+        queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
     }
 }
 
@@ -1371,6 +1546,9 @@ nonisolated struct AgentArchiveSource: Codable, Hashable, Sendable {
 
 nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var machineID: String
+    /// The computer currently executing this logical conversation when switched away from its logical `machineID`
+    /// (`execution_machine_id`); nil when running on `machineID` or from older hubs.
+    var executionMachineID: String? = nil
     var sessionID: String
     var title: String
     var cwd: String
@@ -1746,6 +1924,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var sortDate: Date { (agentView.phase == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
     var key: SessionKey { SessionKey(group: group, machineID: machineID, sessionID: sessionID) }
     var machineRef: MachineRef { MachineRef(group: group, id: machineID) }
+    /// The computer that currently executes this conversation: `executionMachineID` when switched, else `machineID`.
+    var effectiveMachineID: String {
+        executionMachineID.flatMap { $0.isEmpty ? nil : $0 } ?? machineID
+    }
+    /// The `MachineRef` of the computer currently executing this conversation.
+    var executionMachineRef: MachineRef { MachineRef(group: group, id: effectiveMachineID) }
     /// The group it came from ("" = the default group).
     var group: String {
         get { hubGroup ?? "" }
@@ -1895,10 +2079,19 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Claude Code (or an older hub that does not name the agent): what the Claude-only controls (modes, /clear,
     /// /model) are for. Any other agent — named or not yet known to this app — does not get them.
     var isClaude: Bool { !isCodex && (agent == nil || agent == "" || agent == "claude") }
-    /// Its queue can be sent now and reordered (#6088): a Claude Code in a terminal pane, whose own send-now ("ctrl+enter
-    /// to send now" or "ctrl+x ctrl+s to send now", #2467) the node presses. Other agents refuse it
-    /// (`send_now_unsupported`).
-    var steersQueue: Bool { isClaude && !assistant && !hasSource && paneID != nil && canSend }
+    /// Its queue can be sent now (Send Now, #6088, #27885), as on the web (`QueuePanel.tsx` `takesNow`): the node's
+    /// `capabilities.queue_send_now` where it says, within what can be sent here at all. An older node that omits it
+    /// keeps the web's fallback: a Persona conversation, or a Claude Code, Antigravity CLI or Codex that is not a
+    /// runtime's session; the node answers `send_now_unsupported` where its CLI has no send-now after all.
+    var steersQueue: Bool {
+        guard canSend else { return false }
+        if let declared = capabilities?.queueSendNow { return declared }
+        return assistant || (sourceKind != "runtime" && (isClaude || isCodex || agent == "agy"))
+    }
+    /// Its queued messages move up and down (#6088): a Claude Code in a terminal pane, whose queue the node re-types in
+    /// the new order, or a Persona conversation. Send Now reaches further (`steersQueue`): an Antigravity CLI's queue
+    /// takes Send Now but not a new order (its node says `queue_edit: false`).
+    var reordersQueue: Bool { canSend && (assistant || (isClaude && !hasSource && paneID != nil)) }
     /// A declared modes capability wins, including a runtime such as Orca or agy; an older hub that omits it keeps the old rule.
     /// As on the web, a non-assistant must be live, while an assistant can apply its modes to the next run even while offline.
     var canChangeModes: Bool { canSend && (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
@@ -1992,7 +2185,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case repoRoot = "repo_root", worktree, branch
         case backgroundStalledSince = "background_stalled_since"
         case archiveSource = "archive_source"
-        case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
+        case machineID = "machine_id", executionMachineID = "execution_machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
              workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, deleted, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
              spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceRole = "space_role", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
@@ -2007,6 +2200,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         machineID = try c.decodeIfPresent(String.self, forKey: .machineID) ?? ""
+        executionMachineID = Self.lenientText(c, .executionMachineID)
         sessionID = try c.decode(String.self, forKey: .sessionID)
         runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
         runtimeFallback = try c.decodeIfPresent(String.self, forKey: .runtimeFallback)
@@ -3869,6 +4063,10 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var defaultSender: String? = nil
     /// Editable outbound message body offered on editable permission cards.
     var editableText: String? = nil
+    /// Server-computed deterministic voice and fact lint report attached to an outbound approval card.
+    var lintReport: VoiceLintReport? = nil
+    /// Canonical LF-normalized SHA-256 digest of the server-frozen outbound draft.
+    var draftSHA256: String? = nil
     /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
     /// before it, and from one in a shape this build cannot read: the app's own rules then.
     var card: PendingCard? = nil
@@ -3876,8 +4074,25 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
     /// True when the card carries an editable outbound message body.
     var hasEditableText: Bool { editableText != nil }
-    /// True when the permission card needs interactive review in the full form (sender choice and/or inline editing).
-    var requiresInteractiveApproval: Bool { kind == .permission && (hasSenderOptions || hasEditableText) }
+    /// True when the card carries blocking voice-lint findings requiring owner review and acknowledgement.
+    var hasVoiceLintHardBlocks: Bool { !(lintReport?.hardBlocks ?? []).isEmpty }
+    /// True when the card carries any voice-lint diagnostics (hard blocks, soft hints, or pre-card auto-fixes).
+    var hasVoiceLintDiagnostics: Bool {
+        guard let lintReport else { return false }
+        return !(lintReport.hardBlocks ?? []).isEmpty
+            || !(lintReport.softHints ?? []).isEmpty
+            || !(lintReport.autoFixes ?? []).isEmpty
+    }
+    /// True when the card carries a server-frozen draft SHA-256 binding.
+    var hasDraftSHA256: Bool { !(draftSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+    /// True when one-tap approval must be blocked so the owner reviews in-app (sender choice, inline editing, or blocking voice-lint warnings).
+    var requiresInteractiveApproval: Bool {
+        kind == .permission && (hasSenderOptions || hasEditableText || hasVoiceLintHardBlocks)
+    }
+    /// True when the in-chat permission card should render `OutboundPermissionForm` (all interactive approval cards plus non-blocking voice-lint diagnostics or draft-hash binding).
+    var usesOutboundPermissionForm: Bool {
+        requiresInteractiveApproval || (kind == .permission && (hasVoiceLintDiagnostics || hasDraftSHA256))
+    }
     /// Form fields or password-run inputs that route to `PermissionInputForm`.
     var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
     /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
@@ -4057,7 +4272,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
              noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
-             editableText = "editable_text", card, contextView = "context_view",
+             editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
+             card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
              reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
              reviewerModel = "reviewer_model", reviewKind = "review_kind", reviewContentHash = "review_content_hash"
@@ -4131,6 +4347,9 @@ nonisolated extension Interaction {
         senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
         defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
         editableText = try c.decodeIfPresent(String.self, forKey: .editableText)
+        // Lenient voice-lint decode: an unrecognized or malformed payload never drops the card.
+        lintReport = (try? c.decodeIfPresent(VoiceLintReport.self, forKey: .lintReport)) ?? nil
+        draftSHA256 = try? c.decodeIfPresent(String.self, forKey: .draftSHA256)
         // One in a shape this build does not know never takes the card with it.
         card = (try? c.decodeIfPresent(PendingCard.self, forKey: .card)) ?? nil
         reviewReport = try c.decodeIfPresent(String.self, forKey: .reviewReport)
@@ -4209,6 +4428,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
         try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
         try c.encodeIfPresent(editableText, forKey: .editableText)
+        try c.encodeIfPresent(lintReport, forKey: .lintReport)
+        try c.encodeIfPresent(draftSHA256, forKey: .draftSHA256)
         try c.encodeIfPresent(card, forKey: .card)
         try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
         try c.encodeIfPresent(reviewCount, forKey: .reviewCount)
@@ -4329,6 +4550,12 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
     var selectedSender: String? = nil
     /// Edited outbound message body when `allow == true` and modified on an `editable_text` card; never encoded on deny or Always.
     var editedText: String? = nil
+    /// Explicit owner acknowledgement of blocking voice-lint findings on a plain allow (`allow == true`, `always != true`).
+    var ackHardBlocks: Bool? = nil
+    /// Canonical LF-normalized SHA-256 digest of the exact approved outbound text (`allow == true`, `always != true`).
+    var approvedTextSHA256: String? = nil
+    /// Optional owner-selected reason when allowing edited text or denying an outbound draft.
+    var editReason: VoiceLintEditReason? = nil
     /// Runtime-only exact proposal reply. Excluded from CodingKeys so it can never become an ordinary resolution field.
     var ownerApprovalPhrase: String? = nil
 
@@ -4336,32 +4563,53 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
         case answers, approve, mode, feedback, allow, always, message, keys, text, dismiss, cancel, option, options, values, reason, action, content
         case preKeys = "pre_keys", answeredBy = "answered_by"
         case selectedSender = "selected_sender", editedText = "edited_text"
+        case ackHardBlocks = "ack_hard_blocks", approvedTextSHA256 = "approved_text_sha256", editReason = "edit_reason"
     }
 
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
 
-    static func permissionAllow(always: Bool = false, selectedSender: String? = nil, editedText: String? = nil) -> Resolution {
+    static func permissionAllow(
+        always: Bool = false,
+        selectedSender: String? = nil,
+        editedText: String? = nil,
+        ackHardBlocks: Bool? = nil,
+        approvedTextSHA256: String? = nil,
+        editReason: VoiceLintEditReason? = nil
+    ) -> Resolution {
         let sender = (!always ? selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
         let edited = (!always ? editedText : nil)
         let validEdited = edited.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        let ack: Bool? = (!always && ackHardBlocks == true) ? true : nil
+        let sha = (!always ? approvedTextSHA256?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        let validSHA = sha?.isEmpty == false ? sha : nil
+        let validReason: VoiceLintEditReason? = (!always && validEdited != nil) ? editReason : nil
         return Resolution(
             allow: true,
             always: always ? true : nil,
             selectedSender: sender?.isEmpty == false ? sender : nil,
-            editedText: validEdited
+            editedText: validEdited,
+            ackHardBlocks: ack,
+            approvedTextSHA256: validSHA,
+            editReason: validReason
         )
     }
 
-    static func permissionDeny(message: String? = nil) -> Resolution {
+    static func permissionDeny(message: String? = nil, editReason: VoiceLintEditReason? = nil) -> Resolution {
         let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Resolution(allow: false, message: trimmed?.isEmpty == false ? trimmed : nil)
+        return Resolution(
+            allow: false,
+            message: trimmed?.isEmpty == false ? trimmed : nil,
+            editReason: editReason
+        )
     }
 }
 
 nonisolated extension Resolution {
-    /// Enforces wire protocol invariants on outbound permission fields: `selected_sender` and `edited_text` are encoded
-    /// only for a plain allow (`allow == true`, `always != true`), and never on deny, dismiss, cancel, or Always.
+    /// Enforces wire protocol invariants on outbound permission fields: `selected_sender`, `edited_text`,
+    /// `ack_hard_blocks`, and `approved_text_sha256` are encoded only for a plain allow (`allow == true`,
+    /// `always != true`), and never on deny, dismiss, cancel, or Always; `edit_reason` is encoded only for an
+    /// edited plain allow or a plain deny, and never on unedited Allow, Always, dismiss, or cancel.
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(answers, forKey: .answers)
@@ -4383,12 +4631,30 @@ nonisolated extension Resolution {
         try c.encodeIfPresent(reason, forKey: .reason)
         try c.encodeIfPresent(action, forKey: .action)
         try c.encodeIfPresent(content, forKey: .content)
-        if allow == true, always != true, dismiss != true, cancel != true {
+        let isPlainAllow = allow == true && always != true && dismiss != true && cancel != true
+        let isPlainDeny = allow == false && dismiss != true && cancel != true
+        if isPlainAllow {
             if let sender = selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
                 try c.encode(sender, forKey: .selectedSender)
             }
-            if let edited = editedText, !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let validEdited = editedText.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            if let edited = validEdited {
                 try c.encode(edited, forKey: .editedText)
+            }
+            if ackHardBlocks == true {
+                try c.encode(true, forKey: .ackHardBlocks)
+            }
+            if let sha = approvedTextSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty {
+                try c.encode(sha, forKey: .approvedTextSHA256)
+            }
+            if validEdited != nil, let editReason,
+               !editReason.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try c.encode(editReason, forKey: .editReason)
+            }
+        } else if isPlainDeny {
+            if let editReason,
+               !editReason.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try c.encode(editReason, forKey: .editReason)
             }
         }
     }

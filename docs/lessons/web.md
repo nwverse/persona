@@ -424,9 +424,10 @@ and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which gr
   a valid value: the "1" of a day "15" is already the 1st. A field that saves on `onChange` and disables itself while
   saving stores the half-typed day and takes the focus away before the next digit. Save typed changes on blur or Enter
   and a change with no key before it (the browser's picker) at once, and never disable a field mid-edit
-  (`PlanField` in `web/src/views/Todos.tsx`). A half-typed field reads `""` with `validity.badInput`: go back to the
+  (as in the former To-dos page's `PlanField`). A half-typed field reads `""` with `validity.badInput`: go back to the
   saved value, do not clear it. Chrome's first Tab out of the last segment stops on the picker button. Playwright's
-  `fill` sends no keys, so a test needs real `keyboard.type` (`web/e2e/todos-keyboard-layout.mjs`).
+  `fill` sends no keys, so a test needs real `keyboard.type`. See the original
+  [keyboard regression](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/e2e/todos-keyboard-layout.mjs).
 - A list hidden with `display: none` under a phone-width detail takes the focused row with it: the focus falls to
   `<body>`. Move it to the detail's Back when a row opens it, and back to that row on the way back (Back, Esc, the
   browser's Back). Chrome keeps a hidden scroller's offset but reads `scrollTop` as 0 while hidden and fires a scroll
@@ -2099,3 +2100,17 @@ refusal is such an item (`API Error: Individual quota reached. … Resets in 91h
 · resets …" while the one before it read the generic "Model request failed". When the hub reads a meaning from an
 error's text, the client reads the item's text with the same rule (`assistantwire.AgyQuotaText` and `agyQuotaLimit` in
 `web/src/lib/api-errors.ts`), and a relative reset counts from the item's own time, not from now.
+
+## Words someone typed are not Markdown; a stylesheet two pages share is one namespace (#27787)
+
+The public share page rendered the owner's messages through its Markdown renderer, and the Share dialog did the same in
+its snippets: `find … -not -path '*/.*'` lost both stars to emphasis, and `1) … 2) …` became a list that swallowed the
+next line, while the chat bubble showed them as typed. The answered-card receipt ran `plainMarkdown()` over a Bash
+approval's ask, which is the command itself. Render the owner's own messages as plain text (`white-space: pre-wrap`)
+wherever they are shown, and take a card's one-line ask from `interactionAskLine` (lib/inbox.ts): a tool approval's or a
+terminal prompt's text stays verbatim, only a question's or a plan's Markdown is stripped. A snippet the hub prepares for
+Markdown must keep its line breaks (devices `shareRecentSnippet`): run onto one line, a table is just pipes.
+
+The public viewer imports `src/ui/share-tokens.css`, so the dialog's `.share-footer` / `.share-footer-note` rules laid out
+the viewer's own footer (a stray dot pushed to the far end). Give an isolated page's elements class names the shared
+stylesheet does not use (`public-share/render.test.ts` checks the footer's against it).

@@ -20,6 +20,10 @@ enum ChatStyle {
     case dev
     /// Chat (assistant): thoughts hidden, tool runs folded into one line, lives at the root of its tab.
     case assistant
+
+    func allowsSwipeQuotes(inHorizontalPager: Bool) -> Bool {
+        self == .dev || !inHorizontalPager
+    }
 }
 
 private struct RouteAttachmentPrompt: Equatable {
@@ -33,6 +37,7 @@ struct ChatView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.inHorizontalShellPager) private var inHorizontalShellPager
     /// The session on screen; the sibling strip can switch it to another agent in the same space.
     @State private var key: SessionKey
     var style: ChatStyle = .dev
@@ -225,6 +230,8 @@ struct ChatView: View {
     @State private var chrome = ChatChrome()
     /// The page's height, read by the pending cards only (#926).
     @State private var footerRoom = FooterRoom()
+    /// The chat pane's bottom safe area (the home indicator, or the keyboard): a floating composer's list runs on under it.
+    @State private var paneSafeBottom: CGFloat = 0
     /// Where each pending card's message is in the chat, for its View in Chat (#9392).
     @State private var cardSources = CardSources()
     /// The assistant's pager over the composer and its To Decide entry (#12831).
@@ -407,6 +414,9 @@ struct ChatView: View {
         let stage6 = applyChatLifecycleTop(stage5)
         let stage7 = applyChatLifecycleBottom(stage6)
         return applyChatPageShell(stage7)
+            .modifier(ChatImagePresentation(viewing: $viewingImages, zoom: imageZoom) { [model, key] image in
+                model.composerInbox[key, default: []].append(image)
+            })
     }
 
     @inline(never) private func syncChatHandlers() {
@@ -806,18 +816,6 @@ struct ChatView: View {
         .environment(\.viewImages, actions.viewImages)
         .environment(\.imageZoom, imageZoom)
         .environment(\.openTools, openTools)
-        .fullScreenCover(item: $viewingImages) { v in
-            Group {
-                if let viewed = v.viewed {
-                    ImageViewer(items: viewed, index: v.index) { [model, key] img in model.composerInbox[key, default: []].append(img) }
-                } else {
-                    ImageViewer(images: v.images, index: v.index, conversation: v.conversation) { [model, key] img in
-                        model.composerInbox[key, default: []].append(img)
-                    }
-                }
-            }
-            .navigationTransition(.zoom(sourceID: v.source, in: imageZoom))
-        }
         .stackSegment()
         // View on a completion notice (#25811): this Agent's background work, in its overview, once the page is up.
         .task(id: key) {
@@ -838,7 +836,11 @@ struct ChatView: View {
         .readinessSheets($readinessRoute)
         .onChange(of: showAssistantModel) { _, on in
             if on, assistantPanel == nil {
-                assistantPanel = AssistantModelPanelModel(key: key, machine: key.machineRef, defaultRule: conversationDefaultRule)
+                assistantPanel = AssistantModelPanelModel(
+                    key: key,
+                    machine: session?.executionMachineRef ?? key.machineRef,
+                    defaultRule: conversationDefaultRule
+                )
             }
         }
         .sheet(isPresented: $showAssistantModel, onDismiss: { assistantPanel = nil }) {
@@ -885,6 +887,10 @@ struct ChatView: View {
         .sheet(item: $directionLink) { linkedDirectionMessage($0) }
         #endif
         .onAppear(perform: appeared)
+        .onChange(of: style.allowsSwipeQuotes(inHorizontalPager: inHorizontalShellPager) && !backgroundActivity,
+                  initial: true) { _, enabled in
+            if menu.swipeQuotes != enabled { menu.swipeQuotes = enabled }
+        }
         // The same chat was already open (the app left on it) when its "Done" notification was tapped: no new entry.
         .onChange(of: model.latestAnswerFor) { _, k in
             guard style == .dev, k == key, entered, takeLatestAnswer() else { return }
@@ -1534,7 +1540,7 @@ struct ChatView: View {
     }
 
     @inline(never) private func imageHandlers(_ h: inout ChatActions.Handlers) {
-        h.viewImages = { viewingImages = $0 }
+        h.viewImages = { if viewingImages == nil { viewingImages = $0 } }
         h.attachImage = { [model, key] img in model.composerInbox[key, default: []].append(img) }
         h.loadImage = { [model, key] path in
             guard let f = try? await model.api(key.group)?.file(machine: key.machineID, path: path, cwd: nil), let data = f.data else { return nil }
@@ -1804,7 +1810,8 @@ struct ChatView: View {
     @ViewBuilder private func lineView(_ line: ChatLine) -> some View {
         switch line.content {
         case .supervision(let id, _, let live, let source):
-            SupervisionRecordLine(live: live, open: openSupervision.contains(id) != Self.debugOpenSupervision, source: source) {
+            SupervisionRecordLine(live: live, open: openSupervision.contains(id) != Self.debugOpenSupervision,
+                                  source: source, summary: line.backgroundSummary) {
                 Haptics.tap()
                 toggleInPlace(pin, id, animation: Theme.Motion.state, closing: openSupervision.contains(id) != Self.debugOpenSupervision) {
                     if openSupervision.contains(id) { openSupervision.remove(id) } else { openSupervision.insert(id) }
@@ -2900,6 +2907,9 @@ struct ChatView: View {
             }
             ChatRegion(name: "ChatTranscript.body") {
                 chatScroll()
+                    // Run on under the home indicator past the footer (`floatsComposer`) without taking its inset: safe
+                    // areas land on the wrong end of the flipped list, which keeps its own room (`underFooter`).
+                    .ignoresSafeArea(.container, edges: floatsComposer ? .bottom : [])
                     // What reaches the footer fades out behind it, under everything drawn over the list (#3696).
                     .overlay(alignment: .bottom) { footerFog(under: under) }
                     // The navigator and the arrow keep to the part of the list over the footer.
@@ -2980,6 +2990,9 @@ struct ChatView: View {
         .keepsHeightUnderUndockedKeyboard()
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
             if abs(footerRoom.height - h) >= 1 { footerRoom.height = h }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { b in
+            if abs(paneSafeBottom - b) >= 1 { paneSafeBottom = b }
         }
         // As short as the list may get while the keyboard is up: the header over it (folded or not) and the hairline above
         // it. The cards take the rest (#1912).
@@ -3749,7 +3762,7 @@ struct ChatView: View {
                     if !queued.isEmpty || !sending.isEmpty, style == .dev || session?.assistant == true {
                         QueueStrip(key: key, queued: queued, own: session?.ownQueuedCount ?? queued.count, sending: sending,
                                    photoMarks: model.chat(key).queuePhotoMarks,
-                                   steers: session?.steersQueue == true || (session?.assistant == true && session?.canSend == true),
+                                   sendsNow: session?.steersQueue == true, reorders: session?.reordersQueue == true,
                                    persona: session?.assistant == true ? model.assistantShownName : nil,
                                    agentName: session?.agentLabel ?? "Claude")
                     }
@@ -5406,8 +5419,18 @@ struct ChatView: View {
         return Self.underDock
     }
 
+    /// The composer floats over the conversation as one Liquid Glass capsule (#27743): a chat on the shell's composer in
+    /// a glass style, an Agents chat or the Assistant's (where the tab bar stands under it). The list then runs on under
+    /// the whole footer, the tab bar and the home indicator, to the screen's foot, with no fog and no band of page under
+    /// the composer; its newest end keeps that much room, so the last message still rests clear above the capsule.
+    private var floatsComposer: Bool {
+        usesShellComposer && !backgroundActivity && viewing == nil
+            && StyleSpec.current.components != .beautiful && StyleSpec.current.usesGlass
+    }
+
     private var underFooter: CGFloat {
-        Self.underFooterHeight(isAssistant: style == .assistant,
+        if floatsComposer { return footerRoom.footer + paneSafeBottom }
+        return Self.underFooterHeight(isAssistant: style == .assistant,
                                backgroundActivity: backgroundActivity,
                                viewing: viewing != nil,
                                inVoiceCall: model.voice?.isLive(on: key) ?? false,
@@ -5419,7 +5442,9 @@ struct ChatView: View {
     /// the bottom of the capsules behind the footer down to the list's bottom edge. A fixed size at the list's bottom:
     /// scrolling and typing do not draw it again.
     @ViewBuilder private func footerFog(under: CGFloat) -> some View {
-        FooterFog(height: Self.newestGap + under, solid: under > 0 ? Self.underDockSolid : 0)
+        if !floatsComposer {
+            FooterFog(height: Self.newestGap + under, solid: under > 0 ? Self.underDockSolid : 0)
+        }
     }
 
     /// An Agents chat whose actions are in the system's side column (no header of its own).
@@ -6341,7 +6366,6 @@ struct ChatView: View {
             withAnimation(Theme.Motion.state) { model.composerContexts[key] = quotes }
             model.composerFocus = key // ready to type the reply, as in Telegram
         }
-        if menu.swipeQuotes != (style == .dev) { menu.swipeQuotes = style == .dev }
         // A message that led with comments puts them back over the box as cards, the words in it (iOS; the web does the same).
         let putIntoComposer: (String) -> Void = { [model, key] text in
             if let split = MessageComments.inBubble(text) {
@@ -7273,27 +7297,55 @@ struct Composer: View, Equatable {
                                                                sessionAssistant: model.session(key)?.assistant == true),
             keepsPick: model.keepsConversationModelPick(key.group))
     }
-    private var assistantDefaultRule: AssistantModelChoice.DefaultRule {
+    @inline(never) private func assistantDefaultRuleFor(_ s: Session?) -> AssistantModelChoice.DefaultRule {
         AssistantModelChoice.defaultRule(isMain: isMainAssistantChat,
                                          supervisor: model.isBackgroundSupervisor(key.sessionID),
                                          leader: model.assistantLeaders.contains(key.sessionID),
-                                         origin: model.session(key)?.origin)
+                                         origin: s?.origin)
+    }
+    private var assistantDefaultRule: AssistantModelChoice.DefaultRule {
+        assistantDefaultRuleFor(model.session(key))
     }
     /// What this conversation's next message runs on: its own pick, its inheritance rule, then the running process.
-    private var assistantEffective: AssistantModelChoice.Effective? {
+    @inline(never) private func resolveAssistantEffective() -> (AssistantModelChoice.Effective, APIClient.LaunchersResponse?)? {
+        let s = model.session(key)
         guard AssistantModelChoice.isAssistantSession(isMain: isMainAssistantChat,
-                                                      sessionAssistant: model.session(key)?.assistant == true) else { return nil }
+                                                      sessionAssistant: s?.assistant == true) else { return nil }
         // The response cache is unobserved; this small revision is the redraw signal after a fresh hub answer.
         _ = model.assistantLauncherRevision
-        let rule = assistantDefaultRule
-        return AssistantModelChoice.effective(
-            session: model.session(key), response: model.cachedAssistantLaunchers(key.machineRef, main: true), rule: rule,
+        let rule = assistantDefaultRuleFor(s)
+        let machine = s?.executionMachineRef ?? key.machineRef
+        let response = model.cachedAssistantLaunchers(machine, main: rule.usesMainPurpose)
+        let effective = AssistantModelChoice.effective(
+            session: s,
+            response: response,
+            rule: rule,
             superviseResponse: rule == .supervise
-                ? model.cachedAssistantLaunchers(key.machineRef, purpose: "assistant.supervise") : nil)
+                ? model.cachedAssistantLaunchers(machine, purpose: "assistant.supervise") : nil)
+        return (effective, response)
+    }
+    private var assistantEffective: AssistantModelChoice.Effective? {
+        resolveAssistantEffective()?.0
     }
     /// The model name the composer title and the modes menu row both show, from the one effective setup.
-    private var assistantEffectiveName: String? {
-        assistantEffective.flatMap { AssistantModelChoice.displayName($0, response: model.cachedAssistantLaunchers(key.machineRef, main: true)) }
+    @inline(never) private var assistantEffectiveName: String? {
+        guard let (effective, response) = resolveAssistantEffective() else { return nil }
+        return AssistantModelChoice.displayName(effective, response: response)
+    }
+    @inline(never) private func assistantModelTaskID() -> String {
+        let s = model.session(key)
+        let rule = assistantDefaultRuleFor(s)
+        return "\(key.sessionID)-\(s?.assistant == true)-\(s?.effectiveMachineID ?? key.machineID)-\(rule)-\(model.assistantLauncherRequestRevision)"
+    }
+    @inline(never) private func refreshAssistantModels() async {
+        guard assistantModelPickAvailable else { return }
+        let s = model.session(key)
+        let machine = s?.executionMachineRef ?? key.machineRef
+        let rule = assistantDefaultRuleFor(s)
+        _ = try? await model.assistantLaunchers(machine, refresh: true, main: rule.usesMainPurpose)
+        if rule == .supervise {
+            _ = try? await model.assistantLaunchers(machine, refresh: true, purpose: "assistant.supervise")
+        }
     }
 
     @ViewBuilder private var extensionPrompts: some View {
@@ -8071,12 +8123,8 @@ struct Composer: View, Equatable {
         // Keep the effective conversation model fresh so the composer title matches what the next message runs (#6542):
         // re-read when the conversation changes or Model/Assistant settings change. A transcript rev would cancel this
         // request every streaming tick, so the AppModel invalidates the cache from assistant snapshots instead.
-        .task(id: "\(key.sessionID)-\(model.session(key)?.assistant == true)-\(model.assistantLauncherRequestRevision)") {
-            guard assistantModelPickAvailable else { return }
-            _ = try? await model.assistantLaunchers(key.machineRef, refresh: true, main: true)
-            if assistantDefaultRule == .supervise {
-                _ = try? await model.assistantLaunchers(key.machineRef, refresh: true, purpose: "assistant.supervise")
-            }
+        .task(id: assistantModelTaskID()) {
+            await refreshAssistantModels()
         }
         .onChange(of: picks) { _, items in
             guard !items.isEmpty else { return }
@@ -8735,6 +8783,7 @@ struct ChatLine: Identifiable {
     /// A scheduled task's or a follow-up's input in the main conversation while background rounds fold: its source
     /// block shows the one-line notice, never the prompt (`ChatLines.hidesPrompt`).
     var hidesPrompt = false
+    var backgroundSummary: String?
     /// Friendly names computed by the model-change factory, never by a row's body.
     var modelNames: (from: String, to: String)?
     /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).

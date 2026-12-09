@@ -185,7 +185,7 @@ Defined once in `apple/Shared/StatusPalette.swift:19-39` and shared by the app, 
 | Error | `#D1342C`/`#FF6961` | `#B3261E`/`#FF6961` | red; the `error` phase of `Session.view` (a model error, a usage limit, a refused start, an interrupted run; `docs/protocol/agent-states.md` "Five phases"), Apple only so far (`StatusPalette.error`, P5b of #15397) |
 | Idle / Offline | secondary at 0.55 / 0.3 | secondary | gray |
 
-Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android reads these values from the generated tokens (`spec/tokens/color.status.json`); the web still uses amber (`web/src/styles.css:233`), DS-01. Waiting in the background is `status.<mode>.backgroundWaiting` there; Android Glass draws it as iOS does (`PersonaPalette.backgroundWaiting`, picked by `PersonaPalette.status(status, waitsInBackground)` as iOS's `Session.stateTone`), and Brief and Board keep Working's colors for it. It is also a count of its own, on every client and in every style: the quick filters and a heading's state counts (`StateCounts`: a computer's or a space's) leave such an agent out of Working and show it with the clock.
+Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android reads these values from the generated tokens (`spec/tokens/color.status.json`); the web still uses amber (`web/src/styles.css:233`), DS-01. The web's Unread dot (`--status-unread`) is the light value above, not its text green `--green`, which is too dark to tell from the idle dot at mark size (#27865); dark keeps `--green`. Waiting in the background is `status.<mode>.backgroundWaiting` there; Android Glass draws it as iOS does (`PersonaPalette.backgroundWaiting`, picked by `PersonaPalette.status(status, waitsInBackground)` as iOS's `Session.stateTone`), and Brief and Board keep Working's colors for it. It is also a count of its own, on every client and in every style: the quick filters and a heading's state counts (`StateCounts`: a computer's or a space's) leave such an agent out of Working and show it with the clock.
 
 #### Fills, diff, hues, shell neutrals
 
@@ -1170,7 +1170,7 @@ on upgrade; existing shared structured-question components and explicit decision
   - On the V1 To-dos list (below; iOS, hubs with `todo_view`, from #10465's switch-on) there is no Got it: opening a to-do counts as seeing it; Shelved becomes the Inactive mark inside To do.
   - "N related" sits inside the row it belongs to, under its words; opened, the related rows come under it a level in, with a line down their side.
   - A filter and a sort for such a list go in one button's menu next to the view switch (on the web, next to the search field), the active filter also as a chip that clears it ("List controls" below); the sort orders rows inside each section and never moves a section (To-dos on iOS, Android and the web, #3740). The V1 To-dos list on iOS (below) keeps the filter at the foot toolbar and the sort in ⋯.
-- **Read-only To-dos progress board** (web, #12713; `web/src/views/TodoBoard.tsx`): a display mode beside List and Calendar for reviewing open work across projects, not a fourth status grouping or a filter. It reuses the existing view `Segmented`, project surfaces, `Tag`, field styling and type tokens. Every open row uses the page's `countsAsOpen` placement (closed, accepted, cancelled and Shelved work stays out) and its stored `project`, with No project last. Headings count the rows actually shown: open, the existing `owner_decides` rule as Waiting on you, and strictly older than the visible positive-hour threshold as Stale. The threshold defaults to 72 hours and is a reversible browser-local display choice, not a hub or to-do setting; changing it recomputes locally and invalid input preserves the last valid value. Progress text and time come from the same stored report/session pair; no such pair means No progress yet and creation time for staleness. Rows only open the existing to-do detail. The board has no editing, completion, assignment or follow-up controls, starts no model or Agent work and writes nothing. Why a new mode: the actionable status list and due-date calendar do not answer cross-project ownership, last-progress and staleness questions in one read-only view; the new count definitions and progress-source precedence are recorded in `docs/web/web.md`.
+- **Former Web To-dos progress board** (#12713, [original implementation](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/src/views/TodoBoard.tsx)): a display mode beside List and Calendar for reviewing open work across projects, not a fourth status grouping or a filter. It reuses the existing view `Segmented`, project surfaces, `Tag`, field styling and type tokens. Every open row uses the page's `countsAsOpen` placement (closed, accepted, cancelled and Shelved work stays out) and its stored `project`, with No project last. Headings count the rows actually shown: open, the existing `owner_decides` rule as Waiting on you, and strictly older than the visible positive-hour threshold as Stale. The threshold defaults to 72 hours and is a reversible browser-local display choice, not a hub or to-do setting; changing it recomputes locally and invalid input preserves the last valid value. Progress text and time come from the same stored report/session pair; no such pair means No progress yet and creation time for staleness. Rows only open the existing to-do detail. The board has no editing, completion, assignment or follow-up controls, starts no model or Agent work and writes nothing. Why a new mode: the actionable status list and due-date calendar do not answer cross-project ownership, last-progress and staleness questions in one read-only view; the new count definitions and progress-source precedence are recorded in `docs/web/web.md`.
 - **To-dos list** (#10465; iOS, hubs with `todo_view`, from #10465's switch-on; `docs/design/proposals/todos-redesign.md`
   3.3 and 3.4, the page, the row and the container the owner chose on 11-21, which supersede the V1 frames
   `iphone/list`, `docs/design/prototypes/todos/v1/notes.md`): the hub files each to-do (its `view`'s section) and the list draws the sections in the hub's order, what the
@@ -1536,8 +1536,9 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   there (at most two) and More, in that order (#25980). Liquid Glass floating over the content on iOS 26 and later,
   minimised on scroll (`tabBarMinimizeBehavior(.onScrollDown)`), its counts the system's badges (Needs You on Agents and
   Persona, a pin's needs-you count, a dot on More), its overflow, text size and Reduce Transparency the system's, as
-  the iPad's and the open iPhone Duo's (#10362). It shows on the list places and never over a chat: the Assistant
-  conversation and an Agent's chat show only the composer at the foot, and the drawer is the way out. Who it serves:
+  the iPad's and the open iPhone Duo's (#10362). It shows on the Assistant page, under its floating composer (the
+  page the app opens on keeps the places in sight, #27743), and on the list places; never over an Agent's chat, which
+  shows only the composer at the foot, with the drawer as the way out. Who it serves:
   anyone on a phone — the assistant and whatever they use daily, one thumb away. The layout is Settings › Appearance ›
   Sidebar › Tab Bar, what a phone gets with nothing picked (`docs/apple/ios.md` "Tab Bar layout").
 - **Phone tab bar (web, opt-in, #16761)**: Settings › Advanced › Appearance › **Phone navigation** › **Tab bar** puts four
@@ -1742,6 +1743,8 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   left: the slides' dots, the Team panel's strip with its scroll buttons, a spreadsheet's sheets docked at the bottom).
 
 ### 3.6 Sheets
+
+- **Icon-only viewer and toolbar actions** use `ToolbarIcon` (in `ViewerChrome.swift`). Styled symbols fit a 20 pt envelope with optical sizes for compact marks and ellipses. The viewer adds the 44 pt target and a round surface for its outer buttons. Split menus explicitly use the primary foreground tint. Confirm and destructive actions keep their semantic colors.
 
 - **Live recording sheet** (#4240, `RecordingLiveSheet`; full screen and dark while it records since #8731, "The meeting room" below): a screen with its own navigation stack for something that keeps running when it is dismissed. It opens by itself when the activity starts, **Hide** or a swipe leaves it, and a one-row card on the page is the way back. After the activity ends the same sheet cross-fades to a wrap-up of what happens next, so the user is not dropped on a list. Reason: a recording is the one task whose controls must stay under the thumb while the user looks at what is being heard, and whose end needs visible follow-through (saved, transcribed, synced, minutes) instead of a word in a list row. A room meeting's sheet (#3862, a phone meeting recording started while the hub listed `meeting_conversation`) shows the meeting page in place of the live view, and after Stop the same page goes on as the meeting's thread in place of the wrap-up ("Meeting page (#3862)" below); ordinary recordings and #3746 meetings keep this sheet's look.
 - **Consent sheet** (#4741, `RecordingDayConsentView`): before something that records other people or sends their words to a model starts for the first time. A large-detent sheet with an inline title: the mode's mark, a heading that says what is about to happen, then one row per point (a `ThemedIcon` in the accent beside the words, read as one element), what the user can do later in a caption, and **Agree** (prominent, the one solid button) over **Not Now** (borderless) pinned at the bottom in a safe-area inset, so both stay in reach at every text size while the points scroll. Agree is the only way to agree; Not Now and a swipe down change nothing. The agreement is stored with the sheet's version, and a new version asks again. The points come from one list (`RecordingDayConsentPoint`) the tests count, not from the view.
@@ -2281,7 +2284,7 @@ like the iOS folded report: a short text preview stays in view until the reader 
 beside **Show full report** / **Show less**, which reuse the quiet button and shared chevron. The full report opens in its
 bounded scroll area below the control. On narrow panes the header and row actions wrap independently of their text.
 
-Compact handoffs (#26447) show the direction and summary first. The reading area uses chat body typography, with a
+Handoffs (#26447) show the direction and summary first. The reading area uses chat body typography, with a
 capacity meter and the source references grouped underneath it. Execution details open separately. Changing engine
 or rerunning with another role uses outlined secondary buttons with a pressed state and keeps the preview before the
 confirmation. With Collaboration roles on in Labs, delegated roles appear at the same level as supervision.
@@ -3238,7 +3241,7 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   V1, so the tray and the row answer one way on one device; before it, they answer at once as they always did.
 - **One count, per session**: the Agents list's Needs you section, its Needs you filter and the tab's badge count the sessions that wait for the user, each once, its requests in its row oldest first, the way `docs/assistant/managers.md` ("Counts") counts an assistant's waiting agents (principle 4). The Inbox's Agent section and the Assistant's composer entries open the same requests; the composer's entries count tasks (`docs/assistant/unified-entry.md`).
 - **One request, including its display copies** (#11310): an eligible Assistant permission can appear in its originating conversation and as a `mirror_of` display copy in the main conversation. Each conversation shows the same pending-request component with the originating title; no second visual treatment or request home is introduced. Aggregate lists, counts and notification transitions include only the authoritative interaction, never the copy. Answering or questioning either copy resolves the same request, and every copy leaves together. Private, health and ordinary Agent cards are never copied.
-- **Background rounds and supervisors** (#4314, `docs/assistant/assistant.md` "Background rounds"): in the main conversation a round another conversation, a scheduled task or a follow-up started reuses the quiet supervision record, one muted line `@<source> · Background round` that always opens, never a new component; a round that asked or told the user stays shown. A completed, non-live round with a successful silent finish and no promotion instead leaves no timeline row and adds no unread count or badge. **Background activity**, reachable from the conversation menu and Inbox, retains the full round, its inline tools and its `task` / `routed` / `answered` feed cards inside the same half-open interval; plans, message cards, notices and decisions stay in the main timeline. Opening the list marks nothing seen and full-history APIs stay complete. A successful internal `task_review accepted` receipt with hub-issued `background=true` follows this same split; the hub derives it only from the current plan's `user_requested` / `parent` and the supervision ledger's current completed `auto_review` / `round`, while `user_check`, `needs_user`, unmarked legacy reviews and unknown provenance stay visible. The main conversation's waiting count contains only current direct user questions, user-only authorizations and explicit user-acceptance deliveries: unstarted or failed-start tasks, agent permission requests, terminal dialogs and superseded questions stay out. Tapping it opens exactly the counted items on iPhone and the shared web/Mac UI, without changing the Agents list's separate count. While background folding is on, the composer's Needs you groups rows under the conversation supervising them, this one's first, with a plain caption header and no other change: the same rows, order within a group and count.
+- **Background rounds and supervisors** (#4314, `docs/assistant/assistant.md` "Background rounds"): in the main conversation a round another conversation, a scheduled task or a follow-up started reuses the quiet supervision record, one muted line with the source and its recorded outcome when available. The existing disclosure opens the full round. Only genuine collaboration roles use an `@` label. System and event sources are neutral. A round that asked or told the user stays shown. A completed, non-live round with a successful silent finish and no promotion instead leaves no timeline row and adds no unread count or badge. **Background activity**, reachable from the conversation menu and Inbox, retains the full round, its inline tools and its `task` / `routed` / `answered` feed cards inside the same half-open interval; plans, message cards, notices and decisions stay in the main timeline. Opening the list marks nothing seen and full-history APIs stay complete. A successful internal `task_review accepted` receipt with hub-issued `background=true` follows this same split; the hub derives it only from the current plan's `user_requested` / `parent` and the supervision ledger's current completed `auto_review` / `round`, while `user_check`, `needs_user`, unmarked legacy reviews and unknown provenance stay visible. The main conversation's waiting count contains only current direct user questions, user-only authorizations and explicit user-acceptance deliveries: unstarted or failed-start tasks, agent permission requests, terminal dialogs and superseded questions stay out. Tapping it opens exactly the counted items on iPhone and the shared web/Mac UI, without changing the Agents list's separate count. While background folding is on, the composer's Needs you groups rows under the conversation supervising them, this one's first, with a plain caption header and no other change: the same rows, order within a group and count.
 - **Cut off** (web, 2026-11-14): the dock's cards over the composer keep to their usual cap (55% of the visible height, #5375) and
   scroll; a card whose answer row stands at the box's bottom edge while the end of its body is under that row or below
   the box says so in that row: its title and what it asks (the command) beside the answers, the whole of it as the
@@ -3466,9 +3469,12 @@ The dialog serves everyday owners: plain words, never enrollment, owners, hubs' 
 - **Links as rows.** Each active link is one row: the address (one line, truncated), **Copy** and **Stop sharing**,
   then a quiet line of what it holds and when it expires, and Edit. Stop sharing asks once (4.4 rung 2) and toasts.
   A new link is copied as it is made and marked. Stopped and expired links fold under one header.
-- **A short form.** Messages (All, From a message, Choose) on the shared segmented track; the latest messages and the
-  picker rows render the message's Markdown (share-preview components, clamped to three lines with a fade), never a
-  stripped copy, so no character is lost. The speaker word is kind-specific and the server sends the authoritative
+- **A short form.** Messages (All, From a message, Choose) on the shared segmented track; with All, a card headed by the
+  link's title (the chat's name as the app shows it, the public page's heading) with the count, the time span and the
+  latest messages. The latest messages, the picker rows and the full preview render a reply's Markdown (share-preview
+  components, clamped to three lines with a fade; a table as its cell text, no chrome), never a stripped copy, and the
+  owner's own messages as plain text, as their chat bubble and the public page show them, so no character is lost or
+  rewritten. The speaker word is kind-specific and the server sends the authoritative
   `target_kind` on the public read (legacy Agent shares normalize to `agent`): an assistant-conversation share names the
   assistant with the frozen snapshot `agent_label` — the same name as the header badge, defaulting to "Persona" — while
   an Agent-session share keeps the generic Agent role word; an older hub without the field fails safe to Agent. The owner
@@ -3483,7 +3489,8 @@ The dialog serves everyday owners: plain words, never enrollment, owners, hubs' 
   position this browser used. A paused publication keeps its preference; saving with new messages on resumes it.
 
 The public viewer is a separate, read-only document with the same palette tokens and work details collapsed (section
-4.7). Web: `web/src/sharing/`, `web/public-share/`, sizes in `web/src/ui/share-tokens.ts` (`ShareSize.dialog` 560,
+4.7). Its header and footer lines put a "·" only between items that are there, drawn by each item and clipped at the
+start of a line, so a wrapped line never starts or ends with one. Web: `web/src/sharing/`, `web/public-share/`, sizes in `web/src/ui/share-tokens.ts` (`ShareSize.dialog` 560,
 `ShareSize.sheet` 760 for the full preview); Android: `AgentShareSheet`; server contract in
 `docs/server/agent-sharing.md`.
 
@@ -3602,8 +3609,8 @@ form, focus and light/dark tokens. [The To-dos contract](../assistant/todos.md#s
 ### 4.12 Keyboard in web lists and forms
 
 For people who work from the keyboard on the web (web audit, 2026-11-14). Every list-and-detail page and every form
-follows these; the To-dos page is the reference (`web/src/views/Todos.tsx`, checked by `Todos.narrow-keyboard.test.tsx`,
-`Todos.plan-fields.test.tsx` and `web/e2e/todos-keyboard-layout.mjs`).
+follows these rules. The original reference was the former To-dos page and its
+[keyboard regression](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/e2e/todos-keyboard-layout.mjs).
 
 - **A list and its detail at a phone's width** take turns (the list is hidden under the detail). A row opened with Enter
   or a click moves the focus to the detail's Back, as a page pushed on iOS does. Esc goes back as Back does, except from a
@@ -5750,9 +5757,9 @@ edits. Failed saves keep input; conflicts offer explicit **Discard edits and
 reload**, which reads the store again rather than reusing the stale draft, and
 opening the editor always reads the newest store value and catalog because an
 agent may have added a link. Manager/Todo/credential changes retire old results.
-New copy ships in English, Simplified Chinese and Japanese. Evidence:
-`web/src/ui/TaskRepositoryBindingsEditor.test.tsx` and
-`web/e2e/todo-repositories-browser.py`.
+New copy ships in English, Simplified Chinese and Japanese. The editor is covered by
+`web/src/ui/TaskRepositoryBindingsEditor.test.tsx` and the original
+[browser check](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/e2e/todo-repositories-browser.py).
 
 ## Lark topic group policy (#10238)
 
