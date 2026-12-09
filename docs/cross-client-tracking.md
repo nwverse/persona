@@ -825,7 +825,7 @@
 **Title:** Published pages enroll the owner's device on a single-owner hub and explain approval on other hubs · **Priority:** `P2` · **Kind:** `sync-fix`
 
 1. **Client changes** (`sync-fix`):
-   - Treat `403 owner_enrollment_required` from an owner artifact endpoint as the page's state, not a failure; say that on a hub shared by more than one person each new device needs approval from the person who manages the hub (Hub Admin › Devices), and offer Retry.
+   - Treat `403 owner_enrollment_required` from an owner artifact endpoint as the page's state, not a failure; say that the device isn't approved yet, that the person who manages the hub allows it under Hub Admin › Devices (each new device on a hub with more than one owner needs this), and offer Retry.
 2. **Impact**: Without it, a device that still needs approval on a multi-owner hub sees a generic failure or a technical message on Published pages, with no reason or next step.
 3. **Rollout**: The hub change needs no client change; on a single-owner hub the owner's browser or phone is enrolled on its first owner artifact request, audited like the first share. Clients that don't know the new code show the hub's localized message.
 4. **Client status**:

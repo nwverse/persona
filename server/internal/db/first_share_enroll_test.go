@@ -235,15 +235,17 @@ func TestAutoEnrollArtifactOwnerDevice(t *testing.T) {
 	// Credentials that are not an interactive owner device stay unbound, even those a first share would enroll.
 	expired := time.Now().Add(-time.Minute)
 	for name, tok := range map[string]DeviceToken{
-		"watch":           {Name: "Watch", Kind: "watch", Role: "full"},
-		"assistant":       {Name: "Assistant", Kind: "assistant", Role: "full"},
-		"node":            {Name: "Node", Kind: "node", Role: "full"},
-		"machine browser": {Name: "Box browser", Kind: "web", Role: "full", MachineID: "box-1"},
-		"answer-only":     {Name: "Answer-only", Kind: "web", Role: "answer"},
-		"link":            {Name: "Persona Link", Kind: "link", Role: "full"},
-		"extension":       {Name: "Extension", Kind: "extension", Role: "full"},
-		"pairing":         {Name: "Pairing", Kind: "pair", Role: "full"},
-		"expired":         {Name: "Old browser", Kind: "web", Role: "full", ExpiresAt: &expired},
+		"watch":            {Name: "Watch", Kind: "watch", Role: "full"},
+		"assistant":        {Name: "Assistant", Kind: "assistant", Role: "full"},
+		"node":             {Name: "Node", Kind: "node", Role: "full"},
+		"machine browser":  {Name: "Box browser", Kind: "web", Role: "full", MachineID: "box-1"},
+		"answer-only":      {Name: "Answer-only", Kind: "web", Role: "answer"},
+		"link":             {Name: "Persona Link", Kind: "link", Role: "full"},
+		"extension":        {Name: "Extension", Kind: "extension", Role: "full"},
+		"pairing":          {Name: "Pairing", Kind: "pair", Role: "full"},
+		"link in capitals": {Name: "Link", Kind: " LINK", Role: "full"},
+		"view link":        {Name: "View link", Kind: "view_link", Role: "full"},
+		"expired":          {Name: "Old browser", Kind: "web", Role: "full", ExpiresAt: &expired},
 	} {
 		id, hash := device(tok)
 		if got, err := d.AutoEnrollArtifactOwnerDevice(ctx, issuer, hash); err != nil || got != nil {

@@ -78,13 +78,12 @@ func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, 
 	tokenHash := hashToken(rawTok)
 	caller, err := s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
 	if errors.Is(err, db.ErrArtifactOwnerEnrollmentRequired) {
-		enrolled, enrollErr := h.enrollArtifactOwnerDevice(ctx, s, tokenHash)
-		if enrollErr != nil {
+		if enrollErr := h.enrollArtifactOwnerDevice(ctx, s, tokenHash); enrollErr != nil {
 			return db.ArtifactHumanCaller{}, nil, enrollErr // unavailable, not "needs approval"
 		}
-		if enrolled {
-			caller, err = s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
-		}
+		// Admit again whether or not this request bound the device: a concurrent first request from the same device
+		// may have bound it first (enrollment then does nothing here), and the credential may have changed meanwhile.
+		caller, err = s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
 	}
 	if err != nil {
 		return db.ArtifactHumanCaller{}, nil, err
@@ -96,17 +95,16 @@ func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, 
 // single-owner hub on its first owner artifact request (#27892), as its first share would (sharing_site.go,
 // enrollOnFirstShare): AutoEnrollArtifactOwnerDevice runs the same transaction, checks and audit, and never creates
 // an owner. Hubs with two or more owners still need an administrator to approve each new device.
-func (h *Hub) enrollArtifactOwnerDevice(ctx context.Context, s *db.DB, tokenHash string) (bool, error) {
+func (h *Hub) enrollArtifactOwnerDevice(ctx context.Context, s *db.DB, tokenHash string) error {
 	res, err := s.AutoEnrollArtifactOwnerDevice(ctx, h.hubID(), tokenHash)
 	if err != nil {
 		h.logf("artifacts: owner device enrollment: %v", err)
-		return false, err
+		return err
 	}
-	if res == nil {
-		return false, nil
+	if res != nil {
+		h.logf("artifacts: device %s joined the hub's owner on its first published pages request (audited)", res.Binding.CredentialID)
 	}
-	h.logf("artifacts: device %s joined the hub's owner on opening published pages (audited)", res.Binding.CredentialID)
-	return true, nil
+	return nil
 }
 
 func (h *Hub) admitArtifactHumanOrWriteErr(w http.ResponseWriter, r *http.Request) (db.ArtifactHumanCaller, *db.DB, bool) {
@@ -1433,11 +1431,11 @@ func (h *Hub) artifactInteractionGate(w http.ResponseWriter, r *http.Request, in
 	}
 
 	caller, _, admitErr := h.admitArtifactHumanOwner(r)
-	if errors.Is(admitErr, db.ErrArtifactOwnerEnrollmentRequired) {
+	if admitErr != nil {
 		h.writeArtifactAdmissionErr(w, r, admitErr)
 		return true
 	}
-	if admitErr != nil || caller.OwnerSubject != draft.OwnerSubject {
+	if caller.OwnerSubject != draft.OwnerSubject {
 		h.artifactErr(w, r, http.StatusForbidden, "human_owner_required", "artifacts.human_owner_required")
 		return true
 	}

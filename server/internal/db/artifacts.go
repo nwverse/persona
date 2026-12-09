@@ -43,15 +43,17 @@ type ArtifactHumanCaller struct {
 // ArtifactHumanOwnerCredential reports whether a live device credential row belongs
 // to an interactive human user device (and NOT a machine/node link, manager,
 // assistant, extension, peer, pairing code, master, watch, scoped, or read-only token).
+// The kind is compared trimmed and in lower case, so a differently written kind is not a way past the list.
 func ArtifactHumanOwnerCredential(role, kind, machineID string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
 	if role != "full" || strings.TrimSpace(machineID) != "" {
 		return false
 	}
 	if !OrdinaryOwnerCredential(role, kind) {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "node", "assistant", "readonly", "view", "watch", "bus", "service", "connector", "bot":
+	switch kind {
+	case "node", "assistant", "readonly", "view", "view_link", "watch", "bus", "service", "connector", "bot":
 		return false
 	}
 	return true

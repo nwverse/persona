@@ -605,7 +605,7 @@ func (d *DB) AutoEnrollArtifactOwnerDevice(ctx context.Context, issuer, hash str
 	return d.autoEnrollSoleOwnerDevice(ctx, issuer, hash, soleOwnerEnrollment{
 		eligible: ArtifactHumanOwnerCredential,
 		reason: func(device, id string) string {
-			return "Automatically enrolled when " + device + " (" + id + ") first opened published pages; this hub has a single owner"
+			return "Automatically enrolled on the first published pages request from " + device + " (" + id + "); this hub has a single owner"
 		},
 	})
 }

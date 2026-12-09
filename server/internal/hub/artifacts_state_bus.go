@@ -738,11 +738,11 @@ func (h *Hub) artifactStateInteractionGate(w http.ResponseWriter, r *http.Reques
 	}
 
 	caller, s, admitErr := h.admitArtifactHumanOwner(r)
-	if errors.Is(admitErr, db.ErrArtifactOwnerEnrollmentRequired) {
+	if admitErr != nil {
 		h.writeArtifactAdmissionErr(w, r, admitErr)
 		return true
 	}
-	if admitErr != nil || caller.OwnerSubject != peek.OwnerSubject {
+	if caller.OwnerSubject != peek.OwnerSubject {
 		h.artifactErr(w, r, http.StatusForbidden, "human_owner_required", "artifacts.human_owner_required")
 		return true
 	}
