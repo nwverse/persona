@@ -5420,7 +5420,7 @@ struct ChatView: View {
     /// the composer; its newest end keeps that much room, so the last message still rests clear above the capsule.
     private var floatsComposer: Bool {
         usesShellComposer && !backgroundActivity && viewing == nil
-            && !AppStyle.current.usesBeautifulUI && StyleSpec.current.usesGlass
+            && StyleSpec.current.components != .beautiful && StyleSpec.current.usesGlass
     }
 
     private var underFooter: CGFloat {
