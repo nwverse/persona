@@ -206,6 +206,12 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 		"claim_token":         token,
 		"once_id":             "turn-resume-" + token,
 	}
+	if active.Launcher != "" {
+		params["launcher"] = active.Launcher
+	}
+	if active.PermissionMode != "" {
+		params["permission_mode"] = active.PermissionMode
+	}
 	if active.Model != "" {
 		params["model"] = active.Model
 		params["effort"] = active.Effort

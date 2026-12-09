@@ -3457,7 +3457,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if p.UserInputs {
 					return proto.UserInputIndex{Inputs: []proto.UserInputPosition{}}, nil
 				}
-				return map[string]any{"items": []proto.Item{}, "has_more": false}, nil
+				page := map[string]any{"items": []proto.Item{}, "has_more": false}
+				if st, ok := n.state.get(p.SessionID); ok && st.AwaitingFirstMessage && st.Pane == "" {
+					// The reserved headless conversation has an empty history until its first transcript is written.
+					return withSpan(page, transcript.Span{History: "unwritten:" + p.SessionID}, true), nil
+				}
+				return page, nil
 			}
 			if session, _, _ := strings.Cut(p.SessionID, subagentSep); p.BeforeSeq > 0 && !p.UserInputs && !p.StrictRead && n.knownSession(session) {
 				// An older page of a session the node knows (or of its subagent): the end of its history, as before

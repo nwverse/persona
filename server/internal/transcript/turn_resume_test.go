@@ -69,6 +69,12 @@ func TestAssessTurnResumeNewInputAndStop(t *testing.T) {
 	if _, reason := AssessTurnResume(stopped, false, "owner-1"); reason != TurnResumeStopped {
 		t.Fatalf("stop reason = %q", reason)
 	}
+	apiInterrupted := resumeToolBatch(resumeOwnerItems(), "mcp__persona__kb_search")
+	apiInterrupted = append(apiInterrupted, proto.Item{ID: "api#0", Seq: 20, Kind: proto.KindNotice,
+		Text: "API error: intentional interrupted model request (retrying)"})
+	if _, reason := AssessTurnResume(apiInterrupted, false, "owner-1"); reason != TurnResumeEligible {
+		t.Fatalf("API interruption reason = %q, want eligible", reason)
+	}
 }
 
 func TestAssessTurnResumeAlreadyAnswered(t *testing.T) {

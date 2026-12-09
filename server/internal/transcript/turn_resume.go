@@ -117,7 +117,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			}
 			return out, TurnResumeNewInput
 		}
-		if it.Kind == proto.KindNotice && (it.Text == InterruptedNotice || strings.Contains(it.Text, "interrupted")) {
+		if it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
+			// Only the normalized user-Stop notice is terminal here. API/network
+			// errors may quote "interrupted" and are exactly the killed-request
+			// case this feature resumes; the durable Stop generation is separate.
 			return out, TurnResumeStopped
 		}
 		switch it.Kind {
