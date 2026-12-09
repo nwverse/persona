@@ -7,7 +7,8 @@
   "required": ["title"],
   "properties": {
     "title": {"type": "string"},
-    "notes": {"type": "string"}
+    "notes": {"type": "string"},
+    "waiting_on": {"type": "string", "description": "What it waits for outside, e.g. a deploy."}
   }
 }
 ```

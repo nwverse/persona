@@ -9,7 +9,8 @@
     "id": {"type": "string"},
     "title": {"type": "string"},
     "notes": {"type": "string"},
-    "quiet": {"type": "boolean"}
+    "quiet": {"type": "boolean"},
+    "waiting_on": {"type": "string", "description": "What it waits for outside; \"\" clears it."}
   }
 }
 ```

@@ -62,6 +62,10 @@
         },
         "notes": {
           "type": "string"
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "What it waits for outside, e.g. a deploy."
         }
       }
     }
@@ -81,6 +85,10 @@
         },
         "notes": {
           "type": "string"
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "What it waits for outside, e.g. a deploy."
         }
       }
     }
@@ -100,6 +108,10 @@
         },
         "notes": {
           "type": "string"
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "What it waits for outside, e.g. a deploy."
         }
       }
     }
@@ -1025,6 +1037,10 @@
         },
         "quiet": {
           "type": "boolean"
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "What it waits for outside; \"\" clears it."
         }
       }
     }
@@ -1050,6 +1066,10 @@
         },
         "quiet": {
           "type": "boolean"
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "What it waits for outside; \"\" clears it."
         }
       }
     }
@@ -1075,6 +1095,10 @@
         },
         "quiet": {
           "type": "boolean"
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "What it waits for outside; \"\" clears it."
         }
       }
     }
