@@ -44,7 +44,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
   ["hub", { category: "hub" }, [
-    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-update", "hub-auto-update", "hub-dev-backup", "workflow-board",
+    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-update", "hub-auto-update", "hub-dev-backup", "hub-sharing-site", "workflow-board",
   ]],
   ["models", { category: "models" }, [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels", "settings-model-groups", "model-profiles",
@@ -68,8 +68,9 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["labs", { category: "labs" }, [
     "labs", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "configuration-assistant-todos-v2-todos_v2",
     "configuration-assistant-tasks-kernel-tasks_kernel", "configuration-assistant-timeline-highlights-timeline_highlights",
-    "configuration-assistant-agents-highlights-agents_highlights", "configuration-terminal-renderer",
-    "configuration-sidebar-derived-nav-derived_nav", "configuration-assistant-worktree-build-cache-worktree_build_cache",
+    "configuration-assistant-agents-highlights-agents_highlights",
+    "configuration-assistant-worktree-build-cache-worktree_build_cache", "configuration-terminal-renderer",
+    "configuration-sidebar-derived-nav-derived_nav",
   ]],
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
   ["integrations", { category: "integrations" }, [

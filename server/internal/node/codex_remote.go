@@ -922,6 +922,12 @@ func (c *codexRemote) readOrder(reads []string) {
 	})
 }
 
+// ownerQueueControls are a thread's queue controls under its connected app-server owner: Edit and Delete withdraw a
+// queued submission through it for a top-level thread (#25130); Send now never goes through it.
+func ownerQueueControls(c *codexRemote, t remoteThread) (edit, sendNow *bool) {
+	return proto.Bool(c.wire != nil && t.parent == ""), proto.Bool(false)
+}
+
 func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
 	if n.codexBlocked(id) {
 		return nil, remoteThread{}, errors.New("会话 ID 与另一来源重复，不能判断操作目标")
@@ -1676,6 +1682,7 @@ func (c *codexRemote) message(m codexMessage) {
 	delta := ""
 	emit := false
 	refresh := false
+	refreshQueue := false
 	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || ev.Item.Type == "userMessage" {
 		t.plan.stop()
 		t.plan = nil
@@ -1721,7 +1728,7 @@ func (c *codexRemote) message(m codexMessage) {
 		refresh = true
 	case "thread/queue/changed":
 		refresh = true
-		c.n.refreshCodexQueueFromWire(c, ev.ThreadID) // project the queue for Web rows (#21867)
+		refreshQueue = true // project the queue for Web rows (#21867)
 	case "turn/plan/updated":
 		refresh = true
 	case "thread/reverted":
@@ -1827,6 +1834,9 @@ func (c *codexRemote) message(m codexMessage) {
 	t.revision++
 	c.threads[ev.ThreadID] = t
 	c.mu.Unlock()
+	if refreshQueue {
+		c.n.refreshCodexQueueFromWire(c, ev.ThreadID)
+	}
 	if refresh {
 		c.refreshWG.Add(1)
 		go func() {

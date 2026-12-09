@@ -106,7 +106,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
 | `repos/` | [Node Git mirrors](../../server/internal/node/repo_mirror.go) | No | No | Git mirrors and the repository locks shared with Node work stores. |
 | `runtime-packages/` | [Node Agent bridges](../../server/internal/node/opencodebridge.go) | No | No | Agent bridge packages installed and managed by the Node. |
-| `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, and package caches can be fetched or rebuilt. |
+| `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
 | `logs/` | [Local services](../../server/internal/node/machine_storage.go) | No | No | Local service diagnostics have their own lifecycle. |
 | `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination are recreated on restart. |
 | `update/` | [Hub updater](../../server/internal/update/install.go) | Yes | No | Hub updater staging, journals, and earlier development snapshots. |
@@ -134,7 +134,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `node-switch.*` | [Persona Link Node switch](../../server/cmd/persona-link/nodeswitch.go) | No | No | Local Node service switch lock and retained service preimage. |
 | `machine-uid` | [Node](../../server/internal/node/machineuid.go) | No | No | Stable machine identity that belongs to the Node. |
 | `node-signing.json` | [Node signing](../../server/internal/nodesign/nodesign.go) | No | No | Local Node signing preferences belong to that computer. |
-| `report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Node-local worker reports retry after reconnect; authoritative task state remains in Postgres. |
+| `report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Node-local worker reports retry after reconnect. Permanently refused files stay in the private `dead-letter/` subdirectory and are excluded from replay. |
 | `node-spool.jsonl*` | [Node delivery](../../server/internal/node/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
 | `owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
 | `hub-capabilities.json` | [Node MCP negotiation](../../server/internal/node/hub_capability_snapshot.go) | No | No | Last confirmed hub feature snapshot (`persona_contracts_v1`) used only to seed a replacement Node's startup `mcp.json` write across a SIGHUP/deploy restart, so the shared file does not briefly revert to the dual namespace. Refreshed by every `node.configure`; missing or corrupt files fail safe to the legacy dual policy and the file can be deleted. |

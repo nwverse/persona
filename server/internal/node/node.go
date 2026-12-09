@@ -59,15 +59,16 @@ type Node struct {
 	usageDirs usageDirsOn
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
-	managerInfoOnce       sync.Once
-	sourceSend            atomic.Bool
-	managerToolVisibility atomic.Bool
-	managerNetTunnel      atomic.Bool
-	managerRouteLeases    atomic.Bool
-	managerListPatch      atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
-	managerGoalWait       atomic.Bool // the manager answers structured goal wait queries
-	routeFences           routeFenceState
-	netTunnels            netTunnelState
+	managerInfoOnce           sync.Once
+	sourceSend                atomic.Bool
+	managerToolVisibility     atomic.Bool
+	managerNetTunnel          atomic.Bool
+	managerRouteLeases        atomic.Bool
+	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
+	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries
+	worktreeCacheSweepRunning atomic.Bool
+	routeFences               routeFenceState
+	netTunnels                netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
 	// already merged, and when a merge that failed is tried again.
@@ -289,6 +290,7 @@ type Node struct {
 	paneSeen            map[string]time.Time              // claude pane without a host session id -> first seen (zero: there when node started)
 	modes               map[string]sessionModes           // session id -> mode / effort set from the app (modes.go)
 	heldSends           heldSendLog                       // messages outside Claudes held, by session (heldsend.go)
+	heldScans           heldScanCache                     // memoized transcript-take verdicts for held records (held_scan_cache.go)
 	terms               map[string]*termStream            // session id -> its terminal streaming to the hub (terminal.go)
 	fulls               map[string]*fullClient            // client id -> a full herdr client running for the web (fullclient.go)
 	focus               focusState                        // focus sync for the full views (focus.go)
@@ -324,7 +326,7 @@ type Node struct {
 	live           liveReplies // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
 	bgWait         bgWatch     // whether background commands only wait (bgwait.go)
 	codices        *codexRegistry
-	codexQueues    *codexQueueCache          // short-TTL app-server queue text projection (#21867)
+	codexQueues    codexQueueCache           // short-TTL app-server queue text projection (#21867)
 	codexHooks     map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
 
@@ -723,7 +725,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	if err := n.writeClaudeConfig(); err != nil {
 		n.logger.Printf("write claude config: %v", err)
 	}
-	n.ensureAgyHooks() // agyhooks.go
+	n.ensureAgyHooks()      // agyhooks.go
+	n.ensureAgyDesktopMCP() // agy_desktop_mcp.go
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
@@ -775,6 +778,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer n.netTunnels.reset()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
+	defer n.archiveStreams.closeAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
@@ -801,8 +805,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		} else {
 			ownRuntimeHost = rh
 			n.runtimeHost = rh
-			defer rh.setAgyBridge(false)
-			defer rh.setAgyDesktopBridge(false)
+			defer rh.stopBridges()
 		}
 	}
 	n.cdirs.report = func(dirs []string) { _ = n.peer.Notify("claude.dirs", map[string]any{"dirs": dirs}) }
@@ -3158,6 +3161,29 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if held, ok := n.heldSends.on(p.SessionID, text); p.Dialog && ok {
 			res["held"] = held // the message an outside Claude holds on this screen, sent by this node (heldsend.go)
+		} else if p.Dialog && text == "" && status == proto.StatusOffline {
+			// A Claude session Persona cannot read a terminal pane from (desktop app / IDE, #25972) reads as
+			// offline/empty and has no screen dialog to match against, but the node kept the peer message it sent
+			// and saw Claude's "Held peer message" transcript notice. Reconcile the record lifetime first (#26490):
+			// drop it once the transcript shows the message taken or the Held-dialog waiting episode ended on the
+			// computer, so a later unrelated block does not re-show a stale card. Then return the newest confirmed
+			// record as a read-only held payload: a bare dialogwire.Held plus a stable "ro…" revision, no
+			// Deliver/Deny keys, so the assistant projects the existing HeldMessageCard in its no-action form. A
+			// kept send whose hold notice never appeared (unconfirmed/dropped) is not shown.
+			if c, found := n.outsideClaude(p.SessionID); found {
+				n.reconcileHeldSends(p.SessionID, c)
+			} else {
+				n.reconcileHeldSends(p.SessionID, claudeProc{SessionID: p.SessionID})
+			}
+			if h, ok := n.heldSends.latest(p.SessionID, time.Now()); ok && h.held {
+				// The stable occurrence revision rides the ordinary dialog_rev field; the held payload is exactly a
+				// dialogwire.Held (cause + sender/text, no Deliver/Deny keys), so the hub projects the keyless card.
+				res["dialog_rev"] = h.cardRev()
+				res["held"] = dialogwire.Held{
+					Cause:    h.cause,
+					HeldSend: h.send,
+				}
+			}
 		}
 		if ms := n.screenRefresh(p.SessionID); ms > 0 {
 			res["refresh_ms"] = ms // a client polling a screen that cannot stream may read it this often (#17048)
