@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"strings"
@@ -84,6 +85,18 @@ var teammateIDRe = lazyre.New(`teammate_id="([^"]*)"`)
 
 // dropTagged removes re's matches from s, every one of which holds lit. A replacement copies s even when nothing
 // matches, and every user line comes through here: a line without lit is given back as it is.
+// WholePaste is the text of a prompt that is one paste and nothing else, as Claude Code writes a long one
+// (<pasted_content id="…">…</pasted_content id="…">). false when words were typed around the paste, or there is none.
+func WholePaste(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	tags := pastedRe.FindAllStringIndex(s, -1)
+	if len(tags) != 2 || tags[0][0] != 0 || tags[1][1] != len(s) || strings.ContainsAny(s[:tags[0][1]], `/\`) ||
+		!strings.HasPrefix(s[tags[1][0]:], "</") {
+		return "", false
+	}
+	return strings.TrimSpace(s[tags[0][1]:tags[1][0]]), true
+}
+
 func dropTagged(re *lazyre.Regexp, lit, s string) string {
 	if !strings.Contains(s, lit) {
 		return s
@@ -153,6 +166,17 @@ func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []p
 			meta.localInput = true
 			return nil
 		}
+		if strings.TrimSpace(name) == "/model" && meta.systemCommand && !meta.tree.sidechain {
+			// A switch of the model (Persona's own live switch, a /model typed into the terminal) is no message to
+			// the agent and none the owner wrote: its confirmation becomes one notice that names the model
+			// (Item.ModelSwitch), which the apps draw as a marker on the next reply (#26534). Only the system line a
+			// newer Claude Code writes: an older one's user line is in Claude's /rewind list, so it stays a message
+			// there and here (rewindlist.go), and its confirmation still names the switch.
+			meta.localInput = true
+			meta.modelSwitch = strings.TrimSpace(args)
+			meta.LastTurnWake = false // as the message it used to be did: the owner acted after a background task's turn
+			return nil
+		}
 		if strings.TrimSpace(name) == "/compact" {
 			// Persona compacts assistant conversations with instructions (node/assistant_compact.go,
 			// node/assistant_reap.go) and users may run /compact with focus text: a notice, not a user
@@ -174,9 +198,12 @@ func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []p
 			return nil
 		}
 		meta.claudeGoalOutput(it.Text, meta.Updated)
+		switched := meta.modelSwitch
+		meta.modelSwitch = ""
 		if strings.HasPrefix(trimmed, "<local-command-stdout>") && !meta.tree.sidechain {
-			if strings.HasPrefix(it.Text, "Set model to ") {
+			if to, ok := strings.CutPrefix(it.Text, "Set model to "); ok {
 				meta.clearModelFallback()
+				it.ModelSwitch = cmp.Or(switched, strings.TrimSpace(to))
 			}
 			if items, ok := meta.claudeUltracodeOutput(it.Text, it.TS, it); ok {
 				return items

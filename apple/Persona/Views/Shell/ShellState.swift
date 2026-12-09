@@ -105,10 +105,15 @@ import SwiftUI
     }
     /// How deep the More tab's own stack is: 0 at its cards, where the tab bar shows (#24480).
     var moreDepth = 0
+    /// How many of the Agents stack's chats are on screen (`AgentChatInFront`): more than none while an Agent's chat
+    /// is the page in front of it, over which the Tab Bar layout draws its bar (#26673).
+    var agentChatsShown = 0
     /// The More tab is in front (the Tab Bar layout's last place): its cards, or a page opened from them.
     var moreShown = false
     /// What the drawer or the home page asked the Assistant page to show; `serial` makes the same request count twice.
     private(set) var request: (page: ShellPage, serial: Int)?
+    /// Taken once by the Assistant stack, including when the drawer first brings that stack to the front.
+    var sidebarDirectionAgent: SessionKey?
     /// What a space's own place asked the Assistant page to start (#24916); `serial` makes the same ask count twice.
     private(set) var spaceStart: (ask: SpaceStartAsk, serial: Int)?
     /// A conversation is spinning up on the Assistant page (`AssistantView.pending`). There is one at a time, so a

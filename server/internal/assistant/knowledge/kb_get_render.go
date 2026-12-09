@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -61,6 +62,7 @@ func RenderKBGet(
 	section string,
 	limit, offset int,
 	loc *time.Location,
+	lang i18n.Lang,
 	reviewText string,
 	minutesActions func(id string, m *kb.Minutes) string,
 	recapActions func(id string, rc *kb.DayRecap) string,
@@ -78,7 +80,7 @@ func RenderKBGet(
 	case "compact":
 		return FitKBGet(renderKBGetCompact(e, kind, d, limit, reviewText, minutesActions, recapActions), d.Path)
 	default:
-		return renderKBGetFull(e, kind, d, limit, offset, loc, reviewText, minutesActions, recapActions, recordingsAt)
+		return renderKBGetFull(e, kind, d, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt)
 	}
 }
 
@@ -94,12 +96,58 @@ func formatMetaJSON(kind string, d *kb.Detail) (meta []byte, folded string) {
 	return meta, folded
 }
 
+// RenderKBGetBounded combines sectioned/compact rendering (#26414) with bounded head+tail output
+// and byte-offset pagination (#26422). When no sub-section or line limit is requested
+// (section is "" or "all" and limit == 0), offset is a byte offset into the full rendered output
+// bounded by FitKBGetBounded (default 9000 bytes, preserving head metadata and latest tail).
+// When a specific section or limit > 0 is requested, offset is a line offset handled by RenderKBGet,
+// and an explicit maxBytes > 0 further bounds the resulting section output with FitKBGetBounded.
+func RenderKBGetBounded(
+	e *kb.Engine,
+	kind string,
+	d *kb.Detail,
+	section string,
+	limit, maxBytes, offset int,
+	loc *time.Location,
+	lang i18n.Lang,
+	reviewText string,
+	minutesActions func(id string, m *kb.Minutes) string,
+	recapActions func(id string, rc *kb.DayRecap) string,
+	recordingsAt func(kind, id string) string,
+) string {
+	if (section == "" || section == "all") && limit == 0 {
+		raw := renderKBGetFullRaw(e, kind, d, 0, 0, loc, lang, reviewText, minutesActions, recapActions, recordingsAt)
+		return FitKBGetBounded(raw, d.Path, maxBytes, offset)
+	}
+	out := RenderKBGet(e, kind, d, section, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt)
+	if maxBytes > 0 {
+		return FitKBGetBounded(out, d.Path, maxBytes, 0)
+	}
+	return out
+}
+
 func renderKBGetFull(
 	e *kb.Engine,
 	kind string,
 	d *kb.Detail,
 	limit, offset int,
 	loc *time.Location,
+	lang i18n.Lang,
+	reviewText string,
+	minutesActions func(id string, m *kb.Minutes) string,
+	recapActions func(id string, rc *kb.DayRecap) string,
+	recordingsAt func(kind, id string) string,
+) string {
+	return FitKBGet(renderKBGetFullRaw(e, kind, d, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt), d.Path)
+}
+
+func renderKBGetFullRaw(
+	e *kb.Engine,
+	kind string,
+	d *kb.Detail,
+	limit, offset int,
+	loc *time.Location,
+	lang i18n.Lang,
 	reviewText string,
 	minutesActions func(id string, m *kb.Minutes) string,
 	recapActions func(id string, rc *kb.DayRecap) string,
@@ -135,7 +183,7 @@ func renderKBGetFull(
 		}
 	}
 	if len(d.Moments) > 0 {
-		b.WriteString("\nRelated social posts (full text: moments/posts/<id>.md):\n")
+		fmt.Fprintf(&b, "\n%s\n", i18n.T(lang, "assistant-kb_tools.moments_heading"))
 		for _, m := range d.Moments {
 			fmt.Fprintf(&b, "- %s %s · %d comments · %s — %s\n", m.ID, m.At.In(loc).Format("2006-01-02"), m.Comments, m.Note, m.Text)
 		}
@@ -176,7 +224,7 @@ func renderKBGetFull(
 	case recent != "":
 		fmt.Fprintf(&b, "\nMessages, last 7 days:\n%s\n", recent)
 	}
-	return FitKBGet(b.String(), d.Path)
+	return b.String()
 }
 
 func renderKBGetMeta(e *kb.Engine, kind string, d *kb.Detail, reviewText string) string {

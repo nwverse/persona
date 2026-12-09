@@ -295,7 +295,9 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	}
 	note, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", then) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err == nil {
-		err = s.call(sctx, am.ID, DeviceSessionSend, sendParams(c.SessionID, then, false), &sent)
+		p := sendParams(c.SessionID, then, false)
+		p["message_source"] = prompts.SentSource(self, then)
+		err = s.call(sctx, am.ID, DeviceSessionSend, p, &sent)
 	}
 	note.sent(sctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
 	if err != nil {
@@ -1117,7 +1119,7 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 		}
 		var limited supervisequeue.ReportRateLimitError
 		if errors.As(err, &limited) {
-			return proto.ErrorResult(proto.ToolErrorRateLimited, limited.Error(), limited.RetryAfter)
+			return proto.ErrorResult(proto.ToolErrorRateLimited, limited.Error(), limited.RetryAfterSeconds())
 		}
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
@@ -1327,7 +1329,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	allowed, retryAfter := s.upReports.AllowRetry(machine, session, now, reportLimit, reportWindow)
 	if !allowed {
-		return "", supervisequeue.ReportRateLimitError{Limit: reportLimit, Window: reportWindow, RetryAfter: supervisequeue.RetryAfterSeconds(retryAfter)}
+		return "", supervisequeue.NewReportRateLimitError(reportLimit, reportWindow, supervisequeue.RetryAfterSeconds(retryAfter))
 	}
 	defer func() {
 		if reportErr != nil {

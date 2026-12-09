@@ -34,5 +34,14 @@
   "background_failed": "Background work stopped",
   "collaborator": "Collaborator",
   "compact_handoff": "Compact handoff",
-  "collaboration_trace": "Launch details"
+  "collaboration_trace": "Launch details",
+  "reply_switched": "Switched to {model}",
+  "reply_off": "Answered by {answered} (you picked {picked})",
+  "reply_model_aria": "{model}. Show model details",
+  "reply_model_details": "Details",
+  "reply_model_title": "Model",
+  "reply_model_answered": "Answered by",
+  "reply_model_picked": "You picked",
+  "reply_model_copy": "Copy model name",
+  "reply_model_off_note": "Your provider answered with a different model than the one you picked. This happens when a gateway re-routes a request or falls back to another model."
 }

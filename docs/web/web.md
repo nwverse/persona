@@ -527,10 +527,11 @@ In `hub.json`: `"public_url": "https://hub.example.com/persona"`. To verify: ope
 
 ## Sign-in
 
-The sign-in page does not teach the command line (#3356, `docs/assistant/onboarding.md` 4.2). The first choice is **Sign in with your signed-in phone**: it tells you to find **Connect a new device** in the signed-in device’s settings and choose **Browser**;
-phones / tablets scan the code with the camera and sign in directly, and on a computer you click **Copy sign-in link** and open it or paste it here. The second choice is the **Paste a sign-in or pairing link** box.
+The sign-in page does not teach the command line (#3356, `docs/assistant/onboarding.md` 4.2). The primary field is **Paste a sign-in or pairing link** (masked like a secret, since the value carries a token); a client-side shape check (`lib/login-link.ts`) separates a typo or a foreign page from a link the hub rejects (401 / `invalid token` → "invalid or already used, single-use and short-lived, make a new one on a signed-in device"; a 403 such as `master_token_local_only` keeps the server wording). The check requires a non-empty `token` for `?token=`/`#token=` and `persona://` links, accepts `http://` for LAN hubs and long bare credentials, and reports accurate copy. An auth rejection clears the spent value from the field; transport/server failures keep it for retry. The link error occupies a reserved two-line slot so showing it never pushes the method row.
+The **Phone scan** panel is the default first screen (the WhatsApp/Telegram pattern, UX review G4): on load it requests a QR code *this browser* generates for the Persona phone app to scan, with the one-line heading "Scan this code with Persona on your phone". The other method buttons are **Help** (the step-by-step path list) and **Key** (the hub's master-key field, folded advanced); clicking Phone scan toggles the QR panel. The Help panel lists the current per-platform Settings paths for the copy-a-sign-in-link flow from the `login.path_*_devices` keys: on Web, **Settings › Advanced › Devices**; on iPhone or iPad, **Settings › Advanced › Devices & Pairing › Devices**; on Android, **Settings › Advanced › Devices**. Step two is **Connect a new device › Browser › Copy sign-in link**. The QR hint instead composes the split `login.path_apple_scan_signin` key for iPhone/iPad: the one-tap **Scan to sign in on the web** row at the top of the iOS Settings root (#26595), which presents the same `BrowserLoginSheet` the Devices page keeps under the same entry name. Android still composes `login.path_android_devices` and uses its own **Scan browser sign-in code** entry on the Devices screen (that app's button name is unchanged).
 Pasting a `persona://pair` link extracts its token and signs in to the hub serving the current page. The browser leaves `url`, `alt`, and `via` unused for navigation, requests, and its saved hub list. To change hubs, open the intended hub's web address or use **Switch hub**.
-The box for pasting the hub's master token, and the `personad hub pair --legacy` / `jq` recipes, are tucked into **Advanced: sign in with the hub's master key**, collapsed by default, which says plainly "this is the hub's master key".
+The Key panel keeps the plain master-key warning and the token field; it no longer prints the `personad hub pair --legacy` / `jq` recipes or any file path (those stay in the operations docs, e.g. `docs/operations/network.md`), and it offers a button that opens the Help steps.
+The page's header shows which hub it signs in to, in two non-truncating lines: the hub identity line shows the hub icon and the hub's `hub_name` from the unauthenticated `GET /api/v1/auth/password/state` (the same call that detects password mode and forwards through entry/member hubs to the primary hub; `location.host` is the pre-fetch fallback), without repeating the heading's "Sign in to" verb, and the authoritative address — `here()` = `location.origin` plus the reverse-proxy `BASE` sub-path — is its own wrapping mono line with `dir="ltr"` and no ellipsis, so a long deceptive suffix or a prefixed hub cannot be clipped away. The same top-anchored shell and header render in connection-password mode (`PasswordLogin` is embedded via its `embedded` prop), so the D2 stability and D3 identity apply there too. The layout is top-anchored so opening Help / Phone scan / Key only changes the panel region; the logo and title keep one position (a vertically centered column used to move the logo by ~200 px as panels opened).
 **Don't have a hub yet?** expands into an in-page explanation (what a hub is, what to do if you install it yourself, who to ask if someone else installed it). It does not link to GitHub docs: the web app cannot read the site URL from the build config (`publish.site_url`).
 
 A pairing token the web app receives is first exchanged for its own device token (`POST /api/v1/auth/tokens`, `kind: web`, role full; older hubs store it as `other`). From then on only its own token is used,
@@ -540,12 +541,13 @@ Only a 404 from the exchange route permits the legacy fallback of keeping the or
 `persona.tokenId`, next to its token. When exchanging a token, the id this browser still has is sent as `replaces`, and the hub revokes that device (only `kind: web` ones), so the device list no longer piles up devices with the same name;
 **Disconnect this browser** revokes it and clears both, and one it signed out of without the hub revoking it is sent as `replaces` at the next sign-in here (below). A browser whose site data was cleared cannot be recognized and gets a new device as before, told apart by date.
 For browsers signed in before the upgrade, the hub stored `other` (the same kind as the Mac desktop app's credential, so they cannot be told apart), and the first sign-in again does not replace it; older same-named devices have to be revoked by hand in **Settings › Advanced › Devices**.
-Each form says what went wrong under its own button (the link form's under it, the master key's under **Connect** inside **Advanced**), where the eye is after pressing it, and editing that form's field takes its error away (`views/Login.tsx`); before, the master key's error appeared under the link form, about 300px away on a phone.
+Each form says what went wrong under its own button (the link form's error sits in a reserved two-line slot so the method row does not move; the master key's under **Connect** inside **Advanced**), and editing that form's field takes its error away (`views/Login.tsx`); the pasted link field is masked and its value is cleared after a 401 so a spent token is not left on screen. Before the first login fix, the master key's error appeared under the link form, about 300px away on a phone.
 A credential the hub stops taking while the page is open (revoked in **Settings › Advanced › Devices**, or a hub that forgot it) refuses the socket's handshake, and a browser can't read why a WebSocket handshake failed. So after an attempt that closed without a hello, once the health probe shows the hub itself answered (`probeEdge`'s `answered`, `lib/edge-auth.ts`), the page reads `GET /api/v1/machines` once (`probeCredential` in `lib/store.ts`): a 401 goes through `api()` to the sign-in page with "This browser was signed out", instead of retrying for up to a minute as if the hub were out of reach. A hub that is really out of reach, or a proxy's 502/503/504 for a hub that is down (a health answer of 500 or more is not the hub's), is asked nothing more; any other answer changes nothing and the socket keeps retrying.
-Step one of the sign-in page points to the signed-in device's pairing controls. On Web, open **Settings › Advanced › Devices › Connect a new device › Browser**. On Apple, open **Settings › Advanced › Devices & Pairing › Devices › Connect New Device › Browser**. On Android, **Devices** is on Settings home.
+Step one of the sign-in page points to the signed-in device's pairing controls: the Help panel's `login.path_*_devices` strings serve the copy-a-link flow, while the QR hint uses the separate `login.path_apple_scan_signin` key for Apple's scanner shortcut. On Web, open **Settings › Advanced › Devices › Connect a new device › Browser**. On Apple (iPhone or iPad), the link flow is **Settings › Advanced › Devices & Pairing › Devices › Connect New Device › Browser**; for QR scanning there is also the one-tap **Scan to sign in on the web** row at the top of the Settings root (the Devices page keeps the same entry name). On Android, open **Settings › Advanced › Devices › Connect a new device** (the scan entry is **Scan browser sign-in code**).
 **Sign in by link** (2026-10-31): opening `<hub address>/?token=<hub token>` (any page path works; `#token=` is also accepted, and is not sent to the server) signs you in directly, no pasting.
 On page load the token is first wiped from the address bar (`history.replaceState`, before React renders), so it is not in history, bookmarks or copied links; then it is exchanged for this browser's own
-device token as usual. If this browser is already signed in (the link is opened again), the existing token is reused and no extra device token is created. If the token is wrong, the page stays on sign-in with a message.
+device token as usual. If the page is already open on the sign-in screen and the link is pasted into the address bar (only the fragment changes, so no load runs the module-scope take), App's `hashchange` listener runs the same `takeToken` helper and wipes the URL with `replaceState` **before** the shared in-flight join guard: a second token pasted while the first join is pending is still removed from the address bar (the redundant join is skipped), and empty `token=` fragments are cleaned too. The load-time effect and the hash listener share one `joinToken` path; a rejected token lands on the Login page's error line.
+If this browser is already signed in (the link is opened again), the existing token is reused and no extra device token is created. If the token is wrong, the page stays on sign-in with a message.
 The hub's failure and slow-request log masks the token value in the query shape. The link itself carries full access: don't post it in group chats or store it where others can see it; if it leaks, rotate the token on the hub machine.
 A signed-in browser can generate such a sign-in link for another device in **Settings › Advanced › Devices › Connect a new device** (a one-time temporary code, 10 minutes); see "Settings" below.
 The token is stored in `localStorage`. `<img>` cannot send request headers, so images use `?token=` (the log masks its value).
@@ -806,7 +808,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     A child's requests (its approvals and questions; `folded_under` on the card) are on this chat's page with its own, answered there, each saying **From subagent · <its title>**. Old links to a child (`/s/<machine>/<child>`, an "agent" panel for one) open this chat with the child's card opened and in view, loading earlier history if the card is not placed yet. The screenshot fixture is `MOCK_CHILD_SESSIONS=1` (a Paseo lead with four created Agents, one waiting for you, one with a Codex subagent of its own, one done, one failed, and an Agent whose creator is not listed); `scripts/test/web_child_sessions_e2e.py` checks the list, the cards, the request and an old link at desktop and phone widths, light and dark, and with `--paged` on a paging hub.
   - **User bubbles** are right-aligned, at most 488 wide, and anything over 14 lines collapses to 10. Your own messages (input, dictation, quick commands) use iOS Agents' pale blue `--user-bubble` (`#dceaff` light, `#1d3557` dark, #2672 / #6451); messages forwarded from another Persona chat via conversation_send keep `--neutral-bubble` (`isOwnMessage` still controls alignment and actions in `lib/turns.ts`). Replies have no bubble; body text is 15 / 1.6, code blocks are highlighted with highlight.js (loaded on demand) and wrap. A table has the same kind of copy button as a code block (`web/src/ui/Markdown.tsx`): hidden until hover or keyboard focus, and shown on a screen with no hover. It puts tab-separated cells on the clipboard, so they paste into a spreadsheet as cells, and the table's HTML, so a document keeps the table. The button never covers header words (web usability audit 2026-11-14, item 77): the last header cell keeps room for it (`.md-table th:last-child`), and it sits on a cap the header row's height and `--inset` color with a short fade on its left, so the header words of a wide table scrolled under it fade out at the edge; the cap shows and hides with the button. The table's margins and scroll do not change. The button is placed from the table's ResizeObserver, so opening a long chat does not measure every table (#2905). Columns are as narrow as their words: headers never wrap and have no minimum width, a cell whose words fit on one line in about 5.5em (`cellFits`: a CJK, full-width or emoji character counts 1em, any other about half; never one with a line break or a picture) is marked `data-fit` and stays on one line with no minimum, and only longer cells keep the 7em minimum, so a squeezed table does not stack a sentence a word per line while a "#" column takes 28 px instead of 91.
   - **The hover bar beside your bubbles** (with a pointer: the time when it is not the latest, Copy message, Quote, Edit, ⋯): to the left of the bubble, 6 px away, where it fits inside what shows the chat; where a narrow window leaves a wide bubble no room there, the same buttons sit under the bubble, right-aligned, as a small floating bar (`rounded-control`, `bg-surface`, `shadow-hairline`) over what comes next (web usability audit 2026-11-14, item 73: at 390 px Copy and Quote sat at x = -50 and -24, and Tab focused them out of sight). Where it goes is measured when the pointer comes or focus moves into the bubble's row (`sideBarFits` in `views/chat/MessageActions.tsx`), not for every bubble as a chat opens, and only its classes change, so the button Tab reached keeps the focus. Hidden, the bar under a bubble takes no clicks (`pointer-events-none` until the bubble is hovered or the bar has the focus); a transparent bridge over its 4 px gap keeps the hover while the pointer goes down to it. The chat column is 880 wide; its items stand 14 px apart under 28 px of top padding, and an exchange's blocks 14 px apart too, as cindy's stream (`msg-stream-items gap-3.5`, `pt-7`; #5155).
-  - **Model change divider** (#5034, `lib/model-change.ts`, `views/chat/ModelChangeDivider.tsx`, after cindy's model-only switch chip at the user's request, 2026-11-12): when an exchange's reply came from another model than the previous visible reply, a line across the chat with a centered chip `⇄ Opus 5.5 → Sonnet 4.5` (11 px, `--ink-3`, a `--line-strong` hairline and border, `bg-page/50`) stands between that exchange's message and its reply, as cindy puts it after the message that started the turn.
+  - **Model change divider** (#5034, `lib/model-change.ts`, `views/chat/ModelChangeDivider.tsx`, after cindy's model-only switch chip at the user's request, 2026-11-12): a line across the chat with a centered chip `⇄ Opus 5.5 → Opus 5 · ⚠ Refused` (11 px, `--ink-3`, a `--line-strong` hairline and border, `bg-page/50`) stands between an exchange's message and its reply only where an upstream refusal's fallback changed the model (#23233). Any other change of model is said by the replies' own model labels ("Model names" below, #26534), not by a line.
     The model is what the transcript says wrote the reply (`Item.model`: Claude Code's `message.model`, a Codex turn's `turn_context`; `../protocol/protocol.md`), never the model picker: a switch shows once the new model has answered, and only then. A reply's model is that of the exchange's latest assistant item that names one (its answer and every step, tool calls included, by `seq`), so work a fallback model did after the last words counts; a reply whose model is unknown (an older node, Claude Code's own `<synthetic>` lines such as API errors) gets no line and does not end the run, so the next known reply is compared with the last known one. Folded rounds (supervision, background) are not visible replies and are skipped; nothing is drawn inside an exchange, so a fallback halfway through a turn shows once, before that exchange's reply. Only the loaded pages are compared: the first exchange of a page after a switch gets its line once the older page is loaded.
     Names: Claude ids read as Claude Code names them (`claude-sonnet-4-5-20250929` → "Sonnet 4.5", `modelShort` capitalized), raw GPT ids as the model lists show them (`modelName`), any other id as it is. Models are compared by a canonical id: lowercase, without a gateway's vendor path (`vendor/glm-5.1`), Bedrock's region and vendor prefix and `-v1:0` suffix, Vertex's `@<date>` or a trailing `-YYYYMMDD`, so an alias, a pinned snapshot and Bedrock's or Vertex's form of one model are no change (`us.anthropic.claude-sonnet-4-5-20250929-v1:0` reads "Sonnet 4.5"); a `[1m]` suffix stays, as it names another model ("Opus 5.5 1M"). Two ids the chat names alike are one model too. Each id is worked out once (`modelIdentity`, at most 256 kept). The exchange's guessed height off screen ("Long chats") includes the divider (`MODEL_DIVIDER_HEIGHT`, 42.5 px as drawn, plus the 14 px gap). The ids are in the chip's hover text; screen readers hear "Model changed from … to …" (`role="separator"`). It is not a control. Deviation from cindy: names instead of raw ids, as Persona never shows raw model ids on primary screens.
     Mock: `MOCK_MODEL_CHANGE=1` gives the recipes agent two exchanges answered by Opus, then Sonnet.
@@ -2129,7 +2131,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
     Terminal settings › Mouse › Local selection restores the original drag-selection / context-menu behavior, with Shift passing to the program. ⌘ and touch remain local. No hover events sent. Feature `terminal_mouse`.
   - **Mac line-editing keys** (while in control, in xterm's custom key handler, `lineEdit`): ⌘⌫ → ^U, ⌘← → ^A, ⌘→ → ^E, alongside existing Shift+Enter (ESC CR); combinations with extra modifiers are unchanged.
   - **New terminal settings**: cursor style (Block / Bar / Underline) and cursor blink, stored as `persona.terminal.cursorStyle` / `cursorBlink`; defaults (block, no blink) write no keys and leave default appearance pixel-identical. Cursor style only affects xterm's cursor; the page-drawn cursor in Wrap mode is unchanged.
-    The renderer (DOM or WebGL, `persona.terminal.webgl`) is chosen in Settings › Labs ("Labs" above, #9877); Terminal settings shows this terminal's renderer and links there.
+    Both terminal views use WebGL by default. Terminal settings shows which renderer is active and links to the Standard fallback in Settings › Labs ([Terminal renderer](#labs), #9877).
   - **Focus policy**: while in control, clicking anywhere in the panel or regaining window focus returns the keyboard to the terminal, unless text is selected, a dialog / menu / overlay is open, focus is in another input (including search), focus is on a control outside the panel, or this terminal is covered by another (`shouldRefocus` in `lib/terminal-details.ts`; page facts in `terminal/focus.ts`). View only never steals focus.
   - **Search** (`terminal/FindBar.tsx`, `@xterm/addon-search`): with terminal focus, ⌘F (Mac) / Ctrl+Shift+F (other OS; Ctrl+F also works when not in control, while ^F belongs to the program in control) opens a find bar at the top of the panel: search as you type, Enter next, Shift+Enter previous, Aa case-sensitive, Esc or × closes (Esc not sent to the program).
     A selected line becomes the initial query. The find bar only acts within the panel and registers no global shortcut. Search scope is in `docs/integrations/terminal.md` section 20.
@@ -2768,29 +2770,19 @@ layout, model profile tiers, inherited child launches, and the existing cross-en
 roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after verification of role
 selection, legible transcript grouping and a lossless return to the previous behavior.
 
-**Terminal renderer** (`web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). Single pane terminals
-(`views/session/terminal/feed.ts`) draw with xterm's DOM renderer (Standard, the default) or WebGL (`@xterm/addon-webgl`,
-its own chunk, loaded only when chosen). Full view always uses the DOM renderer and is not affected. It is kept by this
-browser (`localStorage`) because GPU support differs per browser and machine; it never reaches the hub, another browser,
-device or user. Its document has one segmented choice with details for scope, activation and rollback. No request
-leaves the page.
-- Storage: the key `persona.terminal.webgl` with WebGL as `1`, the Terminal settings switch's from before Labs, so a saved
-  choice keeps working and an older build reads the same value back. Standard writes nothing. A value this build doesn't
-  recognize reads as Standard, is left in place and is named in a notice until a choice replaces it; storage the page
-  can't read shows Standard with a notice. A write the browser throws on or doesn't read back fails with the module's
-  message, which says only that the save couldn't be confirmed (the stored value may or may not have changed). The
-  revision follows what is stored, so a choice made in another tab is a conflict for a stale page, and the page follows
-  other tabs through `subscribe`.
-- A terminal reads the choice when it is made (`rendererChosen`); a change in Labs leaves open terminals, and what was
-  typed in them, as they are; the next terminal opened (or the page after a reload) uses it.
-- Terminal settings has no WebGL switch of its own: its Renderer row says what draws this terminal (Standard, WebGL, or
-  Standard after WebGL stopped) and has a Labs button. It opens the same Labs page in a dialog over the page (a sheet on a
-  phone; `LabsDialog`, loaded on first open), as Edit shortcuts opens its editor, never Settings in place of the page:
-  the chat beside the terminal stays mounted with its unsent draft and any open image editor.
-- If WebGL cannot start or its GPU context is lost, that terminal disposes the addon, xterm repaints with the DOM renderer
-  from its unchanged buffer, input keeps flowing, and the choice is set back to Standard so the next terminal does not fail
-  the same way. A toast says so; if Standard could not be saved, it says that instead. A terminal that fell back stays on
-  Standard until it is opened again.
+**Terminal renderer** (#9877, #14468, `web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). WebGL now draws both
+Single pane and Full view terminals by default. The addon loads when a visible terminal needs it. During Stage 2, choose
+**Standard** in Settings › Labs to use xterm's DOM renderer. Keep this opt-out in Labs for at least one stable release
+that ships the new default. The choice stays in this browser because GPU support varies by browser and computer.
+- The browser keeps the override under `persona.terminal.webgl`. A saved `1` still selects WebGL, an explicit `0` selects
+  Standard, and Reset removes the key so the default applies. Older web builds draw in Standard for `0` and leave the
+  value in place on read. A storage value this version cannot read or recognize shows the default with a notice. A write
+  that throws or fails to read back reports an unconfirmed save. The revision follows the stored value and the form
+  follows changes in other browser tabs.
+- A new terminal reads the choice at creation. Reload the page to apply a change to an open terminal. The Renderer row
+  in Terminal settings opens the same Labs form over the page, so the chat beside the terminal keeps its unsent draft.
+- If WebGL is unavailable or recovery fails, the affected terminal draws the same buffer with Standard and continues to
+  accept input. The saved renderer choice remains available to newly opened terminals.
 
 **Agents Highlights tab** (#18803, #18806, #18807, `web/src/lib/labs-agents-highlights.ts`,
 `web/src/lib/agent-highlights.ts`, `web/src/views/agents/HighlightsList.tsx`). This assistant-scoped switch applies across
@@ -3172,6 +3164,42 @@ A prepaid account with no rate-limit window (the official DeepSeek launcher, #11
 **Pinning chosen accounts and windows (#12418, #13870):** By default the collapsed strip shows the two window accounts with the least headroom plus live prepaid balance rows. Inside the popover, each live account (window or balance) and each individual `UsageWindow` row has a pin toggle to choose which account(s) or specific progress window(s) (such as Antigravity's per-model `7d` window) stay visible in the collapsed strip in pinned order, with a **Reset to automatic** action whenever custom pins are active. The selection is stored per browser in `localStorage` (`persona.usage.pinnedAccounts`) using plain account IDs for account-level pins (backward-compatible) and `window:<encoded-account-id>:<windowKey>` entries for specific windows, syncs across tabs via `storage` events, falls back cleanly to tab-local in-memory state when `localStorage` is unavailable, and is display-only (it does not affect launchers, models, sign-in state, scheduling, or backend polling). A pinned window renders its own remaining-quota circular ring (`remainingTone` colour and compact percentage, with localized `"N% left"` in its tooltip) with the account/model title and window length tag (`5h`, `7d`). The popover still lists every live account and window; if some pinned windows or accounts temporarily disappear, surviving pins remain shown, and if all pinned items are offline, expired, or hidden by an administrator, the collapsed strip falls back automatically to the default ranking rather than rendering empty.
 Code: `lib/usage-windows.ts` (pure helpers and pinned-account/window store, with unit tests), `lib/usage-pace.ts` (popover pace calculation), `lib/usage-popover.ts` (popover-only plan normalization, window grouping sort, provider card, and axis helpers), `lib/usage-popover-model.ts` (popover-only window section grouping, table model, overlap hints, and browser-local view/timeline preferences), `lib/usage-timeline.ts` (the popover's unified timeline and pause rules), `views/UsageBars.tsx`, `views/UsagePopover.tsx`; the mock hub has `MOCK_USAGE=none` to simulate no data and `MOCK_USAGE=gateways` to simulate a mix of computer and gateway accounts.
 
+## Model names (#26534)
+
+Who it serves: everyone in a Persona chat, who picks and reads models by name, and Agents people, who need the real
+upstream name one step away. The shared rules and the server side are in `docs/assistant/model-config.md` ("Model names").
+
+- **Names for people**: every model the web names goes through `lib/model-display.ts` (`modelDisplayName`, the hub's
+  `modelname.Display`, pinned by `spec/fixtures/model-names`): `lib/launcher-models.ts` `modelName` for a list's row whose
+  name is its id, `lib/session-models.ts` `modelLabel` for an id no list names, the conversation rows
+  (`lib/context-usage.ts` `sessionModelName`) and the Agents list's model filter. No gateway route, no `[1m]`.
+- **Composer button**: a Persona chat's pill names the model asked for (`lib/assistant-models.ts` `assistantPillView`:
+  the pick, the default's model, else `requested_model`, "" being the launcher's default entry), never the gateway's
+  echo in `Session.model`; the setup the panel ticks and a pick sends is still `assistantSetup`'s. An effort of `auto` is
+  no effort of its own: no effort shows, as before one was set.
+- **Picker rows** (`ui/model-panel/Row.tsx`): the name, a one-line description (the list's, less a gateway's "From
+  gateway"; the context size the id carries, "1M context"; else the thinking efforts it takes), and the real model id in
+  small monospace under them (the model a Default row runs; none when the id is the name but for its letters' case).
+  The left column sets an engine's launchers apart with a hairline, never a heading that repeats a launcher's name. The
+  effort column's title is on a line of its own with the model under it; a model with levels and no recommended one
+  lists **Default** first, ticked while no effort is set. The footer says **Advanced** and **By provider / By model**.
+- **The reply's model** (`views/chat/ReplyModel.tsx`, `lib/model-change.ts` `markReplyModels`): under every finished
+  reply's words a quiet label names the model that wrote it; a click or tap opens the detail (`ReplyModelDetail.tsx`,
+  loaded then): the name, the id exactly as reported with a copy button, the model picked where known, and why the two
+  differ. The first reply after a switch says "Switched to …". A reply whose model is not the one picked says so in the
+  warning colour, "Answered by X (you picked Y)", with **Details**; which model was picked comes from the switch before
+  it, or for the replies since the model last changed from `requested_model` (never compared while the latest exchange
+  has no reply yet). A switch's notice (`Item.model_switch`) closes the exchange before it and draws nothing itself.
+- **Effort across a switch** (`lib/model-panel.ts` `rowSetup`): another model's row carries the effort running now where
+  that model takes it; when it doesn't, the pick says so ("Seed Lite has no High thinking effort, so it uses its own
+  default").
+- **Context usage**: the meter under the composer says the context's size, and its share where the model's window is
+  known, in one format: "Context 31.8K", "Context 58.8K · 6%".
+- **Session info** (`views/chat/SessionInfoDialog.tsx`): Picked model (name and id), Launcher (and channel), Answered by
+  (exactly as reported), Thinking effort, Context window.
+- **Screenshots**: the mock hub with `MOCK_MODEL_PICK=1 MOCK_MODEL_NAMES=1` (`scripts/mock/model_names_mock.py`; `=old`
+  for the switch as an older hub reported it).
+
 ## Model pill and model panel (#5032)
 
 Who it serves: people working with coding Agents in the **Agents** chats, and everyone in a Persona chat (#5033), where it
@@ -3202,9 +3230,9 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   the model offers it. Choosing a different model sends no speed request based on the previous model's tiers.
 - **Widths**: the composer card is a container (`@container/composer`). From 600 px the pill takes 72–320 px; under 600 it
   takes the width its words need with the name at most 108 px, and a name's trailing qualifier in brackets is left out
-  there ("Default (recommended)" reads "Default", "GPT-5 (beta)" "GPT-5"), except a context size, which names another
-  model and stays as a short mark, as the model change divider has it ("Opus 5.5 (1M context)" and "Opus 5.5 [1m]" read
-  "Opus 5.5 1M"; `pillShortName`, the tooltip and the accessible name keep the whole name). A fixed 148 px used to cut "Opus 5.5" to "Opus …" beside free room (web usability
+  there ("Default (recommended)" reads "Default", "GPT-5 (beta)" "GPT-5"; `pillShortName`, the tooltip and the
+  accessible name keep the whole name). A model's name carries no context-window marker anywhere ("Model names" below);
+  the picker's row says the size. A fixed 148 px used to cut "Opus 5.5" to "Opus …" beside free room (web usability
   audit 2026-11-14, item 50). It shrinks only when the row is short of room: the name gives way first, the engine mark stays, and the effort truncates only
   once the name has no room left. Under 520 px its text is 12 px and its marks a step smaller. Under 420 px the
   compact pill is 64 px for the engine mark and chevron, and grows to fit a speed mark or a waiting switch's clock.
@@ -3359,20 +3387,21 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   whose gateway lists IDs the recognition partly misses.
 - **Claude Code's default entry says what it runs** (`lib/model-panel.ts` `followDefaultRow`, `lib/session-models.ts`
   `defaultRunsName`): in an Agent's and a Persona chat's panels, the `default` entry Claude Code's /model menu calls
-  "Default (recommended)" reads as New Agent's Default row (#18970): **Follow launcher default**, its second line the
-  model a start with no model runs ("Opus 5.5", the list's name for it, else a short form of the ID such as
-  `opus 5.5`), then the list's description while the entry itself is what runs, without naming that model twice; the
+  "Default (recommended)" reads in plain words (#18970, #26534): **Default model**, its second line "Currently" and the
+  model a start with no model runs ("Opus 5.5", the list's name for it, else the ID's name for people), then the list's
+  description while the entry itself is what runs (less Claude Code's "Use the default model" boilerplate), without
+  naming that model twice, and under it the id that model runs as, in monospace; the
   line shows in the columns too, and the effort column's header names the model. Where a launcher's own settings fix
   a model, the node marks that model's row default and the entry keeps only what it resolves to: the line names the
   model the settings fix, which the node says a start with no model override runs (`/model default` in a running
   Agent is Claude Code's to resolve), and leaves out the entry's own description. A launcher that fixes its own
   `--model` names that model. In a Persona chat whose default (the Model configuration purpose the chat runs on, the
   one its pill follows) names a model on that launcher, a pick of its entry sends no model and the hub runs that one
-  (`lib/assistant-models.ts` `followedModel`): the entry reads **Follow Model settings** with that model on its second
-  line. The row is no model of its own: no ID line, its own engine alone in its flyout, left out of a launcher's model
+  (`lib/assistant-models.ts` `followedModel`): the entry's second line reads "Set in Model settings: …" with that
+  model. The row is no model of its own: its own engine alone in its flyout, left out of a launcher's model
   count; the launcher's summary names the same model. The default view's "Auto:" line names the model it runs rather
   than the label, and so does a Persona chat's strip while the chat follows a default (as its pill does); a pick of the
-  entry reads "Picked for this chat · Claude Code · Follow launcher default". The pills name that model too wherever
+  entry reads "Picked for this chat · Claude Code · Default model". The pills name that model too wherever
   the list says it, rather than "Default (recommended)": an Agent's before its model is reported and while a switch to
   another launcher with no model picked waits, a Persona chat's after a pick of the entry. Web only: Apple and Android
   still list the entry as "Default (recommended)". Why: "Default (recommended)" said nothing about the model it
