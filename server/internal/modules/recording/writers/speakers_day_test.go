@@ -105,6 +105,44 @@ func TestDayRecordingSpeakersImportEditAndRecompute(t *testing.T) {
 	}
 }
 
+// The extension RPC's generic source is accepted everywhere the existing speaker layer accepts timelines, and an
+// unknown source remains invalid.
+func TestExtensionSpeakerSourceAcceptedForDayAndHubMeeting(t *testing.T) {
+	now := dayClock.Add(2 * time.Hour)
+	day := dayEngine(t, nil, &now)
+	mustPut(t, day, dayID, daySpeakerUpload(), now)
+	dayReq := daySpeakerImport()
+	dayReq.Run = "extension-day-run"
+	dayReq.Source = SpeakerSourceExtension
+	if changed, err := day.ImportSpeakerTurns(dayID, dayReq, now); err != nil || !changed {
+		t.Fatalf("extension source on a day recording: changed=%v err=%v", changed, err)
+	}
+	d, err := day.Get(KindRecording, dayID, 0)
+	if err != nil || d.Speakers == nil || d.Speakers.Source != SpeakerSourceExtension {
+		t.Fatalf("day detail source: %+v %v", d.Speakers, err)
+	}
+	bad := dayReq
+	bad.Run = "unknown-source-run"
+	bad.Source = SpeakerSource("voiceprint")
+	if _, err := day.ImportSpeakerTurns(dayID, bad, now); !errors.Is(err, ErrBadSpeakers) {
+		t.Fatalf("unknown source: got %v, want ErrBadSpeakers", err)
+	}
+
+	meeting, _ := hubEngine(t, nil)
+	meetingNow := time.Date(2026, 11, 20, 12, 0, 0, 0, goldenZone)
+	setupHubSpeakersMeeting(t, meeting, recID, meetingNow)
+	meetingReq := daySpeakerImport()
+	meetingReq.Run = "extension-meeting-run"
+	meetingReq.Source = SpeakerSourceExtension
+	if changed, err := meeting.ImportSpeakerTurns(recID, meetingReq, meetingNow); err != nil || !changed {
+		t.Fatalf("extension source on a hub meeting: changed=%v err=%v", changed, err)
+	}
+	md, err := meeting.Get(KindRecording, recID, 0)
+	if err != nil || md.Speakers == nil || md.Speakers.Source != SpeakerSourceExtension {
+		t.Fatalf("meeting detail source: %+v %v", md.Speakers, err)
+	}
+}
+
 // Removing the hub-transcription exception for day recordings must not let other device recordings through.
 func TestSpeakerTimelineStillRefusedForDeviceMeetings(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, goldenZone)
