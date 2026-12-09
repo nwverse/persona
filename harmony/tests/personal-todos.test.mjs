@@ -17,6 +17,7 @@ import {
   parsePersonalTodoPage,
   resolvePersonalTodosSource
 } from '../entry/src/main/ets/core/PersonalTodos.ts';
+import { calendarSlotInstant } from '../entry/src/main/ets/core/TodoDueBuckets.ts';
 
 const features = ['tasks_contracts_v1', 'modules', 'module.personal-todos'];
 const id = 'todo/check #1';
@@ -94,6 +95,9 @@ test('Personal To-dos calendar uses an exclusive civil end and preserves the ser
     ]
   };
   assert.deepEqual(parsePersonalTodoCalendar(calendar), calendar);
+  const slot = calendarSlotInstant(new Date(2026, 11, 10).getTime(), 2 * 60 + 15, 0, calendar.time_zone);
+  assert.equal(Date.parse(slot), Date.parse(calendar.entries[0].due_at));
+  assert.equal(calendarSlotInstant(new Date(2026, 2, 8).getTime(), 2 * 60 + 30, 0, 'America/New_York'), '2026-03-08T07:30:00.000Z');
 });
 
 test('Personal To-dos delegation and handoff keep separate Core Task and conversation addresses', () => {
