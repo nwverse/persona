@@ -622,17 +622,17 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// kb_search.
 	reg.Reserve("mcp_tools", prompts.ToolNames()...)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
-	if err := reg.AddBuiltin(cuaManifest(h), "", false); err != nil { // off until the user turns it on (computer.go)
+	if err := reg.AddBuiltinTranslated(cuaManifest(h), "", false, cuaTranslations()); err != nil { // off until the user turns it on (computer.go)
 		h.logf("plugin cua: %v", err)
 	}
-	if err := reg.AddBuiltin(egoManifest(h), "", false); err != nil { // the same, for ego lite (browser.go)
+	if err := reg.AddBuiltinTranslated(egoManifest(h), "", false, egoTranslations()); err != nil { // the same, for ego lite (browser.go)
 		h.logf("plugin ego: %v", err)
 	}
 	if err := reg.AddBuiltinTranslated(iphoneManifest(h), "", false, iphoneTranslations()); err != nil { // the same, for paired iPhones (iphone.go)
 		h.logf("plugin iphone: %v", err)
 	}
 	if m := imessageManifest(h); m != nil { // which Mac's Messages (imessage_extension.go); none without the module
-		if err := reg.AddBuiltin(m, "", false); err != nil {
+		if err := reg.AddBuiltinTranslated(m, "", false, imessageTranslations()); err != nil {
 			h.logf("plugin imessage: %v", err)
 		} else {
 			// #16271: the official imessage package may take this row over (catalog upgrade, rollback and orphan
@@ -1473,7 +1473,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return ps.kbProviderCall(ctx, p, hp, settingsEpoch, method, params)
 		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc":
 			return ps.extensionKBCall(ctx, id, method, params)
-		case "assistant.conversations", "assistant.messages", "assistant.memory", assistantwire.MethodAssistantEntriesList,
+		case "assistant.conversations", "assistant.messages", assistantwire.MethodAssistantSessionPlaces, "assistant.memory", assistantwire.MethodAssistantEntriesList,
 			assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantMemoryDeliveriesList: // assistant.read, assistant.memory.read, assistant.entries.read (extension_assistant_read.go)
 			return ps.extensionAssistantCall(ctx, id, method, params)
 		case assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw: // assistant.entries.write (rulebook_tokens.go)

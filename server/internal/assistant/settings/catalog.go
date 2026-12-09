@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	DiscoveredOptInKey  = "execution.discovered_opt_in"
-	PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+	DiscoveredOptInKey      = "execution.discovered_opt_in"
+	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
+	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
 )
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
@@ -135,6 +136,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Set a token count to override that threshold explicitly, or 0 to restore the 75% default. " +
 				"Independent of assistant.idle_auto_compact_tokens, which governs idle-time and pre-release compaction",
 			Value: "0 (default 75% of effective window), or a whole number from 10000 to 10000000",
+		},
+		"assistant.main_auto_compact_turn_end": {
+			Title: "Compact main chat at turn end before supervision wakes",
+			About: "off (the default): keeps the standard settle delay and waits for queued relays to clear before post-turn " +
+				"auto-compaction. When on (with assistant.idle_auto_compact enabled), an over-threshold main chat compacts " +
+				"shortly after turn end (5s settle cap) and ahead of queued or direct unattended supervision wakes, " +
+				"without interrupting owner messages or card answers. Pair with assistant.main_auto_compact_tokens (down to 10000) " +
+				"for a lower threshold",
+			Value: "true or false",
 		},
 		"assistant.agy_idle_auto_compact": {
 			Title: "Compact idle Antigravity sessions",
@@ -581,6 +591,18 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next check (every 30 seconds), to questions already waiting too",
 			Value: "a whole number from 0 to 1440 minutes",
 		},
+		ParkWatchAutoApproveKey: {
+			Title: "Allow all permitted command watches without approval",
+			About: "off (the default): command watches keep the usual reviewer and owner approval cards, except built-in " +
+				"read-only queries and commands already approved for the same computer and exact command. on: every watch " +
+				"command except the commands Persona already forbids is admitted without a card, including commands that " +
+				"would otherwise need the owner. Forbidden credential and secret-path reads, destructive or privileged " +
+				"operations, redirection and shell pipelines stay refused. The switch applies to new admissions and restored " +
+				"watches at their next execution; turning it off restores the usual approval requirement. Only the owner " +
+				"can change this key: even in autonomous mode persona_settings asks for the owner's card. Execution timeouts " +
+				"and watch round limits never change. Each automatic admission is written to the hub log",
+			Value: "true or false",
+		},
 		"assistant.background_supervisor_keeps_context": {
 			Title: "The background supervisor keeps every round in context",
 			About: "off (the default): each round of the background supervisor starts from its first turn, in the same conversation: " +
@@ -671,10 +693,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id: {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
 		},
 		"model_profiles.tiers": {
-			Title: "Agent presets (the model profiles' tiers)",
-			About: "the Agent presets: each model profile's named tiers, what agent_start / task_plan's tier and the New Agent " +
-				"form's presets run on (launcher, model, effort) and when to use each; get lists every profile's, set adds, " +
-				"changes or removes one tier, in every profile unless profiles names some (a switch then keeps it)",
+			Title: "Collaboration roles",
+			About: "the live collaboration roles used by agent_start, task_plan, task_spawn, and New Agent presets. " +
+				"Read to see live roles and saved profile tiers. Edit the standalone roles when no profile is active, " +
+				"or select saved profiles explicitly. Supervision always uses its live role.",
 			Value: ModelTiersValue,
 		},
 		DiscoveredOptInKey: {
@@ -831,6 +853,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.idle_auto_compact_minutes":           "title_idle_auto_compact_minutes",
 	"assistant.idle_auto_compact_tokens":            "title_idle_auto_compact_tokens",
 	"assistant.main_auto_compact_tokens":            "title_main_auto_compact_tokens",
+	"assistant.main_auto_compact_turn_end":          "title_main_auto_compact_turn_end",
 	"assistant.agy_idle_auto_compact":               "title_agy_idle_auto_compact",
 	"assistant.agy_idle_auto_compact_minutes":       "title_agy_idle_auto_compact_minutes",
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
@@ -886,6 +909,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.stale_todo_brief_after_minutes":      "title_stale_todo_brief_after_minutes",
 	"assistant.stale_todo_owner_after_minutes":      "title_stale_todo_owner_after_minutes",
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
+	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
 	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",

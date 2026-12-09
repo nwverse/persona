@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { rewriteHtmlForSandboxedTab, resolveRelativeMachinePath } from "./html-tab-preview";
-import { htmlFileViewPath, machineLocation } from "./machine-route";
+import {
+  htmlTabSandbox,
+  resolveRelativeMachinePath,
+  rewriteHtmlForSandboxedTab,
+  rewriteHtmlTabLinks,
+  sandboxForTab,
+} from "./html-tab-preview";
+import { htmlFileViewPath, machineFileViewPath, machineLocation } from "./machine-route";
 
 describe("HTML tab preview", () => {
   it("round-trips the machine and path through the preview route", () => {
@@ -10,6 +16,20 @@ describe("HTML tab preview", () => {
     const parts = url.pathname.slice(1).split("/").map(decodeURIComponent);
     expect(parts[1]).toBe("m/1");
     expect(machineLocation(parts, url.search)).toEqual({ subview: "html", path });
+  });
+
+  it("round-trips non-HTML companion file destinations without credentials", () => {
+    for (const [folder, file] of [
+      ["/reports/2026", "/reports/2026/a #1.pdf"],
+      [String.raw`C:\Reports`, String.raw`C:\Reports\data.json`],
+    ]) {
+      const target = machineFileViewPath("m/1", file);
+      expect(target).not.toContain("token=");
+      const url = new URL(target, "https://example.com");
+      const parts = url.pathname.slice(1).split("/").map(decodeURIComponent);
+      expect(parts[1]).toBe("m/1");
+      expect(machineLocation(parts, url.search)).toEqual({ subview: "files", path: folder, file });
+    }
   });
 
   it("resolves report links relative to the current file on the source machine", () => {
@@ -50,5 +70,26 @@ describe("HTML tab preview", () => {
     expect(link("external").target).toBe("_blank");
     expect(link("external").rel).toBe("noopener noreferrer");
     expect(link("unsafe").hasAttribute("href")).toBe(false);
+  });
+
+  it("derives tab sandbox flags per policy while preserving top navigation and opaque origin", () => {
+    expect(htmlTabSandbox).toBe(sandboxForTab({ scripts: false, network: false }));
+    expect(htmlTabSandbox).toContain("allow-top-navigation-by-user-activation");
+    expect(htmlTabSandbox).not.toContain("allow-scripts");
+    expect(htmlTabSandbox).not.toContain("allow-same-origin");
+
+    const withScripts = sandboxForTab({ scripts: true, network: false });
+    expect(withScripts).toContain("allow-scripts");
+    expect(withScripts).toContain("allow-top-navigation-by-user-activation");
+    expect(withScripts).not.toContain("allow-same-origin");
+  });
+
+  it("rewrites tab links without forcing CSP headers until previewDocument applies the active policy", () => {
+    const raw = `<!doctype html><html><head><title>App</title><base href="https://example.com/"></head><body><a href="next.html">Next</a><script>boot()</script></body></html>`;
+    const linked = rewriteHtmlTabLinks(raw, "m1", "/app/index.html", (p) => `/dl?p=${encodeURIComponent(p)}`);
+    expect(linked.html).not.toContain("Content-Security-Policy");
+    expect(linked.html).toContain(htmlFileViewPath("m1", "/app/next.html"));
+    expect(rewriteHtmlForSandboxedTab(raw, "m1", "/app/index.html", (p) => p, { scripts: true, network: false }).html).toContain("script-src 'unsafe-inline'");
+    expect(rewriteHtmlForSandboxedTab(raw, "m1", "/app/index.html", (p) => p, { scripts: true, network: true }).html).not.toContain("Content-Security-Policy");
   });
 });
