@@ -959,6 +959,78 @@ func TestMeetingBotVoiceLifecycleRestartAndSelfExit(t *testing.T) {
 		})
 	})
 
+	t.Run("double rapid toggle preserves transitive serialization across canceled middle generation", func(t *testing.T) {
+		allowClose1 := make(chan struct{})
+		conn1 := newScriptedVoiceConn(allowClose1)
+		conn3 := newScriptedVoiceConn(nil)
+		dialed := make(chan int, 4)
+		var dialN atomic.Int32
+		sess, _, _ := newVoiceTestSession(t, func(context.Context) (meetingVoiceConn, error) {
+			n := int(dialN.Add(1))
+			dialed <- n
+			if n == 1 {
+				return conn1, nil
+			}
+			return conn3, nil
+		}, &recordingAudioConn{})
+
+		sess.reconcileVoice()
+		select {
+		case <-dialed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first voice dial")
+		}
+		waitUntil(t, "conn1 downlink tap installed", func() bool { return sess.audioTap() != nil })
+
+		// Gen 1 -> off (blocked in conn1.Close) -> Gen 2 (waiting on done1) -> off (cancels Gen 2) -> Gen 3 (waiting on done2).
+		sess.setAttendance(recordingwire.AttendanceListener)
+		select {
+		case <-conn1.closeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("conn1.Close() was not entered on listener switch")
+		}
+		sess.setAttendance(recordingwire.AttendanceParticipant) // Gen 2
+		sess.setAttendance(recordingwire.AttendanceListener)    // cancels Gen 2
+		sess.setAttendance(recordingwire.AttendanceParticipant) // Gen 3
+
+		// Gen 3 must still wait until Gen 1 finishes tearing down even though Gen 2 was canceled.
+		select {
+		case n := <-dialed:
+			close(allowClose1)
+			t.Fatalf("Gen 3 dialed (#%d) concurrently while Gen 1 was still tearing down", n)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(allowClose1)
+
+		select {
+		case n := <-dialed:
+			if n != 2 {
+				t.Fatalf("post-teardown dial = %d, want 2", n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Gen 3 voice dial after Gen 1 closed")
+		}
+		select {
+		case <-conn3.readyReturned:
+		case <-time.After(2 * time.Second):
+			t.Fatal("conn3 never became ready")
+		}
+		waitUntil(t, "Gen 3 owns active downlink tap", func() bool {
+			tap := sess.audioTap()
+			if tap == nil {
+				return false
+			}
+			tap([]byte{5, 6, 7, 8})
+			select {
+			case got := <-conn3.writeBinCh:
+				return len(got) == 4
+			default:
+				return false
+			}
+		})
+	})
+
 	t.Run("failed SpeakStart does not trigger spurious Clear on attempt exit", func(t *testing.T) {
 		audioConn := &recordingAudioConn{
 			failType:    extwire.MAFSpeakStart,

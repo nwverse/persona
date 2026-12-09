@@ -129,11 +129,10 @@ func (sess *session) reconcileVoice() {
 					}
 				}()
 				if prevDone != nil {
-					select {
-					case <-prevDone:
-					case <-vctx.Done():
-						return
-					}
+					<-prevDone
+				}
+				if vctx.Err() != nil {
+					return
 				}
 				sess.runVoiceLoop(vctx)
 			}()
