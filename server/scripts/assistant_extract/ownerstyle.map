@@ -18,6 +18,10 @@
 # they fake, the style lookup's timeout they shorten, and those two lookups, which no production code calls); the
 # tone route's own tests, which need no root code, move into ownerstyle/outbound_tone_route_test.go over a fake Host;
 # and the root tests that set the component's state through those hooks.
+# A later hand commit, after review: the samples' six bounds and the tone's model purpose, which only the root's
+# tests read, go back to unexported too (their root names, ownerStyleTargetSamples ... ownerStyleMaxTotalBytes and
+# outboundTonePurpose), and hooks.go names them for those tests (StyleSamplesTarget ... StyleSamplesTotalBytes and
+# TonePurpose).
 #
 # What stays in the root, and why: the inbox's side of owner style, which reads the inbox's book under its lock (the
 # target an inbox item names, ownerStyleTargetLocked, and the visibility rules the Host answers), and the memory

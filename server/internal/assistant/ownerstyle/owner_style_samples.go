@@ -21,18 +21,18 @@ import (
 )
 
 const (
-	TargetSamples                = 8
-	MinSamples                   = 5
+	ownerStyleTargetSamples      = 8
+	ownerStyleMinSamples         = 5
 	ownerStyleColdStartThreshold = 3
 	ownerStyleFirstBatchDays     = 7
 	ownerStyleMaxDays            = 30
 	ownerStyleDefaultLedgerDays  = 90
 	ownerStyleMaxMessages        = 2000
-	MaxScanBytes                 = 2 << 20
+	ownerStyleMaxScanBytes       = 2 << 20
 	MinSampleRunes               = 2
-	MaxSampleRunes               = 240
-	MaxTotalRunes                = 1600
-	MaxTotalBytes                = 4096
+	ownerStyleMaxSampleRunes     = 240
+	ownerStyleMaxTotalRunes      = 1600
+	ownerStyleMaxTotalBytes      = 4096
 	ownerStyleSentSlack          = 2 * time.Minute
 	ownerStyleLedgerPad          = 15 * time.Hour
 	ClippedMinRune               = 500
@@ -565,7 +565,7 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 
 	batches := splitOwnerStyleDayBatches(groups, ownerStyleFirstBatchDays)
 	for _, batch := range batches {
-		if budgetFull || len(collected) >= TargetSamples || inspected >= ownerStyleMaxMessages || scannedBytes >= MaxScanBytes {
+		if budgetFull || len(collected) >= ownerStyleTargetSamples || inspected >= ownerStyleMaxMessages || scannedBytes >= ownerStyleMaxScanBytes {
 			break
 		}
 		if ctx.Err() != nil {
@@ -578,7 +578,7 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 			return nil, true
 		}
 		for _, dayGroup := range batch {
-			if budgetFull || len(collected) >= TargetSamples || inspected >= ownerStyleMaxMessages || scannedBytes >= MaxScanBytes {
+			if budgetFull || len(collected) >= ownerStyleTargetSamples || inspected >= ownerStyleMaxMessages || scannedBytes >= ownerStyleMaxScanBytes {
 				break
 			}
 			if ctx.Err() != nil {
@@ -588,7 +588,7 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 			var dayCandidates []ownerStyleCandidate
 			daySeen := map[string]bool{}
 			for _, ref := range dayGroup.refs {
-				if inspected >= ownerStyleMaxMessages || scannedBytes >= MaxScanBytes {
+				if inspected >= ownerStyleMaxMessages || scannedBytes >= ownerStyleMaxScanBytes {
 					break
 				}
 				if ctx.Err() != nil {
@@ -600,7 +600,7 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 				if statErr != nil {
 					return nil, true
 				}
-				remScan := int64(MaxScanBytes - scannedBytes)
+				remScan := int64(ownerStyleMaxScanBytes - scannedBytes)
 				if dayBytes > remScan || receiptsBytes > remScan {
 					continue
 				}
@@ -623,12 +623,12 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 
 				// Scan newest -> oldest within the day file.
 				for i := len(msgs) - 1; i >= 0; i-- {
-					if inspected >= ownerStyleMaxMessages || scannedBytes >= MaxScanBytes {
+					if inspected >= ownerStyleMaxMessages || scannedBytes >= ownerStyleMaxScanBytes {
 						break
 					}
 					// Fast path when only one chat exists for this day: stop scanning once we have
 					// enough unique candidates (daySeen prevents repeated messages from breaking early).
-					if len(dayGroup.refs) == 1 && (budgetFull || len(collected)+len(dayCandidates) >= TargetSamples) {
+					if len(dayGroup.refs) == 1 && (budgetFull || len(collected)+len(dayCandidates) >= ownerStyleTargetSamples) {
 						break
 					}
 					inspected++
@@ -700,7 +700,7 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 			}
 
 			for _, cand := range dayCandidates {
-				if budgetFull || len(collected) >= TargetSamples {
+				if budgetFull || len(collected) >= ownerStyleTargetSamples {
 					break
 				}
 				if seenKeys[cand.key] {
@@ -710,13 +710,13 @@ func extractPureOwnerStyleSamples(ctx context.Context, e *kb.Engine, ledger owne
 				dedupKey := cand.key
 				sampleRunes := utf8.RuneCountInString(cleaned)
 				sampleBytes := len(cleaned)
-				if totalRunes+sampleRunes > MaxTotalRunes || totalBytes+sampleBytes > MaxTotalBytes {
-					if len(collected) >= MinSamples {
+				if totalRunes+sampleRunes > ownerStyleMaxTotalRunes || totalBytes+sampleBytes > ownerStyleMaxTotalBytes {
+					if len(collected) >= ownerStyleMinSamples {
 						budgetFull = true
 						break
 					}
-					remRunes := MaxTotalRunes - totalRunes
-					remBytes := MaxTotalBytes - totalBytes
+					remRunes := ownerStyleMaxTotalRunes - totalRunes
+					remBytes := ownerStyleMaxTotalBytes - totalBytes
 					if remRunes < 40 || remBytes < 60 {
 						continue
 					}

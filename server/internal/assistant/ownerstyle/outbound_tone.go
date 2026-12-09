@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	TonePurpose               = "inbox.triage"
+	outboundTonePurpose       = "inbox.triage"
 	outboundToneOperation     = "outbound_tone_adapt"
 	maxOutboundToneBodyBytes  = 32 << 10 // generous JSON envelope around the 16 KiB text bound
 	maxOutboundToneRunes      = 8000
@@ -143,7 +143,7 @@ func (c *Component) resolveOutboundToneModel(ctx context.Context) (outboundToneC
 	if c.toneAdaptModel != nil {
 		return c.toneAdaptModel, nil
 	}
-	client, cfg, err := c.host.Models().ResolveDirectPurposeClientFailFast(ctx, TonePurpose, outboundToneOperation)
+	client, cfg, err := c.host.Models().ResolveDirectPurposeClientFailFast(ctx, outboundTonePurpose, outboundToneOperation)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +321,7 @@ func (c *Component) Routes() {
 		model, err := c.resolveOutboundToneModel(ctx)
 		if err != nil {
 			if errors.Is(err, models.ErrPurposeCircuitOpen) {
-				c.host.Logf("outbound_tone_adapt: purpose=%q circuit open (fail-fast)", TonePurpose)
+				c.host.Logf("outbound_tone_adapt: purpose=%q circuit open (fail-fast)", outboundTonePurpose)
 			} else {
 				c.host.Logf("outbound_tone_adapt: resolve model: %v", err)
 			}

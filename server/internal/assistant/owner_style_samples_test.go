@@ -157,19 +157,19 @@ func TestOwnerStyleSamplesCapsAndBounds(t *testing.T) {
 	}
 
 	got := h.Service.ownerstyle().StyleSamplesIn(ctx, "telegram", "c_caps")
-	if len(got) < ownerstyle.MinSamples || len(got) > ownerstyle.TargetSamples {
-		t.Fatalf("got %d samples, want [%d, %d]", len(got), ownerstyle.MinSamples, ownerstyle.TargetSamples)
+	if len(got) < ownerstyle.StyleSamplesMin || len(got) > ownerstyle.StyleSamplesTarget {
+		t.Fatalf("got %d samples, want [%d, %d]", len(got), ownerstyle.StyleSamplesMin, ownerstyle.StyleSamplesTarget)
 	}
 	totalRunes := 0
 	for i, s := range got {
 		r := utf8.RuneCountInString(s)
-		if r > ownerstyle.MaxSampleRunes {
-			t.Errorf("sample %d exceeded per-sample cap (%d > %d)", i, r, ownerstyle.MaxSampleRunes)
+		if r > ownerstyle.StyleSampleMaxRunes {
+			t.Errorf("sample %d exceeded per-sample cap (%d > %d)", i, r, ownerstyle.StyleSampleMaxRunes)
 		}
 		totalRunes += r
 	}
-	if totalRunes > ownerstyle.MaxTotalRunes {
-		t.Fatalf("total runes %d exceeded budget %d", totalRunes, ownerstyle.MaxTotalRunes)
+	if totalRunes > ownerstyle.StyleSamplesTotalRunes {
+		t.Fatalf("total runes %d exceeded budget %d", totalRunes, ownerstyle.StyleSamplesTotalRunes)
 	}
 
 	// Verify batch-2 lookback when the newest 8 active days are 100% Agent-sent.
@@ -269,7 +269,7 @@ func TestOwnerStyleSamplesCapsAndBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		todayPath := filepath.Join(e4.Store.Dir, kb.KindChat, kb.ChatID("telegram", "c_bigday"), "messages", today.Format("2006-01-02")+".md")
-		bigContent := "- 11:00 我: " + strings.Repeat("x", ownerstyle.MaxScanBytes+1024) + "\n" // i18n-ignore: test fixture
+		bigContent := "- 11:00 我: " + strings.Repeat("x", ownerstyle.StyleScanBytes+1024) + "\n" // i18n-ignore: test fixture
 		if err := os.WriteFile(todayPath, []byte(bigContent), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -775,8 +775,8 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := h.Service.ownerstyle().StyleSamplesIn(ctx, "telegram", "c_cjk")
-		if len(got) < ownerstyle.MinSamples || len(got) > ownerstyle.TargetSamples {
-			t.Fatalf("got %d CJK samples, want [%d, %d]", len(got), ownerstyle.MinSamples, ownerstyle.TargetSamples)
+		if len(got) < ownerstyle.StyleSamplesMin || len(got) > ownerstyle.StyleSamplesTarget {
+			t.Fatalf("got %d CJK samples, want [%d, %d]", len(got), ownerstyle.StyleSamplesMin, ownerstyle.StyleSamplesTarget)
 		}
 		totalBytes := 0
 		for _, s := range got {
@@ -791,8 +791,8 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 			}
 			totalBytes += len(s)
 		}
-		if totalBytes > ownerstyle.MaxTotalBytes {
-			t.Fatalf("total UTF-8 bytes %d exceeded budget %d", totalBytes, ownerstyle.MaxTotalBytes)
+		if totalBytes > ownerstyle.StyleSamplesTotalBytes {
+			t.Fatalf("total UTF-8 bytes %d exceeded budget %d", totalBytes, ownerstyle.StyleSamplesTotalBytes)
 		}
 	})
 
@@ -826,8 +826,8 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := h.Service.ownerstyle().StyleSamplesIn(ctx, "lark", "f_same")
-		if len(got) != ownerstyle.TargetSamples {
-			t.Fatalf("got %d samples, want %d: %#v", len(got), ownerstyle.TargetSamples, got)
+		if len(got) != ownerstyle.StyleSamplesTarget {
+			t.Fatalf("got %d samples, want %d: %#v", len(got), ownerstyle.StyleSamplesTarget, got)
 		}
 		if got[len(got)-2] != "更新的同步消息一" || got[len(got)-1] != "更新的同步消息二" { // i18n-ignore: test fixture
 			t.Fatalf("same-day crosswalk did not pick newest peer messages: %#v", got)
