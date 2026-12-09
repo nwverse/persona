@@ -225,17 +225,33 @@ describe("Full access on a running agent (#1379)", () => {
     expect(row.textContent).toContain(t("lib-session-actions.mode_bypass_permissions_detail"));
   });
 
-  it("is offered in red when the node says it can reach it, and asks again before switching", async () => {
+  it("keeps the offered Full access row calm at rest and turns it red only in its ask state, then switches on the second choice", async () => {
     show(agent({ bypass_available: true }));
     expect(rows()).toHaveLength(4);
     const row = bypassRow()!;
-    expect(row.className).toContain("text-red");
+    // merely opening the menu: the unchecked offer is neutral, not red (#27077 finding 2)
+    expect(row.className).not.toContain("text-red");
+    expect(row.className).not.toContain("text-mode-acts");
     await act(async () => row.click());
     expect(api).not.toHaveBeenCalled();
+    // the row has turned into its allow-Full-access question and is red in that asking state
+    const asking = bypassRow()!;
+    expect(asking.className).toContain("text-red");
     expect(panel().textContent).toContain(t("chat-sessiondialogs.bypass_confirm"));
     expect(panel().textContent).toContain(t("lib-session-actions.bypass_warning"));
     await act(async () => bypassRow()!.click());
     expect(api).toHaveBeenCalledWith(expect.stringContaining("/modes"), { method: "POST", timeout: 95_000, json: { permission_mode: "bypassPermissions" } });
+  });
+
+  it("does not paint the leave-Full-access confirmation red (#27077 finding 2)", async () => {
+    // in Full access with no way back: switching to Default asks to leave, but that question is not the red allow ask
+    show(agent({ permission_mode: "bypassPermissions" }));
+    const leaveRow = rows().find((r) => r.textContent?.includes(label("default")))!;
+    await act(async () => leaveRow.click());
+    expect(panel().textContent).toContain(t("chat-sessiondialogs.leave_bypass_confirm", { mode: label("default") }));
+    const askingRow = [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitemradio"]')].find((r) => r.className.includes("bg-red-tint"))!;
+    expect(askingRow).toBeTruthy();
+    expect(askingRow.className).not.toContain("text-red");
   });
 
   it("is the checked row, calm neutral with the same warning glyph as the chip while the agent runs in it (#27077)", () => {
@@ -265,13 +281,36 @@ describe("chip and checked row share one mapping (#27077)", () => {
     act(() => void requestPermissionPicker(key));
   };
   const glyph = (el: Element) => el.querySelector("svg")!.innerHTML;
+  // semantic tone from the class contract (surface tokens differ: the chip uses text-ink-2 for calm Full access, the
+  // menu icon uses text-ink-3; the parity is the tone, not the literal class)
+  const toneOf = (el: Element): "danger" | "accent" | "neutral" =>
+    el.classList.contains("text-red") ? "danger" : el.classList.contains("text-mode-acts") ? "accent" : "neutral";
 
-  it("uses the identical glyph in the chip and the checked row for all five modes", () => {
+  it("uses the identical glyph and the same semantic tone in the chip and the checked row for all five modes", () => {
     for (const mode of ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]) {
       showAll(sessionFor(mode));
       const checked = rows().find((r) => r.getAttribute("aria-checked") === "true");
       expect(checked, `a checked row for ${mode}`).toBeTruthy();
-      expect(glyph(checked!), `chip vs checked row for ${mode}`).toBe(glyph(chip()));
+      expect(glyph(checked!), `chip vs checked row glyph for ${mode}`).toBe(glyph(chip()));
+      expect(toneOf(checked!), `chip vs checked row tone for ${mode}`).toBe(toneOf(chip()));
+    }
+    // Auto is the one accent mode on both surfaces
+    showAll(sessionFor("auto"));
+    expect(toneOf(chip())).toBe("accent");
+    expect(toneOf(rows().find((r) => r.getAttribute("aria-checked") === "true")!)).toBe("accent");
+  });
+
+  it("gives an unknown non-empty mode the generic info glyph, never the shield, on the chip and menu (#27077 finding 1)", () => {
+    for (const mode of ["dontAsk", "someFutureMode"]) {
+      showAll(sessionFor(mode));
+      const icon = chip().querySelector("svg")!;
+      expect(icon.innerHTML).toContain('<circle cx="12" cy="12" r="9"'); // the info glyph
+      expect(icon.innerHTML).toContain("M12 16v-4"); // its stem
+      expect(icon.innerHTML).not.toContain("M20 13c0 5"); // not the shield
+      expect(chip().getAttribute("data-mode")).toBe(mode);
+      // the menu lists the known switchable modes; none of their glyphs is the shield for a non-listed session
+      const menuHtml = panel().innerHTML;
+      expect(menuHtml).not.toContain("M20 13c0 5");
     }
   });
 

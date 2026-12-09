@@ -38,17 +38,16 @@ export function pickerItems(s: Session, pick: (mode: string) => void, assistant?
     .filter((r) => all || r.key !== PLAN)
     .map((r) => {
       // one mapping for chip and rows: a listed session's own approval (#8261) is the shield, everything else its mode
-      // symbol; the checked current mode stays calm, and only the pending wait or the confirmation ask paints it red.
-      const look = permissionModeLook(r.key, {
-        listedDefault: Boolean(listed && r.key === "default"),
-        pending: r.key === BYPASS_MODE && Boolean(s.bypass_pending),
-        confirming: r.danger,
-      });
+      // symbol. The checked row carries the same semantic tone as the chip (Auto's accent); an offered Full access row is
+      // calm until it asks (confirmDanger), and only a waiting restart paints the target row red at rest (#27077).
+      const look = permissionModeLook(r.key, { listedDefault: Boolean(listed && r.key === "default") });
+      const pendingBypass = r.key === BYPASS_MODE && Boolean(s.bypass_pending);
       return {
         ...r,
         icon: look.icon,
+        accent: Boolean(r.checked && look.tone === "accent"),
+        danger: pendingBypass,
         ...(r.disabled || (r.key === BYPASS_MODE && later) ? {} : { detail: undefined, tip: r.detail }),
-        danger: look.tone === "danger",
       };
     });
 }
