@@ -12,6 +12,7 @@ vi.mock("../../features/tasks/api", async (original) => ({
 import { listTasks } from "../../features/tasks/api";
 import { taskWaitWords, type TaskGateRecord } from "../../features/tasks";
 import { initI18n, t } from "../../i18n";
+import { taskID, taskManagerID } from "../../lib/task-core-wire";
 import { TaskBlockedBySection, TaskBlocksSection } from "./TaskBlockers";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,9 +84,9 @@ describe("Blocked by", () => {
       notModified: false,
       data: {
         tasks: [
-          { id: "todo_report", manager: "assistant", title: "Generate the report", phase: "waiting", updated_at: "2026-12-01T08:00:00Z" },
-          { id: "todo_prep", manager: "assistant", title: "Organize the test data", phase: "idle", updated_at: "2026-12-01T08:00:00Z" },
-          { id: "todo_release", manager: "assistant", title: "Release check", phase: "idle", updated_at: "2026-12-01T08:00:00Z" },
+          { id: taskID("todo_report"), manager: taskManagerID("assistant"), title: "Generate the report", phase: "waiting", updated_at: "2026-12-01T08:00:00Z" },
+          { id: taskID("todo_prep"), manager: taskManagerID("assistant"), title: "Organize the test data", phase: "idle", updated_at: "2026-12-01T08:00:00Z" },
+          { id: taskID("todo_release"), manager: taskManagerID("assistant"), title: "Release check", phase: "idle", updated_at: "2026-12-01T08:00:00Z" },
         ],
         counts: { open: 3, closed: 0, needs_you: 0 },
       },
