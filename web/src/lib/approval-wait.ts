@@ -33,16 +33,16 @@ const DENIAL_PREFIXES: readonly string[] = [
   "The conversation that dispatched you — your supervising conversation — rejected this tool call.",
   "A supervising conversation above your dispatching conversation on the custody chain rejected this tool call.",
   "Your resolved capability level automatically denied this tool call before any card was created; this is a capability-policy decision, not an action by the owner.",
-  // zh-Hans
-  "用户本人在 Persona 客户端上拒绝了这次工具调用。",
-  "派出你的对话（你的督办方）拒绝了这次工具调用。",
-  "在归属链上，派出你的对话的上一级督办对话拒绝了这次工具调用。",
-  "你解析出的能力等级在生成卡片之前自动拒绝了这次工具调用；这是能力策略决定，不是用户本人的操作。",
-  // ja
-  "オーナーが Persona アプリからこのツール呼び出しを拒否しました。",
-  "あなたを派遣した会話（監督元の会話）がこのツール呼び出しを拒否しました。",
-  "所有権チェーン上で、あなたを派遣した会話の一段上の監督会話がこのツール呼び出しを拒否しました。",
-  "解決された能力レベルにより、カードが作成される前にこのツール呼び出しが自動的に拒否されました。これは能力ポリシーの判定であり、オーナーの操作ではありません。",
+  // zh-Hans: exact hub receipt prefixes matched against result text, never rendered (i18n-ignore data)
+  "用户本人在 Persona 客户端上拒绝了这次工具调用。", // i18n-ignore: hub receipt prefix, matched not shown
+  "派出你的对话（你的督办方）拒绝了这次工具调用。", // i18n-ignore: hub receipt prefix, matched not shown
+  "在归属链上，派出你的对话的上一级督办对话拒绝了这次工具调用。", // i18n-ignore: hub receipt prefix, matched not shown
+  "你解析出的能力等级在生成卡片之前自动拒绝了这次工具调用；这是能力策略决定，不是用户本人的操作。", // i18n-ignore: hub receipt prefix, matched not shown
+  // ja: exact hub receipt prefixes matched against result text, never rendered (i18n-ignore data)
+  "オーナーが Persona アプリからこのツール呼び出しを拒否しました。", // i18n-ignore: hub receipt prefix, matched not shown
+  "あなたを派遣した会話（監督元の会話）がこのツール呼び出しを拒否しました。", // i18n-ignore: hub receipt prefix, matched not shown
+  "所有権チェーン上で、あなたを派遣した会話の一段上の監督会話がこのツール呼び出しを拒否しました。", // i18n-ignore: hub receipt prefix, matched not shown
+  "解決された能力レベルにより、カードが作成される前にこのツール呼び出しが自動的に拒否されました。これは能力ポリシーの判定であり、オーナーの操作ではありません。", // i18n-ignore: hub receipt prefix, matched not shown
 ];
 
 /** True when a tool result is an approval denial rather than an ordinary command error. The node records the outcome
