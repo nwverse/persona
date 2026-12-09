@@ -232,10 +232,10 @@ func classifyOutboundMentionUserID(raw string) (canon string, isAll bool, suppor
 	return "", false, false, false
 }
 
-// NormalizeMentionUserID validates an outbound mention identifier:
+// normalizeMentionUserID validates an outbound mention identifier:
 // "all" (case-folded), an exact "ou_..." open_id, or a pure numeric user_id
 // ("^[0-9]{1,32}$").
-func NormalizeMentionUserID(raw string) (canon string, isAll bool, ok bool) {
+func normalizeMentionUserID(raw string) (canon string, isAll bool, ok bool) {
 	canon, isAll, _, ok = classifyOutboundMentionUserID(raw)
 	return canon, isAll, ok
 }
