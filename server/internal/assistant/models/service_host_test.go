@@ -529,7 +529,8 @@ func (h *serviceHost) MissingCode(text string) string {
 }
 
 // The root's per-request device list memo (devices_list_cache.go): the fake keeps no list, only the marks the models
-// read, and the models' settings memo the root's memo turns on with it.
+// read, and the models' settings memo the root's memo turns on with it. WithRequestDevices is left to the nil Host: the
+// root's seeds the memo with the devices it is given, which Devices would then answer, and no moved test reaches it.
 
 type requestDeviceMemoKey struct{}
 
@@ -543,10 +544,6 @@ func (h *serviceHost) WithoutRequestDeviceMemo(ctx context.Context) context.Cont
 	}
 	ctx = context.WithValue(ctx, requestDeviceMemoKey{}, nil)
 	return context.WithValue(ctx, SettingsMemoKey{}, nil)
-}
-
-func (h *serviceHost) WithRequestDevices(ctx context.Context, _ ...assistantwire.Device) context.Context {
-	return context.WithValue(ctx, requestDeviceMemoKey{}, true)
 }
 
 func (h *serviceHost) InRequestDeviceMemo(ctx context.Context) bool {
