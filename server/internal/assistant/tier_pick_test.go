@@ -272,7 +272,16 @@ func TestTaskStartRecordsTheDispatch(t *testing.T) {
 
 // A capture gives core and dev their legacy aliases, so stored plans and older clients still resolve them (#15010).
 func TestCapturedTiersAnswerToOldNames(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { checkCapturedTierAliases(t, "core", []string{"strong"}) })
+	t.Run("roles", func(t *testing.T) { checkCapturedTierAliases(t, "daily", []string{"core", "strong"}) })
+}
+
+func checkCapturedTierAliases(t *testing.T, tier string, aliases []string) {
+	t.Helper()
 	s, _, st := modelService(t)
+	if tier == "daily" {
+		setCollaborationRoles(t, s, true)
+	}
 	ctx := context.Background()
 	sealed, err := s.models().SealKey("test-secret-key")
 	if err != nil {
@@ -290,13 +299,13 @@ func TestCapturedTiersAnswerToOldNames(t *testing.T) {
 	}
 	oldNames := func(where string, tiers map[string]models.ModelTier) {
 		t.Helper()
-		if !slices.Equal(tiers["daily"].Aliases, []string{"core", "strong"}) || !slices.Equal(tiers["dev"].Aliases, []string{"standard"}) {
+		if !slices.Equal(tiers[tier].Aliases, aliases) || !slices.Equal(tiers["dev"].Aliases, []string{"standard"}) {
 			t.Fatalf("%s: tiers do not answer to their older names: %+v", where, tiers)
 		}
 	}
 	resolves := func(where string) {
 		t.Helper()
-		for name, want := range map[string][2]string{"strong": {"daily", "test-chat"}, "standard": {"dev", "test-agents"}} {
+		for name, want := range map[string][2]string{"strong": {tier, "test-chat"}, "standard": {"dev", "test-agents"}} {
 			pick, err := s.models().PickTierCandidate(ctx, name, models.TierFacts{})
 			if err != nil {
 				t.Fatalf("%s: %s: %v", where, name, err)
