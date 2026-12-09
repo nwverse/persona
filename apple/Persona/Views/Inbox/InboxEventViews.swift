@@ -804,13 +804,10 @@ struct InboxChainSection: View {
                     InboxBlockTitle(title: String(localized: "Timeline [Inbox Event Views 49991a]"))
                     Spacer(minLength: 0)
                     if count > 3 {
-                        Button(all ? String(localized: "Collapse") : String(localized: "Show all (\(count))")) {
+                        // Show All N / Show Less, N the timeline's whole length (3.10.1 `.all`, #23900).
+                        DisclosureButton(kind: .all(count), open: all, identifier: "inbox.chain.all") {
                             withAnimation(Theme.Motion.layout) { all.toggle() }
                         }
-                        .font(Theme.Font.captionMedium)
-                        .lineLimit(1)
-                        .buttonStyle(.borderless)
-                        .accessibilityIdentifier("inbox.chain.all")
                     }
                 }
                 ForEach(InboxEventText.chainRows(chain, expanded: all)) { e in
@@ -1115,10 +1112,10 @@ struct InboxSourcePage: View {
     @Environment(AppModel.self) private var model
     @State private var slot: InboxItemSlotModel
 
-    init(route: InboxSourceRoute, accounts: [MailAccount]) {
+    init(route: InboxSourceRoute, accounts: [MailAccount], app: AppModel) {
         self.route = route
         self.accounts = accounts
-        _slot = State(initialValue: InboxItemSlotModel(item: route.item))
+        _slot = State(initialValue: InboxItemSlotModel(item: route.item, app: app))
     }
 
     private var item: InboxItem { route.item }
