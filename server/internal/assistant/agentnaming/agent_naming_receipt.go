@@ -25,7 +25,7 @@ const (
 	ReceiptMaxPages       = 2
 )
 
-type ReceiptQuery struct {
+type autonameReceiptQuery struct {
 	Machine   string `json:"machine"`
 	SessionID string `json:"session_id"`
 	Since     string `json:"since"`
@@ -60,7 +60,7 @@ type autonameReceiptAnswer struct {
 // autoname input identifies its target; the four-field evidence query is not part of that identity. Unknown fields
 // or corrupt input never match. Unreadable, incomplete or multiple matching cards remain unknown or ambiguous.
 func (s *Component) ToolAutonameReceipt(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
-	var a ReceiptQuery
+	var a autonameReceiptQuery
 	dec := json.NewDecoder(bytes.NewReader(args))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&a); err != nil {

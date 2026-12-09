@@ -274,7 +274,7 @@ func TestAgentAutonameReceiptKeepsUnknownAndAmbiguous(t *testing.T) {
 				tc.prepare(st)
 			}
 			args := receiptArgs
-			var input agentnaming.ReceiptQuery
+			var input struct{ Since, Before string } // the tool's "since" and "before"
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
 				t.Fatal(err)
 			}

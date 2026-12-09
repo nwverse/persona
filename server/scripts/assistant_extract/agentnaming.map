@@ -18,7 +18,8 @@
 # root's fleetStore, guarded once more as before); ask's "the user wrote instead" as UserSpoke; the tab name nobody
 # chose (defaultTabName) moves from agents_start.go into the component, which agents_start.go and its test ask through
 # DefaultTabName; agentNamingTimeout, agentNamesLocked and putAgentNameLocked stay unexported, which the codemod
-# exported for the root's tests; agentnaming/shared.go (the copies below); agentnaming/hooks.go (what the root's naming
+# exported for the root's tests, and so does autonameReceiptQuery, whose one root test decodes the two fields it reads
+# into a struct of its own; agentnaming/shared.go (the copies below); agentnaming/hooks.go (what the root's naming
 # tests take of the ledger, the passes, the queued pass's timer, the shared request and the naming timeout); the three
 # tests that need no root production code move into the component on the platform's fake; and the root keeps one
 # forwarder, nameAgentRow, which fleet_routes.go and fleet_sessions.go call and dispatch_test.go names (#19908's lane
@@ -74,7 +75,6 @@ export agentNamingRoutes Routes
 export autonameReceiptBounds ReceiptBounds
 export autonameReceiptMaxPage ReceiptMaxPages
 export autonameReceiptPage ReceiptPage
-export autonameReceiptQuery ReceiptQuery
 export badAgentName BadName
 export desktopStartCalled DesktopStartCalled
 export finalizeAgentTitle FinalizeTitle
