@@ -304,8 +304,8 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 		t.Fatalf("the recovered wake rewrote the saved review's history: %s/%s", afterHistory, beforeHistory)
 	}
 	again.sweepPRStatuses(ctx, at.Add(3*deployRecheck))
-	if !slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
-		t.Fatal("the same recorded review queued another logical wake")
+	if kinds := pendingKinds(again, task.ID); !slices.Equal(kinds, []string{sigReview}) {
+		t.Fatalf("the same recorded review queued another logical wake: signals=%v", kinds)
 	}
 	rows, err := database.ListTodoSupervision(ctx)
 	if err != nil || len(rows) != 1 || rows[0].State != reviewPending {
