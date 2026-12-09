@@ -35,16 +35,25 @@ func a2aVirtualClock(s *Service, start time.Time) (*time.Time, *sync.Mutex) {
 	return &now, &mu
 }
 
+func a2aMust(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func a2aSendArgs(machine, session, messageID, text string) []byte {
+	raw, _ := json.Marshal(map[string]any{
+		"machine_id": machine, "session_id": session, "message_id": messageID, "text": text,
+	})
+	return raw
+}
+
 func TestA2ANewRequestWakesIdleReleasedAssistantConversation(t *testing.T) {
 	s, h, st, cfg, caller, target := a2aAssistantWakeFixture(t)
 	ctx := t.Context()
 
-	rawArgs, _ := json.Marshal(map[string]any{
-		"machine_id": target.Machine,
-		"session_id": target.Session,
-		"message_id": "wake-req-1",
-		"text":       "Please summarize the build status.",
-	})
+	rawArgs := a2aSendArgs(target.Machine, target.Session, "wake-req-1", "Please summarize the build status.")
 	res := s.a2aTool(ctx, caller.Ref, "a2a_send", rawArgs)
 	if res.IsError {
 		t.Fatalf("a2a_send to idle-released assistant failed: %s", resultText(res))
@@ -139,9 +148,7 @@ func TestA2ANewRequestWakesIdleReleasedAssistantConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	sideTask, err := decodeA2A(st.A2AGet(ctx, sideView.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
+	a2aMust(t, err)
 	if err := s.a2aProcess(ctx, st, cfg, sideTask); err != nil {
 		t.Fatal(err)
 	}
@@ -159,12 +166,7 @@ func TestA2AWakeDoesNotInterruptActiveOwnerTurn(t *testing.T) {
 	// the node's session list reflects StatusWorking.
 	s.userSpoke(target.Session)
 
-	rawArgs, _ := json.Marshal(map[string]any{
-		"machine_id": target.Machine,
-		"session_id": target.Session,
-		"message_id": "owner-turn-req-1",
-		"text":       "Wait until the owner's turn finishes.",
-	})
+	rawArgs := a2aSendArgs(target.Machine, target.Session, "owner-turn-req-1", "Wait until the owner's turn finishes.")
 	res := s.a2aTool(ctx, caller.Ref, "a2a_send", rawArgs)
 	if res.IsError {
 		t.Fatalf("a2a_send failed: %s", resultText(res))
@@ -249,9 +251,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 
 		// Task 1: new request from caller to idle-released target.
 		t1, err := s.a2aStart(ctx, st, cfg, caller, target, "coalesce-1", "", "First wake request.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		// Task 2: a separate task where target is the source awaiting a returning result wake.
 		// Both target the same offline assistant conversation concurrently.
 		t2 := &a2aTask{
@@ -330,9 +330,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 
 	t.Run("burst window coalesces repeated offline wake attempts and FIFO queues second request", func(t *testing.T) {
 		database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		t.Cleanup(database.Close)
 		f := newFakeHub()
 		h := &a2aTestHub{fakeHub: f}
@@ -359,9 +357,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 
 		// Task 1 wakes the idle-released assistant.
 		t1, err := s.a2aStart(ctx, st, cfg, caller, target, "burst-1", "", "First burst request.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, t1); err != nil {
 			t.Fatal(err)
 		}
@@ -376,9 +372,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 		h.sessions["box"] = append(h.sessions["box"], proto.Session{SessionID: caller2.Session, Status: proto.StatusWorking, Agent: "codex"})
 		h.mu.Unlock()
 		t2, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(caller2), target, "burst-2", "", "Second burst request.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if t2.State != a2aQueued {
 			t.Fatalf("second task state = %s, want queued", t2.State)
 		}
@@ -576,12 +570,7 @@ func TestA2APingPongHopAndRoundTripLimitsPreventWakeLoops(t *testing.T) {
 		}
 
 		// The 7th message would be hop 4 (> relayMaxHops = 3): refused!
-		rawArgs, _ := json.Marshal(map[string]any{
-			"machine_id": side.Machine,
-			"session_id": side.Session,
-			"message_id": "pp-cut",
-			"text":       "One hop too many.",
-		})
+		rawArgs := a2aSendArgs(side.Machine, side.Session, "pp-cut", "One hop too many.")
 		res := s.a2aTool(ctx, caller.Ref, "a2a_send", rawArgs)
 		if !res.IsError || !strings.Contains(resultText(res), fmt.Sprintf("hop %d", relayMaxHops+1)) {
 			t.Fatalf("hop 4 was not cut: %q (err=%v)", resultText(res), res.IsError)
@@ -698,9 +687,7 @@ func TestA2APingPongHopAndRoundTripLimitsPreventWakeLoops(t *testing.T) {
 
 		// Hop 1: caller -> sideB via a2a_send (wakes idle-released sideB).
 		t1, err := s.a2aStart(ctx, st, cfg, caller, sideB, "chain-1", "", "Hop 1.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, t1); err != nil {
 			t.Fatal(err)
 		}
@@ -728,14 +715,46 @@ func TestA2APingPongHopAndRoundTripLimitsPreventWakeLoops(t *testing.T) {
 	})
 }
 
+func TestA2AColdHopCheckVerifiesLocalTerminalTurns(t *testing.T) {
+	const deliveryID = proto.A2ADeliveryPrefix + "cold-1-2"
+	longText := "Please continue with the next step and send the result back when it is ready."
+	s, h, _, _, caller, target := a2aAssistantWakeFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	s.userSpoke(caller.Ref.Session)
+	seed := func() {
+		s.relays.mu.Lock()
+		s.relays.st.Hops[caller.Ref.Session] = relayHop{Hop: relayMaxHops, At: now, LastDeliveryID: deliveryID}
+		s.relays.mu.Unlock()
+	}
+	seed()
+	human := proto.Item{ID: "human-1", Role: "user", Kind: proto.KindText, Text: "ok", TS: now.Add(time.Second)}
+	h.setItems(proto.Item{ID: "a2a", Role: "user", Kind: proto.KindText, ClientMsgID: deliveryID, Text: "report", TS: now}, human)
+	if hop, _, err := s.a2aCheckHop(ctx, caller.Ref, target); err != nil || hop != 1 {
+		t.Fatalf("verified short turn: hop=%d err=%v", hop, err)
+	}
+	seed()
+	if _, _, err := s.a2aCheckHop(ctx, caller.Ref, target); err == nil || !strings.Contains(err.Error(), "hop 4") {
+		t.Fatalf("same item replayed a reset: %v", err)
+	}
+
+	human.ID, human.Text = "human-2", longText
+	h.setItems(proto.Item{ID: "a2a", Role: "user", Kind: proto.KindText, ClientMsgID: deliveryID, Text: "report", TS: now}, human)
+	h.answerNode(proto.MethodSessionsSenders, func(string, json.RawMessage) (any, error) {
+		return proto.SendersResult{Senders: []proto.SenderMatch{{Key: human.ID}}, Stats: proto.SendersStats{Complete: true}}, nil
+	})
+	seed()
+	if _, _, err := s.a2aCheckHop(ctx, caller.Ref, target); err == nil || !strings.Contains(err.Error(), "hop 4") {
+		t.Fatalf("an injected long turn cleared the hop: %v", err)
+	}
+}
+
 func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 	t.Run("deleted session returns truthful error wrapping errA2AUnavailable", func(t *testing.T) {
 		s, _, st, cfg, caller, target := a2aFixture(t)
 		ctx := t.Context()
 		tombstone, err := json.Marshal(deletedConversation{Machine: target.Machine, ID: target.Session, At: time.Now()})
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := st.PutConversationDeletion(ctx, target.Machine, target.Session, tombstone); err != nil {
 			t.Fatal(err)
 		}
@@ -790,12 +809,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.down = map[string]bool{target.Machine: true}
 		h.mu.Unlock()
 
-		rawArgs, _ := json.Marshal(map[string]any{
-			"machine_id": target.Machine,
-			"session_id": target.Session,
-			"message_id": "off-cached-1",
-			"text":       "Check when back.",
-		})
+		rawArgs := a2aSendArgs(target.Machine, target.Session, "off-cached-1", "Check when back.")
 		res := s.a2aTool(ctx, caller.Ref, "a2a_send", rawArgs)
 		if res.IsError {
 			t.Fatalf("a2a_send failed: %s", resultText(res))
@@ -826,9 +840,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.down = nil
 		h.mu.Unlock()
 		task, err := decodeA2A(st.A2AGet(ctx, view.ID))
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, task); err != nil {
 			t.Fatal(err)
 		}
@@ -847,9 +859,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.sessions[target.Machine][0].Capabilities = &proto.SessionCapabilities{Send: true, StopCause: proto.StopUser}
 		h.mu.Unlock()
 		stoppedTask, err := s.a2aStart(ctx, st, cfg, caller, target, "stopped-asst-1", "", "Do not wake.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if !strings.Contains(stoppedTask.view().WaitingReason, "stopped and cannot be woken automatically") {
 			t.Fatalf("user-stopped assistant waiting_reason = %q", stoppedTask.view().WaitingReason)
 		}
@@ -867,9 +877,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.sendErr = &rpc.Error{Code: proto.CodeAgentStopped, Message: "stopped"}
 		h.mu.Unlock()
 		hsTask, err := s.a2aStart(ctx, st, cfg, caller, headlessStopped, "headless-stop-1", "", "Try wake.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, hsTask); err != nil {
 			t.Fatal(err)
 		}
@@ -892,9 +900,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.mu.Unlock()
 		beforeCalls := len(h.sentCalls())
 		peerTask, err := s.a2aStart(ctx, st, cfg, caller, peer, "peer-off-1", "", "Do not wake non-assistant.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if !strings.Contains(peerTask.view().WaitingReason, "only wake idle-released assistant conversations") {
 			t.Fatalf("non-assistant offline waiting_reason = %q", peerTask.view().WaitingReason)
 		}
@@ -914,9 +920,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.sessions[target.Machine][0].Status = proto.StatusIdle
 		h.mu.Unlock()
 		tk, err := s.a2aStart(ctx, st, cfg, caller, target, "cont-1", "", "Check config.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		tk = processMemA2A(t, s, st, cfg, tk.ID)
 		if tk.State != a2aWorking {
 			t.Fatalf("initial state = %s, want working", tk.State)
@@ -954,9 +958,7 @@ func TestA2ATruthfulReasonsWhenUnableToWake(t *testing.T) {
 		h.down = nil
 		h.mu.Unlock()
 		cur, err := decodeA2A(st.A2AGet(ctx, tk.ID))
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, cur); err != nil {
 			t.Fatal(err)
 		}
@@ -981,9 +983,7 @@ func TestA2AFailedWakeCooldownPreservesTruthfulReason(t *testing.T) {
 		h.mu.Unlock()
 
 		tk, err := s.a2aStart(ctx, st, cfg, caller, target, "fail-cool-1", "", "Try wake.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, tk); err != nil {
 			t.Fatal(err)
 		}
@@ -1057,9 +1057,7 @@ func TestA2AFailedWakeCooldownPreservesTruthfulReason(t *testing.T) {
 		now, mu := a2aVirtualClock(s, time.Date(2026, 12, 9, 10, 5, 0, 0, time.UTC))
 
 		tk, err := s.a2aStart(ctx, st, cfg, caller, target, "fail-model-1", "", "Wake with unreadable pick.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		if err := s.a2aProcess(ctx, st, cfg, tk); err != nil {
 			t.Fatal(err)
 		}
@@ -1109,9 +1107,7 @@ func TestA2AFailedWakeCooldownPreservesTruthfulReason(t *testing.T) {
 		ctx := t.Context()
 
 		tk, err := s.a2aStart(ctx, st, cfg, caller, target, "save-conflict-1", "", "Wake with stale rev.", false, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a2aMust(t, err)
 		// Advance the stored revision so the stale copy hits errA2AConflict in a2aSave before launching the wake RPC.
 		fresh, err := decodeA2A(st.A2AGet(ctx, tk.ID))
 		if err != nil || fresh == nil {
