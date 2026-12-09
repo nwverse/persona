@@ -26,6 +26,7 @@ struct HeldMessageForm: View {
                          open: { showsAll = true }) {
                     Text(held.text).font(Theme.Font.body).accessibilityIdentifier("held-text")
                 }
+                .givesCardRoom() // a short card folds it to fewer lines, so the answers stay in view
             }
             if let why = held.why {
                 Label { Text(why) } icon: { ThemedIcon(Theme.Icon.info) }
