@@ -26,8 +26,7 @@ import (
 // todo/projection (its rules: spec/fixtures/todo-view and spec/fixtures/todo-counts). This file is the adapter: it reads
 // the to-dos as GET /api/v1/todos lists them, their runs' sessions and the owner's zone once per read, and hands them
 // over as projection.Facts; the places also read the knowledge base's project titles. The routes call it once per read
-// (todo_view_routes.go). The legacy triage (todo_triage.go) keeps placing to-dos for the direction tree and leader
-// reports until they read the view.
+// (todo_view_routes.go).
 
 // todoProjection is a list's facts and their views, each ranked within its section; facts[i] and views[i] are the
 // list's i-th row.
@@ -40,7 +39,7 @@ type todoProjection struct {
 	tasks        []taskReadProjection
 	repos        map[string][]repository.TaskRepository
 	err          error
-	taskListErr  error // membership lookup can fail while the legacy projection is still readable
+	taskListErr  error // retained for the inbox and view notification readers
 }
 
 // todoProjectionOf works out the view of every to-do of list at now. list holds the rows as GET /api/v1/todos lists
@@ -65,27 +64,19 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	if inputs != nil {
 		inputs.at = now
 	}
-	v2 := cfg.todosV2On()
-	var states map[string]assistantwire.TodoDisplayState
-	var reposByTodo map[string][]repository.TaskRepository
-	if v2 {
-		var err error
-		states, err = s.readTodoDisplays(ctx, list, now)
-		if err != nil {
-			return todoProjection{err: err}
-		}
-		reposByTodo = s.populateTodoRepoGates(ctx, list)
-		populateTodoItemTypes(list, reposByTodo)
+	states, err := s.readTodoDisplays(ctx, list, now)
+	if err != nil {
+		return todoProjection{err: err}
 	}
+	reposByTodo := s.populateTodoRepoGates(ctx, list)
+	populateTodoItemTypes(list, reposByTodo)
 	targets := s.populateTodoReadiness(ctx, list, states, bounded)
 	s.populateTodoStartWaits(ctx, list, states, now, bounded)
 	facts := s.todoFactsOf(ctx, list, zoneOf(cfg.Timezone))
 	p := todoProjection{facts: facts, repos: reposByTodo,
 		views: make([]assistantwire.TodoSummary, len(list)), waits: make([]*assistantwire.TodoWait, len(list)),
-		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list))}
-	if cfg.tasksKernelOn() || !legacy {
-		p.tasks = make([]taskReadProjection, len(list))
-	}
+		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list)),
+		tasks: make([]taskReadProjection, len(list))}
 	checklist := s.modules.Loaded(modapi.PersonalTodosModule) // none loaded: Tasks is every owner to-do's home (#26743)
 	b := &s.tbriefs
 	b.mu.Lock()
@@ -107,37 +98,23 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 			f.Superseded = true
 			f.SupersededBy, f.SupersededByTitle = target[0], target[1]
 		}
-		if p.tasks != nil {
-			row := &list[i]
-			p.tasks[i].listed = row.hasChildren || workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0) ||
-				!checklist && !row.isConcern() && !isAskTodo(row.ID)
-		}
+		row := &list[i]
+		p.tasks[i].listed = row.hasChildren || workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0) ||
+			!checklist && !row.isConcern() && !isAskTodo(row.ID)
 		if brief := b.briefs[b.links[f.ID].Brief]; brief != nil {
 			contract := brief.contract()
 			f.WorkModeNow, f.CompletionModeNow = contract.WorkMode, contract.CompletionMode
-			if p.tasks != nil && len(brief.rec.DoneWhen) > 0 {
+			if len(brief.rec.DoneWhen) > 0 {
 				p.tasks[i].listed = true
 			}
 		}
 	}
 	b.mu.Unlock()
-	var visitTask projection.RowVisitor
-	var gateCandidates []string
-	if p.tasks != nil {
-		if !v2 {
-			p.taskListErr = s.addTaskRepositoryMembers(ctx, list, p.tasks)
-			if p.taskListErr != nil {
-				rejectTodoListCache(ctx)
-			}
-		}
-		manager := s.taskManagerID()
-		visitTask = func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
-			task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
-			p.tasks[i].summary, p.tasks[i].nextChangeAt = task, view.NextChangeAt
-			if !v2 && view.Section == assistantwire.TodoListSectionTodo && task.Phase == assistantwire.CoreTaskPhaseIdle {
-				gateCandidates = append(gateCandidates, facts[i].ID)
-			}
-		}
+	manager := s.taskManagerID()
+	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
+		task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
+		task.Wait = taskview.NameBlockedBy(task.Wait, list[i].ActiveBlockers, nil)
+		p.tasks[i].summary, p.tasks[i].nextChangeAt = task, view.NextChangeAt
 	}
 	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
@@ -145,21 +122,9 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 			inputs.deadline(view.NextChangeAt)
 			inputs.deadline(projection.NextReadBoundary(&facts[i], now))
 		}
-		if v2 {
-			p.primaryWaits[i] = todoPrimaryWait(wait, blocker, reposByTodo[list[i].ID])
-		}
+		p.primaryWaits[i] = todoPrimaryWait(wait, blocker, reposByTodo[list[i].ID])
 	}, visitTask)
-	if len(gateCandidates) > 0 {
-		waits := s.readTaskGateWaits(ctx, gateCandidates)
-		for i := range p.tasks {
-			task := &p.tasks[i].summary
-			if wait := waits[task.ID.String()]; wait != nil {
-				task.Phase, task.Wait = assistantwire.CoreTaskPhaseWaiting, wait
-			}
-		}
-	}
-	s.taskBlockedBy(ctx, list, p.tasks)
-	if v2 && legacy {
+	if legacy {
 		for i := range p.views {
 			if p.views[i].Phase == assistantwire.TodoPhaseDone {
 				list[i].ActiveBlockers, list[i].Prerequisites = nil, nil
@@ -203,31 +168,6 @@ func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo,
 		row.startWait = &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent,
 			Reason: task.Queue.Reason, Since: task.Queue.QueuedAt}
 	}
-}
-
-// addTaskRepositoryMembers reads saved bindings for the remaining task candidates when the legacy repo gates are off.
-func (s *Service) addTaskRepositoryMembers(ctx context.Context, list []listedTodo, tasks []taskReadProjection) error {
-	st, ok := s.store().(todoRepositoryBatchStore)
-	if !ok {
-		return nil
-	}
-	var ids []string
-	for i := range tasks {
-		if !tasks[i].listed {
-			ids = append(ids, list[i].ID)
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	repos, err := st.ListTodoRepositories(ctx, ids)
-	if err != nil {
-		return err
-	}
-	for i := range tasks {
-		tasks[i].listed = tasks[i].listed || len(repos[list[i].ID]) > 0
-	}
-	return nil
 }
 
 func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now time.Time) (map[string]assistantwire.TodoDisplayState, error) {
@@ -608,7 +548,6 @@ func (s *Service) resolveBlockerTodos(ctx context.Context, targets map[wireids.T
 
 // populateTodoRepoGates computes and attaches the weakest-link Target Repo delivery gate summary
 // to each listed to-do that has bound repositories, and returns the loaded repository bindings by to-do ID.
-// Callers must invoke this only when todos_v2 is enabled.
 func (s *Service) populateTodoRepoGates(ctx context.Context, list []listedTodo) map[string][]repository.TaskRepository {
 	ids := make([]string, len(list))
 	for i := range list {
@@ -708,11 +647,7 @@ func normalizeRepoGateURL(raw string) string {
 }
 
 // applyTodosV2FactsConfig copies resolved todos_v2 projection SLA preferences onto f.
-// When todos_v2 is off, f is untouched so legacy projection remains byte-for-byte identical.
 func applyTodosV2FactsConfig(f *projection.Facts, cfg Settings) {
-	if !cfg.todosV2On() {
-		return
-	}
 	f.TodosV2 = true
 	if h := cfg.todosV2PendingReviewSLAHours(); h == 0 {
 		f.PendingReviewSLADisabled = true
@@ -886,7 +821,7 @@ func (p todoProjection) byID() map[string]assistantwire.TodoSummary {
 // counts are the list's numbers.
 func (p todoProjection) counts() assistantwire.TodoCounts { return projection.Counts(p.facts, p.views) }
 
-// sharedBlockers are prerequisites or external blockers shared by open to-dos when todos_v2 is enabled.
+// sharedBlockers are prerequisites or external blockers shared by open to-dos.
 func (p todoProjection) sharedBlockers() []assistantwire.TodoSharedBlocker {
 	return projection.SharedBlockers(p.facts, p.views)
 }
