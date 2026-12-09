@@ -82,6 +82,9 @@ type modelExecution struct {
 	// OriginKnown distinguishes a manager's explicit ordinary (empty-origin) decision from a pre-upgrade record whose
 	// origin is unknown. It is likewise authorization metadata and never changes the execution fingerprint.
 	OriginKnown bool `json:"-"`
+	// TurnResumeToolsDisabled exists only for one cold, manager-fenced continuation. The process is started without
+	// tools and every PreToolUse is denied. It is never persisted as a launch preference.
+	TurnResumeToolsDisabled bool `json:"-"`
 	// InboxPermissionMode is the manager-only AI-twin choice, carried separately from caller-controlled mode. It is
 	// per-send authorization metadata, never a model fingerprint or a persisted process setting.
 	InboxPermissionMode string `json:"-"`

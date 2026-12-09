@@ -243,6 +243,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		return nil, true, logicalRefusal(ctx, "message_id_required")
 	}
+	if method == assistantwire.DeviceAssistantResumeTurn && turnResumeDispatchFrom(ctx) == nil {
+		return nil, true, logicalRefusal(ctx, "unavailable")
+	}
 	navigation := method == proto.MethodSessionInputPreviews || method == proto.MethodSessionItemsWindow
 	if method == DeviceSessionItems || method == "session.item" || method == "session.image" || method == DeviceAssistantHandoff || navigation {
 		var out json.RawMessage
@@ -304,7 +307,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	// Every execution takes a short durable lease (#18578) instead of the FOR SHARE transaction it used to hold
 	// across the node call: acquire (one short transaction) -> deliver with no transaction open -> release.
 	kind, drained := db.LeaseControl, false
-	if logicalSendMethod(method) {
+	if logicalSendMethod(method) || method == assistantwire.DeviceAssistantResumeTurn {
 		kind = db.LeaseSend
 	}
 	var a2aMachine string
@@ -340,6 +343,13 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if a2aMachine != "" && active.MachineID != a2aMachine {
 			return logicalRefusal(ctx, "busy")
 		}
+		if method == "session.interrupt" {
+			if ledger := s.turnLedger(); ledger != nil {
+				if err := ledger.RecordTurnStop(ctx, machine, id); err != nil {
+					return err
+				}
+			}
+		}
 		if clearIntent(current.Switch) != nil && method == "session.interrupt" {
 			return logicalSwitchingRefusal(ctx, current)
 		}
@@ -367,8 +377,8 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				ctx = context.WithValue(ctx, notesCarryKey{}, found)
 			}
 		}
-		if method == assistantwire.DeviceAssistantAnswerAgain {
-			if current.Switch != nil {
+		if method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceAssistantResumeTurn {
+			if current.Switch != nil && (method != assistantwire.DeviceAssistantResumeTurn || current.Switch.Phase != "active") {
 				return logicalRefusal(ctx, "busy")
 			}
 			if err := s.putSupervisionInstructions(ctx, machine, id, p); err != nil {
@@ -525,6 +535,16 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 		}
 		var e error
+		if method == assistantwire.DeviceAssistantResumeTurn {
+			dispatch := turnResumeDispatchFrom(ctx)
+			if dispatch == nil || dispatch.fence.SegmentID != active.ID || dispatch.fence.Epoch != current.Epoch {
+				return logicalRefusal(ctx, "conversation_changed")
+			}
+			valid, ferr := st.(turnResumeStore).TurnResumeDispatchCurrent(ctx, dispatch.fence, dispatch.token)
+			if ferr != nil || !valid {
+				return logicalRefusal(ctx, "conversation_changed")
+			}
+		}
 		dispatched = true
 		out, e = s.logicalPhysical(lease.physical(), active.MachineID, method, physical)
 		if e == nil && directPolicyStore != nil {

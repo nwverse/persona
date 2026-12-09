@@ -505,7 +505,11 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 		noAskSkills = n.assistantSkillsDir()
 		noAsk = assistantskills.NoAskKey(noAskSkills)
 	}
-	args = append(args, n.claudeAssistantMCPAndToolsFor(id, cwd, legacyMCP, round.toolSet)...)
+	if execution.TurnResumeToolsDisabled {
+		args = append(args, turnResumeClaudeToolArgs()...)
+	} else {
+		args = append(args, n.claudeAssistantMCPAndToolsFor(id, cwd, legacyMCP, round.toolSet)...)
+	}
 	model := resolvedModel
 	if execution.Model == "" && resume && execution.Fingerprint != "" && !guest {
 		// The model configuration names none: the launcher's default, not the model the session ran on last
@@ -815,4 +819,10 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.recordAssistantExitError(id, p, waitErr)
 	o.emitDelta(id, "")
 	o.notifySessions()
+}
+
+// turnResumeClaudeToolArgs mounts no MCP server and exposes no built-in tool.
+// The PreToolUse deny is a second fence if profile settings re-enable one.
+func turnResumeClaudeToolArgs() []string {
+	return []string{"--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config", "--tools", "", "--disallowedTools", "*"}
 }

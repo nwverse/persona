@@ -2703,7 +2703,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return directory, err
 	case "assistant.execution":
 		return n.assistantExecution(ctx, p.SessionID), nil
-	case "assistant.send", assistantwire.DeviceAssistantAnswerAgain:
+	case "assistant.send", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn:
 		if p.ResumeOnly {
 			if err := n.checkAssistantResumable(ctx, p.SessionID, p.Launcher); err != nil {
 				return nil, err
@@ -2712,6 +2712,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		sctx := withSkillOwner(ctx, p.SkillOwner)
 		if p.TaskInput {
 			sctx = context.WithValue(promptLanguageContext(sctx, params), taskInputKey{}, true)
+		}
+		if method == assistantwire.DeviceAssistantResumeTurn {
+			var resume turnResumeRequest
+			if err := json.Unmarshal(params, &resume); err != nil || p.SessionID == "" || p.NewSessionID != "" ||
+				resume.OwnerID == "" || resume.After == "" || resume.ClaimToken == "" {
+				return nil, errors.New("invalid fenced turn resume")
+			}
+			if err := n.turnResumeCurrent(sctx, p.SessionID, &resume); err != nil {
+				return nil, err
+			}
+			sctx = context.WithValue(sctx, turnResumeKey{}, &resume)
 		}
 		if method == assistantwire.DeviceAssistantAnswerAgain {
 			var guard struct {

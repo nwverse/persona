@@ -783,6 +783,17 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.notifyHookEvent(ctx, req, in, stopSig)
 	}
 	if in.HookEventName == "PreToolUse" {
+		n.mu.Lock()
+		resumeProc := n.procs[in.SessionID]
+		n.mu.Unlock()
+		if resumeProc != nil {
+			resumeProc.mu.Lock()
+			disabled := resumeProc.model.TurnResumeToolsDisabled
+			resumeProc.mu.Unlock()
+			if disabled {
+				return preToolDecision("deny", "This automatic continuation may only produce its final answer; tool execution is disabled."), nil
+			}
+		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(in.SessionID)
 			if !n.localToolVisible(ctx, session, name) {

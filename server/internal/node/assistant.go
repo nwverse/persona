@@ -659,7 +659,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if err := n.checkLiveAssistantDir(runningProc); err != nil {
 		return "", err
 	}
-	if err := n.answerAgainCurrent(ctx, id); err != nil {
+	if resume := turnResumeFrom(ctx); resume != nil {
+		if err := n.turnResumeCurrent(ctx, id, resume); err != nil {
+			return "", err
+		}
+	} else if err := n.answerAgainCurrent(ctx, id); err != nil {
 		return "", err
 	}
 	if strings.HasPrefix(clientMsgIDFrom(ctx), "model-retry:") {
@@ -932,6 +936,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		crossEngineResume = true
 	}
 	execution := executionOption(options)
+	if turnResumeFrom(ctx) != nil {
+		execution.TurnResumeToolsDisabled = true
+		execution.OriginDecisionRequired = true
+	}
 	execution.Public = public
 	execution.Origin = origin
 	// A new conversation has no legacy origin to recover. A resumed one gets here only with the manager's explicit
@@ -1399,8 +1407,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// assistant.background_supervisor_keeps_context is on, any message of a manager that asks for no round, and a round
 	// that goes in as before. A process a round started has fewer tools and is never idle-compacted, so once it settled
 	// it is replaced by a plain --resume with every tool, compacted when idle as any other process (assistant_round.go).
-	otherTools := p != nil && p.toolSet != round.toolSet
-	if otherTools && p.round && superviseRoundFrom(ctx) == nil && recovery == nil {
+	resumeToolsDisabled := turnResumeFrom(ctx) != nil
+	otherTools := p != nil && (p.toolSet != round.toolSet || p.model.TurnResumeToolsDisabled != resumeToolsDisabled)
+	if otherTools && p.round && superviseRoundFrom(ctx) == nil && recovery == nil && !resumeToolsDisabled {
 		// A message that needs every tool, for a round's process at work: it waits for the turn to end (bounded), so it
 		// goes into a plain resume with every tool below rather than into the round's process (assistant_round.go).
 		n.awaitRoundTurn(ctx, p)
@@ -1810,6 +1819,32 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true}
+	if resume := turnResumeFrom(ctx); resume != nil {
+		var writeAttempted atomic.Bool
+		in.beforeWrite = func() error {
+			if !writeAttempted.CompareAndSwap(false, true) {
+				return refusal(assistantwire.CodeAnswerAgainChanged, "this continuation was already attempted", nil)
+			}
+			if cause := n.stopCause(id); cause == proto.StopUser || cause == proto.StopExit {
+				return refusal(assistantwire.CodeAnswerAgainChanged, "the owner stopped the turn", nil)
+			}
+			if n.peer == nil {
+				return refusal(assistantwire.CodeAnswerAgainChanged, "the manager fence is unavailable", nil)
+			}
+			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			var out struct {
+				Allowed bool `json:"allowed"`
+			}
+			err := n.peer.Call(checkCtx, assistantwire.DeviceAssistantResumeCheck, map[string]any{
+				"session_id": id, "owner_client_msg_id": resume.OwnerID, "claim_token": resume.ClaimToken,
+			}, &out)
+			if err != nil || !out.Allowed {
+				return refusal(assistantwire.CodeAnswerAgainChanged, "the turn was superseded or its manager is unavailable", nil)
+			}
+			return nil
+		}
+	}
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
 		startAttemptsAt = p.born

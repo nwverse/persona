@@ -1698,6 +1698,18 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if err == nil && said {
 		if owner && (p.Human || p.ReplyInput) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
+			if ledger := s.turnLedger(); ledger != nil {
+				if logicalStore, ok := s.store().(logicalConversationStore); ok {
+					if logical, lerr := s.physicalLogicalConversation(ctx, logicalStore, p.MachineID, p.SessionID); lerr == nil && logical != nil && !logical.Deleted {
+						finalText, _ := params["text"].(string)
+						digest := sha256.Sum256([]byte(finalText))
+						if rerr := ledger.RecordOwnerTurnInput(ctx, logical.MachineID, logical.SessionID, id, logical.Epoch, digest[:], turnConfigFingerprint(logical)); rerr != nil {
+							// The ledger is recovery evidence, not permission to block the owner's message.
+							s.logf("assistant %s: could not record turn recovery input: %v", short(p.SessionID), rerr)
+						}
+					}
+				}
+			}
 		}
 		s.clearDeliveryFollowupTurn(p.SessionID)
 		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
