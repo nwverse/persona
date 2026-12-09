@@ -148,12 +148,22 @@ func request[T any](t *testing.T, s *assistant.Service, method, path, body, role
 	return out
 }
 
-// This decodes the original iPhone object-only shape, then sends the original undo envelope back verbatim.
+// This decodes the original iPhone object-only shape, then sends the original undo envelope back verbatim. The filed
+// to-do is linked where the owner can open it (#26905): a linked personal to-do with the Personal To-dos module loaded,
+// a linked task without it.
 func TestInboxPersonalTodoAndUndo(t *testing.T) {
+	t.Run("checklist off", func(t *testing.T) { personalTodoAndUndo(t, false) })
+	t.Run("checklist on", func(t *testing.T) { personalTodoAndUndo(t, true) })
+}
+
+func personalTodoAndUndo(t *testing.T, checklist bool) {
 	st := openStore(t)
 	now := time.Now().UTC()
 	seedItems(t, st, newItem("manual", now), newItem("stale", now), newItem("legacy", now))
 	s := newService(st)
+	if checklist {
+		s = assistant.New(assistant.Options{Hub: testHub{}, Store: func() assistant.Store { return st }, Modules: []modapi.Module{checklistModule{}}})
+	}
 	const path = "/api/v1/inbox/todo"
 	request[json.RawMessage](t, s, "POST", path, `{"items":[{"id":"manual"}],"section":"bad\u0000section"}`, "", 400)
 	type ref struct {
@@ -179,8 +189,22 @@ func TestInboxPersonalTodoAndUndo(t *testing.T) {
 	checkPersonal(t, st, todoID, "manual", "Home")
 	checkPersonal(t, st, legacy.Todos[0].Todo.ID, "legacy", "")
 	item := request[assistant.InboxItem](t, s, "GET", "/api/v1/inbox/manual", "", "", 200)
-	if len(item.LinkedPersonalTodos) != 1 || string(item.LinkedPersonalTodos[0].ID) != todoID || item.DoneBy != "todo" {
-		t.Fatalf("filed Inbox item: %+v", item)
+	linked := func(item assistant.InboxItem) []string {
+		var ids []string
+		for _, task := range item.LinkedTasks {
+			ids = append(ids, "task:"+string(task.ID))
+		}
+		for _, todo := range item.LinkedPersonalTodos {
+			ids = append(ids, "personal:"+string(todo.ID))
+		}
+		return ids
+	}
+	want := []string{"task:" + todoID}
+	if checklist {
+		want = []string{"personal:" + todoID}
+	}
+	if got := linked(item); !reflect.DeepEqual(got, want) || item.DoneBy != "todo" {
+		t.Fatalf("filed Inbox item links %v, want %v: %+v", got, want, item)
 	}
 	result := request[struct {
 		Changed []assistant.InboxItem `json:"changed"`
@@ -195,8 +219,8 @@ func TestInboxPersonalTodoAndUndo(t *testing.T) {
 		t.Fatalf("extension row after undo: %+v, %v", details, err)
 	}
 	item = request[assistant.InboxItem](t, s, "GET", "/api/v1/inbox/manual", "", "", 200)
-	if len(item.LinkedPersonalTodos) != 0 {
-		t.Fatalf("undo left a projected link: %+v", item.LinkedPersonalTodos)
+	if got := linked(item); len(got) != 0 {
+		t.Fatalf("undo left a projected link: %v", got)
 	}
 }
 
