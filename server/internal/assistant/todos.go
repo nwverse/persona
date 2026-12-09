@@ -1234,6 +1234,7 @@ func (s *Service) todoRoutes() {
 	s.workspaceNamingRoutes()
 	s.taskWorkspaceRoutes()
 	s.taskReviewDismissalRoutes()
+	s.taskDecisionLaterRoutes()
 	s.todoDecisionRoutes()
 	s.outsideDecisionRoutes()
 	s.todoThreadRoutes()
