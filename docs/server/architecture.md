@@ -1492,6 +1492,15 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
   while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
   code (the availability and the supervision read over a window of work events) are the component's own.
+- **The outbound text checks** are the library `assistant/outboundtext`: the @mention parsing and validation of a
+  `message_send` (the wire text, the owner's editable text and the bindings between them), the sanitizing of remote
+  metadata and owner notes before a card shows them, and the message size limits, moved with the same codemod
+  (`server/scripts/assistant_extract/outboundtext.map` has the replay command). It uses no `Service` member, so it is a
+  library: no `Host`, no wire file, no `Service` field. The root keeps `outbound_privacy.go` but for its text rule
+  (`outboundtext.PrivacySignal`), because the privacy screen's setting and its model check read the store, the models
+  and the log. Two one-line forwarders there, `parsedOutboundMessage` and `isUnsafeOutboundBidiRune`, let
+  `self_check.go` and `supervise_drift.go`, which #19908's lane owns, compile unchanged; they go once those files can
+  name the package. The `message_send` tests' cases that need no `Service` are the package's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
@@ -1500,13 +1509,24 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
   state structs it holds (the books) are not counted, and the line counts hold those. When a line count turned hard,
   its baseline took the merge base's count, no more. `Service` methods are printed only, and turn hard when the
-  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` runs it on the merge result
-  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. With `CI_BASE_SHA`, which
-  check-fast's diff mode sets, the counts are held to the
-  merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
-  landed (a fold). A line count has no allowance rows. A
+  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` counts the merge result
+  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. The base's copy of the ratchet
+  counts it, never the PR's own: the root package's files and the lists, at the base and as the merge leaves them, are
+  read from Git into a temporary directory that the base's `TestAssistantRootMerge` reads, in a worktree that holds
+  the base's files and nothing else. No git hook runs there (with `core.hooksPath` set to `scripts/hooks`, the merge's
+  hooks would be the PR's), and a root `.go` file or a list that is a symbolic link is refused (Go compiles what it
+  points to; Git holds only its name). So a PR that edits the ratchet, adds an archguard `TestMain` that exits 0 or
+  brings a hook does not judge its own merge; a PR that changes archguard's code is told that the base's code counted
+  it. The base's code judges, so a change it cannot read waits for code that can: a key the base's copy does not know
+  is skipped with a notice, but a renamed key or moved lists are refused until code that reads both has landed,
+  retiring the ratchet (its test and lists gone) is refused, and a fix to an archguard that does not build at the base
+  lands before a change to the root package, not with it. With `CI_BASE_SHA`, which check-fast's diff mode sets, the
+  counts are held to the merge base's too, the message names the new files or fields, or says how many lines a line
+  count gained over the merge base's count (whatever room its baseline had left: "above its limit" only when the count
+  is), and the baseline may rise only by the allowances that landed (a fold). A line count has no allowance rows. A
   count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
-  baseline ("Count ratchets" in `docs/operations/testing.md`).
+  baseline ("Count ratchets" in `docs/operations/testing.md`); while a count is above its line it still lowers the
+  others, and fails.
 - **A component's `Host` only narrows**: `TestAssistantHostWidthOnlyShrinks`
   (`server/internal/archguard/assistant_host_width_test.go`, #24451) counts every `type Host interface` under
   `server/internal/assistant` with `go/parser`, every file whatever its build constraints, against
