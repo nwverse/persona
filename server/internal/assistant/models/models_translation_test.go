@@ -3,10 +3,10 @@ package models
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"net/http"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )

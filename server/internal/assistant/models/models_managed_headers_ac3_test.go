@@ -2,13 +2,13 @@ package models
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
