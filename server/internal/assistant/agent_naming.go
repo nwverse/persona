@@ -157,15 +157,13 @@ func badAgentName(title, cwd string) bool {
 }
 
 func ValidAgentName(title string) bool {
-	if title == "" || utf8.RuneCountInString(title) > agentNamingTitleRunes || badAgentName(title, "") {
+	// G16: kebab/snake slugs are identifiers, not readable localized titles (titlelang.IsSlugTitle).
+	if title == "" || utf8.RuneCountInString(title) > agentNamingTitleRunes || badAgentName(title, "") || titlelang.IsSlugTitle(title) {
 		return false
 	}
 	if strings.ContainsAny(title, "\r\n<>`#") {
 		return false
 	}
-	if titlelang.IsSlugTitle(title) {
-		return false
-	} // G16: reject kebab/snake slugs
 	hasWords := false
 	for _, r := range title {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
