@@ -305,7 +305,7 @@ func relayQuery(raw string) string {
 	kept := parts[:0]
 	for _, part := range parts {
 		key, _, _ := strings.Cut(part, "=")
-		if decoded, err := url.QueryUnescape(key); err == nil && decoded == "token" {
+		if decoded, err := url.QueryUnescape(key); err == nil && (decoded == "token" || decoded == urlSignParam) {
 			continue
 		}
 		kept = append(kept, part)
