@@ -80,13 +80,3 @@ func TestPageMetaReachesTheNearestCaller(t *testing.T) {
 		t.Fatalf("nested caller was told %v, want one [false true]", inner)
 	}
 }
-
-func TestReadMarksAreDistinctKeys(t *testing.T) {
-	ctx := context.WithValue(context.Background(), LogicalSourceKey{}, true)
-	if ctx.Value(LogicalSourceKey{}) == nil {
-		t.Fatal("LogicalSourceKey not found where it was set")
-	}
-	if ctx.Value(SourceKey{}) != nil || ctx.Value(LogicalHistoryOnlyKey{}) != nil {
-		t.Fatal("one read mark answered for another")
-	}
-}

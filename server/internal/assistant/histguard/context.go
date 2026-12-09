@@ -68,6 +68,13 @@ type LogicalSourceKey struct{}
 // is true.
 type LogicalHistoryOnlyKey struct{}
 
+// InlineViewSourceKey in a context marks a read the views component makes of an Antigravity conversation for its
+// inline cards: Antigravity can show a completed reply under a provisional ID until its native export catches up, and
+// the interim and exported session rows can have the same revision and preview, so durable history does not answer
+// the read from the database. The value is true; the logical layer sets it to nil for a retired frozen segment, which
+// durable history answers.
+type InlineViewSourceKey struct{}
+
 type pageMetaKey struct{}
 
 // WithPageMeta asks the durable history read below ctx to tell record what it found of the page it answers:

@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -171,8 +170,6 @@ func withHistoryPageMeta(ctx context.Context, meta *historyPageMeta) context.Con
 	})
 }
 
-var recordHistoryPageMeta = histguard.RecordPageMeta
-
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 	st := s.store()
 	if st == nil {
@@ -320,7 +317,7 @@ func (p historyPage) endSeq() int {
 // leaves live execution and strict source exports on the runtime, and serves
 // user-input indexes from durable history only when coverage is complete and fresh.
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (result json.RawMessage, handled bool, err error) {
-	if ctx.Value(historySourceKey{}) != nil || liveHistoryRead(ctx) || ctx.Value(views.InlineViewSourceKey{}) != nil {
+	if ctx.Value(historySourceKey{}) != nil || liveHistoryRead(ctx) || ctx.Value(histguard.InlineViewSourceKey{}) != nil {
 		return nil, false, nil
 	}
 	if method != DeviceSessionItems && method != DeviceAssistantHandoff && method != "session.item" && method != "session.image" {
@@ -452,7 +449,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 					out = partialHistoryPage(out)
 					coveragePartial = true
 				}
-				recordHistoryPageMeta(ctx, coveragePartial, payloadIncomplete)
+				histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
 				return out, true, nil
 			}
 		}
@@ -472,7 +469,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		if h != nil && (fresh || offline) {
 			if out, _, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, true); ok {
 				out = partialHistoryPage(out)
-				recordHistoryPageMeta(ctx, true, payloadIncomplete)
+				histguard.RecordPageMeta(ctx, true, payloadIncomplete)
 				return out, true, nil
 			}
 		}
