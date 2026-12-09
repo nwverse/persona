@@ -1,0 +1,49 @@
+package assistantwire
+
+import "time"
+
+// LarkxDMRequestID is the source message id of one private-DM trigger.
+type LarkxDMRequestID string
+
+// LarkxDMChatID is the source one-to-one chat id.
+type LarkxDMRequestChatID string
+
+// LarkxDMSenderID is the source visitor's stable account id.
+type LarkxDMSenderID string
+
+// MethodLarkxDMGuest is larkx.guest: an allowlisted visitor's private-DM request, admitted by the extension manager.
+// The assistant keeps this path separate from channels.receive, whose messages act for the owner.
+const MethodLarkxDMGuest = "larkx.guest"
+
+// LarkxDMGuestTurn is one admitted visitor request. Policy and selected context settings come from the manager's
+// saved larkx configuration; none of these fields is accepted from an arbitrary extension token.
+type LarkxDMGuestTurn struct {
+	RequestID LarkxDMRequestID     `json:"request_id"`
+	MessageID LarkxDMRequestID     `json:"message_id"`
+	ChatID    LarkxDMRequestChatID `json:"chat_id"`
+	SenderID  LarkxDMSenderID      `json:"sender_id"`
+	Question  string               `json:"question"`
+
+	Mode          string   `json:"mode"`
+	ProjectSlugs  []string `json:"project_slugs,omitempty"`
+	TopicSlugs    []string `json:"topic_slugs,omitempty"`
+	MemoryFiles   []string `json:"memory_files,omitempty"`
+	MainSummaries []string `json:"main_summaries,omitempty"`
+	OwnerNote     string   `json:"owner_note,omitempty"`
+	Review        string   `json:"review,omitempty"`
+	OnReviewError string   `json:"on_review_error,omitempty"`
+	MaxAnswer     int      `json:"max_answer,omitempty"`
+	IdleHours     int      `json:"idle_hours,omitempty"`
+
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// LarkxDMGuestAudit is channels.larkx_guest_audit: metadata only, never the question, draft or answer.
+type LarkxDMGuestAudit struct {
+	Action   string               `json:"action"`
+	Reason   string               `json:"reason,omitempty"`
+	ChatID   LarkxDMRequestChatID `json:"chat_id,omitempty"`
+	SenderID LarkxDMSenderID      `json:"sender_id,omitempty"`
+	Request  LarkxDMRequestID     `json:"request_id,omitempty"`
+	Session  string               `json:"session_id,omitempty"`
+}

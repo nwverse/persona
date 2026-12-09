@@ -130,6 +130,18 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 	}
 	switch method {
 	case channel.MReceive:
+		if id == larkxDMChannel && larkxDMHasGuestMarker(params) {
+			var envelope struct {
+				Message json.RawMessage `json:"message"`
+			}
+			if err := json.Unmarshal(params, &envelope); err != nil {
+				return nil, err
+			}
+			handled, err := h.receiveLarkxDM(context.Background(), envelope.Message)
+			if handled {
+				return struct{}{}, err
+			}
+		}
 		var in channel.ReceiveParams
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, err

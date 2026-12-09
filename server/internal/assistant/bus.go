@@ -901,6 +901,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.larkModule().Handoff(ctx, p)
+	case assistantwire.MethodLarkxDMGuest:
+		var p assistantwire.LarkxDMGuestTurn
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		return map[string]any{}, s.StartLarkxDMGuest(ctx, p)
 	case assistantwire.MethodFeishuGuest:
 		var p assistantwire.FeishuGuestTurn
 		if err := decode(&p); err != nil {

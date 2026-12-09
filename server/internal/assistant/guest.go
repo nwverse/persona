@@ -55,6 +55,8 @@ type guestConv struct {
 	Handoff string `json:"handoff,omitempty"`
 	// Group is the chat and thread this guest answers (guestKindBotGroup), the key the module keeps.
 	Group string `json:"group,omitempty"`
+	// LarkxDM is the sender/chat key of a private-DM visitor (larkx_dm_guest.go).
+	LarkxDM string `json:"larkx_dm,omitempty"`
 	// RuntimeSession is the live runtime-prefixed session ID adopted when a guest-isolated runtime starts under
 	// its own ID instead of the pre-registered placeholder ID. Stored on the placeholder record so MCP calls
 	// carrying the placeholder ID resolve to the live runtime session ID.
@@ -70,6 +72,9 @@ const guestKindBotHandoff = "bot_handoff"
 // guestKindBotGroup is a non-owner's @bot the group access policy let through (bot_guest.go): the reply tool plus the
 // read-only connector tools the owner listed, kept for guestKeep like any guest.
 const guestKindBotGroup = "bot_group"
+
+// guestKindLarkxDM is an allowlisted visitor in a one-to-one larkx chat. Its only tool is larkx_guest_reply.
+const guestKindLarkxDM = "larkx_dm"
 
 type guestBook struct {
 	mu     sync.Mutex
@@ -125,6 +130,11 @@ func (s *Service) guestSetHandoff(ctx context.Context, machine, id, handoff stri
 // guestSetGroup notes that conversation id on machine answers group, the module's chat and thread key.
 func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, tools []string) error {
 	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: slices.Clone(tools), Kind: guestKindBotGroup, Group: group})
+}
+
+// guestSetLarkxDM registers a private-DM visitor before the node discovers its single reply tool.
+func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string) error {
+	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: []string{larkxDMReplyTool}, Kind: guestKindLarkxDM, LarkxDM: key})
 }
 
 // guestAdoptRuntime mirrors the pre-registered placeholder guest record onto the live runtime session ID
@@ -199,6 +209,7 @@ func (s *Service) sameGuestMirror(orig, existing *guestConv) bool {
 		orig.Recording == existing.Recording &&
 		orig.Handoff == existing.Handoff &&
 		orig.Group == existing.Group &&
+		orig.LarkxDM == existing.LarkxDM &&
 		existing.RuntimeSession == "" &&
 		slices.Equal(orig.Tools, existing.Tools)
 }
@@ -452,6 +463,24 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 		return "", false, nil
 	}
 	return g.Handoff, true, nil
+}
+
+// larkxDMGuestOf returns the visitor key for this session.
+func (s *Service) larkxDMGuestOf(ctx context.Context, machine, session string) (string, bool, error) {
+	if session == "" {
+		return "", false, nil
+	}
+	b := &s.guests
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := s.guestsLocked(ctx); err != nil {
+		return "", false, err
+	}
+	g := b.m[session]
+	if g == nil || g.Kind != guestKindLarkxDM || !s.sameMachine(g.MachineID, machine) {
+		return "", false, nil
+	}
+	return g.LarkxDM, true, nil
 }
 
 // groupGuestOf is the chat and thread machine's conversation session answers; false when it is none; an error when

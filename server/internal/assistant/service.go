@@ -366,22 +366,24 @@ type Service struct {
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
 
-	titles           titleBook              // titles.go
-	extEvents        extEventBook           // extension_event.go
-	phoneKept        keptPhoneTools         // fleet_tools.go: the phone's tools as the hub last listed them
-	agentNames       agentNamingBook        // agent_naming.go
-	taskActivity     taskActivityBook       // task_close_activity.go: owner input/view activity, not read receipts
-	taskCloseStops   taskCloseStopBook      // tasks_close_stops.go: stopped Agents of completed tasks
-	spawnedDone      spawnedDoneBook        // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
-	prefs            settingsBook           // profile.go
-	guard            dispatchGuardBook      // dispatch_guard.go
-	main             mainBook               // start.go
-	mainAutoCompact  maincompact.Book       // main_auto_compact.go
-	archived         archiveBook            // conversations.go
-	tags             conversationTagsBook   // conversation_tags.go
-	directionFilings directionSessionsBook  // direction_sessions.go
-	origins          originBook             // origins.go
-	guests           guestBook              // guest.go
+	titles           titleBook             // titles.go
+	extEvents        extEventBook          // extension_event.go
+	phoneKept        keptPhoneTools        // fleet_tools.go: the phone's tools as the hub last listed them
+	agentNames       agentNamingBook       // agent_naming.go
+	taskActivity     taskActivityBook      // task_close_activity.go: owner input/view activity, not read receipts
+	taskCloseStops   taskCloseStopBook     // tasks_close_stops.go: stopped Agents of completed tasks
+	spawnedDone      spawnedDoneBook       // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
+	prefs            settingsBook          // profile.go
+	guard            dispatchGuardBook     // dispatch_guard.go
+	main             mainBook              // start.go
+	mainAutoCompact  maincompact.Book      // main_auto_compact.go
+	archived         archiveBook           // conversations.go
+	tags             conversationTagsBook  // conversation_tags.go
+	directionFilings directionSessionsBook // direction_sessions.go
+	origins          originBook            // origins.go
+	guests           guestBook             // guest.go
+	larkxDM          larkxDMBook           // larkx_dm_guest.go
+	larkxDMReview    func(context.Context, string, string) (larkxDMReview, error)
 	relays           relayBook              // conversations.go
 	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
 	eventLaunches    sync.Map               // event ID to systemEventLaunchWait

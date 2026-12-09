@@ -793,6 +793,8 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 			err = s.guestSetHandoff(ctx, machine, guestID, p.GuestHandoff, p.GuestTools)
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
+		} else if p.GuestLarkxDM != "" {
+			err = s.guestSetLarkxDM(ctx, machine, guestID, p.GuestLarkxDM)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}

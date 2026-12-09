@@ -189,6 +189,10 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		_ = id
 		return guestTools(s.larkModule().HandoffTools(), allowed), nil
 	}
+	// A private-DM visitor has exactly one hub-owned reply tool.
+	if _, dm, err := s.larkxDMGuestOf(ctx, machine, session); guest && err == nil && dm {
+		return guestTools(s.larkxDMReplyTools(), allowed), nil
+	}
 	// A group guest lists the reply tool and the owner-listed connector tools (bot_guest.go).
 	if key, group, err := s.groupGuestOf(ctx, machine, session); guest && err == nil && group {
 		_ = key
