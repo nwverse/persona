@@ -729,8 +729,8 @@ func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 }
 
-// patchPlanTask edits one task of a started plan. The plan edit lock keeps sibling edits intact and sends changes
-// to the apps in write order. The broadcast is one-way, and change must not call the hub or a node.
+// patchPlanTask edits one task of a started plan; an edit that changes nothing is neither written nor broadcast.
+// The edit lock keeps siblings intact and broadcasts (one-way) in write order; change must not call the hub or a node.
 func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, change func(*PlanTask)) error {
 	s.tasks.planEdits.acquire(planID)
 	defer s.tasks.planEdits.release(planID)
