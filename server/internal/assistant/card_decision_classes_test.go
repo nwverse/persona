@@ -174,7 +174,7 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 		{"assistant.delivery_gate", "live", cardSettingsDirection, cardCatDirection},
 		{"assistant.notes", "Prefer concise answers.", cardSettingsOwnerKnows, cardCatOwnerKnows},
 		{"assistant.outbound_identity", "user", cardSettingsOutward, cardCatOutward},
-		{"assistant.machine_fallback_minutes", 30, cardSettingsMoney, cardCatMoney},
+		{"assistant.meeting_transcription_default", "hub", cardSettingsMoney, cardCatMoney},
 		{"assistant.recording_audio_days", 7, cardSettingsIrreversible, cardCatIrreversible},
 	}
 
@@ -808,7 +808,7 @@ func TestUnparsedAndNonSupervisableScreenCardsClassifyInPerson(t *testing.T) {
 //  2. Ordinary permissions, local file edits, and Skill loads stay untagged and route to supervisors.
 //  3. Spoofed DecisionClass/OutwardWrite from untrusted nodes/Codex cannot bypass supervisor routing.
 func TestNodeAndCodexPermissionDecisionClassAndAntiSpoofing(t *testing.T) {
-	t.Run("permissionDecisionClass_matrix", func(t *testing.T) {
+	t.Run("permissionClass_matrix", func(t *testing.T) {
 		cases := []struct {
 			name string
 			ix   proto.Interaction
@@ -871,8 +871,8 @@ func TestNodeAndCodexPermissionDecisionClassAndAntiSpoofing(t *testing.T) {
 			},
 		}
 		for _, tc := range cases {
-			if got := permissionDecisionClass(tc.ix); got != tc.want {
-				t.Errorf("%s: permissionDecisionClass = %q, want %q", tc.name, got, tc.want)
+			if got := permissionClass(tc.ix); got != tc.want {
+				t.Errorf("%s: permissionClass = %q, want %q", tc.name, got, tc.want)
 			}
 		}
 	})
