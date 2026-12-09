@@ -199,6 +199,7 @@ Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android r
 | `ChatBox` | user `#E3EDFD`/`#1C2F47`, persona `#F0F0F3`/`#2A2A2E` | `apple/Shared/Design/ChatLayoutTokens.swift:18-23` |
 | `UsageColor` | input, output, cache write, cache read; color-blind checked; same on web. `projectOther` (web `--project-other`), By project's non-development projects (#16530, development takes the accent); a By project chart's other columns at `Theme.Heat.unpicked` (55%) | `apple/Shared/Design/UsageColor.swift:8-19`, `web/src/styles.css` |
 | `Syntax` | eight colors, each 4.5:1 on `codeBackground` | `apple/Shared/Design/Theme.swift:888` |
+| `Export` | iOS conversation image export card canvas/fill/border/shadow, irreversible solid & mosaic mask palettes, and diagonal tiled watermark ink (#26837) | `apple/Shared/Design/Theme.swift` (`Theme.Export`) |
 
 Android mirrors `Shell`, `ChatBox` and the roles hex for hex (`android/core/designsystem/src/main/kotlin/persona/core/designsystem/HomeTokens.kt`).
 
@@ -674,7 +675,16 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - User bubble: trailing, radius 20, padding 16 x 12, `ChatBox.user` fill in the unified layout, otherwise the theme's bubble gradient (`apple/Persona/DesignSystem/QuoteViews.swift:295-345`, `apple/Persona/Views/Chat/MessageViews.swift:151`).
 - Assistant text: unboxed in Agents chats; boxed in `ChatBox.persona` in Assistant chats. Streaming text re-parses only the tail.
 - Quotes sit above the words and jump to the original on tap.
-- A message's pictures (web `views/chat/PhotoGrid.tsx`, the owner 2026-12-02: thumbnails sized by their shape left rows of uneven heights, a hole under a short last row, and 25 pictures 1,248 px tall): one block on the user's side above the bubble that is always a rectangle. One picture keeps its shape, between 1:2 and 2:1, in a 240 px box (a 200 px square while its shape is unknown, as with `<attached_images>` paths); two side by side (130 px), three in a row, four 2 × 2, five to nine in rows of three (104 px) with the fuller rows first and every row as wide as the block (5 = 3 + 2); past nine, the ninth is dimmed under "+N" and opens the viewer there. 3 px seams, 3 px inner corners, the outer corners `--radius-card`; the block narrows with its column and keeps its shape, so it is at most 318 px tall. iOS draws the same block with the same numbers (`apple/Persona/Views/Chat/MessagePictures.swift`, #23286): the pictures from the transcript (`SentPhotos`), the paths a message carries (`AttachedImages`) and the ones on a message being sent, no wider than a bubble can be (the bubble's 48 pt gutter on its left), the tiles' thumbnails decoded large enough to fill them; Android still draws a row.
+- A message's pictures (web `views/chat/PhotoGrid.tsx`): one rectangular block on the user's side above the bubble.
+  A single picture's box is at most 320 px wide and 240 px tall, with a ratio between 1:2 and 3:1 and a 200 px square
+  while the ratio is unknown. An attached photo reads its shape from the image, requests a 512 px thumbnail and fits
+  fully within the box (#26930). Two pictures sit side by side (130 px), three in a row, four 2 × 2, and five to nine in
+  rows of three (104 px), with the fuller rows first and every row as wide as the block (5 = 3 + 2). Past nine, the
+  ninth is dimmed under "+N" and opens the viewer there. Seams and inner corners are 3 px, with `--radius-card` for
+  the outer corners. The block narrows with its column and stays at most 318 px tall. iOS uses the same multi-photo
+  layout (`apple/Persona/Views/Chat/MessagePictures.swift`, #23286) for transcript photos (`SentPhotos`), paths a message
+  carries (`AttachedImages`), and photos being sent. Its block stays within the bubble's 48 pt leading gutter, with
+  thumbnails decoded large enough to fill the tiles. Android still draws a row.
 - Web inline references (#15410) help people reading their own messages in Assistant and Agents. A picked reference
   keeps its composer label and 14 px semantic icon in the prose. The label uses accent ink strengthened for the
   bubble's fill, with a subtle tint on hover or while open. Each reference is a focusable button that announces
@@ -2321,6 +2331,9 @@ Drawn as Telegram draws them (#2984), with one look on iPhone / iPad, the web an
 
 The iOS in-place selection view (`LiftSelection.swift`) draws the quote card under the selection highlight. A code block's title bar is not drawn there yet.
 
+On the web, inline code inside a link sits on the tone's `--hover` fill and switches to `--hover-2` on pointer hover or
+keyboard focus (#26930). The capsule uses the same neutral code ink in each accent and content theme.
+
 ### 3.12 Chat edges under floating chrome
 
 Where a conversation scrolls under the chrome that floats over it, the content fades out under a fog; no line ever cuts a message, and the chrome's controls float over the fog (#2909, #3696). iPhone and iPad; the frozen Mac keeps its edges. The Sidebar layout's column keeps its list's edges the same way (#18438).
@@ -3534,6 +3547,17 @@ latest progress and elapsed time. Agents that need a reply are visible while fol
 through the existing drill-down. Task instructions and personal notes use the shared full-text disclosure after four
 lines and expand on focus for editing. The Progress canvas starts folded when it has only routine activity. The brief
 and criteria follow the instructions. Both layouts read and write the same to-do.
+
+### Web To-dos and Tasks progress and Later
+
+For people following delegated work, the detail shows the recent progress entries and folds older entries under
+**Show more**. The section takes no space when the task has no entries. The chat's **All tasks** uses the To-dos list,
+scoped to that conversation, and the main chat opens the full list. The list header retains its Needs you shortcut.
+
+**Later** puts the current request aside for two hours. Use the shared toast with an eight-second Undo action and a
+quiet line in the detail with the local return time and **Show now**. The labels distinguish a timed owner action,
+a task waiting on someone or something else, and a quiet task with no recent progress. The Web draws the same store
+receipt in To-dos and Tasks, with English, Simplified Chinese and Japanese copy.
 
 ### Smart Categories on Web To-dos
 
@@ -5228,7 +5252,8 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   sections, then the AI note (`sparkles` in `--ai`, `text-label` `--ink-3`). Key points and Decisions are not shown again.
 - **Action items** use labelled checkboxes and the existing `Button` on both minutes layouts. Before **Add all to
   to-dos**, uncheck any suggestions to leave out. An action already added shows **Added**. The meeting's hand-off
-  dialog uses `SearchField` above its Agent rows to filter by title, computer or workspace.
+  dialog uses `SearchField` above its Agent rows to filter by every word typed in what each row shows (title, computer,
+  workspace), as the to-do's Hand to Agent does; never a folder the row doesn't show (#26991).
 - **Groups.** A titled group is a `section` labelled by its h4 (`text-label` semibold `--ink-2`, a dot in its tint),
   its topics h5. The single untitled group has no heading: a plain grid, each topic an h4. Each topic is an `article`
   labelled by its title.

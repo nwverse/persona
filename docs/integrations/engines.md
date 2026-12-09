@@ -209,6 +209,13 @@ companion titles it: the companion's title, else agy's own (its `cache/conversat
 message typed into it (#13639). agy sets no terminal title, so until one of these is known the row has the shell's title
 or herdr's tab name. Until an ID is known the pane remains accessible through the terminal and can still receive prompts.
 
+An error that ends an agy turn at once, such as a quota the model service refuses (`⚠ Individual quota reached …`,
+`⚠ Third-party quota reached …`), is shown only on agy's screen and in its CLI log: the export skips that step index
+(#26936). So when a pane's turn ends with its input still the transcript's last step, the node reads the pane's screen
+once for that input. A `⚠` row directly above `Error ID: <this conversation>-<step index>`, the index after the input's,
+becomes an error step at that index: the history shows `API Error: …` there and the row carries the turn error (a quota
+reads as a usage limit). Any other screen leaves the turn as it was (`no_output`). The node keeps these errors in memory.
+
 Persona's own Antigravity hooks (#13729) work the way Moshi's do, so agy under herdr-core, Orca or Tern, or under herdr
 without its integration, is readable too. The node adds a group `persona` to agy's global hooks file (`hooks.json` in the
 agy config directory next to the data directory, `~/.gemini/config` by default; `ANTIGRAVITY_CLI_CONFIG_DIR` moves both)
@@ -665,8 +672,12 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   waiting session of the bridge's own (`t3code-new-<uuid>`, idle and empty, in the project that holds the directory;
   `node/t3codebridge_waiting.go`). Its first message is the `t3 thread start`, and the thread goes on under the waiting
   session's id, so the page that opened it, the messages after it and the list keep one session. A message sent while the
-  first one is starting the thread waits for it, then goes to that thread. Closing a waiting session forgets it. The link
-  lives in the bridge's memory: after the node or the bridge restarts, the thread is listed under its own `t3code-<thread id>`.
+  first one is starting the thread waits for it, then goes to that thread. Closing a waiting session forgets it. Once the thread
+  has started, the link is kept in `t3code-waiting.json` beside the runtime socket, so after the node or the bridge restarts
+  the thread goes on under the waiting session's id, and what points at that id (a task's linked agent, an open page) still
+  finds it. The file forgets a thread T3 Code no longer lists; the bridge lists only the 300 newest threads, and a thread
+  past them keeps its waiting session until it is listed again. A waiting session whose first message has not been sent
+  is kept only in memory and is gone after a restart.
 - **Pictures**: `t3 thread send` and `t3 thread start` take text only, so a message with pictures goes through T3 Code's MCP tools for
   outside clients (`node/t3codebridge_pictures.go`): each picture is announced with `t3_attachment_prepare_upload`, its bytes are POSTed to
   the upload address on the server's own origin, and `t3_thread_send_attachments` sends the message with them to its thread, or
@@ -704,10 +715,14 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
 - **Interrupting and closing**: Stop is `t3_thread_interrupt`, which the bridge's session's ceiling allows only for threads at approval-required; a
   thread above it is stopped with a full-access session signed in for that stop (`Persona stop <id>`) and revoked after it, as an answer
   is (above); measured on T3 Code 0.1.11, the bridge's own session is refused there (`runtime_mode_escalation_denied`). A stop whose
-  sign-in fails is refused with a line saying to stop the thread in T3 Code. Closing archives the thread.
+  sign-in fails is refused with a line saying to stop the thread in T3 Code. Closing archives the thread (`t3_thread_organize`), which
+  the same ceiling holds to threads at approval-required: a thread above it, every thread Persona starts in T3 Code's default full
+  access among them, is archived with a full-access session signed in for that close (`Persona close <id>`) and revoked after it, and
+  a close whose sign-in fails is refused with a line saying to archive the thread in T3 Code. Before, the bridge's own session was
+  refused there and the close failed.
 - **Tokens**: every token stays on this computer, in the node's memory: the bridge's own session, issued with the t3 command line and
   revoked when the bridge stops (the engine is switched away from T3 Code, the node stops), and each full-access session, signed in on
-  the loopback origin for one message with pictures, start, answer, stop, steer, rename or title request and revoked right after it, found by its name in
+  the loopback origin for one message with pictures, start, answer, stop, steer, rename, title or close request and revoked right after it, found by its name in
   `t3 auth session list`. None is written to disk or sent to the hub. A full-access session a node that died left behind is listed in
   T3 Code's Settings › Sharing & access under its name.
 - **Not supported**: answering approvals (T3 Code's MCP tools cannot; they show as Needs you and are answered in T3 Code), changing a

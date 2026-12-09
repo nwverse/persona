@@ -29,7 +29,8 @@ export interface CaptureSelectionOptions {
 
 const SINGLE_BLOCK_TAGS = new Set(["LI", "P", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "TD", "TH", "DT", "DD"]);
 const TEXT_BLOCK_TAGS = new Set(["LI", "P", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE", "TD", "TH", "DT", "DD"]);
-const NESTED_BLOCK_SELECTOR = "p, ul, ol, li, pre, blockquote, table, h1, h2, h3, h4, h5, h6, hr, [data-code-block], .md-table";
+const NESTED_BLOCK_SELECTOR = "p, ul, ol, li, pre, blockquote, table, h1, h2, h3, h4, h5, h6, hr, [data-code-block], [data-mermaid], .md-table";
+const ATOMIC_BLOCK_SELECTOR = "[data-mermaid], [data-code-block], .code-block, .md-table, table";
 const NON_CONTENT_SELECTOR = [
   "script",
   "style",
@@ -48,8 +49,12 @@ const NON_CONTENT_SELECTOR = [
   "[data-comment-marks]",
   "[data-code-copy]",
   "[data-code-wrap]",
+  "[data-code-share]",
   "[data-code-notice]",
   "[data-table-copy]",
+  "[data-table-share]",
+  "[data-mermaid-actions]",
+  "[data-mermaid-source-head]",
   "[data-quote-copy]",
   "[data-quote-fold]",
   "[data-html-card-actions]",
@@ -59,6 +64,36 @@ const NON_CONTENT_SELECTOR = [
 const ELLIPSIS_SKIP_TAGS = new Set(["PRE", "TABLE", "HR", "IMG", "SVG"]);
 const BLOCK_WRAP_TAGS = new Set(["OL", "UL", "LI", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE", "P", "H1", "H2", "H3", "H4", "H5", "H6"]);
 const UNSAFE_CSS_PATTERN = /url\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding/i;
+const UNSAFE_CSS_DIRECTIVES = /expression\s*\(|@import|behavior\s*:|-moz-binding/i;
+const CSS_URL_CALL = /url\s*\(([^)]*)\)/gi;
+// SVG/Mermaid styles may reference intra-document markers/gradients via url(#id) but never external/data/script URLs.
+const SAFE_LOCAL_FRAGMENT_URL = /^\s*(?:#[\w.:-]+|"#[\w.:-]+"|'#[\w.:-]+')\s*$/;
+
+function hasUnsafeSvgCss(raw: string): boolean {
+  if (UNSAFE_CSS_DIRECTIVES.test(raw)) return true;
+  CSS_URL_CALL.lastIndex = 0;
+  let closed = 0;
+  for (let m = CSS_URL_CALL.exec(raw); m; m = CSS_URL_CALL.exec(raw)) {
+    closed++;
+    if (!SAFE_LOCAL_FRAGMENT_URL.test(m[1] ?? "")) return true;
+  }
+  const opened = (raw.match(/url\s*\(/gi) ?? []).length;
+  return opened !== closed;
+}
+
+/** Returns the selected element when `range` wraps exactly one whole rich block (e.g. `range.selectNode(block)`). */
+function singleSelectedBlock(range: Range): Element | null {
+  if (
+    range.startContainer.nodeType !== Node.ELEMENT_NODE ||
+    range.startContainer !== range.endContainer ||
+    range.endOffset - range.startOffset !== 1
+  ) {
+    return null;
+  }
+  const node = range.startContainer.childNodes[range.startOffset];
+  if (!(node instanceof Element)) return null;
+  return node.matches(ATOMIC_BLOCK_SELECTOR) ? node : null;
+}
 
 function asElement(node: Node | null): Element | null {
   if (!node) return null;
@@ -414,6 +449,13 @@ function ancestorChain(node: Node, stop: Node | null): Element[] {
   return out;
 }
 
+function containsOnlyLists(el: Element): boolean {
+  return el.childElementCount > 0 && Array.from(el.childNodes).every((child) => {
+    if (child instanceof Element) return child.matches("ul, ol");
+    return child.nodeType !== Node.TEXT_NODE || !child.nodeValue?.trim();
+  });
+}
+
 /** Rebuild structural wrappers above `commonAncestorContainer` (e.g. <ol start>, <ul>, <table> + <thead>, .code-block, <blockquote>)
  *  and repair leading partial structures that `cloneContents()` clipped inside `commonAncestorContainer`. */
 function normalizeClonedStructure(
@@ -496,6 +538,7 @@ function normalizeClonedStructure(
   //    Range.cloneContents() never includes commonAncestorContainer itself.
   const outerChain = commonEl ? ancestorChain(commonEl, boundary) : [];
   let wrapped: Node = container;
+  let wrappedList = container.childElementCount === 1 && containsOnlyLists(container);
 
   const wrapContentsIn = (el: HTMLElement) => {
     if (wrapped === container) {
@@ -508,6 +551,8 @@ function normalizeClonedStructure(
 
   for (const anc of outerChain) {
     const tag = anc.tagName;
+    // Once a list encloses the entire selection, higher list ancestors would add empty items.
+    if (wrappedList && (tag === "LI" || tag === "OL" || tag === "UL")) continue;
     if (tag === "CODE" && anc.closest("pre")) {
       const code = doc.createElement("code");
       if (anc.className) code.className = anc.className;
@@ -519,8 +564,11 @@ function normalizeClonedStructure(
       const block = doc.createElement("div");
       block.className = "code-block";
       block.setAttribute("data-code-block", "");
-      const head = buildCleanCodeHead(anc, doc);
-      if (head) block.appendChild(head);
+      const hasCodeBar = wrapped instanceof Element && Boolean(wrapped.querySelector("[data-code-bar]"));
+      if (!hasCodeBar) {
+        const head = buildCleanCodeHead(anc, doc);
+        if (head) block.appendChild(head);
+      }
       wrapContentsIn(block);
     } else if (tag === "TBODY") {
       const tbody = doc.createElement("tbody");
@@ -545,15 +593,15 @@ function normalizeClonedStructure(
     } else if (tag === "LI") {
       const li = doc.createElement("li");
       wrapContentsIn(li);
-    } else if (tag === "OL") {
-      const ol = doc.createElement("ol");
-      const li = firstSelectedLiInOl(anc as HTMLOListElement, range);
-      const startIndex = li ? olStartIndexFor(anc as HTMLOListElement, li) : 1;
-      if (startIndex !== 1) ol.setAttribute("start", String(startIndex));
-      wrapContentsIn(ol);
-    } else if (tag === "UL") {
-      const ul = doc.createElement("ul");
-      wrapContentsIn(ul);
+    } else if (tag === "OL" || tag === "UL") {
+      const list = doc.createElement(tag.toLowerCase());
+      if (tag === "OL") {
+        const li = firstSelectedLiInOl(anc as HTMLOListElement, range);
+        const startIndex = li ? olStartIndexFor(anc as HTMLOListElement, li) : 1;
+        if (startIndex !== 1) list.setAttribute("start", String(startIndex));
+      }
+      wrapContentsIn(list);
+      wrappedList = true;
     } else if (tag === "BLOCKQUOTE") {
       const bq = doc.createElement("blockquote");
       wrapContentsIn(bq);
@@ -600,8 +648,9 @@ function isSafeUrl(raw: string): boolean {
 
 /** Filter inline style strings to safe presentation properties only (needed for KaTeX layout & table alignment). */
 function sanitizeStyle(raw: string, allowKatexOrSvg: boolean, allowTextAlign: boolean): string | null {
-  if (!raw.trim() || UNSAFE_CSS_PATTERN.test(raw)) return null;
-  if (allowKatexOrSvg) return raw;
+  if (!raw.trim()) return null;
+  if (allowKatexOrSvg) return hasUnsafeSvgCss(raw) ? null : raw;
+  if (UNSAFE_CSS_PATTERN.test(raw)) return null;
   if (allowTextAlign) {
     const match = /(?:^|;)\s*text-align\s*:\s*(left|right|center|justify)\b/i.exec(raw);
     return match ? `text-align: ${match[1].toLowerCase()}` : null;
@@ -611,8 +660,17 @@ function sanitizeStyle(raw: string, allowKatexOrSvg: boolean, allowTextAlign: bo
 
 /** Sanitize cloned DOM in place: remove non-content chrome, unwrap <mark>, strip unsafe attributes/URLs, prune empties. */
 function sanitizeTree(root: HTMLElement): void {
-  // 1. Remove interactive / unsafe / comment chrome nodes.
-  root.querySelectorAll(NON_CONTENT_SELECTOR).forEach((el) => el.remove());
+  // 1. Remove interactive / unsafe / comment chrome nodes, preserving safe SVG-scoped <style> blocks (e.g. Mermaid).
+  root.querySelectorAll(NON_CONTENT_SELECTOR).forEach((el) => {
+    if (
+      el.tagName.toUpperCase() === "STYLE" &&
+      el.closest("svg") &&
+      !hasUnsafeSvgCss(el.textContent ?? "")
+    ) {
+      return;
+    }
+    el.remove();
+  });
 
   // 2. Unwrap <mark> comment/search highlights while preserving their inner content.
   root.querySelectorAll("mark").forEach((mark) => {
@@ -680,16 +738,13 @@ function sanitizeTree(root: HTMLElement): void {
     }
   }
 
-  // 5. Prune empty block shells left behind at edges after stripping buttons or cloning edge offsets.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const el of Array.from(root.querySelectorAll("p, li, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, div"))) {
-      if (el.hasAttribute("data-code-bar") || el.hasAttribute("data-code-head") || el.closest(".katex, svg")) continue;
-      if (!el.textContent?.trim() && !el.querySelector("img, svg, .katex, hr, input[type='checkbox']")) {
-        el.remove();
-        changed = true;
-      }
+  // 5. Prune empty blocks from the leaves up so list items are classified by their remaining content.
+  for (const el of Array.from(root.querySelectorAll("p, li, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, div")).reverse()) {
+    if (el.hasAttribute("data-code-bar") || el.hasAttribute("data-code-head") || el.closest(".katex, svg")) continue;
+    if (!el.textContent?.trim() && !el.querySelector("img, svg, .katex, hr, input[type='checkbox']")) {
+      el.remove();
+    } else if (el.tagName === "LI") {
+      el.classList.toggle("share-list-shell", containsOnlyLists(el));
     }
   }
 }
@@ -705,6 +760,7 @@ function insertEllipsis(root: HTMLElement, side: "start" | "end"): void {
     if (
       ELLIPSIS_SKIP_TAGS.has(next.tagName) ||
       next.hasAttribute("data-code-block") ||
+      next.hasAttribute("data-mermaid") ||
       next.classList.contains("code-block") ||
       next.classList.contains("md-table") ||
       next.classList.contains("katex-display")
@@ -727,10 +783,10 @@ function insertEllipsis(root: HTMLElement, side: "start" | "end"): void {
   else target.append(span);
 }
 
-/** Extract clean plain text from a sanitized root (ignoring synthetic ellipses). */
+/** Extract clean plain text from a sanitized root (ignoring synthetic ellipses and SVG styles). */
 function extractPlainText(root: HTMLElement): string {
   const clone = root.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll(".share-ellipsis, .katex-html").forEach((el) => el.remove());
+  clone.querySelectorAll(".share-ellipsis, .katex-html, style").forEach((el) => el.remove());
   return (clone.textContent ?? "").replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").trim();
 }
 
@@ -794,14 +850,20 @@ export function captureSelectionSnapshot(range: Range, options?: CaptureSelectio
   const boundary = options?.boundary ?? null;
   if (boundary && !clampToBoundary(working, boundary)) return null;
 
-  trimRangeEndpoints(working);
-  if (working.collapsed) return null;
+  const atomicBlock = singleSelectedBlock(working);
+  if (!atomicBlock) {
+    trimRangeEndpoints(working);
+    if (working.collapsed) return null;
 
-  snapComplexBoundaries(working, boundary);
-  if (working.collapsed) return null;
+    snapComplexBoundaries(working, boundary);
+    if (working.collapsed) return null;
+  }
 
-  const edges = detectPartialEdges(working, boundary);
-  const exact = renderRangeToHtml(working, boundary, {
+  const effectiveBoundary = atomicBlock && working.startContainer instanceof Element ? working.startContainer : boundary;
+  const edges = atomicBlock
+    ? { hasLeading: false, hasTrailing: false, startBlock: null, endBlock: null }
+    : detectPartialEdges(working, effectiveBoundary);
+  const exact = renderRangeToHtml(working, effectiveBoundary, {
     leading: edges.hasLeading,
     trailing: edges.hasTrailing,
   });
@@ -811,8 +873,8 @@ export function captureSelectionSnapshot(range: Range, options?: CaptureSelectio
   let expandedHtml: string | undefined;
 
   if (hasPartialEdges) {
-    const expandedRange = buildExpandedRange(working, boundary, edges);
-    const expanded = renderRangeToHtml(expandedRange, boundary, { leading: false, trailing: false });
+    const expandedRange = buildExpandedRange(working, effectiveBoundary, edges);
+    const expanded = renderRangeToHtml(expandedRange, effectiveBoundary, { leading: false, trailing: false });
     if (expanded && expanded.html !== exact.html) {
       expandedHtml = expanded.html;
     } else {

@@ -569,6 +569,7 @@ func (s *Service) todosLoaded() bool {
 // todosChanged tells the apps to read the todos again ({"type":"todos"}), once the rest of the write is in
 // (todosPushSoon).
 func (s *Service) todosChanged(ctx context.Context) {
+	s.syncCodexGoalsSoon(ctx)
 	s.bumpTodoOverlapVersion()
 	s.todoRevisionChanged() // seen/restored/Someday come through here too, without moving updated_at
 	s.todoChangedSoon()
@@ -1234,6 +1235,7 @@ func (s *Service) todoRoutes() {
 	s.workspaceNamingRoutes()
 	s.taskWorkspaceRoutes()
 	s.taskReviewDismissalRoutes()
+	s.taskDecisionLaterRoutes()
 	s.todoDecisionRoutes()
 	s.outsideDecisionRoutes()
 	s.todoThreadRoutes()

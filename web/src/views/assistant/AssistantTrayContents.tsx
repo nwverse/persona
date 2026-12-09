@@ -17,6 +17,7 @@ import { stateName } from "../../lib/state-labels";
 import { useStore } from "../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../lib/todos";
 import { latestReview, reviewState } from "../../lib/supervision";
+import { acceptanceRecheckText } from "./acceptance-recheck";
 import { useCachedDirectionNames } from "../../lib/direction-names";
 import type { InboxItem } from "../../lib/inbox";
 import type { Interaction, Session } from "../../lib/types";
@@ -63,7 +64,7 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
     const review = latestReview(item.todo.supervision);
     return { title: item.todo.title, line: ask?.verdict || review?.reason || review?.note, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   }
-  if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t("assistant-tasks.review_user_check") };
+  if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: acceptanceRecheckText(item.todo.supervision) || ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t(item.todo.supervision?.acceptance_recheck ? "assistant-brief.recheck_waiting" : "assistant-tasks.review_user_check") };
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   return { title: item.todo.title, kicker: waitsLabel(item.todo, item.status), danger: item.status === "failed" || item.status === "interrupted" };
 }
@@ -450,7 +451,7 @@ function useTrayDismiss(panel: React.RefObject<HTMLElement | null>, close: () =>
 }
 
 /** The tray loads when one of the assistant's capsules is opened. */
-export function AssistantTrayContents({ tray, id, label, count, openBoard, close,
+export function AssistantTrayContents({ tray, id, label, count, openTodos, close,
                                        conversation, entries, waiting, directWaiting, needsCount, ownAsks, openRows,
                                        toggleRow, openOwn, showShelved, toggleShelved, clearerReview, replying, wrapUp, summary }: {
   tray: AssistantTray;
@@ -458,7 +459,7 @@ export function AssistantTrayContents({ tray, id, label, count, openBoard, close
   label: string;
   /** The tray's capsule count, said once more beside its title (#24551): one number wherever it is shown. */
   count: number;
-  openBoard: () => void;
+  openTodos: () => void;
   close: () => void;
   conversation: string;
   entries: AssistantEntries;
@@ -564,7 +565,7 @@ export function AssistantTrayContents({ tray, id, label, count, openBoard, close
             <Icon name="chevronRight" size={12} />
           </Button>
         ) : (
-          <Button tone="quiet" size="sm" testId="tray-all-tasks" aria-haspopup="dialog" className="touch-hit pr-1 pl-2" onClick={openBoard}>
+          <Button tone="quiet" size="sm" testId="tray-all-tasks" className="touch-hit pr-1 pl-2" onClick={openTodos}>
             {t("assistant-tasks.all_tasks")}
             <Icon name="chevronRight" size={12} />
           </Button>
