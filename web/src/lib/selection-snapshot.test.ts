@@ -451,4 +451,69 @@ describe("captureSelectionSnapshot (#26108)", () => {
     expect(parseHtml(bubbleSnap.html).textContent).toBe("…summarize this section…");
     expect(parseHtml(bubbleSnap.expandedHtml!).textContent).toBe("Please summarize this section for the team.");
   });
+
+  it("preserves Mermaid SVG <style> and local url(#id) markers while excluding CSS from plainText (#27076)", () => {
+    const box = makeBox(`
+      <style>.outside { color: red; }</style>
+      <div data-mermaid="" class="group/code relative my-3">
+        <div data-mermaid-diagram="" class="rounded-[10px] border">
+          <svg id="persona-mermaid-1" viewBox="0 0 300 120">
+            <style>#persona-mermaid-1 .messageLine0{stroke-width:1.5;stroke:#333;} #persona-mermaid-1 .sequenceNumber{fill:white;}</style>
+            <defs>
+              <marker id="arrowhead"><path d="M 0 0 L 10 5 L 0 10 z"></path></marker>
+              <marker id="sequencenumber"><circle r="6" cx="6" cy="6"></circle></marker>
+            </defs>
+            <line x1="20" y1="60" x2="260" y2="60" class="messageLine0" style="marker-start: url(#sequencenumber); marker-end: url('#arrowhead'); stroke-width: 2;"></line>
+            <text x="120" y="50">POST /api/share</text>
+          </svg>
+        </div>
+      </div>
+    `);
+    const mermaid = box.querySelector("[data-mermaid]")!;
+    const range = document.createRange();
+    range.selectNode(mermaid);
+
+    const snap = captureSelectionSnapshot(range, { boundary: box })!;
+    expect(snap).not.toBeNull();
+
+    const dom = parseHtml(snap.html);
+    expect(dom.querySelector("[data-mermaid-diagram] svg#persona-mermaid-1")).not.toBeNull();
+    expect(dom.querySelectorAll("style")).toHaveLength(1);
+    const svgStyle = dom.querySelector("svg > style");
+    expect(svgStyle?.textContent).toContain(".messageLine0");
+    expect(svgStyle?.textContent).toContain(".sequenceNumber");
+    const lineStyle = dom.querySelector("svg line")?.getAttribute("style") ?? "";
+    expect(lineStyle).toContain("url(#sequencenumber)");
+    expect(lineStyle).toContain("url('#arrowhead')");
+    expect(snap.plainText).toBe("POST /api/share");
+    expect(snap.plainText).not.toContain(".messageLine0");
+  });
+
+  it("blocks @import and external url(...) inside SVG <style> and inline SVG styles (#27076)", () => {
+    const box = makeBox(`
+      <div data-mermaid="">
+        <div data-mermaid-diagram="">
+          <svg id="persona-mermaid-2" viewBox="0 0 100 100">
+            <style>@import url("https://evil.example/a.css"); .x { fill: red; }</style>
+            <style>.leak { background: url(https://evil.example/track.png); }</style>
+            <style>.safe { stroke: #333; marker-end: url("#arrow-1"); }</style>
+            <line style="marker-end: url(https://evil.example/m.svg#a); stroke: red;"></line>
+            <path style="marker-start: url(#ok-1); fill: none;"></path>
+            <text>Safe label</text>
+          </svg>
+        </div>
+      </div>
+    `);
+    const range = document.createRange();
+    range.selectNode(box.querySelector("[data-mermaid]")!);
+    const snap = captureSelectionSnapshot(range, { boundary: box })!;
+    const dom = parseHtml(snap.html);
+    const styles = [...dom.querySelectorAll("svg style")].map((s) => s.textContent ?? "");
+    expect(styles).toHaveLength(1);
+    expect(styles[0]).toContain(".safe");
+    expect(styles[0]).not.toContain("@import");
+    expect(styles[0]).not.toContain("evil.example");
+    expect(dom.querySelector("svg line")?.hasAttribute("style")).toBe(false);
+    expect(dom.querySelector("svg path")?.getAttribute("style")).toContain("url(#ok-1)");
+  });
 });

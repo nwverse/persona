@@ -59,6 +59,22 @@ const NON_CONTENT_SELECTOR = [
 const ELLIPSIS_SKIP_TAGS = new Set(["PRE", "TABLE", "HR", "IMG", "SVG"]);
 const BLOCK_WRAP_TAGS = new Set(["OL", "UL", "LI", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE", "P", "H1", "H2", "H3", "H4", "H5", "H6"]);
 const UNSAFE_CSS_PATTERN = /url\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding/i;
+const UNSAFE_CSS_DIRECTIVES = /expression\s*\(|@import|behavior\s*:|-moz-binding/i;
+const CSS_URL_CALL = /url\s*\(([^)]*)\)/gi;
+// SVG/Mermaid styles may reference intra-document markers/gradients via url(#id) but never external/data/script URLs.
+const SAFE_LOCAL_FRAGMENT_URL = /^\s*(?:#[\w.:-]+|"#[\w.:-]+"|'#[\w.:-]+')\s*$/;
+
+function hasUnsafeSvgCss(raw: string): boolean {
+  if (UNSAFE_CSS_DIRECTIVES.test(raw)) return true;
+  CSS_URL_CALL.lastIndex = 0;
+  let closed = 0;
+  for (let m = CSS_URL_CALL.exec(raw); m; m = CSS_URL_CALL.exec(raw)) {
+    closed++;
+    if (!SAFE_LOCAL_FRAGMENT_URL.test(m[1] ?? "")) return true;
+  }
+  const opened = (raw.match(/url\s*\(/gi) ?? []).length;
+  return opened !== closed;
+}
 
 function asElement(node: Node | null): Element | null {
   if (!node) return null;
@@ -610,8 +626,9 @@ function isSafeUrl(raw: string): boolean {
 
 /** Filter inline style strings to safe presentation properties only (needed for KaTeX layout & table alignment). */
 function sanitizeStyle(raw: string, allowKatexOrSvg: boolean, allowTextAlign: boolean): string | null {
-  if (!raw.trim() || UNSAFE_CSS_PATTERN.test(raw)) return null;
-  if (allowKatexOrSvg) return raw;
+  if (!raw.trim()) return null;
+  if (allowKatexOrSvg) return hasUnsafeSvgCss(raw) ? null : raw;
+  if (UNSAFE_CSS_PATTERN.test(raw)) return null;
   if (allowTextAlign) {
     const match = /(?:^|;)\s*text-align\s*:\s*(left|right|center|justify)\b/i.exec(raw);
     return match ? `text-align: ${match[1].toLowerCase()}` : null;
@@ -621,8 +638,17 @@ function sanitizeStyle(raw: string, allowKatexOrSvg: boolean, allowTextAlign: bo
 
 /** Sanitize cloned DOM in place: remove non-content chrome, unwrap <mark>, strip unsafe attributes/URLs, prune empties. */
 function sanitizeTree(root: HTMLElement): void {
-  // 1. Remove interactive / unsafe / comment chrome nodes.
-  root.querySelectorAll(NON_CONTENT_SELECTOR).forEach((el) => el.remove());
+  // 1. Remove interactive / unsafe / comment chrome nodes, preserving safe SVG-scoped <style> blocks (e.g. Mermaid).
+  root.querySelectorAll(NON_CONTENT_SELECTOR).forEach((el) => {
+    if (
+      el.tagName.toUpperCase() === "STYLE" &&
+      el.closest("svg") &&
+      !hasUnsafeSvgCss(el.textContent ?? "")
+    ) {
+      return;
+    }
+    el.remove();
+  });
 
   // 2. Unwrap <mark> comment/search highlights while preserving their inner content.
   root.querySelectorAll("mark").forEach((mark) => {
@@ -734,10 +760,10 @@ function insertEllipsis(root: HTMLElement, side: "start" | "end"): void {
   else target.append(span);
 }
 
-/** Extract clean plain text from a sanitized root (ignoring synthetic ellipses). */
+/** Extract clean plain text from a sanitized root (ignoring synthetic ellipses and SVG styles). */
 function extractPlainText(root: HTMLElement): string {
   const clone = root.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll(".share-ellipsis, .katex-html").forEach((el) => el.remove());
+  clone.querySelectorAll(".share-ellipsis, .katex-html, style").forEach((el) => el.remove());
   return (clone.textContent ?? "").replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").trim();
 }
 
