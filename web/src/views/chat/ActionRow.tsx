@@ -249,7 +249,9 @@ export interface ActionRowBadge {
 export interface ActionRowProps {
   step: ToolStep;
   running?: boolean;
-  /** Parent-resolved unique awaiting state for command-only cards; when omitted the row resolves it itself. */
+  /** Parent-resolved awaiting state. `true` forces the waiting state; `false` is only a non-force hint and does not
+   *  disable a shared {@link AwaitingMapContext} membership or the row's own store matcher (legacy direct use). When the
+   *  row is inside a shared map that map is authoritative; outside one, the row resolves the card itself. */
   awaitingApproval?: boolean;
   mid?: string;
   sid?: string;

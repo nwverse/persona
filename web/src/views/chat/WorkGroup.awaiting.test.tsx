@@ -145,6 +145,24 @@ describe("WorkNodes command-only approval assignment (review r2)", () => {
     expect(html.split(`>${waiting}</span>`).length - 1).toBe(1);
   });
 
+  it("does not transfer a waiting card to the older identical row after its selected call finishes", () => {
+    Object.assign(getState(), { interactions: [commandOnlyCard()] });
+    const oldStep = step("ga", "toolu_ga", -5);
+    const newStep = step("gb", "toolu_gb", 2);
+    const htmlLive = renderToStaticMarkup(
+      <WorkNodes nodes={[{ kind: "step", step: oldStep }, { kind: "step", step: newStep }]} p={props} />,
+    );
+    const waiting = t("chat-actionrow.status_awaiting_approval");
+    expect(rowFor(htmlLive, "toolu_gb")?.textContent).toContain(waiting);
+    // The selected (newer) call now has a result while the card is still pending.
+    const finishedNew: ToolStep = { ...newStep, result: { id: "r", seq: 2, role: "user", kind: "tool_result", tool_use_id: "toolu_gb", text: "removed" } as Item };
+    const htmlDone = renderToStaticMarkup(
+      <WorkNodes nodes={[{ kind: "step", step: oldStep }, { kind: "step", step: finishedNew }]} p={props} />,
+    );
+    expect(htmlDone).not.toContain(waiting);
+    expect(rowFor(htmlDone, "toolu_ga")?.textContent).not.toContain(waiting);
+  });
+
   it("assigns two cards to one call exactly once", () => {
     const one = [{ key: "only", toolUseId: "u1", command: "rm /tmp/scratch.txt", hasResult: false, order: 0 }];
     const cards = [

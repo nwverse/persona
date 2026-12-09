@@ -1,6 +1,13 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { assignAwaitingSteps, interactionAwaitsCall, resolveAwaitingCall, resultIsApprovalDenied } from "./approval-wait";
+import prefixesRaw from "./approval-denial-prefixes.json?raw";
 import type { Interaction, Item } from "./types";
+
+const DENIAL_CATALOG = JSON.parse(prefixesRaw) as Record<"en" | "zh-Hans" | "ja", readonly string[]>;
+const REAL_PREFIX_CASES: ReadonlyArray<[string, string]> = (["en", "zh-Hans", "ja"] as const).flatMap((lang) =>
+  DENIAL_CATALOG[lang].map((prefix, i) => [`${lang} #${i + 1}`, prefix] as [string, string]));
+
 
 const card = (over: Partial<Interaction> = {}): Interaction => ({
   id: "ix1", machine_id: "m1", session_id: "s1", kind: "permission", tool_name: "Bash",
@@ -87,19 +94,18 @@ describe("resultIsApprovalDenied", () => {
     expect(resultIsApprovalDenied(denied("anything", { status: "denied" }))).toBe(true);
   });
 
-  it.each([
-    // Real shipped agent-receipts perm_prefix strings.
-    ["en owner", "The owner rejected this tool call from the Persona app."],
-    ["en dispatcher", "The conversation that dispatched you — your supervising conversation — rejected this tool call."],
-    ["en chain", "A supervising conversation above your dispatching conversation on the custody chain rejected this tool call."],
-    ["zh owner", "用户本人在 Persona 客户端上拒绝了这次工具调用。"],
-    ["zh dispatcher", "派出你的对话（你的督办方）拒绝了这次工具调用。"],
-    ["zh chain", "在归属链上，派出你的对话的上一级督办对话拒绝了这次工具调用。"],
-    ["ja owner", "オーナーが Persona アプリからこのツール呼び出しを拒否しました。"],
-    ["ja dispatcher", "あなたを派遣した会話（監督元の会話）がこのツール呼び出しを拒否しました。"],
-    ["ja chain", "所有権チェーン上で、あなたを派遣した会話の一段上の監督会話がこのツール呼び出しを拒否しました。"],
-  ])("matches the exact %s receipt prefix", (_label, prefix) => {
+  it.each(REAL_PREFIX_CASES)("matches the exact %s receipt prefix from the data catalog", (_label, prefix) => {
     expect(resultIsApprovalDenied(denied(prefix + "\nFeedback note"))).toBe(true);
+  });
+
+  it("keeps the data catalog byte-identical to the shipped server receipt prefixes", () => {
+    // The web matcher must track the Go catalog exactly; the timeout default is intentionally excluded.
+    const keys = ["perm_prefix_owner", "perm_prefix_dispatcher", "perm_prefix_chain", "perm_prefix_policy"] as const;
+    for (const lang of ["en", "zh-Hans", "ja"] as const) {
+      const url = new URL(`../../../server/internal/i18n/locales/${lang}/agent-receipts.json`, import.meta.url);
+      const receipts = JSON.parse(readFileSync(url, "utf8")) as Record<string, string>;
+      expect(DENIAL_CATALOG[lang]).toEqual(keys.map((k) => receipts[k]));
+    }
   });
 
   it.each([
@@ -175,5 +181,29 @@ describe("assignAwaitingSteps one-to-one", () => {
     expect(assignAwaitingSteps([wrongMachine], steps, { sid: "s1", mid: "m1" }).size).toBe(0);
     const match = card({ id: "c3", tool_use_id: undefined, tool_input: { command: "rm x" } });
     expect(assignAwaitingSteps([match], steps, { sid: "s1", mid: "m1" }).size).toBe(1);
+  });
+  it("pins a command-only card to its chosen call once it finishes instead of transferring to a sibling", () => {
+    const ix = card({ id: "c1", tool_use_id: undefined, created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } });
+    const live = [
+      { key: "old", command: "rm x", hasResult: false, order: 0, useTs: "2026-12-09T09:59:00Z" },
+      { key: "new", command: "rm x", hasResult: false, order: 1, useTs: "2026-12-09T10:00:02Z" },
+    ];
+    // While both are in flight the newer one is the card's call.
+    expect([...assignAwaitingSteps([ix], live)]).toEqual(["new"]);
+    // The chosen call finishes: it stays pinned to "new" (now finished), so the older identical sibling must not light up.
+    const afterFinish = [live[0]!, { ...live[1]!, hasResult: true }];
+    expect(assignAwaitingSteps([ix], afterFinish)).toEqual(new Set());
+  });
+  it("still shows the remaining live sibling for a second card after the first card is pinned to a finished call", () => {
+    const cards = [
+      card({ id: "c1", tool_use_id: undefined, created_at: "2026-12-09T10:00:05Z", tool_input: { command: "rm x" } }),
+      card({ id: "c2", tool_use_id: undefined, created_at: "2026-12-09T10:00:06Z", tool_input: { command: "rm x" } }),
+    ];
+    const calls = [
+      { key: "old", command: "rm x", hasResult: false, order: 0, useTs: "2026-12-09T09:59:00Z" },
+      { key: "new", command: "rm x", hasResult: true, order: 1, useTs: "2026-12-09T10:00:02Z" },
+    ];
+    // c1 pins to the finished "new" (no waiting); c2 then claims the live "old".
+    expect([...assignAwaitingSteps(cards, calls)]).toEqual(["old"]);
   });
 });
