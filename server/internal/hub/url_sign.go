@@ -499,6 +499,15 @@ func extractWSSubprotocolToken(r *http.Request) (string, *http.Request, bool) {
 	return string(decoded), r2, true
 }
 
+type urlSignRequest struct {
+	URLs []string `json:"urls"`
+}
+
+type urlSignResponse struct {
+	URLs      []string  `json:"urls"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 func (h *Hub) handleURLSign(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if signedURLOf(r.Context()) {
@@ -510,9 +519,7 @@ func (h *Hub) handleURLSign(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusForbidden, "forbidden", errURLSignForbidden)
 		return
 	}
-	var req struct {
-		URLs []string `json:"urls"`
-	}
+	var req urlSignRequest
 	if err := decodeJSONBody(w, r, &req, urlSignMaxBody); err != nil {
 		writeBodyErr(w, err, err)
 		return
@@ -539,8 +546,8 @@ func (h *Hub) handleURLSign(w http.ResponseWriter, r *http.Request) {
 			minExp = exp
 		}
 	}
-	writeJSON(w, map[string]any{
-		"urls":       out,
-		"expires_at": minExp.UTC().Format(time.RFC3339),
+	writeJSON(w, urlSignResponse{
+		URLs:      out,
+		ExpiresAt: minExp.UTC().Truncate(time.Second),
 	})
 }
