@@ -253,6 +253,12 @@ func (c *Remote) thing(ctx context.Context, chat Chat) connectorwire.InboxThing 
 		t.Read = true
 	default:
 		t.Context = c.context(ctx, chat.ID, last)
+		if t.Context == "" && !chat.Group {
+			// The Mac's history read failed (or is still catching up): there is no text for the model to sort by
+			// anyway, so apply the rule directly rather than leaving the item untriaged until the next message
+			// (triageInbox only asks the model, or falls back, for an item with non-empty Context).
+			t.Tier = connectorwire.TierAction
+		}
 	}
 	return t
 }

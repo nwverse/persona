@@ -157,6 +157,27 @@ func TestTheInboxSeesUnreadConversations(t *testing.T) {
 	}
 }
 
+// When the Mac's history read fails (or has not caught up yet), an unread direct chat has no text for the model to
+// sort by; the rule applies directly instead of leaving the item stranded with no tier until the next message
+// (triageInbox only asks the model, or falls back, for an item with a non-empty Context).
+func TestTheInboxAppliesTheRuleWhenHistoryIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	c, _ := personaRemote(t, map[string]string{"connector.chats": chatsPage(time.Now())}) // no "connector.older" answer: the read fails
+	c.look(ctx, func(connectorwire.Scope) {})
+	things, _ := c.Collect(ctx)
+	if len(things) != 4 {
+		t.Fatalf("%d things", len(things))
+	}
+	zhang, group := things[0], things[1]
+	if zhang.Kind != "dm" || zhang.Tier != connectorwire.TierAction || zhang.Context != "" {
+		t.Errorf("张三 = %+v", zhang)
+	}
+	// A group's own fixed FYI tier and a read/replied chat never read history at all; unaffected either way.
+	if group.Kind != "group" || group.Tier != "fyi" {
+		t.Errorf("group = %+v", group)
+	}
+}
+
 func TestToolsReadTheMac(t *testing.T) {
 	ctx := context.Background()
 	c, n := personaRemote(t, map[string]string{"connector.chats": chatsPage(time.Date(2026, 10, 30, 9, 0, 0, 0, time.UTC)),

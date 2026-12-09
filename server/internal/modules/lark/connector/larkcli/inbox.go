@@ -1367,6 +1367,16 @@ func mentionsOwner(message adapter.Message, me string) bool {
 	return false
 }
 
+// cardMentionsOwner: an interactive card's structured @ or responsibility element names the owner. A card's content
+// elements never populate the text Mentions field mentionsOwner reads (they are a separate structured shape,
+// cardOwnerMatch); a plain card @ is now sorted by the model (thingForGroup, Extra.RuleTier) instead of a forced
+// tier, so it needs the same （@了我） signal in Context a text @ gets, or tiers.md's marker-only rule reads the
+// card as never having mentioned the owner at all. Reuses cardAddressesOwner's structured-identity match; the
+// (rarer) compact-card text-name fallback there needs the owner's display name, which this caller does not have.
+func cardMentionsOwner(message adapter.Message, me string) bool {
+	return cardAddressesOwner(message, adapter.AuthStatus{OpenID: me})
+}
+
 // mentionsAll: the message @'s everyone.
 func mentionsAll(message adapter.Message) bool {
 	if atAll.MatchString(rawText(message.Content)) {
@@ -1589,7 +1599,7 @@ func contextLines(messages []adapter.Message, me string, runes int) string {
 			name = message.Sender.ID
 		}
 		b.WriteString(name)
-		if mentionsOwner(message, me) {
+		if mentionsOwner(message, me) || cardMentionsOwner(message, me) {
 			b.WriteString(markOwner)
 		}
 		if mentionsAll(message) {

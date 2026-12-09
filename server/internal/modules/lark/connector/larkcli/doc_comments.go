@@ -899,7 +899,7 @@ func (c *Connector) documentThing(doc *watchedDocument, comment adapter.Comment,
 	if at.IsZero() {
 		at = time.Now()
 	}
-	preview := oneLine(documentRawText(event.Content, me))
+	preview := oneLine(documentRawText(event.Content, me, lang))
 	if preview == "" {
 		preview = oneLine(comment.Quote)
 	}
@@ -1029,11 +1029,12 @@ func valueMentions(v any, id string) bool {
 	return false
 }
 
-// documentRawText renders a document comment's raw content to plain text. An inline @ mention (mention_user) has
-// only an id here, no readable display name, so it renders as an anonymous "@某人"; the one case this function can
-// resolve is the user themselves, flagged the same way the Lark context lines flag it (#card comments, i18n-ignore
-// below: a stored source marker, not localized UI text).
-func documentRawText(raw json.RawMessage, me string) string {
+// documentRawText renders a document comment's raw content to plain text. It feeds both the model's Context and the
+// user-visible Preview, so its own words are localized (lang); an inline @ mention (mention_user) has only an id
+// here, no readable display name, so it renders as an anonymous placeholder. The one case this function can resolve
+// is the user themselves, flagged the same way the Lark context lines flag it: that marker (i18n-ignore below) is
+// the established stored source marker (tiers.md), not localized UI text, unlike the placeholder around it.
+func documentRawText(raw json.RawMessage, me string, lang i18n.Lang) string {
 	if len(raw) == 0 {
 		return ""
 	}
@@ -1059,9 +1060,9 @@ func documentRawText(raw json.RawMessage, me string) string {
 					}
 				}
 				if lower == "mention_user" {
-					label := "@某人" // i18n-ignore: stored source marker
+					label := i18n.T(lang, "hub-connectors.doc_mention_placeholder")
 					if valueMentions(value, me) {
-						label += "（@了我）" // i18n-ignore: stored source marker
+						label += "（@了我）" // i18n-ignore: the established stored source marker, read by tiers.md
 					}
 					parts = append(parts, label)
 					continue
