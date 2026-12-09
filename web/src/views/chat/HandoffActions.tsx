@@ -3,12 +3,12 @@ import { t } from "../../i18n";
 import { api, enc, errorText } from "../../lib/api";
 import { managerHeaderFor } from "../../lib/manager-choice";
 import { useReadOnlyFile } from "../../lib/panel";
-import { Button, toast } from "../../ui/atoms";
+import { Button, cx, toast } from "../../ui/atoms";
 
 type Choice = "tier" | "launcher";
 type Target = { id: string; label: string };
 
-export function HandoffActions({ todo, machine }: { todo: string; machine?: string }) {
+export function HandoffActions({ todo, machine, primary = "tier" }: { todo: string; machine?: string; primary?: Choice }) {
   const readOnly = useReadOnlyFile();
   const [choice, setChoice] = useState<Choice>();
   const [choices, setChoices] = useState<Target[]>([]);
@@ -85,15 +85,21 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
   };
   if (done) return <p role="status" className="mt-2 text-label text-ink-2">{requested}</p>;
   return (
-    <div className="mt-3 flex flex-col gap-2" data-handoff-actions>
+    <div className="mt-3 flex flex-col gap-2 border-t border-line pt-3" data-handoff-actions>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" tone="quiet" disabled={busy || loadingChoices} onClick={() => void choose("tier")}>{t("chat-engine.handoff_choose_role")}</Button>
-        <Button size="sm" tone="quiet" disabled={busy || loadingChoices || !machine} onClick={() => void choose("launcher")}>{t("chat-engine.handoff_choose_engine")}</Button>
+        <Button className="touch-hit" size="sm" icon="retry" tone={(choice ?? primary) === "tier" ? "secondary" : "quiet"}
+          aria-pressed={choice === "tier"} disabled={busy || loadingChoices} onClick={() => void choose("tier")}>
+          {t("chat-engine.handoff_choose_role")}
+        </Button>
+        <Button className="touch-hit" size="sm" icon="arrowRight" tone={(choice ?? primary) === "launcher" ? "secondary" : "quiet"}
+          aria-pressed={choice === "launcher"} disabled={busy || loadingChoices || !machine} onClick={() => void choose("launcher")}>
+          {t("chat-engine.handoff_choose_engine")}
+        </Button>
       </div>
       {choice && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className={cx("flex flex-wrap gap-2 rounded-control border border-line p-2", preview ? "flex-col items-start" : "items-center")}>
           <select aria-label={t(rerun ? "chat-engine.rerun_select_role" : "chat-engine.handoff_choose_engine")}
-            className="min-w-0 max-w-full rounded-control border border-line-strong bg-page p-2 text-sm text-ink"
+            className="min-w-0 max-w-full rounded-control border border-line-strong bg-page p-2 text-sm text-ink [@media(pointer:coarse)]:min-h-11"
             value={target} disabled={busy || choices.length === 0} onChange={(event) => {
               setTarget(event.target.value);
               setPreview("");
@@ -103,12 +109,12 @@ export function HandoffActions({ todo, machine }: { todo: string; machine?: stri
             <option value="">{loadingChoices ? t("chat-fulltext.loading") : choices.length ? t(rerun ? "chat-engine.rerun_select_role" : "chat-engine.handoff_select_target") : unavailable}</option>
             {choices.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           </select>
-          <Button size="sm" disabled={!target || busy} onClick={() => void submit()}>
+          {preview && <pre className="max-h-40 w-full overflow-y-auto whitespace-pre-wrap rounded-control bg-page p-2 font-sans text-meta text-ink-2 [overflow-wrap:anywhere]">{preview}</pre>}
+          <Button className="touch-hit" size="sm" tone={preview ? "primary" : "secondary"} disabled={!target || busy} onClick={() => void submit()}>
             {busy ? t("chat-fulltext.loading") : preview ? confirmLabel : previewLabel}
           </Button>
         </div>
       )}
-      {preview && <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-label text-ink-2">{preview}</pre>}
       {error && <p role="alert" className="break-words text-label text-red">{error}</p>}
     </div>
   );

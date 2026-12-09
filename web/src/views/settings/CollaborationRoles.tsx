@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, invalidateInFlightGets, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
@@ -26,6 +26,7 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
   const [writeError, setWriteError] = useState("");
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
+  const rowId = useId();
   const read = useRef<AbortController>(null);
   const writing = useRef(false);
   const alive = useRef(false);
@@ -103,23 +104,38 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
           <Button tone="quiet" onClick={() => setRetry((value) => value + 1)}>{t("settings-modelconfiguration.retry")}</Button>
         </div>
       )}
-      <div className="divide-y divide-line">
+      <div className="@container/roles divide-y divide-line">
         {roles.map(([id, role]) => {
           const resolved = role.effective_resolved;
           const launcher = resolvedProviderDisplay(resolved, providers) || (role.launcher && (providerName(`launcher.${role.launcher}`, providers) ?? role.launcher));
+          const model = resolvedModelDisplay(resolved) || role.model;
+          const displayModel = resolved?.model_name?.trim() || model;
           const speed = role.speed && role.speed !== "standard" ? t(`settings-modelprofiles.tier_speed_${role.speed}`) : "";
-          const detail = [launcher, resolvedModelDisplay(resolved) || role.model, effortTitle(resolved?.effort || role.effort || ""), speed, role.description].filter(Boolean).join(" · ");
+          const setup = [launcher, displayModel].filter(Boolean).join(" · ");
+          const pace = [effortTitle(resolved?.effort || role.effort || ""), speed].filter(Boolean).join(" · ");
+          const name = `@${role.display_name || id}`;
           const distinct = role.display_name && role.display_name !== id;
+          const nameId = `${rowId}-${id}-name`;
+          const descriptionId = `${rowId}-${id}-description`;
+          const detailId = `${rowId}-${id}-detail`;
           return <div key={id} className="py-0.5 first:pt-0 last:pb-0">
             <button type="button" data-testid={`collaboration-role-${id}`} onClick={() => open(id, role)}
-              className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control px-2 py-1 text-left transition-colors hover:bg-hover focus-visible:outline-accent">
-              <span className="min-w-0 flex-1">
-                <span className="flex min-w-0 items-center gap-1.5 text-label font-medium text-ink">
-                  <span className="truncate text-accent-ink">@{role.display_name || id}</span>
-                  {distinct && <span className="truncate text-submeta font-normal text-ink-3">@{id}</span>}
-                  {role.built_in && <span className="shrink-0 rounded-control bg-inset px-1.5 text-submeta text-ink-2">{t("settings-collaborationroles.built_in")}</span>}
+              aria-labelledby={nameId} aria-describedby={role.description ? `${descriptionId} ${detailId}` : detailId}
+              className="flex min-h-11 w-full min-w-0 items-center gap-3 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-hover focus-visible:outline-accent">
+              <span className="grid min-w-0 flex-1 items-center gap-x-4 gap-y-1 @md/roles:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+                <span className="min-w-0">
+                  <span id={nameId} className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                    <span className="max-w-full truncate text-card-title font-semibold text-accent-ink" title={name}>{name}</span>
+                    {distinct && <span className="max-w-full truncate text-label text-ink-3">@{id}</span>}
+                    {role.built_in && <span className="max-w-full rounded-control bg-inset px-1.5 text-submeta text-ink-2">{t("settings-collaborationroles.built_in")}</span>}
+                  </span>
+                  {role.description && <span id={descriptionId} className="line-clamp-2 break-words text-meta leading-snug text-ink-2 @md/roles:line-clamp-1" title={role.description}>{role.description}</span>}
                 </span>
-                <span className="block truncate text-submeta text-ink-3" title={detail}>{detail || t("settings-modelconfiguration.not_configured")}</span>
+                <span id={detailId} className="min-w-0 text-label leading-snug text-ink-2 @md/roles:text-right">
+                  {setup && <span className="block truncate" title={[launcher, model].filter(Boolean).join(" · ")}>{setup}</span>}
+                  {pace && <span className="block truncate text-ink-3" title={pace}>{pace}</span>}
+                  {!setup && !pace && <span className="text-ink-3">{t("settings-modelconfiguration.not_configured")}</span>}
+                </span>
               </span>
               <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
             </button>

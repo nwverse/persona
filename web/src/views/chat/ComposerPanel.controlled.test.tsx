@@ -101,6 +101,36 @@ afterEach(() => {
 });
 
 describe("ComposerPanel with controlled props", () => {
+  it("puts roles first for a typed mention and matches purpose after names and handles", async () => {
+    mocks.api.mockResolvedValue({ roles: {
+      review: { display_name: "Deep review", description: "Review checks first." },
+      checks: { display_name: "Quick checks", description: "Run a short check." },
+    } });
+    const handle = createRef<ComposerPanelHandle>();
+    const props: ComposerPanelProps = {
+      from: "at", attach: "files", source: { files: () => [], roles: true, sessions: false },
+      handle, onPick: vi.fn(), onClose: vi.fn(),
+    };
+    await mount(props);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(options().map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Review checks first."),
+      expect.stringContaining("@checks"),
+      t("chat-composerpanel.add_files"),
+    ]);
+
+    await mount({ ...props, query: "checks" });
+    expect(options().map((row) => row.textContent)).toEqual([
+      expect.stringContaining("@Quick checks"),
+      expect.stringContaining("@Deep review"),
+    ]);
+    act(() => { expect(handle.current?.key("Enter")).toBe(true); });
+    expect(props.onPick).toHaveBeenLastCalledWith({ kind: "row", row: expect.objectContaining({ handle: "checks" }) });
+
+    await mount({ ...props, from: "plus" });
+    expect(options()[0].textContent).toBe(t("chat-composerpanel.add_files"));
+  });
+
   it("renders explicit rows, loading, skill status, controlled search, and keyboard actions without touching default singletons", async () => {
     const onPick = vi.fn();
     const onClose = vi.fn();

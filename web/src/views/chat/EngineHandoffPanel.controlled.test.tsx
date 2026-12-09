@@ -678,6 +678,34 @@ describe("EngineHandoffPanel default compatibility", () => {
   });
 });
 
+it("shows the handoff route and saved budget before disclosing execution metadata", async () => {
+  const fetchMock = vi.fn(async () => Response.json({ handoffs: [{
+    id: "handoff-example", summary: HANDOFF, source_tier: "fast", target_tier: "review",
+    source_model: "source-model-snapshot", target_model: "destination-model-snapshot",
+    budget: { limit_tokens: 16000, kept_tokens: 10000, omitted_items: 12 },
+    source_ranges: [{ machine_id: "computer", session_id: "earlier", from_seq: 9, to_seq: 23, omitted: true }],
+  }] }));
+  vi.stubGlobal("fetch", fetchMock);
+  await mount({ sw: { ...makeSwitch(), handoffId: "handoff-example", todoId: "task-example" } });
+  await flush();
+
+  const route = host.querySelector("[data-handoff-route]");
+  expect(Array.from(route?.querySelectorAll("dd") ?? [], (endpoint) => endpoint.textContent)).toEqual(["@fast", "@review"]);
+  expect(host.querySelector('[role="meter"]')?.getAttribute("aria-valuemax")).toBe("16000");
+  expect(host.textContent).toContain(t("chat-engine.handoff_range", { from: 9, to: 23 }));
+  expect(host.textContent).not.toContain("source-model-snapshot");
+  expect(host.textContent).not.toContain("destination-model-snapshot");
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  const details = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t("chat-engine.handoff_execution"))!;
+  expect(details.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => details.click());
+  expect(details.getAttribute("aria-expanded")).toBe("true");
+  expect(host.textContent).toContain("source-model-snapshot");
+  expect(host.textContent).toContain("destination-model-snapshot");
+  expect(preText()).toBe(HANDOFF);
+});
+
 it("loads the handoff computer's eligible launchers independently of the role catalog", async () => {
   const fetchMock = vi.fn(async (url: string) => {
     if (url.endsWith("/todos/task-example/handoffs")) {

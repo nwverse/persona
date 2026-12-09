@@ -24,7 +24,6 @@ import { useStore } from "../../lib/store";
 import { useCloseOnBack } from "../../lib/back-close";
 import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
-import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
 import { matchingSkills, type MentionSkill, type SkillSource } from "../../lib/skill-mentions";
@@ -334,15 +333,17 @@ function RoleMentionRows({ manager, assistant: surrounding, ...props }: Composer
     rows: (query) => {
       const key = query.trim().toLowerCase();
       const roles: MentionRow[] = [];
+      const purposeMatches: MentionRow[] = [];
       for (const [handle, role] of Object.entries(active?.data?.roles ?? {})) {
         const display = role.display_name?.replace(/^@/, "");
-        if (key && !handle.includes(key) && !display?.toLowerCase().includes(key)) continue;
-        roles.push({
+        const identityMatches = !key || handle.includes(key) || display?.toLowerCase().includes(key);
+        if (!identityMatches && !role.description?.toLowerCase().includes(key)) continue;
+        (identityMatches ? roles : purposeMatches).push({
           kind: "role", id: `role:${handle}`, handle, name: `@${display || handle}`,
-          detail: display && display !== handle ? handle : role.description ?? "",
+          detail: role.description ?? "",
         });
       }
-      return [...roles, ...(surrounding?.rows(query) ?? [])];
+      return [...roles, ...purposeMatches, ...(surrounding?.rows(query) ?? [])];
     },
     loading: !active || Boolean(surrounding?.loading),
   }), [active, surrounding]);
@@ -479,6 +480,7 @@ function ComposerPanelView({
   const searchLabel = t(source?.skills || hasSkillStatus ? "chat-composerpanel.search_skills" : "chat-composerpanel.search");
   const browsing = Boolean(source && browseTarget(q, source.cwd));
   const empty = !q.trim();
+  const rolesFirst = from === "at" && empty && rows.some((row) => row.kind === "role");
 
   const entries = useMemo<Entry[]>(() => {
     const actions: Extract<Entry, { kind: "action" }>[] = [];
@@ -486,8 +488,11 @@ function ComposerPanelView({
       actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
     }
     if (plan) actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: "list", checked: plan.on });
-    const resources: Entry[] = rows.map((row) => ({ kind: "row", row }));
+    const resources: Extract<Entry, { kind: "row" }>[] = rows.map((row) => ({ kind: "row", row }));
     if (browsing) return resources;
+    if (rolesFirst) {
+      return [...resources.filter(({ row }) => row.kind === "role"), ...actions, ...resources.filter(({ row }) => row.kind !== "role")];
+    }
     if (empty) return [...actions, ...resources];
     // a typed query is a resource first: an Add row comes after them, and only when a word of it starts with the query,
     // so `@a` + Enter picks api.ts rather than opening the file picker
@@ -497,7 +502,7 @@ function ComposerPanelView({
       return l.startsWith(lq) || l.split(/[\s…]+/).some((w) => w.startsWith(lq));
     };
     return [...resources, ...actions.filter((a) => starts(a.label))];
-  }, [attach, plan, rows, empty, browsing, q]);
+  }, [attach, plan, rows, empty, browsing, q, rolesFirst]);
 
   const itemKey = (e: Entry) => e.kind === "action" ? e.action : e.row.id;
   const [selection, setSelection] = useState<{ query: string; id: string }>();
@@ -577,6 +582,20 @@ function ComposerPanelView({
     }
     const r = e.row;
     if (r.kind === "skill") return <SkillRow skill={r.skill} common={common} />;
+    if (r.kind === "role") {
+      const handle = `@${r.handle}`;
+      return (
+        <button {...common} title={[r.name, handle !== r.name && handle, r.detail].filter(Boolean).join(" · ")}
+          className="relative flex h-11 w-full items-center gap-2 rounded-control px-2.5 text-left">
+          <Icon name="sparkles" size={16} className="shrink-0 text-accent-ink" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm leading-tight font-medium text-ink">{r.name}</span>
+            {r.detail && <span className="block truncate text-xs leading-tight text-ink-2">{r.detail}</span>}
+          </span>
+          {handle !== r.name && <span className="max-w-1/3 shrink-0 truncate text-meta text-ink-3">{handle}</span>}
+        </button>
+      );
+    }
     const folder = r.kind === "file" && r.dir;
     return (
       <button key={r.id} {...common} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11"
@@ -585,8 +604,8 @@ function ComposerPanelView({
           if (folder && (event.target as Element).closest("[data-browse-folder]")) browse(r.insert);
           else common.onClick?.(event);
         }}>
-        <Icon name={r.kind === "role" ? "sparkles" : r.kind === "session" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
-        <span className={cx("min-w-0 flex-1 truncate", r.kind === "role" && "text-accent-ink")}>{r.name}</span>
+        <Icon name={r.kind === "session" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
+        <span className="min-w-0 flex-1 truncate">{r.name}</span>
         {r.detail && <span className="ml-auto max-w-[min(240px,50%)] shrink-0 truncate pl-2 text-[12px] text-ink-3">{r.detail}</span>}
         {folder && <span data-browse-folder title={t("chat-composerpanel.browse_folder")} aria-hidden className="-mr-2 flex h-full w-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2"><Icon name="chevronRight" size={14} /></span>}
       </button>
@@ -640,7 +659,7 @@ function ComposerPanelView({
         </div>
       )}
       footer={<><SkillCatalogStatus status={skillStatus} />
-        {from === "at" && empty && entries.length > 0 && <div className="mt-1 shrink-0 border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">{searchLabel}</div>}
+        {from === "at" && empty && !rolesFirst && entries.length > 0 && <div className="mt-1 shrink-0 border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">{searchLabel}</div>}
       </>} />
   );
 }

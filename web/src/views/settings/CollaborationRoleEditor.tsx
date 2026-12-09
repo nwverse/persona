@@ -29,7 +29,8 @@ type Props = {
 };
 
 const fieldTitle = "mb-1 block text-label font-medium text-ink-2";
-const proseClass = "w-full resize-y rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field outline-none focus-visible:outline-accent";
+const groupTitle = "mb-1 block text-label font-semibold text-ink";
+const proseClass = "block w-full resize-y rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field outline-none focus-visible:outline-accent";
 const runeLength = (value: string) => Array.from(value).length;
 
 function primaryFields(role?: ModelRole): ModelProfileTierCandidate {
@@ -121,24 +122,24 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
       {confirmingDelete ? (
         <p className="break-words text-label text-ink-2">{t("settings-collaborationroles.delete_confirm", { role: `@${role?.display_name || id}` })}</p>
       ) : (
-        <div data-testid="collaboration-role-editor" className="flex flex-col gap-3">
-          <div className="grid grid-cols-2 gap-2">
+        <div data-testid="collaboration-role-editor" className="flex flex-col gap-4">
+          <div className="grid grid-cols-2 gap-3">
             <label className="min-w-0">
-              <span className={fieldTitle}>{t("settings-collaborationroles.handle")}</span>
+              <span className={groupTitle}>{t("settings-collaborationroles.handle")}</span>
               <input className={`${settingsInputClass} pointer-coarse:min-h-11`} spellCheck={false} autoComplete="off" autoCapitalize="none"
                 value={handle} disabled={busy || role?.built_in} onChange={(event) => setHandle(event.target.value)} />
             </label>
             <label className="min-w-0">
-              <span className={fieldTitle}>{t("settings-collaborationroles.display_name")}</span>
+              <span className={groupTitle}>{t("settings-collaborationroles.display_name")}</span>
               <input className={`${settingsInputClass} pointer-coarse:min-h-11`} value={displayName} disabled={busy} onChange={(event) => setDisplayName(event.target.value)} />
             </label>
           </div>
           <label>
-            <span className={fieldTitle}>{t("settings-collaborationroles.description")}</span>
+            <span className={groupTitle}>{t("settings-collaborationroles.description")}</span>
             <textarea className={proseClass} rows={2} value={description} disabled={busy} onChange={(event) => setDescription(event.target.value)} />
           </label>
-          <fieldset className="min-w-0 rounded-control bg-inset px-3 pb-2.5" disabled={busy}>
-            <legend className={`${fieldTitle} px-1`}>{t("settings-collaborationroles.execution")}</legend>
+          <fieldset className="min-w-0 rounded-control bg-inset px-3 pb-3" disabled={busy}>
+            <legend className={`${groupTitle} px-1`}>{t("settings-collaborationroles.execution")}</legend>
             {role?.built_in && (
               <div className="mb-2 flex items-center justify-between gap-2">
                 <span className="text-label text-ink-2">{t("settings-collaborationroles.inherit")}</span>
@@ -180,7 +181,7 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
             </>}
           </fieldset>
           <label>
-            <span className={fieldTitle}>{t("settings-collaborationroles.prompt")}</span>
+            <span className={groupTitle}>{t("settings-collaborationroles.prompt")}</span>
             <textarea className={proseClass} rows={2} value={prompt} disabled={busy} onChange={(event) => setPrompt(event.target.value)} />
           </label>
         </div>
@@ -211,7 +212,7 @@ function RoleBinding({ manager, role, binding, providers, busy, onChange }: {
   });
   useCanonicalLauncherBinding(modelBinding.legacy, onChange);
 
-  return <div className="flex flex-col gap-2">
+  return <div className="flex flex-col gap-2 pointer-coarse:[&_:is(input,select,button[aria-expanded])]:min-h-11">
     <label>
       <span className={fieldTitle}>{t("settings-modelprofiles.tier_launcher")}</span>
       <select className={`${pickerInputClass} pointer-coarse:min-h-11`} value={providerId} disabled={busy}

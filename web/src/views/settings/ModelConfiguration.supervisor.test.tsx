@@ -65,7 +65,8 @@ const hub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respon
     }
     return json({ revision: rolesRevision, roles: {
       supervise: { launcher: "default", model: roleModel, built_in: true, display_name: "Supervise" },
-      review: { launcher: "default", model: "review-model", description: "Review critical tasks" },
+      review: { launcher: "default", model: "review-model", display_name: "Deep review", description: "Review critical tasks", speed: "fast",
+        effective_resolved: { provider: "launcher.default", model: "review-model", model_name: "Review model", effort: "high" } },
     } });
   }
   if (path.endsWith("/models")) return json({ error: "unavailable" }, 404);
@@ -119,6 +120,14 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(card.nextElementSibling?.getAttribute("data-testid")).toBe("profiles");
     expect(card.textContent).toContain("Linked to background supervision");
     expect(card.textContent).toContain("role-initial-model");
+    const review = card.querySelector('[data-testid="collaboration-role-review"]')!;
+    const name = document.getElementById(review.getAttribute("aria-labelledby")!)!;
+    const [description, execution] = review.getAttribute("aria-describedby")!.split(" ").map((id) => document.getElementById(id)!);
+    expect(name.textContent).toBe("@Deep review@review");
+    expect(description.textContent).toBe("Review critical tasks");
+    expect(execution.textContent).toContain("Default launcher · Review model");
+    expect(execution.textContent).toContain("High · Fast");
+    expect(execution.querySelector("[title]")?.getAttribute("title")).toContain("review-model");
 
     await act(async () => [...rows()[1].querySelectorAll("button")].find((b) => b.textContent?.includes("Background supervisor"))!.click());
     await flush();

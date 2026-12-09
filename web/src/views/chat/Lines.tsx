@@ -1,5 +1,5 @@
 // Transcript notices, recaps and model errors. Background continuation belongs to the normal execution summary.
-import { lazy, memo, Suspense, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useId, useMemo, useState } from "react";
 import { lineItemIds } from "../../lib/chat-search";
 import { useChatContext } from "./chat-context";
 import { useExpanded } from "./expanded";
@@ -132,6 +132,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
 /** One gray line for a whole triage round; expansion uses the actual transcript renderer, not a lossy summary. */
 function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLine, { kind: "supervision" }> }) {
   const { scope } = useChatContext();
+  const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}supervision:${line.id}`);
   const ids = useMemo(() => lineItemIds(line), [line]);
   useReveal(scope, ids, () => {
@@ -143,8 +144,8 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
     <section className="flex min-w-0 flex-col gap-3" data-supervision={line.live ? "running" : "done"} data-background-round={line.source?.kind}>
       <CollaborationHeader name={line.source ? sourceLabel(line.source) : t("chat-messages.source_supervision")} running={line.live}
         status={line.source ? undefined : t(line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}
-        open={open} onToggle={() => setOpen((o) => !o)} />
-      {open && <Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense>}
+        open={open} controls={open ? detail : undefined} onToggle={() => setOpen((o) => !o)} />
+      {open && <div id={detail}><Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense></div>}
     </section>
   );
 }

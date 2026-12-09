@@ -1,7 +1,7 @@
 // What the switch divider's chip opens (#5054, EngineSwitchDivider.tsx): the handoff the new engine was given, under a
 // title saying what it is, selectable; the rest of a handoff the hub cut for the page loads on "View full text". Off the
 // first screen: the divider loads it as it is drawn, so it is in before the chip is first pressed.
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, enc, errorText, sessionPath } from "../../lib/api";
 import { agentName } from "../../lib/agent-kind";
 import { ENGINE_SWITCH_KIND, engineSwitchOf, type EngineSwitch } from "../../lib/engine-switch";
@@ -11,6 +11,7 @@ import { parseUserText } from "../../lib/turns";
 import type { Item, ItemsPage } from "../../lib/types";
 import { t } from "../../i18n";
 import { cx, Spinner } from "../../ui/atoms";
+import { DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { useFullText } from "./FullText";
 import { HandoffActions } from "./HandoffActions";
@@ -177,7 +178,9 @@ function ControlledEngineHandoffPanel({
 function EngineHandoffPanelView({ id, sw, handoff, more, mid }: { id: string; sw: EngineSwitch; handoff: string; more: ReactNode; mid?: string }) {
   return (
     <div id={id} className="mx-auto mt-2 max-w-full rounded-card border border-line-strong bg-inset px-4 py-3 select-text" data-engine-handoff>
-      <div className="mb-1.5 text-label font-medium text-ink-2">{t(sw.handoffId ? "chat-engine.handoff_summary" : "chat-engine.handoff_title")}</div>
+      <div className={sw.handoffId ? "mb-3 text-card-title font-semibold text-ink" : "mb-1.5 text-label font-medium text-ink-2"}>
+        {t(sw.handoffId ? "chat-engine.handoff_summary" : "chat-engine.handoff_title")}
+      </div>
       {sw.handoffId && sw.todoId
         ? <CompactHandoff key={`${sw.todoId}/${sw.handoffId}`} todo={sw.todoId} id={sw.handoffId} sw={sw} fallback={handoff} more={more} mid={mid} />
         : <>{handoffBody(handoff)}{more}</>}
@@ -206,12 +209,25 @@ interface HandoffRecord {
   source_ranges?: SourceRange[];
 }
 
-function handoffBody(handoff: string) {
-  return <pre className="max-h-64 overflow-y-auto font-mono text-[12px] leading-[1.55] whitespace-pre-wrap text-tool-ink [overflow-wrap:anywhere]">{handoff}</pre>;
+function handoffBody(handoff: string, compact = false) {
+  return <pre className={cx(
+    "max-h-64 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]",
+    compact ? "font-sans text-[length:var(--chat-secondary)] leading-relaxed text-ink" : "font-mono text-[12px] leading-[1.55] text-tool-ink",
+  )}>{handoff}</pre>;
+}
+
+function HandoffEndpoint({ label, value }: { label: string; value: string }) {
+  return (
+    <dl className="min-w-0">
+      <dt className="text-label text-ink-3">{label}</dt>
+      <dd className="font-medium text-ink [overflow-wrap:anywhere]">{value}</dd>
+    </dl>
+  );
 }
 
 function CompactHandoff({ todo, id, sw, fallback, more, mid }: { todo: string; id: string; sw: EngineSwitch; fallback: string; more: ReactNode; mid?: string }) {
   const [state, setState] = useState<HandoffRecord | null>();
+  const executionId = useId();
   useEffect(() => {
     const request = new AbortController();
     void api<{ handoffs: HandoffRecord[] }>(`/todos/${enc(todo)}/handoffs`, { signal: request.signal })
@@ -219,45 +235,68 @@ function CompactHandoff({ todo, id, sw, fallback, more, mid }: { todo: string; i
       .catch(() => { if (!request.signal.aborted) setState(null); });
     return () => request.abort();
   }, [id, todo]);
-  const budget = state?.budget;
+  const budget = state?.budget && state.budget.limit_tokens > 0 ? state.budget : undefined;
+  const usage = budget ? t("chat-engine.handoff_budget", { kept: budget.kept_tokens.toLocaleString(), limit: budget.limit_tokens.toLocaleString() }) : "";
   const targetMachine = state?.target_machine || mid;
-  const label = (runtime: string, role?: string, model?: string) => [role && `@${role}`, agentName(runtime), model].filter(Boolean).join(" · ");
+  const fromRole = state?.source_tier ?? sw.fromTier;
+  const toRole = state?.target_tier ?? sw.toTier;
+  const fromEngine = agentName(sw.from);
+  const toEngine = agentName(sw.to);
+  const fromDetails = [fromEngine, state?.source_model].filter(Boolean).join(" · ");
+  const toDetails = [toEngine, state?.target_model ?? sw.model].filter(Boolean).join(" · ");
+  const fromLabel = t("chat-engine.handoff_from");
+  const toLabel = t("chat-engine.handoff_to");
   const ranges = state?.source_ranges?.filter((range) => range.omitted).slice(0, 20) ?? [];
   return (
     <>
-      <div className="mb-2 flex flex-wrap items-center gap-2 text-sm text-ink" data-handoff-route>
-        <span className="min-w-0 break-words">{label(sw.from, state?.source_tier ?? sw.fromTier, state?.source_model)}</span>
-        <Icon name="arrowLeftRight" size={13} className="text-ink-3" />
-        <span className="min-w-0 break-words">{label(sw.to, state?.target_tier ?? sw.toTier, state?.target_model ?? sw.model)}</span>
+      <div className="mb-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 rounded-control border border-line bg-page px-3 py-2 text-sm sm:w-fit" data-handoff-route>
+        <HandoffEndpoint label={fromLabel} value={fromRole ? `@${fromRole}` : fromEngine} />
+        <div aria-hidden><Icon name="arrowRight" size={14} className="text-ink-3" /></div>
+        <HandoffEndpoint label={toLabel} value={toRole ? `@${toRole}` : toEngine} />
       </div>
-      {budget && budget.limit_tokens > 0 && (
-        <div className="mb-3 flex flex-col gap-1 text-label text-ink-3" data-handoff-budget>
-          <div className="flex flex-wrap items-center gap-x-2">
-            <span>{t("chat-engine.handoff_budget", { kept: budget.kept_tokens.toLocaleString(), limit: budget.limit_tokens.toLocaleString() })}</span>
-            <span role="progressbar" aria-label={t("chat-engine.handoff_summary")} aria-valuenow={Math.min(budget.kept_tokens, budget.limit_tokens)}
-              aria-valuemin={0} aria-valuemax={budget.limit_tokens} className="h-1.5 w-24 overflow-hidden rounded-full bg-hover-2">
+      {state === undefined && !fallback && <p role="status" className="text-label text-ink-3">{t("chat-fulltext.loading")}</p>}
+      {state === null && !fallback && <p role="status" className="text-label text-ink-3">{t("chat-engine.handoff_unavailable")}</p>}
+      {handoffBody(state?.summary || fallback, true)}
+      {!state && more}
+      <div className="mt-3 flex flex-col gap-2 border-t border-line pt-2">
+        {budget && (
+          <div className="flex flex-col gap-1 text-label text-ink-2" data-handoff-budget>
+            <div className="flex flex-wrap justify-between gap-x-3 gap-y-1">
+              <span>{usage}</span>
+              {budget.omitted_items > 0 && <span className="text-ink-3">{t("chat-engine.handoff_omitted", { count: budget.omitted_items })}</span>}
+            </div>
+            <span role="meter" aria-label={t("chat-engine.handoff_budget_label")} aria-valuetext={usage} aria-valuenow={Math.min(budget.kept_tokens, budget.limit_tokens)}
+              aria-valuemin={0} aria-valuemax={budget.limit_tokens} className="h-1.5 w-full overflow-hidden rounded-full bg-hover-2">
               <span className="block h-full rounded-full bg-accent" style={{ width: `${Math.min(100, budget.kept_tokens * 100 / budget.limit_tokens)}%` }} />
             </span>
           </div>
-          {budget.omitted_items > 0 && <span>{t("chat-engine.handoff_omitted", { count: budget.omitted_items })}</span>}
-        </div>
-      )}
-      {state === undefined && !fallback && <p role="status" className="text-label text-ink-3">{t("chat-fulltext.loading")}</p>}
-      {state === null && !fallback && <p role="status" className="text-label text-ink-3">{t("chat-engine.handoff_unavailable")}</p>}
-      {handoffBody(state?.summary || fallback)}
-      {!state && more}
-      {ranges.length > 0 && (
-        <ul aria-label={t("chat-engine.handoff_ranges")} className="mt-3 flex flex-col gap-1 border-t border-line pt-2">
-          {ranges.map((range) => <HandoffRange key={`${range.machine_id}/${range.session_id}/${range.history ?? ""}/${range.from_seq}/${range.to_seq}`} range={range} />)}
-        </ul>
-      )}
-      <HandoffActions key={targetMachine} todo={todo} machine={targetMachine} />
+        )}
+        {ranges.length > 0 && (
+          <section aria-label={t("chat-engine.handoff_ranges")}>
+            <p className="text-label font-medium text-ink-2">{t("chat-engine.handoff_ranges")}</p>
+            <ul className="flex flex-col divide-y divide-line">
+              {ranges.map((range) => <HandoffRange key={`${range.machine_id}/${range.session_id}/${range.history ?? ""}/${range.from_seq}/${range.to_seq}`} range={range} />)}
+            </ul>
+          </section>
+        )}
+        {(fromRole || toRole || state?.source_model || state?.target_model || sw.model) && (
+          <DisclosureSection header={t("chat-engine.handoff_execution")} lazy bodyId={executionId}
+            headerClassName="touch-hit flex w-full items-center gap-2 rounded-control py-1 text-label text-ink-3 hover:text-ink-2">
+            <div className="grid grid-cols-2 gap-3 border-s border-line ps-3 text-label">
+              <HandoffEndpoint label={fromLabel} value={fromDetails} />
+              <HandoffEndpoint label={toLabel} value={toDetails} />
+            </div>
+          </DisclosureSection>
+        )}
+      </div>
+      <HandoffActions key={targetMachine} todo={todo} machine={targetMachine} primary="launcher" />
     </>
   );
 }
 
 function HandoffRange({ range }: { range: SourceRange }) {
   const [open, setOpen] = useState(false);
+  const body = useId();
   const [items, setItems] = useState<Item[]>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -283,13 +322,14 @@ function HandoffRange({ range }: { range: SourceRange }) {
   };
   return (
     <li className="min-w-0">
-      <button type="button" aria-expanded={open} className="touch-hit rounded-control px-1 py-1 text-label text-accent-ink hover:bg-hover"
-        onClick={() => { setOpen(!open); if (!open && !items) void load(); }}>
-        {t("chat-engine.handoff_range", { from: range.from_seq, to: range.to_seq })}
-      </button>
+      <DisclosureHeader open={open} controls={open ? body : undefined} chevronSize={12} chevronClassName="text-ink-3"
+        className="flex min-h-8 w-full items-center gap-2 rounded-control text-label font-medium text-accent-ink hover:bg-hover [@media(pointer:coarse)]:min-h-11"
+        onToggle={() => { setOpen(!open); if (!open && !items) void load(); }}>
+        <span>{t("chat-engine.handoff_range", { from: range.from_seq, to: range.to_seq })}</span>
+      </DisclosureHeader>
       {open && (
-        <div className="min-w-0 border-l border-line pl-2">
-          {items?.map((item) => <pre key={item.id} className="mb-1 max-h-40 overflow-auto whitespace-pre-wrap break-words text-label text-ink-2">{item.text ?? item.tool_name ?? item.kind}</pre>)}
+        <div id={body} className="mb-1 min-w-0 border-s border-line ps-5">
+          {items?.map((item) => <pre key={item.id} className="mb-1 max-h-40 overflow-auto whitespace-pre-wrap text-label text-ink-2 [overflow-wrap:anywhere]">{item.text ?? item.tool_name ?? item.kind}</pre>)}
           {error && <p role="alert" className="break-words text-label text-red">{error}</p>}
           {loading ? <p role="status" className="text-label text-ink-3">{t("chat-fulltext.loading")}</p>
             : nextSeq !== undefined && <ButtonForRange onClick={() => void load()} retry={Boolean(error)} />}

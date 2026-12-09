@@ -9,6 +9,7 @@
 import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { bytes } from "../../lib/format";
+import { replyModelName } from "../../lib/model-change";
 import { agentSummary, isLaunchReceipt, modelChipLabel, subagentCardKey, subagentEnded, subagentFor, subagentTitle, type TaskIndex } from "../../lib/tasks";
 import { openPanel, useReadOnlyFile, type Panel } from "../../lib/panel";
 import { formatTokens } from "../../lib/tokens";
@@ -197,6 +198,7 @@ function SubagentCardView({
   loadFullText,
 }: SubagentCardViewProps) {
   const { use, result } = step;
+  const detailId = useId();
   const traceId = useId();
   // The read-only archive has no panel to open a subagent's writer chat in: its "View full" stays hidden there.
   const readOnly = useReadOnlyFile();
@@ -236,6 +238,12 @@ function SubagentCardView({
   ].filter(Boolean);
   const output = notes?.findLast((n) => n.output_file)?.output_file;
   const fullSid = meta?.session_id || receipt?.session_id || (meta?.id && sid ? `${sid}@${meta.id}` : "");
+  const launch = receipt?.launch;
+  const model = launch?.actual_model || launch?.model || (typeof inp.model === "string" ? inp.model : "");
+  const speed = launch?.speed || (typeof inp.speed === "string" ? inp.speed : "");
+  const speedLabel = speed === "standard" ? t("lib-agent-settings.speed_standard") : speed === "fast" ? t("chat-sessiondialogs.speed_fast") : speed;
+  const roleMeta = role === undefined ? "" : [m.model || (model ? replyModelName(model) : ""), speedLabel].filter(Boolean).join(" · ");
+  const roleTitle = role !== undefined && typeof inp.title === "string" && inp.title !== prompt && inp.title !== summary ? inp.title : "";
   const openFull = () => {
     if (!fullSid || onOpenFull === null) return;
     const target: SubagentCardPanel = { kind: "subagent", mid: receipt?.machine_id || mid, sid: fullSid, parentMid: mid, parentSid: sid, call, from: "card" };
@@ -244,7 +252,13 @@ function SubagentCardView({
   };
   const details = (
       <Collapse open={open} lazy>
-        <div className="mt-1 mr-3.5 mb-2.5 ml-11 border-l-2 border-tool-rail pl-3 text-[13px] leading-5 text-ink-2" data-subagent-details>
+        <div id={role !== undefined ? detailId : undefined} className={cx(
+          "mt-1 mb-2.5 leading-5 text-ink-2",
+          role === undefined ? "mr-3.5 ml-11 border-l-2 border-tool-rail pl-3 text-[13px]"
+            : "ms-2 min-w-0 border-s-2 border-tool-rail ps-3 pe-2 text-meta",
+        )} data-subagent-details>
+          {roleTitle && <p className="mb-1 font-medium text-ink [overflow-wrap:anywhere]">{roleTitle}</p>}
+          {roleMeta && <p className="mb-1 text-label text-ink-3 [overflow-wrap:anywhere] sm:hidden">{roleMeta}</p>}
           <StepTelemetry items={stepItems} durationMs={tookMs} className="mb-1.5" />
           {summary && prompt && summary !== prompt && <p className="mb-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{summary}</p>}
           {(prompt || summary) && <p className="mb-1 whitespace-pre-wrap [overflow-wrap:anywhere]" data-subagent-prompt>{prompt || summary}</p>}
@@ -282,15 +296,12 @@ function SubagentCardView({
       </Collapse>
   );
   if (role !== undefined) {
-    const launch = receipt?.launch;
-    const model = m.model || launch?.actual_model || launch?.model || (typeof inp.model === "string" ? inp.model : "");
-    const speed = launch?.speed || (typeof inp.speed === "string" ? inp.speed : "");
     return (
       <section className="min-w-0" data-collaboration-role={role}>
         <CollaborationHeader name={launch?.preset_display_name || launch?.preset || role || t("chat-lines.collaborator")} running={running}
           failed={status === "failed" || status === "stopped"}
           status={running ? t("chat-lines.supervision_running") : status === "completed" ? t("chat-lines.supervision_done") : undefined}
-          open={open} onToggle={onToggle} meta={[model, speed].filter(Boolean).join(" · ")} />
+          open={open} controls={open ? detailId : undefined} onToggle={onToggle} meta={roleMeta} />
         {details}
       </section>
     );

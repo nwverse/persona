@@ -2,7 +2,7 @@ import { DisclosureHeader } from "../../ui/DisclosureSection";
 import { t } from "../../i18n";
 
 export function CollaborationHeader({
-  name, running, failed, open, onToggle, meta, status,
+  name, running, failed, open, onToggle, meta, status, controls,
 }: {
   name: string;
   running: boolean;
@@ -11,13 +11,16 @@ export function CollaborationHeader({
   onToggle: () => void;
   meta?: string;
   status?: string;
+  controls?: string;
 }) {
   return (
-    <DisclosureHeader open={open} onToggle={onToggle} chevron="end" chevronSize={14} className="touch-hit flex w-full min-w-0 items-center gap-1.5 rounded-control py-1 text-[length:var(--chat-secondary)] whitespace-nowrap text-ink-3 hover:text-ink-2">
-      <span className="max-w-[52%] min-w-0 shrink-0 truncate text-accent-ink">@{name.replace(/^@/, "")}</span>
-      <span aria-hidden>{" · "}</span>
-      <span className="min-w-0 truncate">{status ?? t(failed ? "chat-lines.background_failed" : running ? "chat-lines.background_running" : "chat-lines.background_done")}</span>
-      {meta && <span className="ml-auto min-w-0 truncate max-sm:hidden">{meta}</span>}
+    <DisclosureHeader open={open} onToggle={onToggle} controls={controls} chevronSize={14}
+      chevronClassName="text-ink-3"
+      className="touch-hit flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-[length:var(--chat-secondary)] whitespace-nowrap text-ink-2 hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent">
+      <span className="max-w-1/2 min-w-0 shrink-0 truncate font-medium text-accent-ink">@{name.replace(/^@/, "")}</span>
+      <span aria-hidden className="text-ink-3">{" · "}</span>
+      <span className={failed ? "min-w-0 truncate text-red" : "min-w-0 truncate"}>{status ?? t(failed ? "chat-lines.background_failed" : running ? "chat-lines.background_running" : "chat-lines.background_done")}</span>
+      {meta && <span className="ms-auto min-w-0 flex-1 truncate text-end text-label text-ink-3 max-sm:hidden">{meta}</span>}
     </DisclosureHeader>
   );
 }
