@@ -94,6 +94,14 @@ func newServiceWithHub(st *observedStore, hub testHub) *assistant.Service {
 	return assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}})
 }
 
+// checklistModule stands in for the Personal To-dos module: the Inbox projection only asks whether it is loaded.
+type checklistModule struct{}
+
+func (checklistModule) Info() modapi.Info {
+	return modapi.Info{ID: modapi.PersonalTodosModule, API: modapi.API, Origin: modapi.OriginBuiltin}
+}
+func (checklistModule) Register(modapi.Host) error { return nil }
+
 type testHub struct {
 	onInboxChanged func(w.InboxChanged)
 }
@@ -228,7 +236,15 @@ func TestInboxConfirmPersonalTodoPreservesPromiseID(t *testing.T) {
 	}
 }
 
+// Linked to-dos appear where the owner can open them, each once (#26743): with the Personal To-dos module loaded, the
+// checklist's items (an old untyped to-do, a personal one) are linked personal to-dos and the rest linked tasks; without
+// it, Tasks lists every owner to-do, so all of them are linked tasks and none is a linked personal to-do.
 func TestInboxListAndDetailProjectLiveAssociations(t *testing.T) {
+	t.Run("checklist off", func(t *testing.T) { projectsLiveAssociations(t, false) })
+	t.Run("checklist on", func(t *testing.T) { projectsLiveAssociations(t, true) })
+}
+
+func projectsLiveAssociations(t *testing.T, checklist bool) {
 	st := openStore(t)
 	ctx, now := t.Context(), time.Now().UTC()
 	chat := w.ExternalRef{Provider: "lark", Channel: "2", Container: w.ExternalRefNode{Kind: "chat", ID: "oc_example"}}
@@ -278,6 +294,9 @@ func TestInboxListAndDetailProjectLiveAssociations(t *testing.T) {
 	bind(thread, w.ExternalTargetTodo, "closed")
 	bind(thread, w.ExternalTargetDirection, "unrelated")
 	s := newService(st)
+	if checklist {
+		s = assistant.New(assistant.Options{Hub: testHub{}, Store: func() assistant.Store { return st }, Modules: []modapi.Module{checklistModule{}}})
+	}
 	type page struct {
 		Cursor string                `json:"cursor"`
 		Delta  bool                  `json:"delta"`
@@ -306,11 +325,18 @@ func TestInboxListAndDetailProjectLiveAssociations(t *testing.T) {
 		{ID: "follow", Title: "follow title", Phase: w.CoreTaskPhaseIdle, Via: w.InboxTaskViaEntity, Following: true, BindingID: specific, LinkState: w.TaskLinkStateConfirmed, SourceKind: w.TaskLinkSourceBinding, StatusLine: "Not started"},
 		{ID: "forward", Title: "forward title", Phase: w.CoreTaskPhaseIdle, Via: w.InboxTaskViaForward, LinkState: w.TaskLinkStateConfirmed, SourceKind: w.TaskLinkSourceForward, StatusLine: "Not started"},
 	}
+	wantPersonal := []w.InboxLinkedPersonalTodo{{ID: "legacy", Title: "legacy title"}, {ID: "personal", Title: "personal title", Done: true}}
+	if !checklist {
+		want = append(want,
+			w.InboxLinkedTask{ID: "legacy", Title: "legacy title", Phase: w.CoreTaskPhaseIdle, Via: w.InboxTaskViaLink, LinkState: w.TaskLinkStateConfirmed, SourceKind: w.TaskLinkSourcePlan, StatusLine: "Not started"},
+			w.InboxLinkedTask{ID: "personal", Title: "personal title", Phase: w.CoreTaskPhaseDone, Via: w.InboxTaskViaLink, LinkState: w.TaskLinkStateConfirmed, SourceKind: w.TaskLinkSourcePlan, StatusLine: "Done"})
+		wantPersonal = nil
+	}
 	if !reflect.DeepEqual(detail.LinkedTasks, want) {
 		t.Fatalf("linked_tasks: got %+v, want %+v", detail.LinkedTasks, want)
 	}
-	if got := detail.LinkedPersonalTodos; len(got) != 2 || got[0].ID != "legacy" || got[0].Done || got[1].ID != "personal" || !got[1].Done {
-		t.Fatalf("linked_personal_todos: %+v", got)
+	if got := detail.LinkedPersonalTodos; !reflect.DeepEqual(got, wantPersonal) {
+		t.Fatalf("linked_personal_todos: got %+v, want %+v", got, wantPersonal)
 	}
 	if e := detail.ExternalEntities; len(e) != 2 || e[0].Ref != thread || e[1].Ref != chat || e[0].DefaultBind || e[1].DefaultBind || e[0].DeliveryRoute != w.InboxEntitySupervisorFirst || e[1].DeliveryRoute != w.InboxEntitySupervisorFirst {
 		t.Fatalf("external_entities: %+v", e)
