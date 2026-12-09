@@ -648,7 +648,7 @@ func TestStreamTranslationFirstPieceBeforeTheModelEnds(t *testing.T) {
 	}
 }
 
-// A poll with nothing new waits at most translatePollHold and answers with no events and the same cursor.
+// A poll with nothing new waits at most inboxtranslate.PollHold and answers with no events and the same cursor.
 func TestStreamTranslationPollHoldsBriefly(t *testing.T) {
 	old := inboxtranslate.PollHold
 	inboxtranslate.PollHold = 200 * time.Millisecond
@@ -713,7 +713,7 @@ func TestStreamTranslationResumesAfterAFailure(t *testing.T) {
 	}
 }
 
-// Cancelling stops the model's request at once; a client that stops polling is noticed after translateIdle.
+// Cancelling stops the model's request at once; a client that stops polling is noticed after inboxtranslate.ClientIdle.
 func TestStreamTranslationCancelStopsTheModel(t *testing.T) {
 	for _, how := range []string{"cancel", "idle"} {
 		t.Run(how, func(t *testing.T) {
