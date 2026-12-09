@@ -33,6 +33,9 @@ func DecodeParams(method string, raw json.RawMessage, out any) error {
 // ordinary limit (a speaker timeline).
 func DecodeParamsLimit(method string, raw json.RawMessage, out any, limit int64) error {
 	if int64(len(raw)) > limit || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		if limit == defaultRPCParamsLimit {
+			return kbInvalidParams(method, "expected an object of at most 1 MiB")
+		}
 		return kbInvalidParams(method, fmt.Sprintf("expected an object of at most %d bytes", limit))
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
