@@ -1,11 +1,8 @@
-// Package titletag holds the rules for the owner's leading bracket prefix on generated titles
-// (e.g. "[体验测试]"): extracting the label from the start of the first message and placing it
-// immediately before the topic of a "MMDD | kind | topic" title. It is pure and stateless; the
-// assistant root package calls it while assembling conversation and agent titles
-// (docs/server/architecture.md "The assistant root package").
-//
-//persona:layer library
-package titletag
+// This file holds the owner's leading bracket-prefix rules for generated titles (e.g. "[体验测试]"):
+// extracting the label from the start of the first message and placing it immediately before the
+// topic of a "MMDD | kind | topic" title. Pure and stateless; the assistant root package calls
+// these while assembling conversation and agent titles.
+package titleguard
 
 import (
 	"strings"

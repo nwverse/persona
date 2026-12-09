@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/titleguard"
-	"github.com/nwverse/persona/server/internal/assistant/titletag"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -651,7 +650,7 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		if topic == "" {
 			topic = "新对话"
 		}
-		return titletag.Compose(day, titleFallback, topic, titletag.LeadingTag(first.User)), final, answered && (thin || genericTitleText.MatchString(topic))
+		return titleguard.Compose(day, titleFallback, topic, titleguard.LeadingTag(first.User)), final, answered && (thin || genericTitleText.MatchString(topic))
 	}
 	if first.User == "" && len(first.Contexts) == 0 && !refining {
 		return fallback(false, false)
@@ -699,12 +698,12 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			return "", true, false
 		}
 		if ok && !leaked {
-			return titletag.Compose(day, kind, topic, titletag.LeadingTag(first.User)), true, thin || generic
+			return titleguard.Compose(day, kind, topic, titleguard.LeadingTag(first.User)), true, thin || generic
 		}
 		if misformed {
 			if kind != "" && topic != "" && !leaked { // a known kind and a topic that is still too long: cut it
 				topic = cutRunes(topic, max)
-				return titletag.Compose(day, kind, topic, titletag.LeadingTag(first.User)), true, thin || genericTitleText.MatchString(topic)
+				return titleguard.Compose(day, kind, topic, titleguard.LeadingTag(first.User)), true, thin || genericTitleText.MatchString(topic)
 			}
 			return fallback(true, true)
 		}

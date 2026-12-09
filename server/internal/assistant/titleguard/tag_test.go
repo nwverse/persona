@@ -1,4 +1,4 @@
-package titletag
+package titleguard
 
 import (
 	"strings"
