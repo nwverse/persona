@@ -32,14 +32,35 @@ func (s *Service) durableHistory() *durablehistory.Component {
 	return s.history.Load()
 }
 
-// The names the rest of the package reads durable history by, each forwarding to the component, so that no caller
-// changes (files of the to-do, task and supervise lane among them).
+// The names the rest of the package reads durable history by, each forwarding to the component so that its callers
+// compile unchanged. They are the move's debt, listed in durablehistory.map's header: each goes once its callers name
+// the component themselves (durablehistory.X, s.durableHistory().X).
+
+// Read by files of the to-do, task and supervise lane (#19908), which the move leaves as they are; these go when that
+// lane can name the component. The three types: supervise_owner_result.go, supervise_owner_compact.go,
+// organization_snapshot_sources.go, todo_context_snapshot.go and their tests; the four methods:
+// supervise_owner_result.go.
 type (
 	conversationHistoryStore = durablehistory.PageStore
 	historyPage              = durablehistory.Page
 	historyParams            = durablehistory.Params
 )
 
+func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
+	return s.durableHistory().DB(ctx)
+}
+func (s *Service) historyDirty(k searchKey) bool {
+	return s.durableHistory().Dirty(k.machine, k.session)
+}
+func (s *Service) historyDurableRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.durableHistory().DurableRead(ctx)
+}
+func (s *Service) historyMachineOffline(ctx context.Context, machine string) bool {
+	return s.durableHistory().MachineOffline(ctx, machine)
+}
+
+// Read only by files outside #19908's lane: kept so that the move changes none of them (historyWake alone has a dozen)
+// and the root's tests keep their lines; a caller names the component when it is next edited.
 const (
 	conversationHistoryKey = durablehistory.SettingKey
 	historyProbeInterval   = durablehistory.ProbeInterval
@@ -54,15 +75,6 @@ var (
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return s.durableHistory().Answer(ctx, machine, method, raw)
 }
-func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
-	return s.durableHistory().DB(ctx)
-}
-func (s *Service) historyDirty(k searchKey) bool {
-	return s.durableHistory().Dirty(k.machine, k.session)
-}
-func (s *Service) historyDurableRead(ctx context.Context) (context.Context, context.CancelFunc) {
-	return s.durableHistory().DurableRead(ctx)
-}
 func (s *Service) historyGeneration(ctx context.Context, machine, sid string, through int) (string, error) {
 	return s.durableHistory().Generation(ctx, machine, sid, through)
 }
@@ -71,9 +83,6 @@ func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStor
 }
 func (s *Service) historyKnown(ctx context.Context, machine, sid string) bool {
 	return s.durableHistory().Known(ctx, machine, sid)
-}
-func (s *Service) historyMachineOffline(ctx context.Context, machine string) bool {
-	return s.durableHistory().MachineOffline(ctx, machine)
 }
 func (s *Service) historyRemember(ctx context.Context, st conversationHistoryStore, machine, sid string, previous *db.ConversationHistory, p historyParams, page historyPage, revision int64) error {
 	return s.durableHistory().Remember(ctx, st, machine, sid, previous, p, page, revision)
