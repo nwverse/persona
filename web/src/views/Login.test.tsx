@@ -201,7 +201,7 @@ describe("Login", () => {
     expect(field.getAttribute("aria-invalid")).toBe("true");
   });
 
-  it("does not reserve a permanent error slot under the field: the empty alert has no fixed height or top margin (n9)", async () => {
+  it("does not reserve a permanent error slot under the field: the empty alert has no fixed height or top margin (#27390)", async () => {
     act(() => root.render(<Login onDone={() => {}} />));
     const slot = host.querySelector<HTMLElement>("#login-link-error")!;
     expect(slot).not.toBeNull();

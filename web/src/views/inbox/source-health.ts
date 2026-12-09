@@ -4,8 +4,7 @@ import type { MailAccount } from "../../lib/agent-settings";
 import { getToken } from "../../lib/api";
 import { isEnabled, listConnectors, storesData } from "../../lib/connectors";
 import { readIntegrationsCatalog, supportsIntegrationsProjection } from "../../lib/integrations-projection";
-import type { IntegrationCatalog } from "../../lib/integrations-projection-wire";
-import { INTEGRATION_SUBSCRIPTION_ALERT_STATES } from "../../lib/integrations-projection-wire";
+import { INTEGRATION_SUBSCRIPTION_ALERT_STATES, type IntegrationAvailability, type IntegrationCatalog } from "../../lib/integrations-projection-wire";
 import { useMailboxEnabled } from "../../lib/mail";
 import { useShownManager } from "../../lib/manager-choice";
 import { ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
@@ -29,25 +28,59 @@ function connectorView(id: string, extension?: string): IntegrationView {
   return { kind: "connector", id };
 }
 
+/** Only the server-marked "never configured" state is the neutral connect entry; any other needs_setup reason
+ *  (signed out after setup, missing permission) or unavailable state is a real problem the banner must report. */
+function isNeverConfigured(a?: IntegrationAvailability | null): boolean {
+  return Boolean(a && a.state === "needs_setup" && a.reason === "not_configured");
+}
+
 /**
- * Inbox Sources already decides which built-ins are active and whether their last pull worked. A source the
- * Integrations catalog classifies as `needs_setup` was never set up (Settings shows "Not set up"): its connect entry
- * owns that state, so it is not an outage and the banner stays silent. A configured source that genuinely fails is
- * still `reading: false` and is reported.
+ * Resolve the catalog availability that owns one graph builtin source, matched by resource kind and ownership —
+ * never by a global id set across kinds. An extension-owned connector is folded into its parent extension's
+ * `capability_availability` for the data capability; a hub built-in is a catalog connector or a host service alias
+ * (mail/lark). Returns undefined when the catalog cannot identify the source, which keeps the fail-safe banner.
  */
-async function sourceGraphProblems(client: ScopedAssistantClient, catalog?: IntegrationCatalog | null): Promise<SourceProblem[]> {
-  const graph = await client.request<SourcesGraph>("/subscriptions/-/graph");
-  const setupOnly = new Set<string>(
-    (catalog?.items ?? [])
-      .filter((item) => item.availability.state === "needs_setup")
-      .map((item) => String(item.ref.id)),
-  );
+function graphSourceAvailability(
+  source: SourcesGraph["sources"][number],
+  graph: SourcesGraph,
+  catalog: IntegrationCatalog | null | undefined,
+): IntegrationAvailability | undefined {
+  if (!catalog) return undefined;
+  const id = source.id.startsWith("b.") ? source.id.slice(2) : source.id;
+  const read = graph.reads.find((r) => r.id === source.read);
+  const extRecord = graph.extensions.find((e) => e.id === read?.extension);
+  // The catalog names the owning extension by its real id (GraphExtension.extension); the graph key can differ.
+  const ownerExt = extRecord?.extension || (read?.extension && read.extension !== "persona" ? read.extension : "");
+  if (ownerExt) {
+    const parent = catalog.items.find((i) => i.ref.kind === "extension" && i.ref.id === ownerExt);
+    const dataCapability = parent?.capability_availability?.find((c) => c.capability === "data")?.availability;
+    return dataCapability ?? parent?.availability;
+  }
+  const sameId = catalog.items.filter((i) => (i.ref.kind === "connector" || i.ref.kind === "service") && i.ref.id === id);
+  return sameId.find((i) => i.ref.kind === "connector")?.availability
+    ?? sameId.find((i) => i.ref.kind === "service")?.availability
+    ?? sameId[0]?.availability;
+}
+
+/**
+ * Inbox Sources already decides which built-ins are active and whether their last pull worked. The graph and catalog
+ * requests start together; the catalog is only awaited once the graph answer is in. A graph source is suppressed
+ * solely when its owning catalog availability is the server's precise `not_configured` state.
+ */
+async function sourceGraphProblems(
+  client: ScopedAssistantClient,
+  catalogTask?: Promise<IntegrationCatalog | null>,
+): Promise<SourceProblem[]> {
+  const graphPromise = client.request<SourcesGraph>("/subscriptions/-/graph");
+  const graph = await graphPromise;
+  const catalog = catalogTask ? await catalogTask : null;
   return graph.sources.flatMap((source) => {
     if (source.kind !== "builtin" || source.reading !== false || !source.to.length || !source.id.startsWith("b.")) return [];
-    if (setupOnly.has(source.id.slice(2))) return [];
+    if (isNeverConfigured(graphSourceAvailability(source, graph, catalog))) return [];
+    const id = source.id.slice(2);
     const read = graph.reads.find((read) => read.id === source.read);
     const extension = graph.extensions.find((ext) => ext.id === read?.extension)?.extension;
-    return [{ name: source.name, view: connectorView(source.id.slice(2), extension) }];
+    return [{ name: source.name, view: connectorView(id, extension) }];
   });
 }
 
@@ -125,7 +158,7 @@ export function useInboxSourceIssues(): { href: string; name: string }[] {
       catalogTask ??= readIntegrationsCatalog(client).catch(() => null);
       return catalogTask;
     };
-    if (graph) reads.push(reader("sources", async () => sourceGraphProblems(client, await catalogForRefresh())));
+    if (graph) reads.push(reader("sources", () => sourceGraphProblems(client, catalogForRefresh())));
     else {
       if (connectors) reads.push(reader("connectors", () => legacyConnectorProblems(client)));
       if (mail) reads.push(reader("mail", async () => {

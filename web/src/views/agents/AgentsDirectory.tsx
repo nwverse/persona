@@ -253,7 +253,7 @@ export function AgentsDirectory({
             const folder = spaceLabel(s) || baseName(s.cwd);
             const rawPreview = rowLine(s, sessionIx[0], awaiting, finished);
             // The fallback is the session's last words as raw Markdown; the card's one line shows the plain summary
-            // the sidebar rows already use (plainMarkdown), so marks never leak into the card (#n5).
+            // the sidebar rows already use (plainMarkdown), so marks never leak into the card (#27390).
             const fallbackPreview = plainMarkdown(sessionPreview(s)).trim();
             const preview = rawPreview && !rawPreview.lead && fallbackPreview && rawPreview.text === stateName(st)
               ? undefined

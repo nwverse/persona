@@ -93,7 +93,7 @@ afterEach(() => {
 });
 
 describe("Inbox source recovery", () => {
-  it("stays silent for a built-in the catalog says is only waiting to be set up (never connected), while the connect entry owns it", async () => {
+  it("stays silent only for the precise never-configured state (needs_setup/not_configured)", async () => {
     hub.graph = {
       sources: [source("github", "GitHub", false, ["inbox"])],
       reads: [{ id: "d.persona", extension: "persona" }],
@@ -102,10 +102,121 @@ describe("Inbox source recovery", () => {
     hub.items = [{
       ref: { kind: "connector", id: "github", manager: "assistant" },
       origin: "builtin_service", name: "GitHub", capabilities: ["data"],
-      availability: { state: "needs_setup" },
+      availability: { state: "needs_setup", reason: "not_configured" },
     }];
     await mount();
     expect(banner()).toBeNull();
+  });
+
+  it.each([
+    ["configured computer offline", { state: "unavailable", reason: "not_connected" }, true],
+    ["authorization revoked after setup", { state: "unavailable", reason: "signed_out" }, true],
+    ["configured machine removed", { state: "unavailable", reason: "not_connected" }, true],
+    ["missing permission", { state: "needs_setup", reason: "no_permission" }, true],
+    ["legacy coarse needs_setup without a reason", { state: "needs_setup" }, true],
+    ["never connected", { state: "needs_setup", reason: "not_configured" }, false],
+  ])("GitHub %s -> banner %s", async (_name, availability, wantBanner) => {
+    hub.graph = {
+      sources: [source("github", "GitHub", false, ["inbox"])],
+      reads: [{ id: "d.persona", extension: "persona" }],
+      extensions: [],
+    };
+    hub.items = [{
+      ref: { kind: "connector", id: "github", manager: "assistant" },
+      origin: "builtin_service", name: "GitHub", capabilities: ["data"],
+      availability,
+    }];
+    await mount();
+    expect(Boolean(banner())).toBe(wantBanner);
+    if (wantBanner) expect(banner()?.querySelector('[role="status"]')?.textContent).toBe("Can't read GitHub");
+  });
+
+  it("does not match a same-id item of another kind", async () => {
+    hub.graph = {
+      sources: [source("github", "GitHub", false, ["inbox"])],
+      reads: [{ id: "d.persona", extension: "persona" }],
+      extensions: [],
+    };
+    // Only an extension row shares the id; the connector itself is absent/unresolved, so fail safe and warn.
+    hub.items = [{
+      ref: { kind: "extension", id: "github", manager: "assistant" },
+      origin: "installed_extension", name: "GitHub extension", capabilities: ["data"],
+      availability: { state: "needs_setup", reason: "not_configured" },
+    }];
+    await mount();
+    expect(banner()?.querySelector('[role="status"]')?.textContent).toBe("Can't read GitHub");
+  });
+
+  it("suppresses an extension-owned source from the parent's data capability never-configured state", async () => {
+    hub.graph = {
+      sources: [source("ghx", "GHX", false, ["inbox"], "d.myext-key")],
+      reads: [{ id: "d.myext-key", extension: "myext-key" }],
+      extensions: [{ id: "myext-key", extension: "myext" }],
+    };
+    hub.items = [{
+      ref: { kind: "extension", id: "myext", manager: "assistant" },
+      origin: "installed_extension", name: "My extension", capabilities: ["data"],
+      availability: { state: "available" },
+      capability_availability: [{ capability: "data", availability: { state: "needs_setup", reason: "not_configured" } }],
+    }];
+    await mount();
+    expect(banner()).toBeNull();
+  });
+
+  it("warns when an extension parent's data capability fails even though the parent is available", async () => {
+    hub.graph = {
+      sources: [source("ghx", "GHX", false, ["inbox"], "d.myext")],
+      reads: [{ id: "d.myext", extension: "myext" }],
+      extensions: [{ id: "myext", extension: "myext" }],
+    };
+    hub.items = [{
+      ref: { kind: "extension", id: "myext", manager: "assistant" },
+      origin: "installed_extension", name: "My extension", capabilities: ["data"],
+      availability: { state: "available" },
+      capability_availability: [{ capability: "data", availability: { state: "unavailable", reason: "runtime_error" } }],
+    }];
+    await mount();
+    expect(banner()?.querySelector('[role="status"]')?.textContent).toBe("Can't read GHX");
+  });
+
+  it.each(["mail", "lark"])("resolves the %s graph source to the service catalog alias", async (id) => {
+    hub.graph = {
+      sources: [source(id, id[0].toUpperCase() + id.slice(1), false, ["inbox"])],
+      reads: [{ id: "d.persona", extension: "persona" }],
+      extensions: [],
+    };
+    hub.items = [{
+      ref: { kind: "service", id, manager: "assistant" },
+      origin: "builtin_service", name: id, capabilities: ["data"],
+      availability: { state: "needs_setup", reason: "not_configured" },
+    }];
+    await mount();
+    expect(banner()).toBeNull();
+  });
+
+  it("issues the graph and catalog requests together before either resolves", async () => {
+    let resolveGraph: (v: unknown) => void = () => {};
+    let resolveCatalog: (v: unknown) => void = () => {};
+    const graphPending = new Promise((res) => { resolveGraph = res; });
+    const catalogPending = new Promise((res) => { resolveCatalog = res; });
+    const paths: string[] = [];
+    hub.request.mockReset().mockImplementation(async (path: string) => {
+      paths.push(path);
+      if (path === "/subscriptions/-/graph") return graphPending;
+      if (path === "/assistant/integrations") return catalogPending;
+      return { items: [], availability: [], counts: {} };
+    });
+    await mount();
+    expect(paths).toContain("/subscriptions/-/graph");
+    expect(paths).toContain("/assistant/integrations");
+    // Both are in flight; the UI has not produced a banner yet.
+    expect(banner()).toBeNull();
+    await act(async () => {
+      resolveGraph({ sources: [], reads: [], extensions: [] });
+      resolveCatalog({ items: [], availability: [], counts: {} });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
   });
 
   it("still warns when a configured built-in fails to read, even though its graph reading flag is false", async () => {
