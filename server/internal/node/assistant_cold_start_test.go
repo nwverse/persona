@@ -10,7 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -378,9 +377,10 @@ func TestAssistantColdStartCallerDeadlineKeepsCause(t *testing.T) {
 }
 
 // A caller deadline that passes while the send prepares its start (here a launcher whose probe takes half a second)
-// starts no process and says so, with the stage and the time waited, instead of starting one only to stop it at its
-// first settings request with a bare "context deadline exceeded" (#27938).
-func TestAssistantColdStartDeadlineInPreparationStartsNothing(t *testing.T) {
+// is named so when the start's first settings request then fails, with the time the send had waited: not a bare
+// "context deadline exceeded", nor a shell stage it never reached (#27938). The send goes on as before: the process
+// starts, and the node stops it without writing the message.
+func TestAssistantColdStartDeadlineInPreparationNamesTheStage(t *testing.T) {
 	f := cliTest(t)
 	home := os.Getenv("HOME")
 	writeFile(t, filepath.Join(home, ".zshrc"), "function slow { sleep 0.5; command claude \"$@\"; }\n")
@@ -389,16 +389,19 @@ func TestAssistantColdStartDeadlineInPreparationStartsNothing(t *testing.T) {
 	defer cancel()
 	_, err := f.n.assistantSend(ctx, "", t.TempDir(), "slow", "hello", nil, "acceptEdits", "high", cliExec())
 	var re *rpc.Error
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &re) || re.Code != devicewire.CodeDeadline {
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &re) {
 		t.Fatalf("deadline error = %#v", err)
 	}
-	for _, want := range []string{"启动准备超时", "还没启动助手", "已等"} {
+	for _, want := range []string{"停止了助手", "启动准备超时", "已等"} {
 		if !strings.Contains(re.Message, want) {
 			t.Fatalf("deadline error missing %q: %s", want, re.Message)
 		}
 	}
-	if got := f.file("cli-argv") + f.file("stdin.jsonl"); got != "" {
-		t.Fatalf("a send past its deadline started claude: %q", got)
+	if strings.Contains(re.Message, "context deadline exceeded") || strings.Contains(re.Message, "shell") {
+		t.Fatalf("deadline error names no preparation: %s", re.Message)
+	}
+	if strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
+		t.Fatal("the message was written after its deadline")
 	}
 	// The probe's shell goes on without the caller: let it finish before the home goes away.
 	if _, err := f.n.keptProbe(context.Background(), "slow"); err != nil {
@@ -419,6 +422,14 @@ func TestAssistantControlPastDeadlineKeepsStage(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "已等") {
 		t.Fatalf("past deadline names no wait: %v", err)
+	}
+	// The send's settings requests after a preparation that used the deadline up name the preparation instead.
+	_, err = p.controlAnswer(preparationSpent(past, time.Now().Add(-1500*time.Millisecond)), map[string]any{"subtype": "set_permission_mode"})
+	if !errors.As(err, &timeout) || timeout.stage != "preparation_timeout" || timeout.wait < time.Second || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("past deadline after preparation = %#v", err)
+	}
+	if live := context.Background(); preparationSpent(live, time.Now()) != live {
+		t.Fatal("a live context was marked as spent in preparation")
 	}
 	cancelled, stop := context.WithCancel(context.Background())
 	stop()

@@ -1613,12 +1613,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	fresh := p == nil
 	if p == nil {
-		// Preparation (the launcher probe above all) may have used up the caller's deadline: a process started now
-		// could only be stopped again at its first settings request, with no stage in the error (#27938).
-		if err := startExpired(ctx, timing.start); err != nil {
-			timing.mark("start_expired", false)
-			return "", err
-		}
 		if resume {
 			n.logf("assistant %s: starts its process (%s)", short(id), why)
 		}
@@ -1723,7 +1717,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var modec chan error
 	if p.agent == "claude" {
 		modec = make(chan error, 1)
-		go func() { modec <- n.syncAssistantModes(ctx, p) }()
+		modesCtx := preparationSpent(ctx, timing.start)
+		go func() { modec <- n.syncAssistantModes(modesCtx, p) }()
 	}
 	var live string
 	var stoppedNote string

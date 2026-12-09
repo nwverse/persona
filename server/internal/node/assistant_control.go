@@ -8,10 +8,8 @@ import (
 	"io"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 var (
@@ -41,24 +39,17 @@ func (e *assistantControlTimeoutError) Error() string {
 
 func (e *assistantControlTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
-// assistantStartExpired is a send whose caller's deadline passed while it prepared a process it then did not start
-// (#27938): the launcher probe can take the whole deadline on a loaded computer. It is the call's deadline on the wire
-// and context.DeadlineExceeded with the stage and the time waited in Go.
-type assistantStartExpired struct {
-	refused *rpc.Error
-	timeout *assistantControlTimeoutError
-}
+// preparationSpentKey holds how long a send had been preparing when it found the caller's deadline gone.
+type preparationSpentKey struct{}
 
-func (e *assistantStartExpired) Error() string   { return e.refused.Error() }
-func (e *assistantStartExpired) Unwrap() []error { return []error{e.refused, e.timeout} }
-
-// startExpired is that error when ctx's deadline has passed since began, nil otherwise.
-func startExpired(ctx context.Context, began time.Time) error {
+// preparationSpent is ctx for a send's settings requests: marked with the time since began when the caller's deadline
+// passed in preparation (#27938; the launcher probe can take all of it on a loaded computer), so the request that then
+// fails says so instead of naming a stage it never reached. The send still goes on as before.
+func preparationSpent(ctx context.Context, began time.Time) context.Context {
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil
+		return ctx
 	}
-	timeout := &assistantControlTimeoutError{stage: "preparation_timeout", wait: time.Since(began)}
-	return &assistantStartExpired{refused: &rpc.Error{Code: devicewire.CodeDeadline, Message: timeout.Error()}, timeout: timeout}
+	return context.WithValue(ctx, preparationSpentKey{}, time.Since(began))
 }
 
 type assistantControlResponse struct {
@@ -101,12 +92,16 @@ func (p *assistantProc) controlAnswer(ctx context.Context, request map[string]an
 		return &assistantControlTimeoutError{stage: stage, wait: time.Since(started)}
 	}
 	if err := ctx.Err(); err != nil {
-		// A caller deadline that passed before this request keeps its phase and wait too (#27938): the bare context
-		// error named no stage. A cancellation stays as it is.
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, timedOut()
+		// A caller deadline that passed before this request names a stage and a wait too (#27938): the bare context
+		// error named none. The send's preparation when it used the deadline up, else this request's own stage. A
+		// cancellation stays as it is.
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
 		}
-		return nil, err
+		if spent, ok := ctx.Value(preparationSpentKey{}).(time.Duration); ok {
+			return nil, &assistantControlTimeoutError{stage: "preparation_timeout", wait: spent}
+		}
+		return nil, timedOut()
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
