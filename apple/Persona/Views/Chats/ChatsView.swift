@@ -5773,8 +5773,7 @@ struct QuietSpaceCardHead: View {
         } trailing: {
             HStack(spacing: Theme.Space.s) {
                 Text(WhenText.text(of: group.updatedAt(feed))).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-                ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(open ? 90 : 0))
+                FoldChevron(folded: !open)
             }
         } detail: {
             EmptyView()
@@ -5976,7 +5975,9 @@ private struct AgentsDestinations: ViewModifier {
             .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
             .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
-            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in ArchivedAgentsView(deps: .shared).splitDetailPage() }
+            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in
+                ArchivedAgentsView(deps: .shared) { path.append($0) }.splitDetailPage()
+            }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
             .navigationDestination(for: PersonalAgentsRoute.self) { _ in PersonalAgentListView().splitDetailPage() }
