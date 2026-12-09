@@ -336,6 +336,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(s.settings(ctx).foldRoutineRelayReplies()), nil
 			},
 			set: s.setFoldRoutineRelayReplies},
+		{Setting: settings.ManagerEntry("assistant.main_background_holds_turn", getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).mainBackgroundHoldsTurn()), nil
+			},
+			set: s.setMainBackgroundHoldsTurn},
 		{Setting: settings.ManagerEntry("assistant.main_compact_window", getSet),
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(mainCompactWindowOf(s.settings(ctx))), nil
@@ -896,7 +901,7 @@ func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call Tool
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Private: s.justMeNow(call.MachineID, call.SessionID), Summary: proposal}
 	return settings.AutoReversible(ctx, s.fleetStore(), s.logf,
-		settings.AutoReversibleSave[Settings]{Update: s.updateSettingsChecked, Changed: s.settingsChanged},
+		settings.NewAutoReversibleSave(s.updateSettingsChecked, s.settingsChanged),
 		card, key, action, switchKey, class,
 		r.toolName, r.operation, r.restoreTool, r.restoreArgs, r.before, r.after, r.checkRaw,
 		r.applied, r.customSave, r.afterSave, r.assign, r.current)
@@ -1355,6 +1360,14 @@ func (s *Service) setFoldRoutineRelayReplies(ctx context.Context, v json.RawMess
 	return s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return s.settings(ctx).foldRoutineRelayReplies() }, "assistant.fold_routine_relay_replies is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_fold_routine_relay_replies", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.FoldRoutineRelayReplies }, "assistant.fold_routine_relay_replies is %v for routine reports in the main conversation.")
+}
+
+func (s *Service) setMainBackgroundHoldsTurn(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return s.settings(ctx).mainBackgroundHoldsTurn() },
+		"assistant.main_background_holds_turn is unchanged", func(l i18n.Lang, before, after string) string {
+			return i18n.T(l, "assistant-settings_tool.change_main_background_holds_turn", i18n.Args{"before": before, "after": after})
+		}, func(v *Settings) **bool { return &v.MainBackgroundHoldsTurn },
+		"assistant.main_background_holds_turn is %v: background messages into the main conversation wait for the owner's own next message there instead of starting a round.")
 }
 
 func (s *Service) setRecentTaskChats(ctx context.Context, v json.RawMessage) (*ownChange, error) {
