@@ -346,12 +346,23 @@ func TestAssistantColdStartDormantSpareBudget(t *testing.T) {
 func TestAssistantColdStartCallerDeadlineKeepsCause(t *testing.T) {
 	f := cliTest(t)
 	controlFile(t, f, "control-hold", "")
-	// The second is for the held settings request. The launcher probe is kept before it starts, as on a computer whose
-	// shell files nobody just wrote: a loaded machine otherwise spent it all in preparation (#27938, the next test).
-	warmLauncherProbe(t, f.n, "claude")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, err := f.n.assistantSend(ctx, "", t.TempDir(), "claude", "hello", nil, "acceptEdits", "high", cliExec())
+	// The caller's deadline ends while Claude holds the settings request, however long a loaded machine took to get
+	// there: a fixed second went on the launcher probe and the process start instead (#27938, the next test).
+	ctx, deadline := newManualDeadlineContext(context.Background())
+	done := make(chan error, 1)
+	cwd := t.TempDir()
+	go func() {
+		_, err := f.n.assistantSend(ctx, "", cwd, "claude", "hello", nil, "acceptEdits", "high", cliExec())
+		done <- err
+	}()
+	cliWait(t, "the held settings request", func() bool { return f.file("control-waiting") != "" })
+	deadline()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the send did not end at its deadline")
+	}
 	var re *rpc.Error
 	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &re) {
 		t.Fatalf("deadline error = %v", err)
@@ -413,18 +424,6 @@ func TestAssistantControlPastDeadlineKeepsStage(t *testing.T) {
 	stop()
 	if _, err := p.controlAnswer(cancelled, map[string]any{"subtype": "set_permission_mode"}); err != context.Canceled {
 		t.Fatalf("cancelled = %#v", err)
-	}
-}
-
-// warmLauncherProbe keeps launcher's probe for the fake home, dating back the files cliTest just wrote (a probe is
-// kept only once its shell files are settled), so a send's preparation runs no login shell.
-func warmLauncherProbe(t *testing.T, n *Node, launcher string) {
-	t.Helper()
-	home := os.Getenv("HOME")
-	settleFile(t, filepath.Join(home, ".zshrc"))
-	settleFile(t, filepath.Join(home, "bin", "claude"))
-	if _, err := n.keptProbe(context.Background(), launcher); err != nil {
-		t.Fatalf("launcher probe: %v", err)
 	}
 }
 
