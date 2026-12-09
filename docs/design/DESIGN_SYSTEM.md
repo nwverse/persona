@@ -3444,7 +3444,10 @@ The dialog serves everyday owners: plain words, never enrollment, owners, hubs' 
   A new link is copied as it is made and marked. Stopped and expired links fold under one header.
 - **A short form.** Messages (All, From a message, Choose) on the shared segmented track; the latest messages and the
   picker rows render the message's Markdown (share-preview components, clamped to three lines with a fade), never a
-  stripped copy, so no character is lost. Two switches: Include work details and Keep adding new messages, the same
+  stripped copy, so no character is lost. The speaker word is kind-specific: an assistant-conversation share names the
+  assistant with the same name as the header badge ("Persona" when the snapshot omits it), while an Agent-session share
+  keeps the generic Agent role word; the owner is "You". The same words label the dialog preview and the public viewer's
+  per-message headings. Two switches: Include work details and Keep adding new messages, the same
   for both kinds. Expiry and where the page opens fold under **Link settings**, whose header says the current
   choice; creating and editing use the same expiry choices (editing adds Keep, and days past the 30-day cap are off).
 - **Optional preview, no checkboxes.** Preview opens the exact public content; nothing requires it. An HTTP sharing

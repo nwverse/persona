@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { publicPage } from "./api";
 import { createTranslator, resolveLanguage } from "./i18n";
-import { edgeLoaderView, footerView, headerView, jumpControlsView, messageAnchorId, messageView, parseMessageHash, workSummaryLabel } from "./render";
+import { edgeLoaderView, footerView, headerView, jumpControlsView, messageAnchorId, messageView, parseMessageHash, speakerLabel, speakerLabels, workSummaryLabel } from "./render";
 import type { PublicSharePage } from "./types";
 
 const en = createTranslator("en");
@@ -345,5 +345,62 @@ describe("public-share language selection", () => {
     const busyLoader = edgeLoaderView("newer", true, true, zh, vi.fn());
     expect(busyLoader.querySelector("button")?.textContent).toBe("正在加载更新的消息…");
     expect(busyLoader.querySelector("button")?.disabled).toBe(true);
+  });
+});
+
+describe("speaker labels by share kind", () => {
+  const assistantPage: PublicSharePage = {
+    revision: 1, content_version: 1, open_at: "start", publication_status: "live", poll_after_seconds: 15,
+    agent_label: "Persona", model: "seed-lite", messages: [], next_cursor: null,
+    before_cursor: null, after_cursor: null, has_older: false, has_newer: false,
+  };
+  const agentPage: PublicSharePage = {
+    ...assistantPage,
+    agent: "claude",
+    agent_label: "Claude Code",
+    model: "claude-sonnet-5",
+  };
+  const unnamedAssistantPage: PublicSharePage = { ...assistantPage, agent_label: undefined };
+
+  it("names the Persona assistant with the header name on an assistant-conversation share", () => {
+    expect(speakerLabel(assistantPage, "assistant", en)).toBe("Persona");
+    expect(speakerLabel(unnamedAssistantPage, "assistant", en)).toBe("Persona");
+    expect(speakerLabel(null, "assistant", en)).toBe("Agent");
+    expect(speakerLabel(assistantPage, "user", en)).toBe("You");
+  });
+
+  it("keeps the generic Agent word on an Agent-session share", () => {
+    expect(speakerLabel(agentPage, "assistant", en)).toBe("Agent");
+    expect(speakerLabel(agentPage, "user", en)).toBe("You");
+  });
+
+  it("keeps the role words localized while the Persona name stays the brand", () => {
+    expect(speakerLabel(assistantPage, "assistant", ja)).toBe("Persona");
+    expect(speakerLabel(agentPage, "assistant", ja)).toBe("エージェント");
+    expect(speakerLabel(assistantPage, "assistant", zh)).toBe("Persona");
+    expect(speakerLabel(agentPage, "assistant", zh)).toBe("助手");
+    expect(speakerLabel(agentPage, "user", zh)).toBe("用户");
+  });
+
+  it("resolves one label set per page for the thread", () => {
+    expect(speakerLabels(assistantPage, en)).toEqual({ user: "You", assistant: "Persona" });
+    expect(speakerLabels(agentPage, en)).toEqual({ user: "You", assistant: "Agent" });
+  });
+
+  it("renders the resolved speaker name as the visible heading of each message", () => {
+    const labels = speakerLabels(assistantPage, en);
+    const assistant = messageView({ message_id: "a-1", role: "assistant", text: "I use seed-lite." }, en, { labels });
+    const heading = assistant.querySelector("h2.share-speaker")!;
+    expect(heading.textContent).toBe("Persona");
+    expect(heading.className).toContain("share-speaker-assistant");
+    expect(heading.classList.contains("sr-only")).toBe(false);
+
+    const user = messageView({ message_id: "u-1", role: "user", text: "Which model?" }, en, { labels });
+    expect(user.querySelector("h2.share-speaker")?.textContent).toBe("You");
+  });
+
+  it("defaults to the generic role word when no page labels are supplied", () => {
+    const assistant = messageView({ message_id: "a-1", role: "assistant", text: "Done." }, en);
+    expect(assistant.querySelector("h2")?.textContent).toBe("Agent");
   });
 });
