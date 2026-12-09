@@ -19,11 +19,9 @@ func TestLogicalHistoryPageForwardCatchUpAndFromSeqContract(t *testing.T) {
 	seg1.SourceHistory = "h1"
 	seg1.Offset = 0
 	seg1.FrozenEnd = &frozenEnd
-
 	seg2 := reloadSegment("seg-2", 2, "target-chat", "codex", "codex", "active")
 	seg2.SourceHistory = "h2"
 	seg2.Offset = 6
-
 	conv := &db.LogicalConversation{
 		MachineID: "server",
 		SessionID: "main-chat",

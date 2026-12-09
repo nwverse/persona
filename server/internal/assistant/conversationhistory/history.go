@@ -20,12 +20,15 @@ import (
 	"errors"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 )
 
@@ -43,6 +46,29 @@ const DefaultOrigin = "user"
 
 // ErrNotFound is returned by Find when neither the live list nor the node history window contains the id.
 var ErrNotFound = errors.New("conversationhistory: conversation not found")
+
+// ErrLogicalUnavailable means one id's logical identity is deleted, ambiguous or otherwise not safely resolvable.
+// A whole-index read failure is returned as its own error instead, so a transient outage cannot become "unknown".
+var ErrLogicalUnavailable = errors.New("conversationhistory: logical conversation unavailable")
+
+func invalidParams(method, message string) error {
+	return &rpc.Error{Code: bus.CodeInvalidParams, Message: method + ": " + message}
+}
+
+// ParseTimeParam decodes an optional RFC 3339 request bound, naming the method and field in invalid_params errors.
+func ParseTimeParam(method, name, value string, required bool) (time.Time, error) {
+	if value == "" {
+		if required {
+			return time.Time{}, invalidParams(method, name+" is required (an RFC 3339 time)")
+		}
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, invalidParams(method, name+" must be an RFC 3339 time")
+	}
+	return t, nil
+}
 
 // CallFunc is the assistant Service's node call (Service.call), injected to keep this package independent of
 // the root package.
@@ -149,6 +175,110 @@ func (o *Options) applyPlaces(ctx context.Context, items []assistantwire.Assista
 func (o Options) Logical(lookup LogicalLookup, sameMachine func(a, b string) bool) Options {
 	o.logical, o.sameMachine = lookup, sameMachine
 	return o
+}
+
+// ResolveLogicalRoot finds the one public logical conversation containing session across machines. A nil
+// conversation and nil error mean an ordinary session. Deleted rows, conflicting roots and ambiguous aliases return
+// ErrLogicalUnavailable; an index/read error passes through so the caller can retry rather than negatively cache it.
+func ResolveLogicalRoot(lookup LogicalLookup, sameMachine func(a, b string) bool, machines []string, session string) (*db.LogicalConversation, error) {
+	if lookup == nil || session == "" {
+		return nil, nil
+	}
+	var found *db.LogicalConversation
+	for _, machine := range machines {
+		c, err := lookup(machine, session)
+		if err != nil {
+			if errors.Is(err, db.ErrConversationDeleted) || errors.Is(err, db.ErrConversationEpoch) {
+				return nil, ErrLogicalUnavailable
+			}
+			return nil, err
+		}
+		if c == nil {
+			continue
+		}
+		if c.Deleted {
+			return nil, ErrLogicalUnavailable
+		}
+		sameRootMachine := found == nil
+		if found != nil {
+			sameRootMachine = found.MachineID == c.MachineID || sameMachine != nil && sameMachine(found.MachineID, c.MachineID)
+		}
+		if found != nil && (found.SessionID != c.SessionID || !sameRootMachine) {
+			return nil, ErrLogicalUnavailable
+		}
+		found = c
+	}
+	return found, nil
+}
+
+func (o Options) resolveLogicalRoot(session string) (*db.LogicalConversation, error) {
+	return ResolveLogicalRoot(o.logical, o.sameMachine, o.machines, session)
+}
+
+// SessionPlaces resolves a bounded batch in first-seen order. Empty ids are ignored and exact duplicates collapse.
+// Logical roots are resolved first, then all distinct roots' place facts are read in one batch. An unknown id yields
+// found=false; a deleted or ambiguous logical mapping is isolated to that item. A whole-index error fails the call.
+func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire.AssistantSessionPlacesResult, error) {
+	out := assistantwire.AssistantSessionPlacesResult{Items: []assistantwire.AssistantSessionPlace{}}
+	if len(ids) > assistantwire.AssistantSessionPlacesMost {
+		return out, invalidParams(assistantwire.MethodAssistantSessionPlaces,
+			"ids is at most "+strconv.Itoa(assistantwire.AssistantSessionPlacesMost))
+	}
+	order := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		order = append(order, id)
+	}
+	out.Items = make([]assistantwire.AssistantSessionPlace, len(order))
+	usable := make([]bool, len(order))
+	roots := make([]string, 0, len(order))
+	rootSeen := make(map[string]bool, len(order))
+	for i, id := range order {
+		item := assistantwire.AssistantSessionPlace{ID: id, LogicalID: id}
+		c, err := o.resolveLogicalRoot(id)
+		switch {
+		case errors.Is(err, ErrLogicalUnavailable):
+			out.Items[i] = item
+			continue
+		case err != nil:
+			return out, err
+		}
+		if c != nil {
+			item.LogicalID, item.Found = c.SessionID, true
+		}
+		out.Items[i], usable[i] = item, true
+		if !rootSeen[item.LogicalID] {
+			rootSeen[item.LogicalID] = true
+			roots = append(roots, item.LogicalID)
+		}
+	}
+	spaces, leaders := map[string]string{}, map[string]string{}
+	if o.placeFacts != nil && len(roots) > 0 {
+		spaces, leaders = o.placeFacts(ctx, roots)
+	}
+	for i := range out.Items {
+		if !usable[i] {
+			continue
+		}
+		e := &out.Items[i]
+		root := e.LogicalID
+		if root == o.main {
+			e.Found, e.Main, e.Space, e.Project = true, true, "", ""
+			continue
+		}
+		if project, ok := leaders[root]; ok {
+			e.Found, e.Space, e.Project = true, "", project
+			continue
+		}
+		if space, ok := spaces[root]; ok {
+			e.Found, e.Space = true, space
+		}
+	}
+	return out, nil
 }
 
 // Read is o for one request: its window, page and the main conversation's id.

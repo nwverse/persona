@@ -251,6 +251,10 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	if !s.memoryApplicabilityOn(ctx) {
 		return
 	}
+	physical := session
+	if session != "" {
+		session = s.logicalSessionRoot(ctx, session)
+	}
 	if role == "" {
 		switch {
 		case s.isMain(ctx, session):
@@ -265,6 +269,9 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	if len(space) > 0 {
 		sp = space[0]
 	} else if session != "" {
+		sp, _ = s.conversationSpace(ctx, session)
+	}
+	if session != physical && session != "" && sp == "" {
 		sp, _ = s.conversationSpace(ctx, session)
 	}
 	if project == "" && role == "leader" && session != "" {
