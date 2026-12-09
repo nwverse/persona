@@ -46,7 +46,7 @@ const (
 	nsActionCard    = "action_card"
 	nsNotifyUser    = "notify_user"
 	nsAuthorization = "authorization"
-	nsUrgentCall    = "urgent_call" // a matter that rang the owner's phone (urgent_call_tool.go), once however often it rang
+	nsUrgentCall    = "urgent_call" // a matter that rang the owner's phone (assistant/urgentcall), once however often it rang
 
 	// Where an interruption came from.
 	nsFromDot     = "dot" // the main conversation or a leader conversation
@@ -355,8 +355,8 @@ type InterruptExcluded struct {
 	// NotifyMissed counts the notify_user calls no device took when they were made, by why (notifyMissed): the hub
 	// handed them to no phone, computer or browser, so they did not interrupt the owner.
 	NotifyMissed map[string]int `json:"notify_missed"`
-	// CallSkipped counts the urgent calls that did not ring, by why (urgent_call_tool.go's gates, or no phone could
-	// take it): each went out as a P0 notification instead, counted under notify_user when a device took it.
+	// CallSkipped counts the urgent calls that did not ring, by why (urgentcall/urgent_call_tool.go's gates, or no phone
+	// could take it): each went out as a P0 notification instead, counted under notify_user when a device took it.
 	CallSkipped map[string]int `json:"call_skipped"`
 }
 
