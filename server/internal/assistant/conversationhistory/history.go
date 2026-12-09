@@ -295,11 +295,11 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 		}
 		hidden := false
 		for _, machine := range machines {
-			if o.deleted != nil && (o.deleted(ctx, machine, rawID) || o.deleted(ctx, machine, root)) {
+			if o.isDeleted != nil && (o.isDeleted(ctx, machine, rawID) || o.isDeleted(ctx, machine, root)) {
 				hidden = true
 				break
 			}
-			if o.guest != nil && (o.guest(ctx, machine, rawID) || o.guest(ctx, machine, root)) {
+			if o.isGuest != nil && (o.isGuest(ctx, machine, rawID) || o.isGuest(ctx, machine, root)) {
 				hidden = true
 				break
 			}
