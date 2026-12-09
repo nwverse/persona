@@ -315,13 +315,14 @@ describe("the settings search's index", () => {
     }
   });
 
-  it.each(languages)("finds the Task Kernel switch in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.tasks_kernel_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: "configuration-assistant-tasks-kernel-tasks_kernel",
-      group: `${t("settings-labs.work_area")} › ${title}`,
-    }));
+  it.each(languages)("routes Personal To-dos and Task Attention searches to formal settings without retired Labs anchors in $lang", ({ t, searchSettings }) => {
+    const modules = searchSettings(t("settings-labs.personal_todos_module_title")).groups;
+    expect(modules).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "manager-modules" }));
+    expect(modules.some((g) => g.anchor === "configuration-assistant-tasks-kernel-tasks_kernel")).toBe(false);
+
+    const attention = searchSettings(t("settings-labs.todos_v2_prefs_title")).groups;
+    expect(attention).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "task-attention" }));
+    expect(attention.some((g) => g.anchor === "configuration-assistant-todos-v2-todos_v2")).toBe(false);
   });
 
   it.each(languages)("finds the terminal renderer opt-out in Labs in $lang", ({ t, searchSettings }) => {

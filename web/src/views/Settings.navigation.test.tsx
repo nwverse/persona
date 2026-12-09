@@ -77,7 +77,7 @@ vi.mock("./settings/AssistantSettings", () => ({
 vi.mock("./settings/Labs", () => ({
   LabsSettings: () => (
     <div data-page="labs">
-      <div data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel" />
+      <div data-settings-row="configuration-assistant-timeline-highlights-timeline_highlights" />
     </div>
   ),
 }));
@@ -1361,7 +1361,7 @@ describe("Settings category navigation", () => {
     expect([...host.querySelectorAll("nav button")].some((b) => b.textContent?.includes("Task Workspace"))).toBe(false);
   });
 
-  it("scrolls and highlights core tab raw hash anchors for persona#default-permissions and labs#configuration-assistant-tasks-kernel-tasks_kernel", async () => {
+  it("scrolls and highlights core tab raw hash anchors for persona#default-permissions and labs#configuration-assistant-timeline-highlights-timeline_highlights", async () => {
     const scrolled: Element[] = [];
     Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this); };
 
@@ -1375,12 +1375,12 @@ describe("Settings category navigation", () => {
     expect(scrolled).toContain(permRow);
     expect(permRow.style.boxShadow).toContain("var(--accent)");
 
-    // 2. Labs enablement CTA lands on the tasks_kernel switch row
+    // 2. Labs deep link lands on an active Labs switch row
     scrolled.length = 0;
     await act(async () => root.render(null));
-    await mount("/settings?tab=labs#configuration-assistant-tasks-kernel-tasks_kernel");
+    await mount("/settings?tab=labs#configuration-assistant-timeline-highlights-timeline_highlights");
     await act(async () => { await Promise.resolve(); });
-    const labsRow = host.querySelector<HTMLElement>('[data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel"]')!;
+    const labsRow = host.querySelector<HTMLElement>('[data-settings-row="configuration-assistant-timeline-highlights-timeline_highlights"]')!;
     expect(labsRow).not.toBeNull();
     expect(scrolled).toContain(labsRow);
     expect(labsRow.style.boxShadow).toContain("var(--accent)");

@@ -538,12 +538,13 @@ describe("Settings v2 System & Integrations pages", () => {
     const labsToc = [...labsRail!.querySelectorAll("button")].map((b) => b.textContent?.trim() ?? "");
     expect(labsToc.length).toBeGreaterThanOrEqual(5);
     expect(labsToc[0]).toBe("Settings v2");
-    expect(labsToc).toContain(t("settings-labs.todos_v2_title"));
-    expect(labsToc).toContain(t("settings-labs.tasks_kernel_title"));
+    expect(labsToc).toContain(t("settings-labs.timeline_highlights_title"));
     expect(labsToc).toContain("Settings preview");
     expect(labsToc).toContain("Visual answers");
     expect(labsToc).toContain("Terminal");
     expect(labsToc).not.toContain("Trial");
+    expect(host.querySelector('[data-configuration="assistant-todos-v2"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="assistant-tasks-kernel"]')).toBeNull();
     expect(labsToc.every((label) => label.length > 0)).toBe(true);
     expect(new Set(labsToc).size).toBe(labsToc.length);
 
