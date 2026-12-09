@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,6 +23,10 @@ var (
 	ErrArtifactOriginMismatch    = errors.New("published artifact did not originate from this conversation")
 	ErrArtifactNotRevoked        = errors.New("published artifact is not revoked")
 	ErrArtifactNotActive         = errors.New("published artifact is not active")
+
+	// ErrArtifactOwnerEnrollmentRequired: a live interactive owner device that is not enrolled under any owner of
+	// this registered hub. It wraps ErrOwnerAdmission, so a caller that only checks that keeps refusing it.
+	ErrArtifactOwnerEnrollmentRequired = fmt.Errorf("%w: device not enrolled", ErrOwnerAdmission)
 )
 
 const artifactSingleUserPrefix = "hub:"
@@ -57,9 +62,11 @@ func ArtifactHumanOwnerCredential(role, kind, machineID string) bool {
 // credential, and resolves its owner_subject.
 //
 // On a registered hub (at least one owner_subjects row for issuer), the device must
-// have a non-retired owner_bindings row. On a single-user hub (no owner_subjects),
-// only a live interactive human device (never master token, node/link, manager, or
-// assistant credential) is admitted under "hub:<issuer>".
+// have a non-retired owner_bindings row; an interactive device with none gets
+// ErrArtifactOwnerEnrollmentRequired (AutoEnrollArtifactOwnerDevice may bind it on
+// a single-owner hub). On a single-user hub (no owner_subjects), only a live
+// interactive human device (never master token, node/link, manager, or assistant
+// credential) is admitted under "hub:<issuer>".
 func (d *DB) AdmitArtifactHumanOwner(ctx context.Context, issuer, credentialID, tokenHash string) (ArtifactHumanCaller, error) {
 	if issuer == "" || credentialID == "" || tokenHash == "" {
 		return ArtifactHumanCaller{}, ErrOwnerAdmission
@@ -92,7 +99,7 @@ func (d *DB) AdmitArtifactHumanOwner(ctx context.Context, issuer, credentialID, 
 		return ArtifactHumanCaller{}, err
 	}
 	if !single {
-		return ArtifactHumanCaller{}, ErrOwnerAdmission
+		return ArtifactHumanCaller{}, ErrArtifactOwnerEnrollmentRequired
 	}
 	return ArtifactHumanCaller{
 		Issuer:       issuer,

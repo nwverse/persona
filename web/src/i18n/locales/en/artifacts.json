@@ -87,6 +87,8 @@
   "origin_published_agent": "Published by Agent session {session}",
   "origin_published_agent_on": "Published by Agent session {session} on {machine}",
   "origin_task": "Task: {task}",
+  "owner_enrollment_detail": "This hub is shared by more than one person, so each new device needs approval before it can manage published pages. Ask the person who manages this hub to allow this device under Hub Admin › Devices, then select Retry.",
+  "owner_enrollment_title": "This device needs approval",
   "page_title": "Published pages",
   "paused_banner": "Web publishing is currently paused by the hub admin. Public links return 404 until resumed.",
   "pending_drafts_heading": "Pending drafts",
