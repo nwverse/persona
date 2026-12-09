@@ -120,6 +120,7 @@ stay launcher_replacement_test.go
 stay launcher_secrets_test.go
 stay launcher_session_quota_test.go
 stay model_aliases_test.go
+stay model_candidates_test.go
 stay model_fallback_test.go
 stay model_follow_leader_test.go
 stay model_pick_test.go
@@ -135,14 +136,19 @@ stay model_profiles_test.go
 stay model_refused_test.go
 stay model_retry_process_test.go
 stay model_retry_test.go
+stay model_rpc_test.go
 stay model_source.go
 stay model_source_test.go
 stay model_tier_speed_acceptance_test.go
 stay model_usage_test.go
 stay models_agy_multi_test.go
+stay models_api_transport_test.go
 stay models_api_warning_test.go
 stay models_assistant_fit_test.go
 stay models_base_url_test.go
+stay models_catalog_routes_test.go
+stay models_chat_safety_test.go
+stay models_codex_effort_test.go
 stay models_config_dir_test.go
 stay models_credentials_repair_test.go
 stay models_custom_test.go
@@ -150,11 +156,13 @@ stay models_deepseek_test.go
 stay models_desktop_test.go
 stay models_device_memo_test.go
 stay models_discover_meta_test.go
+stay models_extension_provider_test.go
 stay models_external_config_test.go
 stay models_external_directory_test.go
 stay models_external_health_test.go
 stay models_external_test.go
 stay models_failure_test.go
+stay models_i18n_test.go
 stay models_import_env_test.go
 stay models_import_parse_test.go
 stay models_import_store_test.go
@@ -174,6 +182,7 @@ stay models_launchers_sync_test.go
 stay models_main_reload_test.go
 stay models_main_segments_test.go
 stay models_main_test.go
+stay models_managed_headers_ac3_test.go
 stay models_meeting_test.go
 stay models_opencode_test.go
 stay models_orchestrator_test.go
@@ -191,4 +200,6 @@ stay models_settings_memo_test.go
 stay models_side_effort_test.go
 stay models_test.go
 stay models_tier_alias_test.go
+stay models_translation_test.go
+stay models_validation_test.go
 stay models_via_test.go
