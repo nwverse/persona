@@ -199,7 +199,7 @@ func (s *Component) urgentGate(ctx context.Context, st CallStore, machine, self 
 			todays = append(todays, c)
 		}
 	}
-	if CountedMatters(todays) >= set.DailyCap {
+	if countedMatters(todays) >= set.DailyCap {
 		return rule, SkipCap, nil
 	}
 	for _, c := range calls {
@@ -210,9 +210,9 @@ func (s *Component) urgentGate(ctx context.Context, st CallStore, machine, self 
 	return rule, "", nil
 }
 
-// CountedMatters is how many of calls count toward the day's cap: every matter that rang once, a test call, a review
+// countedMatters is how many of calls count toward the day's cap: every matter that rang once, a test call, a review
 // meeting's call and one that could not ring aside. A matter's retry is the same row, so it is never counted again.
-func CountedMatters(calls []db.UrgentCall) int {
+func countedMatters(calls []db.UrgentCall) int {
 	n := 0
 	for _, c := range calls {
 		if urgentCounted(c) {

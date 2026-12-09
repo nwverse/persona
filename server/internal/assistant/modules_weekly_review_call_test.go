@@ -56,7 +56,7 @@ func TestReviewMeetingCall(t *testing.T) {
 	}
 
 	// Not an urgent matter: urgent calls on, one rings at once beside it, and today's count leaves it out.
-	if err := ct.st.PutSetting(ctx, urgentcall.SettingsKey, urgentcall.CallSettings{Enabled: true, Rules: urgentcall.DefaultSettings().Rules,
+	if err := ct.st.PutSetting(ctx, urgentcall.SettingsKey, urgentcall.CallSettings{Enabled: true, Rules: urgentcall.DefaultCallSettings().Rules,
 		DailyCap: 1, RetryMinutes: urgentcall.RetryDefault}); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestReviewMeetingCall(t *testing.T) {
 	if state, found, err := port.MeetingCall(ctx, res.ID); err != nil || !found || state != assistantwire.WeeklyReviewMeetingCallMissed {
 		t.Fatalf("declined reads %q %v %v", state, found, err)
 	}
-	ct.s.urgentcall().Due(ctx, time.Now().Add(time.Hour))
+	ct.s.urgentcall().RunDueSteps(ctx, time.Now().Add(time.Hour))
 	if ct.hub.ringCount() != 2 { // the review's and the urgent matter's
 		t.Fatalf("rang again: %d", ct.hub.ringCount())
 	}
@@ -98,7 +98,7 @@ func TestReviewMeetingCallAgain(t *testing.T) {
 		t.Fatalf("while ringing: %+v %v", busy, err)
 	}
 	c, _, _ := ct.st.UrgentCall(ctx, first.ID.String())
-	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second)) // nobody answered and no phone said so
+	ct.s.urgentcall().RunDueSteps(ctx, c.NextAt.Add(time.Second)) // nobody answered and no phone said so
 	if state, _, _ := port.MeetingCall(ctx, first.ID); state != assistantwire.WeeklyReviewMeetingCallMissed || len(ct.pushTitles()) != 0 {
 		t.Fatalf("unanswered %q, pushes %v", state, ct.pushTitles())
 	}

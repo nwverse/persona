@@ -56,7 +56,7 @@ func loadUrgentScenarios(t *testing.T) urgentScenarios {
 
 // rules are the scenario's "what counts as urgent": the built-in ones less those it drops, and the owner's.
 func (sc urgentScenario) rules(own []Rule) []Rule {
-	set := DefaultSettings()
+	set := defaultSettings()
 	rules := slices.DeleteFunc(set.Rules, func(r Rule) bool { return slices.Contains(sc.DropRules, r.ID) })
 	return append(rules, own...)
 }

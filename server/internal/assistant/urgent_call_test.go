@@ -150,7 +150,7 @@ func TestUrgentCallMissedRetriesThenReminds(t *testing.T) {
 	if c.State != urgentcall.CallMissed || c.Step != urgentcall.StepRetry || len(ct.pushTitles()) != 0 {
 		t.Fatalf("after the first miss %+v, pushes %v", c, ct.pushTitles())
 	}
-	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second))
+	ct.s.urgentcall().RunDueSteps(ctx, c.NextAt.Add(time.Second))
 	c = ct.st.only(t)
 	if c.State != urgentcall.CallRinging || c.Attempt != 2 || ct.hub.ringCount() != 2 {
 		t.Fatalf("the retry %+v, rings %d", c, ct.hub.ringCount())
@@ -160,9 +160,9 @@ func TestUrgentCallMissedRetriesThenReminds(t *testing.T) {
 	if c.State != urgentcall.CallMissed || c.Step != urgentcall.StepRemind || len(ct.pushTitles()) != 1 || !strings.Contains(ct.pushTitles()[0], "云账单扣费失控") {
 		t.Fatalf("after the second miss %+v, pushes %v", c, ct.pushTitles())
 	}
-	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second))
+	ct.s.urgentcall().RunDueSteps(ctx, c.NextAt.Add(time.Second))
 	c = ct.st.only(t)
-	ct.s.urgentcall().Due(ctx, c.NextAt.Add(time.Second))
+	ct.s.urgentcall().RunDueSteps(ctx, c.NextAt.Add(time.Second))
 	c = ct.st.only(t)
 	if c.NextAt != nil || c.Reminders != 2 || len(ct.pushTitles()) != 3 || ct.hub.ringCount() != 2 {
 		t.Fatalf("after the reminders %+v, pushes %v, rings %d", c, ct.pushTitles(), ct.hub.ringCount())
@@ -174,7 +174,7 @@ func TestUrgentCallRingTimeout(t *testing.T) {
 	ct := newCallTest(t, true, nil)
 	ct.call(moneyLoss)
 	c := ct.st.only(t)
-	ct.s.urgentcall().Due(context.Background(), c.NextAt.Add(time.Second))
+	ct.s.urgentcall().RunDueSteps(context.Background(), c.NextAt.Add(time.Second))
 	if c = ct.st.only(t); c.State != urgentcall.CallMissed || c.Step != urgentcall.StepRetry {
 		t.Fatalf("after the timeout %+v", c)
 	}

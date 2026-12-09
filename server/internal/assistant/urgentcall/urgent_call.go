@@ -80,7 +80,7 @@ func (set CallSettings) ringsComputers() bool {
 	return set.RingComputers == nil || *set.RingComputers
 }
 
-func DefaultSettings() CallSettings {
+func defaultSettings() CallSettings {
 	set := CallSettings{DailyCap: urgentCapDefault, RetryMinutes: RetryDefault}
 	for _, id := range builtinUrgentRules {
 		set.Rules = append(set.Rules, Rule{ID: id, Builtin: true})
@@ -156,7 +156,7 @@ func (q *Quiet) InQuiet(at time.Time) bool {
 
 // Settings is the stored setting, or the default (off) before the owner changed it.
 func (c *Component) Settings(ctx context.Context) (CallSettings, error) {
-	set := DefaultSettings()
+	set := defaultSettings()
 	st := c.host.Store()
 	if st == nil {
 		return set, nil
@@ -254,7 +254,7 @@ func (c *Component) writeUrgentSettings(w http.ResponseWriter, r *http.Request, 
 	today := 0
 	if st := c.CallStore(); st != nil {
 		if calls, err := st.UrgentCallsSince(r.Context(), c.startOfDay(r.Context(), time.Now())); err == nil {
-			today = CountedMatters(calls)
+			today = countedMatters(calls)
 		}
 	}
 	on := set.ringsComputers()

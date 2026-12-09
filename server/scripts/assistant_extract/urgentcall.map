@@ -16,7 +16,9 @@
 # Service's New did); urgentcall/shared.go (the copies below); the store's interface exported as CallStore beside the
 # method of that name; the two moved tests without the root's shard tag, with a copy of the root's liveMark
 # (urgentcall/shared_test.go), and the judge's cases with them (testdata/judge/urgent_call.json); and the comments
-# that name a moved file.
+# that name a moved file. Last, urgentcall/hooks.go, for the three entry points only the root's integration tests
+# call: Due, DefaultSettings and CountedMatters become due, defaultSettings and countedMatters, and those tests call
+# the hooks RunDueSteps, DefaultCallSettings and CountedMatters.
 #
 # What stays in the root, and why: urgent_call_rules.go, the owner's "what counts as urgent" list in persona_settings,
 # which is built from the settings tool's own types (ownSetting, ownChange, settingChangePreview); BusHub.CallRing,

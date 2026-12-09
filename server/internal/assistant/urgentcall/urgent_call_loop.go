@@ -37,7 +37,7 @@ func (c *Component) wakeUrgent() {
 func (c *Component) Loop(ctx context.Context) {
 	for {
 		wait := urgentIdle
-		if next := c.Due(ctx, time.Now()); !next.IsZero() {
+		if next := c.due(ctx, time.Now()); !next.IsZero() {
 			wait = min(wait, max(time.Until(next), 50*time.Millisecond))
 		}
 		t := time.NewTimer(wait)
@@ -52,8 +52,8 @@ func (c *Component) Loop(ctx context.Context) {
 	}
 }
 
-// Due runs the steps due by now and returns when the next one is (zero: none known).
-func (s *Component) Due(ctx context.Context, now time.Time) time.Time {
+// due runs the steps due by now and returns when the next one is (zero: none known).
+func (s *Component) due(ctx context.Context, now time.Time) time.Time {
 	st := s.CallStore()
 	if st == nil || s.host.Hello(ctx).Assistant.Standby {
 		return time.Time{}

@@ -2658,7 +2658,7 @@ func newCallTest(t *testing.T, on bool, edit func(*urgentcall.CallSettings)) *ca
 	ft.s.setStore(func() Store { return st })
 	h := &ringHub{fakeHub: ft.f, phones: 1}
 	setHub(ft.s, h)
-	set := urgentcall.DefaultSettings()
+	set := urgentcall.DefaultCallSettings()
 	set.Enabled = on
 	if edit != nil {
 		edit(&set)
