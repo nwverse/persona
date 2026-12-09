@@ -617,8 +617,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   the standard minimum touch height. Tapping the summary expands the scrollable list (up to three visible rows)
   inside the same top edge with edit/reorder/copy/delete menus, folded relayed messages, and in-flight sending rows.
   A message that leads with quotes or comments draws them as the web's rows do (#27291): a line each (quote mark, what
-  it quotes in the accent cut to ten characters, then the note), two at most and then "+N", its words on one line under
-  them; the collapsed preview draws the first message's first quote the same way.
+  it quotes in the accent cut to 12 columns, a Chinese or Japanese character taking two, then the note; the two share
+  the line at larger sizes), two at most and then "+N", its words on one line under them; the collapsed preview draws
+  the first message's first quote the same way, with "+N" for the rest.
   Agent chats (`.dev`) keep the standalone `QueueStrip`.
 - Single-slot advisory banner arbitration (iOS Assistant conversations, #16165, `ComposerBannerCoordinator`): secondary
   advisories above the Assistant composer (`ModelFallbackCard`, `UltracodeLostNote`, `CompactionSlot`,

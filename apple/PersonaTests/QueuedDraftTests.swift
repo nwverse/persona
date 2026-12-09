@@ -85,6 +85,13 @@ struct QueuedDraftTests {
         #expect(QueuedQuote.lead("第一行\n> 后面的引用") == nil) // i18n-ignore
     }
 
+    /// What it quotes is cut by columns, a Chinese character taking two, so a note always has room beside it.
+    @Test func whatItQuotesIsCutByColumns() {
+        #expect(QueuedQuoteLine.cut("评测接入对齐报告截止下周一") == "评测接入对齐…") // i18n-ignore
+        #expect(QueuedQuoteLine.cut("Release notes draft") == "Release note…")
+        #expect(QueuedQuoteLine.cut("评测 v2") == "评测 v2") // i18n-ignore
+    }
+
     @Test func voiceOverHearsTheQuotesInWordsNotTheirBlocks() {
         let q = MessageComments.message([MessageComment(quoted: "评测接入对齐报告", note: "排进待办")], text: "") // i18n-ignore
         let spoken = QueuedWords.spoken(QueuedDraft(q, standIns: standIns))

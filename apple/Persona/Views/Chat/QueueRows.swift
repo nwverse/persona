@@ -417,11 +417,12 @@ struct QueuedWords: View {
                     HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                         QueuedQuoteLine(quote: quote)
                         if i == Self.shownQuotes - 1, lead.quotes.count > Self.shownQuotes {
-                            Text(verbatim: "+\(lead.quotes.count - Self.shownQuotes)").foregroundStyle(.secondary).fixedSize()
+                            Text(verbatim: "+\(lead.quotes.count - Self.shownQuotes)").foregroundStyle(Color.secondary).fixedSize()
                         }
                     }
                     .font(Theme.Font.secondary)
-                    .foregroundStyle(.primary)
+                    // a Color, not `.primary`: the row is a Menu's label, whose hierarchical styles take the tint
+                    .foregroundStyle(Color.primary)
                 }
                 if !lead.rest.isEmpty || !draft.wordsOnly { words(lead.rest, lines: 1) }
             }
@@ -513,34 +514,54 @@ struct QueuedQuote: Hashable {
 }
 
 /// One quote of a queued message on one line, as the web's queued rows and sent bubbles draw it: the mark, what it
-/// quotes in the accent, cut to a few words so the note shows, then the note. The caller sets the font and the note's
-/// color.
+/// quotes in the accent, cut to a few words, then the note. The two share the line when neither fits (larger text), so
+/// the note always shows. The caller sets the font and the note's color.
 struct QueuedQuoteLine: View {
     var quote: QueuedQuote
-    /// How much of what it quotes shows before the note.
-    private static let quotedLength = 10
 
     var body: some View {
-        let cut = quote.quoted.count > Self.quotedLength ? quote.quoted.prefix(Self.quotedLength) + "…" : quote.quoted
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-            ThemedIcon(quote.icon).foregroundStyle(.secondary)
-            Text(cut).foregroundStyle(Theme.accent).lineLimit(1).layoutPriority(1)
+            ThemedIcon(quote.icon).foregroundStyle(Color.secondary)
+            Text(quote.note.isEmpty ? quote.quoted : Self.cut(quote.quoted)).foregroundStyle(Theme.accent).lineLimit(1)
             if !quote.note.isEmpty { Text(quote.note).lineLimit(1) }
+        }
+    }
+
+    /// How much of what it quotes shows before a note, in columns: a Chinese or Japanese character takes two.
+    private static let quotedColumns = 12
+
+    /// `s` cut to `quotedColumns` columns, with an ellipsis when cut (the web caps it at 10 em).
+    static func cut(_ s: String) -> String {
+        var columns = 0
+        var end = s.startIndex
+        for i in s.indices {
+            columns += s[i].unicodeScalars.first.map(isWide) == true ? 2 : 1
+            if columns > quotedColumns { return String(s[..<end]) + "…" }
+            end = s.index(after: i)
+        }
+        return s
+    }
+
+    private static func isWide(_ u: Unicode.Scalar) -> Bool {
+        switch u.value {
+        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xA000...0xA4CF,
+             0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60, 0xFFE0...0xFFE6: return true
+        default: return false
         }
     }
 }
 
-/// The folded queue's line for its first message (#20412): its first quote as the rows draw it, "+N" for the others,
-/// then its words (#27291); a message without quotes says what it carries and its words (`QueuedWords.spoken`).
+/// The folded queue's line for its first message (#20412): its first quote as the rows draw it and "+N" for the
+/// others (#27291), its words left for the opened rows; a message without quotes says what it carries and its words
+/// (`QueuedWords.spoken`).
 struct QueuedPreviewLine: View {
     var draft: QueuedDraft
 
     var body: some View {
         if let lead = QueuedQuote.lead(draft.text) {
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                QueuedQuoteLine(quote: lead.quotes[0]).layoutPriority(1)
+                QueuedQuoteLine(quote: lead.quotes[0])
                 if lead.quotes.count > 1 { Text(verbatim: "+\(lead.quotes.count - 1)").fixedSize() }
-                if !lead.rest.isEmpty { Text(lead.rest).lineLimit(1) }
             }
         } else {
             Text(QueuedWords.spoken(draft)).lineLimit(1)
