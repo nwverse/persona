@@ -53,7 +53,7 @@ With the SDK (`integrations/runtime-sdk`, Node 22+, no dependencies) you only wr
 
 | Driver method | Returns |
 | --- | --- |
-| `listSessions()` | Session rows: `session_id`, `title`, `cwd`, `status` (`working` / `blocked` / `done` / `idle` / `offline`), `updated_at`, `rev` (changes whenever content changes; the App fetches new content based on it), `last_text`, `space_id` / `space_name` (sessions in the same space are grouped together in the App; a runtime without workspaces of its own gives the session's directory, and the node puts the session in that folder's space on the computer, the terminal workspace rooted there when there is one: `docs/protocol/agent-states.md` ("One folder, one space (#13533)")), `model`; optionally `permission_mode` / `effort` (the current mode), `transcript` (this session's chat is a local Claude transcript: the content belongs to node, see "Runtimes that run Claude Code" below), `codex_thread` (this session's chat is a local Codex thread, see "Runtimes that run Codex" below), `is_subagent` / `parent_session_id` (another of the runtime's sessions started this one, see "Sub-Agents and background tasks" below), `started_at` (when the session began: a child's card counts its running time from it) and `started_by_persona` (the hub started this session through the runtime or had it take the session over: the manager finds a start whose answer it lost among these, so say it after a restart too; a daemon's is dropped, #8130). A session `start` answered before it really began (see below) is listed with `starting: true` until it has, and once it failed as `offline` with `start_error` (why) for a while, as the node lists its own starts (`docs/protocol/protocol.md` ("New session")) |
+| `listSessions()` | Session rows: `session_id`, `title`, `cwd`, `status` (`working` / `blocked` / `done` / `idle` / `offline`), `updated_at`, `rev` (changes whenever content changes; the App fetches new content based on it), `last_text`, `space_id` / `space_name` (sessions in the same space are grouped together in the App; a runtime without workspaces of its own gives the session's directory, and the node puts the session in that folder's space on the computer, the terminal workspace rooted there when there is one: `docs/protocol/agent-states.md` ("One folder, one space (#13533)")), `model`; optionally `permission_mode` / `effort` (the current mode), `transcript` (this session's chat is a local Claude transcript: the content belongs to node, see "Runtimes that run Claude Code" below) and beside it `earlier_transcripts` (the Claude sessions that chat ran in before, newest first, same section), `codex_thread` (this session's chat is a local Codex thread, see "Runtimes that run Codex" below), `is_subagent` / `parent_session_id` (another of the runtime's sessions started this one, see "Sub-Agents and background tasks" below), `started_at` (when the session began: a child's card counts its running time from it) and `started_by_persona` (the hub started this session through the runtime or had it take the session over: the manager finds a start whose answer it lost among these, so say it after a restart too; a daemon's is dropped, #8130). A session `start` answered before it really began (see below) is listed with `starting: true` until it has, and once it failed as `offline` with `start_error` (why) for a while, as the node lists its own starts (`docs/protocol/protocol.md` ("New session")) |
 | `items(params)` | One page of items (same params and result as `session.items`: from the end backwards by `turns` / `limit`, `before_seq` to page back, `after_seq` to catch up, `from_seq` + `through_seq` for a range), with `history` and `to_seq` |
 
 A row's `last_text` is the agent's reply preview. When botmux delivers a reply to its topic, the agent can finish with a line containing only `BOTMUX_NOTHING_TO_SEND`. The node removes standalone marker lines from reported previews. A marker-only update retains the previous words for that session or subagent when available. Runtime drivers that shorten previews should remove marker lines before joining lines or clipping text. The full message remains available in `session.items`.
@@ -293,6 +293,14 @@ When a runtime runs Claude Code (via the SDK, e.g. Paseo, `docs/integrations/pas
 with the same parsing and the same look as Claude sessions in herdr; the transcript's own "Not running" row is no longer listed. The runtime only handles state, sending, cards and modes;
 on watch it receives `transcript: true` and only pushes streaming text (the SDK automatically drops `append` for such sessions). Sessions whose transcript hasn't been written yet get content from the runtime as usual,
 and node switches over automatically once the file appears. A daemon can't do this (it would read other sessions on the machine).
+
+A row with a `transcript` may also carry `earlier_transcripts`: the Claude sessions its conversation ran in before that transcript,
+newest first (#26214). T3 Code starts a thread's Claude anew when the thread's provider thread is replaced (its first message edited and
+sent again, its provider session started again), and the earlier session's transcript stays on the computer. node names them on the row's
+`aliases` after the transcript and the sessions it was forked from (each once, never one another row lists), lists none of them beside it
+as a session not running, also while the runtime is away, and the manager shows no archive record under them
+(`docs/protocol/protocol.md`). At most 32 count, ids Claude itself uses only; a row without a `transcript` names none, and an older node
+ignores the field.
 
 Three things stay the runtime's word on such a row. Its own `background` list is kept beside the background tasks the transcript shows (#4494): work the runtime started for the
 session outside Claude Code. If both sources name the same task ID, it counts once and the transcript keeps its richer local details
@@ -700,6 +708,20 @@ best-effort enriches titles, timestamps and the archived mark from `Conversation
 with `includeArchived: true`, keeps archived rows with `archived: true`, preserves real mtimes and hub
 times, merges Persona-created sessions not yet on disk, and pages through `rt.history`. A failure reading
 the brain catalog answers `complete: false`.
+
+For Persona tools inside Desktop-opened conversations (`server/internal/node/agy_desktop_tools.go`,
+`server/internal/node/agy_desktop_mcp.go`), the node idempotently reconciles a scoped `"persona-desktop"`
+MCP server entry (`PERSONA_MCP_SCOPE=desktop`) in `~/.gemini/config/mcp_config.json` whenever Antigravity
+Desktop is present (preserving all user entries and top-level keys, leaving malformed files untouched,
+preserving symlinks, and honoring the `~/.persona/agy-desktop-mcp.off` opt-out manageable via
+`personad node agy-desktop-mcp [status|install|uninstall]`). Desktop conversations are restricted server-side
+in the node to a narrow allowlist (`web_publish` only in phase 1, creating pending owner confirmation drafts;
+`persona-node tool web_publish` also works as a secondary CLI path). Only a connected local
+`antigravity-desktop` companion may vouch for Desktop callers via `runtime.host_pids` (guarded against PID
+reuse with `osproc.ProcIdentity`), strict live ownership (`ownsLive`, never falling back to historical
+sessions), on-demand `session.verify` (`caps.verify_session`), and fail-closed live-step correlation
+`session.resolve_call` (`caps.resolve_call`) when MCP `_meta` or shell environment is unavailable. Non-Desktop
+clients spawning the `"persona-desktop"` entry receive an empty tool list.
 
 ### Antigravity CLI
 

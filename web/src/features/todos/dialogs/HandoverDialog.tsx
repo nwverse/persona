@@ -3,32 +3,33 @@ import { t } from "../../../i18n";
 import { api, credentialOwner, enc, errorText } from "../../../lib/api";
 import { conversationPage } from "../../../lib/conversation-page";
 import { directionLabel, useDirectionNames } from "../../../lib/direction-names";
-import { currentHosts } from "../../../lib/engines";
 import { mainConversationMachine } from "../../../lib/feed-cache";
 import { activityOf, sessionCan, uuid } from "../../../lib/format";
 import { openFromPage } from "../../../lib/handoff";
-import { initialLauncher, launcherBlock, usableFirst } from "../../../lib/launcher-health";
-import { defaultLabel, inlineTextStart, machineLaunchers, type LauncherDefault } from "../../../lib/launcher-models";
-import { launchAgent } from "../../../lib/new-agent";
+import { matches } from "../../../lib/launcher-models";
+import { openNewAgent } from "../../../lib/new-agent";
 import { adoptConversation, askPersonaOf, entryReason, outboxEntry, queueToSession } from "../../../lib/outbox";
-import { providerLabel } from "../../../lib/provider-names";
-import { navigate } from "../../../lib/router";
 import { composing } from "../../../lib/send-history";
 import { useFullAgentSessions } from "../../../lib/sessions";
 import { refresh, refreshAssistant, refreshTodos, useStore } from "../../../lib/store";
 import { byTime } from "../../../lib/times";
-import { formatTodoContext, type TodoContextKind } from "../../../lib/todo-details";
+import { formatTodoContext, todoContextRef, type TodoContextKind } from "../../../lib/todo-details";
 import { updateTodo, type Todo, type TodoDecision } from "../../../lib/todos";
 import { fetchTodoDecisions } from "../detail/todo-history";
-import type { Launcher, Machine, Session } from "../../../lib/types";
+import type { Machine, Session } from "../../../lib/types";
 import { useMedia } from "../../../lib/viewport";
 import { Button, cx, Dialog, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { SHEET_QUERY } from "../../../ui/overlay";
+import { SearchField } from "../../../ui/SearchField";
 import { StatusMark } from "../../../ui/StatusMark";
-import { settingsHref } from "../../../lib/settings-href";
 import { todoWithDetail, useTodoDetail } from "../todo-reads";
 import { spaceLabel } from "../../../lib/space-name";
+
+const agentKey = (s: Pick<Session, "machine_id" | "session_id">) => `${s.machine_id}/${s.session_id}`;
+
+/** An Existing agent row's name: its title, else its folder. */
+const agentTitle = (s: Session) => s.title || s.cwd || t("todos.unnamed");
 
 type PersonaTarget =
   | { key: "main"; kind: "main"; label: string; session?: Session; machineId?: string }
@@ -77,9 +78,8 @@ export function HandoverDialog({
   todo,
   machines,
   onClose,
-  initialMachine,
   kind = "todo",
-}: HandoverDialogProps & { initialMachine: string }) {
+}: HandoverDialogProps) {
   const detail = useTodoDetail(open ? todo.id : undefined, todo.manager);
   const assistant = useStore((s) => s.assistant);
   const [tab, setTab] = useState<"persona" | "new" | "existing">(() => (assistant ? "persona" : "new"));
@@ -154,20 +154,8 @@ export function HandoverDialog({
   }, [assistant, directionNames]);
   const [selectedPersonaKey, setSelectedPersonaKey] = useState("main");
 
-  // For "new":
+  // For "existing" (New agent's computer is New Agent's own choice):
   const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
-  const [mid, setMid] = useState(initialMachine);
-  const machine = onlineMachines.find((m) => m.id === mid);
-  const [cwd, setCwd] = useState("");
-  const [launchers, setLaunchers] = useState<Launcher[]>([]);
-  const [launchersOf, setLaunchersOf] = useState("");
-  // What Model settings › Agents runs on this computer, as the hub says (null: no launcher default); undefined until the list
-  // is in, and from an older hub, which has no default to follow.
-  const [hubDefault, setHubDefault] = useState<LauncherDefault | null | undefined>(undefined);
-  // "": the default (the hub resolves it at the start, as New Agent's "Default: …")
-  const [launcher, setLauncher] = useState("");
-
-  // For "existing":
   const { sessions: allSessions } = useFullAgentSessions(open);
   const eligibleSessions = useMemo(() => {
     const online = new Set(onlineMachines.map((m) => m.id));
@@ -178,9 +166,19 @@ export function HandoverDialog({
       || a.machine_id.localeCompare(b.machine_id) || a.session_id.localeCompare(b.session_id));
   }, [allSessions, onlineMachines, todo.agents]);
   const [selectedKey, setSelectedKey] = useState("");
+  // The words typed above the rows: every word (any case) in the row's name, workspace, computer or folder, as the meeting's
+  // hand-off dialog finds its Agents. Local, so a few hundred live sessions narrow as they are typed.
+  const [query, setQuery] = useState("");
+  const machineNames = useMemo(() => new Map(onlineMachines.map((m) => [m.id, m.name])), [onlineMachines]);
+  const visibleSessions = useMemo(() => {
+    if (!query.trim()) return eligibleSessions;
+    return eligibleSessions.filter((s) => matches([agentTitle(s), spaceLabel(s), machineNames.get(s.machine_id), s.machine_id, s.cwd, s.workspace_cwd], query));
+  }, [eligibleSessions, machineNames, query]);
+  // what Send hands it to: only a row in sight
+  const chosenSession = visibleSessions.find((s) => agentKey(s) === selectedKey);
 
   // The form starts over when the dialog opens. While it is open the lists change with every push of a session or a
-  // machine: what is typed stays, and the picked agent / computer changes only once it is gone from its list.
+  // machine: what is typed stays, and the picked agent changes only once it is gone from its list.
   const wasOpen = useRef(false);
   useEffect(() => {
     const opening = open && !wasOpen.current;
@@ -188,96 +186,62 @@ export function HandoverDialog({
     if (!open) return;
     if (opening) {
       setPrompt("");
+      setQuery("");
       setTab(assistant ? "persona" : "new");
     }
-    if (!mid || !onlineMachines.some((m) => m.id === mid)) {
-      setMid(onlineMachines[0]?.id ?? "");
-    }
-    const first = eligibleSessions[0];
-    setSelectedKey((key) => opening || !eligibleSessions.some((s) => `${s.machine_id}/${s.session_id}` === key)
-      ? first ? `${first.machine_id}/${first.session_id}` : ""
-      : key);
+    // Opening shows every agent, whatever was typed the last time. Words that hide the pick move it to the first match; words
+    // that match nothing keep it for when they are cleared, and Send waits for a row in sight.
+    const shown = opening ? eligibleSessions : visibleSessions;
+    setSelectedKey((key) => {
+      if (!opening && shown.some((s) => agentKey(s) === key)) return key;
+      if (!opening && shown.length === 0 && eligibleSessions.some((s) => agentKey(s) === key)) return key;
+      return shown[0] ? agentKey(shown[0]) : "";
+    });
     setSelectedPersonaKey((key) => opening || !personaTargets.some((target) => target.key === key) ? "main" : key);
-  }, [open, onlineMachines, eligibleSessions, personaTargets, assistant]);
-
-  useEffect(() => {
-    if (!open) return;
-    // another computer's list is not this one's; an empty computer selection clears it
-    setLaunchers([]);
-    setLaunchersOf("");
-    setHubDefault(undefined);
-    setLauncher("");
-    if (!mid) return;
-    const controller = new AbortController();
-    const owner = credentialOwner();
-    machineLaunchers(mid, { signal: controller.signal })
-      .then((r) => {
-        if (controller.signal.aborted || owner !== credentialOwner()) return;
-        setLaunchersOf(JSON.stringify([mid, owner]));
-        const ls = r.launchers ?? [];
-        setLaunchers(ls);
-        setHubDefault(r.default);
-        // the default the user configured, as New Agent starts from it (#4384); an older hub has none: the first this computer
-        // can start now, not one its terminal can't run (#1643)
-        setLauncher(r.default !== undefined ? "" : initialLauncher(null, ls));
-      })
-      .catch((e) => { if (!controller.signal.aborted) toast(errorText(e), "error"); });
-    return () => controller.abort();
-  }, [open, mid]);
+  }, [open, onlineMachines, eligibleSessions, visibleSessions, personaTargets, assistant]);
 
   const previewTodo = todoWithDetail(todo, detail);
   const readyTodo = todo.notes !== undefined || (detail.data && !detail.loading && detail.error == null) ? previewTodo : undefined;
   const previewNotes = readyTodo ? readyTodo.notes : previewTodo.notes ?? todo.notes_preview;
-  // the default is held to what it runs here
-  const pickedBlock = launcherBlock(launchers.find((l) => l.name === (launcher || hubDefault?.provider)));
-  const defaultChoice = hubDefault ? defaultLabel(hubDefault, "", launchers) : t("newagent.follow_model_settings");
 
-  // A failed start (#3713) is closed on the hub, which refuses a hand-over to a done to-do (#1856): handing it over reopens
-  // it first, only then, so a dialog closed without a choice leaves it as it was.
+  // A failed start (#3713) is closed on the hub, which refuses a hand-over to a done to-do (#1856): handing it over (or
+  // going on to New Agent to start one for it) reopens it first, only then, so a dialog closed without a choice leaves it
+  // as it was.
   const reopenFailed = async () => {
     if (todo.done_at && todo.start_error) await updateTodo(todo.id, { done: false }, todo.manager);
   };
 
-  const submitNew = async () => {
+  // New agent (#26246): the New Agent sheet itself, the one the sidebar's + opens, over this dialog, as iOS hands over
+  // (TodoHandoffSheet › NewChatView) and the Inbox's "New agent…" does. It picks the computer, the folder (Browse,
+  // Recent), a worktree and where the agent starts; the item goes as the card over its first message, what to tell it as
+  // the message, and the start carries todo_id, so the hub links the agent and adds the item's decisions and pictures.
+  // Nothing starts before its Start, and its Cancel comes back here as it was; once the agent is going this closes.
+  const openNew = async () => {
     const gen = sessionGenRef.current;
-    if (!readyTodo || !machine || inFlightGenRef.current === gen) return;
-    const owner = credentialOwner();
+    if (!readyTodo || inFlightGenRef.current === gen) return;
     inFlightGenRef.current = gen;
     setBusy(true);
-    let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen || owner !== credentialOwner()) return;
-      const fullText = [formatTodoContext(readyTodo.title, readyTodo.notes, kind), prompt.trim()].filter(Boolean).join("\n\n");
-      // It only queues the start and opens the new agent's page, which says how it went: no success toast before the hub
-      // has answered (#1856).
-      const inline = launchersOf === JSON.stringify([mid, credentialOwner()])
-        ? inlineTextStart(launchers.find((l) => l.name === (launcher || hubDefault?.provider)), currentHosts(machine).default, fullText, 0)
-        : undefined;
-      launchAgent({
-        machineId: mid,
-        cwd: cwd.trim(),
-        launcher,
-        text: fullText,
-        attachments: [],
-        todoId: todo.id,
-        ...inline,
+      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      openNewAgent({
+        forwards: [todoContextRef(readyTodo, kind)],
+        prompt: prompt.trim(),
+        continuation: { todo: { id: todo.id, title: readyTodo.title } },
+        onStarted: () => { if (mountedRef.current) onClose(); },
       });
-      succeeded = true;
-      onClose();
     } catch (e) {
-      if (mountedRef.current && sessionGenRef.current === gen) toast(t("todos.launch_failed", { error: errorText(e) }), "error");
+      // only the reopen can fail here, before anything is started
+      if (mountedRef.current && sessionGenRef.current === gen) toast(errorText(e), "error");
     } finally {
-      if (!succeeded) {
-        if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
-        if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
-      }
+      if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
+      if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
     }
   };
 
   const submitExisting = async () => {
     const gen = sessionGenRef.current;
-    const s = eligibleSessions.find((x) => `${x.machine_id}/${x.session_id}` === selectedKey);
+    const s = chosenSession;
     if (!readyTodo || !s || inFlightGenRef.current === gen) return;
     const owner = credentialOwner();
     inFlightGenRef.current = gen;
@@ -392,14 +356,14 @@ export function HandoverDialog({
           {t("todos.send_to_persona")}
         </Button>
       ) : tab === "new" ? (
-        <Button tone="accent" onClick={submitNew} disabled={!readyTodo || !machine || busy} busy={busy}>
-          {t("todos.launch_and_hand")}
+        <Button tone="accent" onClick={openNew} disabled={!readyTodo || busy} busy={busy}>
+          {t("todos.choose_computer")}
         </Button>
       ) : (
         <Button
           tone="accent"
           onClick={submitExisting}
-          disabled={!readyTodo || !selectedKey || busy || eligibleSessions.length === 0}
+          disabled={!readyTodo || !chosenSession || busy}
           busy={busy}
         >
           {t("todos.send_and_hand")}
@@ -421,15 +385,16 @@ export function HandoverDialog({
     e.currentTarget.querySelector<HTMLElement>(`[data-persona-choice="${i}"]`)?.focus();
   };
 
-  // The arrows move the pick through the Existing agent rows, and the focus with it, round from the last to the first.
+  // The arrows move the pick through the Existing agent rows in sight, and the focus with it, round from the last to the first.
   const pickByArrow = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const step = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 0;
     if (!step) return;
     e.preventDefault();
-    const n = eligibleSessions.length;
-    const at = eligibleSessions.findIndex((s) => `${s.machine_id}/${s.session_id}` === selectedKey);
+    const n = visibleSessions.length;
+    if (n === 0) return;
+    const at = visibleSessions.findIndex((s) => agentKey(s) === selectedKey);
     const i = at < 0 ? (step > 0 ? 0 : n - 1) : (at + step + n) % n;
-    setSelectedKey(`${eligibleSessions[i].machine_id}/${eligibleSessions[i].session_id}`);
+    setSelectedKey(agentKey(visibleSessions[i]));
     e.currentTarget.querySelector<HTMLElement>(`[data-choice="${i}"]`)?.focus();
   };
 
@@ -520,92 +485,39 @@ export function HandoverDialog({
           </div>
         )}
 
-        {/* Tab 1: New Agent */}
+        {/* Tab 1: New Agent, whose computer, folder and launcher are New Agent's own (openNew) */}
         {tab === "new" && (
-          <div className="flex flex-col gap-3">
-            <div>
-              <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.computer")}</label>
-              <select
-                value={mid}
-                onChange={(e) => setMid(e.target.value)}
-                className="w-full rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none"
-              >
-                {onlineMachines.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.cwd_optional")}</label>
-              <input
-                type="text"
-                placeholder={t("todos.cwd_placeholder")}
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
-                className="w-full rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
-              />
-            </div>
-
-            {(launchers.length > 0 || hubDefault !== undefined) && (
-              <div>
-                <label className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.launcher")}</label>
-                <select
-                  data-testid="todo-handoff-launcher"
-                  value={launcher}
-                  onChange={(e) => setLauncher(e.target.value)}
-                  className="w-full rounded-control border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink outline-none"
-                >
-                  {hubDefault !== undefined && <option value="">{defaultChoice}</option>}
-                  {usableFirst(launchers).map((l) => {
-                    const block = launcherBlock(l);
-                    // still a choice (a start that works clears it), with why, after the ones that can start (#1643)
-                    return (
-                      <option key={l.name} value={l.name}>
-                        {block ? `${providerLabel(l)} · ${block.reason}` : providerLabel(l)}
-                      </option>
-                    );
-                  })}
-                </select>
-                {pickedBlock && (
-                  <p data-testid="todo-handoff-blocked" className="mt-1.5 flex min-w-0 items-start gap-1.5 text-[11.5px] leading-snug text-ink-3">
-                    <Icon name="warning" size={12} className="mt-px shrink-0 text-orange" />
-                    <span className="min-w-0">{pickedBlock.reason}</span>
-                  </p>
-                )}
-                {/* add, hide or restore launchers (#4384): Settings › Model providers, as New Agent's entry */}
-                <button
-                  type="button"
-                  data-testid="todo-handoff-manage-launchers"
-                  onClick={() => {
-                    onClose();
-                    navigate(settingsHref("models", null, false, null, "providers"));
-                  }}
-                  className="mt-1.5 inline-flex items-center gap-1 text-[11.5px] font-medium whitespace-nowrap text-accent-ink hover:underline"
-                >
-                  <Icon name="gear" size={11} />
-                  {t("newagent.manage_launchers")}
-                </button>
-              </div>
-            )}
-          </div>
+          <p className="text-meta text-ink-2">{kind === "task" ? t("todos.new_agent_next_task") : t("todos.new_agent_next")}</p>
         )}
 
         {/* Tab 2: Existing Agent */}
         {tab === "existing" && (
           <div>
             <label id={pickLabel} className="mb-1 block text-[12px] font-medium text-ink-2">{t("todos.pick_agent")}</label>
+            {/* The words go first, so a long list narrows before it is scrolled; focused on a wide screen, where the tab was
+                chosen to find an agent, not on a phone, whose keyboard would cover the rows. */}
+            {eligibleSessions.length > 0 && (
+              <SearchField
+                value={query}
+                onChange={setQuery}
+                placeholder={t("todos.search_agents")}
+                tone="inset"
+                className="mb-2"
+                autoFocus={!phone}
+              />
+            )}
             {eligibleSessions.length === 0 ? (
               <div className="py-6 text-center text-[12.5px] text-ink-3">{t("todos.no_live_agents")}</div>
+            ) : visibleSessions.length === 0 ? (
+              <p role="status" className="rounded-control border border-line py-6 text-center text-tree-row text-ink-3">{t("todos.no_matching_agents")}</p>
             ) : (
               // one radio group: Tab reaches the picked agent, the arrows move the pick
               <div role="radiogroup" aria-labelledby={pickLabel} onKeyDown={pickByArrow} className="max-h-44 overflow-y-auto rounded-control border border-line p-1">
-                {eligibleSessions.map((s, i) => {
-                  const key = `${s.machine_id}/${s.session_id}`;
+                {visibleSessions.map((s, i) => {
+                  const key = agentKey(s);
                   const isSel = key === selectedKey;
                   const st = activityOf(s);
+                  const location = [spaceLabel(s), machineNames.get(s.machine_id) || s.machine_id].filter(Boolean).join(" · ");
                   return (
                     <button
                       type="button"
@@ -626,9 +538,9 @@ export function HandoverDialog({
                       <span className="block min-w-0">
                         <span className="flex min-w-0 items-center gap-2">
                           <StatusMark state={st} size="sm" />
-                          <span className="truncate font-medium">{s.title || s.cwd || t("todos.unnamed")}</span>
-                          <span className={cx("text-[11px]", isSel ? "text-surface" : "text-ink-3")}>
-                            {spaceLabel(s) || s.machine_id}
+                          <span className="truncate font-medium">{agentTitle(s)}</span>
+                          <span className={cx("truncate text-submeta", isSel ? "text-surface" : "text-ink-3")} title={location}>
+                            {location}
                           </span>
                         </span>
                         {st === "offline" && (
@@ -659,7 +571,7 @@ export function HandoverDialog({
               e.preventDefault();
               if (busy) return;
               if (tab === "persona") void submitPersona();
-              else if (tab === "new") void (machine && submitNew());
+              else if (tab === "new") void openNew();
               else void submitExisting();
             }}
             placeholder={t("todos.prompt_placeholder")}

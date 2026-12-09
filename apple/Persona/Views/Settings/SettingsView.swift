@@ -96,6 +96,8 @@ struct SettingsView: View {
     private var legacySettingsList: some View {
         List {
             if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // The web sign-in QR scanner one tap from the Settings root (#26595); the Devices entry stays too.
+                ScanWebSignInSection()
                 if !NativeTemplateStore.shared.shortSettings { assistantSection }
                 if !NativeTemplateStore.shared.shortSettings { deviceSection }
                 hubSection
@@ -1318,7 +1320,7 @@ struct PairView: View {
     /// Cloudflare Access, closed until needed; filled in before scanning or connecting.
     private var accessSection: some View {
         Section {
-            DisclosureGroup(isExpanded: $showAccess) {
+            DisclosureSection(isExpanded: $showAccess) {
                 CloudflareAccessFields(clientID: $accessID, clientSecret: $accessSecret, idPrefix: "pair.access")
             } label: {
                 Label("Cloudflare Access", systemImage: Theme.Icon.cloudflareAccess).lineLimit(1)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -444,17 +445,7 @@ func (f *fakeHub) interrupted() []string {
 	return out
 }
 
-func (f *fakeHub) sentTo(id string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, a := range f.sends {
-		if a["session_id"] == id {
-			n++
-		}
-	}
-	return n
-}
+func (f *fakeHub) sentTo(id string) int { return len(assistantSendsTo(f, id)) }
 
 // waitReportQueue waits for the scheduled report send to finish, including batches that produce no card.
 func waitReportQueue(t *testing.T, s *Service) {
@@ -1344,14 +1335,10 @@ func text(role, s string) proto.Item { return proto.Item{Kind: proto.KindText, R
 
 // noticesTo are the texts sent into assistant conversation id.
 func (f *fakeHub) noticesTo(id string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	var out []string
-	for _, a := range f.sends {
-		if a["session_id"] == id {
-			text, _ := a["text"].(string)
-			out = append(out, text)
-		}
+	for _, a := range assistantSendsTo(f, id) {
+		text, _ := a["text"].(string)
+		out = append(out, text)
 	}
 	return out
 }
@@ -2053,6 +2040,29 @@ func stopSupervisionTimers(s *Service) {
 	s.stopSuperviseTimers()
 }
 
+// supervisedBubble runs fn in a synctest bubble on newSupervisedService's task: its digests, windows and cleanup pass
+// on the bubble's clock, and a window that is to see nothing ends only once nothing can run before its end. The hub
+// starts no fake model, for tests that ask none: a model server's listener never counts as durably blocked.
+func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeHub()
+		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Timezone: "Asia/Shanghai"}, true
+		s, todo := newSupervisedServiceOnHub(t, f, nil, Options{})
+		// Runs ahead of the fixture's stopSuperviseTimers, which waits on digestMu: a digest still confirming its send
+		// holds it, and a mutex wait never counts as blocked, so the clock would stand still. Stopped, no timer starts one.
+		t.Cleanup(func() {
+			s.supervise.mu.Lock()
+			s.supervise.stopped = true
+			s.supervise.mu.Unlock()
+			for !s.supervise.digestMu.TryLock() {
+				time.Sleep(time.Millisecond) // sleep-ok: the digest finishes on the bubble's clock
+			}
+			s.supervise.digestMu.Unlock()
+		})
+		fn(t, s, f, todo)
+	})
+}
+
 // newSupervisedService is newQuietService with a task handed out from the main conversation, its agent s1 on box
 // at work, and the criteria given.
 func newSupervisedService(t *testing.T) (*Service, *fakeHub, Todo) {
@@ -2101,15 +2111,44 @@ func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options)
 	return s, todo
 }
 
+// sentToAgent: the words each send gave an Agent (agentWords); sentSources: the source each carried.
 func sentToAgent(f *fakeHub) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, a := range f.agentSent {
-		text, _ := a["text"].(string)
-		out = append(out, text)
+		out = append(out, agentWords(a))
 	}
 	return out
+}
+
+func sentSources(f *fakeHub) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, a := range f.agentSent {
+		out = append(out, agentSource(a))
+	}
+	return out
+}
+
+// agentSource is the source block one of Persona's conversations puts on what it sends an Agent itself (#26538), as
+// "kind conversation"; agentWords is the text after it.
+func agentSource(a map[string]any) string {
+	text, _ := a["text"].(string)
+	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}); src != nil && src.Title == "" &&
+		(src.Kind == proto.SourceConversation || src.Kind == proto.SourceSideConversation) {
+		return src.Kind + " " + src.ConversationID
+	}
+	return ""
+}
+
+func agentWords(a map[string]any) string {
+	text, _ := a["text"].(string)
+	if agentSource(a) != "" {
+		_, text, _ = strings.Cut(text, "</persona-context>\n")
+	}
+	return text
 }
 
 type blockingRelayStore struct {
@@ -2272,4 +2311,82 @@ func metChecks() []ReviewCheck {
 		{Criterion: "PR 合并到 master", Met: true, Evidence: "pull/901 merged"},
 		{Criterion: "浅色 / 深色截图贴进 PR", Met: true, Evidence: "both attached"},
 	}
+}
+
+// driftPolicyTestStore wraps memStore with optional track registry, info categories, and
+// conversation-space lookup (with error injection) for privacy isolation regression tests.
+type driftPolicyTestStore struct {
+	*infoCategoryMemStore
+	spacesErr error
+	spaces    map[string]string
+	plans     []db.TaskPlanRow
+}
+
+func (st *driftPolicyTestStore) NoteConversationSpaces(_ context.Context, rows []db.ConversationSpace) error {
+	if st.spaces == nil {
+		st.spaces = map[string]string{}
+	}
+	for _, r := range rows {
+		st.spaces[r.SessionID] = r.Space
+	}
+	return nil
+}
+
+func (st *driftPolicyTestStore) ConversationSpaces(_ context.Context, sessions []string) (map[string]string, error) {
+	if st.spacesErr != nil {
+		return nil, st.spacesErr
+	}
+	out := map[string]string{}
+	for _, id := range sessions {
+		if sp, ok := st.spaces[id]; ok {
+			out[id] = sp
+		}
+	}
+	return out, nil
+}
+
+func (st *driftPolicyTestStore) CreateTaskPlan(_ context.Context, row db.TaskPlanRow) error {
+	st.plans = append(st.plans, row)
+	return nil
+}
+
+func (st *driftPolicyTestStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+	for i := range st.plans {
+		if st.plans[i].ID == id {
+			cp := st.plans[i]
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (st *driftPolicyTestStore) TaskPlans(_ context.Context, conv string) ([]db.TaskPlanRow, error) {
+	var out []db.TaskPlanRow
+	for _, r := range st.plans {
+		if r.Conversation == conv {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (st *driftPolicyTestStore) TaskPlansQueued(context.Context, time.Time) ([]db.TaskPlanRow, error) {
+	return append([]db.TaskPlanRow(nil), st.plans...), nil
+}
+
+func (st *driftPolicyTestStore) UpdateTaskPlan(_ context.Context, id, fromState, toState string, tasks json.RawMessage, at time.Time) (bool, error) {
+	for i := range st.plans {
+		if st.plans[i].ID == id && (fromState == "" || st.plans[i].State == fromState) {
+			st.plans[i].State = toState
+			st.plans[i].Tasks = tasks
+			st.plans[i].UpdatedAt = at
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (st *driftPolicyTestStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
+func (st *driftPolicyTestStore) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
+	return nil, nil
 }

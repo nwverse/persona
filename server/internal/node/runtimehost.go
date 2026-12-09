@@ -573,6 +573,17 @@ func (rh *RuntimeHost) Listen(ctx context.Context) error {
 	return nil
 }
 
+// stopBridges stops every companion and engine bridge supervised by rh and waits for each loop to exit.
+func (rh *RuntimeHost) stopBridges() {
+	rh.setAgyDesktopBridge(false)
+	rh.setOpencodeBridge(false)
+	rh.setAgyBridge(false)
+	rh.stopPaseoBridge("runtime host shutting down")
+	rh.stopOrcaBridge("runtime host shutting down")
+	rh.stopCindyBridge("runtime host shutting down")
+	rh.stopT3CodeBridge("runtime host shutting down")
+}
+
 // dialPath is where a runtime the node starts connects: the named pipe on Windows, whose Node.js cannot reach a Unix
 // socket (runtimepipe_windows.go), else the socket.
 func (rh *RuntimeHost) dialPath() string {
@@ -854,7 +865,9 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	h.updatePackage = ""
 	h.updateRuntime = ""
 	if h.daemon == "" {
-		h.hostPIDs = cleanHostPIDs(hello.HostPIDs)
+		cleaned := cleanHostPIDs(hello.HostPIDs)
+		h.hostPIDs = cleaned
+		h.hostProcIDs = identifyHostPIDs(cleaned, nil)
 	}
 	h.mu.Unlock()
 	for _, old := range stale {
@@ -875,6 +888,9 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 			rh.noteAgyDesktopHello(hello)
 		}
 		rh.wakeAgyDesktopBridge()
+		if n := rh.current(); n != nil {
+			go n.ensureAgyDesktopMCPForRuntime()
+		}
 	}
 	if !h.isDaemon() && isOpencodeRuntimeHello(hello) {
 		rh.noteOpencodeHello(hello)
@@ -1024,7 +1040,11 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		if p.SessionID != "" && !rh.reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" {
 			return map[string]any{"tools": []proto.Tool{}}, nil
 		}
-		assistant := p.Assistant && h.assistant()
+		isDesktop := h.isAgyDesktopRuntime()
+		if isDesktop && p.SessionID != "" && !rh.reg.ownsLive(h, p.SessionID) {
+			return map[string]any{"tools": []proto.Tool{}}, nil
+		}
+		assistant := p.Assistant && h.assistant() && !isDesktop
 		var isGuest bool
 		var guestTools []string
 		if p.SessionID != "" {
@@ -1044,12 +1064,19 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			SessionID: wireids.SessionID(mcpSID), Assistant: assistant,
 			Guest: isGuest, LeaderOnly: p.LeaderOnly, WithVisibility: true,
 		}
+		if isDesktop {
+			query.ToolSet = assistantwire.ToolSetDesktop
+			query.LeaderOnly = false
+		}
 		res, err := n.discoverMCP(ctx, query)
 		if err != nil {
 			return nil, err
 		}
 		if res.Error != "" {
 			return nil, errors.New(string(res.Error))
+		}
+		if isDesktop {
+			filterDesktopMCPTools(&res)
 		}
 		if assistant && !p.LeaderOnly && !isGuest {
 			visibility := discoveryVisibility(res)
@@ -1097,6 +1124,17 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		p.OpID = mcpOpID(p.OpID)
 		p.Name = compat.MCPToolIdentity(p.Name)
+		if h.isAgyDesktopRuntime() {
+			if !isDesktopAllowedTool(p.Name) {
+				n.logDesktopToolDecision(p.SessionID, p.Name, "runtime_rpc", "", "tool_not_allowed")
+				return proto.TextResult(desktopDisallowedToolMsg(p.Name), true), nil
+			}
+			if p.SessionID == "" || !rh.reg.ownsLive(h, p.SessionID) {
+				n.logDesktopToolDecision(p.SessionID, p.Name, "runtime_rpc", "", "session_inactive_or_ambiguous")
+				return proto.TextResult(desktopSessionUnavailableMsg(p.Name), true), nil
+			}
+			p.Assistant = false
+		}
 		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 			return nil, errUnsupportedForDaemons("non-A2A tools")
 		}
@@ -1285,6 +1323,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 				ts = n.foundTranscripts(ts)
 			}
 			moved = h.setTranscripts(ts)
+			h.setEarlier(x.earlier)
 			h.setCodexThreads(x.threads) // …nor are its Codex threads this machine's (runtimecodex.go)
 			if x.unlistedSaid && rh.reg.setUnlisted(h, x.unlisted) {
 				forgetOfflineScan() // …nor its past sessions' transcripts (runtimeunlisted.go): the next list reads them again
@@ -1338,6 +1377,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 type rowExtras struct {
 	resume      map[string][]string // session → resume_argv (resumeArgvs)
 	transcripts map[string]string   // session → the Claude transcript its conversation is (runtimeTranscripts)
+	earlier     map[string][]string // session → the Claude sessions that conversation ran in before it (earlierTranscripts)
 	threads     map[string]string   // session → the Codex thread its conversation is (runtimeCodexThreads)
 	// Claude transcripts of sessions of its own it does not list (unlistedTranscripts), when the push says: one
 	// without the field leaves what the runtime named before.
@@ -1345,8 +1385,8 @@ type rowExtras struct {
 	unlistedSaid bool
 }
 
-// runtimeRowExtras is resumeArgvs, runtimeTranscripts, runtimeCodexThreads and unlistedTranscripts of a
-// runtime.sessions push, read in one pass rather than one each, its rows into a slice of rows rows (the size the
+// runtimeRowExtras is resumeArgvs, runtimeTranscripts, earlierTranscripts, runtimeCodexThreads and unlistedTranscripts
+// of a runtime.sessions push, read in one pass rather than one each, its rows into a slice of rows rows (the size the
 // push's sessions were decoded into, so it is not grown row by row). A push one of them cannot read (a field of the
 // wrong type) has each read on its own, as before: the others may still read.
 func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
@@ -1354,6 +1394,7 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 		SessionID   string   `json:"session_id"`
 		ResumeArgv  []string `json:"resume_argv"`
 		Transcript  string   `json:"transcript"`
+		Earlier     []string `json:"earlier_transcripts"`
 		CodexThread string   `json:"codex_thread"`
 	}
 	var p struct {
@@ -1363,7 +1404,7 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 	p.Sessions = make([]extras, 0, rows)
 	if json.Unmarshal(params, &p) != nil {
 		unlisted, said := unlistedTranscripts(params)
-		return rowExtras{resumeArgvs(params), runtimeTranscripts(params), runtimeCodexThreads(params), unlisted, said}
+		return rowExtras{resumeArgvs(params), runtimeTranscripts(params), earlierTranscripts(params), runtimeCodexThreads(params), unlisted, said}
 	}
 	x := rowExtras{resume: map[string][]string{}, transcripts: map[string]string{}, unlisted: unlistedSet(p.Unlisted), unlistedSaid: p.Unlisted != nil}
 	for _, s := range p.Sessions {
@@ -1372,6 +1413,12 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 		}
 		if namesTranscript(s.SessionID, s.Transcript) {
 			x.transcripts[s.SessionID] = s.Transcript
+			if e := cleanEarlier(s.Transcript, s.Earlier); e != nil {
+				if x.earlier == nil { // few rows name one: no map until a row does
+					x.earlier = map[string][]string{}
+				}
+				x.earlier[s.SessionID] = e
+			}
 		}
 		if namesCodexThread(s.SessionID, s.CodexThread) {
 			if x.threads == nil { // few runtimes name one: no map until a row does

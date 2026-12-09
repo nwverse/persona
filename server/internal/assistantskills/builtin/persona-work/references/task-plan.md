@@ -5,14 +5,14 @@
 ## Before planning
 
 - Check machines, existing Agents and the owner's preferences. Use the owner's repository URL or path when given, and resolve `machine` and `cwd` separately from bindings.
-- Main or lead plans, read-only, explicitly requested and preapproved tasks can start immediately. Plans with `owner_step` need Start. Confirm actual start from the task record.
+- Main or lead plans, read-only, explicitly requested and preapproved tasks can start immediately. Plans with `owner_step` need Start, unless the `autonomous` orchestration tier starts them with an audit entry. Confirm actual start from the task record.
 
 ## Placement
 
 - Omit `machine` for automatic placement; `placement_constraints` then narrows it: `os` (linux, darwin, windows), `capabilities` (up to 16), `require_hub` (default false: the hub is excluded), `workload` (light, standard, heavy), `candidate_machines` (up to 32).
 - `pool` is a pool id or alias; it picks the computer. `machine_policy` is `fixed` (default) or `flexible` (health-based moves for portable work).
 - `cwd` is an absolute or `~/` directory; omit it for scratch, backend or container workspaces.
-- `launcher` is a listed launcher; omit it for the Coding default. `host` is `agy` (companion) or an enabled engine.
+- `runtime` selects an Agent runtime (such as `claude`, `codex`, `agy`); `channel` selects a runtime channel; `capability` sets the unified privilege level (`readonly`, `plan`, `workspace`, `full`). `launcher` is a legacy alias; omit it for the Coding default. `host` is `agy` (companion) or an enabled engine.
 - `tier` is a preset shortcut; an explicit `launcher`, `model`, `effort` or `speed` overrides it. `model` is a model id or alias (empty: launcher default). `model_aliases` sets Claude Code IDs: `sonnet_model`, `haiku_model`, `opus_model`, `fable_model`, `subagent_model`. `effort`: omit for the tier or purpose default. `speed` applies to a new start: `standard`/omitted is the default; Codex takes `fast`/`ultrafast`, Claude Code `fast`.
 - `permission` (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`); empty is the writable default; TRAE and omp take none.
 
@@ -30,6 +30,7 @@
 - With `readonly`, Claude uses `bypassPermissions` with the read-only brief. Codex uses `plan` unless `assistant.readonly_mode=prompt`. Pi and Cursor refuse.
 - Antigravity (`agy`) refuses a read-only start when the launcher has no supported read-only mode. Eligible companion or managed launches can use `bypassPermissions` with the read-only brief. A companion start in `plan` requires advertised read-only support.
 - On `continues`, a `plan` predecessor stays `plan` for read-only work (even in prompt mode). With `permission` omitted, `bypassPermissions` carries over only to an eligible allow-all target. Codex keeps `plan` (or `default` in prompt mode).
+- A writable continuation of a read-only to-do needs the owner's Start or a current effective owner decision recorded after that read-only start (`manual`, `card`, or `thread`). An Agent's own decision note, an outcome, a superseded decision, or no decision does not satisfy it. Without one, use `needs_user` and then `task_decided` for the owner's actual answer. After `task_scope` records the authorized `work_mode`/scope change, continue on the original to-do; do not open a duplicate or use `agent_start` to bypass the gate.
 - `work_mode` (new task only): `execute`, `research` or `coordinate`; defaults to `research` for read-only and `execute` otherwise.
 - Respect an organization's read-only refusals.
 
@@ -56,8 +57,8 @@
 
 ## Workspaces
 
-- `"none"` creates no workspace.
-- `"scratch"` uses a managed isolated directory. Omit `cwd`.
+- `"none"` or `{"none": true}` creates no workspace.
+- `"scratch"` or `{"scratch": true}` uses a managed isolated directory. Omit `cwd`.
 - `{"new": {"branch": "task/example"}}` isolates the work on a named branch. Use `"new"` for the default branch `task/<todo id>`.
 - `{"existing": "/path/to/checkout", "queue": false}` uses a clean checkout by path or workspace ID. Use `"queue": true` to wait FIFO for an occupied branch.
 - `{"backend": {"operation_id": "op-example"}}` uses a saved operation. For cross-repository integration, use `{"container": {"selected_repo_ids": ["repo-example"]}}` or set a saved `operation_id` inside `container`. Ready repositories are required for a new container. Both objects accept an optional `host`.

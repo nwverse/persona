@@ -100,7 +100,7 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 			n.runtimes.claim(c, id)
 			return c, nil
 		}
-		if rpcCode(err) == codeNotFound && strings.HasPrefix(id, c.id()+"-") {
+		if rpcCode(err) == codeNotFound && c.ownsSessionPrefix(id) {
 			gone = err
 		}
 	}
@@ -706,6 +706,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
 				return nil, err, true
 			}
+			guestKind = guestRuntimeKind(guestKind)
 		}
 		if isInbox && !n.runtimeSupportsInbox(h) {
 			return nil, refusal(

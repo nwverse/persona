@@ -155,6 +155,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
+	worktreeBuildCache         atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
@@ -238,7 +239,7 @@ type Node struct {
 	watches         map[string]*watch
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
-	agyMetas        *lru[string, agyMetaEntry]
+	agyMetas        *lru[string, *agyMetaEntry]
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
@@ -288,6 +289,7 @@ type Node struct {
 	paneSeen            map[string]time.Time              // claude pane without a host session id -> first seen (zero: there when node started)
 	modes               map[string]sessionModes           // session id -> mode / effort set from the app (modes.go)
 	heldSends           heldSendLog                       // messages outside Claudes held, by session (heldsend.go)
+	heldScans           heldScanCache                     // memoized transcript-take verdicts for held records (held_scan_cache.go)
 	terms               map[string]*termStream            // session id -> its terminal streaming to the hub (terminal.go)
 	fulls               map[string]*fullClient            // client id -> a full herdr client running for the web (fullclient.go)
 	focus               focusState                        // focus sync for the full views (focus.go)
@@ -323,7 +325,7 @@ type Node struct {
 	live           liveReplies // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
 	bgWait         bgWatch     // whether background commands only wait (bgwait.go)
 	codices        *codexRegistry
-	codexQueues    *codexQueueCache          // short-TTL app-server queue text projection (#21867)
+	codexQueues    codexQueueCache           // short-TTL app-server queue text projection (#21867)
 	codexHooks     map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
 
@@ -722,7 +724,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	if err := n.writeClaudeConfig(); err != nil {
 		n.logger.Printf("write claude config: %v", err)
 	}
-	n.ensureAgyHooks() // agyhooks.go
+	n.ensureAgyHooks()      // agyhooks.go
+	n.ensureAgyDesktopMCP() // agy_desktop_mcp.go
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
@@ -774,6 +777,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer n.netTunnels.reset()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
+	defer n.archiveStreams.closeAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
@@ -800,8 +804,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		} else {
 			ownRuntimeHost = rh
 			n.runtimeHost = rh
-			defer rh.setAgyBridge(false)
-			defer rh.setAgyDesktopBridge(false)
+			defer rh.stopBridges()
 		}
 	}
 	n.cdirs.report = func(dirs []string) { _ = n.peer.Notify("claude.dirs", map[string]any{"dirs": dirs}) }
@@ -854,7 +857,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	go n.watchPorts(ctx)
 	go n.modelRecoveryLoop(ctx)
 	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
-	go n.keepProbesFresh(ctx)   // a message after a quiet spell finds its launcher's probe fresh (#9097)
+	go n.runWorktreeCacheSweepLoop(ctx)
+	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
 	defer n.starts.close()
 	defer n.switches().leave(n) // the records of a switch still running go to the next connection's Node
@@ -1123,7 +1127,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.handleUpdate(ctx, method, params)
 	}
 	if method == "task.workspace.capabilities" {
-		return taskworkspace.Capabilities{Capability: taskworkspace.Capability, Start: true, EmptyRepositories: true, LocalGit: true}, nil
+		return taskworkspace.Capabilities{
+			Capability:        taskworkspace.Capability,
+			Start:             true,
+			EmptyRepositories: true,
+			LocalGit:          true,
+			SafeReclaim:       n.safeWorkspaceReclaim(),
+			MirrorCacheOnly:   true,
+		}, nil
 	}
 	if strings.HasPrefix(method, "task.workspace.") {
 		return n.taskWorkspace(ctx, strings.TrimPrefix(method, "task.workspace."), params, nil)
@@ -1573,8 +1584,21 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	forceAppServer := hasRoute && route.Kind == proto.SessionRouteAppServer
 	if forceAppServer || (!hasRoute && func() bool { h, _, _ := n.runtimes.belongs(p.SessionID); return h == nil }() && n.externalCodex(p.SessionID)) {
 		switch method {
-		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.queue.edit", "session.rename", "assistant.send":
+		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.rename", "assistant.send":
 			return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+		case "session.queue.edit":
+			if !forceAppServer {
+				return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+			}
+			var edit struct {
+				Keep          []int    `json:"keep"`
+				ExpectedQueue []string `json:"expected_queue"`
+			}
+			if err := json.Unmarshal(params, &edit); err != nil {
+				return nil, err
+			}
+			queue, err := n.editCodexQueue(ctx, p.SessionID, edit.Keep, edit.ExpectedQueue)
+			return map[string]any{"queue": queue}, err
 		case "session.queue.send_now":
 			// #21867 real-UI round 4: the manager leases the app_server route to a default /t pane Codex too
 			// (two live routes tie and app_server sorts first), so blacklisting this method here made the Web's
@@ -1802,7 +1826,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// package the built-in reader answers exactly as before (connectors.go). No new method label is added: the
 		// hand-off stays inside this existing branch.
 		if ph := n.pluginHostIfAny(); ph != nil {
-			if out, ok, err := ph.callHandoff(ctx, imessagewire.ID, method, params); ok {
+			call := proto.PluginNodeCall{
+				ID:     proto.PluginNodeExtensionID(imessagewire.ID),
+				Method: method,
+				Params: proto.PluginNodeCallParams(params),
+			}
+			if out, ok, err := ph.callHandoff(ctx, call); ok {
 				return out, err
 			}
 		}
@@ -1908,6 +1937,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// PendingInteractionSessions: session IDs on this machine currently holding pending hub interaction cards
 			// (ask_user / approval), so idle auto-compaction does not compact sessions waiting on the user.
 			PendingInteractionSessions *[]string `json:"pending_interaction_sessions"`
+			// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264);
+			// nil leaves the current setting unchanged.
+			WorktreeBuildCache *bool `json:"worktree_build_cache"`
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (hostbotmux_owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
@@ -2027,6 +2059,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
+		}
+		if c.WorktreeBuildCache != nil {
+			n.worktreeBuildCache.Store(*c.WorktreeBuildCache)
+			if !*c.WorktreeBuildCache {
+				go n.sweepWorktreeCaches(context.Background(), time.Now())
+			}
 		}
 		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
 			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly
@@ -3112,13 +3150,39 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.screenBefore(ctx, a.SessionID, a.Anchor, a.Lines, a.Loaded, a.Format == "ansi")
 	case "session.screen":
-		text, status, err := n.readScreen(ctx, p.SessionID, p.Lines, p.Source, p.Format == "ansi", p.Dialog)
+		text, status, approvalOwned, err := n.readScreen(ctx, p.SessionID, p.Lines, p.Source, p.Format == "ansi", p.Dialog)
 		res := map[string]any{"text": text, "status": status}
+		if approvalOwned {
+			res["codex_approval_owned"] = true
+		}
 		if rev := dialogRev(text, p.Lines, p.Source, p.Format); rev != "" {
 			res["dialog_rev"] = rev
 		}
 		if held, ok := n.heldSends.on(p.SessionID, text); p.Dialog && ok {
 			res["held"] = held // the message an outside Claude holds on this screen, sent by this node (heldsend.go)
+		} else if p.Dialog && text == "" && status == proto.StatusOffline {
+			// A Claude session Persona cannot read a terminal pane from (desktop app / IDE, #25972) reads as
+			// offline/empty and has no screen dialog to match against, but the node kept the peer message it sent
+			// and saw Claude's "Held peer message" transcript notice. Reconcile the record lifetime first (#26490):
+			// drop it once the transcript shows the message taken or the Held-dialog waiting episode ended on the
+			// computer, so a later unrelated block does not re-show a stale card. Then return the newest confirmed
+			// record as a read-only held payload: a bare dialogwire.Held plus a stable "ro…" revision, no
+			// Deliver/Deny keys, so the assistant projects the existing HeldMessageCard in its no-action form. A
+			// kept send whose hold notice never appeared (unconfirmed/dropped) is not shown.
+			if c, found := n.outsideClaude(p.SessionID); found {
+				n.reconcileHeldSends(p.SessionID, c)
+			} else {
+				n.reconcileHeldSends(p.SessionID, claudeProc{SessionID: p.SessionID})
+			}
+			if h, ok := n.heldSends.latest(p.SessionID, time.Now()); ok && h.held {
+				// The stable occurrence revision rides the ordinary dialog_rev field; the held payload is exactly a
+				// dialogwire.Held (cause + sender/text, no Deliver/Deny keys), so the hub projects the keyless card.
+				res["dialog_rev"] = h.cardRev()
+				res["held"] = dialogwire.Held{
+					Cause:    h.cause,
+					HeldSend: h.send,
+				}
+			}
 		}
 		if ms := n.screenRefresh(p.SessionID); ms > 0 {
 			res["refresh_ms"] = ms // a client polling a screen that cannot stream may read it this often (#17048)

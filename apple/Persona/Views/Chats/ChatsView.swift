@@ -2678,7 +2678,7 @@ private struct AgentsList: View {
             quietSpaceStateCard(g, namesMachine: namesMachine, repo: repo, selected: selected)
         } else {
             let open = expandedQuiet.contains(g.id) || !query.isEmpty
-            let row = DisclosureGroup(isExpanded: Binding(
+            let row = DisclosureSection(isExpanded: Binding(
                 get: { open },
                 set: { if $0 { expandedQuiet.insert(g.id) } else { expandedQuiet.remove(g.id) } }
             )) {
@@ -2690,7 +2690,7 @@ private struct AgentsList: View {
             }
             .accessibilityAddTraits(selected ? .isSelected : [])
             if open {
-                // A DisclosureGroup gives its identifier to every built child; leave the agent rows' own ids intact.
+                // A DisclosureSection gives its identifier to every built child; leave the agent rows' own ids intact.
                 row
             } else if selected {
                 row.accessibilityIdentifier("agents.quietSpace")
@@ -4848,13 +4848,14 @@ private struct FoldSpoken: ViewModifier {
 }
 
 /// A fold header's chevron in the agents list: the shared one (`DisclosureChevron`, 3.10.1: right while folded, down
-/// open) in the list's heavy label weight and tertiary color.
+/// open) in the list's heavy label weight and the accent, as every section's fold (`DisclosureSection`; the owner chose
+/// this on 2026-12-08, #23900), so a group's header never reads as a row that opens a page.
 struct FoldChevron: View {
     var folded: Bool
     var body: some View {
         DisclosureChevron(open: !folded)
             .font(Theme.Font.labelHeavy)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(Theme.accent)
     }
 }
 
@@ -5933,6 +5934,19 @@ struct MachineSectionHeader: View {
     }
 }
 
+/// An Agent's chat on the Agents stack tells the shell while it is on screen (#26673): the Tab Bar layout draws its bar
+/// over an Agent's chat at the top of that stack, and over no other pushed page. Counted, not a flag: a chat pushed over
+/// another can appear before the one under it has gone, and a page pushed over the chat makes it go.
+private struct AgentChatInFront: ViewModifier {
+    @Environment(\.shell) private var shell
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { shell?.agentChatsShown += 1 }
+            .onDisappear { if let shell, shell.agentChatsShown > 0 { shell.agentChatsShown -= 1 } }
+    }
+}
+
 /// The pages the Agents list opens, in either layout (`SplitNavigation`).
 private struct AgentsDestinations: ViewModifier {
     @Binding var path: NavigationPath
@@ -5954,7 +5968,9 @@ private struct AgentsDestinations: ViewModifier {
 
     private func agents(_ content: Content) -> some View {
         content
-            .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
+            .navigationDestination(for: SessionKey.self) { key in
+                ChatView(key: key).id(key).splitDetailPage(ownsBack: true).modifier(AgentChatInFront())
+            }
             .navigationDestination(for: SpaceRoute.self) { r in SpaceView(spaceKey: r.id).splitDetailPage() }
             .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }

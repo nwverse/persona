@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +9,7 @@ import { t } from "../../i18n";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { reset } from "../../lib/store";
+import { applyCompleteSessions, reset } from "../../lib/store";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
   resetTasksRailCollapsedForTest,
@@ -254,6 +256,78 @@ afterEach(() => {
 });
 
 describe("TasksBasicPage", () => {
+  // Round 2 review finding 5: a three-digit Needs-you count must not clip the label or overflow the
+  // track at the narrow pane widths (about 260 px) and 390 px. jsdom performs no layout, so this
+  // component/DOM assertion pins the rendered content and the CSS grid contract that guarantees fit;
+  // real-browser scrollWidth/clientWidth measurements are captured by the round-2 Playwright probe.
+  it.each([260, 390])(
+    "renders the 123 Needs-you count whole with the non-shrinking filter track at %spx",
+    async (width) => {
+      setRoster({
+        default: "assistant",
+        managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: string) => {
+          const url = String(input);
+          if (url === "/api/v1/managers") {
+            return json({
+              default: "assistant",
+              managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+            });
+          }
+          if (url.includes("/api/v1/tasks")) {
+            return json({
+              tasks: [
+                {
+                  id: "todo_123",
+                  manager: "assistant",
+                  title: "Awaiting your decision on the rollout",
+                  phase: "needs_you",
+                  updated_at: "2026-12-01T10:00:00Z",
+                },
+              ],
+              counts: { open: 3, needs_you: 123, closed: 5 },
+            });
+          }
+          return json({});
+        }),
+      );
+
+      host.style.width = `${width}px`;
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+
+      const track = host.querySelector<HTMLElement>(".tasks-core-filter-track[role='radiogroup']");
+      expect(track).not.toBeNull();
+      expect(track?.getAttribute("aria-label")).toBe(t("tasks-core.filter_label"));
+
+      const needsButton = [...track!.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) =>
+        b.textContent?.includes(t("tasks-core.filter_needs_you")),
+      )!;
+      expect(needsButton).toBeTruthy();
+
+      const label = needsButton.querySelector<HTMLElement>(".tasks-core-filter-label")!;
+      const count = needsButton.querySelectorAll("span")[1]!;
+      expect(label.textContent?.trim()).toBe(t("tasks-core.filter_needs_you"));
+      expect(count.textContent?.trim()).toBe("123");
+      // The label keeps its nowrap class and never gets an ellipsis/truncation treatment.
+      expect(label.className).toContain("tasks-core-filter-label");
+      expect(label.className).not.toMatch(/truncate|ellipsis|text-overflow/);
+
+      // The stylesheet contract: columns are at least max-content (the old equal thirds with min-w-0
+      // and truncate forced "Needs you" to ellipsize), and labels never wrap.
+      const css = readFileSync(join(__dirname, "tasks-core.css"), "utf8");
+      expect(css).toMatch(
+        /\.tasks-core-filter-track\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(max-content,\s*1fr\)\)/s,
+      );
+      expect(css).toMatch(/\.tasks-core-filter-label\s*\{\s*white-space:\s*nowrap;\s*\}/);
+      // The narrow breakpoint tightens button padding/gap so the 260 px pane still fits.
+      expect(css).toMatch(/@media\s*\(max-width:\s*420px\)[\s\S]*?\.tasks-core-filter-track button/);
+    },
+  );
+
   it.each([
     { scope: "a single assistant", target: null },
     { scope: "the default assistant on a mixed-capability hub", target: "assistant" },
@@ -2550,5 +2624,105 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     const doneBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
     expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
+  });
+
+  it("folds finished unreleased sessions under past sessions with Ended pill instead of Active", async () => {
+    applyCompleteSessions([
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_running",
+        title: "Running worker",
+        cwd: "/repo",
+        status: "working",
+        state: "working",
+      },
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_asking",
+        title: "Asking worker",
+        cwd: "/repo",
+        status: "blocked",
+        state: "needs_you",
+      },
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_finished",
+        title: "Finished worker",
+        cwd: "/repo",
+        status: "done",
+        state: "idle",
+      },
+    ]);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/timeline")) return json({ events: [] });
+      if (url.endsWith("/repositories") || url.includes("/external-bindings") || url.includes("/assistant")) {
+        return json({ repositories: [], bindings: [], communications: [] });
+      }
+      return json({
+        ...makeRichDetail({
+          id: "todo_agent_states",
+          title: "Check agent status split",
+          agents: [
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_running",
+              linked_at: "2026-12-01T09:00:00Z",
+              title: "Running worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_asking",
+              linked_at: "2026-12-01T08:30:00Z",
+              title: "Asking worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_finished",
+              linked_at: "2026-12-01T08:00:00Z",
+              title: "Finished worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_released",
+              linked_at: "2026-12-01T07:00:00Z",
+              released_at: "2026-12-01T07:30:00Z",
+              title: "Released worker",
+              agent: "codex",
+            },
+          ],
+        }),
+        links: [],
+        gates: [],
+      });
+    });
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_states" manager="team-mgr" />));
+    await flush();
+
+    const activeRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-active-list"] [data-testid="task-agent-row"]')];
+    expect(activeRows).toHaveLength(2);
+    expect(activeRows[0].textContent).toContain("Running worker");
+    expect(activeRows[0].textContent).toContain(t("tasks-core.agent_active"));
+    expect(activeRows[1].textContent).toContain("Asking worker");
+    expect(activeRows[1].textContent).toContain(t("tasks-core.phase_needs_you"));
+
+    const toggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
+    expect(toggle.textContent).toContain("2");
+    act(() => toggle.click());
+    await flush();
+
+    const historyRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-history-list"] [data-testid="task-agent-row"]')];
+    expect(historyRows).toHaveLength(2);
+    expect(historyRows[0].textContent).toContain("Finished worker");
+    expect(historyRows[0].textContent).toContain(t("tasks-core.agent_ended"));
+    expect(historyRows[1].textContent).toContain("Released worker");
+    expect(historyRows[1].textContent).toContain(t("tasks-core.agent_released"));
   });
 });

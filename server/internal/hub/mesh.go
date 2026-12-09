@@ -264,6 +264,17 @@ func (h *Hub) buildRecord() *hubRecord {
 	}
 	ms.mu.Unlock()
 	rec.Machines = h.recordEntries() // how the manager reaches each (devices_link.go)
+	rec.AppOrigins = h.localArtifactAppOrigins()
+	if h.isCenter() {
+		if origin := h.artifactsOrigin(); origin != "" {
+			rec.ArtifactsOrigin = origin
+			rec.ArtifactsAliasOrigins = h.localArtifactsAliasOrigins()
+			rec.ArtifactsAllowIndexing = h.cfg != nil && h.cfg.Artifacts != nil && h.cfg.Artifacts.AllowIndexing
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), meshSignInTimeout)
+		rec.SignIn = h.meshSignInIdentity(ctx)
+		cancel()
+	}
 	return rec
 }
 

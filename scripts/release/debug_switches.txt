@@ -170,6 +170,7 @@ openReportRecord
 openRescheduleTitled
 openResourcesSection
 openSSHTunnel
+openScanWebSignIn
 openScreenDemo
 openScreenFresh
 openSearch
@@ -406,6 +407,9 @@ showPlanSheet
 showPopFrames
 showPreviewPicking
 showPromptMenu
+showPublishedPageData
+showPublishedPageOpen
+showPublishedPagesSignOut
 showPushAsk
 showPushHealth
 showPushKey

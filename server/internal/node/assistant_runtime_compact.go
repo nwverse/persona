@@ -92,6 +92,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, resolvedCwd); err != nil {
 			return nil, err
 		}
+		guestKind = guestRuntimeKind(guestKind)
 	}
 	var cwd string
 	if isGuest {
@@ -370,7 +371,7 @@ func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction,
 	n.publishSessionsSoon()
 }
 
-const handoffSummaryMaxBytes = 12000
+const handoffSummaryMaxBytes = textfmt.HandoffSummaryMaxBytes
 
 func (n *Node) agyRuntimeHandoffSummary(host *runtimeConn, id string, items []proto.Item) (string, int) {
 	if !localAgyCompactionRuntime(host) {
