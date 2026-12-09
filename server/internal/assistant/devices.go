@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,8 +17,9 @@ import (
 // takes the hub's devices.* calls and events to that layer, and how the assistant's own calls to a machine go to it
 // directly instead of round the hub.
 
-// Devices is the manager's own connections to the computers (internal/devices.Devices).
-type Devices = devicesPort
+// Devices is the manager's own connections to the computers (internal/devices.Devices); a component names it from
+// internal/assistant/ports.
+type Devices = ports.Devices
 
 // localDeviceCall is a device.call the manager answers itself: a node's method on a machine it has. The hub still
 // answers what it holds (assistantwire.HubDeviceMethods: devices.list with the phone, the interactions, the sessions

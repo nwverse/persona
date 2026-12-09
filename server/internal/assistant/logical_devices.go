@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -17,9 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type logicalConversationStore = logicalConversationPort
+// The store's logical conversations; a component names them from internal/assistant/ports.
+type logicalConversationStore = ports.LogicalConversationStore
 
-type logicalSwitchStore = logicalSwitchPort
+type logicalSwitchStore = ports.LogicalSwitchStore
 
 type logicalModesStore interface {
 	SetConversationSegmentModes(context.Context, string, string, int64, string, *string, *string, *string) error

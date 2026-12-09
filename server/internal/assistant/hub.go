@@ -11,11 +11,12 @@
 package assistant
 
 import (
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Hub is everything the assistant asks of the hub.
-type Hub = hubPort
+// Hub is everything the assistant asks of the hub; a component names it from internal/assistant/ports.
+type Hub = ports.Hub
 
 // What crosses the bus is assistantwire's; these names keep the package's code as it was.
 type (

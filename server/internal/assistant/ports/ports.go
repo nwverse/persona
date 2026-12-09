@@ -1,4 +1,19 @@
-package assistant
+// Package ports is what the assistant needs of the parts around it, declared in its own terms: the hub (Hub, which
+// the bus connection BusHub implements), the manager's own connections to the user's computers (Devices, which
+// internal/devices implements) and the store's logical conversations (LogicalConversationStore and
+// LogicalSwitchStore, which internal/db's DB implements). The root package (internal/assistant) names them
+// through aliases where they were declared (hub.go, devices.go, logical_devices.go); a component that needs one
+// names it from here, so that no root type is in its Host (docs/server/architecture.md "The assistant root
+// package"). File and function names in the comments below are the root package's unless they name another package.
+//
+// These are not the platform's ports (internal/assistant/platform): those are what the assistant gives its
+// components, and the root's *Service implements them; these are what the assistant takes from outside, and other
+// packages implement them. The package declares interfaces only. It is application rather than library because the
+// store's interface names a core's type (conversationlog.Segment), which a library may not import; the effect it
+// shows is the HTTP handler Devices serves.
+//
+//persona:layer application
+package ports
 
 import (
 	"context"
@@ -15,29 +30,25 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The interfaces the assistant reaches the parts around it through: the hub (Hub), the manager's connections to the
-// computers (Devices) and the store's logical conversations (logicalConversationStore, logicalSwitchStore). They are
-// in a file of their own so that they move into internal/assistant/ports in one piece.
-
-// hubPort is everything the assistant asks of the hub (Hub).
-type hubPort interface {
+// Hub is everything the assistant asks of the hub.
+type Hub interface {
 	// Hello is manager.hello's answer: hub.json's assistant section (the defaults of the assistant's own settings) and
 	// the machines. BusHub keeps the last one and takes manager.updated.
-	Hello(ctx context.Context) (Hello, error)
+	Hello(ctx context.Context) (assistantwire.Hello, error)
 	// DeviceCall is device.call {device, method, params}: a call to one of the user's machines (assistantwire.Device*).
-	DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error)
+	DeviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error)
 	// CredentialRevoked checks the original sender before a kept message is delivered.
 	CredentialRevoked(ctx context.Context, id string) (bool, error)
 	// AppCall is app.call {app_id, method, params}: a call to an app the hub runs (App*).
-	AppCall(ctx context.Context, p AppCall) (json.RawMessage, error)
+	AppCall(ctx context.Context, p assistantwire.AppCall) (json.RawMessage, error)
 	// NotifyRequest is notify.request {notification} → {ok, held?, reason?}: a push for the user. Held/reason say ln
 	// mode kept it for the briefing instead of alerting the phone.
-	NotifyRequest(ctx context.Context, p NotifyRequest) (NotifyResult, error)
+	NotifyRequest(ctx context.Context, p assistantwire.NotifyRequest) (assistantwire.NotifyResult, error)
 	// Broadcast is ws.broadcast {message}: a live update the apps get as it is (assistant_schedule, assistant_feed,
 	// task_plan). One way: nothing comes back.
-	Broadcast(ctx context.Context, b Broadcast)
+	Broadcast(ctx context.Context, b assistantwire.Broadcast)
 	// Snapshot is manager.snapshot: what the assistant reports for the apps. The hub caches the latest and shows it.
-	Snapshot(ctx context.Context, s Snapshot) (SnapshotResult, error)
+	Snapshot(ctx context.Context, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error)
 	// InboxChanged is inbox.changed: inbox items changed (inbox.go); the hub tells the extensions and the apps. One way.
 	InboxChanged(ctx context.Context, c assistantwire.InboxChanged)
 	// Tell is one of the manager's one-way events to the hub (fleet.*: what the apps get of the nodes, fleet.go);
@@ -45,8 +56,8 @@ type hubPort interface {
 	Tell(event string, params any) error
 }
 
-// devicesPort is the manager's own connections to the computers (internal/devices.Devices; Devices).
-type devicesPort interface {
+// Devices is the manager's own connections to the computers (internal/devices.Devices).
+type Devices interface {
 	// Hello takes manager.hello's answer (its devices section); BusUp is told once the connection is up.
 	Hello(res json.RawMessage)
 	BusUp()
@@ -122,12 +133,12 @@ type devicesPort interface {
 	HeldRetry(ctx context.Context, sid, msg string) (found bool, err error)
 	HeldDelete(ctx context.Context, sid, msg string) (found bool, err error)
 	// AgentTransfer moves a file or a folder from one computer to another for file_transfer (devices agent_transfer.go,
-	// file_transfer.go here), answering once the target has it; the error is a *devices.AgentTransferError when it
+	// the assistant's file_transfer.go), answering once the target has it; the error is a *devices.AgentTransferError when it
 	// did not happen.
 	AgentTransfer(ctx context.Context, t devices.AgentTransfer) (devices.AgentTransferResult, error)
 }
 
-type logicalConversationPort interface {
+type LogicalConversationStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error
@@ -149,13 +160,13 @@ type logicalConversationPort interface {
 	ResolveConversationInput(context.Context, string, string, string, string) error
 }
 
-type logicalSwitchPort interface {
+type LogicalSwitchStore interface {
 	ResolveConversationDelivery(context.Context, string, string, string, int64, string, string) error
 	RequeueConversationInput(context.Context, string, string, string, int64, string) error
 	RecordConversationPreparedCandidate(context.Context, db.ConversationPreparedCandidate) error
 	ConversationPreparedCandidates(context.Context) ([]db.ConversationPreparedCandidate, error)
 	ConversationPreparedCandidateDone(context.Context, string, string) error
-	logicalConversationPort
+	LogicalConversationStore
 	PutConversationHandoff(context.Context, string, string, string, json.RawMessage) error
 	ConversationPreparation(context.Context, string, string, string) (json.RawMessage, bool, error)
 	ConversationPendingHandoff(context.Context, string, string, string) (json.RawMessage, error)
