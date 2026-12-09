@@ -31,6 +31,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		Model     string        `json:"model"`
 		Effort    string        `json:"effort"`
 		Mode      string        `json:"permission_mode"`
+		Title     string        `json:"title"`
 	}
 	_ = json.Unmarshal(params, &p)
 	var pics []t3codePicture // checked before anything is sent: a picture T3 Code would not take refuses the message
@@ -102,8 +103,25 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		}
 		b.wakeSoon()
 		return ok, nil
+	case "session.rename":
+		title := strings.Join(strings.Fields(p.Title), " ")
+		if title == "" {
+			return ok, nil // a tab's name: a T3 Code thread has no tab
+		}
+		if err := b.rename(ctx, threadID, title); err != nil {
+			return nil, err
+		}
+		return ok, nil
 	case "session.close":
-		if err := b.mcp.call(ctx, "t3_thread_organize", map[string]any{"threadId": threadID, "action": "archive"}, nil); err != nil {
+		// Closing archives the thread: above the bridge's ceiling, with a full-access session signed in for this close
+		// (actOnThread), as a stop is. T3 Code refuses the bridge's own session there (runtime_mode_escalation_denied).
+		err := b.actOnThread(ctx, threadID, "close", "t3_thread_organize", map[string]any{"threadId": threadID, "action": "archive"}, nil)
+		var signIn *t3codeSignInError
+		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+			b.logf("t3code bridge: closing thread %s: %v", threadID, err)
+			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里归档它"}
+		}
+		if err != nil {
 			return nil, err
 		}
 		b.wakeSoon()
@@ -348,12 +366,14 @@ func errT3CodeOutsideProjects() error {
 // picked for what its start asked (startFor) and the project's root as its workspace, and answers the thread as the
 // bridge knows it until T3 Code lists it. A start with no mode picked goes through `t3 thread start` (with its pictures,
 // T3 Code's MCP tools) and gets T3 Code's default mode for that project; one with a mode is launched in that mode
-// (launchInMode).
+// (launchInMode). Each way it is launched under t3codeLaunchTitle and T3 Code is asked to name it
+// (t3codebridge_titles.go).
 func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
 	st, err := b.startFor(ctx, p, asked)
 	if err != nil {
 		return t3codeThreadListed{}, err
 	}
+	st.generateTitle = b.namesAtLaunch
 	var launched t3codeLaunched
 	switch {
 	case len(pics) > 0:
@@ -365,7 +385,11 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 			return t3codeThreadListed{}, err
 		}
 	default:
-		args := []string{"thread", "start", "--json"}
+		// One argument: a title that starts with "-" (a message opening with a list) would read as a flag on its own.
+		args := []string{"thread", "start", "--json", "--title=" + t3codeLaunchTitle(prompt)}
+		if st.generateTitle {
+			args = append(args, "--generate-title")
+		}
 		if sel := st.sel; sel != nil {
 			args = append(args, "--provider", sel.InstanceID, "--model", sel.Model)
 			for _, o := range sel.Options {
@@ -384,7 +408,11 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 	if t3codeSessionID(launched.ThreadID) == "" {
 		return t3codeThreadListed{}, errors.New("T3 Code 给出的线程 id 用不了")
 	}
-	return st.thread(launched, p, prompt), nil
+	th := st.thread(launched, p, prompt)
+	if !st.generateTitle {
+		b.nameLater(ctx, th)
+	}
+	return th, nil
 }
 
 // thread is a thread just launched with st, as the bridge knows it until T3 Code lists it.
@@ -418,10 +446,14 @@ func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt
 	return launched, err
 }
 
-// launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): the
-// title `t3 thread start` gives it, st's provider, model and options, and st's modes when it has them.
+// launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its
+// launch title, T3 Code asked to name it when st says so, st's provider, model and options, and st's modes when it has
+// them.
 func (st t3codeStart) launchArgs(p t3codeProject, text string) map[string]any {
 	args := map[string]any{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
+	if st.generateTitle {
+		args["generateTitle"] = true
+	}
 	if strings.TrimSpace(text) != "" {
 		args["message"] = text
 	}

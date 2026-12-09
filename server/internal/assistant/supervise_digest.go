@@ -1040,6 +1040,9 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 	if g.todoV2Wake() {
 		return s.todoV2WakeDigestEntry(ctx, g, web)
 	}
+	if g.Kind == sigStaleTodo {
+		return s.staleTodoDigestEntry(ctx, g, web)
+	}
 	if g.inboxForwardFailed() {
 		return s.inboxForwardWakeEntry(ctx, g, web)
 	}
@@ -1152,11 +1155,17 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e, ok, _ := s.todoV2WakeDigestEntry(ctx, g, web)
 		return e, ok
 	}
+	if g.Kind == sigStaleTodo {
+		e, ok, _ := s.staleTodoDigestEntry(ctx, g, web)
+		return e, ok
+	}
 	if g.inboxForwardFailed() {
 		e, ok, _ := s.inboxForwardWakeEntry(ctx, g, web)
 		return e, ok
 	}
 	switch g.Kind {
+	case sigAcceptanceRecheck:
+		return s.acceptanceRecheckDigestEntry(ctx, g, web)
 	case sigAdmissionWait:
 		e, ok, _ := s.admissionWaitDigestEntry(ctx, g, web)
 		return e, ok

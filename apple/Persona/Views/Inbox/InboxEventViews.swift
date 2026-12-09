@@ -804,13 +804,10 @@ struct InboxChainSection: View {
                     InboxBlockTitle(title: String(localized: "Timeline [Inbox Event Views 49991a]"))
                     Spacer(minLength: 0)
                     if count > 3 {
-                        Button(all ? String(localized: "Collapse") : String(localized: "Show all (\(count))")) {
+                        // Show All N / Show Less, N the timeline's whole length (3.10.1 `.all`, #23900).
+                        DisclosureButton(kind: .all(count), open: all, identifier: "inbox.chain.all") {
                             withAnimation(Theme.Motion.layout) { all.toggle() }
                         }
-                        .font(Theme.Font.captionMedium)
-                        .lineLimit(1)
-                        .buttonStyle(.borderless)
-                        .accessibilityIdentifier("inbox.chain.all")
                     }
                 }
                 ForEach(InboxEventText.chainRows(chain, expanded: all)) { e in
@@ -885,7 +882,7 @@ struct InboxChainSection: View {
             }
             switch target {
             case .inline:
-                ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand).font(Theme.Font.labelHeavy).foregroundStyle(.tertiary)
+                DisclosureChevron(open: open).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
             case .nothing:
                 EmptyView()
             default:

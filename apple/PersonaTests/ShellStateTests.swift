@@ -424,6 +424,32 @@ struct ShellStripOrderTests {
         #expect(shell.moreSlot == 2, "More moves back next to Agents")
     }
 
+    /// The bar is drawn on the list places' roots and never over a chat (#26754): not on the Assistant conversation,
+    /// not on an Agent's chat pushed over Agents, not on another pushed page; a pin and More keep it.
+    @Test func theBarShowsOnTheListPlacesAndNeverOverAChat() {
+        let shell = ShellState(pageCount: 2)
+        #expect(!shell.tabBarShows, "the Separate layout has no bar")
+        shell.tabBar = true
+        #expect(shell.page == 0 && shell.chatInFront, "the Assistant page is a chat")
+        #expect(!shell.tabBarShows, "no bar under the conversation's composer")
+        shell.select(1, animated: false)
+        #expect(!shell.chatInFront)
+        #expect(shell.tabBarShows, "the Agents list keeps the bar")
+        shell.workAtRoot = false
+        #expect(!shell.tabBarShows, "a page pushed over Agents has its own way back")
+        #expect(!shell.chatInFront, "and is not a chat: it keeps the room")
+        shell.agentChatsShown = 1
+        #expect(shell.chatInFront, "an Agent's chat in front")
+        #expect(!shell.tabBarShows, "no bar under an Agent's chat either")
+        shell.agentChatsShown = 0
+        shell.workAtRoot = true
+        shell.setPins(["inbox"])
+        shell.showPin("inbox")
+        #expect(!shell.chatInFront && shell.tabBarShows, "a pin keeps the bar")
+        shell.showMore()
+        #expect(!shell.chatInFront && shell.tabBarShows, "More keeps the bar")
+    }
+
     /// A slide the bar asks for is animated, so the strip stands beside its target one turn of the main queue before
     /// it settles there (`ShellPager.slide`). FIFO behind that turn, rather than a timing sleep.
     private func nextMainQueueTurn() async {

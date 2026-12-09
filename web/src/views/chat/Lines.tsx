@@ -1,5 +1,5 @@
 // Transcript notices, recaps and model errors. Background continuation belongs to the normal execution summary.
-import { lazy, memo, Suspense, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useId, useMemo, useState } from "react";
 import { lineItemIds } from "../../lib/chat-search";
 import { useChatContext } from "./chat-context";
 import { useExpanded } from "./expanded";
@@ -10,10 +10,10 @@ import type { RecoveryExhaustedView } from "../../lib/model-fallback";
 import { runAction, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { wakeSummary } from "../../lib/tasks";
 import { isInterruptNotice, type ChatLine, type OpenRecap, type UserMessage } from "../../lib/turns";
+import { quotaLimitLabel } from "../../lib/usage-limit";
 import { sourceLabel } from "../../lib/message-source";
 import type { Item } from "../../lib/types";
 import { Button, cx, Dialog } from "../../ui/atoms";
-import { DisclosureHeader } from "../../ui/DisclosureSection";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
@@ -25,6 +25,7 @@ import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
 import { OverlayBoundary } from "../LazyOverlay";
+import { CollaborationHeader } from "./CollaborationHeader";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
@@ -111,10 +112,12 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
       return <CompactDivider item={line.item} />;
     case "recaps":
       return <RecapChip items={line.items} />;
-    case "apiError":
+    case "apiError": {
       // a record in the chat, as cindy's ErrorMessageCard: Retry and Edit last message belong to the banner over the
-      // composer (ErrorBanner), while this error is the one the chat stopped on
-      if (limit) return <UsageLimitLine text={limit} />;
+      // composer (ErrorBanner), while this error is the one the chat stopped on. An Antigravity quota refusal reads as
+      // the limit wherever it is in the chat, not only on the latest turn (#26984).
+      const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
+      if (limitText) return <UsageLimitLine text={limitText} />;
       // the fix points at Persona's model settings: only for Persona's own conversations
       return (
         <APIErrorCard
@@ -126,12 +129,14 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           exhausted={assistant && (fix ?? turnErrorFix(line.info.code, launcher)) ? null : exhausted}
         />
       );
+    }
   }
 }
 
 /** One gray line for a whole triage round; expansion uses the actual transcript renderer, not a lossy summary. */
 function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLine, { kind: "supervision" }> }) {
   const { scope } = useChatContext();
+  const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}supervision:${line.id}`);
   const ids = useMemo(() => lineItemIds(line), [line]);
   useReveal(scope, ids, () => {
@@ -141,11 +146,10 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   });
   return (
     <section className="flex min-w-0 flex-col gap-3" data-supervision={line.live ? "running" : "done"} data-background-round={line.source?.kind}>
-      <DisclosureHeader open={open} onToggle={() => setOpen((o) => !o)} chevron="end" chevronSize={14} className="touch-hit flex w-full min-w-0 items-center gap-1.5 rounded-control py-1 text-[length:var(--chat-secondary)] whitespace-nowrap text-ink-3 hover:text-ink-2">
-        <span className={cx("text-accent-ink", line.source ? "max-w-[60%] min-w-0 shrink-0 truncate" : "shrink-0")}>@{line.source ? sourceLabel(line.source) : t("chat-messages.source_supervision")} · </span>
-        <span className="min-w-0 truncate">{t(line.source ? (line.live ? "chat-lines.background_running" : "chat-lines.background_done") : line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}</span>
-      </DisclosureHeader>
-      {open && <Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense>}
+      <CollaborationHeader name={line.source ? sourceLabel(line.source) : t("chat-messages.source_supervision")} running={line.live}
+        status={line.source ? undefined : t(line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}
+        open={open} controls={open ? detail : undefined} onToggle={() => setOpen((o) => !o)} />
+      {open && <div id={detail}><Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense></div>}
     </section>
   );
 }
@@ -341,7 +345,8 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   compactingToResend?: boolean;
   onDismiss: () => void;
 }) {
-  if (limit) return <UsageLimitLine text={limit} onDismiss={onDismiss} />;
+  const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
+  if (limitText) return <UsageLimitLine text={limitText} onDismiss={onDismiss} />;
   // Image-limit (#13045) and context-too-long (#24951) failures share the Compact-and-send-again recovery: no Fix-it
   // or ordinary Retry, and the card's own localized title/body keyed by the kind.
   const compactKind = compactResendKind(line.info.code, turnErrorCode);

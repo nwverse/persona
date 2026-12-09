@@ -25,6 +25,9 @@ struct ShellView: View {
     /// The room the strip keeps for the bar, in points (`barRoom`). Held rather than computed so it can be taken and
     /// given back outside any animation; see `pages`.
     @State private var room: CGFloat = 0
+    /// The room the Agents page keeps: `room`, except while an Agent's chat is in front of it, which has no bar and so
+    /// no room (#26754). Held, as `room` is, so it changes outside any animation.
+    @State private var agentsRoom: CGFloat = 0
 
     /// The Tab Bar layout, and so the bar along the foot: never where the system draws its bars down the side (the
     /// iPhone Duo keeps the rail it was given, #4231).
@@ -92,23 +95,28 @@ struct ShellView: View {
     /// The two pages on one strip, Assistant on the left (`ShellPager`): at rest only the selected one is on screen.
     private var pages: some View {
         GeometryReader { g in
-            ZStack {
+            ZStack(alignment: .top) {
                 if shell.assistantBuilt {
+                    // The Assistant page is a chat: no bar over it in any layout, so it keeps the whole height (#26754).
                     AssistantView()
                         .modifier(ShellPageSlide(shell: shell, index: 0))
                 }
                 if shell.agentsBuilt {
                     ChatsView()
+                        .frame(height: max(0, g.size.height - agentsRoom), alignment: .top)
                         .modifier(ShellPageSlide(shell: shell, index: 1))
                         // A chat under the Agents page's rail keeps its buttons clear of the tab bar (iPhone Duo, #9837).
                         .modifier(SideColumnScope(own: true))
                 }
                 if MessagesPreference.shared.shows, shell.messagesBuilt {
                     MessagesView()
+                        .frame(height: max(0, g.size.height - room), alignment: .top)
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
             }
-            // The page stands that much shorter to give the bar its room, so the composer and the lists end above it.
+            // Each list page stands that much shorter to give the bar its room, so its rows end above it; a chat keeps
+            // the whole height, its composer alone at the foot (#26754). Per page, not the strip's: a shared height
+            // left the Assistant's composer a bar's height up while it slid in from Agents, then dropped it on arrival.
             // The room is the page's own height, and it changes without animation (`room`): nothing else reaches the
             // composer, which each page hangs in a bottom safe-area inset of its own, inside its stack
             // (`AssistantView`). An inset here instead left the composer under the bar (measured 12-07: the bar at
@@ -117,13 +125,13 @@ struct ShellView: View {
             // `height - tabBarHeight` to the full height as a chat was pushed, the page's content laid out for the
             // height it was heading to while its frame was still short, so the composer hung below the screen's foot
             // behind a bare band for the length of the push (beta 343, #24480).
-            .frame(width: g.size.width, height: max(0, g.size.height - room), alignment: .top)
+            .frame(width: g.size.width, height: g.size.height, alignment: .top)
             // The Tab Bar layout's last place (#24480) lies over the strip, which keeps its own state and comes back
             // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
             // it drew over a later sibling, so the cards took its rows' taps.
             // The pins (#24480's third batch) the same way, each on its slot between the last page and More.
-            .overlay { pinOverlays(width: g.size.width) }
-            .overlay { moreOverlay(width: g.size.width) }
+            .overlay(alignment: .top) { pinOverlays(width: g.size.width).frame(height: max(0, g.size.height - room)) }
+            .overlay(alignment: .top) { moreOverlay(width: g.size.width).frame(height: max(0, g.size.height - room)) }
             // Which pins this phone shows, from the list and More's cards. A modifier, not a view: a view in this
             // chain — even an empty background — stood in front of the pages for accessibility, so VoiceOver and
             // XCUI could no longer reach the Agents rows or More's cards (#24480's third batch).
@@ -138,10 +146,20 @@ struct ShellView: View {
             .onChange(of: barRoom, initial: true) { _, wants in
                 var t = Transaction()
                 t.disablesAnimations = true
-                withTransaction(t) { room = wants ? Theme.Shell.tabBarHeight : 0 }
+                withTransaction(t) {
+                    room = wants ? Theme.Shell.tabBarHeight : 0
+                    agentsRoom = agentChatInFront ? 0 : room
+                }
                 #if DEBUG
                 ShellTrace.shared.note("room \(Int(room)) of \(Int(g.size.height))")
                 #endif
+            }
+            // An Agent's chat comes in front at the start of its push and leaves at the end of the pop: its page is
+            // laid out once, at the whole height, never resized under the slide (#25538).
+            .onChange(of: agentChatInFront) { _, chat in
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { agentsRoom = chat ? 0 : room }
             }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, room: room, height: g.size.height - room) }
@@ -196,9 +214,10 @@ struct ShellView: View {
         }
     }
 
-    /// The room the pages give the bar in the Tab Bar layout (#24480), out of their own height (`room`). Kept for as
-    /// long as the layout is on, whatever is in front: a page pushed over a place has no bar, but it keeps the room
-    /// (the owner's pick, 2026-12-08, #25538). Taking it back at the push laid the pushed page out for a height it
+    /// The room the list pages give the bar in the Tab Bar layout (#24480), out of their own height (`room`). The
+    /// chats keep none (#26754: the Assistant page never, an Agent's chat from its push, `agentsRoom`). Kept for as
+    /// long as the layout is on, whatever else is in front: a page pushed over a place has no bar, but it keeps the
+    /// room (the owner's pick, 2026-12-08, #25538). Taking it back at the push laid the pushed page out for a height it
     /// was heading to — the composer hung below the screen's foot behind a bare band for the length of every push,
     /// and the same is true of the drawer, which must not change the room as it slides.
     ///
@@ -206,21 +225,13 @@ struct ShellView: View {
     /// the room; that change happens with the keyboard, not under a page being pushed.
     private var barRoom: Bool { shell.tabBar && !KeyboardState.shared.isUp }
 
-    /// Whether the bar is drawn: on each place's own root only — More keeps the bar through its own stack, whose
-    /// pages are lists with a Back — and never while the drawer is out, since the drawer is the navigation then and
-    /// the bar stood over its New Chat and its Settings (12-07). An Agent's chat pushed over Agents shows it too
-    /// (`agentChatInFront`, #26673); any other pushed page has its own way back and no bar, and keeps the room all the
-    /// same (`barRoom`).
-    private var barShows: Bool {
-        barRoom && (shell.moreShown || shell.pinShown != nil || shell.atRoot || agentChatInFront) && !shell.drawer.isOut
-    }
+    /// Whether the bar is drawn (`ShellState.tabBarShows`): on the list places' roots, never over a chat — the
+    /// Assistant's conversation or an Agent's chat (#26754) — or a pushed page, and never while the drawer is out,
+    /// since the drawer is the navigation then and the bar stood over its New Chat and its Settings (12-07).
+    private var barShows: Bool { barRoom && shell.tabBarShows && !shell.drawer.isOut }
 
-    /// An Agent's chat is the page in front of the Agents place (#26673, the owner's pick on 2026-12-08 of the two
-    /// drafts): the bar is drawn over it, so the foot switches places from the chat as from a root, and the composer
-    /// stands above it in the room the pages keep for the bar through a push (#25538). Other pushed pages keep none.
-    private var agentChatInFront: Bool {
-        !shell.moreShown && shell.pinShown == nil && shell.page == 1 && !shell.workAtRoot && shell.agentChatsShown > 0
-    }
+    /// An Agent's chat is in front of the Agents place: no bar and no room under its composer (#26754).
+    private var agentChatInFront: Bool { shell.chatInFront && shell.page == 1 }
 
     @ViewBuilder private var footBar: some View {
         if barShows {

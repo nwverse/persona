@@ -52,7 +52,7 @@ type AssistantMachine struct {
 
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
-	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects the runtime-neutral form when slim.
+	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects runtime-neutral guidance.
 	PromptRuntimeSlim bool
 	NonClaude         bool
 
@@ -375,6 +375,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	Language           string
+	Roles              []SnapshotRole
 	SourceSyncHeading  string
 	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -568,6 +569,7 @@ func (s *Service) todosLoaded() bool {
 // todosChanged tells the apps to read the todos again ({"type":"todos"}), once the rest of the write is in
 // (todosPushSoon).
 func (s *Service) todosChanged(ctx context.Context) {
+	s.syncCodexGoalsSoon(ctx)
 	s.bumpTodoOverlapVersion()
 	s.todoRevisionChanged() // seen/restored/Someday come through here too, without moving updated_at
 	s.todoChangedSoon()
@@ -1280,6 +1282,7 @@ func (s *Service) todoRoutes() {
 			}
 		}
 		filterConvID := strings.TrimSpace(query.Get("conversation_id"))
+		filterRelatedConvID := strings.TrimSpace(query.Get("related_conversation_id"))
 		filterWaitingKind, err := todoWaitingKind(query.Get("waiting_kind"))
 		if err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
@@ -1290,8 +1293,16 @@ func (s *Service) todoRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeInvalidTodoFields, err)
 			return
 		}
-		filtered := filterConvID != "" || filterWaitingKind != ""
-		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, fields: fields, conversation: filterConvID, waitingKind: filterWaitingKind}
+		filtered := filterConvID != "" || filterRelatedConvID != "" || filterWaitingKind != ""
+		key := todoListQuery{
+			closedLimit:         closedLimit,
+			limit:               limit,
+			paged:               paged,
+			fields:              fields,
+			conversation:        filterConvID,
+			relatedConversation: filterRelatedConvID,
+			waitingKind:         filterWaitingKind,
+		}
 		if after != nil {
 			key.after = *after
 		}
@@ -1345,9 +1356,22 @@ func (s *Service) todoRoutes() {
 				}
 			}
 			if filtered {
+				var related map[string]bool
+				if filterRelatedConvID != "" {
+					related = todolist.RelatedConversationIDs(list, filterRelatedConvID, func(row listedTodo) (string, string, string, string, string, string) {
+						sup := ""
+						if row.Supervision != nil {
+							sup = row.Supervision.Supervisor
+						}
+						return row.ID, row.Origin, row.ConversationID, sup, row.DirectionID, row.PartOf
+					})
+				}
 				matched := make([]listedTodo, 0, len(list))
 				for _, row := range list {
 					if filterConvID != "" && row.ConversationID != filterConvID {
+						continue
+					}
+					if filterRelatedConvID != "" && !related[row.ID] {
 						continue
 					}
 					if filterWaitingKind != "" && row.WaitingKind != filterWaitingKind {

@@ -777,8 +777,8 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 // The list is rebuilt every second, and with a few hundred rollouts each thread resolved its directory's symlinks (a
 // stat per part of the path, a readlink per link), stat'ed its rollout up to three times, looked for the Codex App's
 // socket and rebuilt the assistant's project name with a regexp: about 19 stat calls per rollout per pass. Every Claude
-// row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. It lives for one pass of one
-// caller, so nothing in it is shared or needs invalidating. A nil pass looks everything up each time.
+// row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. The lookup results live for
+// one pass, with a node cache for existence checks when polling. A nil pass looks everything up each time.
 type codexListPass struct {
 	unavailable      map[string]bool             // previously observed rows whose filesystem is unavailable on this pass
 	unavailableHomes map[string]bool             // Codex homes whose index or filesystem reads were unavailable on this pass
@@ -789,8 +789,11 @@ type codexListPass struct {
 	real             map[string]string        // path → realPath
 	links            map[string]listPathLinks
 	evalPath         func(string) (string, error)
-	stats            map[string]codexStat // exact path → os.Stat, including errors
+	stats            map[string]codexStat // exact path → file metadata or lookup error for this pass
 	statPath         func(string) (os.FileInfo, error)
+	lstatPath        func(string) (os.FileInfo, error)
+	pollExists       *pollExistsCache
+	pollExistsAt     time.Time
 	desktop          map[string]bool   // Codex home → codexDesktopBusAvailable
 	desktopQueue     map[string]string // Codex home → queue CLI, including a missing route
 	desktopRun       map[string]bool   // Codex home → desktop App process or bus running
@@ -1195,10 +1198,29 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	nativeQueues := map[string]map[string][]string{}
 	nativeQueueRead := map[string]bool{}
 	emitUnavailable := func(id string, src codexSource) {
-		if last, ok := previous[id]; ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
+		last, ok := previous[id]
+		if _, t, err := n.codexOwner(id); err == nil {
+			// A live app-server owns the thread, and what it says holds while the home cannot be read in this pass
+			// (#26964): an archived thread does not come back from the last listing, and one with no rollout yet,
+			// which needs nothing from disk, is listed from its owner (unavailableCodexRow) even with no last row.
+			if t.archived {
+				return
+			}
+			if !ok && src.path == "" && !n.isAssistantSessionIn(id, pass) && !n.ownedAssistantSource(src.thread) {
+				last, ok = proto.Session{SessionID: id, Agent: "codex", AgentName: filepath.Base(src.home), SourceThreadID: src.thread}, true
+			}
+		}
+		if ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
 			(!n.agentFiltered("codex", src.path) || n.keptSessions()[id]) {
 			seen[id] = true
-			out = append(out, n.unavailableCodexRow(last))
+			row := n.unavailableCodexRow(last)
+			if row.Title == "" { // only a row from the owner alone: a listed row always has one
+				row.Title = "Codex"
+				if row.Cwd != "" {
+					row.Title = filepath.Base(row.Cwd)
+				}
+			}
+			out = append(out, row)
 			if pass.unavailable == nil {
 				pass.unavailable = make(map[string]bool)
 			}

@@ -173,6 +173,21 @@ import SwiftUI
     /// The page in front, with the root of the page in front (pushed pages swipe back instead of opening the drawer).
     var atRoot: Bool { page == 2 ? messagesAtRoot : page == 1 ? workAtRoot : chatAtRoot }
 
+    /// A chat is in front: the Assistant's conversation, or an Agent's chat pushed over Agents (#26673). The Tab Bar
+    /// layout draws no bar over a chat and keeps it no room, so its composer sits at the foot alone (the owner,
+    /// 2026-12-09, #26754: not a second row under the composer); the drawer is the way to another place from there.
+    var chatInFront: Bool {
+        guard !moreShown, pinShown == nil else { return false }
+        return page == 0 || (page == 1 && !workAtRoot && agentChatsShown > 0)
+    }
+
+    /// Whether the Tab Bar layout's bar is drawn, the drawer and the keyboard aside (`ShellView` adds those): on the
+    /// roots of the list places — Agents, Messages, a pin, More (whose own stack keeps it) — and never over a chat
+    /// (`chatInFront`) or a page pushed over a place, which has its own way back.
+    var tabBarShows: Bool {
+        tabBar && !chatInFront && (moreShown || pinShown != nil || atRoot)
+    }
+
     func setPageCount(_ count: Int) {
         placeCount = max(1, count)
         pager.setPageCount(slotCount)

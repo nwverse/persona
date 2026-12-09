@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// The phone's tab bar in the Tab Bar layout (#24480, `NavigationLayout.tabs`): the places flat along the foot, Assistant,
-/// Agents, Messages when it is on, then More, each its symbol only, the chosen one in the text color and the others in
-/// the quiet one, with no capsule and no box round the chosen one; the whole bar floats on one glass surface (#26754,
-/// docs/apple/ios.md "Tab Bar layout"). The chosen Assistant shows the persona's face, as the iPhone Duo's tab bar does.
-/// Counts rest at the symbol's top trailing corner (`TabBarCount`): the Agents that need the user and Persona's own;
-/// More shows a dot while a page under it waits on the user (`ShellTabBar.moreWaits`).
+/// The phone's tab bar in the Tab Bar layout (#24480, `NavigationLayout.tabs`): the places along the foot, Assistant,
+/// Agents, Messages when it is on (or the pins), then More, each its symbol only in a fixed slot, the row centred and
+/// narrower than the screen, the chosen one in the text color on a button's capsule and the others in the quiet one
+/// (the owner, 2026-12-08, #26731), the row on one floating glass capsule (#26754; docs/apple/ios.md "Tab Bar layout"). The chosen
+/// Assistant shows the persona's face, as the iPhone Duo's tab bar does. Counts rest at the symbol's top trailing corner
+/// (`TabBarCount`): the Agents that need the user and Persona's own; More shows a dot while a page under it waits on the
+/// user (`ShellTabBar.moreWaits`).
 ///
 /// A bar of fixed items (docs/design/DESIGN_SYSTEM.md 6.2): the default text size at every size, each item's name shown
 /// large on a long press, one container VoiceOver reads as a tab bar with each item's name and whether it is chosen.
@@ -54,22 +55,28 @@ struct ShellTabBar: View {
             }
             if items.contains(.more) { button(.more) }
         }
-        .padding(.horizontal, Theme.Space.s)
         // The bar's own height and no more: it is drawn on the shell, whose foot already stands clear of the home
         // indicator, so asking for that room again left the symbols a whole indicator's height too high (12-07).
         .frame(height: Theme.Shell.tabBarHeight)
-        // One floating surface round the whole bar, the composer's glass (#26754): Liquid Glass in the glass styles,
-        // the style's own panel in the others, and the system's solid glass with Reduce Transparency. Only the bar
-        // floats; the chosen item still has no capsule or box of its own (#24480), only its tint.
+        .padding(.horizontal, Theme.Space.xs)
+        // One floating surface round the row, the composer's (#26754): Liquid Glass in the glass styles, the style's
+        // own panel in the others, solid with Reduce Transparency. Edged and lifted as the composer is
+        // (`composerStroke`, the style's soft shadow), so on a light page it reads as a pane over the page and not
+        // as a white pill.
         .surface(in: .capsule)
-        .padding(.horizontal, Theme.Space.l)
+        .overlay { Capsule(style: .continuous).strokeBorder(Theme.Shell.composerStroke, lineWidth: Theme.Size.hairline) }
+        .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
+        // The row in its slots, centred: narrower than the screen (the owner, 2026-12-08, #26731).
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
-            // The page fades in under the bar, so a row scrolled behind it never meets the symbols (it has no bar of
-            // its own). It keeps to the bar's own room: ignoring the bottom safe area here took the row down into the
-            // home indicator, where the symbols were cut off.
-            LinearGradient(colors: [Color.clear, Theme.pageBackground], startPoint: .top, endPoint: .center)
-                .allowsHitTesting(false)
+            // Outside the glass styles the page fades in under the bar, so a row scrolled behind it never meets the
+            // symbols. Not under glass: faded to the page's color, the glass had nothing to show and read as a plain
+            // white pill (#26754). It keeps to the bar's own room: ignoring the bottom safe area here took the row
+            // down into the home indicator, where the symbols were cut off.
+            if !StyleSpec.current.usesGlass {
+                LinearGradient(colors: [Color.clear, Theme.pageBackground], startPoint: .top, endPoint: .center)
+                    .allowsHitTesting(false)
+            }
         }
         .dynamicTypeSize(Theme.Shell.switchTypeSize)
         .accessibilityElement(children: .contain)
@@ -85,8 +92,7 @@ struct ShellTabBar: View {
         } label: {
             glyph(item, selected: selected)
                 .overlay(alignment: .topTrailing) { badge(item) }
-                .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget)
-                .contentShape(.rect)
+                .modifier(TabBarSlot(selected: selected))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Self.title(item))
@@ -112,8 +118,7 @@ struct ShellTabBar: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget)
-                .contentShape(.rect)
+                .modifier(TabBarSlot(selected: selected))
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -184,5 +189,25 @@ struct ShellTabBar: View {
         case .messages: "messages"
         case .more: "more"
         }
+    }
+}
+
+/// A place's slot on the bar (#26731): a fixed width, the whole slot the tap target, and for the chosen place a
+/// button's capsule behind its symbol in the design system's selected fill (`Theme.Fill.pressed`, the system's
+/// secondary fill), which reads in both modes. The symbol itself stays in the text color, as before.
+private struct TabBarSlot: ViewModifier {
+    let selected: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: Theme.Shell.tabBarSlot, height: Theme.Size.tapTarget)
+            .background {
+                if selected {
+                    Capsule(style: .continuous)
+                        .fill(Theme.Fill.pressed)
+                        .frame(width: Theme.Shell.tabBarBackingWidth, height: Theme.Shell.tabBarBackingHeight)
+                }
+            }
+            .contentShape(.rect)
     }
 }

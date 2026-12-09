@@ -180,6 +180,10 @@ sets the minimum time between writes when there is output to send.
 | `desktop_remote` | 16 ms |
 | `mobile`, omitted or unrecognized | 30 ms |
 
+Web sends the hint on every subscription, including fit and view-only requests. A coarse primary pointer selects
+`mobile`, using the same pointer test as terminal fitting. Desktop web uses `desktop_local` on exact loopback hosts
+(`localhost`, `127.0.0.1`, `::1`, `[::1]`) and `desktop_remote` on other hosts.
+
 The hub chooses the fastest active viewer's target for the shared watch. It includes the hint on `terminal.watch`.
 When viewers join, leave or change their hint, a capable node applies the new target in place, keeping the epoch and
 sequence. Each viewer has a bounded outbound queue. A viewer that falls behind disconnects and can resume from its
@@ -741,6 +745,29 @@ Correct implementation needs node to include herdr scroll offset in frames or a 
 Screenshots/interactions use fake hub `MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1` (controlled shell echoes typed text, used to insert URLs; View Only has 430 fabricated history lines).
 Not tested on real herdr: these changes don't touch protocol.
 
+### Faster local output for Single pane (Phase 2A, Step 3)
+
+**Settings → Labs → Faster local terminal output** is off by default and applies to Single pane in Persona Desktop.
+The Hub paints the first screen and continues delivering output. When the Hub advertises `terminal_local_output`,
+the visible pane can use the Desktop bridge's `prepare`, `confirm`, `read` and `close` operations to receive output
+directly from the Node on this computer. Desktop checks machine identity before opening a local output stream. After
+Desktop identifies a remote computer, every pane on it uses only the Hub until the Hub reconnects or the Lab is
+re-enabled. Panes on the same computer share the identity check while it is in progress.
+The Hub authorizes the current subscription through `terminal_output_auth`, and Desktop checks the Hub's commitment
+against the Node's proof. Keyboard, paste, wheel, mouse, resize, takeover, fit and keepalive still use the Hub.
+
+One serial xterm queue merges both sources in the Hub-confirmed epoch. A frame already retained, including a full
+frame, is skipped. Reconnect uses the last contiguous retained sequence, including bytes still waiting to be parsed.
+A local attempt has one second to finish authorization and retries availability failures after 1, 2, 4 seconds and
+up to 30 seconds while visible. EOF, invalid output, a gap, a full queue or switching the Lab off closes only the
+local path. A Hub disconnect or Node replacement invalidates its generation.
+
+For a same-epoch hole, `terminal_replay` asks the current Hub watch for the missing suffix (`caught_up`) or a
+reconstructible snapshot (`full_rebuild`). An older response cannot replace newer retained output. `watch_gone`
+uses ordinary subscription recovery. The current screen stays visible while recovery runs.
+
+[Core transport and replay](#33-same-machine-terminal-output-phase-2a-step-1) describe Hub and Node setup.
+
 ## 21. Node menus: close, split, rename, start an Agent in a shell, Git (2026-11-05, web, #2329)
 
 Computer-changing actions in terminal/sidebar-tree node menus (`docs/web/web.md`, "Node menu"). Hub routes are **`full`-device-only** (`nodeAction` in `hub/panes.go`: `answer` devices and extension tokens 403, `route_scopes.txt` `-`),
@@ -950,16 +977,16 @@ target
 
 Opt-in behind **Settings › Labs** (`worktree_build_cache`, off by default), persisted in assistant settings with `expected_worktree_build_cache` compare-and-swap (`server/internal/assistant/profile.go`, `server/internal/assistant/profile_write.go`), surfaced across Web and Apple clients (`web/src/lib/labs-worktree-build-cache.ts`, `apple/Shared/APIClient.swift`, `apple/Persona/Views/Settings/LabsSettingsView.swift`), and pushed to connected nodes via `node.configure` (`server/internal/assistant/idle_compact_settings.go`, `server/internal/node/node.go`).
 
-- **Where & proactive cache governance (`server/internal/node/worktree_cache_gc.go`)**: stores per-repository caches keyed by `Cargo.lock` (`cargo-<hash>`, or `cargo-ws-<dirhash>-<hash>` for nested Cargo workspaces up to depth 3) and package lockfile (`node-<hash>`, at repo root or 1-level subdirectories such as `<package>/node_modules`) under `<git-common-dir>/persona-worktree-cache` with `flock` locking on Unix (`server/internal/node/worktree_target_cache_unix.go`, `server/internal/node/worktree_target_cache_other.go`). Marks the cache root and seeded `node_modules/` with `com.apple.metadata:com_apple_backup_excludeItem` on macOS (`server/internal/node/worktree_cache_darwin.go`, `server/internal/node/worktree_cache_nondarwin.go`) so Time Machine skips redundant backup copies. Retains at most `maxWarmTargetCaches = 1` entry per workspace bucket per repository, enforces a 7-day LRU TTL (`targetCacheMaxAge`, refreshed via `meta.json` mtime on cache hits), counts only unique-inode physical blocks (`nlink == 1`) under a global cap of `min(4 GiB, 5% of free disk)` (`targetCacheDefaultBudget`, dropping to `0` budget and skipping harvests/ext4 live copies below `10 GiB` free disk), runs a startup, post-harvest, and 6-hour sweep loop, immediately purges registered caches when toggled off, and cleans redundant caches when the last linked worktree closes. Seeds new checkouts right after `.worktreeclone` (`server/internal/node/worktree_include.go`), so an explicit `.worktreeclone` entry still takes precedence.
+- **Where & proactive cache governance (`server/internal/node/worktree_cache_gc.go`)**: stores per-repository caches keyed by `Cargo.lock` (`cargo-<hash>`, or `cargo-ws-<dirhash>-<hash>` for nested Cargo workspaces up to depth 3) and package lockfile (`node-<hash>`, at repo root or 1-level subdirectories such as `<package>/node_modules`) under `<git-common-dir>/persona-worktree-cache` with `flock` locking on Unix (`server/internal/node/worktree_target_cache_unix.go`) and `LockFileEx`/`GetFileInformationByHandle`/`GetDiskFreeSpaceEx` on Windows (`server/internal/node/worktree_target_cache_windows.go`, `server/internal/node/worktree_target_cache_other.go`). Marks the cache root and seeded `node_modules/` with `com.apple.metadata:com_apple_backup_excludeItem` on macOS (`server/internal/node/worktree_cache_darwin.go`, `server/internal/node/worktree_cache_nondarwin.go`) so Time Machine skips redundant backup copies. Retains at most `maxWarmTargetCaches = 1` entry per workspace bucket per repository, enforces a 7-day LRU TTL (`targetCacheMaxAge`, refreshed via `meta.json` mtime on cache hits), counts only unique-inode physical blocks (`nlink == 1`) under a global cap of `min(4 GiB, 5% of free disk)` (`targetCacheDefaultBudget`, dropping to `0` budget and skipping harvests/ext4 live copies below `10 GiB` free disk), runs a startup, post-harvest, and 6-hour sweep loop, immediately purges registered caches when toggled off, and cleans redundant caches when the last linked worktree closes. Seeds new checkouts right after `.worktreeclone` (`server/internal/node/worktree_include.go`), so an explicit `.worktreeclone` entry still takes precedence.
 - **CoW tracked checkout (`server/internal/node/worktree_cow_checkout.go`)**: when `worktree_build_cache` is enabled on copy-on-write filesystems (APFS `clonefileat`, Linux Btrfs/XFS reflink via direct `IoctlFileClone` for regular files and cached per-device unsupported results), `addWorktree` (`server/internal/node/worktree_links.go`) runs `git worktree add --no-checkout`, clones clean tracked subtrees in O(1), materializes dirty, untracked (`--untracked-files=normal`), ignored, or branch-diffed paths via `git checkout-index -f -z --stdin` (skipped when zero paths differ), and verifies the populated destination is pristine via `git status` before finishing (falling back to plain `git worktree add` on unsupported filesystems, submodules, smudge filters, or concurrent root modifications).
 - **Cargo `target/` (`server/internal/node/worktree_target_cache.go`)**:
   - `cow-full`: on copy-on-write filesystems, clones `target/` (at repo root or nested workspaces up to depth 3), strips `<profile>/incremental/` directories and lock files via `removeCloneLocks`, relocates `SourceTargetRoots` -> destination `target/` inside `*.d`, `root-output`, `output`, and per-unit `run/stdout` while preserving mtimes, and updates mtimes on files changed between the cached base commit and `HEAD` (`git diff --name-only`).
-  - `ext4-3p-ro`: on non-CoW Unix filesystems on the same device, parses `[package]`/`[workspace.members]` in `Cargo.toml`, `*.d` dependency files (ignoring `# env-dep:OUT_DIR` paths inside `targetRoots` so third-party `build.rs` crates stay shareable), and Cargo `.fingerprint/*.json` dependency graphs to exclude workspace crates and any workspace-tainted crates transitively across both classic (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`) and per-unit (`build/<crate>/<hash>/{out,fingerprint,run}`) layouts; keeps artifact directories `0755` writable, writes one private frozen read-only (`mode &^ 0222`) 3p copy into the cache on live bootstrap so source `main` permissions are never altered, hardlinks cached 3p files across `wt1..wtN` on the same device, and copies writable `*.d`, `root-output`, `output`, `invoked.timestamp`, and `fingerprint`/`run` metadata with inline `target/` relocation and preserved mtimes.
+  - `ext4-3p-ro`: on non-CoW same-device volumes (Linux ext4 and Windows NTFS), parses `[package]`/`[workspace.members]` in `Cargo.toml`, `*.d` dependency files (handling Windows drive colons, `\\?\` verbatim/8.3 paths via `longPath`, case-insensitive path matching, and `# env-dep:OUT_DIR` paths inside `targetRoots` so third-party `build.rs` crates stay shareable), and Cargo `.fingerprint/*.json` dependency graphs to exclude workspace crates and any workspace-tainted crates transitively across both classic (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`, including `.exe`/`.lib`/`.exp`/`.dll.lib`/`.dll.exp` MSVC/GNU artifacts) and per-unit (`build/<crate>/<hash>/{out,fingerprint,run}`) layouts; keeps artifact directories `0755` writable, writes one private 3p copy into the cache on live bootstrap so source `main` permissions are never altered (`mode &^ 0222` on Unix; writable-unlinkable via `freezeSharedCacheFiles = false` on Windows NTFS so `FILE_ATTRIBUTE_READONLY` never breaks `git worktree remove`, `cargo`, or `npm`), hardlinks cached 3p files across `wt1..wtN` on the same device with copy fallback (e.g. NTFS 1023 hardlink limit or non-NTFS filesystems), and copies writable `*.d`, `root-output`, `output`, `invoked.timestamp`, and `fingerprint`/`run` metadata with case-insensitive / `\\?\` `target/` relocation and preserved mtimes.
 - **Node `node_modules/` (`server/internal/node/worktree_node_cache.go`)**:
   - `cow-full`: clones `node_modules` via `cloneEntry`, strips mutable tool caches (`.vite`, `.vite-temp`, `.cache`, `.tmp`, `.turbo`, `.parcel-cache`, `.next`, `.eslintcache`), and strips lock files.
-  - `ext4-3p-ro`: creates one private frozen cache snapshot (`mode &^ 0222`, preserving `+x`) from live checkouts without changing `main` permissions, keeps top-level `.package-lock.json` writable and unshared, recreates safe internal relative symlinks (such as `.bin/*`) while dropping escaping symlinks, skips mutable tool caches, and hardlinks immutable package files from the cache into `wt1..wtN`.
-- **Harvest, closed-task reclaim & lossless rollback**: when worktrees are deleted or reclaimed (`server/internal/node/agentworktree.go`, `server/internal/node/hostherdr_workspace_delete.go`, `server/internal/node/worktree_composer_delete.go`, `server/internal/node/task_workspace_reclaim.go`), warm caches are harvested before removal when `worktree_build_cache` is on and `.persona-worktree-cache`-marked directories (including nested Cargo workspace targets up to depth 3) do not block closed-worktree reclaim (`server/internal/node/managedworkspace/reclaim.go`). Turning the Labs switch off purges shared repository caches and leaves existing checkouts functional with clean rollback removal (`removeTreeForced` deletes directly and only chmods directories on permission error without ever modifying regular-file modes).
-- **Tests**: `server/internal/assistant/worktree_build_cache_test.go`, `server/internal/node/worktree_target_cache_test.go`, `server/internal/node/worktree_node_cache_test.go`, `server/internal/node/worktree_cow_checkout_test.go`, `server/internal/node/worktree_cache_gc_test.go`, and `server/internal/node/managedworkspace/reclaim_test.go`.
+  - `ext4-3p-ro`: creates one private cache snapshot (`mode &^ 0222`, preserving `+x` on Unix; writable-unlinkable on Windows NTFS) from live checkouts without changing `main` permissions, keeps top-level `.package-lock.json` writable and unshared, recreates safe internal relative symlinks (such as `.bin/*`, falling back to regular-file links or copies on Windows when symlink privileges are absent) while dropping escaping symlinks, skips mutable tool caches, and hardlinks immutable package files from the cache into `wt1..wtN`.
+- **Harvest, closed-task reclaim & lossless rollback**: when worktrees are deleted or reclaimed (`server/internal/node/agentworktree.go`, `server/internal/node/hostherdr_workspace_delete.go`, `server/internal/node/worktree_composer_delete.go`, `server/internal/node/task_workspace_reclaim.go`), warm caches are harvested before removal when `worktree_build_cache` is on and `.persona-worktree-cache`-marked directories (including nested Cargo workspace targets up to depth 3) do not block closed-worktree reclaim (`server/internal/node/managedworkspace/reclaim.go`). Turning the Labs switch off purges shared repository caches and leaves existing checkouts functional with clean rollback removal (`prepareForcedTreeDelete` in `removeTreeForced` deletes directly and on permission error chmods only directories on Unix without modifying shared read-only regular-file inodes, and clears read-only attributes on Windows).
+- **Tests**: `server/internal/assistant/worktree_build_cache_test.go`, `server/internal/node/worktree_target_cache_test.go`, `server/internal/node/worktree_target_cache_windows_test.go`, `server/internal/node/worktree_node_cache_test.go`, `server/internal/node/worktree_cow_checkout_test.go`, `server/internal/node/worktree_cache_gc_test.go`, and `server/internal/node/managedworkspace/reclaim_test.go`.
 
 ### Local files in a new worktree (#20492)
 
@@ -1638,3 +1665,33 @@ terminal counts as given back.
   request at a time, a refusal, Watch, a pane address; the fit asked only on touch with `terminal_fit`, read at the size
   given, Watch / Control, `pagehide` / `pageshow`, a new connection, taken back, Orca's phone app, an unanswered fit),
   and the browser check `web/e2e/orca-terminal-typing.mjs` (390 and 1440 wide, light and dark).
+
+## 33. Same-machine terminal output (Phase 2A, Step 1)
+
+This Core protocol serves terminal viewers running on the computer that hosts the pane. It is disabled by default.
+Start the Hub with `PERSONA_TERMINAL_LOCAL_OUTPUT=1` to enable `terminal_local_output` and `terminal_replay`.
+The Node and Hub keep the existing WebSocket path for viewers. A Manager has to advertise support and a Node must
+acknowledge the optional `output_watch_id` on `terminal.watch` with `local_output: true`. Mixed-version connections
+keep the normal stream when either announcement is missing. A fitted terminal has no local frame stream.
+
+1. Keep the normal `terminal_subscribe` on the Hub WebSocket. Get the local Node's machine ID from `ping`.
+2. After terminal streaming starts, open `terminal.output.open` on the owner-only Node socket with a fresh nonce. After `pending: true`, send
+   `terminal_output_auth` on the same WebSocket with the subscribed IDs, the local machine ID and the nonce.
+3. The Hub checks full permission, exact subscription, machine aliases, the current relay and Node generation.
+   It sends the one-time proof through `devices.terminal_output` and `terminal.output.grant`. The socket returns
+   the proof and canonical machine ID. Compare the machine ID and the Hub's commitment before using local frames.
+4. The Hub renews the socket every 5 seconds through `terminal.output.lease`. The Node expires it after 15 seconds
+   without renewal. Unsubscribe, loss of permission, a replaced watch, disconnection or hot upgrade actively
+   closes the stream. Reconnecting uses a fresh nonce and the ordinary Hub subscription.
+
+Observe and control use the same Node frame publisher. The frame gate coalesces host output and the Node assigns
+the epoch and sequence and scrubs the frame before sharing it. Local output has the same grid and VT bytes as the
+Hub's relay for the same frame. Each local viewer can have up to 64 frames or 1 MiB outstanding, whichever fills
+first. An individual encoded frame is limited to 256 KiB for the local socket. A blocked viewer or oversized
+frame closes the local stream and the Hub keeps receiving frames.
+
+Use the Hub's `terminal_replay` on the active subscription to get an ordered suffix (`caught_up`) or a full frame
+and its deltas (`full_rebuild`). Both include the end sequence of that snapshot. `watch_gone` means the caller
+should use ordinary subscription recovery. The Hub remains responsible for input, resize, takeover and watch
+recovery. See [the terminal wire protocol](../protocol/protocol.md#local-terminal-output) for the full message
+shapes.

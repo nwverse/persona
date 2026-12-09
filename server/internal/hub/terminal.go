@@ -48,6 +48,10 @@ type termRelay struct {
 	subs   map[*client]map[string]devicewire.TerminalPace
 	epoch  string
 	frames []termFrame // from the latest whole frame on
+
+	// Local output belongs to the exact acknowledged watch and subscription.
+	outputWatch terminalOutputWatch
+	outputs     map[terminalOutputSubscriber]*terminalOutputLease
 	// A watch that advertises pacing accepts changes in place, keeping its frames and epoch.
 	pacing     bool
 	syncedPace *devicewire.TerminalPace // nil when the outcome of an update is unknown
@@ -78,6 +82,7 @@ type termRelay struct {
 	end  context.CancelFunc
 }
 
+// pace keeps the wire hint. The sync decisions compare gaps so an omitted hint and mobile are equivalent.
 func (r *termRelay) pace() devicewire.TerminalPace {
 	var fastest devicewire.TerminalPace
 	for _, ids := range r.subs {
@@ -184,12 +189,12 @@ func (h *Hub) terminalSubscribeFit(ctx context.Context, c *client, machineID, se
 	if len(hint) != 0 {
 		pace = hint[0]
 	}
-	previous := r.pace()
+	previousGap := r.pace().Gap()
 	if r.subs[c] == nil {
 		r.subs[c] = map[string]devicewire.TerminalPace{}
 	}
 	r.subs[c][asked] = pace
-	paceChanged := r.pacing && r.pace() != previous
+	paceChanged := r.pacing && r.pace().Gap() != previousGap
 	sync := first
 	switch {
 	case ctl != nil && !fit && r.fitted && (r.controller != c || r.controllerID != asked):
@@ -266,6 +271,11 @@ func termPlainMessage(machineID, sessionID string) termPlain {
 		Error: "unsupported: the terminal is read by screen while an app drives it at its size", Unsupported: true}
 }
 
+type termControlTarget struct {
+	client    *client
+	machineID string
+}
+
 // terminalSync makes the node stream the relay as it now wants: driven at the controller's size, or watched at the
 // pane's. The controller hears how that went (terminal_control): active, busy (another program holds the terminal:
 // the app asks its user before it takes over; meanwhile it watches), unsupported (an old node or herdr: it watches).
@@ -273,13 +283,16 @@ func (h *Hub) terminalSync(ctx context.Context, m *Machine, key [2]string, r *te
 	mu := h.terms.callLock(key)
 	mu.Lock()
 	defer mu.Unlock()
-	for h.terminalSyncOnce(ctx, m, key, r, notifyControl) {
+	// A watch can report control and still need another pass to sync the pace. Keep that acknowledgement for
+	// this sync only, including which page got it in case another page takes over between passes.
+	var notified termControlTarget
+	for h.terminalSyncOnce(ctx, m, key, r, notifyControl, &notified) {
 	}
 }
 
 // terminalSyncOnce is one watch call; true when what is wanted changed meanwhile (sync again). A relay gone by then
 // has nothing to sync.
-func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r *termRelay, notifyControl bool) bool {
+func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r *termRelay, notifyControl bool, notified *termControlTarget) bool {
 	t := &h.terms
 	t.mu.Lock()
 	if t.relays[key] != r {
@@ -287,28 +300,39 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 		return false
 	}
 	controller, controllerID, ctl, takeover, fit := r.controller, r.controllerID, r.ctl, r.takeover, r.fit
+	target := termControlTarget{controller, controllerID}
 	pace := r.pace()
 	fittedFor := r.fitted && r.fitFor == controller && r.fitForID == controllerID
 	if controller == nil && r.observing ||
 		controller != nil && r.synced != nil && !takeover && (fittedFor && fit || !r.fitted && *r.synced == ctl) {
 		// A device that took it over at the size the node drives it at drives it now. A terminal fitted to this device
 		// keeps the size it was fitted to (one fit per drive); another device that takes it is a drive of its own.
-		switch {
-		case notifyControl && controller != nil && r.fitted:
-			controller.sendTerm(termControlMessage(controllerID, key[1], "fitted", &r.fitSize, ""))
-		case notifyControl && controller != nil:
-			controller.sendTerm(termControlMessage(controllerID, key[1], "active", &ctl, ""))
+		if notifyControl && controller != nil && *notified != target {
+			state, size := "active", ctl
+			if r.fitted {
+				state, size = "fitted", r.fitSize
+			}
+			controller.sendTerm(termControlMessage(controllerID, key[1], state, &size, ""))
+			*notified = target
 		}
-		updatePace := !r.fitted && r.pacing && (r.syncedPace == nil || *r.syncedPace != pace)
+		updatePace := !r.fitted && r.pacing && (r.syncedPace == nil || r.syncedPace.Gap() != pace.Gap())
 		t.mu.Unlock()
 		if updatePace {
 			return h.terminalSyncPace(ctx, m, key, r, pace)
 		}
 		return false
 	}
+	r.stopTerminalOutputs()
 	t.mu.Unlock()
 
 	params := map[string]any{"session_id": key[1]}
+	var output terminalOutputWatch
+	if terminalLocalOutputEnabled() {
+		if target := h.terminalOutputTarget(m); target.manager != nil {
+			output = terminalOutputWatch{devicewire.TerminalOutputWatchID(newTerminalOutputSecret()), target}
+			params["output_watch_id"] = output.id
+		}
+	}
 	if pace != "" {
 		params["pace"] = pace
 	}
@@ -320,11 +344,12 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 		params["control"] = c
 	}
 	var res struct {
-		Control *bool `json:"control"`
-		Fitted  bool  `json:"fitted"`
-		Pacing  bool  `json:"pacing"`
-		Cols    int   `json:"cols"`
-		Rows    int   `json:"rows"`
+		Control     *bool `json:"control"`
+		Fitted      bool  `json:"fitted"`
+		Pacing      bool  `json:"pacing"`
+		LocalOutput bool  `json:"local_output"`
+		Cols        int   `json:"cols"`
+		Rows        int   `json:"rows"`
 	}
 	err := r.call(ctx, m, 20*time.Second, "terminal.watch", params, &res)
 
@@ -332,6 +357,9 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 	defer t.mu.Unlock()
 	if t.relays[key] != r {
 		return false
+	}
+	if err == nil && !res.Fitted && res.LocalOutput && output.id != "" && output.target == h.terminalOutputTarget(m) {
+		r.outputWatch = output
 	}
 	var rerr *rpc.Error
 	if err != nil || !res.Fitted {
@@ -362,6 +390,7 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 			r.takeover = false
 		}
 		controller.sendTerm(termControlMessage(controllerID, key[1], "fitted", &r.fitSize, ""))
+		*notified = target
 		for c, ids := range r.subs {
 			for id := range ids {
 				if c != controller || id != controllerID {
@@ -381,6 +410,7 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 			r.takeover = false
 		}
 		controller.sendTerm(termControlMessage(controllerID, key[1], "active", &ctl, ""))
+		*notified = target
 		if r.controller == controller && r.ctl != ctl { // it resized while the node was starting
 			r.synced = &termCtl{r.ctl.Cols, r.ctl.Rows}
 			h.terminalNotify(m, "terminal.resize", map[string]any{"session_id": key[1], "cols": r.ctl.Cols, "rows": r.ctl.Rows})
@@ -388,7 +418,7 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 	default:
 		r.synced, r.observing = nil, true
 	}
-	return r.controller != controller || r.controllerID != controllerID || r.controller != nil && (r.takeover || r.fit != fit) || r.pacing && r.pace() != pace
+	return r.controller != controller || r.controllerID != controllerID || r.controller != nil && (r.takeover || r.fit != fit) || r.pacing && r.pace().Gap() != pace.Gap()
 }
 
 // terminalSyncPace shares the watch/unwatch call lock. A pace change can neither overtake a watch nor restart one.
@@ -406,7 +436,7 @@ func (h *Hub) terminalSyncPace(ctx context.Context, m *Machine, key [2]string, r
 		return false
 	}
 	r.syncedPace = &pace
-	return r.pace() != pace
+	return r.pace().Gap() != pace.Gap()
 }
 
 func (r *termRelay) call(ctx context.Context, m *Machine, timeout time.Duration, method string, params, result any) error {
@@ -561,13 +591,20 @@ func (h *Hub) terminalKeepalive(ctx context.Context) {
 }
 
 // terminalUnsubscribe takes the id the app asked by off its subscription; the app leaves the relay with its last one.
-func (h *Hub) terminalUnsubscribe(c *client, machineID, sessionID string) {
-	asked := machineID
-	m := h.localMachine(machineID)
-	if m != nil { // the relay is under the computer's own id (terminalSubscribe)
-		machineID = m.cfg.ID
+func (h *Hub) terminalUnsubscribe(c *client, asked, sessionID string) {
+	// Use the canonical machine recorded at subscribe time. The alias might
+	// have disappeared or moved while the page still had it open.
+	var machines []string
+	c.mu.Lock()
+	for sub := range c.termSubs {
+		if sub[1] == sessionID && sub[2] == asked {
+			machines = append(machines, sub[0])
+		}
 	}
-	h.terminalLeave(c, m, [2]string{machineID, sessionID}, asked)
+	c.mu.Unlock()
+	for _, machineID := range machines {
+		h.terminalLeave(c, h.localMachine(machineID), [2]string{machineID, sessionID}, asked)
+	}
 }
 
 // terminalLeave takes asked off the app's subscription to the relay under key (the computer's own id); m is that
@@ -588,7 +625,8 @@ func (h *Hub) terminalLeave(c *client, m *Machine, key [2]string, asked string) 
 		t.mu.Unlock()
 		return
 	}
-	previous := r.pace()
+	previousGap := r.pace().Gap()
+	r.stopTerminalOutput(terminalOutputSubscriber{c, asked})
 	delete(r.subs[c], asked)
 	if len(r.subs[c]) == 0 {
 		delete(r.subs, c)
@@ -602,7 +640,7 @@ func (h *Hub) terminalLeave(c *client, m *Machine, key [2]string, asked string) 
 	if drove {
 		r.controller, r.controllerID = nil, "" // the pane goes back to its size; whoever still watches sees it there
 	}
-	paceChanged := r.pacing && r.pace() != previous
+	paceChanged := r.pacing && r.pace().Gap() != previousGap
 	t.mu.Unlock()
 	if m == nil {
 		return
@@ -735,6 +773,7 @@ func (h *Hub) terminalControlEndedBy(machineID, sessionID, why string, taken, ba
 	if c := r.controller; c != nil {
 		c.sendTerm(termControlMessage(r.controllerID, sessionID, state, nil, i18n.T(c.lang(), text)))
 	}
+	r.stopTerminalOutputs()
 	r.controller, r.controllerID, r.synced, r.observing, r.fit = nil, "", nil, false, false
 	r.fitted, r.fitFor, r.fitForID = false, nil, ""
 	t.mu.Unlock()
@@ -755,6 +794,7 @@ func (h *Hub) terminalEnded(machineID, sessionID, why string, only *termRelay) {
 		t.mu.Unlock()
 		return
 	}
+	r.stopTerminalOutputs()
 	delete(t.relays, key)
 	t.mu.Unlock()
 	if m := h.localMachine(machineID); m != nil && r.synced != nil {
