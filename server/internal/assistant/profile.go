@@ -181,6 +181,8 @@ type Settings struct {
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
 	// a read-only repo scan and replenish 2-3 strictly internal ready engineering to-dos.
 	AutopullReplenishIdleDirections *bool `json:"autopull_replenish_idle_directions,omitempty"`
+	// PrioritizeOwnerRequests is opt-in (nil/false by default): elevates hub-verified owner-requested to-dos without an explicit override (#26979).
+	PrioritizeOwnerRequests *bool `json:"prioritize_owner_requests,omitempty"`
 	// RecordingDays is the old single retention of recordings (#3235): read as RecordingAudioDays while that is unset,
 	// and a write of it sets RecordingAudioDays (#16412).
 	RecordingDays *int `json:"recording_days,omitempty"`
@@ -234,8 +236,7 @@ type Settings struct {
 	ConversationTopicsAuto *bool `json:"conversation_topics_auto,omitempty"`
 	// TasksKernel retains the old Labs preference for binary rollback.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
-	// SettingsV2 enables the new Settings layout (#23334). An unset preference defaults to on.
-	// An explicit false opts out.
+	// SettingsV2 stores the original Labs preference for a pre-GA binary after rollback.
 	SettingsV2 labsPreference `json:"settings_v2,omitzero"`
 	// TodosV2 retains the old Labs preference for binary rollback.
 	TodosV2 *bool `json:"todos_v2,omitempty"`
@@ -611,7 +612,7 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
-			v.settingsV2On(), v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
+			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
 			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
 	}
 	before := mcpSettings(v)
@@ -682,10 +683,7 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 	return v.memoryExtensionStandingBytes()
 }
 
-func (v Settings) workGuideOn() bool  { return v.WorkGuide == nil || *v.WorkGuide }
-func (Settings) todosV2On() bool      { return true }
-func (Settings) tasksKernelOn() bool  { return true }
-func (v Settings) settingsV2On() bool { return v.SettingsV2.state != labsOff }
+func (v Settings) workGuideOn() bool { return v.WorkGuide == nil || *v.WorkGuide }
 
 func (v Settings) hasTaskWorkspaceSettings() bool {
 	return len(v.Leaders) > 0 || string(v.OwnerWordsTriageEnabled) == "true" ||
@@ -698,11 +696,6 @@ func (v Settings) promptContextDedupOn() bool {
 	return v.PromptContextDedup != nil && *v.PromptContextDedup
 }
 
-// SettingsV2Enabled reports the assistant's effective Labs preference.
-func (s *Service) SettingsV2Enabled(ctx context.Context) bool {
-	v, _ := s.settingsLastGood(ctx)
-	return v.settingsV2On()
-}
 func (v Settings) restartAutoResumeOn() bool {
 	return v.RestartAutoResume != nil && *v.RestartAutoResume
 }
@@ -1307,6 +1300,7 @@ type assistantView struct {
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
+	PrioritizeOwnerRequests         bool   `json:"prioritize_owner_requests"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int    `json:"recording_days"`
@@ -1501,6 +1495,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
+		PrioritizeOwnerRequests:         prioritizeOwnerRequestsOf(v),
 		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
@@ -1509,7 +1504,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		TasksKernel:                     true,
-		SettingsV2:                      v.settingsV2On(),
+		SettingsV2:                      true,
 		TodosV2:                         true,
 		TodosV2AutoSeen:                 v.todosV2AutoSeenMode(),
 		TodosV2PendingReviewSLAHours:    v.todosV2PendingReviewSLAHours(),

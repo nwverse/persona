@@ -905,14 +905,19 @@ func (s *Service) executeDurableRepositoryAdd(ctx context.Context, d approvalops
 }
 
 type messageSendInput struct {
-	Channel       string            `json:"channel"`
-	Target        string            `json:"target"`
-	Text          string            `json:"text"`
-	Mentions      []outboundMention `json:"mentions,omitempty"`
-	ReplyTo       string            `json:"reply_to,omitempty"`
-	ReplyInThread bool              `json:"reply_in_thread,omitempty"`
-	SourceAccount string            `json:"source_account,omitempty"`
-	Key           string            `json:"idempotency_key"`
+	Channel        string            `json:"channel"`
+	Target         string            `json:"target"`
+	Text           string            `json:"text"`
+	Mentions       []outboundMention `json:"mentions,omitempty"`
+	ReplyTo        string            `json:"reply_to,omitempty"`
+	ReplyInThread  bool              `json:"reply_in_thread,omitempty"`
+	SourceAccount  string            `json:"source_account,omitempty"`
+	Key            string            `json:"idempotency_key"`
+	MsgType        string            `json:"msg_type,omitempty"`
+	SingleAsk      string            `json:"single_ask,omitempty"`
+	SourceFacts    []string          `json:"source_facts,omitempty"`
+	PriorThreadRef string            `json:"prior_thread_ref,omitempty"`
+	AllowLong      bool              `json:"allow_long,omitempty"`
 }
 
 type messageSendDurableMeta struct {
@@ -1098,12 +1103,16 @@ func (s *Service) applyPreparedMessageSend(
 		approvalKind = "autonomous"
 	}
 	a := outboundApproval{
-		ID:       cardID,
-		Kind:     approvalKind,
-		Scenario: meta.Scenario,
-		Identity: meta.Identity,
-		Machine:  machine,
-		Session:  session,
+		ID:         cardID,
+		Kind:       approvalKind,
+		Scenario:   meta.Scenario,
+		Identity:   meta.Identity,
+		Machine:    machine,
+		Session:    session,
+		LintReport: meta.LintReport,
+	}
+	if edited && res.EditReason.Valid() {
+		a.EditReason = res.EditReason
 	}
 	var (
 		already        bool

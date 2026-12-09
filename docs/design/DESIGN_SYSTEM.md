@@ -1170,7 +1170,7 @@ on upgrade; existing shared structured-question components and explicit decision
   - On the V1 To-dos list (below; iOS, hubs with `todo_view`, from #10465's switch-on) there is no Got it: opening a to-do counts as seeing it; Shelved becomes the Inactive mark inside To do.
   - "N related" sits inside the row it belongs to, under its words; opened, the related rows come under it a level in, with a line down their side.
   - A filter and a sort for such a list go in one button's menu next to the view switch (on the web, next to the search field), the active filter also as a chip that clears it ("List controls" below); the sort orders rows inside each section and never moves a section (To-dos on iOS, Android and the web, #3740). The V1 To-dos list on iOS (below) keeps the filter at the foot toolbar and the sort in ⋯.
-- **Read-only To-dos progress board** (web, #12713; `web/src/views/TodoBoard.tsx`): a display mode beside List and Calendar for reviewing open work across projects, not a fourth status grouping or a filter. It reuses the existing view `Segmented`, project surfaces, `Tag`, field styling and type tokens. Every open row uses the page's `countsAsOpen` placement (closed, accepted, cancelled and Shelved work stays out) and its stored `project`, with No project last. Headings count the rows actually shown: open, the existing `owner_decides` rule as Waiting on you, and strictly older than the visible positive-hour threshold as Stale. The threshold defaults to 72 hours and is a reversible browser-local display choice, not a hub or to-do setting; changing it recomputes locally and invalid input preserves the last valid value. Progress text and time come from the same stored report/session pair; no such pair means No progress yet and creation time for staleness. Rows only open the existing to-do detail. The board has no editing, completion, assignment or follow-up controls, starts no model or Agent work and writes nothing. Why a new mode: the actionable status list and due-date calendar do not answer cross-project ownership, last-progress and staleness questions in one read-only view; the new count definitions and progress-source precedence are recorded in `docs/web/web.md`.
+- **Former Web To-dos progress board** (#12713, [original implementation](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/src/views/TodoBoard.tsx)): a display mode beside List and Calendar for reviewing open work across projects, not a fourth status grouping or a filter. It reuses the existing view `Segmented`, project surfaces, `Tag`, field styling and type tokens. Every open row uses the page's `countsAsOpen` placement (closed, accepted, cancelled and Shelved work stays out) and its stored `project`, with No project last. Headings count the rows actually shown: open, the existing `owner_decides` rule as Waiting on you, and strictly older than the visible positive-hour threshold as Stale. The threshold defaults to 72 hours and is a reversible browser-local display choice, not a hub or to-do setting; changing it recomputes locally and invalid input preserves the last valid value. Progress text and time come from the same stored report/session pair; no such pair means No progress yet and creation time for staleness. Rows only open the existing to-do detail. The board has no editing, completion, assignment or follow-up controls, starts no model or Agent work and writes nothing. Why a new mode: the actionable status list and due-date calendar do not answer cross-project ownership, last-progress and staleness questions in one read-only view; the new count definitions and progress-source precedence are recorded in `docs/web/web.md`.
 - **To-dos list** (#10465; iOS, hubs with `todo_view`, from #10465's switch-on; `docs/design/proposals/todos-redesign.md`
   3.3 and 3.4, the page, the row and the container the owner chose on 11-21, which supersede the V1 frames
   `iphone/list`, `docs/design/prototypes/todos/v1/notes.md`): the hub files each to-do (its `view`'s section) and the list draws the sections in the hub's order, what the
@@ -1536,8 +1536,9 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   there (at most two) and More, in that order (#25980). Liquid Glass floating over the content on iOS 26 and later,
   minimised on scroll (`tabBarMinimizeBehavior(.onScrollDown)`), its counts the system's badges (Needs You on Agents and
   Persona, a pin's needs-you count, a dot on More), its overflow, text size and Reduce Transparency the system's, as
-  the iPad's and the open iPhone Duo's (#10362). It shows on the list places and never over a chat: the Assistant
-  conversation and an Agent's chat show only the composer at the foot, and the drawer is the way out. Who it serves:
+  the iPad's and the open iPhone Duo's (#10362). It shows on the Assistant page, under its floating composer (the
+  page the app opens on keeps the places in sight, #27743), and on the list places; never over an Agent's chat, which
+  shows only the composer at the foot, with the drawer as the way out. Who it serves:
   anyone on a phone — the assistant and whatever they use daily, one thumb away. The layout is Settings › Appearance ›
   Sidebar › Tab Bar, what a phone gets with nothing picked (`docs/apple/ios.md` "Tab Bar layout").
 - **Phone tab bar (web, opt-in, #16761)**: Settings › Advanced › Appearance › **Phone navigation** › **Tab bar** puts four
@@ -2517,35 +2518,27 @@ A dispatched task's Open link (#3711) is a compact row using existing typography
 
 ### 4.1.1 Apple settings scope and search
 
-The shared Apple Settings page follows three scopes, in this order: **Current Assistant's Settings**, **This Device**,
-and **Hub**. With several installed assistants its first heading reuses `AssistantSwitcherHeader` (avatar, name, state,
-and a one-line Switch label); with one it retains the chosen Persona face and name, without a roster switcher.
-A caption explains that only the current assistant's settings are shown. Device and Hub captions explain their shared scope.
+On iOS, `SettingsV2Registry` groups the Settings home under **Assistant & Capabilities**, **Experience**, and
+**Devices & System** (#27231). With several installed assistants the home reuses `AssistantSwitcherHeader` with its
+avatar, name, state, and Switch label. **Devices & Hub** shows the connection or update status. Search sends queries
+for Channels, Connectors, Inbox Sources and Extensions to **Integrations & Extensions**, which links to individual
+domain pages for older hubs.
 
-Settings home shows only its core rows, at most ten, from one registry (#13395; `SettingsCatalog` in
-`apple/Persona/Views/Settings/SettingsNavigation.swift`, its `core` and `advanced` lists): on iOS, Models, Assistant Profile,
-Integrations (#18024, #23381, #25449) and Machines for the current assistant; Notifications and About for This Device;
-Hub Connection for Hub. In Settings v2, Integrations opens the same page in one tap. Settings search sends queries for Channels,
-Connectors, Inbox Sources and Extensions to Integrations, whose fallback links to the individual domain pages on older hubs.
-One **Advanced** row after the home rows opens Settings › Advanced, with other rows under the same three scopes in the order
-the home had them: Knowledge Selection, Meetings and Agent; Appearance & Display, Language & Dictation, Live Screen, Translation,
-Storage, Health, Alarms and Timers and This iPhone; Hub Version, Assistants, Avatar and Devices & Pairing. While a
-hub update is out or under way, the Advanced row's value says so, as the Hub Version row under it does. Each row has one home: a
-new row goes into one of the registry's two lists, never into the page, and `SettingsRegistryTests` fails on a home row outside
-the registry and on more than ten core rows. A row keeps its accessibility identifier wherever it moves.
+On visionOS, `SettingsCatalog` lists the home and Advanced rows under **Current Assistant's Settings**,
+**This Device**, and **Hub** (#13395). The catalog supplies stable row identities. `SettingsRegistryTests` checks
+the platform entry points and the legacy core row limit.
 
-Common model choices open **Models**, with providers and keys under Models' own **Advanced**. Runtime configuration and session triage
-open through **Agent**. Appearance and display have a device-owned page; the shared avatar belongs to Hub. Diagnostics
+On iOS, common model choices open **Models & Quota**, with providers and keys under that page's **Advanced**.
+Runtime configuration opens through **Agents & Repositories**, and Session Triage is under **Automation & Safety**.
+Appearance and display have a device-owned page. The shared avatar belongs to Hub. Diagnostics
 (build commit and the last new-chat check) are folded inside About. Watch sync and disconnection belong to Devices & Pairing.
 Existing settings route values remain valid; changing assistants returns the settings navigation to its list and retires old drafts.
 
 Search reuses the system searchable field and SettingsRow navigation. It searches localized entry names and common aliases,
 including developer terms, and opens the existing destination directly. Results have stable catalog identities; a query changes
 only navigation, never a setting. Pairing and storage use the `Theme.Icon.pairing` and `Theme.Icon.storage` vocabulary tokens.
-Why this arrangement: the earlier unscoped list mixed shared configuration with device preferences and exposed expert controls
-before common choices. It introduces no visual style, color palette, model default, or primary navigation destination. The home's
-core rows (#13395) are what an everyday user comes to Settings for; everything else is one tap further, under Advanced, and search
-still opens it directly (principle 2).
+The home puts common choices within reach and groups more specialized controls by what people want to change.
+Search opens a specific destination directly (principle 2).
 
 ### 4.2 Gestures
 
@@ -3608,8 +3601,8 @@ form, focus and light/dark tokens. [The To-dos contract](../assistant/todos.md#s
 ### 4.12 Keyboard in web lists and forms
 
 For people who work from the keyboard on the web (web audit, 2026-11-14). Every list-and-detail page and every form
-follows these; the To-dos page is the reference (`web/src/views/Todos.tsx`, checked by `Todos.narrow-keyboard.test.tsx`,
-`Todos.plan-fields.test.tsx` and `web/e2e/todos-keyboard-layout.mjs`).
+follows these rules. The original reference was the former To-dos page and its
+[keyboard regression](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/e2e/todos-keyboard-layout.mjs).
 
 - **A list and its detail at a phone's width** take turns (the list is hidden under the detail). A row opened with Enter
   or a click moves the focus to the detail's Back, as a page pushed on iOS does. Esc goes back as Back does, except from a
@@ -5765,9 +5758,9 @@ edits. Failed saves keep input; conflicts offer explicit **Discard edits and
 reload**, which reads the store again rather than reusing the stale draft, and
 opening the editor always reads the newest store value and catalog because an
 agent may have added a link. Manager/Todo/credential changes retire old results.
-New copy ships in English, Simplified Chinese and Japanese. Evidence:
-`web/src/ui/TaskRepositoryBindingsEditor.test.tsx` and
-`web/e2e/todo-repositories-browser.py`.
+New copy ships in English, Simplified Chinese and Japanese. The editor is covered by
+`web/src/ui/TaskRepositoryBindingsEditor.test.tsx` and the original
+[browser check](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/e2e/todo-repositories-browser.py).
 
 ## Lark topic group policy (#10238)
 

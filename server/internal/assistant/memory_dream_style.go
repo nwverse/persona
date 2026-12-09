@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -521,7 +522,7 @@ func (s *Service) undoMemoryDreamStyle(ctx context.Context, run memoryDreamRun, 
 // Missing/corrupt JSON, non-delivered outcomes, bot identity, unedited sends, pure whitespace
 // changes, placeholder/truncation pseudo-diffs, and deterministic PII all fail closed.
 func parseDreamStyleEditRow(row db.SentAsUser) (dreamStyleEditRow, bool) {
-	if row.ID <= 0 || row.RecalledAt != nil {
+	if row.ID <= 0 || row.RecalledAt != nil || outboundvoice.IsBotIdentitySend(row) {
 		return dreamStyleEditRow{}, false
 	}
 	source := strings.TrimSpace(row.Connector)
@@ -761,40 +762,17 @@ func extractDreamStyleTarget(
 }
 
 func isDreamStyleNoisePayload(s string) bool {
-	if s == "" {
-		return true
-	}
-	if withoutURLs := strings.TrimSpace(ownerStyleBareURLRe.ReplaceAllString(s, " ")); !stringContainsLetter(withoutURLs) {
-		return true
-	}
-	if (s[0] == '{' || s[0] == '[') && json.Valid([]byte(s)) {
-		return true
-	}
-	if strings.Contains(s, "```") || strings.Contains(s, "~~~") {
-		blocks, nonFenced := splitToneFencedBlocks(s)
-		if startsWithToneFence(s) && len(blocks) == 0 {
+	return outboundvoice.IsStyleNoisePayload(s, func(raw string) bool {
+		blocks, nonFenced := splitToneFencedBlocks(raw)
+		if startsWithToneFence(raw) && len(blocks) == 0 {
+			return false
+		}
+		if len(blocks) == 0 {
 			return true
 		}
-		if len(blocks) > 0 {
-			prose := strings.TrimSpace(strings.Join(nonFenced, " "))
-			if utf8.RuneCountInString(prose) < 10 || !stringContainsLetter(prose) {
-				return true
-			}
-		}
-	}
-	lines := strings.Split(s, "\n")
-	if len(lines) >= 5 {
-		logLike := 0
-		for _, l := range lines {
-			if ownerStyleLogPrefixRe.MatchString(l) || strings.HasPrefix(l, "panic:") || strings.HasPrefix(l, "Traceback (") {
-				logLike++
-			}
-		}
-		if logLike*2 >= len(lines) {
-			return true
-		}
-	}
-	return false
+		prose := strings.TrimSpace(strings.Join(nonFenced, " "))
+		return utf8.RuneCountInString(prose) >= 10 && stringContainsLetter(prose)
+	})
 }
 
 func cleanDreamStyleDiffSide(raw string) string {

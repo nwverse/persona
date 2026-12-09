@@ -953,13 +953,181 @@ extension Launcher {
     }
 }
 
-/// The launcher / model / effort picked for one of the assistant's conversations, which its next messages run on
-/// (#5033, `model_pick` on the session; docs/assistant/model-config.md "A conversation's own model"). Absent: the
-/// conversation follows Model configuration › Main chat (the main one) or keeps what it started with.
+/// The launcher / model / effort (and optional 4D runtime/channel route) picked for one of the assistant's conversations,
+/// which its next messages run on (#5033, `model_pick` on the session; docs/assistant/model-config.md "A conversation's own
+/// model"). Absent: the conversation follows its default rule or keeps what it started with.
+/// Stored behind an immutable copy-on-write box so `Session` stays lean on Debug stacks (`MainPagesStackTests`).
 nonisolated struct ModelPick: Codable, Hashable, Sendable {
-    var launcher: String
-    var model: String?
-    var effort: String?
+    private final class Storage: Hashable, Sendable {
+        let launcher: String
+        let model: String?
+        let effort: String?
+        let runtime: String?
+        let channel: String?
+
+        init(launcher: String, model: String?, effort: String?, runtime: String?, channel: String?) {
+            self.launcher = launcher
+            self.model = model
+            self.effort = effort
+            self.runtime = runtime
+            self.channel = channel
+        }
+
+        static func == (lhs: Storage, rhs: Storage) -> Bool {
+            lhs === rhs || (
+                lhs.launcher == rhs.launcher &&
+                lhs.model == rhs.model &&
+                lhs.effort == rhs.effort &&
+                lhs.runtime == rhs.runtime &&
+                lhs.channel == rhs.channel
+            )
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(launcher)
+            hasher.combine(model)
+            hasher.combine(effort)
+            hasher.combine(runtime)
+            hasher.combine(channel)
+        }
+    }
+
+    private var storage: Storage
+
+    var launcher: String {
+        get { storage.launcher }
+        set { storage = Storage(launcher: newValue, model: model, effort: effort, runtime: runtime, channel: channel) }
+    }
+    var model: String? {
+        get { storage.model }
+        set { storage = Storage(launcher: launcher, model: newValue, effort: effort, runtime: runtime, channel: channel) }
+    }
+    var effort: String? {
+        get { storage.effort }
+        set { storage = Storage(launcher: launcher, model: model, effort: newValue, runtime: runtime, channel: channel) }
+    }
+    var runtime: String? {
+        get { storage.runtime }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: newValue, channel: channel) }
+    }
+    var channel: String? {
+        get { storage.channel }
+        set { storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: newValue) }
+    }
+
+    init(launcher: String, model: String? = nil, effort: String? = nil,
+         runtime: String? = nil, channel: String? = nil) {
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+    }
+
+    enum CodingKeys: String, CodingKey { case launcher, model, effort, runtime, channel }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let launcher = try c.decode(String.self, forKey: .launcher)
+        let model = try c.decodeIfPresent(String.self, forKey: .model)
+        let effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        let runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        let channel = try c.decodeIfPresent(String.self, forKey: .channel)
+        storage = Storage(launcher: launcher, model: model, effort: effort, runtime: runtime, channel: channel)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(launcher, forKey: .launcher)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
+        try c.encodeIfPresent(channel, forKey: .channel)
+    }
+
+    /// True when the pick names either a concrete launcher or an explicit execution route dimension.
+    var hasSelection: Bool {
+        !launcher.isEmpty || !(runtime ?? "").isEmpty || !(channel ?? "").isEmpty
+    }
+}
+
+/// Four-dimension execution spec (`server/internal/proto/execspec.go`). Empty dimensions are inherited.
+nonisolated struct ExecutionSpec: Codable, Hashable, Sendable {
+    var runtime: String? = nil
+    var channel: String? = nil
+    var model: String? = nil
+    var effort: String? = nil
+}
+
+/// One runtime declaration from `GET /api/v1/execution/catalog`.
+nonisolated struct ExecutionRuntimeCapability: Decodable, Hashable, Sendable {
+    var runtime: String
+    var protocols: [String]? = nil
+    var efforts: [String]? = nil
+    var managed: Bool? = nil
+}
+
+/// One protocol edge declared on a managed channel model.
+nonisolated struct ExecutionChannelEdge: Decodable, Hashable, Sendable {
+    var `protocol`: String
+    var tier: String
+}
+
+/// One model entry offered by a channel in `ExecutionCatalog`.
+nonisolated struct ExecutionChannelModel: Decodable, Hashable, Sendable {
+    var canonical: String
+    var name: String? = nil
+    var efforts: [String]? = nil
+    var defaultEffort: String? = nil
+    var edges: [ExecutionChannelEdge]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case canonical, name, efforts, edges
+        case defaultEffort = "default_effort"
+    }
+}
+
+/// Model-selection policy on a channel (`fixed` vs `passthrough`).
+nonisolated struct ExecutionModelPolicy: Decodable, Hashable, Sendable {
+    var mode: String
+}
+
+/// One channel supply from `GET /api/v1/execution/catalog`.
+nonisolated struct ExecutionChannelSupply: Decodable, Hashable, Sendable {
+    var name: String
+    var displayName: String? = nil
+    var kind: String
+    var runtime: String? = nil
+    var runtimes: [String]? = nil
+    var models: [ExecutionChannelModel]? = nil
+    var modelPolicy: ExecutionModelPolicy? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case name, kind, runtime, runtimes, models
+        case displayName = "display_name", modelPolicy = "model_policy"
+    }
+}
+
+/// Machine readiness entry in `ExecutionCatalog`.
+nonisolated struct ExecutionMachineReadiness: Decodable, Hashable, Sendable {
+    var machine: String
+    var name: String? = nil
+    var online: Bool
+    var known: Bool
+    var runtimes: [String]? = nil
+    var channels: [String]? = nil
+}
+
+/// Verdict for a `(runtime, channel, model, effort)` combination on a machine.
+nonisolated struct ExecutionCombinationVerdict: Decodable, Hashable, Sendable {
+    var spec: ExecutionSpec
+    var level: String
+    var tier: String? = nil
+    var recommended: Bool? = nil
+}
+
+/// `GET /api/v1/execution/catalog` response (`server/internal/proto/execspec.go`).
+nonisolated struct ExecutionCatalog: Decodable, Hashable, Sendable {
+    var runtimes: [ExecutionRuntimeCapability]
+    var channels: [ExecutionChannelSupply]
+    var machines: [ExecutionMachineReadiness]
+    var verdicts: [ExecutionCombinationVerdict]? = nil
 }
 
 /// A launcher or provider the main chat can't run on a machine, and why in the hub's words
@@ -1226,6 +1394,11 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
     var permissionModes: [String]?
+    /// The node's word on Send Now for this session's queue (`queue_send_now`, #27885; web `QueuePanel.tsx` `takesNow`):
+    /// true for an Antigravity CLI pane, a Codex pane with a live app-server route or a Claude Code it drives, false for
+    /// an external Codex owner or Codex Desktop. Nil from an older node, or a value this app cannot read: the app keeps
+    /// its agent-based fallback (`Session.steersQueue`).
+    var queueSendNow: Bool?
 
     enum CodingKeys: String, CodingKey {
         case read, send, interrupt, approve, terminal, attach, modes, takeover, close, rename, model, rewind
@@ -1233,6 +1406,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
         case permissionModes = "permission_modes"
+        case queueSendNow = "queue_send_now"
     }
 
     init(from decoder: Decoder) throws {
@@ -1253,6 +1427,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
+        queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
     }
 }
 
@@ -1382,6 +1557,9 @@ nonisolated struct AgentArchiveSource: Codable, Hashable, Sendable {
 
 nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var machineID: String
+    /// The computer currently executing this logical conversation when switched away from its logical `machineID`
+    /// (`execution_machine_id`); nil when running on `machineID` or from older hubs.
+    var executionMachineID: String? = nil
     var sessionID: String
     var title: String
     var cwd: String
@@ -1452,7 +1630,11 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// command line); nil when the node cannot tell (an SDK, a runtime, an older node). The command line's mark carries </>.
     var agentSurface: String? = nil
     var launcher: String?
+    /// The model the transcript's replies name; nil (or empty) until the first reply. Rows name `displayModel`.
     var model: String?
+    /// The model the session was last asked to run (`requested_model`, #26373): what it was started with, or picked in
+    /// the app since; "" for its launcher's default. Nil from an older node and for an observed session.
+    var requestedModel: String? = nil
     /// Claude Code's permission mode and effort level right now (`SessionModes`); nil while unknown and for Codex
     /// (a Codex thread the hub drives through its app-server has an effort, never a mode).
     var permissionMode: String? = nil
@@ -1757,6 +1939,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var sortDate: Date { (agentView.phase == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
     var key: SessionKey { SessionKey(group: group, machineID: machineID, sessionID: sessionID) }
     var machineRef: MachineRef { MachineRef(group: group, id: machineID) }
+    /// The computer that currently executes this conversation: `executionMachineID` when switched, else `machineID`.
+    var effectiveMachineID: String {
+        executionMachineID.flatMap { $0.isEmpty ? nil : $0 } ?? machineID
+    }
+    /// The `MachineRef` of the computer currently executing this conversation.
+    var executionMachineRef: MachineRef { MachineRef(group: group, id: effectiveMachineID) }
     /// The group it came from ("" = the default group).
     var group: String {
         get { hubGroup ?? "" }
@@ -1906,10 +2094,19 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Claude Code (or an older hub that does not name the agent): what the Claude-only controls (modes, /clear,
     /// /model) are for. Any other agent — named or not yet known to this app — does not get them.
     var isClaude: Bool { !isCodex && (agent == nil || agent == "" || agent == "claude") }
-    /// Its queue can be sent now and reordered (#6088): a Claude Code in a terminal pane, whose own send-now ("ctrl+enter
-    /// to send now" or "ctrl+x ctrl+s to send now", #2467) the node presses. Other agents refuse it
-    /// (`send_now_unsupported`).
-    var steersQueue: Bool { isClaude && !assistant && !hasSource && paneID != nil && canSend }
+    /// Its queue can be sent now (Send Now, #6088, #27885), as on the web (`QueuePanel.tsx` `takesNow`): the node's
+    /// `capabilities.queue_send_now` where it says, within what can be sent here at all. An older node that omits it
+    /// keeps the web's fallback: a Persona conversation, or a Claude Code, Antigravity CLI or Codex that is not a
+    /// runtime's session; the node answers `send_now_unsupported` where its CLI has no send-now after all.
+    var steersQueue: Bool {
+        guard canSend else { return false }
+        if let declared = capabilities?.queueSendNow { return declared }
+        return assistant || (sourceKind != "runtime" && (isClaude || isCodex || agent == "agy"))
+    }
+    /// Its queued messages move up and down (#6088): a Claude Code in a terminal pane, whose queue the node re-types in
+    /// the new order, or a Persona conversation. Send Now reaches further (`steersQueue`): an Antigravity CLI's queue
+    /// takes Send Now but not a new order (its node says `queue_edit: false`).
+    var reordersQueue: Bool { canSend && (assistant || (isClaude && !hasSource && paneID != nil)) }
     /// A declared modes capability wins, including a runtime such as Orca or agy; an older hub that omits it keeps the old rule.
     /// As on the web, a non-assistant must be live, while an assistant can apply its modes to the next run even while offline.
     var canChangeModes: Bool { canSend && (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
@@ -1928,6 +2125,25 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// thread driven through its app-server. Claude Code, the assistant and a runtime that declares `capabilities.modes`
     /// (such as Antigravity) change both, the rest neither.
     var setsEffortOnly: Bool { canSend && !assistant && !isClaude && !canChangeModes && !(efforts ?? []).isEmpty }
+    /// The model this session runs, by the rule of the web's `sessionDisplayModel` (web/src/lib/session-models.ts): the one
+    /// last asked for when the node says (`requestedModel`; "" is the launcher's default), never a gateway's echo in the
+    /// replies; else what the replies name. Nil: unknown (an older node, an observed session before its first reply). The
+    /// web helper also takes the browser's own launch value as a last fallback; the app has none to pass.
+    var displayModel: String? {
+        if let requestedModel { return requestedModel }
+        return model.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The model a row, a tab, a card or an avatar names: `displayModel`, and for the launcher's default the model its
+    /// replies name once they name one (as the web's pill does without the launcher's list). Nil: nothing to name, so
+    /// the view shows what it shows for the launcher's default.
+    var shownModel: String? {
+        func named(_ s: String?) -> String? {
+            s.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        return named(displayModel) ?? named(model)
+    }
+
     /// Who the user talks to in this session: "Claude", "Codex", "TRAE CLI", or what the hub calls a runtime's agent ("DSH",
     /// a Paseo provider's label such as "Grok"). Never the engine of several providers that runs it: a row that names
     /// only Paseo (no label of its own, or the node's "Paseo") names its provider by its launcher instead (#8144).
@@ -1981,6 +2197,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case listWaiting = "waiting", listBackgroundCount = "background_count", listRunningSubagents = "running_subagents", listRunningWorkflows = "running_workflows"
         case listBackgroundTasksCount = "background_tasks_count", listWorkflowProgress = "workflow_progress"
         case title, cwd, status, launcher, model, agent, effort, efforts, capabilities, attached
+        case requestedModel = "requested_model"
         case workspaceCWD = "workspace_cwd"
         case pendingEffort = "pending_effort", effortChangeFailed = "effort_change_failed"
         case hiddenByDirectory = "hidden_by_directory"
@@ -2003,7 +2220,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case repoRoot = "repo_root", worktree, branch
         case backgroundStalledSince = "background_stalled_since"
         case archiveSource = "archive_source"
-        case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
+        case machineID = "machine_id", executionMachineID = "execution_machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
              workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, deleted, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
              spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceRole = "space_role", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
@@ -2018,6 +2235,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         machineID = try c.decodeIfPresent(String.self, forKey: .machineID) ?? ""
+        executionMachineID = Self.lenientText(c, .executionMachineID)
         sessionID = try c.decode(String.self, forKey: .sessionID)
         runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
         runtimeFallback = try c.decodeIfPresent(String.self, forKey: .runtimeFallback)
@@ -2066,6 +2284,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         agentSurface = try c.decodeIfPresent(String.self, forKey: .agentSurface)
         launcher = try c.decodeIfPresent(String.self, forKey: .launcher)
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        // Another type reads as absent and never drops the session; "" stays: it names the launcher's default.
+        requestedModel = (try? c.decodeIfPresent(String.self, forKey: .requestedModel)).flatMap { $0 }
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
         bypassAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .bypassAvailable)).flatMap { $0 } ?? false
         bypassPending = (try? c.decodeIfPresent(Bool.self, forKey: .bypassPending)).flatMap { $0 } ?? false
