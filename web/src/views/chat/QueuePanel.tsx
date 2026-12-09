@@ -789,10 +789,14 @@ const markWords = (kind: MarkKind, count: number) =>
 /** A queued row's quote in words, for its label and tooltip: what it quotes, then the note on it. */
 const quoteSaid = (q: DraftQuote) => t("chat-queuepanel.quote_said", { quote: previewExcerpt(q), note: q.comment?.body.trim() ?? "" }).trim();
 
-/** "+N" after a queued row's quote previews, as its photos' overflow says it; the label and tooltip name them all. */
+/** A queued row's quote preview: the sent bubble's one-line preview on a quiet pill. */
+const QUOTE_PILL = "h-5 rounded-[6px] bg-ink/[0.05] px-1.5";
+
+/** "+N" after a queued row's quote previews, as its photos' overflow says it; the label and tooltip name them all.
+ *  `className` carries its display (it shows on a narrow line or a wide one). */
 function MoreQuotes({ count, className }: { count: number; className: string }) {
   return (
-    <span data-queue-more-quotes aria-hidden className={cx("h-5 shrink-0 items-center rounded-[6px] bg-ink/[0.05] px-1.5 text-submeta font-medium tabular-nums text-ink-2 inline-flex", className)}>
+    <span data-queue-more-quotes aria-hidden className={cx("h-5 shrink-0 items-center rounded-[6px] bg-ink/[0.05] px-1.5 text-submeta font-medium tabular-nums text-ink-2", className)}>
       +{count}
     </span>
   );
@@ -1078,10 +1082,14 @@ function QueueRow({
           onPointerEnter={fit}
           className="@container/qrow relative top-px flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[13px] leading-[1.25] text-ink-2 transition-colors group-hover:text-ink group-focus-within:text-ink"
         >
-          {quotes.slice(0, MAX_ROW_QUOTES).map((q, i) => (
-            <QuotePreview key={i} quote={q} className={cx("h-5 rounded-[6px] bg-ink/[0.05] px-1.5", i > 0 && "hidden @min-[24rem]/qrow:flex")} />
+          {quotes.slice(0, MAX_ROW_QUOTES).map((q, i) => i === 0 ? (
+            <QuotePreview key={i} quote={q} className={QUOTE_PILL} />
+          ) : (
+            <span key={i} data-queue-wide-quote className="hidden @min-[24rem]/qrow:contents">
+              <QuotePreview quote={q} className={QUOTE_PILL} />
+            </span>
           ))}
-          {quotes.length > 1 && <MoreQuotes count={quotes.length - 1} className="@min-[24rem]/qrow:hidden" />}
+          {quotes.length > 1 && <MoreQuotes count={quotes.length - 1} className="inline-flex @min-[24rem]/qrow:hidden" />}
           {quotes.length > MAX_ROW_QUOTES && <MoreQuotes count={quotes.length - MAX_ROW_QUOTES} className="hidden @min-[24rem]/qrow:inline-flex" />}
           {(words || nonPhotoMarks.length > 0) && (
             <span data-queue-row-words className="min-w-[3em] flex-[1_1_auto] truncate">

@@ -746,7 +746,8 @@ describe("QueuePanel quotes and comments (#27291)", () => {
       .toEqual([["评测接入对齐报告", "排进待办"], ["基准测试认领", "接一下我们的部分"]]);
     expect(within(0, "[data-queue-row-words]").textContent).toBe("周五前提醒我");
     // the second preview gives way to "+1" on a line too narrow for both (a container query decides which shows)
-    expect(previews(0)[1].classList.contains("hidden")).toBe(true);
+    expect(previews(0)[1].closest("[data-queue-wide-quote]")?.className).toBe("hidden @min-[24rem]/qrow:contents");
+    expect(previews(0)[0].closest("[data-queue-wide-quote]")).toBeNull();
     expect(more(0)).toEqual([["+1", false]]);
     // the label (and the tooltip of a cut line) says it all in words
     expect(rows()[0].getAttribute("aria-label")).toBe("第 1 条排队消息：“评测接入对齐报告” 排进待办 · “基准测试认领” 接一下我们的部分 · 周五前提醒我");
