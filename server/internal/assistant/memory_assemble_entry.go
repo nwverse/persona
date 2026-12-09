@@ -139,10 +139,14 @@ type memoryExtensionBatch struct {
 	Tagged        bool
 	Names         []string // extension names for the Inbox background block
 	StandingBytes int      // stated standing budget; 0 none
+	// Drops aggregates ignored dimensions by "source/dimension/reason"; counts only, never ids or text.
+	Drops map[string]int
 }
 
+// standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
 func (b memoryExtensionBatch) standingBudget(owner int) int {
-	return memoryapp.StandingBudget(b.StandingBytes, owner, memoryExtensionStandingDefault, memoryExtensionStandingMost, memoryExtensionStandingOptions)
+	return memoryapp.StandingBudget(b.StandingBytes, owner, memoryExtensionStandingDefault,
+		memoryExtensionStandingMost, memoryExtensionStandingOptions)
 }
 
 // memoryExtensionSource hands the assembler the memory extension's entries: personal says the receiver may see what is about the owner (every one of them is).

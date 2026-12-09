@@ -153,18 +153,3 @@ func MergeIDs(groups ...[]string) []string {
 	}
 	return out
 }
-
-// StandingBudget is the extension's standing-channel byte budget: its stated
-// bytes up to the larger of the owner's valid tier and most, or the owner tier
-// (fallback when the saved value is not one of tiers) when it states none.
-// The assembler applies its absolute ceiling separately. H3's rule channel
-// uses this instead of the 1,536-byte fact cap.
-func StandingBudget(stated, owner, fallback, most int, tiers []int) int {
-	if !slices.Contains(tiers, owner) {
-		owner = fallback
-	}
-	if stated <= 0 {
-		return owner
-	}
-	return min(stated, max(owner, most))
-}
