@@ -257,6 +257,8 @@ func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
 	if latest.externalChecking != before.externalChecking {
 		live.externalChecking = latest.externalChecking
 	}
+	// lastText and lastTextOf need nothing: a fill sets them and noteReceived drops them in the same step under b.mu,
+	// so before, latest and live never hold any.
 	if latest.replyClassifySerial != before.replyClassifySerial {
 		live.replyClassifySerial = latest.replyClassifySerial
 	}

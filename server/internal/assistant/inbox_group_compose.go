@@ -12,10 +12,14 @@ import (
 // composeEvent is one event of the plan as the hub writes it. A new one gets an id of its own, stable for it (the
 // connector, the conversation, its first message), and the text of its messages; an existing one keeps its id and
 // title and takes its new messages' text after what it had. Thread, kind, label, sender, preview, last, rules and
-// extra come from the batch; title, summary and tier are set by putEvent (the model's, or the rules').
+// extra come from the batch, last_text does not (below); title, summary and tier are set by putEvent (the model's, or
+// the rules').
 func (s *Service) composeEvent(connectorID string, t connector.InboxThing, a connector.GroupAppend) connector.InboxThing {
 	thing := t
 	thing.Group, thing.Meta = nil, nil
+	// The batch's last_text is its newest message, which may belong to another event split from it (group.new has no
+	// order to tell): without it watch rules match this event on the preview, as before last_text existed.
+	thing.LastText = ""
 	if a.Event == "" {
 		thing.ID = connectorID + ":" + t.Thread + "#" + a.Messages[0]
 		thing.Context = eventText(t.Context, t.Group.New, a.Messages, true)

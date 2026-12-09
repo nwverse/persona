@@ -291,6 +291,11 @@ func seenOf(it *InboxItem) inboxSeen {
 // entry's, and the entry keeps the first batch's id and link. messages, when the caller has them (mail), are the
 // batch's; else they are read from the item. Under b.mu.
 func (b *inboxBook) noteReceived(it *InboxItem, prev inboxSeen, messages []InboxChainMessage, sourceEvent ...string) {
+	// The newest message's full text the fill kept is for this message's external Inbox event only
+	// (captureExternalInbox, below). It is dropped here whether or not an event is built, so events built later from the
+	// item (a pull request closing, a manual task source) match watch rules on the preview, and the item does not hold
+	// up to 4000 characters in memory until it is forgotten.
+	defer func() { it.lastText, it.lastTextOf = "", "" }()
 	if it.Last == prev.last && prev.last != "" {
 		return
 	}

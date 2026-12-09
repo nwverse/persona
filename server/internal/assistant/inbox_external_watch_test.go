@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestExternalWatchDirectPushMatchesDeterministicallyWithZeroModelCalls(t *testing.T) {
@@ -492,5 +494,101 @@ func TestExternalWatchCoexistsWithDirectionRoutingWithoutCallingTriage(t *testin
 	}
 	if len(f.feed(t, externalTarget{ID: "dir_source", Kind: w.ExternalTargetDirection})) != 1 {
 		t.Fatal("direction binding lost its delivery when coexisting with a watch")
+	}
+}
+
+// watchTextStore is an Inbox store in memory that watches every source path and keeps the external Inbox events the
+// round saves, so a test can read what a connector thing became without Postgres.
+type watchTextStore struct {
+	*inboxMemStore
+	*fakeExternalWatchInboxStore
+	events []w.ExternalInboxEvent
+}
+
+func (s *watchTextStore) ExternalInboxCaptureRefs(_ context.Context, refs []w.ExternalRef) ([]w.ExternalRef, []w.ExternalRef, error) {
+	return nil, refs, nil
+}
+
+func (s *watchTextStore) SaveExternalInboxItems(ctx context.Context, rows []db.InboxRow, events []w.ExternalInboxEvent, _ time.Time) error {
+	s.events = append(s.events, events...)
+	for _, r := range rows {
+		if err := s.PutInboxItem(ctx, r.ID, r.Data, r.UpdatedAt, r.DoneAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A chat message whose link sits past its 200-character preview reaches a keyword watch through the connector's
+// last_text; a connector without it keeps today's preview-only result, and a link in an older message never matches.
+func TestExternalWatchMatchesTheConnectorsNewestMessageFullText(t *testing.T) {
+	const link = "https://git.example.com/group/repo/-/merge_requests/1"
+	long := strings.Repeat("status update, nothing to do yet. ", 8) + "Please review " + link
+	reply := "Thanks, looks good to me."
+	chat := w.ExternalRef{Provider: "lark", Container: w.ExternalRefNode{Kind: "chat", ID: "oc_example"}}
+	watch := w.ExternalWatch{ID: "watch_merge_requests", Status: w.ExternalWatchActive, ExternalWatchInput: w.ExternalWatchInput{
+		ExternalRef: chat, PreFilter: w.ExternalPreFilter{Keywords: []string{"merge_requests"}}}}
+	for _, tc := range []struct {
+		name, newest, context   string
+		sendsFullText, selected bool
+	}{
+		{"full text past the preview", long, long, true, true},
+		{"connector without full text", long, long, false, false},
+		{"link only in an older message", reply, "Please review " + link + "\n" + reply, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &watchTextStore{inboxMemStore: newInboxMemStore(), fakeExternalWatchInboxStore: newFakeExternalWatchInboxStore()}
+			hub := newFakeHub().withMachine()
+			hub.inbox = newFakeInbox()
+			s := New(Options{Hub: hub, Store: func() Store { return st }, Logf: testLogf(t)})
+			hub.inbox.svc = s
+			thing := connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Title: "Ops chat", Sender: "Dave",
+				Preview: clipRunesTo(tc.newest, 200), Context: tc.context, Last: "om_1", At: time.Now(),
+				Tags: []connector.Tag{{Key: connector.TagChat, Value: "oc_example"}}}
+			if tc.sendsFullText {
+				thing.LastText = tc.newest
+			}
+			if strings.Contains(thing.Preview, "merge_requests") {
+				t.Fatal("the preview must not hold the keyword")
+			}
+			if err := s.InboxCollected(t.Context(), w.InboxRound{Sources: []w.InboxSource{{ID: "larkx", Things: []connector.InboxThing{thing}}}}); err != nil {
+				t.Fatal(err)
+			}
+			if len(st.events) != 1 {
+				t.Fatalf("saved %d external Inbox events, want 1", len(st.events))
+			}
+			if ev := st.events[0]; ev.Body != thing.LastText || ev.Summary != thing.Preview || !slices.Contains(ev.Path, chat) {
+				t.Fatalf("event body %q, summary %q, path %v; want the thing's last_text, its preview and the chat", ev.Body, ev.Summary, ev.Path)
+			}
+			if it := s.inbox.items[connectorInboxItemID("larkx", thing.Thread, thing.Last)]; it == nil || it.lastText != "" || it.lastTextOf != "" {
+				t.Fatal("the item still holds the full text after its message's event was built")
+			}
+			if got := taskapp.SelectExternalWatches(st.events[0], []w.ExternalWatch{watch}); (len(got) == 1) != tc.selected {
+				t.Fatalf("selected %d watches, want selected=%v", len(got), tc.selected)
+			}
+		})
+	}
+}
+
+// Full text kept for one message never goes with another message's event, nor after a thing without last_text, for
+// connector things and migrated ones (with Extra). It is folded to one line before it is cut to inboxLastTextMax, so
+// a message long only for its blank lines keeps its words.
+func TestInboxExternalUpdateSendsFullTextOnlyForItsOwnMessage(t *testing.T) {
+	fills := map[string]func(*InboxItem, connector.InboxThing){"connector": fillConnectorItem, "migrated": fillMigrated}
+	for name, fill := range fills {
+		it, extra := &InboxItem{ID: "larkx:oc_example:om_1", Source: "larkx"}, &connector.ThingExtra{}
+		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_2", Extra: extra,
+			LastText: strings.Repeat("\n", inboxLastTextMax) + "Please review it"})
+		if body := inboxExternalUpdate(it).Body; body != "Please review it" {
+			t.Fatalf("%s: event body %q, want the newest message's full text", name, body)
+		}
+		it.Last = "om_1"
+		if body := inboxExternalUpdate(it).Body; body != "" {
+			t.Fatalf("%s: an event of the earlier message carried the newer message's text %q", name, body)
+		}
+		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_3", Extra: extra})
+		if body := inboxExternalUpdate(it).Body; it.lastText != "" || body != "" {
+			t.Fatalf("%s: a thing without last_text kept %q and sent %q", name, it.lastText, body)
+		}
 	}
 }
