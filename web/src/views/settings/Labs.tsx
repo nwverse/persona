@@ -1,5 +1,6 @@
 // Settings › Labs (#9877, docs/web/web.md "Labs") admits a temporary trial or a stable/new implementation choice.
-// Keep the stable default and a lossless rollback. Link a tracking issue with a plan to graduate or remove the trial.
+// Start with the stable default, and keep a lossless rollback for at least one stable release after the default flips.
+// Link a tracking issue with a plan to graduate or remove the trial.
 // Put permanent module switches in General and other lasting preferences in their owning category. Keep irreversible
 // changes, internal debug controls and placeholder demos out of Labs. ConfigurationForm draws each trial's source.
 import { useLayoutEffect, useState, useSyncExternalStore } from "react";
@@ -12,6 +13,7 @@ import { ASSISTANT_LABS, TERMINAL_LABS_ID, unseenLabs, visibleLabs, type LabId }
 import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
+import { collaborationRolesLabsSource } from "../../lib/labs-collaboration-roles";
 import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
 import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
@@ -55,6 +57,7 @@ const assistantSources = {
   todos_v2: todosV2LabsSource,
   tasks_kernel: tasksKernelLabsSource,
   timeline_highlights: timelineHighlightsLabsSource,
+  collaboration_roles: collaborationRolesLabsSource,
   agents_highlights: agentsHighlightsLabsSource,
   settings_v2: settingsV2LabsSource,
 };
