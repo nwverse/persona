@@ -33,6 +33,17 @@ final class AppModel {
     @ObservationIgnored private let hubSelectionDefaults: UserDefaults
     /// The credentials upgrade in flight (upgradeCredentials).
     @ObservationIgnored var credentialsUpgrade: Task<Void, Never>?
+    /// The overview section a chat opens on once, as it appears (a completion notice's View, #25811): read and cleared
+    /// by that chat (`takeOverviewRequest`). Not observed: no view redraws for it.
+    @ObservationIgnored private var overviewRequest: (key: SessionKey, focus: SessionOverviewSection)?
+
+    func requestOverview(_ key: SessionKey, focus: SessionOverviewSection) { overviewRequest = (key, focus) }
+
+    func takeOverviewRequest(for key: SessionKey) -> SessionOverviewSection? {
+        guard let r = overviewRequest, r.key == key else { return nil }
+        overviewRequest = nil
+        return r.focus
+    }
     /// Pairing tokens this launch traded for the device's own, to that token (DeviceCredentialTrade): a socket or a
     /// pairing link still on one goes on with the device's.
     @ObservationIgnored var tradedTokens: [String: String] = [:]
@@ -2663,8 +2674,8 @@ final class AppModel {
     /// An Agent opened from inside a page (a Brief card, Knowledge, a to-do, a meeting, a card in a conversation): a
     /// drill-down (#9971, #12006). `push` puts the chat on top of that page, with Back to it, and the sidebar's selection
     /// stays: the conversation's path (`pushInboxChat`), or a page's own destination (`pushedAgentChat`). A folded child
-    /// opens as its parent with its card shown, as `open` does. With no `push` (the Agents tab's own list, the Mac, the
-    /// sidebar, a sheet), another hub's Agent or a Persona conversation, it opens as `open` does.
+    /// opens as its parent with its card shown, as `open` does. With no `push`, for another hub's Agent, or for a Persona
+    /// conversation, it opens as `open` does.
     func openInPage(_ key: SessionKey, push: ((SessionKey) -> Void)?) {
         guard let push, key.group == (hub?.group ?? ""), session(key)?.assistant != true, key != assistantMain else {
             open(key)

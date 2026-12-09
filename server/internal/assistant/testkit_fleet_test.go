@@ -988,6 +988,11 @@ func runFleetBubble(t *testing.T, name string, fn func(t *testing.T, ft *fleetTe
 	t.Run(name, func(t *testing.T) { fleetBubble(t, fn) })
 }
 
+// runBubble runs fn as t's subtest name in a synctest bubble of its own.
+func runBubble(t *testing.T, name string, fn func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) { synctest.Test(t, fn) })
+}
+
 // ids are the pending interactions' ids, sorted.
 func ids(list []proto.Interaction) []string {
 	out := []string{}
@@ -1411,8 +1416,9 @@ func resumingNode(f *fakeHub) {
 	})
 }
 
-// startCalls are the session.start params the nodes were asked for.
-func startCalls(f *fakeHub) []map[string]any {
+// startCalls are the session.start params the nodes were asked for. A resume's or a task's own route id and source
+// (#26538) are left out unless routes is set.
+func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []map[string]any
@@ -1422,6 +1428,12 @@ func startCalls(f *fakeHub) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
+		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:")) {
+			delete(p, "client_msg_id")
+		}
+		if src, ok := p["message_source"].(map[string]any); len(routes) == 0 && (p["message_source"] == nil || ok && src["title"] == nil) {
+			delete(p, "message_source")
+		}
 		out = append(out, p)
 	}
 	return out
@@ -2495,7 +2507,7 @@ func (f *fakeHub) sentToAgents() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, p := range f.agentSent {
-		out = append(out, p["session_id"].(string)+": "+p["text"].(string))
+		out = append(out, p["session_id"].(string)+": "+agentWords(p))
 	}
 	return out
 }
@@ -3138,12 +3150,10 @@ func (d *aliasDevs) Summary(id string) (devices.Summary, bool) {
 // runSupervisedBubble is runFleetBubble on newSupervisedEnv(t, background). finishNow's wait for a push or card the
 // decision started passes on the bubble's clock, and ends only once every such push and card has landed.
 func runSupervisedBubble(t *testing.T, name string, background bool, fn func(t *testing.T, e *supervisedEnv)) {
-	t.Run(name, func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			e := newSupervisedEnv(t, background)
-			endFleetQueue(t, e.s)
-			fn(t, e)
-		})
+	runBubble(t, name, func(t *testing.T) {
+		e := newSupervisedEnv(t, background)
+		endFleetQueue(t, e.s)
+		fn(t, e)
 	})
 }
 

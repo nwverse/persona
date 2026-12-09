@@ -846,7 +846,7 @@ func (c *Component) ReconcileStartPick(ctx context.Context, sess *proto.Session,
 // returning usePick=true when the message picks neither launcher nor model so the caller runs sendOnPick, inheriting
 // the persisted launcher on non-global-following conversations when only model is sent, and carrying the persisted
 // effort forward when re-sending the same launcher and model without an explicit effort.
-func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p map[string]any, launcher, askedEffort string, asked, picked, followsSetting bool) (string, ModelPick, bool, error) {
+func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p map[string]any, launcher, askedEffort string, asked, picked, followsSetting bool) (string, ModelPick, bool, bool, error) {
 	resolvedLauncher := launcher
 	var existingPick ModelPick
 	hasPick := false
@@ -854,17 +854,17 @@ func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p 
 		var err error
 		existingPick, hasPick, err = c.ReadModelPick(ctx, machine, sid)
 		if err != nil {
-			return "", ModelPick{}, false, err // an unreadable pick book is not permission to fall back to the default
+			return "", ModelPick{}, false, false, err // an unreadable pick book is not permission to fall back to the default
 		}
 		if hasPick {
 			if proto.IsExternalLauncher(existingPick.Launcher) {
 				if model, _ := p["model"].(string); picked && model != existingPick.Model {
-					return "", ModelPick{}, false, i18n.Err("external-adapter.scope_required") // change the persisted pick, not a message's model
+					return "", ModelPick{}, false, false, i18n.Err("external-adapter.scope_required") // change the persisted pick, not a message's model
 				}
-				return resolvedLauncher, existingPick, true, nil
+				return resolvedLauncher, existingPick, true, true, nil
 			}
 			if !picked {
-				return resolvedLauncher, existingPick, true, nil
+				return resolvedLauncher, existingPick, true, true, nil
 			}
 			if !followsSetting && existingPick.Launcher != "" {
 				resolvedLauncher = existingPick.Launcher
@@ -880,7 +880,7 @@ func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p 
 			p["effort"] = existingPick.Effort
 		}
 	}
-	return resolvedLauncher, existingPick, false, nil
+	return resolvedLauncher, existingPick, hasPick, false, nil
 }
 
 // KeepSendPick persists a validated explicit launcher/model choice sent on a follow-up message so subsequent

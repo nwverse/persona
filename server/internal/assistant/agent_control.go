@@ -295,7 +295,9 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	}
 	note, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", then) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err == nil {
-		err = s.call(sctx, am.ID, DeviceSessionSend, sendParams(c.SessionID, then, false), &sent)
+		p := sendParams(c.SessionID, then, false)
+		p["message_source"] = prompts.SentSource(self, then)
+		err = s.call(sctx, am.ID, DeviceSessionSend, p, &sent)
 	}
 	note.sent(sctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
 	if err != nil {
@@ -1115,6 +1117,10 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 		if errors.Is(err, errNoSupervisor) {
 			return proto.TextResult(res, false) // not an error: there is nobody to tell, and the agent goes on
 		}
+		var limited supervisequeue.ReportRateLimitError
+		if errors.As(err, &limited) {
+			return proto.ErrorResult(proto.ToolErrorRateLimited, limited.Error(), limited.RetryAfter)
+		}
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
@@ -1183,7 +1189,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Watch      *agentParkWatchRequest       `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
-		return "", fmt.Errorf("arguments: %v", err)
+		return "", supervisequeue.FormatReportArgsError(err)
 	}
 	switch a.Kind {
 	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:
@@ -1266,11 +1272,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "Nobody receives this: your work is not a task Persona supervises. Ask the user what you need the usual way.", errNoSupervisor
 	}
 
+	var rejectionKey string
 	if a.ReportID != "" {
 		if len(a.ReportID) != 36 || strings.ContainsAny(a.ReportID, "/\\") || a.ReportedAt.IsZero() {
 			return "", errors.New("invalid report receipt identity")
 		}
 		receiptKey := "assistant.worker_report." + t.ID + "." + machine + "." + session + "." + a.ReportID
+		rejectionKey = receiptKey + ".rejection"
 		unlock := lockReportReceipt(receiptKey)
 		defer unlock()
 		if st := s.store(); st != nil {
@@ -1312,14 +1320,23 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", err
 	}
-	if !s.upReports.Allow(machine, session, now, reportLimit, reportWindow) {
-		return "", fmt.Errorf("too many reports: at most %d in %d minutes; put what is left into one report later", reportLimit, int(reportWindow.Minutes()))
-	}
+	var findings []investigationFinding
 	if a.Findings != nil {
-		findings, err := cleanInvestigationFindings(*a.Findings)
+		findings, err = cleanInvestigationFindings(*a.Findings)
 		if err != nil {
 			return "", err
 		}
+	}
+	allowed, retryAfter := s.upReports.AllowRetry(machine, session, now, reportLimit, reportWindow)
+	if !allowed {
+		return "", supervisequeue.ReportRateLimitError{Limit: reportLimit, Window: reportWindow, RetryAfter: supervisequeue.RetryAfterSeconds(retryAfter)}
+	}
+	defer func() {
+		if reportErr != nil {
+			s.upReports.Release(machine, session, now)
+		}
+	}()
+	if a.Findings != nil {
 		version, err := s.recordInvestigationFindings(ctx, t, SessionRef{MachineID: machine, SessionID: session}, findings, now)
 		if err != nil {
 			return "", err
@@ -1373,6 +1390,21 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
+			if st := s.store(); rejectionKey != "" && st != nil {
+				// Claim the notice under the receipt lock before raising it. The report itself can still succeed
+				// on retry if the delivery association or another prerequisite has changed.
+				var notified bool
+				found, readErr := st.Setting(ctx, rejectionKey, &notified)
+				if readErr != nil {
+					return "", errors.Join(err, readErr)
+				}
+				if found && notified {
+					return "", err
+				}
+				if writeErr := st.PutSetting(ctx, rejectionKey, true); writeErr != nil {
+					return "", errors.Join(err, writeErr)
+				}
+			}
 			detail, associationPR := err.Error(), ""
 			if errors.Is(err, errRuntimeDeliveryAssociation) {
 				repair, _ := json.Marshal(map[string]any{"id": t.ID, "role": "delivery", "urls": []string{a.PR}})
