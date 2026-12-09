@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -345,6 +346,9 @@ func TestAssistantColdStartDormantSpareBudget(t *testing.T) {
 func TestAssistantColdStartCallerDeadlineKeepsCause(t *testing.T) {
 	f := cliTest(t)
 	controlFile(t, f, "control-hold", "")
+	// The second is for the held settings request. The launcher probe is kept before it starts, as on a computer whose
+	// shell files nobody just wrote: a loaded machine otherwise spent it all in preparation (#27938, the next test).
+	warmLauncherProbe(t, f.n, "claude")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, err := f.n.assistantSend(ctx, "", t.TempDir(), "claude", "hello", nil, "acceptEdits", "high", cliExec())
@@ -359,6 +363,68 @@ func TestAssistantColdStartCallerDeadlineKeepsCause(t *testing.T) {
 	}
 	if strings.Contains(f.log.String(), "starting it again") || strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
 		t.Fatal("caller deadline retried or delivered input")
+	}
+}
+
+// A caller deadline that passes while the send prepares its start (here a launcher whose probe takes half a second)
+// starts no process and says so, with the stage and the time waited, instead of starting one only to stop it at its
+// first settings request with a bare "context deadline exceeded" (#27938).
+func TestAssistantColdStartDeadlineInPreparationStartsNothing(t *testing.T) {
+	f := cliTest(t)
+	home := os.Getenv("HOME")
+	writeFile(t, filepath.Join(home, ".zshrc"), "function slow { sleep 0.5; command claude \"$@\"; }\n")
+	settleFile(t, filepath.Join(home, ".zshrc"))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := f.n.assistantSend(ctx, "", t.TempDir(), "slow", "hello", nil, "acceptEdits", "high", cliExec())
+	var re *rpc.Error
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &re) || re.Code != devicewire.CodeDeadline {
+		t.Fatalf("deadline error = %#v", err)
+	}
+	for _, want := range []string{"启动准备超时", "还没启动助手", "已等"} {
+		if !strings.Contains(re.Message, want) {
+			t.Fatalf("deadline error missing %q: %s", want, re.Message)
+		}
+	}
+	if got := f.file("cli-argv") + f.file("stdin.jsonl"); got != "" {
+		t.Fatalf("a send past its deadline started claude: %q", got)
+	}
+	// The probe's shell goes on without the caller: let it finish before the home goes away.
+	if _, err := f.n.keptProbe(context.Background(), "slow"); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+}
+
+// A settings request asked when the caller's deadline has already passed names its stage and wait like one whose
+// deadline passes while it waits, not a bare context error (#27938). A cancellation stays the context's error.
+func TestAssistantControlPastDeadlineKeepsStage(t *testing.T) {
+	p := &assistantProc{stdin: discardControlWriter{}, exited: make(chan struct{}), ready: make(chan struct{})}
+	past, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err := p.controlAnswer(past, map[string]any{"subtype": "set_permission_mode"})
+	var timeout *assistantControlTimeoutError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &timeout) || timeout.stage != "control_write_timeout" {
+		t.Fatalf("past deadline = %#v", err)
+	}
+	if !strings.Contains(err.Error(), "已等") {
+		t.Fatalf("past deadline names no wait: %v", err)
+	}
+	cancelled, stop := context.WithCancel(context.Background())
+	stop()
+	if _, err := p.controlAnswer(cancelled, map[string]any{"subtype": "set_permission_mode"}); err != context.Canceled {
+		t.Fatalf("cancelled = %#v", err)
+	}
+}
+
+// warmLauncherProbe keeps launcher's probe for the fake home, dating back the files cliTest just wrote (a probe is
+// kept only once its shell files are settled), so a send's preparation runs no login shell.
+func warmLauncherProbe(t *testing.T, n *Node, launcher string) {
+	t.Helper()
+	home := os.Getenv("HOME")
+	settleFile(t, filepath.Join(home, ".zshrc"))
+	settleFile(t, filepath.Join(home, "bin", "claude"))
+	if _, err := n.keptProbe(context.Background(), launcher); err != nil {
+		t.Fatalf("launcher probe: %v", err)
 	}
 }
 

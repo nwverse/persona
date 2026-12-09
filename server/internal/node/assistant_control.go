@@ -3,12 +3,15 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 var (
@@ -38,6 +41,26 @@ func (e *assistantControlTimeoutError) Error() string {
 
 func (e *assistantControlTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
+// assistantStartExpired is a send whose caller's deadline passed while it prepared a process it then did not start
+// (#27938): the launcher probe can take the whole deadline on a loaded computer. It is the call's deadline on the wire
+// and context.DeadlineExceeded with the stage and the time waited in Go.
+type assistantStartExpired struct {
+	refused *rpc.Error
+	timeout *assistantControlTimeoutError
+}
+
+func (e *assistantStartExpired) Error() string   { return e.refused.Error() }
+func (e *assistantStartExpired) Unwrap() []error { return []error{e.refused, e.timeout} }
+
+// startExpired is that error when ctx's deadline has passed since began, nil otherwise.
+func startExpired(ctx context.Context, began time.Time) error {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil
+	}
+	timeout := &assistantControlTimeoutError{stage: "preparation_timeout", wait: time.Since(began)}
+	return &assistantStartExpired{refused: &rpc.Error{Code: devicewire.CodeDeadline, Message: timeout.Error()}, timeout: timeout}
+}
+
 type assistantControlResponse struct {
 	RequestID string          `json:"request_id"`
 	Subtype   string          `json:"subtype"`
@@ -53,9 +76,6 @@ func (p *assistantProc) control(ctx context.Context, request map[string]any) err
 
 // controlAnswer is control with the answer Claude gave, null when it gave none.
 func (p *assistantProc) controlAnswer(ctx context.Context, request map[string]any) (json.RawMessage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	started := time.Now()
 	wait := assistantControlTimeout
 	var ready <-chan struct{}
@@ -67,8 +87,6 @@ func (p *assistantProc) controlAnswer(ctx context.Context, request map[string]an
 		// request, long after creation. It still gets the ordinary response budget.
 		wait = max(assistantControlTimeout, time.Until(p.born.Add(assistantStartupTimeout)))
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
 	stage := "control_write_timeout"
 	timedOut := func() error {
 		if ready != nil {
@@ -82,6 +100,16 @@ func (p *assistantProc) controlAnswer(ctx context.Context, request map[string]an
 		}
 		return &assistantControlTimeoutError{stage: stage, wait: time.Since(started)}
 	}
+	if err := ctx.Err(); err != nil {
+		// A caller deadline that passed before this request keeps its phase and wait too (#27938): the bare context
+		// error named no stage. A cancellation stays as it is.
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, timedOut()
+		}
+		return nil, err
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	id := fmt.Sprintf("persona-%d", p.reqSeq.Add(1))
 	result := make(chan assistantControlResponse, 1)
 	p.mu.Lock()
