@@ -429,7 +429,8 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 - **Lowering is tidying anyone can run.** `python3 scripts/ci/lower_baselines.py` runs each ratchet's own update (all of the table
   but the Inbox book readers, a Go literal lowered by hand) and keeps the result only if it lowered: no raised number, no new entry, no new file (a removed entry or file is a count gone to zero). A ratchet whose
   update fails, or would raise or add (a count above its baseline, the web font's moved file, a prompt-size move between pieces), is
-  put back and reported, and the run exits 1; one whose tools are missing here (`go`, or the web's installed packages) is skipped. `--dry-run`
+  put back and reported, and the run exits 1 (the assistant root ratchet keeps what its failed update lowered, the other
+  counts, and reports it partly lowered, still exit 1); one whose tools are missing here (`go`, or the web's installed packages) is skipped. `--dry-run`
   writes nothing, `--only sleep,web-font` picks ratchets and `--list` names them. Run it on an up-to-date `main`, weekly or whenever
   you like, and send the result as a PR of its own; nothing depends on it running.
 - **Not count ratchets.** The permission allowlists stay strict, because a stale line there is a standing permission:

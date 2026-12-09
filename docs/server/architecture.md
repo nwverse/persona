@@ -1510,7 +1510,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   count (whatever room its baseline had left: "above its limit" only when the count is), and the baseline may rise only
   by the allowances that landed (a fold). A line count has no allowance rows. A count that falls passes with a notice:
   `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the baseline ("Count ratchets" in
-  `docs/operations/testing.md`).
+  `docs/operations/testing.md`); while a count is above its line it still lowers the others, and fails.
 - **A component's `Host` only narrows**: `TestAssistantHostWidthOnlyShrinks`
   (`server/internal/archguard/assistant_host_width_test.go`, #24451) counts every `type Host interface` under
   `server/internal/assistant` with `go/parser`, every file whatever its build constraints, against
