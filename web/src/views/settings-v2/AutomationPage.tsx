@@ -20,6 +20,8 @@ import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
 import type { AutoCompactProfile } from "../settings/AutoCompactSettings";
+import { AutoFreshSegmentControl } from "../settings/AutoFreshSegmentControl";
+import type { AutoFreshSegmentSettings } from "../../lib/types";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
 import { TaskTrust } from "../settings/TaskTrust";
@@ -54,6 +56,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   idle_auto_rotate_minutes?: number;
   idle_auto_rotate_turns?: number;
   idle_auto_rotate_days?: number;
+  auto_fresh_segment?: AutoFreshSegmentSettings;
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
@@ -78,6 +81,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   delivery_gate?: string;
   orchestration_policy?: string;
   task_lessons?: boolean;
+  wait_until?: boolean;
   autopull_idle_directions?: boolean;
   supervision_batch_minutes?: number;
   claude_interactive?: boolean;
@@ -177,6 +181,7 @@ function AutomationPageInner({
   const hasInboxSources = useInboxSourcesShown() === true;
   const pagesAnnounced = useStore((s) => s.features.includes(ASSISTANT_PAGES_FEATURE));
   const machines = useStore((s) => s.machines);
+  const readOnlySession = useStore((s) => s.readOnlySession);
 
   const [info, setInfo] = useState<AutomationProfile | null>(null);
   const [error, setError] = useState("");
@@ -646,6 +651,10 @@ function AutomationPageInner({
               })}
             </>
           )}
+          {info.auto_fresh_segment && (
+            <AutoFreshSegmentControl manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || readOnly}
+              onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
+          )}
         </Group>
       )}
 
@@ -761,6 +770,21 @@ function AutomationPageInner({
                 disabled={busyField === "agent_tasks"}
                 onChange={(on) => void patchOptimistic("agent_tasks", { agent_tasks: on })}
                 label={t("settings-assistantsettings.agent_tasks")}
+              />
+            </Row>
+          )}
+          {typeof info.wait_until === "boolean" && (
+            <Row
+              anchor="wait-until"
+              label={t("settings-assistantsettings.wait_until")}
+              hint={t("settings-assistantsettings.wait_until_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.wait_until}
+                disabled={readOnly || busyField === "wait_until"}
+                onChange={(on) => void patchOptimistic("wait_until", { wait_until: on }, { confirmKey: "wait_until" })}
+                label={t("settings-assistantsettings.wait_until")}
               />
             </Row>
           )}
