@@ -7171,6 +7171,32 @@ final class AppModel {
         pinsStore(k.group)?.togglePin(session: Self.pinKey(session: k))
         if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
     }
+    /// Reorders a pinned Agent from a `List.onMove` gesture over `shown`, updating its hub group's `PinsStore` (#26887).
+    func movePinnedAgent(in shown: [SessionKey], from offsets: IndexSet, to destination: Int) {
+        guard offsets.count == 1, let source = offsets.first, shown.indices.contains(source) else { return }
+        let landing = destination > source ? destination - 1 : destination
+        guard landing != source, shown.indices.contains(landing) else { return }
+        let movedKey = shown[source]
+        let targetKey: SessionKey
+        if shown[landing].group == movedKey.group {
+            targetKey = shown[landing]
+        } else if landing > source {
+            guard let fallback = shown[...landing].last(where: { $0.group == movedKey.group && $0 != movedKey }) else { return }
+            targetKey = fallback
+        } else {
+            guard let fallback = shown[landing...].first(where: { $0.group == movedKey.group && $0 != movedKey }) else { return }
+            targetKey = fallback
+        }
+        guard pinsStore(movedKey.group)?.movePin(session: Self.pinKey(session: movedKey),
+                                                 to: Self.pinKey(session: targetKey)) == true else { return }
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
+    /// Moves a pinned Agent up (`by` -1) or down (`by` 1) within its hub group's visible pinned rows (#26887).
+    func stepPinnedAgent(_ key: SessionKey, by step: Int, in shown: [SessionKey]) {
+        let sameGroup = shown.filter { $0.group == key.group }.map(Self.pinKey(session:))
+        guard pinsStore(key.group)?.stepPin(session: Self.pinKey(session: key), by: step, in: sameGroup) == true else { return }
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
     func loadPins() async {
         // Every group at once: one hub out of reach held the later ones' pins back by its requests' timeouts (#4705).
         await withTaskGroup(of: Void.self) { tasks in
