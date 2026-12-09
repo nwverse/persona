@@ -118,22 +118,22 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 }
 
 func (s *Service) handoffTargetTokenCap(ctx context.Context, launcher, model string) int {
-	if managed, ok := s.models().ManagedNamed(ctx, launcher); ok {
-		if managed.CompactWindow > 0 {
-			return managed.CompactWindow
-		}
-		model = cmp.Or(model, managed.Model)
-		for _, row := range managed.Models {
-			if row.ID == model && row.ContextWindow > 0 {
-				return row.ContextWindow
-			}
-		}
-		if managed.MaxContext > 0 {
-			return managed.MaxContext
+	managed, _ := s.models().ManagedNamed(ctx, launcher)
+	model = cmp.Or(model, managed.Model)
+	row, _ := models.CatalogModel(model)
+	modelWindow := row.ContextWindow
+	for _, providerModel := range managed.Models {
+		if providerModel.ID == model && providerModel.ContextWindow > 0 {
+			modelWindow = providerModel.ContextWindow
+			break
 		}
 	}
-	row, _ := models.CatalogModel(model)
-	return row.ContextWindow
+	for _, window := range []int{managed.MaxContext, managed.CompactWindow} {
+		if window > 0 && (modelWindow <= 0 || window < modelWindow) {
+			modelWindow = window
+		}
+	}
+	return modelWindow
 }
 
 func (s *Service) readHandoffDecisions(ctx context.Context, h *TodoContextHandoff) []prompts.TodoContextDecision {

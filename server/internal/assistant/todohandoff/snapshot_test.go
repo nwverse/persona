@@ -447,12 +447,12 @@ func TestCompactHandoffBudgetAndSourceRanges(t *testing.T) {
 	if got.SourceRanges()[1].History != "gen-1" || !got.SourceRanges()[1].Omitted || got.SourceRanges()[1].ItemCount != 0 {
 		t.Fatalf("prior page reference lost its generation or unknown count: %+v", got.SourceRanges()[1])
 	}
-	for _, cap := range []int{450, 32000} {
-		input.targetTokenCap = cap
+	for _, tt := range []struct{ window, want int }{{450, 450}, {8000, 8000}, {32000, 16000}} {
+		input.targetTokenCap = tt.window
 		adjusted := RenderSnapshot(data, "", "", false, input)
-		if adjusted.Budget().LimitTokens != min(cap*4, maxBudgetTokens) ||
+		if adjusted.Budget().LimitTokens != tt.want ||
 			adjusted.Budget().KeptTokens+adjusted.Budget().ReservedTokens > adjusted.Budget().LimitTokens {
-			t.Fatalf("target cap %d: %+v", cap, adjusted.Budget())
+			t.Fatalf("target window %d: %+v, want limit %d", tt.window, adjusted.Budget(), tt.want)
 		}
 	}
 }
@@ -465,7 +465,7 @@ func TestCompactHandoffBoundsDisjointOmittedRanges(t *testing.T) {
 	}
 	data.SourceRanges[0].ToSeq = 60
 	got := RenderSnapshot(data, "", "", false, input)
-	if len(got.SourceRanges()) != 1+maxOmittedRanges || got.Budget().OmittedItems != 30 {
+	if len(got.SourceRanges()) != maxSourceRanges || got.Budget().OmittedItems != 30 {
 		t.Fatalf("omitted ranges or count ignored the bound: %+v", got)
 	}
 	for _, span := range got.SourceRanges()[1:] {

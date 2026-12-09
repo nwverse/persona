@@ -222,14 +222,8 @@ func TestAgentsSeeThePresetsEachComputerCanStart(t *testing.T) {
 	for i, c := range listed.Computers {
 		byMachine[c.Machine] = i
 	}
-	active, err := s.models().ActiveTiers(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	supervise := active.Tiers[models.SuperviseRole]
 	want := map[string][]preset{
-		"mac": {{Name: "plain", Launcher: "claude", Description: "Everyday work"},
-			{Name: models.SuperviseRole, Launcher: supervise.Launcher, Description: supervise.Description}},
+		"mac": {{Name: "plain", Launcher: "claude", Description: "Everyday work"}},
 		"box": {{Name: "review", Launcher: "gateway", Model: "gw-big", Effort: "max", Speed: "fast", Description: "Reviews a change before merge"}},
 		"l4":  nil,
 	}
@@ -274,5 +268,15 @@ func TestAgentsSeeThePresetsEachComputerCanStart(t *testing.T) {
 	if out = resultText(presetsCall(ctx, s, parent, "dispatch_read", `{}`)); !strings.Contains(out,
 		"  - tier review: gateway · gw-big · max · fast (Reviews a change before merge); unavailable now: its launcher's latest check failed\n") {
 		t.Fatalf("a preset whose launcher fails is not marked:\n%s", out)
+	}
+
+	setCollaborationRoles(t, s, true)
+	res = presetsCall(ctx, s, parent, "a2a_sessions", `{"machine_id":"mac","presets":true}`)
+	if res.IsError || json.Unmarshal([]byte(resultText(res)), &listed) != nil || len(listed.Computers) != 1 {
+		t.Fatalf("a2a_sessions with roles enabled: %s", resultText(res))
+	}
+	if mac := listed.Computers[0]; mac.Machine != "mac" || len(mac.Presets) != 2 || mac.Presets[0] != want["mac"][0] ||
+		mac.Presets[1].Name != models.SuperviseRole || mac.Presets[1].Launcher != "claude" || mac.Presets[1].Description == "" {
+		t.Fatalf("mac's presets with roles enabled: %+v", mac)
 	}
 }

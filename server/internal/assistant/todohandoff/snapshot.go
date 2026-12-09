@@ -28,9 +28,8 @@ const (
 	// verbatim before explicit truncation kicks in.
 	InitialPromptCap      = 24000
 	DefaultBudgetTokens   = 16000
-	maxBudgetTokens       = 64000
 	handoffContextReserve = 1000
-	maxOmittedRanges      = 20
+	maxSourceRanges       = 20
 	commandTailRunes      = 2000
 	legacySummaryRunes    = 16000
 
@@ -181,7 +180,7 @@ func RenderSnapshot(data prompts.TodoContextHandoff, initialPromptSource, transc
 	} else {
 		data.BudgetTokens = DefaultBudgetTokens
 		if options.targetTokenCap > 0 {
-			data.BudgetTokens = 4 * min(options.targetTokenCap, maxBudgetTokens/4)
+			data.BudgetTokens = min(data.BudgetTokens, options.targetTokenCap)
 		}
 		data.ReservedTokens = min(data.BudgetTokens, handoffContextReserve+estimatedTokens(options.newPrompt)+estimatedTokens(options.targetContext))
 	}
@@ -416,8 +415,11 @@ func sourceRanges(read []prompts.TodoContextSourceRange, kept prompts.TodoContex
 			active = &omitted[len(omitted)-1]
 		}
 	}
-	if len(omitted) > maxOmittedRanges {
-		omitted = append(omitted[:earlier], tailSlice(omitted, maxOmittedRanges-earlier)...)
+	read = read[:min(len(read), maxSourceRanges)]
+	remaining := maxSourceRanges - len(read)
+	if len(omitted) > remaining {
+		earlier = min(earlier, remaining)
+		omitted = append(omitted[:earlier], tailSlice(omitted, remaining-earlier)...)
 	}
 	return append(slices.Clone(read), omitted...), omittedItems
 }

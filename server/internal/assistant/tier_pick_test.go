@@ -412,8 +412,8 @@ func TestPickerTiers(t *testing.T) {
 		}
 		return out
 	}
-	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"name":"dev"`) {
-		t.Fatalf("standalone tiers: %s", out["tiers"])
+	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
+		t.Fatalf("tiers with no profile: %s", out["tiers"])
 	}
 	putTierProfiles(t, s, "economy", map[string]models.ModelTier{
 		"review": {Launcher: "fast", Model: "m-review", Effort: "high", Description: "Code review"},
@@ -425,7 +425,7 @@ func TestPickerTiers(t *testing.T) {
 	if err := json.Unmarshal(out["tiers"], &tiers); err != nil {
 		t.Fatal(err)
 	}
-	if len(tiers) != 3 || tiers[2]["name"] != models.SuperviseRole || tiers[0]["name"] != "quick" || tiers[1]["name"] != "review" || tiers[1]["launcher"] != "fast" ||
+	if len(tiers) != 2 || tiers[0]["name"] != "quick" || tiers[1]["name"] != "review" || tiers[1]["launcher"] != "fast" ||
 		tiers[1]["model"] != "m-review" || tiers[1]["effort"] != "high" || tiers[1]["description"] != "Code review" {
 		t.Fatalf("tiers: %s", out["tiers"])
 	}
@@ -446,7 +446,12 @@ func TestPickerTiers(t *testing.T) {
 		t.Fatal("the main chat's picker got the Agents' presets")
 	}
 	putTierProfiles(t, s, "", map[string]models.ModelTier{"quick": {Launcher: "claude"}}, nil)
-	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"name":"dev"`) || strings.Contains(string(out["tiers"]), `"name":"quick"`) {
+	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
+		t.Fatalf("tiers after deactivation: %s", out["tiers"])
+	}
+	setCollaborationRoles(t, s, true)
+	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"name":"dev"`) ||
+		!strings.Contains(string(out["tiers"]), `"name":"supervise"`) || strings.Contains(string(out["tiers"]), `"name":"quick"`) {
 		t.Fatalf("standalone roles after deactivation: %s", out["tiers"])
 	}
 }
@@ -457,10 +462,11 @@ func TestDeletedProfileInUse(t *testing.T) {
 	if _, err := s.models().PickTierCandidate(context.Background(), "quick", models.TierFacts{}); err == nil || !strings.Contains(err.Error(), "no longer exists") {
 		t.Fatalf("tier: %v", err)
 	}
-	if pick, err := s.models().PickTierCandidate(t.Context(), models.SuperviseRole, models.TierFacts{}); err != nil || pick.Tier.Launcher == "" {
-		t.Fatalf("supervision role cannot start: %+v, %v", pick, err)
-	}
 	if got := s.modelProfileContext(context.Background()); got == nil || !got.Gone || got.ID != "gone" {
 		t.Fatalf("snapshot: %+v", got)
+	}
+	setCollaborationRoles(t, s, true)
+	if pick, err := s.models().PickTierCandidate(t.Context(), models.SuperviseRole, models.TierFacts{}); err != nil || pick.Tier.Launcher == "" {
+		t.Fatalf("supervision role cannot start: %+v, %v", pick, err)
 	}
 }
