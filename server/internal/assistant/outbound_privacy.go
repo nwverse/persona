@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -110,7 +111,7 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 
 	result = "model_uncertain"
 	// Never clear a send based on a clipped excerpt or fall back to another turn.
-	if len(text) > maxOutboundMessageBytes || s.noInfoTag {
+	if len(text) > outboundtext.MaxMessageBytes || s.noInfoTag {
 		return true
 	}
 	modelCtx, cancel := context.WithTimeout(ctx, outboundPrivacyTimeout)
@@ -134,3 +135,9 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 	result = "model_clear"
 	return false
 }
+
+// The names the files #19908's lane owns read the outbound text checks by, each forwarding to outboundtext so that
+// those files compile unchanged: they go once those files can name the package themselves.
+type parsedOutboundMessage = outboundtext.Message // self_check.go
+
+func isUnsafeOutboundBidiRune(r rune) bool { return outboundtext.IsUnsafeBidiRune(r) } // supervise_drift.go

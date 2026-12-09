@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -111,7 +112,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	case r.UserDenied():
 		a.reportStatus = "denied"
 		text = cmpOr(a.op.Denied, "The user declined the change: nothing changed.")
-		if note := sanitizeOwnerDenyNote(r.Message); note != "" {
+		if note := outboundtext.SanitizeOwnerDenyNote(r.Message, clarifyQuestionRunes); note != "" {
 			text += " Owner note: " + note
 		}
 		s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalDenied)

@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -238,7 +239,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		yes := true
 		// Raw EditedText is <= 16000 bytes, so it passes envelope pre-validation,
 		// but restoring <at user_id="ou_example_alice">Alice</at> exceeds 16000 bytes.
-		nearLimit := "@Alice " + strings.Repeat("a", maxOutboundMessageBytes-10)
+		nearLimit := "@Alice " + strings.Repeat("a", outboundtext.MaxMessageBytes-10)
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: nearLimit}),
 		}); err != nil {
@@ -246,7 +247,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		}
 		select {
 		case res := <-done:
-			if !errors.Is(res.err, errOutboundEditedLimit) {
+			if !errors.Is(res.err, outboundtext.ErrEditedLimit) {
 				t.Fatalf("post-expansion oversize error = %v, want errOutboundEditedLimit", res.err)
 			}
 		case <-time.After(3 * time.Second):
@@ -285,7 +286,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 
 	t.Run("deny note sanitizes controls and caps at 1000 runes", func(t *testing.T) {
 		dirty := "Stop\n\x1b]0;spoof\x07\x1b[31m\u202e\x00now " + strings.Repeat("界", 1200)
-		cleaned := sanitizeOwnerDenyNote(dirty)
+		cleaned := outboundtext.SanitizeOwnerDenyNote(dirty, clarifyQuestionRunes)
 		if strings.ContainsAny(cleaned, "\x1b\x07\x00\u202e\n\r") {
 			t.Fatalf("sanitizeOwnerDenyNote leaked control/BiDi chars: %q", cleaned)
 		}
@@ -295,7 +296,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if got := utf8.RuneCountInString(cleaned); got > clarifyQuestionRunes {
 			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, clarifyQuestionRunes)
 		}
-		if got := sanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t"); got != "" {
+		if got := outboundtext.SanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t", clarifyQuestionRunes); got != "" {
 			t.Fatalf("control-only note = %q, want empty", got)
 		}
 
@@ -665,23 +666,23 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 	})
 
 	t.Run("removing all mentions sends clean text with no at tags", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice">Alice</at> Please check.`, nil)
+		prepared, err := outboundtext.Prepare(`<at user_id="ou_example_alice">Alice</at> Please check.`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wire, changed, err := applyEditedOutboundText(prepared, "No need to check anymore.")
+		wire, changed, err := outboundtext.ApplyEdit(prepared, "No need to check anymore.")
 		if err != nil || !changed || wire != "No need to check anymore." {
 			t.Fatalf("wire=%q changed=%v err=%v", wire, changed, err)
 		}
 	})
 
 	t.Run("boundaries, code blocks, links, and emails do not trigger mention replacement", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice">Alice</at> hi`, nil)
+		prepared, err := outboundtext.Prepare(`<at user_id="ou_example_alice">Alice</at> hi`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		edited := "@AliceSmith `@Alice` [ping @Alice](https://example.com) user@Alice\n```\n@Alice\n```\nPing: @Alice!"
-		wire, changed, err := applyEditedOutboundText(prepared, edited)
+		wire, changed, err := outboundtext.ApplyEdit(prepared, edited)
 		if err != nil || !changed {
 			t.Fatalf("wire=%q changed=%v err=%v", wire, changed, err)
 		}
@@ -692,62 +693,62 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 	})
 
 	t.Run("XML escaping prevents tag injection in mention names", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`@R&D <Core> please verify`, []outboundMention{
+		prepared, err := outboundtext.Prepare(`@R&D <Core> please verify`, []outboundtext.Mention{
 			{UserID: "ou_example_alice", Name: `R&D <Core>`},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := `<at user_id="ou_example_alice">R&amp;D &lt;Core&gt;</at> please verify`
-		if prepared.wireText != want {
-			t.Fatalf("wireText = %q, want %q", prepared.wireText, want)
+		if prepared.WireText != want {
+			t.Fatalf("wireText = %q, want %q", prepared.WireText, want)
 		}
-		wire, changed, err := applyEditedOutboundText(prepared, `@R&D <Core> confirmed`)
+		wire, changed, err := outboundtext.ApplyEdit(prepared, `@R&D <Core> confirmed`)
 		if err != nil || !changed || wire != `<at user_id="ou_example_alice">R&amp;D &lt;Core&gt;</at> confirmed` {
 			t.Fatalf("edited XML-escaped wire = %q, changed=%v, err=%v", wire, changed, err)
 		}
 	})
 
 	t.Run("all mention spoofing is surfaced explicitly", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="all">Alice</at> Urgent notice`, nil)
+		prepared, err := outboundtext.Prepare(`<at user_id="all">Alice</at> Urgent notice`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(prepared.mentionLabels) != 1 || prepared.mentionLabels[0] != "@Alice (all)" {
-			t.Fatalf("mentionLabels = %v, want [@Alice (all)]", prepared.mentionLabels)
+		if len(prepared.MentionLabels) != 1 || prepared.MentionLabels[0] != "@Alice (all)" {
+			t.Fatalf("mentionLabels = %v, want [@Alice (all)]", prepared.MentionLabels)
 		}
-		if prepared.editableText != "@Alice (all) Urgent notice" {
-			t.Fatalf("editableText = %q", prepared.editableText)
+		if prepared.EditableText != "@Alice (all) Urgent notice" {
+			t.Fatalf("editableText = %q", prepared.EditableText)
 		}
-		wire, changed, err := applyEditedOutboundText(prepared, "@Alice (all) Updated notice")
+		wire, changed, err := outboundtext.ApplyEdit(prepared, "@Alice (all) Updated notice")
 		if err != nil || !changed || wire != `<at user_id="all">Alice</at> Updated notice` {
 			t.Fatalf("wire = %q, changed=%v, err=%v", wire, changed, err)
 		}
 	})
 
 	t.Run("duplicate names across distinct user_ids are disambiguated", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_2">Alice</at> check`, nil)
+		prepared, err := outboundtext.Prepare(`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_2">Alice</at> check`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if prepared.editableText != "@Alice (ou_example_1) and @Alice (ou_example_2) check" {
-			t.Fatalf("editableText = %q", prepared.editableText)
+		if prepared.EditableText != "@Alice (ou_example_1) and @Alice (ou_example_2) check" {
+			t.Fatalf("editableText = %q", prepared.EditableText)
 		}
-		wire, changed, err := applyEditedOutboundText(prepared, "Only @Alice (ou_example_1) needs to check")
+		wire, changed, err := outboundtext.ApplyEdit(prepared, "Only @Alice (ou_example_1) needs to check")
 		if err != nil || !changed || wire != `Only <at user_id="ou_example_1">Alice</at> needs to check` {
 			t.Fatalf("wire = %q, changed=%v, err=%v", wire, changed, err)
 		}
 	})
 
 	t.Run("empty-name inline tag displays user_id token and restores cleanly", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice"></at> ping`, nil)
+		prepared, err := outboundtext.Prepare(`<at user_id="ou_example_alice"></at> ping`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if prepared.editableText != "@ou_example_alice ping" {
-			t.Fatalf("editableText = %q", prepared.editableText)
+		if prepared.EditableText != "@ou_example_alice ping" {
+			t.Fatalf("editableText = %q", prepared.EditableText)
 		}
-		wire, changed, err := applyEditedOutboundText(prepared, "@ou_example_alice updated ping")
+		wire, changed, err := outboundtext.ApplyEdit(prepared, "@ou_example_alice updated ping")
 		if err != nil || !changed || wire != `<at user_id="ou_example_alice"></at> updated ping` {
 			t.Fatalf("wire = %q, changed=%v, err=%v", wire, changed, err)
 		}
@@ -755,11 +756,11 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 
 	t.Run("malformed or invalid inline at tags remain verbatim and transparent", func(t *testing.T) {
 		raw := `<at user_id="usergroup:123">Team</at> <at user_id="bad id">X</at> hello`
-		prepared, err := prepareOutboundMessage(raw, nil)
+		prepared, err := outboundtext.Prepare(raw, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(prepared.bindings) != 0 || prepared.editableText != raw || prepared.wireText != raw {
+		if len(prepared.Bindings) != 0 || prepared.EditableText != raw || prepared.WireText != raw {
 			t.Fatalf("invalid inline tags were altered: %+v", prepared)
 		}
 	})
@@ -772,7 +773,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			"channel":         "larkcli",
 			"target":          "oc_example_group",
 			"text":            "Please check the build.",
-			"mentions":        []outboundMention{{UserID: "ou_example_alice", Name: "Alice"}},
+			"mentions":        []outboundtext.Mention{{UserID: "ou_example_alice", Name: "Alice"}},
 			"idempotency_key": "struct-prepend",
 		}
 		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, payload)); err != nil {
@@ -784,7 +785,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		}
 
 		// Invalid structured mentions fail closed before card/audit/transport.
-		for _, bad := range [][]outboundMention{
+		for _, bad := range [][]outboundtext.Mention{
 			{{UserID: "usergroup:123", Name: "Team"}},
 			{{UserID: "ou_bad id", Name: "Alice"}},
 			{{UserID: `ou_1" x="2`, Name: "Alice"}},
@@ -805,16 +806,16 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 	})
 
 	t.Run("restored mention XML pushing edited text past 16000 bytes fails closed", func(t *testing.T) {
-		prepared, err := prepareOutboundMessage(`<at user_id="ou_example_alice">Alice</at> hi`, nil)
+		prepared, err := outboundtext.Prepare(`<at user_id="ou_example_alice">Alice</at> hi`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Editable text is <= 16000 bytes, but expanding @Alice -> <at user_id="ou_example_alice">Alice</at> exceeds 16000.
-		nearLimit := "@Alice " + strings.Repeat("a", maxOutboundMessageBytes-10)
-		if len(nearLimit) > maxOutboundMessageBytes {
+		nearLimit := "@Alice " + strings.Repeat("a", outboundtext.MaxMessageBytes-10)
+		if len(nearLimit) > outboundtext.MaxMessageBytes {
 			t.Fatalf("test setup error: len=%d", len(nearLimit))
 		}
-		if _, _, err := applyEditedOutboundText(prepared, nearLimit); !errors.Is(err, errOutboundEditedLimit) {
+		if _, _, err := outboundtext.ApplyEdit(prepared, nearLimit); !errors.Is(err, outboundtext.ErrEditedLimit) {
 			t.Fatalf("overflow after tag restoration = %v, want errOutboundEditedLimit", err)
 		}
 	})
@@ -825,21 +826,21 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			`<at user_id="ou_example_1"></at> and <at user_id="ou_example_1">Alice</at>`,
 			`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1"></at>`,
 		} {
-			if _, err := prepareOutboundMessage(bad, nil); !errors.Is(err, errOutboundMentionBad) {
+			if _, err := outboundtext.Prepare(bad, nil); !errors.Is(err, outboundtext.ErrMentionBad) {
 				t.Fatalf("conflicting inline %q: err = %v, want errOutboundMentionBad", bad, err)
 			}
 		}
-		if _, err := prepareOutboundMessage(`<at user_id="ou_example_1"></at> hi`, []outboundMention{
+		if _, err := outboundtext.Prepare(`<at user_id="ou_example_1"></at> hi`, []outboundtext.Mention{
 			{UserID: "ou_example_1", Name: "Alice"},
-		}); !errors.Is(err, errOutboundMentionBad) {
+		}); !errors.Is(err, outboundtext.ErrMentionBad) {
 			t.Fatalf("empty inline + named structured: err = %v, want errOutboundMentionBad", err)
 		}
 		// Identical duplicate inline tags remain valid and emit matching wire text.
-		okMsg, err := prepareOutboundMessage(`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1">Alice</at>`, nil)
+		okMsg, err := outboundtext.Prepare(`<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1">Alice</at>`, nil)
 		if err != nil {
 			t.Fatalf("identical duplicate inline tags failed: %v", err)
 		}
-		if okMsg.editableText != "@Alice and @Alice" || okMsg.wireText != `<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1">Alice</at>` {
+		if okMsg.EditableText != "@Alice and @Alice" || okMsg.WireText != `<at user_id="ou_example_1">Alice</at> and <at user_id="ou_example_1">Alice</at>` {
 			t.Fatalf("identical duplicate inline = %+v", okMsg)
 		}
 	})
@@ -847,21 +848,21 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 	t.Run("fixpoint disambiguation prevents @all and cross-user token collision hijack", func(t *testing.T) {
 		// Adversarial @all collision: "all" collides with "all (all)" after one pass.
 		rawAll := `<at user_id="all">all</at> <at user_id="ou_example_1">all (all)</at> <at user_id="ou_example_2">all</at> notice`
-		preparedAll, err := prepareOutboundMessage(rawAll, nil)
+		preparedAll, err := outboundtext.Prepare(rawAll, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		seen := map[string]bool{}
-		for _, b := range preparedAll.bindings {
-			if seen[b.token] {
-				t.Fatalf("duplicate disambiguated token %q in %+v", b.token, preparedAll.bindings)
+		for _, b := range preparedAll.Bindings {
+			if seen[b.Token] {
+				t.Fatalf("duplicate disambiguated token %q in %+v", b.Token, preparedAll.Bindings)
 			}
-			seen[b.token] = true
+			seen[b.Token] = true
 		}
 		// Owner deletes @all's token and edits the notice: ou_example_1 must NEVER hijack to user_id="all".
-		allTok := "@" + preparedAll.bindings[0].token
-		edited := strings.Replace(preparedAll.editableText, allTok+" ", "", 1) + "!"
-		wire, changed, err := applyEditedOutboundText(preparedAll, edited)
+		allTok := "@" + preparedAll.Bindings[0].Token
+		edited := strings.Replace(preparedAll.EditableText, allTok+" ", "", 1) + "!"
+		wire, changed, err := outboundtext.ApplyEdit(preparedAll, edited)
 		if err != nil || !changed {
 			t.Fatalf("wire=%q changed=%v err=%v", wire, changed, err)
 		}
@@ -875,20 +876,20 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 
 		// Adversarial cross-user collision: ou_example_1 collides with ou_example_2's literal "Bob (ou_example_1)".
 		rawCross := `<at user_id="ou_example_1">Bob</at> <at user_id="ou_example_2">Bob (ou_example_1)</at> <at user_id="ou_example_3">Bob</at> check`
-		preparedCross, err := prepareOutboundMessage(rawCross, nil)
+		preparedCross, err := outboundtext.Prepare(rawCross, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		seenCross := map[string]bool{}
-		for _, b := range preparedCross.bindings {
-			if seenCross[b.token] {
-				t.Fatalf("duplicate cross-user token %q in %+v", b.token, preparedCross.bindings)
+		for _, b := range preparedCross.Bindings {
+			if seenCross[b.Token] {
+				t.Fatalf("duplicate cross-user token %q in %+v", b.Token, preparedCross.Bindings)
 			}
-			seenCross[b.token] = true
+			seenCross[b.Token] = true
 		}
-		u1Tok := "@" + preparedCross.bindings[0].token
-		editedCross := strings.Replace(preparedCross.editableText, u1Tok+" ", "", 1) + " now"
-		wireCross, changedCross, err := applyEditedOutboundText(preparedCross, editedCross)
+		u1Tok := "@" + preparedCross.Bindings[0].Token
+		editedCross := strings.Replace(preparedCross.EditableText, u1Tok+" ", "", 1) + " now"
+		wireCross, changedCross, err := outboundtext.ApplyEdit(preparedCross, editedCross)
 		if err != nil || !changedCross {
 			t.Fatalf("cross wire=%q changed=%v err=%v", wireCross, changedCross, err)
 		}
@@ -903,36 +904,36 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 
 	t.Run("single-pass structured mentions prevent prefix escalation, silent drops, and nested XML", func(t *testing.T) {
 		// 1. Inline "Alice Smith" + structured @all "Alice" must not match inside Alice Smith or escalate on edit.
-		p1, err := prepareOutboundMessage(`<at user_id="ou_example_1">Alice Smith</at> hello`, []outboundMention{
+		p1, err := outboundtext.Prepare(`<at user_id="ou_example_1">Alice Smith</at> hello`, []outboundtext.Mention{
 			{UserID: "all", Name: "Alice"},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p1.editableText != "@Alice (all) @Alice Smith hello" {
-			t.Fatalf("p1.editableText = %q", p1.editableText)
+		if p1.EditableText != "@Alice (all) @Alice Smith hello" {
+			t.Fatalf("p1.editableText = %q", p1.EditableText)
 		}
-		if p1.wireText != `<at user_id="all">Alice</at> <at user_id="ou_example_1">Alice Smith</at> hello` {
-			t.Fatalf("p1.wireText = %q", p1.wireText)
+		if p1.WireText != `<at user_id="all">Alice</at> <at user_id="ou_example_1">Alice Smith</at> hello` {
+			t.Fatalf("p1.wireText = %q", p1.WireText)
 		}
-		w1, changed1, err := applyEditedOutboundText(p1, "@Alice Smith updated")
+		w1, changed1, err := outboundtext.ApplyEdit(p1, "@Alice Smith updated")
 		if err != nil || !changed1 || w1 != `<at user_id="ou_example_1">Alice Smith</at> updated` {
 			t.Fatalf("edit after dropping @all escalated: wire=%q changed=%v err=%v", w1, changed1, err)
 		}
 
 		// 2. Overlapping structured names ("Alice Smith" + "Alice") on "@Alice Smith" must not silently drop "Alice".
-		p2, err := prepareOutboundMessage("@Alice Smith hello", []outboundMention{
+		p2, err := outboundtext.Prepare("@Alice Smith hello", []outboundtext.Mention{
 			{UserID: "ou_example_1", Name: "Alice Smith"},
 			{UserID: "ou_example_2", Name: "Alice"},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p2.editableText != "@Alice @Alice Smith hello" {
-			t.Fatalf("p2.editableText = %q", p2.editableText)
+		if p2.EditableText != "@Alice @Alice Smith hello" {
+			t.Fatalf("p2.editableText = %q", p2.EditableText)
 		}
-		if p2.wireText != `<at user_id="ou_example_2">Alice</at> <at user_id="ou_example_1">Alice Smith</at> hello` {
-			t.Fatalf("p2.wireText = %q", p2.wireText)
+		if p2.WireText != `<at user_id="ou_example_2">Alice</at> <at user_id="ou_example_1">Alice Smith</at> hello` {
+			t.Fatalf("p2.wireText = %q", p2.WireText)
 		}
 
 		// 3. Invalid inline <at> (single-line and multi-line) must never receive nested <at> tags.
@@ -940,17 +941,17 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			`<at user_id="bad id">@Alice</at> hi`,
 			"<at user_id=\"bad id\">\n@Alice\n</at> hi",
 		} {
-			p3, err := prepareOutboundMessage(rawInvalid, []outboundMention{
+			p3, err := outboundtext.Prepare(rawInvalid, []outboundtext.Mention{
 				{UserID: "ou_example_1", Name: "Alice"},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			wantWire := `<at user_id="ou_example_1">Alice</at> ` + rawInvalid
-			if p3.wireText != wantWire {
-				t.Fatalf("invalid at nested XML: got %q, want %q", p3.wireText, wantWire)
+			if p3.WireText != wantWire {
+				t.Fatalf("invalid at nested XML: got %q, want %q", p3.WireText, wantWire)
 			}
-			edited3, changed3, err := applyEditedOutboundText(p3, p3.editableText+"!")
+			edited3, changed3, err := outboundtext.ApplyEdit(p3, p3.EditableText+"!")
 			if err != nil || !changed3 || edited3 != wantWire+"!" {
 				t.Fatalf("edited invalid at nested XML: got %q (changed=%v err=%v), want %q", edited3, changed3, err, wantWire+"!")
 			}
@@ -959,17 +960,17 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 
 	t.Run("bare HTTP(S) URLs, leading email-local chars, adjacent tags, and bare CR fences are preserved", func(t *testing.T) {
 		// Bare HTTP(S) URL with /@Name must never be corrupted during prepare or edit.
-		pURL, err := prepareOutboundMessage("Check https://medium.com/@Alice/post and @Alice", []outboundMention{
+		pURL, err := outboundtext.Prepare("Check https://medium.com/@Alice/post and @Alice", []outboundtext.Mention{
 			{UserID: "ou_example_alice", Name: "Alice"},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		wantURL := `Check https://medium.com/@Alice/post and <at user_id="ou_example_alice">Alice</at>`
-		if pURL.wireText != wantURL {
-			t.Fatalf("bare URL wire = %q, want %q", pURL.wireText, wantURL)
+		if pURL.WireText != wantURL {
+			t.Fatalf("bare URL wire = %q, want %q", pURL.WireText, wantURL)
 		}
-		editedURL, changedURL, err := applyEditedOutboundText(pURL, "Read https://medium.com/@Alice/post and @Alicehttps://example.com then @Alice!")
+		editedURL, changedURL, err := outboundtext.ApplyEdit(pURL, "Read https://medium.com/@Alice/post and @Alicehttps://example.com then @Alice!")
 		if err != nil || !changedURL {
 			t.Fatalf("edited bare URL = %q changed=%v err=%v", editedURL, changedURL, err)
 		}
@@ -979,28 +980,28 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		}
 
 		// Leading email-local char (e.g. "1.") and adjacent inline tags keep valid EditableText boundaries.
-		pLead, err := prepareOutboundMessage(`1.<at user_id="ou_example_alice">Alice</at><at user_id="ou_example_bob">Bob</at> check`, nil)
+		pLead, err := outboundtext.Prepare(`1.<at user_id="ou_example_alice">Alice</at><at user_id="ou_example_bob">Bob</at> check`, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pLead.editableText != "1. @Alice @Bob check" {
-			t.Fatalf("leading/adjacent editableText = %q, want %q", pLead.editableText, "1. @Alice @Bob check")
+		if pLead.EditableText != "1. @Alice @Bob check" {
+			t.Fatalf("leading/adjacent editableText = %q, want %q", pLead.EditableText, "1. @Alice @Bob check")
 		}
-		wLead, changedLead, err := applyEditedOutboundText(pLead, "1. @Alice @Bob confirmed")
+		wLead, changedLead, err := outboundtext.ApplyEdit(pLead, "1. @Alice @Bob confirmed")
 		if err != nil || !changedLead || wLead != `1. <at user_id="ou_example_alice">Alice</at> <at user_id="ou_example_bob">Bob</at> confirmed` {
 			t.Fatalf("leading/adjacent edited wire = %q (changed=%v err=%v)", wLead, changedLead, err)
 		}
 
 		// Bare \r and \r\n fenced code blocks skip mentions consistently while preserving original line endings.
-		pCR, err := prepareOutboundMessage("```\r@Alice\r```\rPing @Alice\r\n```\r\n@Alice\r\n```\r\nDone @Alice", []outboundMention{
+		pCR, err := outboundtext.Prepare("```\r@Alice\r```\rPing @Alice\r\n```\r\n@Alice\r\n```\r\nDone @Alice", []outboundtext.Mention{
 			{UserID: "ou_example_alice", Name: "Alice"},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		wantCR := "```\r@Alice\r```\rPing <at user_id=\"ou_example_alice\">Alice</at>\r\n```\r\n@Alice\r\n```\r\nDone <at user_id=\"ou_example_alice\">Alice</at>"
-		if pCR.wireText != wantCR {
-			t.Fatalf("bare CR fence wire = %q\nwant = %q", pCR.wireText, wantCR)
+		if pCR.WireText != wantCR {
+			t.Fatalf("bare CR fence wire = %q\nwant = %q", pCR.WireText, wantCR)
 		}
 	})
 }
@@ -1347,7 +1348,7 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 			"all",
 			"ALL",
 		} {
-			if _, _, ok := normalizeOutboundMentionUserID(valid); !ok {
+			if _, _, ok := outboundtext.NormalizeMentionUserID(valid); !ok {
 				t.Fatalf("normalizeOutboundMentionUserID(%q) = false, want true", valid)
 			}
 		}
@@ -1366,15 +1367,15 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 			"ou_",
 			"on_synthetic_1",
 		} {
-			if _, _, ok := normalizeOutboundMentionUserID(invalid); ok {
+			if _, _, ok := outboundtext.NormalizeMentionUserID(invalid); ok {
 				t.Fatalf("normalizeOutboundMentionUserID(%q) = true, want false", invalid)
 			}
 		}
 		// lark-cli strict XML check rejects numeric user_id.
-		if _, _, ok := normalizeLarkCLIAtUserID("7000000000000000001"); ok {
+		if _, _, ok := outboundtext.NormalizeLarkCLIAtUserID("7000000000000000001"); ok {
 			t.Fatal("normalizeLarkCLIAtUserID must reject numeric user_id")
 		}
-		if _, err := formatOutboundAtTag("7000000000000000001", "Alice Chen"); err == nil {
+		if _, err := outboundtext.FormatAtTag("7000000000000000001", "Alice Chen"); err == nil {
 			t.Fatal("formatOutboundAtTag must refuse numeric user_id")
 		}
 	})
@@ -1458,37 +1459,37 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 			"[见 [1] @Alice](https://example.com)",
 			"[ping @Alice](https://en.wikipedia.org/wiki/Foo_(bar))",
 		} {
-			prep, err := prepareOutboundMessage(badText, []outboundMention{{UserID: "ou_synthetic_1", Name: "Alice"}})
+			prep, err := outboundtext.Prepare(badText, []outboundtext.Mention{{UserID: "ou_synthetic_1", Name: "Alice"}})
 			if err != nil {
 				t.Fatalf("prepareOutboundMessage(%q) err = %v", badText, err)
 			}
 			// Must NEVER rewrite the invalid token in place: badText stays verbatim after the clean prepend.
-			if prep.editableText != "@Alice "+badText {
-				t.Fatalf("prepareOutboundMessage(%q) editableText = %q, want clean prepend without rewriting invalid token", badText, prep.editableText)
+			if prep.EditableText != "@Alice "+badText {
+				t.Fatalf("prepareOutboundMessage(%q) editableText = %q, want clean prepend without rewriting invalid token", badText, prep.EditableText)
 			}
-			if prep.wireText != `<at user_id="ou_synthetic_1">Alice</at> `+badText {
-				t.Fatalf("prepareOutboundMessage(%q) wireText = %q, want clean prepend without rewriting invalid token", badText, prep.wireText)
+			if prep.WireText != `<at user_id="ou_synthetic_1">Alice</at> `+badText {
+				t.Fatalf("prepareOutboundMessage(%q) wireText = %q, want clean prepend without rewriting invalid token", badText, prep.WireText)
 			}
-			if got := survivingOutboundMentions(badText, prep.bindings); len(got) != 0 {
+			if got := outboundtext.SurvivingMentions(badText, prep.Bindings); len(got) != 0 {
 				t.Fatalf("survivingOutboundMentions(%q) = %+v, want 0", badText, got)
 			}
-			if wire, _, err := applyEditedOutboundText(prep, badText); err != nil || wire != badText {
+			if wire, _, err := outboundtext.ApplyEdit(prep, badText); err != nil || wire != badText {
 				t.Fatalf("applyEditedOutboundText(%q) = (%q, %v), want verbatim %q", badText, wire, err, badText)
 			}
 		}
 
-		prepared, err := prepareOutboundMessage("请@Alice今天看下", []outboundMention{
+		prepared, err := outboundtext.Prepare("请@Alice今天看下", []outboundtext.Mention{
 			{UserID: "ou_synthetic_1", Name: "Alice"},
 		})
 		if err != nil {
 			t.Fatalf("CJK prose prepare failed: %v", err)
 		}
-		if prepared.wireText != `请<at user_id="ou_synthetic_1">Alice</at>今天看下` {
-			t.Fatalf("CJK prose wire = %q", prepared.wireText)
+		if prepared.WireText != `请<at user_id="ou_synthetic_1">Alice</at>今天看下` {
+			t.Fatalf("CJK prose wire = %q", prepared.WireText)
 		}
 
 		edited := "cc@Alice café@Alice cafe\u0301@Alice user@Alice.example.com https://u@Alice/x [见 [1] @Alice](https://example.com) [ping @Alice](https://en.wikipedia.org/wiki/Foo_(bar)) （@Alice） ：@Alice 、@Alice ①@Alice 文档看 https://example.com/doc，@Alice看下 https://example.com/doc,@Alice <at-foo> @Alice </at-foo>\n```@Alice```\n@Alice"
-		wire, changed, err := applyEditedOutboundText(prepared, edited)
+		wire, changed, err := outboundtext.ApplyEdit(prepared, edited)
 		if err != nil || !changed {
 			t.Fatalf("applyEditedOutboundText = (%q, %v, %v)", wire, changed, err)
 		}
