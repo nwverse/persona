@@ -382,7 +382,7 @@ deploy, a reply), saved as its external wait; an empty one clears it. Their repl
 the receipt uses the Tasks row's phase-plus-reason wording ("Waiting · the deploy"); a dependency wait names the blocking
 prerequisite titles ("Waiting · Blocked by …"), matching the row's structure and blocker wording. Other states (idle,
 pending review) and localized phase labels are not guaranteed to be byte-identical to the web Tasks catalog (for example
-the server receipt says Japanese `待機中` while the web row says `保留中`); the receipt uses canonical server wording and
+the server receipt says Japanese `待機中` while the web row says `保留中`); the receipt uses canonical server wording and <!-- i18n-ignore -->
 the assistant relays the meaning in the owner's language. For an outside wait the assistant reports that line directly
 without re-reading the task or the page; if the readback failed the receipt says `unavailable` and the assistant may
 make one bounded `task_get`/`todo_get` read instead of reporting the write as unsaved. `todo_create` and `todo_update` name
