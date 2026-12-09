@@ -74,10 +74,10 @@ function execution(input: unknown): Execution {
   if (e.kind === "text") return { kind: "text", text: text(e.text) };
   if (e.kind === "agent") return { kind: "agent", tool_id: text(e.tool_id, 256), text: text(e.text) };
   if (e.kind === "tool") {
-    // A tool call without a result yet (shared while running, interrupted, or a
-    // result that never arrived) is published with no results array by older
-    // snapshots and by the omitempty DTO. Absence or null means "not finished",
-    // not a malformed page: normalize to an empty list so the call still renders.
+    // Older snapshots and producers built before ShareExecution's custom JSON
+    // marshaler omit the field (the DTO tag is omitempty); the current server
+    // always sends a results array. Absence or null means "not finished", not a
+    // malformed page: normalize to an empty list so the call still renders.
     const rawResults = e.results === undefined || e.results === null ? [] : e.results;
     if (!Array.isArray(rawResults) || rawResults.length > 100) throw new PublicReadError(0, "invalid_response");
     return {

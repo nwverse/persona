@@ -382,6 +382,13 @@ func TestShareCodexMcpNonTextResultCompleted(t *testing.T) {
 			wantResults: 0,
 			wantWire:    `"results":[]`,
 		},
+		{
+			name:          "error-only failed call is completed-empty",
+			item:          `{"type":"McpToolCall","id":"mcp-err","server":"example","tool":"lookup","arguments":{},"status":"failed","error":{"message":"synthetic boom"}}`,
+			wantResults:   1,
+			wantEmptyText: true,
+			wantWire:      `"results":[{"text":""}]`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

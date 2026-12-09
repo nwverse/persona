@@ -1450,10 +1450,10 @@ func TestPublicShareResultlessToolKeepsPageWhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := sealedShare{
-		Owner:    owner,
+		Owner:     owner,
 		Authority: a,
-		Excluded: map[string]bool{},
-		Meta: shareMetadata{ID: "synthetic-resultless-share", Title: "Resultless tool", Revision: 1, ContentVersion: 1, Status: "active", Publication: "frozen", Tools: true, OpenAt: shareOpenAtStart, Created: time.Now().UTC(), Updated: time.Now().UTC(), Expires: time.Now().Add(time.Hour)},
+		Excluded:  map[string]bool{},
+		Meta:      shareMetadata{ID: "synthetic-resultless-share", Title: "Resultless tool", Revision: 1, ContentVersion: 1, Status: "active", Publication: "frozen", Tools: true, OpenAt: shareOpenAtStart, Created: time.Now().UTC(), Updated: time.Now().UTC(), Expires: time.Now().Add(time.Hour)},
 		Messages: []devicewire.ShareProjectionMessage{{
 			Identity: "synthetic-resultless-turn",
 			Message: devicewire.PublicShareMessage{

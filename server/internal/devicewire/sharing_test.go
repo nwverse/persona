@@ -73,10 +73,10 @@ func TestPublicShareMessageJSONKeepsLegacyBytes(t *testing.T) {
 // TestShareExecutionToolAlwaysEncodesResultsArray pins the public wire contract:
 // a tool execution always carries a "results" array, even when the call has no
 // result yet (shared while running, interrupted, or a result that never
-// arrived). The standalone public viewer's response validator rejects a tool
-// without a results array and then replaces the whole page with its error state,
-// so an omitted empty list used to blank an entire share. Text/agent steps keep
-// omitting the field.
+// arrived). The strict public viewer of the time rejected a tool without a
+// results array and replaced the whole page with its error state, so an omitted
+// empty list used to blank an entire share; current viewers tolerate the
+// omission. Text/agent steps keep omitting the field.
 func TestShareExecutionToolAlwaysEncodesResultsArray(t *testing.T) {
 	for _, results := range [][]devicewire.ShareResult{nil, {}} {
 		raw, err := json.Marshal(devicewire.ShareExecution{
