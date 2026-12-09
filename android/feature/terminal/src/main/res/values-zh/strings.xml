@@ -23,6 +23,8 @@
     <string name="terminal_wrap">自动换行</string>
     <string name="terminal_wrap_on_note">只看时按手机宽度折行，关掉后左右滑动</string>
     <string name="terminal_wrap_off_note">接管时按手机的宽度排版，不用折行</string>
+    <string name="terminal_experimental_renderer">实验性终端显示</string>
+    <string name="terminal_experimental_renderer_note">终端下次刷新整个画面时生效</string>
     <string name="terminal_keyboard_hide">收起</string>
     <string name="terminal_keyboard_show">键盘</string>
     <string name="terminal_keyboard_hide_description">收起键盘，双击回车</string>

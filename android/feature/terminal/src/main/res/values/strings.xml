@@ -24,6 +24,8 @@
     <string name="terminal_wrap">Wrap lines</string>
     <string name="terminal_wrap_on_note">While watching, lines wrap to the phone\'s width; turn it off to scroll sideways</string>
     <string name="terminal_wrap_off_note">With control, it\'s laid out at the phone\'s width, so nothing needs wrapping</string>
+    <string name="terminal_experimental_renderer">Experimental terminal display</string>
+    <string name="terminal_experimental_renderer_note">Applies when the terminal refreshes its entire screen</string>
     <string name="terminal_keyboard_hide">Hide</string>
     <string name="terminal_keyboard_show">Keyboard</string>
     <string name="terminal_keyboard_hide_description">Hide keyboard; double-tap for Enter</string>

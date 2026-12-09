@@ -12,6 +12,8 @@ interface TerminalPreferences {
     var drive: Boolean
     /** The terminal's font size in dp ([TerminalFontSize]): a new size is a new grid, so a driven pane lays itself out again. */
     var fontSize: Float
+    /** Opt in to the experimental renderer on this device. Applied at a full-frame boundary. */
+    var ghosttyEnabled: Boolean
 }
 
 /** The terminal's font size: 7–20 in steps of 0.5 as on iOS, 15 unless the user changed it (iOS changed it to 15 too). */
@@ -36,6 +38,7 @@ object TerminalFontSize {
 class MemoryTerminalPreferences(
     override var drive: Boolean = true,
     fontSize: Float = TerminalFontSize.DEFAULT,
+    @Volatile override var ghosttyEnabled: Boolean = false,
 ) : TerminalPreferences {
     override var fontSize: Float = TerminalFontSize.valid(fontSize)
         set(value) { field = TerminalFontSize.valid(value) }
@@ -50,4 +53,7 @@ internal class SharedTerminalPreferences(context: Context) : TerminalPreferences
     override var fontSize: Float
         get() = TerminalFontSize.valid(stored.getFloat("font_size", TerminalFontSize.DEFAULT))
         set(value) = stored.edit().putFloat("font_size", TerminalFontSize.valid(value)).apply()
+    override var ghosttyEnabled: Boolean
+        get() = stored.getBoolean("ghostty_enabled", false)
+        set(value) = stored.edit().putBoolean("ghostty_enabled", value).apply()
 }

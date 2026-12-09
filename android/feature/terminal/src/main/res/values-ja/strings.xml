@@ -23,6 +23,8 @@
     <string name="terminal_wrap">自動折り返し</string>
     <string name="terminal_wrap_on_note">閲覧中はスマートフォンの幅で折り返します。オフにすると左右にスクロールします</string>
     <string name="terminal_wrap_off_note">引き継ぎ中はスマートフォンの幅でレイアウトするため、折り返しは不要です</string>
+    <string name="terminal_experimental_renderer">試験的なターミナル表示</string>
+    <string name="terminal_experimental_renderer_note">次にターミナルの画面全体が更新されたときに適用されます</string>
     <string name="terminal_keyboard_hide">閉じる</string>
     <string name="terminal_keyboard_show">キーボード</string>
     <string name="terminal_keyboard_hide_description">キーボードを閉じる。ダブルタップでEnter</string>
