@@ -89,11 +89,8 @@ type InboxItem struct {
 	ExternalRouteOf  string `json:"external_route_of,omitempty"`
 	externalMoves    []assistantwire.ExternalInboxEvent
 	externalChecking bool
-	// lastText is the newest message's full text as its connector sent it (InboxThing.LastText), on one line and cut to
-	// inboxLastTextMax characters, and lastTextOf the Last it belongs to. The external Inbox event built for that
-	// message carries it as Body, where watch rules look for their keywords (inboxExternalUpdate). It lives only from
-	// the fill until that event is built (noteReceived drops it): it is never stored or listed, and other events built
-	// from the item later (a pull request closing, a manual task source) match on the preview.
+	// lastText is the newest message's full text (InboxThing.LastText, cleaned) for that message's external Inbox event,
+	// lastTextOf the Last it belongs to; noteReceived drops both, so they are never stored or listed.
 	lastText, lastTextOf string
 	// Agent is the AI twin's work on the item: judged by model 2, handled and drafted by the agent (inbox_agent.go).
 	Agent *InboxAgent `json:"agent,omitempty"`
@@ -321,7 +318,6 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	c.ExternalPath = slices.Clone(it.ExternalPath)
 	c.ExternalAsked, c.ExternalRouteOf, c.externalMoves, c.externalChecking = "", "", nil, false
-	c.lastText, c.lastTextOf = "", ""
 	c.ChainSeq, c.SuggestSeq = 0, 0
 	c.ReplyApproval = nil
 	c.ReplyPolicy = nil

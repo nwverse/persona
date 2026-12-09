@@ -75,10 +75,8 @@ func inboxExternalUpdate(it *InboxItem) assistantwire.ExternalInboxEvent {
 		Payload: inboxEventBody(it),
 		Senders: []string{cleanExternalText(it.Sender, 256)},
 	}
-	// The kept full text goes with the event only while it is still the item's newest message, so text of an earlier
-	// message is never matched against a newer one's event; without it watch rules match against Summary.
-	if it.lastText != "" && it.lastTextOf == it.Last {
-		event.Body = it.lastText // cleaned when kept (fillConnectorItem)
+	if it.lastText != "" && it.lastTextOf == it.Last { // never an earlier message's text with a newer one's event
+		event.Body = it.lastText
 	}
 	if len(event.Path) > 0 {
 		event.Ref = event.Path[0]
@@ -149,9 +147,7 @@ func (b *inboxBook) backfillExternalPath(snap *InboxItem) {
 	}
 }
 
-// inboxLastTextMax is how many characters of a connector's newest-message full text (InboxThing.LastText) an item
-// keeps and its external Inbox event carries for watch rules: the limit docs/protocol/connector-protocol.md states.
-const inboxLastTextMax = 4000
+const inboxLastTextMax = 4000 // InboxThing.LastText's limit in docs/protocol/connector-protocol.md
 
 func cleanExternalText(text string, limit int) string {
 	return clip(oneLine(strings.ReplaceAll(text, "\x00", "")), limit)
