@@ -79,7 +79,8 @@ the context tags, and Feishu routing uses the structured topic and run records.
 
 ### Tool guidance (#6274)
 
-1. The translation JSON routes and the background mail pass reach `translateTexts` or `translateMailFresh`.
+1. The translation JSON routes and the background mail pass reach the translation component's `Texts` or
+   `MailFresh` (`assistant/inboxtranslate/inbox_translate.go`).
    Localize their model instructions with the owner's language while preserving the explicit translation target.
    The shared system template, batch and mail wrappers, and mail input are one unit. The batch parser checks
    `texts` cardinality and order, and the mail parser reads `subject` and `text`. Keep those keys and localize
