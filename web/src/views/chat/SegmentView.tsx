@@ -13,7 +13,7 @@ import { exchangeSteps, parseUserText, segmentIdentity, isLoopTick, isOwnMessage
 import { withoutCutMark } from "../../lib/tool-detail";
 import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
-import { ENGINE_SWITCH_KIND } from "../../lib/engine-switch";
+import { ENGINE_SWITCH_KIND, legacyEngineSwitch } from "../../lib/engine-switch";
 import { isApprovalResult } from "../../lib/injected";
 import { parseInternalCardReview } from "../../lib/internal-card-review";
 import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
@@ -24,6 +24,7 @@ import { cx, EASE } from "../../ui/atoms";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
+import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/assistant-blocks";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
@@ -43,7 +44,7 @@ import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
-import { useChatActions } from "./chat-actions";
+import { useChatActions, type ChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
@@ -172,6 +173,25 @@ function SendGutterMark({ state, processing }: { state?: SendGutterState; proces
   );
 }
 
+function shareBlockFrom(
+  element: HTMLElement,
+  boundary: Element | null,
+  shareSelection: NonNullable<ChatActions["shareSelection"]>,
+  meta: { role: "assistant" | "user"; itemId?: string; speaker?: string; ts?: string },
+): void {
+  if (!element.isConnected) return;
+  const doc = element.ownerDocument;
+  doc.getSelection()?.removeAllRanges();
+  const range = doc.createRange();
+  range.selectNode(element);
+  void import("../../lib/selection-snapshot").then(({ captureSelectionSnapshot }) => {
+    if (!element.isConnected) return;
+    const snapshot = captureSelectionSnapshot(range, { boundary });
+    if (!snapshot) return;
+    shareSelection({ ...meta, snapshot });
+  });
+}
+
 /** `sendState`: a message not in the transcript yet (a sending bubble, the outbox's), marked for the sync scenarios
  *  (spec/fixtures/sync); the transcript's own bubbles have none. `starting`: the first message of a conversation still
  *  starting (the new-conversation page, #1697): drawn as it will be once sent, without actions (there is nothing yet to
@@ -184,6 +204,16 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
 }) {
   const own = isOwnMessage(msg);
   const chat = useChatActions();
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const shareSelection = chat?.shareSelection;
+  const shareBlock = useMemo<BlockShareHandler | null>(() => {
+    if (pending || starting || sendState || onDelete || !shareSelection) return null;
+    return (element) => shareBlockFrom(element, bubbleRef.current ?? element.parentElement, shareSelection, {
+      role: "user",
+      itemId: msg.id,
+      ts: msg.ts,
+    });
+  }, [pending, starting, sendState, onDelete, shareSelection, msg.id, msg.ts]);
   const feedback = useMessageFeedback(mid, sid, msg.client_msg_id ?? msg.id?.replace(/^(pending:|outbox:)/, "") ?? "");
   // the chat's last message keeps its time on screen under the bubble (#5285); a hover shows the others' beside it
   const pinned = useIsLatestMessage(msg.ts) && !pending && !starting;
@@ -252,7 +282,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
     const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !pending && !starting && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
     const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />;
     return (
-      <div className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={pending || starting || sendState ? undefined : [msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
+      <div ref={bubbleRef} className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={pending || starting || sendState ? undefined : [msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
         {imageOnlyRewind ? (
           <MessageActions text="" isUser imageOnly userMessage={msg} ts={msg.ts} side messageId={msg.id} images={msg.images} className="max-w-full">
             {imageStrip}
@@ -268,7 +298,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
             pinSource={!onDelete && !sendState && !pending && !starting && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined}
             images={msg.images} photos={msg.photos} disabled={Boolean(starting || pending)} className="max-w-full">
-            {bubble}
+            <BlockShareContext.Provider value={shareBlock}>{bubble}</BlockShareContext.Provider>
           </MessageActions>
         ))}
         {full.more}
@@ -418,7 +448,20 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
   replyModel?: ReplyModel;
 }) {
   // a long answer the hub cut for the page: its start, and "View full text" under it
+  const chat = useChatActions();
+  const answerRef = useRef<HTMLDivElement>(null);
   const live = streaming !== undefined;
+  const shareSelection = chat?.shareSelection;
+  const speaker = chat?.speaker;
+  const shareBlock = useMemo<BlockShareHandler | null>(() => {
+    if (live || !shareSelection) return null;
+    return (element) => shareBlockFrom(
+      element,
+      answerRef.current ?? element.closest<HTMLElement>("[data-answer]") ?? element.parentElement,
+      shareSelection,
+      { role: "assistant", itemId: item?.id, speaker, ts: item?.ts },
+    );
+  }, [live, shareSelection, item?.id, item?.ts, speaker]);
   const full = useFullText(live ? undefined : item, mid, sid);
   const text = streaming ?? (stripCloseout ? stripCloseout(full.text, !item?.full_size || (Boolean(mid && sid) && !full.more)) : full.text);
   if (!text) return null;
@@ -436,11 +479,13 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
         },
       } : undefined}>
       {cut && <p className="mb-1 text-[13px] leading-[1.384615] text-ink-2" data-cut-short>{t("chat-messageactions.cut_short")}</p>}
-      <div className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
+      <div ref={answerRef} className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
         {/* the cards in it are this item's blocks (ui/AssistantCard.tsx): `<item id>/<n>` */}
-        <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
-          <MarkdownOnDemand text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
-        </CardItem.Provider>
+        <BlockShareContext.Provider value={shareBlock}>
+          <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
+            <MarkdownOnDemand text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
+          </CardItem.Provider>
+        </BlockShareContext.Provider>
       </div>
       {full.more}
       {!live && mid && sid && <LazyReplyFiles text={text} mid={mid} cwd={cwd} />}
@@ -524,7 +569,8 @@ export const SegmentView = memo(function SegmentView({
   /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
   liveLabel?: string;
 }) {
-  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
+  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
+  const collaborationRoles = rolesOn === true && !trace;
   const own = useMemo(() => exchangeSteps(seg), [seg]);
   // A long chat creates every section and its estimate up front, but not every rich body. Once drawn (including while it
   // was live or among the final two) an exchange stays mounted: scrolling cannot throw away a menu, focus or selection.
@@ -551,8 +597,8 @@ export const SegmentView = memo(function SegmentView({
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), live, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, liveLabel]);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, collaborationRoles, plan, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
@@ -563,8 +609,8 @@ export const SegmentView = memo(function SegmentView({
   const last = steps.at(-1);
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
-    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
-    [steps, live, turnStart, newWords, identity, seg.cut, workOpen, scope],
+    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
+    [steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope],
   );
   useCallSeeker(scope, nodes);
   // the pictures the agent looked at this turn, between its work and its last words
@@ -660,9 +706,10 @@ export const SegmentView = memo(function SegmentView({
   const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
   const [toolViewsPresent, setToolViewsPresent] = useState(false);
   // Standalone response fragments, pictures and tool views stay before the words that describe them.
-  const lastWork = nodes[cut - 1];
+  const lastWork = collaborationRoles ? nodes.findLast((n) => n.kind === "group") : nodes[cut - 1];
   const narrationInWork = workOpen && lastWork?.kind === "group" && lastWork.live && !images.length && !toolViewsPresent;
-  const switched = Boolean(seg.engineSwitch);
+  const engineSwitch = collaborationRoles ? seg.engineSwitch : legacyEngineSwitch(seg.engineSwitch);
+  const switched = Boolean(engineSwitch);
   const approvalResult = isApprovalResult(seg.user?.injected);
   const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
   // Native browser find can still land on the raw words (content-visibility keeps them searchable); the observer then
@@ -694,7 +741,7 @@ export const SegmentView = memo(function SegmentView({
   const segmentBody = (
     <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
-      {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
+      {engineSwitch && <EngineSwitchDivider sw={engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
       {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
           approvalResult || seg.user.injected?.kind === "extension_event"
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />

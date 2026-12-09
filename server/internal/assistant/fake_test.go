@@ -60,6 +60,7 @@ type fakeHub struct {
 	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
 	// with no fake lock held.
 	beforeSessionGetCall func(machine, sessionID string)
+	beforeNodeCalls      map[string]func(context.Context, DeviceCall) error
 	afterList            map[string]func()
 	sendHangs            bool
 	hello                Hello
@@ -79,15 +80,14 @@ type fakeHub struct {
 	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
 	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
-	catalogNodes       bool
-	catalog            map[string][]proto.ManagedLauncher
-	ownServices        map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
-	presets            []assistantwire.LauncherPreset
-	voice              []assistantwire.VoicePlugin
-	modelExts          []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
-	needTriage         []string
-	ownModels          bool // the test sets hello.Models itself: no fake model
-	dispatchSeparation string
+	catalogNodes bool
+	catalog      map[string][]proto.ManagedLauncher
+	ownServices  map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
+	presets      []assistantwire.LauncherPreset
+	voice        []assistantwire.VoicePlugin
+	modelExts    []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
+	needTriage   []string
+	ownModels    bool // the test sets hello.Models itself: no fake model
 
 	dispatchMatch  string                       // optional response from the dispatch overlap judge
 	infoTagModel   bool                         // the service tags with information categories (Service.noInfoTag off)
@@ -339,6 +339,14 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			return nil, err
 		}
 		p.Method, p.Params = DeviceAssistantSend, raw
+	}
+	f.mu.Lock()
+	before := f.beforeNodeCalls[p.Method]
+	f.mu.Unlock()
+	if before != nil {
+		if err := before(ctx, p); err != nil {
+			return nil, err
+		}
 	}
 	if p.Method == DeviceSessionsList {
 		f.mu.Lock()
@@ -1149,6 +1157,19 @@ func (f *fakeHub) setSessions(machine string, list ...proto.Session) {
 	f.mu.Unlock()
 }
 
+// listSession adds an idle row for each of ids machine's node does not list yet, as a session that exists before a
+// test links it: PUT …/agents/{mid}/{sid} refuses one that a computer that is on does not list (#27110).
+func (f *fakeHub) listSession(machine string, ids ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range ids {
+		if !slices.ContainsFunc(f.sessions[machine], func(s proto.Session) bool { return s.SessionID == id }) {
+			f.sessions[machine] = append(f.sessions[machine], proto.Session{MachineID: machine, SessionID: id,
+				Status: proto.StatusIdle, State: proto.StateIdle})
+		}
+	}
+}
+
 func init() { hookPromptSyncWait = 2 * time.Second } // a hook whose prompt never reaches a fake transcript waits this long
 
 func (f *fakeHub) setItems(items ...proto.Item) {
@@ -1431,12 +1452,17 @@ func newKBService(t *testing.T, f *fakeHub) *Service {
 // newKBServiceOn is newKBService with st as its database.
 func newKBServiceOn(t *testing.T, f *fakeHub, st Store) *Service {
 	t.Helper()
+	return newKBServiceOnWithLog(t, f, st, testLogf(t))
+}
+
+func newKBServiceOnWithLog(t *testing.T, f *fakeHub, st Store, logf func(string, ...any)) *Service {
+	t.Helper()
 	f.mu.Lock()
 	if f.hello.KB == nil {
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, KB: &knowledge.Options{Dir: t.TempDir()}}))
 	t.Cleanup(s.knowledge.End)
 	return s
 }
@@ -1539,6 +1565,13 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 	s.waitSpaceBackfillScan()
 }
 
+func setCollaborationRoles(t testing.TB, s *Service, on bool) {
+	t.Helper()
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.CollaborationRoles = &on; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // todoNow is todo id as the assistant has it now ({} when there is none).
 func todoNow(s *Service, id string) Todo {
 	t, _ := s.todoNow(id)
@@ -1567,6 +1600,16 @@ type appAnswer func(params json.RawMessage) (any, error)
 // call the Service: nearly every Service path reads the hub's hello, which waits for that lock forever (#24233).
 // An answer that calls back is given to answerNodeLoopback.
 type nodeAnswer func(machine string, params json.RawMessage) (any, error)
+
+// beforeNodeCall runs hook before the normal fake reply, without holding the fake's lock.
+func (f *fakeHub) beforeNodeCall(method string, hook func(context.Context, DeviceCall) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeNodeCalls == nil {
+		f.beforeNodeCalls = map[string]func(context.Context, DeviceCall) error{}
+	}
+	f.beforeNodeCalls[method] = hook
+}
 
 // answerNode has the machines' nodes answer method with answer.
 func (f *fakeHub) answerNode(method string, answer nodeAnswer) {
@@ -1809,8 +1852,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
-		case strings.HasPrefix(in.System, strings.TrimSpace(prompts.RenderDispatchSeparation())):
-			reply = cmp.Or(f.dispatchSeparation, `{"separate":false}`)
 		case strings.HasPrefix(in.System, dispatchReuse):
 			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):

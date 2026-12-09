@@ -1,5 +1,20 @@
 # Lessons: hub / node and networking
 
+## A `recover()` around the package's own code in a goroutine it starts (2026-12-09, #26864, #26945)
+
+#26864 coalesced identical `user_inputs` scans on the node into one background goroutine and turned a panic of that scan
+into an error for every waiter. archguard's recover-site rule failed on `main`: `recover_sites.txt` takes only a boundary
+that must outlive a panic of code it does not own, and the scan is the node's own. Before the change the same scan ran
+on the request's goroutine, where a panic ended the node; dropping the `recover()` keeps that, and the deferred cleanup
+(cancel the flight, drop it from the map, wake the waiters) stays. A test that panics on purpose to check the recovery
+goes with it.
+
+## A reconnect timer can stop while the computer sleeps (2026-12-09, #26880)
+
+On systems where Go's monotonic clock pauses during sleep, a retry timer can still have almost its full delay left at wake.
+Compare wall and monotonic elapsed time from the same samples to detect sleep during the wait. Require a positive lead of
+more than five seconds so small clock corrections and backward steps leave the retry schedule in place.
+
 ## A manager without a memory limit takes its extensions down first (2026-12-05, #23433)
 
 - In a container with one memory limit, the extensions carry a 512 MiB `GOMEMLIMIT` and a higher OOM priority, and the
@@ -103,6 +118,12 @@ never asked (`result=deadline took=0s sent=false`, the fallback running on an ex
   01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
   commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
   has the same pitfall).
+  Two more on 2026-12-09: a journey test seeded a to-do at 2026-12-05 07:00 UTC with a lifecycle expiring 96 hours
+  later, and from 2026-12-09 07:00 UTC its next action read `expired` (#27100). A virtual clock is no shelter when the
+  code under it also stamps with `time.Now()`: the urgent relay test pinned the wake clock to 2026-12-07 15:00 UTC,
+  `a2aTask.append` dates events with the real clock, and once that day had passed the 5-minute queue alert never came
+  due, red at its own merge commit (#27223). Start such a clock from `time.Now()` (just ahead of it when a threshold
+  compares the two), or give the code the virtual clock everywhere it reads one.
 
 ## A stale write gives way only to a newer one already written (2026-11-28, #17826)
 
@@ -3656,3 +3677,20 @@ the core only through `modapi` and cannot import `assistant/todo/duegroups`. The
 module, and the board's table tests moved into `spec/fixtures/due-groups/cases.json`, which both packages' tests read
 (two time zones, the steps across a boundary, the machine's own zone, the empty answer's exact JSON). A change to either
 copy that the other does not make fails a test, which a note saying "keep these in step" would not do.
+
+## A program that needs a small part of a package it may not link: move the part, not the list (2026-12-09, #26848)
+
+The hub's Mac self-update needed `nodeupdate.OfficialSigned` (a codesign check) and `nodesign`'s signer, a few hundred
+lines that import only shared packages. Importing them linked the whole node update engine into persona-hub, and
+`TestPersonaHubDoesNotLinkTheManager` failed. Adding both packages to depguard's lists would have hidden the engine
+behind the hub too. The part moved instead into `internal/update`, which both programs already link
+(`update/macsign.go`, `update/macsign_official.go`); the node packages kept thin wrappers, and their tests, which
+replace the codesign runs, stayed unchanged.
+
+- Move the file with `git mv` and keep its code. `changed_ratchets.py` then reads the move and carries the file's
+  exported records to the new package (`TestDomainCarry`): the domain baseline's line leaves one package and the other's
+  count rises by the same number. Without a rename that git detects, the rise reads as a new record.
+- A shared package may already use the moved file's names (`update` had `Load` and a test helper `describe`): rename
+  with a prefix (`LoadMacSign`, `MacSigner`) and check every name the file and its tests declare against the package.
+- Build and vet the change merged with the latest `main` before merging: a new caller of an old name elsewhere breaks
+  the build only after the merge.

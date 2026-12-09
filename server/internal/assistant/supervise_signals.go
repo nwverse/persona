@@ -59,7 +59,11 @@ const (
 	// answered the decision it raised (checkDecided), which did not go to the Agent.
 	sigCheck = "check"
 	// sigTodoReady: an open, unstarted dependent to-do has all of its after prerequisites satisfied (todo_after_ready.go, #12606).
-	sigTodoReady         = "todo_ready"
+	sigTodoReady = "todo_ready"
+	// sigStaleTodo: an open to-do, including one never dispatched, has no Agent, current owner/review wait,
+	// structured wake, reminder, prerequisite or queued start past the stale threshold. It is a supervisor review
+	// request, not an automatic dispatch or closure (stale_todo.go, #25853).
+	sigStaleTodo         = "stale_todo"
 	sigBlockersUnblocked = "blockers_unblocked" // the last persistent blocker on an open to-do cleared
 	sigMergeTrainTurn    = "mergetrain_turn"    // retired, decoded to discard previously queued promotions
 	sigWriteConflict     = "write_conflict"     // two dispatched tasks declared overlapping write scopes
@@ -272,9 +276,9 @@ func (g superviseSignal) userLevel() bool {
 		return false
 	}
 	switch g.Kind {
-	case sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout,
+	case sigAcceptanceRecheck, sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout,
 		sigNeedsYou, sigAsk, sigDecide, sigEscalated, sigDecisionReply, sigRecheck,
-		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo,
+		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo, sigStaleTodo,
 		sigParkDecided, sigParkedDue, sigFailed, sigInterrupted, sigOrphaned, sigTimedOut, sigAllStopped, sigStuck, sigStuckEscalated:
 		return true
 	case sigStalled:
@@ -388,7 +392,7 @@ func (g superviseSignal) custodyClass() custody.Class {
 		return custody.ClassDecision()
 	}
 	switch g.Kind {
-	case sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
+	case sigAcceptanceRecheck, sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
 		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigPREvent:
 		return custody.ClassReturn()
 	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck,
@@ -467,13 +471,23 @@ type superviseBook struct {
 
 	resuming map[[2]string]struct{} // fingerprints of offline leader sends in flight, under dedupMu
 
+	// staleTodoMu guards lastStaleSweep. It is only an I/O throttle; durable per-phase delivery dedup lives in
+	// dedup/supervision_dedup and therefore survives restarts and manager replacement.
+	staleTodoMu    sync.Mutex
+	lastStaleSweep time.Time
+	staleOwnerMu   sync.Mutex // serializes the durable per-phase owner-notice ledger
+
 	// noMainSince is when digests started leaving signals waiting for a main conversation (zero: the last one left none
 	// waiting), noMainLogged when that was last logged (sendDigest).
-	noMainSince, noMainLogged               time.Time
-	holds                                   map[string]supervisionHold
-	holdsLoaded, holdsDirty                 bool
-	activeHolds                             map[string]map[time.Time]supervisionHold
-	pendingHolds                            map[string]map[string]pendingSupervisionHold
+	noMainSince, noMainLogged time.Time
+	holds                     map[string]supervisionHold
+	holdsLoaded, holdsDirty   bool
+	activeHolds               map[string]map[time.Time]supervisionHold
+	pendingHolds              map[string]map[string]pendingSupervisionHold
+	// endedUncertainHolds keeps an unconfirmed delivery's removed pending hold for the rest of this process.
+	// Unlike the persisted holds it cannot survive a restart; it prevents the finish tool from treating that exact
+	// just-ended turn as an ordinary conversation before a newer turn starts.
+	endedUncertainHolds                     map[string]supervisionHold
 	stallsHandled                           map[string]handledStall
 	stallsHandledLoaded, stallsHandledDirty bool
 	sideLinks                               map[string][]string // side conversation → task/conversation links to attach to its user-level supervision push
@@ -1157,6 +1171,9 @@ func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p sup
 // signal records g for the supervisor, unless the same stretch of state was told already, and sees that the message
 // goes out when it is due.
 func (s *Service) signal(g superviseSignal) {
+	if s.interceptAgentWaitReview(g) {
+		return
+	}
 	s.signalReplacing(nil, g)
 }
 
@@ -1332,7 +1349,7 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	}
 	// Source-backed events need a durable receipt. Their fingerprints deduplicate delivery even
 	// after the digest has dequeued the signal and the source retries its cursor write.
-	sourceBacked := g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
+	sourceBacked := g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
 	if (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
 		b.mu.Unlock()
 		return false // told, or being told by the digest that took it (#17838)
@@ -1692,6 +1709,7 @@ func (s *Service) superviseLoop(ctx context.Context) {
 // main conversation's pushes that outlived superviseHoldMax.
 func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.syncAutoSupervision(ctx) // a switch left off, also across a restart, empties what automatic supervision holds
+	s.sweepAcceptanceRechecks(ctx)
 	s.watchOutboundCommitments(ctx, now)
 	s.checkInboxReplyApprovals(ctx, now)
 	s.autoReviewTick(ctx, now)
@@ -1714,8 +1732,10 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.pruneAllStoppedDedup(ctx)
 	s.prunePRMergeWakes(ctx)
 	s.startParkWatchSweep(ctx, now)
+	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
+	s.sweepStaleTodos(ctx, now)
 	if err := s.replayPRStatusClaims(ctx); err != nil {
 		s.logf("PR status: replay observations: %v", err)
 	}

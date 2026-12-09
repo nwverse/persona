@@ -171,6 +171,7 @@ export const V2_EXTRA_SEARCH: readonly {
   { category: "repositories", anchor: "repositories", labelKey: "settings-repositories.title", keywordsKey: "settings-v2.search_repositories_keywords" },
   { category: "skills", anchor: "cli-skills", labelKey: "settings-v2.skills_cli_title", keywordsKey: "settings-v2.search_cli_skills_keywords" },
   { category: "skills", anchor: "saved-prompts", labelKey: "settings-savedprompts.title", keywordsKey: "settings-v2.search_saved_prompts_keywords" },
+  { category: "automation", anchor: "admission", labelKey: "settings-admission.title", keywordsKey: "settings-admission.search_keywords" },
 ];
 
 const norm = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
@@ -270,6 +271,12 @@ export function detectModifiedCategories(assistant?: Record<string, unknown> | n
     if (assistant.main_tasks_quiet === false || assistant.idle_auto_rotate === true) modified.add("general");
     if (assistant.kb_topics === true) modified.add("knowledge");
     if (assistant.auto_supervision_mode && assistant.auto_supervision_mode !== "all") modified.add("automation");
+    if (assistant.stale_todo_enabled === false
+      || assistant.stale_todo_after_minutes !== undefined && assistant.stale_todo_after_minutes !== 1440
+      || assistant.stale_todo_brief_after_minutes !== undefined && assistant.stale_todo_brief_after_minutes !== 4320
+      || assistant.stale_todo_owner_after_minutes !== undefined && assistant.stale_todo_owner_after_minutes !== 10080) {
+      modified.add("automation");
+    }
     if (typeof assistant.workspace_cleanup_retention === "string" && assistant.workspace_cleanup_retention && assistant.workspace_cleanup_retention !== "24h") {
       modified.add("automation");
     }

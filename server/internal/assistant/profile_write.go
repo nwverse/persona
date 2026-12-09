@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -35,6 +36,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
+		AutoFreshSegmentPatch        json.RawMessage         `json:"auto_fresh_segment"`
 		ConversationTagFilters       json.RawMessage         `json:"conversation_tag_filters"`
 		LeaderOrder                  *[]string               `json:"leader_order"`
 		ExpectedWorkGuide            *bool                   `json:"expected_work_guide"`
@@ -42,6 +44,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		ExpectedIntegrationsV2       *bool                   `json:"expected_integrations_v2"`
 		ExpectedAgentsHighlights     *bool                   `json:"expected_agents_highlights"`
 		ExpectedTimelineHighlights   *bool                   `json:"expected_timeline_highlights"`
+		ExpectedCollaborationRoles   *bool                   `json:"expected_collaboration_roles"`
 		ExpectedVisualAnswersDensity *string                 `json:"expected_visual_answers_density"`
 		ExpectedIntelligentUIV1      *bool                   `json:"expected_intelligent_ui_v1"`
 		ExpectedVisualAnswersLane2B  *bool                   `json:"expected_visual_answers_lane2b"`
@@ -120,10 +123,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
-		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
+		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil ||
-		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -283,9 +286,46 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	var autoFreshPatch autoFreshSegmentPatch
+	if in.AutoFreshSegmentPatch != nil {
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+		if s.store() == nil {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			return
+		}
+		autoFreshPatch, err = decodeAutoFreshSegmentPatch(in.AutoFreshSegmentPatch)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	if m := in.SupervisionBatchMinutes; m != nil && (*m < 0 || *m > maxSupervisionBatchMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
+	}
+	if in.StaleTodoAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoAfterMinutes) ||
+		in.StaleTodoBriefAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoBriefAfterMinutes) ||
+		in.StaleTodoOwnerAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoOwnerAfterMinutes) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("stale todo thresholds must be integers from 1 to 10080 minutes"))
+		return
+	}
+	if in.StaleTodoAfterMinutes != nil || in.StaleTodoBriefAfterMinutes != nil || in.StaleTodoOwnerAfterMinutes != nil {
+		merged := s.settings(ctx)
+		if in.StaleTodoAfterMinutes != nil {
+			merged.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes
+		}
+		if in.StaleTodoBriefAfterMinutes != nil {
+			merged.StaleTodoBriefAfterMinutes = in.StaleTodoBriefAfterMinutes
+		}
+		if in.StaleTodoOwnerAfterMinutes != nil {
+			merged.StaleTodoOwnerAfterMinutes = in.StaleTodoOwnerAfterMinutes
+		}
+		if !validStaleTodoLadder(rawStaleTodoThresholds(merged)) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("stale todo thresholds must be ordered: supervisor <= briefing <= owner escalation"))
+			return
+		}
 	}
 	if !validSupervisionDigestMinutes(in.SupervisionTodoIntervalMinutes) || !validSupervisionDigestMinutes(in.SupervisionDedupWindowMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_digest_minutes"))
@@ -293,6 +333,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := in.QuestionTimeoutMinutes; m != nil && (*m < 0 || *m > maxQuestionTimeoutMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_question_timeout_minutes"))
+		return
+	}
+	if m := in.RelayQueueAlertMinutes; m != nil && (*m < 0 || *m > relaypriority.MaxQueueAlertMinutes) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_relay_queue_alert_minutes"))
 		return
 	}
 	if n := in.IdleAutoCompactTokens; n != nil && (*n < minIdleAutoCompactTokens || *n > maxIdleAutoCompactTokens) {
@@ -467,6 +511,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.BoolLock("todos_v2", in.TodosV2, in.ExpectedTodosV2, v.todosV2On()),
 			settings.BoolLock("agents_highlights", in.AgentsHighlights, in.ExpectedAgentsHighlights, v.agentsHighlightsOn()),
 			settings.BoolLock("timeline_highlights", in.TimelineHighlights, in.ExpectedTimelineHighlights, v.timelineHighlightsOn()),
+			settings.BoolLock("collaboration_roles", in.CollaborationRoles, in.ExpectedCollaborationRoles, v.collaborationRolesOn()),
 			settings.BoolLock("intelligent_ui_v1", in.IntelligentUIV1, in.ExpectedIntelligentUIV1, settings.BoolOn(v.IntelligentUIV1)),
 			settings.BoolLock("visual_answers_lane2b", in.VisualAnswersLane2B, in.ExpectedVisualAnswersLane2B, settings.BoolOn(v.VisualAnswersLane2B)),
 			settings.BoolLock("worktree_build_cache", in.WorktreeBuildCache, in.ExpectedWorktreeBuildCache, settings.BoolOn(v.WorktreeBuildCache))); err != nil {
@@ -548,7 +593,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 				v.MainAutoCompactTokens = &n
 			}
 		}
+		if in.MainAutoCompactTurnEnd != nil {
+			v.MainAutoCompactTurnEnd = in.MainAutoCompactTurnEnd
+		}
 		applyIdleAutoRotate(v, in.Settings)
+		if in.AutoFreshSegmentPatch != nil {
+			if _, err := s.applyAutoFreshSegment(v, autoFreshPatch); err != nil {
+				return err
+			}
+		}
 		if in.AgyIdleAutoCompact != nil {
 			v.AgyIdleAutoCompact = in.AgyIdleAutoCompact
 		}
@@ -680,6 +733,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TimelineHighlights != nil {
 			v.TimelineHighlights = in.TimelineHighlights
 		}
+		if in.CollaborationRoles != nil {
+			v.CollaborationRoles = in.CollaborationRoles
+		}
 		settings.ApplyVisualAnswers(&v.VisualAnswersDensity, &v.IntelligentUIV1, &v.VisualAnswersLane2B, in.VisualAnswersDensityRaw, in.VisualAnswersDensity, in.IntelligentUIV1, in.VisualAnswersLane2B)
 		if in.WorktreeBuildCache != nil {
 			b := *in.WorktreeBuildCache
@@ -765,6 +821,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TaskLessons != nil {
 			v.TaskLessons = in.TaskLessons
 		}
+		if in.WaitUntil != nil {
+			v.WaitUntil = in.WaitUntil
+		}
 		if in.MemoryDreaming != nil {
 			v.MemoryDreaming = in.MemoryDreaming
 		}
@@ -830,8 +889,26 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.SupervisionDedupWindowMinutes != nil {
 			v.SupervisionDedupWindowMinutes = in.SupervisionDedupWindowMinutes
 		}
+		if in.StaleTodoEnabled != nil {
+			v.StaleTodoEnabled = in.StaleTodoEnabled
+		}
+		if in.StaleTodoAfterMinutes != nil {
+			v.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes
+		}
+		if in.StaleTodoBriefAfterMinutes != nil {
+			v.StaleTodoBriefAfterMinutes = in.StaleTodoBriefAfterMinutes
+		}
+		if in.StaleTodoOwnerAfterMinutes != nil {
+			v.StaleTodoOwnerAfterMinutes = in.StaleTodoOwnerAfterMinutes
+		}
 		if in.QuestionTimeoutMinutes != nil {
 			v.QuestionTimeoutMinutes = in.QuestionTimeoutMinutes
+		}
+		if in.ParkWatchAutoApprove != nil {
+			v.ParkWatchAutoApprove = in.ParkWatchAutoApprove
+		}
+		if in.RelayQueueAlertMinutes != nil {
+			v.RelayQueueAlertMinutes = in.RelayQueueAlertMinutes
 		}
 		if in.SupervisionTriage != nil {
 			v.SupervisionTriage = in.SupervisionTriage
@@ -896,6 +973,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settingsV2Changed ||
 		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
 		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
+		saved.collaborationRolesOn() != beforeTodoSettings.collaborationRolesOn() ||
 		settings.VisualAnswersChanged(beforeTodoSettings.VisualAnswersDensity, saved.VisualAnswersDensity, beforeTodoSettings.IntelligentUIV1, saved.IntelligentUIV1, beforeTodoSettings.VisualAnswersLane2B, saved.VisualAnswersLane2B) ||
 		settings.BoolOn(saved.WorktreeBuildCache) != settings.BoolOn(beforeTodoSettings.WorktreeBuildCache) ||
 		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
@@ -998,7 +1076,7 @@ func zoneWritten(saved Settings, zone string, picked *bool) string {
 
 func writeSettingsSaveError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, settings.ErrLabsSeenLimit):
+	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, errAutoFreshSegmentPatch):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread):
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))

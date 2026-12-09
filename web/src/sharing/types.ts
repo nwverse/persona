@@ -2,7 +2,7 @@
 export type ShareTargetKind = "agent" | "assistant";
 export type ShareOpenAt = "start" | "latest";
 export type Selection = { mode: "all" } | { mode: "from"; from_message_id: string } | { mode: "individual"; message_ids: string[] };
-export type Execution = { kind: "text"; text: string } | { kind: "tool"; tool_id: string; name: string; arguments: string; results: { text: string }[] } | { kind: "agent"; tool_id: string; text: string };
+export type Execution = { kind: "text"; text: string } | { kind: "tool"; tool_id: string; name: string; arguments: string; /** Absent or empty for a tool call that has no result yet (still running, interrupted, or result never arrived). */ results?: { text: string }[] } | { kind: "agent"; tool_id: string; text: string };
 export interface PublicMessage {
   message_id: string;
   role: "user" | "assistant";
@@ -61,8 +61,14 @@ export interface MessagePage { revision: number; content_version: number; messag
 export interface PublicPage extends MessagePage {
   expires_at: string; publication_status: ShareMetadata["publication_status"]; poll_after_seconds: number;
 }
-/** GET/PUT /api/v1/sharing/site: the independent address links open at. `reason` says why `can_edit` is false. */
+/** GET/PUT /api/v1/sharing/site: the address conversation share links open at. `reason` says why `can_edit` is false. */
 export interface SharingSite {
-  origin: string; source: "config" | "settings" | ""; ready: boolean; http: boolean;
-  can_edit: boolean; reason?: "config" | "private_network" | "member_hub" | "needs_admin" | "unavailable" | "";
+  origin: string;
+  default_origin?: string;
+  source: "config" | "settings" | "default" | "";
+  ready: boolean;
+  http: boolean;
+  private_network?: boolean;
+  can_edit: boolean;
+  reason?: "config" | "private_network" | "member_hub" | "needs_admin" | "unavailable" | "";
 }

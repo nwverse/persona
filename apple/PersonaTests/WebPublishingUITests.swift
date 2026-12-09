@@ -272,13 +272,16 @@ struct WebPublishingUITests {
         #expect(republished.effectiveStatus == .active)
         #expect(model.republishedURLByArtifact[active.id] == "https://pages.example.com/s/brand_new/")
 
-        // Upload local HTML bundle as new pending draft
+        // Upload local HTML bundle as new pending draft (the upload sheet's model reports it to this list)
         hub.on("POST", "/api/v1/artifact-drafts", json: UIFixture.reloadedDraftPreview)
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).html")
         defer { try? FileManager.default.removeItem(at: fileURL) }
         try Data("<!doctype html><html><body>Hi</body></html>".utf8).write(to: fileURL)
-        let uploaded = try await model.uploadDraft(file: fileURL, options: .init(title: "Uploaded page"))
-        #expect(uploaded.draft.id == .init("draft_1"))
+        let upload = UploadArtifactModel(config: try #require(model.config), deps: model.uploadDeps())
+        upload.adoptPickedFile(fileURL)
+        upload.title = "Uploaded page"
+        await upload.preview()
+        #expect(upload.draft?.id == .init("draft_1"))
         #expect(model.pendingDrafts.contains { $0.id == .init("draft_1") })
     }
 
@@ -504,7 +507,7 @@ struct WebPublishingUITests {
         #expect(entry.shows(in: app))
         #expect(SettingsCatalog.rows(.advanced, in: .hub, app).contains { $0.id == "published-pages" })
         #if os(iOS)
-        #expect(SettingsV2Registry.entries(in: .hub, for: app).contains { $0.id == "published-pages" })
+        #expect(SettingsV2Registry.entries(in: .devices, for: app).contains { $0.id == "published-pages" })
         #endif
 
         // Hidden again when switching to an older Hub returning 404

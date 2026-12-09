@@ -372,7 +372,50 @@ func TestDistBudget(t *testing.T) {
 	// reporting, attributing ACP `SIGTERM`/exit logs with explicit teardown reasons, and adding UTC RFC3339
 	// timestamps to `companion.mjs` (`antigravity/{companion.mjs,lib/{acp,runtime,start-gate}.js}`, #26408)
 	// adds 1,381 B (471,019 B -> 472,400 B, measured with Go 1.27.1).
-	const budget = 472_400
+	// Settling stale native-working summaries in `integrations/antigravity/lib/runtime.js` when `session.interrupt`
+	// runs with no active turn adds 41 B (472,400 B -> 472,441 B).
+	// Tail-preserving read modes and task-boundary rotation in `integrations/antigravity/mcp-proxy.mjs` (#26505,
+	// commit 3280b58fb3) added 1,468 B without raising the budget (main a360c05565 measures 473,909 B).
+	// Reconciling Antigravity background-only server restart notices while preserving auto-resumed subagents in
+	// `integrations/antigravity/lib/background.js` (#26753) adds 55 B (473,909 B -> 473,964 B).
+	// Aligning Antigravity ACP background task liveness with ACP process lifetime and session load boundaries
+	// (`integrations/antigravity/lib/{acp,background,runtime}.js`, #17132) adds 624 B (473,964 B -> 474,588 B).
+	// Scaling Antigravity companion huge active sessions — O(1) sampled interior anchor verification with
+	// cross-cursor verification sharing, 16 MiB Never-Drop rolling tails with single-pass slideBy and
+	// turn-aware lightweight coldHistory, sparse step checkpoint byte-slice paging with 2-slot paging leases,
+	// 4-tier priority queue, and incremental navHighlightIndex for compact user_inputs/highlights
+	// (`antigravity/lib/{cold-history,map,runtime}.js`) — adds 16,540 B (474,588 B -> 491,128 B, measured
+	// with Go 1.27.1).
+	// Tracking the actual ACP child in `ensureSessionLoaded`, fencing MCP preload retries with `expectedProc`,
+	// and honoring `AbortSignal` in `usageCli` (`integrations/antigravity/lib/acp.js`, #26884) adds 46 B
+	// (491,128 B -> 491,174 B).
+	// Keeping the former product name's file tag and MCP server in the compatibility files (#26967) exports
+	// the shared `fileTagPattern` literal in `integrations/antigravity/lib/compat.js` and builds the nav-index
+	// regex from it in `integrations/antigravity/lib/runtime.js`; the packed regular files grow 79 B
+	// (491,174 B -> 491,253 B, measured with Go 1.27.1; issue #26976).
+	// Auto-allowing Inbox reads of persona data and installed skills for Antigravity (#26947, merged via
+	// #26958) adds the `isInboxKnowledgeReadAllowed` predicate plus its scoped-root helpers to the packed
+	// inbox-policy/runtime ESM; the measured packed total grows 556 B
+	// (491,253 B -> 491,809 B, Go 1.27.1 at c4b7761c9c). The ARK review on #26958 flagged the missing
+	// ceiling raise as its one non-blocking finding.
+	// Excluding Antigravity built-in subagents inside assistant directories from assistant classification and
+	// reporting is_subagent/parent_session_id in listSessions/listHistory adds 381 B (491,809 B -> 492,190 B,
+	// measured with Go 1.27.1).
+	// Rolling back permission mode, effort, and failed model restores consistently in `applySessionOptions`
+	// and clearing stale `appliedModel` before reverting an effort-triggered family switch
+	// (`integrations/antigravity/lib/runtime.js`, #27068) adds 346 B (492,190 B -> 492,536 B).
+	// Handling shell redirections in `matchShellGate` (`integrations/runtime-sdk/lib/shell-gates.js`, #27154)
+	// adds 374 B (492,536 B -> 492,910 B, measured with Go 1.27.1).
+	// Fast-failing unreadable Antigravity sessions with `retryable: false` (including pre-spawn `sendTurn`
+	// fast-fail with direct self-heal, post-`loadSession` `resumed` guard, and `discardPending`/`deferredStarts`
+	// cleanup), retiring dedicated assistant/inbox ACP workers on `session_unreadable`, excluding empty/0-step
+	// DB-less zombies, protecting active loaded `session.start` and fresh external sessions, and marking
+	// historical DB-less transcripts read-only with cached `conversations/` detection in
+	// `integrations/antigravity/lib/runtime.js` adds 1,320 B (492,910 B -> 494,230 B, measured with Go 1.27.1).
+	// Packed runtime drift after the #27161 accounting (opencode supervision
+	// hardening #27265 and the shell-gates/grok/opencode fixes) nets +293 B
+	// (494,230 B -> 494,523 B, Go 1.27.1 at c8ed6fc72e; issue #27219).
+	const budget = 494_523
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

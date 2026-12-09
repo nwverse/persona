@@ -2591,13 +2591,19 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		Epoch         string          `json:"epoch"`
 		AfterSeq      int             `json:"after_seq"`
 		Manual        bool            `json:"manual"` // seen: the user pressed Mark as read (#7356)
+
+		RequestID      string `json:"request_id"`
+		LocalMachineID string `json:"local_machine_id"`
+		Nonce          string `json:"nonce"`
+
 		// terminal_subscribe, terminal_input: the grid the app drives the terminal at (docs/integrations/terminal.md)
-		Control  *termCtl `json:"control"`
-		Takeover bool     `json:"takeover"`
-		Fit      bool     `json:"fit"`
-		Text     string   `json:"text"`
-		Scroll   int      `json:"scroll"`
-		At       []int    `json:"at"`
+		Control  *termCtl                `json:"control"`
+		Takeover bool                    `json:"takeover"`
+		Fit      bool                    `json:"fit"`
+		Pace     devicewire.TerminalPace `json:"pace"`
+		Text     string                  `json:"text"`
+		Scroll   int                     `json:"scroll"`
+		At       []int                   `json:"at"`
 		// terminal_input: a tap on a terminal the app drives, at a cell of its screen ([column, row], 0-based)
 		Click []int `json:"click"`
 		// fs_watch: the folders of machine_id this browser has open, and whether it shows cwd's Git status (fswatch.go)
@@ -2650,7 +2656,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			msg.Control, msg.Takeover = nil, false
 			c.sendTerm(termControlMessage(msg.MachineID, msg.SessionID, "unsupported", nil, i18n.T(c.lang(), "hub-http.watch_only")))
 		}
-		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil)
+		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil, msg.Pace)
 	case "terminal_input":
 		h.terminalInput(c, msg.MachineID, msg.SessionID, msg.Text, msg.Control, msg.Scroll, msg.At)
 		if len(msg.Click) == 2 {
@@ -2661,6 +2667,10 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		}
 	case "terminal_unsubscribe":
 		h.terminalUnsubscribe(c, msg.MachineID, msg.SessionID)
+	case "terminal_output_auth":
+		h.terminalOutputAuth(ctx, c, msg.MachineID, msg.SessionID, msg.LocalMachineID, msg.Nonce)
+	case "terminal_replay":
+		h.terminalReplay(c, msg.MachineID, msg.SessionID, msg.RequestID, msg.Epoch, msg.AfterSeq)
 	case "fs_watch": // #2439: full devices only, like listing the folders (an answer-only device cannot)
 		if c.role != roleFull {
 			return

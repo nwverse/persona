@@ -289,7 +289,7 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 	}
 	s.cancelTaskSettleTimer(mid, sid)
 	s.clearDoneProgress(ctx, t.ID)
-	s.taskWorks(ctx, t, row.NativeLoop, false)
+	s.taskWorks(ctx, t, row.NativeLoop || row.GoalTurn, false)
 }
 
 // taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
@@ -313,7 +313,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	// A native loop can wake itself. Keep the park until its completed
 	// transcript establishes that its turn advanced the work. Recovering a missed start
 	// is retrospective: it must not erase a wait already reported by this very turn.
-	if nativeLoop && t.Supervision.state(t) == reviewParked {
+	if nativeLoop && (t.Supervision.state(t) == reviewParked || t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil) {
 		return
 	}
 	if keepReportedWait {
@@ -329,6 +329,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	}
 	s.interruptsSoon()          // an interrupted receipt of it reads resumed now (interruptions.go)
 	s.clearTaskCheck(ctx, t.ID) // it judged the work before this turn (task_check.go)
+	s.cancelAgentWaitOnWork(ctx, t)
 	if t.hasTaskRuntime() || t.runtimeBlock != nil {
 		s.taskRuntimeWorking(ctx, t, now)
 	} else {
@@ -1049,7 +1050,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || nativeLoopStart(items).NativeLoopID != "", items, last) {
+		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
@@ -1244,7 +1245,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		}
 	}
 	if read && text != "" && !stopped && current.Supervision.state(current) == reviewParked &&
-		(last.Loop != nil || fire.NativeLoopID != "") {
+		(last.Loop != nil || fire.NativeLoopID != "") && !last.GoalTurn() {
 		began := since
 		if !fire.TS.IsZero() {
 			began = fire.TS

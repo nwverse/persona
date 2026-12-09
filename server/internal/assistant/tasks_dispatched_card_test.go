@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -197,7 +196,7 @@ func TestAutomaticReleaseUpdatesMatchingPendingCard(t *testing.T) {
 }
 
 type dispatchAdmissionTestStore struct {
-	*repositorystore.Store
+	Store       *repositorystore.Store
 	afterCreate func()
 }
 
@@ -209,13 +208,37 @@ func (st *dispatchAdmissionTestStore) CreateTaskPlan(ctx context.Context, plan d
 	return nil
 }
 
+// clearSavedDistinctReasons simulates a plan edit that drops the separation declarations after the planning check,
+// so admission must reject the saved plan too.
+func clearSavedDistinctReasons(t *testing.T, st *dispatchAdmissionTestStore) {
+	t.Helper()
+	rows, err := st.Store.TaskPlans(context.Background(), "conv1")
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("read created plan: %v", err)
+	}
+	row := rows[0]
+	var tasks []PlanTask
+	if err := json.Unmarshal(row.Tasks, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	for i := range tasks {
+		tasks[i].DistinctFrom = nil
+	}
+	raw, err := json.Marshal(tasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Store.UpdateTaskPlan(context.Background(), row.ID, row.State, row.State, raw, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 	ctx := t.Context()
 	const oldSession = "existing-login-agent"
 	const distinctEvidence = "Test infrastructure in a separate checkout"
-	const acceptSeparation = `{"separate":true,"evidence":"` + distinctEvidence + `"}`
 	st := &dispatchAdmissionTestStore{Store: repositorystore.New(todoTestDB(t))}
-	s, f, _ := briefServiceOn(t, st, "Start the login regression work in a separate checkout.")
+	s, f, _ := briefServiceOn(t, overrideRepos(st.Store, st), "Start the login regression work in a separate checkout.")
 	s.mainPlansWait = false
 	old, err := s.createTodo(ctx, "Login compiler fix", "", "conv1", "")
 	if err != nil {
@@ -230,14 +253,9 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 	f.hello.Locale = "en"
 	// A grounded overlap with the old task: since #21213 distinct_from alone no longer makes one.
 	f.dispatchMatch = `{"candidate":1,"proposed_evidence":"login crash","existing_evidence":"Login compiler fix"}`
-	f.dispatchSeparation = acceptSeparation
 	f.mu.Unlock()
-	// The same overlap check passes while making the plan and fails when admission rechecks the saved plan.
-	st.afterCreate = sync.OnceFunc(func() {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.dispatchSeparation = `{"separate":false}`
-	})
+	// Admission rechecks the saved plan after its declarations disappear.
+	st.afterCreate = sync.OnceFunc(func() { clearSavedDistinctReasons(t, st) })
 
 	args := map[string]any{
 		"readonly":      false,
@@ -270,9 +288,6 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 	}
 
 	since := time.Now().UTC()
-	f.mu.Lock()
-	f.dispatchSeparation = acceptSeparation
-	f.mu.Unlock()
 	args["distinct_from"] = []TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence + " keeps the compiler changes isolated."}}
 	args["out_of_bounds"] = []string{"Leave all existing checkouts alone."}
 	started, refused := tool(t, s, "task_plan", briefTask(args))
@@ -290,7 +305,7 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 
 	// Linking records the dispatch with Postgres's clock. The feed's upper bound uses the manager's clock.
 	// Both clocks must reach the update before checking the incremental window against the original card.
-	updated, err := st.TaskPlan(ctx, failed.ID)
+	updated, err := st.Store.TaskPlan(ctx, failed.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +343,7 @@ func TestAutomaticAdmissionCancellationAfterSaveSettlesCard(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	st := &dispatchAdmissionTestStore{Store: repositorystore.New(todoTestDB(t)), afterCreate: cancel}
-	s, f, _ := briefServiceOn(t, st, "Start fixing the login crash.")
+	s, f, _ := briefServiceOn(t, overrideRepos(st.Store, st), "Start fixing the login crash.")
 	s.mainPlansWait = false
 	args, err := json.Marshal(briefTask(map[string]any{"readonly": false}))
 	if err != nil {
@@ -359,7 +374,7 @@ func TestAutomaticAdmissionCancellationAfterSaveSettlesCard(t *testing.T) {
 func TestAutomaticAdmissionRetriesBatchAfterSeparationCheckFails(t *testing.T) {
 	ctx := t.Context()
 	st := &dispatchAdmissionTestStore{Store: repositorystore.New(todoTestDB(t))}
-	s, f, _ := briefServiceOn(t, st, "Investigate the login regression and update the account guide.")
+	s, f, _ := briefServiceOn(t, overrideRepos(st.Store, st), "Investigate the login regression and update the account guide.")
 	s.mainPlansWait = false
 	old, err := s.createTodo(ctx, "Login compiler fix", "", "conv1", "")
 	if err != nil {
@@ -370,24 +385,18 @@ func TestAutomaticAdmissionRetriesBatchAfterSeparationCheckFails(t *testing.T) {
 	}
 	f.setSessions("box", proto.Session{SessionID: "original", MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle})
 	const reason = "Independent validation in a separate checkout"
-	const accepted = `{"separate":true,"evidence":"` + reason + `"}`
 	f.mu.Lock()
 	f.hello.Locale = "en"
 	f.dispatchMatch = `{"candidate":1,"proposed_evidence":"login crash","existing_evidence":"Login compiler fix"}`
-	f.dispatchSeparation = accepted
 	f.mu.Unlock()
-	st.afterCreate = sync.OnceFunc(func() {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.dispatchSeparation = "invalid JSON"
-	})
+	st.afterCreate = sync.OnceFunc(func() { clearSavedDistinctReasons(t, st) })
 
 	research := briefTask(map[string]any{"distinct_from": []TaskDistinctFrom{{TodoID: old.ID, Reason: reason}}})["tasks"].([]map[string]any)[0]
 	guide := briefTask(map[string]any{"title": "Update the account guide", "goal": "Document account settings",
 		"prompt": "Update the account guide.", "readonly": false, "cwd": "/code/guide"})["tasks"].([]map[string]any)[0]
 	args := map[string]any{"tasks": []map[string]any{research, guide}}
 	if msg, refused := tool(t, s, "task_plan", args); !refused {
-		t.Fatalf("expected the unavailable check to hold the batch: %s", msg)
+		t.Fatalf("expected the admission overlap check to hold the batch: %s", msg)
 	}
 	feed, err := s.rawFeed(ctx, "conv1", time.Time{})
 	if err != nil || len(feed) != 1 || feed[0].Kind != feedPlan || todoCount(s) != 1 || len(startsOf(f)) != 0 {
@@ -395,13 +404,10 @@ func TestAutomaticAdmissionRetriesBatchAfterSeparationCheckFails(t *testing.T) {
 	}
 	failed := dispatchedCardPlan(t, feed[0])
 	for _, item := range failed.Tasks {
-		if item.Error != i18n.T(i18n.En, "assistant-tasks.automatic_start_unavailable") {
-			t.Errorf("unavailable check was reported as %q", item.Error)
+		if !strings.Contains(item.Error, "overlaps an existing task") {
+			t.Errorf("admission overlap failure was reported as %q", item.Error)
 		}
 	}
-	f.mu.Lock()
-	f.dispatchSeparation = accepted
-	f.mu.Unlock()
 	result, refused := tool(t, s, "task_plan", args)
 	if refused || planID(t, result) != failed.ID {
 		t.Fatalf("retry did not recover the same batch: %t %s (previous plan %s)", refused, result, failed.ID)

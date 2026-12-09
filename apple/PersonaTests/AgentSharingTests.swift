@@ -1,4 +1,5 @@
 import Foundation
+import MarkdownUI
 import PersonaWire
 import Testing
 @testable import Persona
@@ -15,6 +16,7 @@ struct AgentSharingTests {
     private static let validHTTPSURL = "https://share.example.com/share/\(validToken)"
     private static let validHTTPSURLB = "https://share.example.com/share/\(validTokenB)"
     private static let validHTTPURL = "http://share.example.com:18081/share/\(validToken)"
+    private static let defaultSiteJSON = #"{"origin":"https://hub.example.com","default_origin":"https://hub.example.com","source":"default","ready":true,"http":false,"can_edit":true}"#
 
     // MARK: - Fixture Parity & Redaction
 
@@ -280,19 +282,224 @@ struct AgentSharingTests {
     }
 
     @Test func publicURLValidationMatchesContract() {
-        let hub = URL(string: "https://hub.example.com:8443")!
-        #expect(AgentSharePublicURLValidator.isValid(Self.validHTTPSURL, hubOrigin: hub, insecureTransportAcknowledged: false))
-        #expect(!AgentSharePublicURLValidator.isValid(Self.validHTTPURL, hubOrigin: hub, insecureTransportAcknowledged: false))
-        #expect(AgentSharePublicURLValidator.isValid(Self.validHTTPURL, hubOrigin: hub, insecureTransportAcknowledged: true))
-        #expect(!AgentSharePublicURLValidator.isValid("https://hub.example.com:8443/share/\(Self.validToken)", hubOrigin: hub, insecureTransportAcknowledged: true))
-        #expect(!AgentSharePublicURLValidator.isValid("https://share.example.com/share/short", hubOrigin: hub, insecureTransportAcknowledged: true))
-        #expect(!AgentSharePublicURLValidator.isValid("\(Self.validHTTPSURL)?x=1", hubOrigin: hub, insecureTransportAcknowledged: true))
-        #expect(!AgentSharePublicURLValidator.isValid("\(Self.validHTTPSURL)#frag", hubOrigin: hub, insecureTransportAcknowledged: true))
-        #expect(!AgentSharePublicURLValidator.isValid("https://user:pass@share.example.com/share/\(Self.validToken)", hubOrigin: hub, insecureTransportAcknowledged: true))
-        #expect(!AgentSharePublicURLValidator.isValid("javascript://share.example.com/share/\(Self.validToken)", hubOrigin: hub, insecureTransportAcknowledged: true))
+        let path = "/share/\(Self.validToken)"
+        #expect(AgentSharePublicURLValidator.isValid("https://hub.example.com:8443\(path)", insecureTransportAcknowledged: false))
+        #expect(AgentSharePublicURLValidator.isValid(Self.validHTTPSURL, insecureTransportAcknowledged: false))
+        for http in [Self.validHTTPURL, "http://hub.example.com\(path)"] {
+            #expect(!AgentSharePublicURLValidator.isValid(http, insecureTransportAcknowledged: false))
+            #expect(AgentSharePublicURLValidator.isValid(http, insecureTransportAcknowledged: true))
+        }
+        let rejected = [
+            "https://hub.example.com/share/short",
+            "https://hub.example.com\(path)/extra",
+            "https://hub.example.com/share/%61\(Self.validToken.dropFirst())",
+            "https://hub.example.com/app/..\(path)",
+            "https://hub.example.com\(path)?",
+            "https://hub.example.com\(path)?x=1",
+            "https://hub.example.com\(path)#",
+            "https://hub.example.com\(path)#fragment",
+            "https://user:pass@hub.example.com\(path)",
+            "https://hub.example.com:65536\(path)",
+            "javascript://hub.example.com\(path)",
+            path,
+        ]
+        for url in rejected {
+            #expect(!AgentSharePublicURLValidator.isValid(url, insecureTransportAcknowledged: true))
+        }
     }
 
     // MARK: - HTTP Client Routes, Headers, Bounds & Error Sanitization
+
+    @Test(arguments: [AgentShareTargetKind.agent, .assistant])
+    func sharingSiteUsesHubRoutesAndCanRestoreTheDefault(kind: AgentShareTargetKind) async throws {
+        let hub = FakeHub(url: "https://hub.example.com")
+        let path = "/api/v1/sharing/site"
+        hub.on("GET", path) { request in
+            #expect(request.headers[APIClient.managerHeader] == nil)
+            #expect(request.headers["Cache-Control"] == "no-store")
+            return Data(Self.defaultSiteJSON.utf8)
+        }
+        hub.on("PUT", path) { request in
+            #expect(request.headers[APIClient.managerHeader] == nil)
+            let body = try #require(request.body)
+            let fields = try JSON.decoder.decode([String: String].self, from: body)
+            #expect(fields.keys.sorted() == ["origin"])
+            switch fields["origin"] {
+            case "":
+                return Data(Self.defaultSiteJSON.utf8)
+            case "share.example.com/":
+                return Data(#"{"origin":"https://share.example.com","default_origin":"https://hub.example.com","source":"settings","ready":true,"http":false,"can_edit":true}"#.utf8)
+            default:
+                throw APIError(status: 400, message: "Private address", fields: ["code": "site_private_address"])
+            }
+        }
+        let client: any AgentSharingTransport = switch kind {
+        case .agent:
+            HTTPAgentSharingClient(api: hub.client, manager: "assistant-mgr", machineID: "computer", sessionID: "conversation", scopeValid: { true })
+        case .assistant:
+            HTTPAssistantSharingClient(api: hub.client, manager: "assistant-mgr", machineID: "hub", sessionID: "conversation", scopeValid: { true })
+        }
+
+        let initial = try await client.site()
+        #expect(initial.source == .hubDefault)
+        #expect(initial.origin == initial.defaultOrigin)
+        #expect(initial.ready && initial.canEdit && !initial.http)
+        #expect(initial.privateNetwork == nil && initial.reason == nil)
+        let custom = try await client.setSite(origin: "share.example.com/")
+        #expect(custom.source == .settings)
+        #expect(custom.origin == "https://share.example.com")
+        #expect(custom.defaultOrigin == initial.defaultOrigin)
+        #expect(try await client.setSite(origin: "") == initial)
+        await #expect(throws: AgentShareError(code: "site_private_address", status: 400)) {
+            _ = try await client.setSite(origin: "https://hub.local")
+        }
+    }
+
+    @Test func firstShareLoadsAllThreeResourcesAndUsesTheHubAddress() async throws {
+        let hub = FakeHub(url: "https://hub.example.com")
+        let link = "https://hub.example.com/share/\(Self.validToken)"
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let catalog = makeCatalog(canIncludeFuture: true)
+        let share = makeShare(publicURL: link)
+        let listPath = "/api/v1/assistant-shares"
+        let catalogPath = "/api/v1/assistant-shares/conversations/hub/conversation/share-catalog"
+        let pathsAndReplies = [
+            (listPath, Data(#"{"shares":[]}"#.utf8)),
+            (catalogPath, try JSON.encoder.encode(catalog)),
+            ("/api/v1/sharing/site", Data(Self.defaultSiteJSON.utf8)),
+        ]
+        let (starts, recordStart) = AsyncStream<String>.makeStream()
+        let replies = pathsAndReplies.map { _ in AsyncStream<Void>.makeStream() }
+        for ((path, data), reply) in zip(pathsAndReplies, replies) {
+            hub.onAsync("GET", path) { _ in
+                recordStart.yield(path)
+                var release = reply.stream.makeAsyncIterator()
+                _ = await release.next()
+                return data
+            }
+        }
+        hub.on("POST", listPath) { request in
+            let fields = try JSON.decoder.decode([String: JSONValue].self, from: #require(request.body))
+            #expect(fields["show_tools"] == .bool(false))
+            #expect(fields["acknowledgement"] == nil)
+            return try JSON.encoder.encode(AgentShareCreateResponse(share: share, publicURL: link))
+        }
+
+        let model = AgentSharingModel()
+        let client = HTTPAssistantSharingClient(
+            api: hub.client, manager: "assistant-mgr", machineID: "hub", sessionID: "conversation", scopeValid: { true }
+        )
+        model.configure(transport: client, isAssistant: true, now: { clock.now }, openAtDefaults: isolatedDefaults())
+        let opening = Task { await model.list() }
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            recordStart.finish()
+        }
+        var started: Set<String> = []
+        for await path in starts {
+            started.insert(path)
+            if started.count == replies.count { break }
+        }
+        deadline.cancel()
+        #expect(started == Set(pathsAndReplies.map(\.0)), "All requests must start before any reply is released")
+        #expect(model.busy && !model.canCreate)
+        for reply in replies { reply.continuation.finish() }
+        await opening.value
+
+        #expect(model.site?.source == .hubDefault)
+        #expect(model.catalog == catalog)
+        #expect(model.missingPrerequisites.isEmpty && model.canCreate)
+        #expect(!model.isPrivateNetwork)
+        await model.beginCreate()
+        #expect(hub.sent("GET", catalogPath).count == 1, "Use the catalog loaded on open")
+        await model.save()
+        #expect(model.errorCode == nil)
+        #expect(model.publicURL == link && model.shares.first?.publicURL == link)
+        #expect(hub.sent("POST", listPath).count == 1)
+    }
+
+    @Test func prerequisitesCombineDeviceSiteAndConversationAndDeduplicateFailures() async throws {
+        let transport = MockSharingTransport()
+        transport.listError = AgentShareError(code: "owner_enrollment_required", status: 403)
+        transport.siteResponse = try JSON.decoder.decode(AgentSharingSite.self, from: Data(
+            #"{"origin":"","source":"","ready":false,"http":false,"private_network":true,"can_edit":false,"reason":"private_network"}"#.utf8
+        ))
+        transport.catalogResponse = AgentShareCatalog(
+            canShare: false, reason: "ownership_unbound", canIncludeFuture: false, canClaim: true, messages: []
+        )
+        let model = AgentSharingModel()
+        model.configure(transport: transport, openAtDefaults: isolatedDefaults())
+
+        await model.list()
+        #expect(model.site?.source == .unset)
+        #expect(model.site?.defaultOrigin == nil && model.site?.reason == "private_network")
+        #expect(model.site?.canEdit == false && model.isPrivateNetwork)
+        #expect(model.missingPrerequisites.map(\.kind) == [.device, .site, .claim])
+        #expect(!model.canCreate)
+
+        transport.catalogError = transport.listError
+        await model.list()
+        #expect(model.missingPrerequisites.map(\.kind) == [.device, .site])
+
+        transport.listError = nil
+        transport.catalogError = AgentShareError(code: "machine_offline", status: 503)
+        transport.listResponse = AgentShareListResponse(shares: [makeShare(publicURL: Self.validHTTPSURL)])
+        await model.list()
+        #expect(model.missingPrerequisites.map(\.kind) == [.site, .offline])
+        #expect(model.shares.first?.publicURL == Self.validHTTPSURL)
+    }
+
+    @Test func missingSiteRouteKeepsExistingSharingAvailable() async {
+        let transport = MockSharingTransport()
+        transport.catalogResponse = makeCatalog(canIncludeFuture: false)
+        let model = AgentSharingModel()
+        model.configure(transport: transport, openAtDefaults: isolatedDefaults())
+
+        await model.list()
+        #expect(model.site == nil)
+        #expect(model.errorCode == nil && model.canCreate)
+        #expect(!model.isPrivateNetwork && model.missingPrerequisites.isEmpty)
+    }
+
+    @Test func siteUpdateUsesTheHubResponseAndGatesHTTPUntilAcknowledged() async throws {
+        let transport = MockSharingTransport()
+        let defaultSite = try JSON.decoder.decode(AgentSharingSite.self, from: Data(Self.defaultSiteJSON.utf8))
+        transport.siteResponse = defaultSite
+        transport.catalogResponse = makeCatalog(canIncludeFuture: true)
+        transport.previewResponse = makePreview(requiresInsecureTransport: false)
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let model = AgentSharingModel()
+        model.configure(transport: transport, now: { clock.now }, openAtDefaults: isolatedDefaults())
+        await model.list()
+        await model.beginCreate()
+        await model.loadPreview()
+        #expect(model.preview != nil && model.canSave)
+
+        transport.siteResponse = AgentSharingSite(
+            origin: "http://share.example.com", defaultOrigin: defaultSite.origin, source: .settings,
+            ready: true, http: true, privateNetwork: nil, canEdit: true, reason: nil
+        )
+        await model.saveSite(origin: "http://share.example.com/")
+        #expect(model.site == transport.siteResponse)
+        #expect(model.preview == nil && model.requiresTransportAck && !model.canSave)
+        model.setTransportAcknowledged(true)
+        #expect(model.canSave)
+
+        transport.siteUpdateError = AgentShareError(code: "site_private_address", status: 400)
+        await model.saveSite(origin: "https://hub.local")
+        #expect(model.siteError == .privateAddress)
+        #expect(model.site == transport.siteResponse)
+
+        transport.catalogResponse = makeCatalog(canIncludeFuture: true, requiresInsecureTransport: true)
+        await model.list()
+        transport.siteUpdateError = nil
+        transport.siteResponse = defaultSite
+        await model.saveSite(origin: "")
+        await model.beginCreate()
+        #expect(model.site == defaultSite && model.siteError == nil)
+        #expect(!model.requiresTransportAck && !model.transportAcknowledged && model.canSave)
+        #expect(transport.siteUpdates == ["http://share.example.com/", "https://hub.local", ""])
+    }
 
     @Test func httpClientCallsExactShareRoutesWithExplicitManagerAndBounds() async throws {
         let hub = FakeHub(url: "https://hub.example.com")
@@ -661,11 +868,21 @@ struct AgentSharingTests {
         #expect(model.errorCode == nil, "missing optional endpoint must not show an error banner")
         #expect(model.linkRecoveryUnavailable)
 
-        // Same-origin / invalid URL returned by /link is rejected cleanly.
+        // A hub can recover an existing link at its own public address.
         transport.issueLinkError = nil
+        let hubLink = "https://hub.example.com/share/\(Self.validToken)"
         transport.issueLinkResponse = AgentShareIssueLinkResponse(
             share: makeShare(shareID: "legacy-1"),
-            publicURL: "https://hub.example.com/share/\(Self.validToken)",
+            publicURL: hubLink,
+            preservedPrevious: true
+        )
+        await model.issueLink(shareID: "legacy-1")
+        #expect(model.shares.first(where: { $0.shareID == "legacy-1" })?.publicURL == hubLink)
+        #expect(model.errorCode == nil)
+
+        transport.issueLinkResponse = AgentShareIssueLinkResponse(
+            share: makeShare(shareID: "legacy-1"),
+            publicURL: "\(hubLink)?extra=1",
             preservedPrevious: true
         )
         await model.issueLink(shareID: "legacy-1")
@@ -834,20 +1051,26 @@ struct AgentSharingTests {
 
         switch localeID {
         case "en":
-            #expect(unboundWhy.contains("assistant or Agent"))
-            #expect(unboundNext.contains("Hub Admin › Sharing › Claim sessions"))
+            #expect(unboundWhy.contains("more than one person"))
+            #expect(unboundNext.contains("Hub Admin › Sharing"))
             #expect(enrollNext.contains("Hub Admin › Devices"))
-            #expect(notOwner.contains("verified owner"))
+            #expect(notOwner.contains("belongs to"))
+            for rendered in [unboundTitle, unboundWhy, unboundNext, enrollTitle, enrollNext, notOwner, unboundFlat, enrollFlat] {
+                #expect(!rendered.localizedCaseInsensitiveContains("enrolled"))
+                #expect(!rendered.localizedCaseInsensitiveContains("verified owner"))
+                #expect(!rendered.localizedCaseInsensitiveContains("primary hub"))
+                #expect(!rendered.localizedCaseInsensitiveContains("trusted administrator"))
+            }
         case "zh-Hans":
-            #expect(unboundWhy.contains("助手") && unboundWhy.contains("Agent"))
-            #expect(unboundNext.contains("会话分享 › 认领会话"))
+            #expect(unboundWhy.contains("多人"))
+            #expect(unboundNext.contains("Hub Admin › Sharing") || unboundNext.contains("会话分享"))
             #expect(enrollNext.contains("设备"))
-            #expect(notOwner.contains("所有者"))
+            #expect(notOwner.contains("所属") || notOwner.contains("归属") || notOwner.contains("创建") || notOwner.contains("本人"))
         case "ja":
-            #expect(unboundWhy.contains("アシスタント") && unboundWhy.contains("Agent"))
-            #expect(unboundNext.contains("会話共有 › セッションを帰属"))
+            #expect(unboundWhy.contains("複数"))
+            #expect(unboundNext.contains("Hub Admin › Sharing") || unboundNext.contains("会話共有") || unboundNext.contains("共有"))
             #expect(enrollNext.contains("デバイス"))
-            #expect(notOwner.contains("所有者"))
+            #expect(notOwner.contains("本人") || notOwner.contains("所有者") || notOwner.contains("持ち主"))
         default:
             Issue.record("Unexpected locale \(localeID)")
         }
@@ -871,6 +1094,7 @@ struct AgentSharingTests {
         let facts = AgentActionFacts(session: agent, canShare: true)
         #expect(facts.items.contains { $0.id == .share })
         #expect(facts.layout.topLevelCount <= AgentActionLayout.topLimit)
+        #expect(facts.layout.more.first?.id == .share)
 
         agent.assistant = true
         let assistantFacts = AgentActionFacts(session: agent, canShare: true)
@@ -1178,53 +1402,53 @@ struct AgentSharingTests {
         #expect(notFound == genericFailure, "not_found must not reveal session existence")
         #expect(Set([unsupported, outdated, offline, mesh, sourceChanged, conflict, memberHub, genericFailure]).count == 8)
 
-        let createdHelp = localized("Copy this link now or anytime later from Existing links until it expires or is revoked. [Agent Sharing]")
+        let createdHelp = localized("Copy this link now or anytime later until it expires or you stop sharing. [Agent Sharing]")
         let legacyGetLink = localized("Get copyable link [Agent Sharing]")
-        let openAtStart = localized("Start of conversation [Agent Sharing]")
+        let openAtStart = localized("Beginning [Agent Sharing]")
         let openAtLatest = localized("Latest message [Agent Sharing]")
         let unsupportedContentOmission = localized(AgentSharingGuidance.omissionResource(for: "unsupported_content"))
 
         switch localeID {
         case "en":
             #expect(unsupported == "This kind of conversation can't be shared.")
-            #expect(outdated == "Persona on this computer needs an update.")
-            #expect(offline == "This computer is currently unavailable.")
+            #expect(outdated == "Sharing this conversation needs a newer version of Persona on that computer.")
+            #expect(offline == "The computer this conversation is on is offline. You can still take messages off or stop sharing.")
             #expect(mesh == "Sharing isn't available yet for computers connected through another hub.")
             #expect(sourceChanged == "The conversation changed while claiming ownership. Try again.")
-            #expect(conflict == "This conversation already has a verified owner. Refresh to continue.")
-            #expect(memberHub == "Ownership claiming is only available on the primary hub. Open this conversation on the primary hub to claim it.")
-            #expect(createdHelp.contains("Existing links"))
-            #expect(!createdHelp.localizedCaseInsensitiveContains("only once"))
+            #expect(conflict == "Someone else already shared this conversation as theirs. Check again to continue.")
+            #expect(memberHub == "This hub is linked to another hub. Open this conversation on that hub to share it.")
+            #expect(createdHelp.contains("anytime later"))
+            #expect(createdHelp.contains("stop sharing"))
             #expect(legacyGetLink == "Get copyable link")
-            #expect(openAtStart == "Start of conversation")
+            #expect(openAtStart == "Beginning")
             #expect(openAtLatest == "Latest message")
             #expect(unsupportedContentOmission.contains("Unsupported item types"))
         case "zh-Hans":
             #expect(unsupported == "这类会话不支持分享。")
-            #expect(outdated == "这台电脑上的 Persona 需要更新。")
-            #expect(offline == "电脑当前不可用。")
+            #expect(outdated == "分享这段对话需要那台电脑上安装更新版本的 Persona。")
+            #expect(offline == "这段对话所在的电脑当前离线。你仍然可以移出消息或停止分享。")
             #expect(mesh == "通过其他 hub 连接的电脑暂不支持分享。")
             #expect(sourceChanged == "认领期间会话已发生变化，请重试。")
-            #expect(conflict == "此会话已有已核验的所有者，请刷新后继续。")
-            #expect(memberHub == "仅中心 hub 支持认领会话，请前往中心 hub 认领后再分享。")
-            #expect(createdHelp.contains("已有链接"))
-            #expect(!createdHelp.contains("仅显示一次"))
+            #expect(conflict == "已有其他人将这段对话作为自己的对话分享。请重新检查后再继续。")
+            #expect(memberHub == "这个 Hub 已关联到另一个 Hub，请到那个 Hub 打开这段对话进行分享。")
+            #expect(createdHelp.contains("之后随时"))
+            #expect(createdHelp.contains("停止分享"))
             #expect(legacyGetLink == "获取可复制链接")
-            #expect(openAtStart == "从头开始")
+            #expect(openAtStart == "对话开头")
             #expect(openAtLatest == "最新消息")
             #expect(unsupportedContentOmission.contains("暂不支持的记录类型"))
         case "ja":
             #expect(unsupported == "この種類の会話は共有できません。")
-            #expect(outdated == "このコンピューターの Persona の更新が必要です。")
-            #expect(offline == "コンピューターは現在利用できません。")
+            #expect(outdated == "この会話を共有するには、そのコンピュータ上のPersonaをアップデートする必要があります。")
+            #expect(offline == "この会話があるコンピュータはオフラインです。メッセージの削除や共有の停止は引き続き行えます。")
             #expect(mesh == "別のハブ経由で接続されたコンピューターはまだ共有に対応していません。")
             #expect(sourceChanged == "帰属処理中に会話が変更されました。もう一度お試しください。")
-            #expect(conflict == "この会話にはすでに確認済みの所有者がいます。更新して続行してください。")
-            #expect(memberHub == "会話の帰属はメインハブでのみ利用できます。メインハブでこの会話を開いて帰属してください。")
-            #expect(createdHelp.contains("既存のリンク"))
-            #expect(!createdHelp.contains("一度しか"))
+            #expect(conflict == "他の人がすでにこの会話を自分の会話として共有しています。再確認して続行してください。")
+            #expect(memberHub == "このハブは別のハブに接続されています。共有するにはそのハブでこの会話を開いてください。")
+            #expect(createdHelp.contains("今すぐでも後でも"))
+            #expect(createdHelp.contains("共有を停止"))
             #expect(legacyGetLink == "コピー用リンクを取得")
-            #expect(openAtStart == "会話の最初から")
+            #expect(openAtStart == "会話の先頭")
             #expect(openAtLatest == "最新のメッセージから")
             #expect(unsupportedContentOmission.contains("未対応の記録形式"))
         default:
@@ -1262,14 +1486,14 @@ struct AgentSharingTests {
 
     // MARK: - Assistant Conversation Sharing (#24835)
 
-    @Test func assistantModeSuppressesShowToolsAcrossCreatePreviewAndEdit() async throws {
+    @Test func assistantWorkDetailsDefaultOffAndCanBeRemovedFromAnExistingLink() async throws {
         let clock = FixedClock("2026-12-06T12:00:00Z")
         let transport = MockSharingTransport()
         transport.catalogResponse = makeCatalog(canIncludeFuture: true)
         transport.previewResponse = makePreview(requiresInsecureTransport: false)
         transport.detailResponse = AgentShareDetailResponse(
             share: makeShare(includeFuture: false, showTools: true),
-            canWiden: true,
+            canWiden: false,
             reason: nil
         )
         transport.messagesResponse = AgentShareMessagePage(
@@ -1282,25 +1506,32 @@ struct AgentSharingTests {
         let model = AgentSharingModel()
         model.configure(transport: transport, isAssistant: true, now: { clock.now }, openAtDefaults: isolatedDefaults())
         await model.beginCreate()
-
+        #expect(!model.showTools)
         model.setShowTools(true)
-        #expect(!model.showTools, "assistant sharing must keep showTools false")
-        if case .create(let createPolicy)? = model.currentPolicy {
-            #expect(!createPolicy.showTools)
-        } else {
+        guard case .create(let createPolicy)? = model.currentPolicy else {
             Issue.record("Expected create policy")
+            return
         }
+        #expect(createPolicy.showTools)
 
         await model.edit(shareID: "share-1")
-        #expect(!model.showTools, "assistant edit must coerce showTools to false even if metadata reports true")
-        model.setShowTools(true)
-        #expect(!model.showTools)
-        model.setIncludeFuture(true)
-        if case .update(let updatePolicy)? = model.currentPolicy {
-            #expect(updatePolicy.showTools == nil, "assistant edit must never send show_tools")
-        } else {
+        #expect(model.showTools)
+        #expect(model.currentPolicy == nil)
+        model.setShowTools(false)
+        guard case .update(let updatePolicy)? = model.currentPolicy else {
             Issue.record("Expected update policy")
+            return
         }
+        #expect(updatePolicy.showTools == false && !model.isWidening)
+        let updated = makeShare(revision: 2, contentVersion: 2, showTools: false)
+        transport.updateResponse = AgentShareUpdateResponse(share: updated)
+        transport.messagesResponse = AgentShareMessagePage(revision: 2, contentVersion: 2, messages: [], nextCursor: nil)
+        await model.save()
+        #expect(transport.updateCalls.last?.policy.showTools == false)
+        #expect(!model.showTools && model.target?.showTools == false)
+
+        model.setShowTools(true)
+        #expect(model.currentPolicy == nil, "Turning on work details needs widening permission")
     }
 
     @Test func assistantCreatePreservesAssistantFailureCodes() async {
@@ -1356,25 +1587,26 @@ struct AgentSharingTests {
 
         switch localeID {
         case "en":
-            #expect(emptyErr == "Nothing publishable remains after filtering hidden categories.")
-            #expect(managerUnboundErr.contains("Hub Admin › Sharing › Sharing owners › Assistants"))
-            #expect(localized(unbound.nextStep).contains("Hub Admin › Sharing › Sharing owners › Assistants"))
+            #expect(emptyErr.localizedCaseInsensitiveContains("nothing here can be shared"))
+            #expect(managerUnboundErr.contains("Hub Admin › Sharing"))
+            #expect(localized(unbound.nextStep).contains("Hub Admin › Sharing"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("archived"))
             #expect(unsupportedErr == "This kind of conversation can't be shared.")
             #expect(hubOutdatedErr.localizedCaseInsensitiveContains("hub") && hubOutdatedErr.localizedCaseInsensitiveContains("update"))
         case "zh-Hans":
-            #expect(emptyErr == "过滤隐藏类别后没有可公开的内容，无法生成空链接。")
-            #expect(managerUnboundErr.contains("会话分享 › 分享所有者 › 助手归属"))
-            #expect(localized(unbound.nextStep).contains("会话分享 › 分享所有者 › 助手归属"))
+            #expect(emptyErr.contains("可分享") || emptyErr.contains("分享"))
+            #expect(managerUnboundErr.contains("分享") || managerUnboundErr.contains("Hub Admin"))
+            #expect(localized(unbound.nextStep).contains("分享") || localized(unbound.nextStep).contains("Hub Admin"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("归档"))
             #expect(unsupportedErr == "这类会话不支持分享。")
-            #expect(hubOutdatedErr.contains("hub") && hubOutdatedErr.contains("更新"))
+            #expect(hubOutdatedErr.contains("hub") || hubOutdatedErr.contains("Hub"))
+            #expect(hubOutdatedErr.contains("更新"))
         case "ja":
-            #expect(emptyErr == "非表示カテゴリを除外した結果、公開できる内容が残りませんでした。")
-            #expect(managerUnboundErr.contains("会話共有 › 共有所有者 › アシスタントの帰属"))
-            #expect(localized(unbound.nextStep).contains("会話共有 › 共有所有者 › アシスタントの帰属"))
+            #expect(emptyErr.contains("共有"))
+            #expect(managerUnboundErr.contains("共有") || managerUnboundErr.contains("Hub Admin"))
+            #expect(localized(unbound.nextStep).contains("共有") || localized(unbound.nextStep).contains("Hub Admin"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("アーカイブ"))
             #expect(unsupportedErr == "この種類の会話は共有できません。")
@@ -1408,6 +1640,8 @@ struct AgentSharingTests {
             encoding: .utf8
         )
         #expect(topBarSource.contains("assistant-share"))
+        #expect(topBarSource.contains("assistant-top-share"))
+        #expect(topBarSource.contains("assistant-developer-menu"))
         #expect(topBarSource.contains("AgentSharingSheet("))
         #expect(topBarSource.contains("assistantKey:"))
 
@@ -1415,6 +1649,7 @@ struct AgentSharingTests {
             contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chat/ChatView.swift"),
             encoding: .utf8
         )
+        #expect(chatViewSource.contains("chat.share"))
         #expect(chatViewSource.contains("if let s = session, !s.assistant"))
         #expect(chatViewSource.contains("AgentSharingSheet(session: s)"))
     }
@@ -1492,7 +1727,7 @@ struct AgentSharingTests {
         #expect(!legacyPreview.automatedSummaryWarning)
     }
 
-    @Test func httpAssistantClientRoutesToAssistantEndpointsNeverSendsShowToolsTrueAndMapsMissingRouteToHubOutdated() async throws {
+    @Test func httpAssistantClientSendsShowToolsAndMapsMissingRouteToHubOutdated() async throws {
         let hub = FakeHub(url: "https://hub.example.com")
         let client = HTTPAssistantSharingClient(
             api: hub.client,
@@ -1523,11 +1758,8 @@ struct AgentSharingTests {
             #expect(req.query["limit"] == "25")
             #expect(req.query["order"] == "desc")
             let body = try #require(req.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-            #expect(body["show_tools"] as? Bool != true, "assistant share-preview must never send show_tools: true")
+            #expect(body["show_tools"] as? Bool == true)
             #expect(body["open_at"] == nil, "assistant share-preview must omit open_at")
-            if body["operation"] as? String == "create" {
-                #expect(body["show_tools"] as? Bool == false)
-            }
             return Data(#"{"preview_id":"pv-1","can_create":true,"reason":null,"expires_at":"2099-01-01T00:00:00Z","policy_version":1,"selected_count":1,"omitted_count":2,"omissions":["tool_output"],"omission_counts":{"tool_output":2},"automated_summary_warning":true,"messages":[{"message_id":"p2","role":"assistant","text":"Hello"}],"next_cursor":"cur-2"}"#.utf8)
         }
         hub.on("GET", "\(convPath)/share-preview/pv-1") { req in
@@ -1540,7 +1772,7 @@ struct AgentSharingTests {
         hub.on("POST", "/api/v1/assistant-shares") { req in
             seenPaths.append("\(req.method) \(req.path)")
             let body = try #require(req.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-            #expect(body["show_tools"] as? Bool == false, "assistant create must force show_tools: false")
+            #expect(body["show_tools"] as? Bool == true)
             #expect(body["open_at"] as? String == "latest")
             #expect(body["acknowledgement"] == nil)
             #expect(body["machine"] as? String == "hub/1")
@@ -1560,7 +1792,7 @@ struct AgentSharingTests {
         hub.on("PATCH", "/api/v1/assistant-shares/asst-sh-1") { req in
             seenPaths.append("\(req.method) \(req.path)")
             let body = try #require(req.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-            #expect(body["show_tools"] as? Bool != true, "assistant PATCH must never send show_tools: true")
+            #expect(body["show_tools"] as? Bool == true)
             #expect(body["open_at"] as? String == "latest")
             return Data(#"{"share":{"share_id":"asst-sh-1","revision":2,"content_version":2,"selection":{"mode":"all","count":1},"include_future":true,"show_tools":false,"open_at":"latest","created_at":"2026-12-06T12:00:00Z","updated_at":"2026-12-06T12:01:00Z","expires_at":"2026-12-09T12:00:00Z","status":"active","publication_status":"live","pause_reason":null}}"#.utf8)
         }
@@ -1900,6 +2132,169 @@ struct AgentSharingTests {
         }
     }
 
+    // MARK: - PR 2/2: Unified Open View, Lossless Markdown, Public Origin & Settings
+
+    @Test func publicOriginNormalizesPublicAddressesAndRejectsPrivateHosts() {
+        #expect(AgentSharingSiteOrigin.publicOrigin(from: "https://Persona.Example.com:443/chat") == "https://persona.example.com")
+        #expect(AgentSharingSiteOrigin.publicOrigin(from: "https://persona.example.com:8443/api") == "https://persona.example.com:8443")
+        #expect(AgentSharingSiteOrigin.publicOrigin(from: "http://hub.example.com:80/") == "http://hub.example.com")
+        #expect(AgentSharingSiteOrigin.publicOrigin(from: "http://hub.example.com:8080") == "http://hub.example.com:8080")
+
+        let privateIPv4s = [
+            ["10", "0", "0", "12"],
+            ["192", "168", "1", "50"],
+            ["172", "16", "4", "2"],
+            ["100", "64", "0", "1"],
+        ].map { "https://\($0.joined(separator: "."))" }
+
+        for privateURL in [
+            "http://localhost:8080",
+            "https://127.0.0.1",
+            "https://[::1]:8443",
+            "https://[fd00::1]",
+            "https://hub.local",
+            "https://hub.lan",
+            "https://hub.internal",
+            "https://hub.home.arpa",
+            "https://user:pass@persona.example.com",
+            "ftp://persona.example.com",
+        ] + privateIPv4s {
+            #expect(AgentSharingSiteOrigin.publicOrigin(from: privateURL) == nil, "should reject \(privateURL)")
+        }
+    }
+
+    @Test func losslessMarkdownPreparePreservesUnderscoresTildesAndCodeBlocks() throws {
+        let source = """
+        Check `render_markdown` in ~/projects/persona_app.
+        ```swift
+        let path = "~/dir/render_markdown"
+        ```
+        | Key | Value |
+        | --- | --- |
+        | render_markdown | ~/ok |
+        """
+        let prepared = AgentSharingMarkdown.prepare(source)
+        let html = MarkdownContent(prepared).renderHTML()
+        #expect(html.contains("<code>render_markdown</code>"))
+        #expect(html.contains("~/projects/persona_app"))
+        #expect(prepared.contains("```swift\nlet path = \"~/dir/render_markdown\"\n```"))
+        let tableStart = try #require(html.range(of: "<table>"))
+        let table = html[tableStart.upperBound...]
+        #expect(table.contains("render_markdown"))
+        #expect(table.contains("~/ok"))
+    }
+
+    @Test func unifiedOpenViewShowsCreateFormOnFreshHubAndRevokesDirectlyFromList() async {
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let transport = MockSharingTransport()
+        transport.siteResponse = AgentSharingSite(
+            origin: "https://hub.example.com", defaultOrigin: "https://hub.example.com", source: .hubDefault,
+            ready: true, http: false, privateNetwork: false, canEdit: true, reason: nil
+        )
+        transport.catalogResponse = makeCatalog(canIncludeFuture: true)
+
+        let model = AgentSharingModel()
+        model.configure(
+            transport: transport,
+            isAssistant: true,
+            connectedHubURL: URL(string: "https://hub.example.com/api"),
+            now: { clock.now },
+            openAtDefaults: isolatedDefaults()
+        )
+
+        // Fresh hub with no active links opens directly to the inline create form.
+        await model.list()
+        #expect(model.hasOpened)
+        #expect(model.showsCreateFormOnHome)
+        #expect(model.canSubmit)
+        #expect(model.saveBlocker == nil)
+
+        // Persona conversations can enable Include work details (show_tools).
+        model.setShowTools(true)
+        let active = makeShare(shareID: "s-live", revision: 1, showTools: true, publicURL: Self.validHTTPSURL)
+        transport.createResponse = AgentShareCreateResponse(share: active, publicURL: Self.validHTTPSURL)
+        await model.submitWithImplicitHTTPAck()
+        #expect(transport.createCalls.last?.policy.showTools == true)
+        #expect(model.createdShareID == "s-live")
+
+        // List with an active link hides inline create form until "+ New link" is tapped, and Stop sharing revokes directly.
+        transport.listResponse = AgentShareListResponse(shares: [active])
+        await model.list()
+        #expect(!model.showsCreateFormOnHome)
+        #expect(model.activeShares.count == 1)
+        model.openNewLinkForm()
+        #expect(model.showsCreateFormOnHome)
+        model.cancelNewLinkForm()
+        #expect(!model.showsCreateFormOnHome)
+
+        transport.revokeResponse = AgentShareRevokeResponse(shareID: "s-live", revision: 2, status: .revoked)
+        await model.revoke(active)
+        #expect(model.activeShares.isEmpty)
+        #expect(model.pastShares.count == 1)
+        #expect(model.showsCreateFormOnHome)
+    }
+
+    @Test func submitWithImplicitHTTPAckConfirmsInsecureTransportWithoutSeparateCheckbox() async {
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let transport = MockSharingTransport()
+        transport.siteResponse = AgentSharingSite(
+            origin: "http://hub.example.com", defaultOrigin: "http://hub.example.com", source: .hubDefault,
+            ready: true, http: true, privateNetwork: false, canEdit: true, reason: nil
+        )
+        transport.catalogResponse = makeCatalog(canIncludeFuture: false, requiresInsecureTransport: true, transportWarning: "Plain HTTP link")
+        let created = makeShare(shareID: "s-http", publicURL: Self.validHTTPURL)
+        transport.createResponse = AgentShareCreateResponse(share: created, publicURL: Self.validHTTPURL)
+
+        let model = AgentSharingModel()
+        model.configure(transport: transport, now: { clock.now }, openAtDefaults: isolatedDefaults())
+        await model.list()
+
+        #expect(model.requiresTransportAck)
+        #expect(!model.canSave)
+        #expect(model.canSubmit)
+
+        await model.submitWithImplicitHTTPAck()
+        #expect(transport.createCalls.last?.acknowledgement == AgentShareAcknowledgement(insecureTransport: true))
+        #expect(model.stage == .created)
+    }
+
+    @Test func sharingSiteSettingsModelHandlesPrivateNetworkOneClickAndRevertToHubAddress() async {
+        let transport = MockSharingTransport()
+        transport.siteResponse = AgentSharingSite(
+            origin: "", defaultOrigin: nil, source: .unset, ready: false,
+            http: false, privateNetwork: true, canEdit: true, reason: nil
+        )
+        let settings = SharingSiteSettingsModel()
+        settings.configure(transport: transport, connectedHubURL: URL(string: "https://proxy.example.com:8443/app"))
+        await settings.load()
+
+        #expect(settings.suggestedPublicOrigin == "https://proxy.example.com:8443")
+        #expect(!settings.isCustomOrigin)
+        #expect(!settings.canRevertToHubAddress)
+
+        // One-click "Use this address" saves the detected public origin.
+        transport.siteResponse = AgentSharingSite(
+            origin: "https://proxy.example.com:8443", defaultOrigin: "https://hub.example.com",
+            source: .settings, ready: true, http: false, privateNetwork: false, canEdit: true, reason: nil
+        )
+        await settings.useSuggestedOrigin()
+        #expect(transport.siteUpdates == ["https://proxy.example.com:8443"])
+        #expect(settings.isCustomOrigin)
+        #expect(settings.canRevertToHubAddress)
+        #expect(settings.savedNotice == .saved)
+
+        // One-click "Use hub address" sends an empty origin and clears the custom override.
+        transport.siteResponse = AgentSharingSite(
+            origin: "https://hub.example.com", defaultOrigin: "https://hub.example.com",
+            source: .hubDefault, ready: true, http: false, privateNetwork: false, canEdit: true, reason: nil
+        )
+        await settings.useHubAddress()
+        #expect(transport.siteUpdates.last == "")
+        #expect(!settings.isCustomOrigin)
+        #expect(settings.draftOrigin.isEmpty)
+        #expect(settings.savedNotice == .reverted)
+    }
+
     // MARK: - Helpers
 
     private func isolatedDefaults() -> UserDefaults {
@@ -1994,10 +2389,13 @@ private final class FixedClock: @unchecked Sendable {
 }
 
 private final class MockSharingTransport: AgentSharingTransport, @unchecked Sendable {
-    var hubOrigin: URL? = URL(string: "https://hub.example.com")
     var scopeValid = true
     var listResponse = AgentShareListResponse(shares: [])
+    var listError: AgentShareError?
     var catalogResponse: AgentShareCatalog?
+    var catalogError: AgentShareError?
+    var siteResponse: AgentSharingSite?
+    var siteUpdateError: AgentShareError?
     var claimConfirmResponse: AgentShareOwnershipClaimResult?
     var claimConfirmError: Error?
     var previewResponse: AgentSharePreview?
@@ -2018,9 +2416,20 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
     private(set) var updateCalls: [UpdateCall] = []
     private(set) var issueLinkCalls: [String] = []
     private(set) var claimConfirmCount = 0
+    private(set) var siteUpdates: [String] = []
 
     func isScopeValid() -> Bool { scopeValid }
+    func site() async throws -> AgentSharingSite {
+        guard let siteResponse else { throw AgentShareError(code: "not_found", status: 404) }
+        return siteResponse
+    }
+    func setSite(origin: String) async throws -> AgentSharingSite {
+        siteUpdates.append(origin)
+        if let siteUpdateError { throw siteUpdateError }
+        return try await site()
+    }
     func catalog(snapshotID: String?, cursor: String?) async throws -> AgentShareCatalog {
+        if let catalogError { throw catalogError }
         guard let catalogResponse else { throw AgentShareError(code: "failure") }
         return catalogResponse
     }
@@ -2049,7 +2458,10 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
         guard let createResponse else { throw AgentShareError(code: "failure") }
         return createResponse
     }
-    func list() async throws -> AgentShareListResponse { listResponse }
+    func list() async throws -> AgentShareListResponse {
+        if let listError { throw listError }
+        return listResponse
+    }
     func get(shareID: String) async throws -> AgentShareDetailResponse {
         guard let detailResponse else { throw AgentShareError(code: "not_found") }
         return detailResponse

@@ -11,7 +11,6 @@ import { defaultManager, useChosenManager, useShownManager } from "../../lib/man
 import { multiManager, useRoster } from "../../lib/managers";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
-import { useStore } from "../../lib/store";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { Button, cx, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -31,7 +30,7 @@ import {
   isTerminalTaskPhase,
   listTasks,
   parseCoreTaskPhase,
-  resolveTasksCapability,
+  resolveTargetTasksCapability,
   setCachedTaskList,
   shouldContinueTaskPaging,
   subscribeTaskCache,
@@ -40,7 +39,7 @@ import {
   taskStatusLabel,
   tasksSearchOnHub,
   taskPhaseTone,
-  taskWaitKey,
+  taskWaitWords,
   type TaskListFilter,
   type TaskSummary,
 } from "../../features/tasks";
@@ -80,17 +79,11 @@ function writeTasksViewPref(mode: TasksViewMode): void {
 }
 
 function waitSummary(task: TaskSummary): string {
-  if (!task.wait) return "";
-  const reason = task.wait.reason?.trim();
-  if (reason) return reason;
-  const kind = taskWaitKey(task.wait);
-  return kind ? t(`tasks-core.wait_${kind}`) : "";
+  return taskWaitWords(task.wait);
 }
 
 export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSidebar }: TasksBasicPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
-  const features = useStore((s) => s.features);
-  const assistant = useStore((s) => s.assistant);
   const roster = useRoster();
   const chosenManager = useChosenManager();
   const shownManager = useShownManager();
@@ -99,29 +92,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
 
   // In a multi-manager hub, omitting the target would read an aggregate even on the default assistant's page.
   const listManager = isMultiManager ? shownManager : (chosenManager ?? undefined);
-  const detailManager = routeManager?.trim() || listManager || defaultManager();
-
-  const listCapability = useMemo(
-    () =>
-      resolveTasksCapability({
-        features,
-        assistant,
-        roster,
-        targetManager: shownManager,
-      }),
-    [features, assistant, roster, shownManager],
-  );
-
-  const detailCapability = useMemo(
-    () =>
-      resolveTasksCapability({
-        features,
-        assistant,
-        roster,
-        targetManager: detailManager,
-      }),
-    [features, assistant, roster, detailManager],
-  );
+  const detailCapability = resolveTargetTasksCapability({ roster, linkManager: routeManager, selectedManager: listManager });
+  const detailManager = detailCapability.manager ?? defaultManager();
 
   const [filter, setFilter] = useState<TaskListFilter>("active");
   const apiFilter = taskListApiFilter(filter);
@@ -354,14 +326,15 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     }
   }, [listManager, filter, apiFilter, search, owner]);
 
-  const canWriteList = !listCapability.known || listCapability.canWrite;
+  const listCapability = resolveTargetTasksCapability({ roster, selectedManager: listManager, readError: listError });
+  const canWriteList = listCapability.canWrite;
 
   const handleQuickCreate = async () => {
     const title = quickTitle.trim();
     if (!title || quickCreating || !canWriteList) return;
     setQuickCreating(true);
     try {
-      const reply = await createTask({ title }, listManager);
+      const reply = await createTask({ title }, listCapability.manager);
       setQuickTitle("");
       refreshList();
       const createdId = reply.task.id;
@@ -386,7 +359,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     try {
       const reply = await createTask(
         { title, ...(newNotes.trim() ? { notes: newNotes.trim() } : {}) },
-        listManager,
+        listCapability.manager,
       );
       setNewTitle("");
       setNewNotes("");
@@ -588,9 +561,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
 
   const detailPaneElement = selectedId ? (
     <TaskDetailView
+      key={selectedKey}
       taskId={selectedId}
       manager={routeManager || listManager}
-      canWrite={!detailCapability.known || detailCapability.canWrite}
+      canWrite={detailCapability.canWrite}
       onBack={narrow ? () => navigate({ name: "tasks" }) : undefined}
       onMutated={refreshList}
       onDeleted={() => navigate({ name: "tasks" }, true)}
@@ -850,7 +824,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                                 {waitText && (
                                   <>
                                     <span className="tasks-core-meta-sep" aria-hidden="true">·</span>
-                                    <span className="min-w-0 truncate text-ink-2">{waitText}</span>
+                                    <span className="min-w-0 truncate text-ink-2" title={waitText}>{waitText}</span>
                                   </>
                                 )}
                                 {agentCount > 0 && (

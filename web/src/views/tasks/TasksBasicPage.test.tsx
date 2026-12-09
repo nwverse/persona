@@ -7,9 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { t } from "../../i18n";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
-import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { applyCompleteSessions, reset } from "../../lib/store";
+import { stateName } from "../../lib/state-labels";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
   resetTasksRailCollapsedForTest,
@@ -166,6 +167,15 @@ function makeRichDetail(overrides: Record<string, unknown> = {}) {
         edge_epoch: 1,
         created_at: "2026-12-01T08:10:00Z",
         updated_at: "2026-12-01T08:10:00Z",
+      },
+      {
+        id: "blk_2",
+        kind: "manual_wait",
+        target: "Legal sign-off",
+        state: "active",
+        edge_epoch: 1,
+        created_at: "2026-12-01T08:11:00Z",
+        updated_at: "2026-12-01T08:11:00Z",
       },
     ],
     links: [
@@ -475,7 +485,101 @@ describe("TasksBasicPage", () => {
     });
     await flush();
     expect(location.pathname).toBe("/tasks/todo_created");
-    expect(new Set(taskManagers)).toEqual(new Set([target]));
+    expect(new Set(taskManagers)).toEqual(new Set([target, "assistant"]));
+  });
+
+  it("opens the creation controls only after the roster advertises write routes", async () => {
+    const writes: { manager: string | null; body: unknown }[] = [];
+    const manager = { id: "assistant", name: "Default", online: true, tasks_contracts_v1: true };
+    const roster = { default: manager.id, managers: [manager] };
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/v1/managers") return json({ ...roster, managers: [] });
+      if (url === "/api/v1/tasks" && init?.method === "POST") {
+        writes.push({ manager: new Headers(init.headers).get(MANAGER_HEADER), body: JSON.parse(String(init.body)) });
+        return json({ task: { id: "created", manager: manager.id, title: "New task" } });
+      }
+      return json({ tasks: [{ id: "existing", manager: manager.id, title: "Existing task", phase: "idle" }] });
+    }));
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    expect(host.textContent).toContain("Existing task");
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+
+    act(() => setRoster(roster));
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+    expect(writes).toEqual([]);
+
+    act(() => setRoster({ ...roster, managers: [{ ...manager, tasks_write_routes_v1: true }] }));
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).not.toBeNull();
+    const input = host.querySelector<HTMLInputElement>('[data-testid="tasks-quick-add-input"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "New task");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flush();
+    expect(writes).toEqual([{ manager: manager.id, body: { title: "New task" } }]);
+  });
+
+  it("uses the linked manager for a same-ID detail and the selected manager for creation", async () => {
+    const current = { id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true };
+    const older = { id: "team-mgr", name: "Team", online: true };
+    const roster = { default: current.id, managers: [current] };
+    setRoster(roster);
+    const reads: (string | null)[] = [];
+    const fetcher = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/v1/managers") return json(roster);
+      if (url === "/api/v1/tasks/shared") {
+        const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+        reads.push(manager);
+        return json(makeRichDetail({ id: "shared", manager, title: `Task from ${manager}`, images: [] }));
+      }
+      return json({ tasks: [] });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    act(() => root.render(<TasksBasicPage selectedId="shared" manager={older.id} />));
+    await flush();
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe(`Task from ${older.id}`);
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).not.toBeNull();
+
+    act(() => {
+      setRoster({ ...roster, managers: [current, older] });
+      chooseManager(older.id);
+      root.render(<TasksBasicPage selectedId="shared" manager={current.id} />);
+    });
+    await flush();
+    expect(reads).toEqual([older.id, current.id]);
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe(`Task from ${current.id}`);
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+    expect(fetcher.mock.calls.some(([url]) => url.startsWith("/api/v1/todos"))).toBe(false);
+  });
+
+  it.each([
+    { status: 403, code: "other_manager" },
+    { status: 503, code: "assistant_offline" },
+  ])("closes creation when the list read returns $code after advertising writes", async ({ status, code }) => {
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    };
+    setRoster(roster);
+    vi.stubGlobal("fetch", vi.fn((url: string) => url === "/api/v1/managers"
+      ? json(roster)
+      : json({ code, error: "List unavailable" }, status)));
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    expect(host.querySelector('[data-testid="tasks-list-error"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
   });
 
   // The search (#25604): on the managers with `q` once typing pauses where the roster says they search; on the loaded
@@ -933,12 +1037,18 @@ describe("TasksBasicPage", () => {
   });
 
   it("creates tasks via inline top quick-add on Enter, refreshes list, keeps focus, and exposes View details toast action (P4-14d)", async () => {
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    };
+    setRoster(roster);
     let createdCount = 0;
     const createdTitles: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string, init?: RequestInit) => {
         const url = String(input);
+        if (url === "/api/v1/managers") return json(roster);
         if (url === "/api/v1/tasks" && init?.method === "POST") {
           const body = JSON.parse(String(init.body)) as { title: string };
           createdCount++;
@@ -1252,7 +1362,11 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelector('[data-testid="task-decisions-section"]')?.textContent).toContain("Target icon");
 
     // Loop 4: Gates, 3 link roles (delivery/reference/context), timeline with cause_ref, images
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/20112");
+    // a pull request by its name and link; only the thing the owner marks done has Mark as done (#26743)
+    const gatesSection = host.querySelector<HTMLElement>('[data-testid="task-gates-section"]')!;
+    expect(gatesSection.textContent).toContain("nwverse/persona#20112");
+    expect(gatesSection.querySelector('a[href="https://github.com/nwverse/persona/pull/20112"]')).not.toBeNull();
+    expect(gatesSection.querySelectorAll('[data-kind="pr_merged"] button')).toHaveLength(1);
     expect(host.querySelector('[data-link-role="delivery"]')?.textContent).toContain("P2-9 Web Core PR");
     expect(host.querySelector('[data-link-role="reference"]')?.textContent).toContain("Architecture Spec");
     expect(host.querySelector('[data-link-role="context"]')?.textContent).toContain("Tasks Evolution Context");
@@ -1274,7 +1388,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const satisfyBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.gate_satisfy"))!;
     act(() => satisfyBtn.click());
     await flush();
-    expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/gates/blk_1/satisfy")).toBe(true);
+    expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/gates/blk_2/satisfy")).toBe(true);
 
     // Trigger Loop 5 open agent navigation
     const openAgentBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.agent_open")))!;
@@ -2480,6 +2594,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
               id: "blk_done",
               kind: "todo_done",
               target: "todo_prereq_1",
+              target_title: "Draft the release notes",
+              target_status: "done",
               state: "satisfied",
               edge_epoch: 1,
               created_at: "2026-12-01T07:00:00Z",
@@ -2535,13 +2651,14 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     }
 
     // Active gate is promoted in Tier 1; satisfied historical gate is folded at bottom near timeline.
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/22512");
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("todo_prereq_1");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("nwverse/persona#22512");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("Draft the release notes");
     const gatesHistory = host.querySelector<HTMLElement>('[data-testid="task-gates-history"]')!;
     const gatesHeader = gatesHistory.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
     expect(gatesHeader.getAttribute("aria-expanded")).toBe("false");
     act(() => gatesHeader.click()); // the past gates mount when the fold opens
-    expect(gatesHistory.textContent).toContain("todo_prereq_1");
+    expect(gatesHistory.textContent).toContain("Draft the release notes"); // by its title, never its id (#26743)
+    expect(gatesHistory.textContent).not.toContain("todo_prereq_1");
 
     // 3. Tier 2: GitHub & GitLab grouped repo cards + Feishu/Web typed cards + quick-paste URL mount.
     const repoGroups = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-repo-group"]')];
@@ -2600,17 +2717,17 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
       url: "https://github.com/nwverse/persona/issues/23001",
     });
 
-    // 4. Tier 3: Brief goal matching task.title is hidden; criteria progress count renders; past agents fold by default.
+    // 4. Tier 3: Brief goal matching task.title is hidden; criteria progress count renders; past agents start open and fold on click.
     expect(host.querySelector('[data-testid="task-brief-goal"]')).toBeNull();
     expect(host.querySelector('[data-testid="task-criteria-progress"]')?.textContent).toContain("1/2");
     expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="true"]')).toHaveLength(1);
-    expect(host.querySelector('[data-testid="task-agents-history-list"]')).toBeNull();
     const agentsToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
-    expect(agentsToggle.getAttribute("aria-expanded")).toBe("false");
-    act(() => agentsToggle.click());
-    await flush();
     expect(agentsToggle.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="false"]')).toHaveLength(1);
+    act(() => agentsToggle.click());
+    await flush();
+    expect(agentsToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector('[data-testid="task-agents-history-list"]')).toBeNull();
 
     // 5. General stage_kind & empty new task: stage bar and empty links section stay hidden; notes sit right below hero.
     act(() => root.render(<TaskDetailView taskId="todo_p419c_empty" manager="team-mgr" />));
@@ -2626,103 +2743,151 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
   });
 
-  it("folds finished unreleased sessions under past sessions with Ended pill instead of Active", async () => {
-    applyCompleteSessions([
-      {
-        manager: "team-mgr",
-        machine_id: "mac-studio",
-        session_id: "sess_running",
-        title: "Running worker",
-        cwd: "/repo",
-        status: "working",
-        state: "working",
-      },
-      {
-        manager: "team-mgr",
-        machine_id: "mac-studio",
-        session_id: "sess_asking",
-        title: "Asking worker",
-        cwd: "/repo",
-        status: "blocked",
-        state: "needs_you",
-      },
-      {
-        manager: "team-mgr",
-        machine_id: "mac-studio",
-        session_id: "sess_finished",
-        title: "Finished worker",
-        cwd: "/repo",
-        status: "done",
-        state: "idle",
-      },
-    ]);
+  // A session of a linked agent, as the hub lists it.
+  const linkedSession = (session_id: string, title: string, state: "working" | "needs_you" | "unread" | "idle" | "offline") => ({
+    manager: "team-mgr",
+    machine_id: "mac-studio",
+    session_id,
+    title,
+    cwd: "/repo",
+    status: state === "working" ? "working" : state === "needs_you" ? "blocked" : "done",
+    state,
+  });
+  const linkedAgent = (session_id: string, title: string, linked_at: string, extra: Record<string, string> = {}) => ({
+    machine_id: "mac-studio",
+    session_id,
+    linked_at,
+    title,
+    agent: "claude",
+    ...extra,
+  });
+  const serveTaskDetail = (id: string, agents: ReturnType<typeof linkedAgent>[], extra: Record<string, unknown> = {}) =>
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
       if (url.endsWith("/timeline")) return json({ events: [] });
       if (url.endsWith("/repositories") || url.includes("/external-bindings") || url.includes("/assistant")) {
         return json({ repositories: [], bindings: [], communications: [] });
       }
-      return json({
-        ...makeRichDetail({
-          id: "todo_agent_states",
-          title: "Check agent status split",
-          agents: [
-            {
-              machine_id: "mac-studio",
-              session_id: "sess_running",
-              linked_at: "2026-12-01T09:00:00Z",
-              title: "Running worker",
-              agent: "claude",
-            },
-            {
-              machine_id: "mac-studio",
-              session_id: "sess_asking",
-              linked_at: "2026-12-01T08:30:00Z",
-              title: "Asking worker",
-              agent: "claude",
-            },
-            {
-              machine_id: "mac-studio",
-              session_id: "sess_finished",
-              linked_at: "2026-12-01T08:00:00Z",
-              title: "Finished worker",
-              agent: "claude",
-            },
-            {
-              machine_id: "mac-studio",
-              session_id: "sess_released",
-              linked_at: "2026-12-01T07:00:00Z",
-              released_at: "2026-12-01T07:30:00Z",
-              title: "Released worker",
-              agent: "codex",
-            },
-          ],
-        }),
-        links: [],
-        gates: [],
-      });
+      return json({ ...makeRichDetail({ id, title: "Check agent status split", agents, ...extra }), links: [], gates: [] });
     });
+  const rowsIn = (list: string) =>
+    [...host.querySelectorAll<HTMLElement>(`[data-testid="${list}"] [data-testid="task-agent-row"]`)];
+
+  it("keeps every live linked session in the list with its state, and shows past sessions open", async () => {
+    applyCompleteSessions([
+      linkedSession("sess_running", "Running worker", "working"),
+      linkedSession("sess_asking", "Asking worker", "needs_you"),
+      linkedSession("sess_unread", "Unread worker", "unread"),
+      linkedSession("sess_seen", "Seen worker", "idle"),
+      linkedSession("sess_stopped", "Stopped worker", "offline"),
+    ]);
+    serveTaskDetail("todo_agent_states", [
+      linkedAgent("sess_running", "Running worker", "2026-12-01T09:00:00Z"),
+      linkedAgent("sess_asking", "Asking worker", "2026-12-01T08:50:00Z"),
+      linkedAgent("sess_unread", "Unread worker", "2026-12-01T08:40:00Z"),
+      linkedAgent("sess_seen", "Seen worker", "2026-12-01T08:30:00Z"),
+      linkedAgent("sess_stopped", "Stopped worker", "2026-12-01T08:20:00Z"),
+      linkedAgent("sess_released", "Released worker", "2026-12-01T07:00:00Z", { released_at: "2026-12-01T07:30:00Z" }),
+    ]);
 
     act(() => root.render(<TaskDetailView taskId="todo_agent_states" manager="team-mgr" />));
     await flush();
 
-    const activeRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-active-list"] [data-testid="task-agent-row"]')];
-    expect(activeRows).toHaveLength(2);
-    expect(activeRows[0].textContent).toContain("Running worker");
-    expect(activeRows[0].textContent).toContain(t("tasks-core.agent_active"));
-    expect(activeRows[1].textContent).toContain("Asking worker");
-    expect(activeRows[1].textContent).toContain(t("tasks-core.phase_needs_you"));
+    const active = rowsIn("task-agents-active-list");
+    expect(active.map((r) => r.textContent)).toEqual([
+      expect.stringContaining("Running worker"),
+      expect.stringContaining("Asking worker"),
+      expect.stringContaining("Unread worker"),
+      expect.stringContaining("Seen worker"),
+    ]);
+    expect(active[0].textContent).toContain(stateName("working"));
+    expect(active[1].textContent).toContain(stateName("needs_you"));
+    expect(active[2].textContent).toContain(stateName("unread"));
+    expect(active[3].textContent).toContain(stateName("idle"));
+    expect(active[1].querySelector(".tasks-core-pill")?.getAttribute("data-tone")).toBe("attention");
+    expect(active[3].querySelector(".tasks-core-pill")?.getAttribute("data-tone")).toBe("muted");
 
+    // past sessions are open without a click
     const toggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
-    expect(toggle.textContent).toContain("2");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const past = rowsIn("task-agents-history-list");
+    expect(past).toHaveLength(2);
+    expect(past[0].textContent).toContain("Stopped worker");
+    expect(past[0].textContent).toContain(stateName("offline"));
+    expect(past[1].textContent).toContain("Released worker");
+    expect(past[1].textContent).toContain(t("tasks-core.agent_released"));
+
     act(() => toggle.click());
     await flush();
+    expect(rowsIn("task-agents-history-list")).toHaveLength(0);
+    expect(toggle.textContent).toContain("2");
+  });
 
-    const historyRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-history-list"] [data-testid="task-agent-row"]')];
-    expect(historyRows).toHaveLength(2);
-    expect(historyRows[0].textContent).toContain("Finished worker");
-    expect(historyRows[0].textContent).toContain(t("tasks-core.agent_ended"));
-    expect(historyRows[1].textContent).toContain("Released worker");
-    expect(historyRows[1].textContent).toContain(t("tasks-core.agent_released"));
+  it("does not move a linked session when its turn ends and the user reads it", async () => {
+    applyCompleteSessions([
+      linkedSession("sess_a", "First worker", "working"),
+      linkedSession("sess_b", "Second worker", "working"),
+    ]);
+    serveTaskDetail("todo_agent_stable", [
+      linkedAgent("sess_a", "First worker", "2026-12-01T09:00:00Z"),
+      linkedAgent("sess_b", "Second worker", "2026-12-01T08:00:00Z"),
+    ]);
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_stable" manager="team-mgr" />));
+    await flush();
+    expect(rowsIn("task-agents-active-list").map((r) => r.textContent)).toEqual([
+      expect.stringContaining("First worker"),
+      expect.stringContaining("Second worker"),
+    ]);
+
+    for (const state of ["unread", "idle"] as const) {
+      act(() =>
+        applyCompleteSessions([linkedSession("sess_a", "First worker", state), linkedSession("sess_b", "Second worker", "working")]),
+      );
+      await flush();
+      const rows = rowsIn("task-agents-active-list");
+      expect(rows.map((r) => r.textContent)).toEqual([
+        expect.stringContaining("First worker"),
+        expect.stringContaining("Second worker"),
+      ]);
+      expect(rows[0].textContent).toContain(stateName(state));
+      expect(host.querySelector('[data-testid="task-agents-history-toggle"]')).toBeNull();
+    }
+  });
+
+  it("keeps Open in the header when the only linked session is seen", async () => {
+    applyCompleteSessions([linkedSession("sess_seen", "Seen worker", "idle")]);
+    serveTaskDetail("todo_agent_seen", [linkedAgent("sess_seen", "Seen worker", "2026-12-01T09:00:00Z")]);
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_seen" manager="team-mgr" canWrite />));
+    await flush();
+
+    expect(rowsIn("task-agents-active-list")).toHaveLength(1);
+    expect(host.querySelector('[data-testid="task-open-active-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-hand-over"]')).toBeNull();
+  });
+
+  it("moves sessions that are not running to past sessions once the task is done", async () => {
+    applyCompleteSessions([
+      linkedSession("sess_running", "Running worker", "working"),
+      linkedSession("sess_seen", "Seen worker", "idle"),
+    ]);
+    serveTaskDetail(
+      "todo_agent_done",
+      [
+        linkedAgent("sess_running", "Running worker", "2026-12-01T09:00:00Z"),
+        linkedAgent("sess_seen", "Seen worker", "2026-12-01T08:00:00Z"),
+      ],
+      { done_at: "2026-12-01T10:00:00Z" },
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_done" manager="team-mgr" />));
+    await flush();
+
+    expect(rowsIn("task-agents-active-list").map((r) => r.textContent)).toEqual([expect.stringContaining("Running worker")]);
+    const past = rowsIn("task-agents-history-list");
+    expect(past).toHaveLength(1);
+    expect(past[0].textContent).toContain("Seen worker");
+    expect(past[0].textContent).toContain(stateName("idle"));
   });
 });

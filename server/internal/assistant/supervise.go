@@ -63,12 +63,13 @@ func isStalledReworkKind(kind string) bool { return taskapp.IsStalledReworkKind(
 
 // Supervision is a supervised task's ledger, as the apps get it on the todo (supervision).
 type Supervision struct {
-	Supervisor       string             `json:"supervisor"`                  // the conversation currently supervising it
-	SupervisorSource string             `json:"supervisor_source,omitempty"` // "plan" for a planned leader assignment; "explicit" after a move
-	DoneWhen         []string           `json:"done_when"`
-	Criteria         []db.TodoCriterion `json:"criteria"`
-	ExpectMinutes    int                `json:"expect_minutes,omitempty"`
-	State            string             `json:"state"` // "" going on, or one of review*
+	AcceptanceRecheck *acceptanceRecheckStatus `json:"acceptance_recheck,omitempty"`
+	Supervisor        string                   `json:"supervisor"`                  // the conversation currently supervising it
+	SupervisorSource  string                   `json:"supervisor_source,omitempty"` // "plan" for a planned leader assignment; "explicit" after a move
+	DoneWhen          []string                 `json:"done_when"`
+	Criteria          []db.TodoCriterion       `json:"criteria"`
+	ExpectMinutes     int                      `json:"expect_minutes,omitempty"`
+	State             string                   `json:"state"` // "" going on, or one of review*
 	// Parked: what a parked task waits for (parked.go); nil unless State is parked. Read off its latest review each time
 	// the ledger is copied, not kept on its own.
 	Parked              *Parked      `json:"parked,omitempty"`
@@ -151,7 +152,8 @@ type TaskReview struct {
 	Links     []visualLink `json:"links,omitempty"`
 	Link      string       `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
 	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
-	VerifiedDelivery *reviewDelivery `json:"verified_delivery,omitempty"`
+	VerifiedDelivery *reviewDelivery  `json:"verified_delivery,omitempty"`
+	DeliveryRecheck  *deliveryRecheck `json:"delivery_recheck,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
@@ -193,6 +195,8 @@ type TaskReview struct {
 	// Evidence is absent on legacy parks. A new park records its external wait, inspected source receipt and
 	// recording conversation here, in the existing Reviews JSON; it needs no new state store.
 	Evidence *ParkEvidence `json:"evidence,omitempty"`
+	// AgentWait is present only for a wait the executing Agent registered itself (wait_until).
+	AgentWait *agentWaitState `json:"agent_wait,omitempty"`
 	// Automatic keeps closeout admission and its unchanged-dependency streak in the existing review JSON.
 	Automatic *automaticPark `json:"automatic,omitempty"`
 	// Reply is the source receipt that ended this exact park, committed with the pending-review transition.
@@ -249,6 +253,10 @@ func (v *Supervision) clone() *Supervision {
 		return nil
 	}
 	out := *v
+	out.AcceptanceRecheck = nil
+	if p := pendingDeliveryRecheck(v); p != nil {
+		out.AcceptanceRecheck = &acceptanceRecheckStatus{Reason: p.Reason, RequestedAt: p.At, Queued: p.QueuedAt != nil}
+	}
 	out.DoneWhen = slices.Clone(v.DoneWhen)
 	out.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
 	out.Reviews = make([]TaskReview, len(v.Reviews))
@@ -288,6 +296,7 @@ func (v *Supervision) clone() *Supervision {
 		out.Reviews[i].Options = slices.Clone(r.Options)
 		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
 		out.Reviews[i].Evidence = r.Evidence.clone()
+		out.Reviews[i].AgentWait = r.AgentWait.clone()
 		if r.Automatic != nil {
 			a := *r.Automatic
 			out.Reviews[i].Automatic = &a
@@ -706,6 +715,14 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 	}
 	v.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
 	v.UpdatedAt = now.UTC()
+	if v.State == reviewPending && len(v.Reviews) > 0 {
+		// Provider wakes are not all the requested result. An Agent-owned wait stays parked and quiet until its
+		// exact condition is observed; the signal interceptor handles the matching pending review below.
+		if p := &v.Reviews[len(v.Reviews)-1]; p.AgentWait != nil && p.AgentWait.Outcome == "" && !agentWaitConditionMet(t, p) {
+			v.State = reviewParked
+			v.PendingSince = nil
+		}
+	}
 	if p := v.parking(); !parkedAt.IsZero() && (p == nil || !p.At.Equal(parkedAt)) {
 		for i := len(v.Reviews) - 1; i >= 0; i-- {
 			r := &v.Reviews[i]

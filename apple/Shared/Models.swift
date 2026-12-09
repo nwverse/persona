@@ -1332,6 +1332,43 @@ nonisolated struct SessionServiceTier: Codable, Hashable, Sendable {
     var description: String? = nil
 }
 
+nonisolated struct AgentArchiveSource: Codable, Hashable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case user, assistant
+        case spaceClose = "space_close", idleAPI = "idle_api", autoClosed = "auto_closed"
+        case taskRetired = "task_retired", autoActive = "auto_active"
+        case unknown
+
+        init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    enum Action: String, Codable, Sendable {
+        case archive, unarchive, archiveClose = "archive_close", forceArchive = "force_archive"
+        case spaceClose = "space_close", spaceCloseUndo = "space_close_undo"
+        case idleArchive = "archive_idle", idleClose = "archive_idle_close", autoClosed = "auto_closed"
+        case taskRetired = "task_retired", activityRestore = "activity_restore"
+        case unknown
+
+        init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    var kind: Kind
+    var action: Action?
+    var client: String?
+    var device: String?
+    var tool: String?
+    var extensionName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, action, client, device, tool
+        case extensionName = "extension"
+    }
+}
+
 nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var machineID: String
     var sessionID: String
@@ -1453,8 +1490,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var ultracodeLostAt: Date? = nil
     var startedByPersona: Bool
     var assistant: Bool
-    /// An assistant conversation moved out of the sidebar (listed under Archived; nothing is deleted).
+    /// A conversation moved out of its usual list and kept in the archive.
     var archived: Bool? = nil
+    var archiveSource: AgentArchiveSource? = nil
     /// A permanent assistant conversation tombstone. Older hubs omit it.
     var deleted: Bool? = nil
     /// Guest conversation flag (`guest`, #18238); guest sessions do not support rewind or in-place editing.
@@ -1728,7 +1766,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var canRead: Bool { !hasSource || capabilities?.read == true }
     // An Agent's own row with capabilities is one the node says what it can do (a stopped Agent: read and terminal only,
     // #4754); without them it can do everything, as before.
-    var canSend: Bool { capabilities.map(\.send) ?? !hasSource }
+    var isArchivedAgent: Bool { !assistant && archived == true }
+    var canSend: Bool { !isArchivedAgent && (capabilities.map(\.send) ?? !hasSource) }
     var canInterrupt: Bool { capabilities.map(\.interrupt) ?? !hasSource }
     var canApprove: Bool { capabilities.map(\.approve) ?? !hasSource }
     var canTerminal: Bool { capabilities.map(\.terminal) ?? !hasSource }
@@ -1952,6 +1991,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
         case backgroundStalledSince = "background_stalled_since"
+        case archiveSource = "archive_source"
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
              workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, deleted, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
@@ -2041,6 +2081,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
             ?? legacy.decodeIfPresent(Bool.self, forKey: HubNaming.Field(LegacyNames.startedByField)) ?? false
         assistant = try c.decodeIfPresent(Bool.self, forKey: .assistant) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
+        archiveSource = try c.decodeIfPresent(AgentArchiveSource.self, forKey: .archiveSource)
         deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted)
         guest = try? c.decodeIfPresent(Bool.self, forKey: .guest)
         switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
@@ -4763,11 +4804,51 @@ nonisolated struct ScreenDialog: Codable, Hashable, Sendable {
     var deadline: String?
     var deadlineAction: String?
     var deadlineAt: Date?
+    /// Claude Code's "Held message from another session" (#25941): a message another session sent that this one holds
+    /// for the owner's look (`HeldMessage`). Nil for any other dialog, and from a hub before it.
+    var held: Held?
+
+    /// What a held message's dialog is about (the hub's `dialogwire.Held`), every field optional: why it was held
+    /// (`cause`: "no_mode", "mismatch", "setting"), the keys of its Deliver and Deny options ("" when the hub could not
+    /// work them out), and, when the node sent it, who wrote it and its whole text. A field in a shape this build does not
+    /// know is left out, never the dialog with it.
+    struct Held: Codable, Hashable, Sendable {
+        var cause: String?
+        var deliver: String?
+        var deny: String?
+        var from: String?
+        var fromRuntime: String?
+        var fromSession: String?
+        var text: String?
+
+        enum CodingKeys: String, CodingKey {
+            case cause, deliver, deny, from, text
+            case fromRuntime = "from_runtime", fromSession = "from_session"
+        }
+
+        init(cause: String? = nil, deliver: String? = nil, deny: String? = nil, from: String? = nil, fromRuntime: String? = nil,
+             fromSession: String? = nil, text: String? = nil) {
+            self.cause = cause
+            self.deliver = deliver
+            self.deny = deny
+            self.from = from
+            self.fromRuntime = fromRuntime
+            self.fromSession = fromSession
+            self.text = text
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try? decoder.container(keyedBy: CodingKeys.self)
+            func field(_ key: CodingKeys) -> String? { (try? c?.decodeIfPresent(String.self, forKey: key)) ?? nil }
+            self.init(cause: field(.cause), deliver: field(.deliver), deny: field(.deny), from: field(.from),
+                      fromRuntime: field(.fromRuntime), fromSession: field(.fromSession), text: field(.text))
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case header, question, detail, options, rev, multi, submit, steps, review, incomplete
         case command, commandDescription = "description", warning, risk, deadline
-        case deadlineAction = "deadline_action", deadlineAt = "deadline_at"
+        case deadlineAction = "deadline_action", deadlineAt = "deadline_at", held
     }
 
     var parsed: ScreenParser.Dialog {

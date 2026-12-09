@@ -52,7 +52,7 @@ type AssistantMachine struct {
 
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
-	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects the runtime-neutral form when slim.
+	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects runtime-neutral guidance.
 	PromptRuntimeSlim bool
 	NonClaude         bool
 
@@ -375,6 +375,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	Language           string
+	Roles              []SnapshotRole
 	SourceSyncHeading  string
 	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
@@ -1101,6 +1103,8 @@ type Relay struct {
 	Hop, MaxHops      int
 	Language          string
 	Text              string
+	// Priority is optional ("urgent" or "p0"); empty leaves the rendered prompt byte-identical.
+	Priority string
 	// Quote: the owner's own message the sender carried, as the hub verified it (#3822); nil sends none.
 	Quote *RelayQuote
 }
@@ -1381,14 +1385,15 @@ func RenderTodoDirection(d DirectionNotes) string {
 
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
-	Language     string
-	FromLauncher string
-	FromModel    string
-	Summary      string
-	Recent       []HandoffTurn
-	OpenTodos    string
-	Text         string
-	Partial      bool
+	Language          string
+	FromLauncher      string
+	FromModel         string
+	Summary           string
+	Recent            []HandoffTurn
+	OpenTodos         string
+	WorkflowProtocols string
+	Text              string
+	Partial           bool
 }
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }

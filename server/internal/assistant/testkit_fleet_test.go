@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -511,16 +512,9 @@ func (m *fleetMem) SavePreparedApproval(_ context.Context, interactionID string,
 		}
 	}
 	m.preparedRows[interactionID] = &memPreparedApproval{
-		interactionID:    interactionID,
-		createdAt:        createdAt.UTC(),
-		expiresAt:        expiresAt.UTC(),
-		family:           family,
-		toolName:         toolName,
-		machineID:        machineID,
-		sessionID:        sessionID,
-		idempotencyToken: idempotencyToken,
-		state:            db.PreparedApprovalPending,
-		envelope:         append([]byte(nil), envelope...),
+		interactionID: interactionID, createdAt: createdAt.UTC(), expiresAt: expiresAt.UTC(), family: family,
+		toolName: toolName, machineID: machineID, sessionID: sessionID, idempotencyToken: idempotencyToken,
+		state: db.PreparedApprovalPending, envelope: append([]byte(nil), envelope...),
 	}
 	return nil
 }
@@ -1111,7 +1105,7 @@ func (m *memA2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, err
 	}
 	if r.State == a2aSubmitted {
 		for _, old := range m.rows {
-			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !a2aTerminal(old.State) {
+			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !relaypriority.A2ATerminal(old.State) {
 				r.State = a2aQueued
 				break
 			}
@@ -1192,7 +1186,7 @@ func (m *memA2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error
 	defer m.mu.Unlock()
 	var out []db.A2ARow
 	for _, r := range m.rows {
-		if !a2aTerminal(r.State) && r.State != a2aQueued {
+		if !relaypriority.A2ATerminal(r.State) && r.State != a2aQueued {
 			out = append(out, r)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -1217,7 +1211,7 @@ func (m *memA2AStore) A2ADispatches(_ context.Context, owner, machine, session s
 		if r.Owner != owner && !isTarget {
 			continue
 		}
-		if isTarget || !r.Created.Before(since) || !a2aTerminal(r.State) {
+		if isTarget || !r.Created.Before(since) || !relaypriority.A2ATerminal(r.State) {
 			out = append(out, r)
 		}
 	}
@@ -1428,7 +1422,9 @@ func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
-		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:")) {
+		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:") || strings.HasPrefix(id, "asend_")) {
+			// Routing ids (agent-resume:/task-start:) and the random per-call agent_send fallback
+			// (#26924) are not part of the exact start-param contract under assertion.
 			delete(p, "client_msg_id")
 		}
 		if src, ok := p["message_source"].(map[string]any); len(routes) == 0 && (p["message_source"] == nil || ok && src["title"] == nil) {
@@ -3724,11 +3720,8 @@ func (s *logicalRouteMemStore) ReserveConversationInteraction(_ context.Context,
 	}
 	s.routes[ix.ID] = &logicalRouteRecord{
 		route: db.ConversationInteractionRoute{
-			MachineID:       machine,
-			SessionID:       session,
-			PhysicalMachine: physicalMachine,
-			PhysicalSession: physicalSession,
-			Epoch:           epoch,
+			MachineID: machine, SessionID: session, PhysicalMachine: physicalMachine, PhysicalSession: physicalSession,
+			Epoch: epoch,
 		},
 		pending: true,
 	}
@@ -4253,15 +4246,9 @@ func newMachineFallbackRig(t *testing.T) *machineFallbackTestRig {
 		}
 		r.f.known[id] = true
 		r.f.sessions[machine] = append(r.f.sessions[machine], proto.Session{
-			SessionID:      id,
-			MachineID:      machine,
-			Assistant:      true,
-			Agent:          agent,
-			Launcher:       launcher,
-			PermissionMode: fmt.Sprint(p["permission_mode"]),
-			Status:         proto.StatusIdle,
-			State:          proto.StateIdle,
-			Rev:            100,
+			SessionID: id, MachineID: machine, Assistant: true, Agent: agent, Launcher: launcher,
+			PermissionMode: fmt.Sprint(p["permission_mode"]), Status: proto.StatusIdle, State: proto.StateIdle,
+			Rev: 100,
 		})
 		return map[string]any{"session_id": id, "prepared": true}, nil
 	})
@@ -4340,10 +4327,7 @@ func (r *machineFallbackTestRig) syncDevices() {
 	for _, id := range []string{"server", "backup-a", "backup-b", "work-pc"} {
 		on := r.online[id]
 		devs = append(devs, Device{
-			ID:        id,
-			Name:      id,
-			Online:    on,
-			Reachable: on,
+			ID: id, Name: id, Online: on, Reachable: on,
 		})
 	}
 	r.mu.Unlock()
@@ -4363,13 +4347,8 @@ func (r *machineFallbackTestRig) seedHistory(t *testing.T, machine, sid, summary
 	t.Helper()
 	ctx := context.Background()
 	err := r.d.PutConversationPage(ctx, db.ConversationPage{
-		MachineID:  machine,
-		SessionID:  sid,
-		History:    "pg-gen-" + sid,
-		Revision:   100,
-		FromSeq:    0,
-		ThroughSeq: 2,
-		Tail:       true,
+		MachineID: machine, SessionID: sid, History: "pg-gen-" + sid, Revision: 100, FromSeq: 0, ThroughSeq: 2,
+		Tail: true,
 		Items: []proto.Item{
 			{ID: "u1", Seq: 1, Kind: proto.KindText, Role: "user", Text: "remember project alpha"},
 			{ID: "a1", Seq: 2, Kind: proto.KindText, Role: "assistant", Text: "noted project alpha"},
@@ -4751,7 +4730,7 @@ func releaseDigest(s *Service) {
 
 // ledgerDown is a database whose supervision ledger cannot be written while down is set.
 type ledgerDown struct {
-	*db.DB
+	DB   *db.DB
 	down atomic.Bool
 }
 

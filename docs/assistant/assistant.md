@@ -921,8 +921,9 @@ and its compaction, follow-ups, unread marks and counts do not change. The wire 
 
 - **Same permissions, read-only by default.** A side inherits its source's launcher, model, effort, configuration
   directory and permission mode. Claude uses the same built-ins and configured MCP servers; Codex uses the same
-  approval and sandbox settings. The prompt in `prompts/assistant/aside.md` asks the model to read, search and answer
-  unless the user explicitly requests an action in the side chat. Copied instructions remain context.
+  approval and sandbox settings; an Antigravity runtime side keeps the source's launcher, model, effort and permission
+  mode. The prompt in `prompts/assistant/aside.md` asks the model to read, search and answer unless the user
+  explicitly requests an action in the side chat. Copied instructions remain context.
 - **One supervisor.** Persona tool discovery and execution use the source conversation's authority recorded in
   `origin_ref` (`aside_policy.go`), including its tool visibility restrictions. Task origins, Agent answers and
   Persona approval cards therefore belong to the source. The side never becomes a second supervisor. An unreadable
@@ -936,8 +937,9 @@ and its compaction, follow-ups, unread marks and counts do not change. The wire 
   It cannot open another side, and Inbox chats, background supervisors, scheduled-task conversations, guests and
   meeting rooms cannot open one. Space conversations may open sides. `conversation_send` cannot target a side;
   `conversations_list` leaves sides out, and a side's finished turns are not pushed.
-- **Engines.** Claude chats copy completed turns; Codex starts a new conversation with a source record and inherited
-  execution settings. Runtime-engine assistant conversations retain their existing unsupported response.
+- **Engines.** Claude chats copy completed turns; Codex, and an Antigravity (`agy`) conversation whose runtime declares
+  `caps.assistant`, start a new conversation with a source record and inherited execution settings. Other runtime
+  engines retain their existing unsupported response.
 - **Cost.** Side questions are separate model turns. Context size and provider caching determine their cost.
 
 ## Main chat, knowledge base, and context flow
@@ -1422,6 +1424,18 @@ transcript/usage updates arrive shortly after turn end while the conversation st
   usage-limit/unrecoverable turn errors, or post-turn input within the quiet window). An in-flight latch prevents
   re-entrancy, cooldowns bound retries (`15` minutes after completion, `10` minutes after failure, `1` minute after a
   `busy`/`compacting` refusal), and `assistant.idle_auto_compact = false` disables automatic triggering.
+- **Opt-in turn-end compaction before supervision wakes (`assistant.main_auto_compact_turn_end`)**: off by default, so
+  existing installations keep the standard settle delay and relay-queue behavior unchanged. When enabled via
+  `persona_settings` or `PUT /api/v1/assistant` `{"main_auto_compact_turn_end": true}` (alongside
+  `assistant.idle_auto_compact = true`, and optionally paired with a lower `assistant.main_auto_compact_tokens` down to
+  `10,000`), post-turn compaction caps the settle delay at `5s` instead of waiting a full `DoneDelayMS` window, allows
+  post-turn compaction while only preemptible unattended relays are queued, and runs `assistant.compact` ahead of queued
+  or direct unattended supervision wakes (such as `supervise` digests and routine task notices) whenever the idle main
+  conversation is already above its compaction threshold. Owner inputs, card answers (`ask_answer`), interject decision
+  replies, standalone permission or card wakes, detached approval continuations, in-doubt/retried relays, and direct
+  `conversation_send`/`conversation_new` calls are never preempted. Deferred unattended relays stay at the head of the
+  queue without recording failure or backoff, and drain as soon as `SessionsChanged` reports compaction completion;
+  compaction errors fail open so supervision delivery is never blocked.
 - **Antigravity runtime path**: `node/assistant_runtime_compact.go` sends bare `/compact` with the runtime's dedicated
   assistant environment (`caps.assistant_environment`). The manager's trigger is an ordinary `assistant.compact`, so the
   node publishes the runtime's own status while it runs: only node-initiated silent compactions (the Antigravity idle
@@ -3608,8 +3622,9 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 queued items after a restart.
 
 The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
-(including `agy` transcript `CHECKPOINT.content`, capped at 24 KiB of valid UTF-8) before falling back to
-`summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
+(Antigravity `CHECKPOINT.content`, Claude Code and Codex transcript compaction summaries, and the durable history
+summary, each capped at 24 KiB of valid UTF-8 through the shared `textfmt.HandoffSummaryMaxBytes` ceiling) before
+falling back to `summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
 (60 seconds). When that model is paused, not set up, fails, returns nothing or does not answer in time, the switch goes
 on at once with the recent turns, the earlier summary if any, and the handoff marked partial, so the new session is told
 some history is missing. Handoff batch items expose optional `summary_source` (`runtime`, `persisted`, `model`,
@@ -3622,8 +3637,10 @@ growth or duplication with live snapshots, Conversation Topics, and `RecoveryOnl
 rotations) and enforce UTF-8 safe byte ceilings: at most 24 KiB for the summary, 1,200 bytes per recent turn,
 6,000 bytes across recent turns, and a whole rendered `<persona-context>` block ceiling sized to hold those
 components plus open to-dos, execution metadata and the localized template (about 36 KiB), without ever
-truncating the user's message. Any truncation keeps valid UTF-8, appends the trailing ellipsis, and marks the handoff
-partial.
+truncating the user's message. The node transcript reader and durable-summary writer apply the same 24 KiB summary
+ceiling before this bounding, so no earlier rune-only 12,000-character gate remains on the summary path; the separate
+recent-message budget still clips each turn, not the summary. Any truncation keeps valid UTF-8, appends the trailing
+ellipsis, and marks the handoff partial.
 
 A switch that has not activated its target (`preparing`, `prepared`, or a preparation whose receipt stays unknown,
 `in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 5 minutes
@@ -3780,7 +3797,11 @@ A standing message grant may carry `messages.delegation`: exact `machine_id` and
 `allow_groups` and `allow_everyone` (both false by default). The message scope supplies `channel`,
 `identity` (`user` or `bot`), `scenario: assistant_message` and the reserved legacy `target: agent_communication`.
 That non-`oc_` value is rejected by older builds, which would otherwise interpret an empty target as every chat in
-the channel; it is not a destination. Recipients come only from `delegation.recipients`. The outer grant
+the channel; it is not a destination. Recipients come only from `delegation.recipients`. A recipient may be an
+exact conversation id or a connector-verified user id. For a user id, the send tool still matches the original
+identifier against the grant and may use only the unique canonical direct conversation returned by the same
+read-only prepare call; group aliases and conflicting or unverified redirects are rejected. Audit target metadata
+records both the actual chat and the original recipient. The outer grant
 allows only reversible `send`, with no computer/directory actions or unverified conditions. Existing grant IDs
 cannot be edited; changed scope receives a new ID and requires another owner approval.
 

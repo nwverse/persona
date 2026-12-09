@@ -20,6 +20,8 @@ import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
 import type { AutoCompactProfile } from "../settings/AutoCompactSettings";
+import { AutoFreshSegmentControl } from "../settings/AutoFreshSegmentControl";
+import type { AutoFreshSegmentSettings } from "../../lib/types";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
 import { TaskTrust } from "../settings/TaskTrust";
@@ -34,6 +36,7 @@ import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib
 import { ModelLedBundleEntryRow } from "../settings/ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
+import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
 
 const ModelLedBundleDialog = lazyPage(() => import("../settings/ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
@@ -53,6 +56,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   idle_auto_rotate_minutes?: number;
   idle_auto_rotate_turns?: number;
   idle_auto_rotate_days?: number;
+  auto_fresh_segment?: AutoFreshSegmentSettings;
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
@@ -70,9 +74,14 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   auto_supervision_messages?: boolean;
   auto_supervision_mode?: string;
   supervision_triage?: boolean;
+  stale_todo_enabled?: boolean;
+  stale_todo_after_minutes?: number;
+  stale_todo_brief_after_minutes?: number;
+  stale_todo_owner_after_minutes?: number;
   delivery_gate?: string;
   orchestration_policy?: string;
   task_lessons?: boolean;
+  wait_until?: boolean;
   autopull_idle_directions?: boolean;
   supervision_batch_minutes?: number;
   claude_interactive?: boolean;
@@ -133,9 +142,10 @@ export interface AutomationPageProps {
   manager?: string;
   onTriageModel: () => void;
   onOpenTaskWorkspace: () => void;
+  onOpenAdmission?: () => void;
 }
 
-export function AutomationPage({ manager, onTriageModel, onOpenTaskWorkspace }: AutomationPageProps) {
+export function AutomationPage({ manager, onTriageModel, onOpenTaskWorkspace, onOpenAdmission }: AutomationPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
@@ -146,6 +156,7 @@ export function AutomationPage({ manager, onTriageModel, onOpenTaskWorkspace }: 
           owner={owner}
           onTriageModel={onTriageModel}
           onOpenTaskWorkspace={onOpenTaskWorkspace}
+          onOpenAdmission={onOpenAdmission}
         />
       )}
     </ConfigurationManager>
@@ -157,17 +168,20 @@ function AutomationPageInner({
   owner,
   onTriageModel,
   onOpenTaskWorkspace,
+  onOpenAdmission,
 }: {
   manager: string;
   owner: string;
   onTriageModel: () => void;
   onOpenTaskWorkspace: () => void;
+  onOpenAdmission?: () => void;
 }) {
   useModuleStates();
   const defaultId = useKnownDefault();
   const hasInboxSources = useInboxSourcesShown() === true;
   const pagesAnnounced = useStore((s) => s.features.includes(ASSISTANT_PAGES_FEATURE));
   const machines = useStore((s) => s.machines);
+  const readOnlySession = useStore((s) => s.readOnlySession);
 
   const [info, setInfo] = useState<AutomationProfile | null>(null);
   const [error, setError] = useState("");
@@ -415,6 +429,7 @@ function AutomationPageInner({
       typeof info.main_supervises_own_tasks === "boolean"
       || supervisionMode !== undefined
       || typeof info.supervision_triage === "boolean"
+      || typeof info.stale_todo_enabled === "boolean"
       || typeof info.delivery_gate === "string"
       || typeof info.orchestration_policy === "string"
       || typeof info.claude_interactive === "boolean"
@@ -470,6 +485,8 @@ function AutomationPageInner({
           </Suspense>
         </PageBoundary>
       </Group>
+
+      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
 
       {/* 2. Conversation & follow-up flow: consolidates legacy single-switch cards & footers */}
       {!info && !error ? (
@@ -634,6 +651,10 @@ function AutomationPageInner({
               })}
             </>
           )}
+          {info.auto_fresh_segment && (
+            <AutoFreshSegmentControl manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || readOnly}
+              onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
+          )}
         </Group>
       )}
 
@@ -685,6 +706,16 @@ function AutomationPageInner({
             onChange={(val) => void saveWorkspaceCleanupRetention(val)}
           />
           <TaskTrust manager={manager} machineName={(id) => machines.find((m) => m.id === id)?.name || id} />
+          {onOpenAdmission && (
+            <Row
+              icon="shield"
+              anchor="admission-gate"
+              label={t("settings-admission.title")}
+              hint={t("settings-admission.entry_hint")}
+              wrapHint
+              onClick={onOpenAdmission}
+            />
+          )}
           {info.tasks_kernel === true && moduleOn("task-workspace") && (
             <Row
               anchor="task-workspace-moved"
@@ -739,6 +770,21 @@ function AutomationPageInner({
                 disabled={busyField === "agent_tasks"}
                 onChange={(on) => void patchOptimistic("agent_tasks", { agent_tasks: on })}
                 label={t("settings-assistantsettings.agent_tasks")}
+              />
+            </Row>
+          )}
+          {typeof info.wait_until === "boolean" && (
+            <Row
+              anchor="wait-until"
+              label={t("settings-assistantsettings.wait_until")}
+              hint={t("settings-assistantsettings.wait_until_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.wait_until}
+                disabled={readOnly || busyField === "wait_until"}
+                onChange={(on) => void patchOptimistic("wait_until", { wait_until: on }, { confirmKey: "wait_until" })}
+                label={t("settings-assistantsettings.wait_until")}
               />
             </Row>
           )}
@@ -944,6 +990,61 @@ function AutomationPageInner({
               />
             </Row>
           )}
+          {typeof info.stale_todo_enabled === "boolean" && (
+            <Row
+              anchor="stale-todo-enabled"
+              label={t("settings-assistantsettings.stale_todo_enabled")}
+              hint={t("settings-assistantsettings.stale_todo_enabled_hint")}
+              wrapHint
+              stackOnNarrow
+            >
+              <Switch
+                on={info.stale_todo_enabled === true}
+                disabled={readOnly || busyField === "stale_todo_enabled"}
+                onChange={(on) => void patchConfirmed(
+                  "stale_todo_enabled",
+                  { stale_todo_enabled: on },
+                  (r) => r.stale_todo_enabled === on,
+                  "settings-assistantsettings.stale_todo_unconfirmed",
+                )}
+                label={t("settings-assistantsettings.stale_todo_enabled")}
+              />
+            </Row>
+          )}
+          {typeof info.stale_todo_enabled === "boolean" && info.stale_todo_enabled && ([
+            { field: "stale_todo_after_minutes", labelKey: "stale_todo_supervisor", fallback: 1440 },
+            { field: "stale_todo_brief_after_minutes", labelKey: "stale_todo_brief", fallback: 4320 },
+            { field: "stale_todo_owner_after_minutes", labelKey: "stale_todo_owner", fallback: 10080 },
+          ] as const).map(({ field, labelKey, fallback }) => {
+            if (typeof info[field] !== "number") return null;
+            const label = t(`settings-assistantsettings.${labelKey}`);
+            return (
+              <Row
+                key={field}
+                anchor={field.replaceAll("_", "-")}
+                label={label}
+                hint={t(`settings-assistantsettings.${labelKey}_hint`)}
+                wrapHint
+                stackOnNarrow
+              >
+                <IntegerField
+                  value={info[field] ?? fallback}
+                  min={1}
+                  max={10080}
+                  label={label}
+                  largeTarget
+                  disabled={readOnly || busyField === field}
+                  onCommit={(minutes) => void patchConfirmed(
+                    field,
+                    { [field]: minutes },
+                    (r) => r[field] === minutes,
+                    "settings-assistantsettings.stale_todo_unconfirmed",
+                  )}
+                />
+                <span className="whitespace-nowrap">{t("settings-assistantsettings.supervision_digest_minutes")}</span>
+              </Row>
+            );
+          })}
           {typeof info.delivery_gate === "string" && (
             <Row
               anchor="delivery-gate"

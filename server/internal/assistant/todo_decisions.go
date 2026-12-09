@@ -357,14 +357,32 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "You are not working on an open todo: there are no decisions to read or note.", nil
 	}
 	if name == "todo_decisions" {
-		list, err := st.ListTodoDecisions(ctx, t.ID, false)
+		snapshot, err := visual.ReadDecisionSnapshot(ctx, st, t.ID)
 		if err != nil {
 			return "", err
 		}
-		if len(list) == 0 {
-			return fmt.Sprintf("Todo %s (%q) has no decisions yet.", t.ID, t.Title), nil
+		doneAt := t.DoneAt
+		if snapshot.Todo() != nil {
+			t.Title, doneAt = snapshot.Todo().Title, snapshot.Todo().DoneAt
 		}
-		b, _ := json.Marshal(map[string]any{"todo": map[string]string{"id": t.ID, "title": t.Title}, "decisions": agentDecisionViews(t, list)})
+		if snapshot.Title() != "" {
+			t.Title = snapshot.Title()
+		}
+		todoView := any(map[string]string{"id": t.ID, "title": t.Title})
+		if snapshot.Todo() != nil {
+			todoView = db.NewTodoMaterialView(snapshot.Todo())
+		}
+		response := map[string]any{
+			"todo":              todoView,
+			"decisions":         visual.DecisionViews(doneAt, snapshot.Decisions()),
+			"blockers":          visual.BlockerViews(snapshot.Blockers()),
+			"observations":      snapshot.Observations(),
+			"material_revision": snapshot.Revision(),
+		}
+		if len(snapshot.Decisions()) == 0 {
+			response["message"] = fmt.Sprintf("Todo %s (%q) has no decisions yet.", t.ID, t.Title)
+		}
+		b, _ := json.Marshal(response)
 		return string(b), nil
 	}
 	var a struct {
@@ -412,36 +430,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 }
 
 // agentDecisionView is a decision as todo_decisions gives it to an agent: who made the call, in words.
-type agentDecisionView struct {
-	ID               string     `json:"id"`
-	Question         string     `json:"question"`
-	Choice           string     `json:"choice"`
-	Reason           string     `json:"reason,omitempty"`
-	By               string     `json:"by"` // user / agent
-	Supersedes       string     `json:"supersedes,omitempty"`
-	At               string     `json:"at"`
-	PhaseCompletedAt *time.Time `json:"phase_completed_at,omitempty"`
-	SourceSession    string     `json:"source_session,omitempty"`
-	Historical       bool       `json:"historical,omitempty"`
-}
-
-func agentDecisionViews(todo Todo, list []db.TodoDecisionRow) []agentDecisionView {
-	out := make([]agentDecisionView, 0, len(list))
-	for _, r := range list {
-		by := "user"
-		if r.Source == db.DecisionAgent || r.Source == db.DecisionOutcome {
-			by = "agent"
-		}
-		view := agentDecisionView{ID: r.ID, Question: r.Question, Choice: r.Choice, Reason: r.Reason, By: by,
-			Supersedes: r.SupersedesID, At: r.CreatedAt.UTC().Format(time.RFC3339)}
-		if at, ok := completionOfDecision(r); ok {
-			view.PhaseCompletedAt, view.SourceSession = &at, r.SourceSession
-			_, view.Historical = earlierPhase(todo, r)
-		}
-		out = append(out, view)
-	}
-	return out
-}
+type agentDecisionView = assistantwire.TodoAgentDecisionView
 
 // decisionsChanged: the store bumped the todo's updated_at with its decisions; the kept todo follows, and the apps
 // refetch (they reload a todo's decisions when its updated_at moves).

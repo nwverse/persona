@@ -42,6 +42,7 @@ type logicalSwitchRequest struct {
 	PermissionMode     string `json:"permission_mode,omitempty"`
 	ConfigDir          string `json:"config_dir,omitempty"`
 	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
+	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
 }
 type logicalInput struct {
 	Method    string               `json:"method"`
@@ -175,9 +176,15 @@ func (s *Service) logicalSwitchRoutes() {
 			}
 		}
 		enabled := s.segmentsEnabled(ctx)
-		apierr.WriteJSON(w, map[string]any{"enabled": enabled, "epoch": epoch, "switch": operation,
+		view := map[string]any{"enabled": enabled, "epoch": epoch, "switch": operation,
 			"supervision_required": role, "blocked_input": s.logicalBlockedInput(ctx, st, c),
-			"direction_clear": enabled && s.directionClearEligible(ctx, id) && s.supportsDirectionClear(physicalMachine)})
+			"direction_clear": enabled && s.directionClearEligible(ctx, id) && s.supportsDirectionClear(physicalMachine)}
+		if enabled && c != nil {
+			if ordinal := s.lastAutoFreshSegment(ctx, c); ordinal > 0 {
+				view["last_auto_fresh_segment"] = ordinal
+			}
+		}
+		apierr.WriteJSON(w, view)
 	})
 	s.handle("POST /api/v1/assistant/conversations/{id}/switch", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
@@ -192,6 +199,10 @@ func (s *Service) logicalSwitchRoutes() {
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&p); err != nil {
 			apierr.Write(w, 400, err)
+			return
+		}
+		if p.AutoFreshSegment {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
 		p.AllowOfflineSource = false
@@ -850,6 +861,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 					return err
 				}
 				h.OpenTodos = s.handoffOpenTodos(ctx, c.SessionID)
+				if s.settings(ctx).workGuideOn() {
+					h.WorkflowProtocols = segmentrotate.FormatWorkflowProtocols([]string{segmentrotate.DefaultWorkGuideProtocolSummary(string(s.lang(ctx)))})
+				}
 				handoff, err = json.Marshal(boundLogicalHandoff(h))
 				if err != nil {
 					return err
@@ -1406,7 +1420,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 	for _, t := range h.Recent {
 		turns = append(turns, prompts.HandoffTurn{Role: t.Role, Text: t.Text})
 	}
-	return segmentrotate.RenderBoundedHandoff(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.OpenTodos, h.Partial, text)
+	return segmentrotate.RenderBoundedHandoffWithProtocols(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.OpenTodos, h.WorkflowProtocols, h.Partial, text)
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
@@ -1598,6 +1612,7 @@ func boundLogicalHandoff(h mainHandoff) mainHandoff {
 	var outRecent []prompts.HandoffTurn
 	h.FromLauncher, h.FromModel, h.Summary, outRecent, h.Partial = segmentrotate.BoundHandoff(h.FromLauncher, h.FromModel, h.Summary, turns, h.Partial)
 	h.OpenTodos = segmentrotate.BoundOpenTodos(h.OpenTodos)
+	h.WorkflowProtocols = segmentrotate.BoundWorkflowProtocols(h.WorkflowProtocols)
 	if len(outRecent) == 0 {
 		h.Recent = nil
 	} else {
@@ -1724,19 +1739,11 @@ func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, la
 // or a channel runs that spec, one that names only a launcher the spec it stands for. A switch to a launcher no
 // declaration stands for (an external adapter, a computer's own) is p as it is.
 func (s *Service) specSwitchRequest(ctx context.Context, p logicalSwitchRequest) (logicalSwitchRequest, error) {
-	p.Launcher, p.Runtime, p.Channel = strings.TrimSpace(p.Launcher), strings.TrimSpace(p.Runtime), strings.TrimSpace(p.Channel)
-	if (proto.IsExternalLauncher(p.Launcher) && p.Runtime == "" && p.Channel == "") || p.Launcher == "" && p.Runtime == "" && p.Channel == "" {
-		return p, nil
-	}
-	on := ""
-	if p.Runtime != "" || p.Channel != "" {
-		on = p.MachineID
-	}
-	got, err := s.models().ExecDecl(ctx).ProjectSpec(p.Launcher, proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, on)
+	launcher, spec, err := s.models().ProjectSwitchSpec(ctx, p.MachineID, p.Launcher, proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort})
 	if err != nil {
 		return p, &rpc.Error{Code: CodeBadRequest, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none"}`)}
 	}
-	p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = got.Launcher, got.Spec.Runtime, got.Spec.Channel, got.Spec.Model, got.Spec.Effort
+	p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = launcher, spec.Runtime, spec.Channel, spec.Model, spec.Effort
 	return p, nil
 }
 

@@ -24,6 +24,7 @@ import type { HubPin } from "./tls-pin.js";
 import { HtmlSandboxController, isSandboxedWindowOpen } from "./html-sandbox.js";
 import { setBadge } from "./badge.js";
 import { installDesktopIPC, DesktopNotifications } from "./ipc.js";
+import { installTerminalLocalIPC } from "./terminal-local-ipc.js";
 import { applyDesktopThemeSource, parseDesktopThemeSource } from "./theme-source.js";
 import { applyMacSurfaceStyle, liquidGlassVibrancy, seedMacSurfaceState } from "./surface-style.js";
 import { PageRoutes } from "./page-routes.js";
@@ -174,6 +175,13 @@ async function applySessionPin(window: BrowserWindow, owner: HubAddress): Promis
   windowPins.set(window, sessionPinKey(pin));
   await ses.closeAllConnections();
 }
+function locateInSidebar() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+  mainWindow.webContents.send("desktop:locate-in-sidebar");
+}
+
 // The island at the MacBook notch (#7669): off until the person turns it on; a clicked row opens as a notification does.
 // Its calls and meetings (#21418): Answer and Decline go to the window's ringer as the notification's buttons do, a
 // live row's words bring the window forward, and the rest go to the page as the tray's choices do.
@@ -551,6 +559,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   windowHtmlSandboxes.set(current, htmlSandbox);
   htmlSandbox.install();
   closeToTray(current, () => quitting);
+  if (process.platform === "darwin") installTerminalLocalIPC(current, owner);
   // A call ringing in this window's page (ring.ts, #21403): its notification's Answer and Decline, the Dock bouncing
   // (the taskbar flashing elsewhere), and the window shown in front without taking the keyboard.
   const ringer = new DesktopRinger({
@@ -981,7 +990,7 @@ else {
       call: strings.quit_live_call ?? "A call is on. Quit Persona anyway?", recording: strings.quit_live_recording ?? "A meeting is being recorded. Quit Persona anyway?",
       detail: strings.quit_live_detail ?? "Quitting ends it.", quit: strings.quit_live_quit ?? "Quit", cancel: strings.quit_live_cancel ?? "Cancel",
     };
-    const applicationMenu = appMenuTemplate(process.platform, app.name, strings);
+    const applicationMenu = appMenuTemplate(process.platform, app.name, strings, { locateInSidebar });
     if (applicationMenu) {
       Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu));
       app.setAboutPanelOptions({ applicationName: "Persona" });

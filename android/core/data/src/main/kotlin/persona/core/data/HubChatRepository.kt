@@ -795,6 +795,9 @@ class HubChatRepository(
         return out.distinctBy { it.id }
     }
 
+    override suspend fun handoffRangePage(session: SessionKey, fromSeq: Int, throughSeq: Int, history: String?): ItemsResponse =
+        transport.items(session, ItemsQuery(fromSeq = fromSeq, throughSeq = throughSeq, history = history))
+
     override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> {
         require(fromSeq >= 0 && toSeq >= fromSeq)
         val entry = existing(session) ?: return emptyList()
@@ -1808,8 +1811,7 @@ class HubChatRepository(
             if (entry.replacing != null) return@withLock null
             // Every page, catch-up and push of a chat saves through here: one nobody observes stops growing.
             if (trimUnobserved(entry)) publish(entry)
-            val state = entry.reducer
-            CachedChat(state.items, state.history, state.covered, state.hasMore)
+            entry.reducer.cacheSnapshot()
         } ?: return@withLock
         try {
             cache.save(entry.key, snapshot)
