@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci/merge_assistant_root.py: which PRs it counts and what it refuses (#22545)."""
+import contextlib
+import io
 from pathlib import Path
 import subprocess
 import sys
@@ -100,6 +102,29 @@ class RepositoryTests(unittest.TestCase):
         lines = m.check(self.root, self.base, head, runner=runner, out=lambda s: None)
         self.assertEqual(seen, [(True, self.base)])
         self.assertIn("gained x.go", lines[0])
+
+    def test_counts_any_file_name(self):
+        # git diff --name-only quotes non-ASCII names and splitting on whitespace breaks names with spaces: neither
+        # would have been counted as a root file (#22545).
+        for name in ("with space.go", "na\u00efve.go"):
+            with self.subTest(name=name):
+                head = self.commit("server/internal/assistant/" + name, "package assistant\n")
+                self.assertIn("server/internal/assistant/" + name,
+                              m.changed_paths(m.changed_ratchets.Repository(self.root), self.base, head))
+                seen = []
+
+                def runner(tree, base):
+                    seen.append((Path(tree) / "server/internal/assistant" / name).is_file())
+                    return 1, GAINED
+                lines = m.check(self.root, self.base, head, runner=runner, out=lambda s: None)
+                self.assertEqual(seen, [True])
+                self.assertIn("gained x.go", lines[0])
+
+    def test_main_says_when_it_could_not_check(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(m.main(["--root", str(self.root), "--base", self.base, "--head", "no-such-head"]), 2)
+        self.assertIn("merge-base", err.getvalue())
 
 
 if __name__ == "__main__":

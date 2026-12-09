@@ -7,8 +7,9 @@ ratchet (server/internal/archguard/assistant_root_test.go, TestAssistantRootOnly
 This merges the head onto the base in a throwaway worktree and runs the ratchet there with CI_BASE_SHA set to the base,
 so it names what the PR adds and holds the lists to the base's.
 
-A PR that changes no root .go file and none of the ratchet's files is not counted. When the base already fails and the
-PR adds nothing (the failure names no gained file or field, no list change, and no count above the merge base's), the
+A PR that changes no root .go file and none of the ratchet's files is not counted. The changed paths are read
+NUL-separated (git diff -z), so a file name with spaces or non-ASCII letters counts like any other. When the base
+already fails and the PR adds nothing (the failure names no gained file or field, no list change, and no count above the merge base's), the
 failure is the base's and is left to its own fix. The ratchet needs Go: without it the merge is refused, never waved
 through. Exit codes: 0 pass, 1 refused, 2 could not check.
 """
@@ -20,6 +21,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import changed_ratchets  # noqa: E402  (its Repository: changed paths with -z)
 
 GIT_TIMEOUT = 300
 GO_TIMEOUT = 900
@@ -47,6 +51,11 @@ def git(root, *args, check=True):
 def relevant(paths):
     """The changed paths the ratchet counts or reads."""
     return [p for p in paths if ROOT_GO.match(p) or p in RATCHET_FILES]
+
+
+def changed_paths(repo, base, head):
+    """The paths the PR changes since its merge base with base, each side of a rename, read NUL-separated (any name)."""
+    return repo.changed(repo.merge_base(base, head), head)
 
 
 def rule_lines(output):
@@ -83,7 +92,7 @@ def run_ratchet(tree, base):
 
 def check(root, base, head, runner=run_ratchet, out=print):
     """Refusal lines for merging head onto base; empty means the merge may go ahead."""
-    changed = git(root, "diff", "--name-only", base + "..." + head).stdout.split()
+    changed = changed_paths(changed_ratchets.Repository(root), base, head)
     if not relevant(changed):
         out("merge assistant root: the PR changes no root package file of internal/assistant; not counted")
         return []
@@ -117,7 +126,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         lines = check(args.root, args.base, args.head)
-    except (CheckError, subprocess.TimeoutExpired) as error:
+    except (CheckError, changed_ratchets.CheckError, subprocess.TimeoutExpired) as error:
         print(error, file=sys.stderr)
         return 2
     if lines:
