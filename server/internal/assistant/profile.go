@@ -142,6 +142,8 @@ type Settings struct {
 	CacheKeepaliveMinutes     *int  `json:"cache_keepalive_minutes,omitempty"`
 	CacheKeepaliveMax         *int  `json:"cache_keepalive_max,omitempty"`
 	IdleReleaseMinutes        *int  `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
+	// AutoFreshSegment overrides only the fields the owner saves in Settings.
+	AutoFreshSegment *autoFreshSegmentPatch `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks: a task_plan task the user asked for in so many words starts without the card's "Start"
 	// (#2559). nil is on (the default).
 	StartRequestedTasks       *bool  `json:"start_requested_tasks,omitempty"`
@@ -318,6 +320,8 @@ type Settings struct {
 	// TaskLessons: a supervised task accepted after friction teaches its project's next Agents what it learned
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
+	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
+	WaitUntil *bool `json:"wait_until,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
@@ -482,6 +486,13 @@ type Settings struct {
 	// follow-ups, task notices; prompts.BackgroundRounds). false is off (the default): the recent messages are every
 	// round's, as before. The summary is carried over either way.
 	MainHandoffSkipsBackground bool `json:"main_handoff_skips_background,omitempty"`
+	// UrgentRelay enables the opt-in urgent conversation_send priority channel: urgent/p0 messages jump ahead of normal
+	// queued relays, skip the 2-minute post-owner quiet window, and authorized interrupt: true sends reuse native
+	// Interject preemption on busy non-owner turns. false is off (the default).
+	UrgentRelay bool `json:"urgent_relay,omitempty"`
+	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
+	// least this many minutes without delivery. nil or 0 is off (the default).
+	RelayQueueAlertMinutes *int `json:"relay_queue_alert_minutes,omitempty"`
 	// ChatReplyRelay: after a conversation wrote into a Lark chat as the user, other people's new messages there are
 	// told to it (chat_reply.go). nil is off (the default); on while true, and turning it off drops those still queued.
 	ChatReplyRelay *bool `json:"chat_reply_relay,omitempty"`
@@ -597,7 +608,7 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.TodosV2, v.OwnerReplyApproval,
-			v.tasksKernelOn(), v.settingsV2On(), v.MachineID, v.Main, v.mainRouteMachine(),
+			v.tasksKernelOn(), v.settingsV2On(), v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
 			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
 	}
 	before := mcpSettings(v)
@@ -912,6 +923,13 @@ func ownerApprovalPhrasesForView(v Settings) []string {
 func (s *Service) interjectBackground(ctx context.Context) bool {
 	v := s.settings(ctx).InterjectBackground
 	return v != nil && *v
+}
+
+func relayQueueAlertMinutesOf(v Settings) int {
+	if v.RelayQueueAlertMinutes == nil || *v.RelayQueueAlertMinutes <= 0 {
+		return 0
+	}
+	return *v.RelayQueueAlertMinutes
 }
 
 // startRequestedTasks: task_plan starts the tasks the user asked for without waiting for "Start" (start_requested_tasks,
@@ -1266,6 +1284,8 @@ type assistantView struct {
 	CacheKeepaliveMinutes      int                `json:"cache_keepalive_minutes"`
 	CacheKeepaliveMax          int                `json:"cache_keepalive_max"`
 	IdleReleaseMinutes         int                `json:"idle_release_minutes"`
+
+	AutoFreshSegment *autoFreshSegmentView `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
 	StartRequestedTasks             bool   `json:"start_requested_tasks"`
 	HerdrTerminalReclaim            bool   `json:"herdr_terminal_reclaim"`
@@ -1355,6 +1375,8 @@ type assistantView struct {
 	AgentTasks bool `json:"agent_tasks"`
 	// TaskLessons is in effect, like DoneNeedsDelivery.
 	TaskLessons bool `json:"task_lessons"`
+	// WaitUntil is in effect for execution-agent MCP discovery and calls.
+	WaitUntil bool `json:"wait_until"`
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
@@ -1390,6 +1412,9 @@ type assistantView struct {
 	QuestionTimeoutMinutes int `json:"question_timeout_minutes"`
 	// ParkWatchAutoApprove is in effect (false by default), so older clients can show the switch.
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
+	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
+	UrgentRelay            bool `json:"urgent_relay"`
+	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
 	AutoSupervisionMessages bool `json:"auto_supervision_messages"`
 	// AutoSupervisionMode is in effect: all, outcomes or off.
@@ -1447,6 +1472,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IdleAutoCompact: idleAutoCompactOf(v), IdleAutoCompactMinutes: idleAutoCompactMinutesOf(v), IdleAutoCompactTokens: idleAutoCompactTokensOf(v),
 		MainAutoCompactTokens: mainAutoCompactTokensOf(v), MainAutoCompactTurnEnd: mainAutoCompactTurnEndOf(v),
 		IdleAutoRotate: rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
+		AutoFreshSegment:   s.autoFreshSegmentView(v.AutoFreshSegment),
 		AgyIdleAutoCompact: agyIdleAutoCompactOf(v), AgyIdleAutoCompactMinutes: agyIdleAutoCompactMinutesOf(v), AgyIdleAutoCompactTokens: agyIdleAutoCompactTokensOf(v),
 		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests,
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),
@@ -1502,6 +1528,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		OwnerApprovalPhrases:           ownerApprovalPhrasesForView(v),
 		AgentTasks:                     v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                    v.TaskLessons != nil && *v.TaskLessons,
+		WaitUntil:                      v.WaitUntil != nil && *v.WaitUntil,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentCardsToOwner:              agentCardsToOwnerOf(v),
@@ -1523,6 +1550,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		StaleTodoOwnerAfterMinutes:     int(staleThresholds.Owner / time.Minute),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
+		UrgentRelay:                    v.UrgentRelay,
+		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
 		AutoSupervisionMode:            supervisionModeOf(v),
 		SupervisionTriage:              v.supervisionTriageOn(),
@@ -1651,6 +1680,7 @@ func (s *Service) profileRoutes() {
 		}
 		if isExt {
 			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask
+			out.AutoFreshSegment = nil
 			out.Conversations = s.extensionViewConversations(r.Context(), out.Conversations)
 		}
 		settings.WriteProfile(w, r, out, isExt)

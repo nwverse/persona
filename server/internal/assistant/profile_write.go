@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -35,6 +36,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
+		AutoFreshSegmentPatch        json.RawMessage         `json:"auto_fresh_segment"`
 		ConversationTagFilters       json.RawMessage         `json:"conversation_tag_filters"`
 		LeaderOrder                  *[]string               `json:"leader_order"`
 		ExpectedWorkGuide            *bool                   `json:"expected_work_guide"`
@@ -124,7 +126,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil ||
-		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -284,6 +286,21 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	var autoFreshPatch autoFreshSegmentPatch
+	if in.AutoFreshSegmentPatch != nil {
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+		if s.store() == nil {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			return
+		}
+		autoFreshPatch, err = decodeAutoFreshSegmentPatch(in.AutoFreshSegmentPatch)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	if m := in.SupervisionBatchMinutes; m != nil && (*m < 0 || *m > maxSupervisionBatchMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
@@ -316,6 +333,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := in.QuestionTimeoutMinutes; m != nil && (*m < 0 || *m > maxQuestionTimeoutMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_question_timeout_minutes"))
+		return
+	}
+	if m := in.RelayQueueAlertMinutes; m != nil && (*m < 0 || *m > relaypriority.MaxQueueAlertMinutes) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_relay_queue_alert_minutes"))
 		return
 	}
 	if n := in.IdleAutoCompactTokens; n != nil && (*n < minIdleAutoCompactTokens || *n > maxIdleAutoCompactTokens) {
@@ -576,6 +597,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MainAutoCompactTurnEnd = in.MainAutoCompactTurnEnd
 		}
 		applyIdleAutoRotate(v, in.Settings)
+		if in.AutoFreshSegmentPatch != nil {
+			if _, err := s.applyAutoFreshSegment(v, autoFreshPatch); err != nil {
+				return err
+			}
+		}
 		if in.AgyIdleAutoCompact != nil {
 			v.AgyIdleAutoCompact = in.AgyIdleAutoCompact
 		}
@@ -795,6 +821,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TaskLessons != nil {
 			v.TaskLessons = in.TaskLessons
 		}
+		if in.WaitUntil != nil {
+			v.WaitUntil = in.WaitUntil
+		}
 		if in.MemoryDreaming != nil {
 			v.MemoryDreaming = in.MemoryDreaming
 		}
@@ -877,6 +906,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.ParkWatchAutoApprove != nil {
 			v.ParkWatchAutoApprove = in.ParkWatchAutoApprove
+		}
+		if in.RelayQueueAlertMinutes != nil {
+			v.RelayQueueAlertMinutes = in.RelayQueueAlertMinutes
 		}
 		if in.SupervisionTriage != nil {
 			v.SupervisionTriage = in.SupervisionTriage
@@ -1044,7 +1076,7 @@ func zoneWritten(saved Settings, zone string, picked *bool) string {
 
 func writeSettingsSaveError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, settings.ErrLabsSeenLimit):
+	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, errAutoFreshSegmentPatch):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread):
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))

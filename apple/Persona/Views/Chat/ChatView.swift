@@ -1109,6 +1109,7 @@ struct ChatView: View {
                                        closeout: branchView?.viewingHistory == true ? false : (shownCloseout != nil), children: childStamp, modes: modes.map { "\($0.kind)@\($0.at.timeIntervalSince1970)" },
                                        turnChanges: showsTurnChanges, cwd: showsTurnChanges ? (session?.cwd ?? "") : "",
                                        botmuxMode: botmuxMode, botmuxSession: isBotmuxSession, branchStamp: branchStamp,
+                                       collaborationRoles: model.collaborationRolesEnabled(for: shownKey),
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion)
         if scratch.linesKey == key { return scratch.lines }
         var blocks = store.blocks
@@ -1120,6 +1121,7 @@ struct ChatView: View {
             blocks = built.blocks
         }
         var builder = lineBuilder
+        builder.collaborationRoles = key.collaborationRoles
         var seen = model.childIndex.seen
         builder.childPlaces = ChildSessions.places(kids, seen: &seen)
         model.childIndex.seen = seen
@@ -1811,6 +1813,8 @@ struct ChatView: View {
             .chatPinned(id)
         case .supervisionInput(let item):
             SupervisionInputLine(item: item)
+        case .collaboration(let collaboration):
+            CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
             if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) { card } else { rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt) }
         case .answerPart(let item, let part, let index, let count):
@@ -1831,7 +1835,9 @@ struct ChatView: View {
             EngineSwitchDividerView(
                 handoff: handoff,
                 item: item,
-                sourceKey: SessionKey(group: shownKey.group, machineID: shownKey.machineID, sessionID: sourceSessionID)
+                sourceKey: SessionKey(group: shownKey.group, machineID: shownKey.machineID, sessionID: sourceSessionID),
+                manager: session?.manager ?? model.assistantItemManagers[shownKey] ?? model.namedMachine(shownKey.machineRef)?.manager,
+                allowsActions: session.map { !$0.hasSource || $0.canSend } == true
             ).equatable()
         case .engineHistoryNotice(_, let kind):
             EngineHistoryNoticeRow(kind: kind) {
@@ -3331,6 +3337,8 @@ struct ChatView: View {
                 for case .call(let c) in steps where c.use.toolUseID == id { return true }
             case .agentOut(_, let c):
                 if c.use.toolUseID == id { return true }
+            case .collaboration(let activity):
+                if activity.call.use.toolUseID == id { return true }
             case .agents(_, let calls, _, _):
                 if calls.contains(where: { $0.use.toolUseID == id }) { return true }
             case .supervision(_, let inner, _, _):
@@ -3349,6 +3357,8 @@ struct ChatView: View {
             case .workStep(_, .step(.call(let c)), _) where c.use.toolUseID == id:
                 return line.id
             case .agentOut(_, let c) where c.use.toolUseID == id:
+                return line.id
+            case .collaboration(let activity) where activity.call.use.toolUseID == id:
                 return line.id
             case .agents(_, let calls, _, _) where calls.contains(where: { $0.use.toolUseID == id }):
                 return line.id
@@ -3397,6 +3407,13 @@ struct ChatView: View {
                         }
                         return (supervisionID, line.id)
                     }
+                case .collaboration(let activity) where activity.call.use.toolUseID == id:
+                    if let sid = supervisionID, !isSupervisionOpen(sid) {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) { flipSupervision(sid) }
+                    }
+                    return (supervisionID, line.id)
                 case .supervision(let sid, let inner, _, _):
                     if let found = locate(in: inner, supervisionID: supervisionID ?? sid) { return found }
                 default: break
@@ -4707,6 +4724,16 @@ struct ChatView: View {
             // so the capsule stays in the middle and no narrower; the open ⋯'s square to hit. Drawn bare like ‹: the
             // bar is 40 pt, no room for the open header's 44 pt glass. The goal, the loop and background work and the
             // mode are in the open header, a tap away.
+            if canShareAgentSession {
+                Button { Haptics.tap(); sharingAgentSession = true } label: {
+                    ThemedIcon(Theme.Icon.share).font(Theme.Font.secondaryStrong).dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                        .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Share")
+                .accessibilityIdentifier("chat.compactShare")
+            }
             moreMenu {
                 ThemedIcon(Theme.Icon.more).font(Theme.Font.secondaryStrong).dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
@@ -5219,9 +5246,13 @@ struct ChatView: View {
     // stack for every row at once (over 250 KB), the session page's deepest path (`MainPagesStackTests`). What shows,
     // and in which order, is unchanged.
 
+    private var canShareAgentSession: Bool {
+        style == .dev && !model.isDemo && session != nil && session?.assistant == false
+    }
+
     @inline(never) private func headerRowOne() -> AnyView {
-        // One container for the row's glass (back, the terminal, ⋯): drawn together instead of as separate glasses.
-        GlassGroup(spacing: 8) {
+        // One container for the row's glass (back, share, ⋯): drawn together instead of as separate glasses.
+        GlassGroup(spacing: Theme.Space.s) {
             HStack(spacing: Theme.Space.s) {
                 headerBack
                 if pane == .chat, let expand = host?.expand { hostedExpandButton(expand) }
@@ -5231,6 +5262,16 @@ struct ChatView: View {
                 // Hosted, the goal and a /loop or background work are small marks here, as in the folded bar:
                 // the header stays one row (#3255).
                 if host != nil { hostedMarks }
+                if canShareAgentSession {
+                    Button { Haptics.tap(); sharingAgentSession = true } label: {
+                        ThemedIcon(Theme.Icon.share).font(Theme.Font.heading).dynamicTypeSize(...DynamicTypeSize.xxLarge).scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+                            .contentShape(.circle)
+                    }
+                    .buttonStyle(.plain)
+                    .surface(interactive: true, in: .circle)
+                    .accessibilityLabel("Share")
+                    .accessibilityIdentifier("chat.share")
+                }
                 // Files (a swipe to the left now quotes a message, #1058), the terminal (it comes up from the
                 // bottom, TerminalCover) and Git are in ···: one button there (#1205).
                 moreMenu {
@@ -5436,6 +5477,10 @@ struct ChatView: View {
                         Label(paneBadges[p].map { String(localized: "\(p.title) (\($0))") } ?? p.title, systemImage: p.symbol)
                     }
                 }
+            }
+            if canShareAgentSession {
+                Button { Haptics.tap(); sharingAgentSession = true } label: { Label("Share", systemImage: Theme.Icon.share) }
+                    .accessibilityIdentifier("chat.share")
             }
             Menu { moreMenuItems } label: { Label("More", systemImage: Theme.Icon.more) }
         }
@@ -6427,11 +6472,14 @@ struct ChatView: View {
                 return relayed ? MessageSource.body(whole) : whole.text ?? ""
             }
         }
-        let share = menu.shareMessage(text: bar.text, isUser: bar.isUser, date: bar.date)
+        // A picked user row supplies transcript text to the single-message share card.
+        let shareText = role == .user || role == .other ? ForwardMessage.body(bar.text, limit: .max) : bar.text
+        let share = menu.shareMessage(text: shareText, isUser: bar.isUser, date: bar.date)
         // A forwarded photo is decoded off the main actor and no larger than a picked one, as the composer will send it
         // (`MessagePhotos.payload`; docs/apple/performance.md, P8).
         let side = MessagePhotos.maxSide
-        return ForwardDraft(source: source, raw: raw, full: full, images: bar.isUser ? UserBubble.imagePaths(raw) : [],
+        let images = bar.isUser ? UserBubble.imagePaths(ContextRef.parse(raw).rest) : []
+        return ForwardDraft(source: source, raw: raw, full: full, images: images,
                             loadImage: { [model, cwd = s?.cwd] path in
                                 guard let data = try? await model.api(key.group)?.fileBytes(machine: key.machineID, path: path, cwd: cwd)
                                 else { return nil }
@@ -7355,7 +7403,8 @@ struct Composer: View, Equatable {
     /// The `@word` before the caret, for the @ list (`ComposerMentionMenu`, #2319): in the shell's composer while it has
     /// the keyboard, an agent's chat and Persona's alike, as on the web.
     private var mentionToken: MentionToken? {
-        guard usesShellComposer, focused else { return nil }
+        guard focused,
+              usesShellComposer || (StyleSpec.current.components != .beautiful && offersRoleMentions) else { return nil }
         if TypedText.composingFocused { return nil } // Pinyin still marked: the list waits for the confirmed words
         return MentionToken.at(text, selection: selection)
     }
@@ -7365,8 +7414,10 @@ struct Composer: View, Equatable {
     private var mentionSource: MentionSource {
         MentionSource(machine: key.machineRef, cwd: model.session(key)?.cwd,
                       files: { MentionRows.usedPaths(model.chat(key).items) }, except: key,
-                      workspaces: offersWorkspaceMentions)
+                      workspaces: offersWorkspaceMentions, roles: offersRoleMentions, rolesOnly: !usesShellComposer)
     }
+
+    private var offersRoleMentions: Bool { model.collaborationRolesEnabled(for: key) }
 
     private var offersWorkspaceMentions: Bool {
         #if os(iOS)
@@ -7739,6 +7790,7 @@ struct Composer: View, Equatable {
                                stop: status.isActive && model.session(key)?.canInterrupt == true ? { Task { await model.interrupt(key) } } : nil,
                                attach: PromptItems.attachments(camera: CameraPicker.isAvailable, modules: Modules.registry.composerActions)
                                    + (model.voice?.listsVoiceChat == true ? [PromptItems.voice] : []),
+                               offersRoles: offersRoleMentions,
                                mentions: mentions,
                                commands: promptCommands,
                                models: canPickModel ? PromptItems.composerModels(running: model.session(key)?.model, list: runningModels) : [],
@@ -8699,6 +8751,7 @@ struct ChatLine: Identifiable {
         /// input's source for a background round (docs/apple/ios.md "Background rounds"), nil for a supervision round.
         case supervision(id: String, lines: [ChatLine], live: Bool, source: MessageSource?)
         case supervisionInput(Item)
+        case collaboration(CollaborationCall)
         case row(ChatRow)
         case work(id: String, items: [WorkItem], live: Bool, start: Date?, end: Date?)
         case userImages(id: String, items: [Item])
@@ -8749,6 +8802,7 @@ struct ChatLine: Identifiable {
             switch self {
             case .supervision(let id, _, _, _): id
             case .supervisionInput(let item): item.id
+            case .collaboration(let activity): "collaboration-" + activity.call.id
             case .row(let r): r.id
             case .work(let id, _, _, _, _): id
             case .workStep(let group, let item, _): group + "/" + item.id
@@ -8800,6 +8854,7 @@ struct ChatLine: Identifiable {
         Self(.supervision(id: id, lines: lines, live: live, source: source))
     }
     static func supervisionInput(_ item: Item) -> Self { Self(.supervisionInput(item)) }
+    static func collaboration(_ call: ToolCall, handle: String) -> Self { Self(.collaboration(CollaborationCall(call, handle: handle))) }
     static func row(_ row: ChatRow) -> Self { Self(.row(row)) }
     static func work(id: String, items: [WorkItem], live: Bool, start: Date?, end: Date?) -> Self {
         Self(.work(id: id, items: items, live: live, start: start, end: end))
@@ -8866,6 +8921,7 @@ struct ChatLine: Identifiable {
         switch content {
         case .supervision(_, let lines, _, _): return lines.contains { $0.holds(id) }
         case .supervisionInput(let item): return item.id == id
+        case .collaboration(let activity): return activity.call.id == id || activity.call.result?.id == id
         case .row(let r): return r.id == id
         case .answerPart(let item, _, _, _): return item.id == id
         case .recaps(_, let items): return items.contains { $0.id == id }
@@ -9829,6 +9885,7 @@ final class ChatScratch {
         var botmuxMode: BotmuxDisplayMode = .decoded
         var botmuxSession = false
         var branchStamp = ""
+        var collaborationRoles = false
         var engineHistoryKey = ""
         var engineHistoryVersion = 0
     }

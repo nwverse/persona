@@ -73,6 +73,7 @@ import { Icon } from "../../ui/icons";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
 import { useSidebarDerivedNav } from "../../lib/labs";
+import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
 const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
@@ -234,6 +235,7 @@ const TaskDecision = lazy(() => import("../assistant/TaskDecision"));
 // a chat that is nowhere (a stale or mistyped link): rare, so its notice and words are a chunk of their own
 const LazyNotFoundNotice = lazy(() => import("./NotFoundNotice").then((m) => ({ default: m.NotFoundNotice })));
 const ContextRestartNotice = lazyPage(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
+const AutoFreshSegmentNotice = lazyPage(() => import("./AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
 const PromptCacheNotice = lazyPage(() => import("./PromptCacheNotice").then((m) => m.PromptCacheNotice));
 const CommandWaitingNotice = lazyPage(() => import("./CommandWaitingNotice").then((m) => m.CommandWaitingNotice));
 // a start stopped on its tab's shell question, answered from here (#10365): only then
@@ -4169,10 +4171,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // eslint-disable-next-line react-hooks/exhaustive-deps -- backToComposer reads stable refs and fine media state
   }, [bannerError, session, compactResend.supported, compactResend.mode, tailKey, mid, sid, draftKey, deliver]);
 
+  const locateTarget = useMemo<SidebarLocateTarget | undefined>(() => {
+    if (chrome) return undefined;
+    const targetMid = session?.machine_id ?? mid;
+    const targetSid = session?.session_id ?? sid;
+    if (!targetSid) return undefined;
+    return sidebarLocateTarget({ mid: targetMid, sid: targetSid, assistant, main: isMain });
+  }, [chrome, session?.machine_id, session?.session_id, mid, sid, assistant, isMain]);
+
   const page = (
     <div className="@container/session flex h-full min-w-0 flex-col">
       {!embedded && <Header
         session={session}
+        locateTarget={locateTarget}
         starting={starting}
         interactions={interactions}
         overview={overview}
@@ -4214,6 +4225,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
+      {!embedded && !chrome && !notFound && !archivedHere && !readOnlySession && (isMain || isDirectionLeader) &&
+        assistantInfo?.auto_fresh_segment?.enabled && skillManager && assistantInfo.manager === skillManager && (
+          <Suspense fallback={null}>
+            <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} history={live.history} />
+          </Suspense>
+        )}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
@@ -4942,6 +4959,7 @@ function LazyChatEmptyState(props: { assistant?: boolean; personaName: string; c
 // pill, the permission mode the composer's picker; the rest is in ⋯ and Session info.
 export const Header = memo(function Header({
   session,
+  locateTarget,
   starting = false,
   interactions = [],
   overview,
@@ -4977,6 +4995,7 @@ export const Header = memo(function Header({
   takeoverBusy = false,
 }: {
   session?: Session;
+  locateTarget?: SidebarLocateTarget;
   starting?: boolean;
   interactions?: Interaction[];
   overview?: { id: string; open: boolean; toggle: () => void };
@@ -5120,7 +5139,7 @@ export const Header = memo(function Header({
   const showFiles = Boolean(session && !assistant && session.cwd);
   const flipView = () => view && onView?.(otherView(view));
   const openFiles = () => session && togglePanel({ kind: "files", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
-  const openGit = () => session && togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
+  const openGit = () => session && togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.current_cwd || session.current_worktree || session.cwd });
   // the session's dev server, from a browser on its computer (docs/web/preview.md); a hub without previews offers none
   const previews = useStore((s) => hubHas(s.features, PREVIEW_FEATURE));
   const openPreview = () => session && togglePanel({ kind: "preview", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
@@ -5334,7 +5353,7 @@ export const Header = memo(function Header({
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
         </Suspense>
       )}
-      <header className="@container flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
+      <header className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
       <div className={headerSlot(Boolean(topCenter), "start")}>
         {onToggleSidebar && <ChatSidebarButton session={session} counted={!topCenter} onClick={onToggleSidebar} />}
         {chrome && panelHeader.backButton}
@@ -5388,6 +5407,30 @@ export const Header = memo(function Header({
           <span className="max-sm:sr-only">{t("mark-read.action")}</span>
         </Button>
       )}
+      {!chrome && (locateTarget || session) && (() => {
+        const target = locateTarget ?? (session ? sidebarLocateTarget({ mid: session.machine_id, sid: session.session_id, assistant, main }) : undefined);
+        if (!target) return null;
+        const locateLabel = t("chat-chatview.locate_in_sidebar");
+        return (
+          <span className="relative flex shrink-0">
+            <IconButton
+              icon="locate"
+              label={locateLabel}
+              title={null}
+              testId="chat-locate-in-sidebar"
+              onClick={() => locateInSidebar(target)}
+              className="peer/locate focus-visible:bg-hover focus-visible:text-ink"
+            />
+            <span
+              aria-hidden
+              data-testid="chat-locate-in-sidebar-tip"
+              className="pointer-events-none invisible absolute top-full right-0 z-30 mt-1 w-max max-w-60 rounded-control border border-tooltip-border bg-tooltip-bg px-2.5 py-1.5 text-xs leading-snug text-tooltip-fg shadow-overlay transition-[visibility] peer-hover/locate:visible peer-hover/locate:delay-300 peer-focus-visible/locate:visible"
+            >
+              {locateLabel}
+            </span>
+          </span>
+        );
+      })()}
       {overview && (
         <button
           type="button"

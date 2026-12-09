@@ -301,9 +301,15 @@ export interface Session {
   /** The main checkout of the repository cwd belongs to: the node reads it off git (#1805), Paseo names its own (#2840).
    *  "By repo" groups by it. */
   repo_root?: string;
-  /** The top of the git working tree cwd is in (repo_root for the main checkout) and its branch, from the node (#1805). */
+  /** The top of the git working tree cwd is in (repo_root for the main checkout) and its branch, from the node (#1805).
+   *  These stay anchored to where the session started and drive the sidebar grouping (#2368). */
   worktree?: string;
   branch?: string;
+  /** Where the agent is working now after `cd` into a linked worktree (#26986); absent on older nodes. The composer
+   *  branch line and Git panel use these while worktree/branch keep the start-placement grouping anchor. */
+  current_cwd?: string;
+  current_worktree?: string;
+  current_branch?: string;
   machine_id: string;
   /** Physical computer running a logical conversation's active segment when it differs from `machine_id`
    *  (cross-machine switch or automatic failover). Omitted when running on `machine_id`; URLs, routes and
@@ -1063,6 +1069,10 @@ export interface MessageSource {
   schedule_run_id?: string;
   /** On a dedicated task result wake in its originating conversation (proto.MessageSource.TaskResultTurnID). */
   task_result_turn_id?: string;
+  /** The owner asked to hear from this source; read-only, and absent reads as false. */
+  owner_subscribed?: boolean;
+  /** A relay carries the owner's verified words; read-only, and absent reads as false. */
+  owner_quoted?: boolean;
 }
 
 /** What a message Persona wrote for the model is (docs/protocol/protocol.md "Messages injected by Persona"). */
@@ -1436,6 +1446,17 @@ export interface ConversationGroup {
 /** The colors a group takes, named as the --hue-* tokens (the hub's assistantwire.ConversationGroupColors). */
 export type ConversationGroupColor = "gray" | "blue" | "green" | "amber" | "orange" | "pink" | "purple" | "teal";
 
+export interface AutoFreshSegmentSettings {
+  enabled: boolean;
+  idle_minutes: number;
+  min_compactions: number;
+  idle_minutes_default: number;
+  idle_minutes_min: number;
+  idle_minutes_max: number;
+  min_compactions_default: number;
+  min_compactions_max: number;
+}
+
 export interface AssistantInfo extends TodoReadMetadata {
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
@@ -1453,6 +1474,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   main?: string;
   /** The previous main chat, when automatically archived by this manager. */
   main_rotated_from?: { machine_id: string; session_id: string };
+  /** Starting sections within the same chat. Older managers omit the setting. */
+  auto_fresh_segment?: AutoFreshSegmentSettings;
   timezone?: string;
   notes?: string;
   notes_effective?: string;

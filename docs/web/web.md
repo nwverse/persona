@@ -2324,6 +2324,7 @@ Key bindings follow Moshi's (`src/lib/shortcuts.ts` is the registry: id, Chinese
 | Mod+Alt+F | When the terminal panel is in front: single pane ⇄ full interface (only when the hub has `herdr_client`) | Terminal single pane ⇄ full interface |
 | Mod+B | Collapse / restore the right panel (restores the last one closed; if none, opens this chat's files). In the terminal's full interface, Ctrl+B on Windows / Linux is herdr's prefix key and is passed to herdr as is (#2700) | Right panel |
 | Mod+Alt+B | Wide screen: collapse the sidebar to an icon rail / expand it (remembered in this browser); narrow screen: drawer | Left sidebar |
+| Mod+Alt+L | Locate the current conversation in the sidebar, opening the sidebar if needed. Also available in the command palette and the macOS View menu | — |
 | Mod+Shift+Enter | Wide screen: keep only the center (the sidebar and right panel are not drawn; a terminal in the panel stays mounted); press again to restore | Maximize center |
 | Mod+I | Focus this page's input box (chat); if there is none, focus the terminal being viewed | Focus input |
 | Mod+Alt+Enter | Give the first waiting card keyboard focus; it then answers on its own keys — 1–9 pick an option, Enter runs the focused control or the card's main action, Esc returns to the composer and never answers (see "Answering a card from the keyboard") | — |
@@ -3196,7 +3197,9 @@ upstream name one step away. The shared rules and the server side are in `docs/a
 - **Composer button**: a Persona chat's pill names the model asked for (`lib/assistant-models.ts` `assistantPillView`:
   the pick, the default's model, else `requested_model`, "" being the launcher's default entry), never the gateway's
   echo in `Session.model`; the setup the panel ticks and a pick sends is still `assistantSetup`'s. An effort of `auto` is
-  no effort of its own: no effort shows, as before one was set.
+  no effort of its own: no effort shows, as before one was set. An Agent's pill and panel do the same
+  (`lib/session-models.ts` `sessionDisplayModel`: `requested_model` first, "" naming the launcher's default by the
+  model it runs, the echo only from a node that sends no `requested_model`); the launcher's name stays in front.
 - **Picker rows** (`ui/model-panel/Row.tsx`): the name, a one-line description (the list's, less a gateway's "From
   gateway"; the context size the id carries, "1M context"; else the thinking efforts it takes), and the real model id in
   small monospace under them (the model a Default row runs; none when the id is the name but for its letters' case).
@@ -3210,6 +3213,8 @@ upstream name one step away. The shared rules and the server side are in `docs/a
   warning colour, "Answered by X (you picked Y)", with **Details**; which model was picked comes from the switch before
   it, or for the replies since the model last changed from `requested_model` (never compared while the latest exchange
   has no reply yet). A switch's notice (`Item.model_switch`) closes the exchange before it and draws nothing itself.
+  The two are compared by what they name (`sameModelId`), so a switch an older conversation kept as Claude Code
+  confirmed it ("`seed Lite`") is no mismatch, and is named "Seed Lite", never with its Markdown.
 - **Effort across a switch** (`lib/model-panel.ts` `rowSetup`): another model's row carries the effort running now where
   that model takes it; when it doesn't, the pick says so ("Seed Lite has no High thinking effort, so it uses its own
   default").
@@ -3218,7 +3223,9 @@ upstream name one step away. The shared rules and the server side are in `docs/a
 - **Session info** (`views/chat/SessionInfoDialog.tsx`): Picked model (name and id), Launcher (and channel), Answered by
   (exactly as reported), Thinking effort, Context window.
 - **Screenshots**: the mock hub with `MOCK_MODEL_PICK=1 MOCK_MODEL_NAMES=1` (`scripts/mock/model_names_mock.py`; `=old`
-  for the switch as an older hub reported it).
+  for the switch as an older hub reported it, `=stored` as an older conversation kept it, "`seed Lite`"). Every mode
+  adds the Agent "Release checklist" on `doubao-api`, started on `seed-ultrafast[1m]` and answered under a deployment's
+  name, for its pill.
 
 ## Model pill and model panel (#5032)
 

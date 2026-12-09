@@ -598,6 +598,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
+					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
+					// A row the companion gave its own activity keeps it when there is no step to show.
+					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable && u.turn.activity != "" && !n.live.agyOff.Load() {
+						n.applyAgyActivity(s, u.turn)
+					}
 				}
 			}
 		}
@@ -708,7 +713,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s)                    // project, worktree and branch for the apps' tree (gitplace.go)
+			fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+			// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
+			// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
+			// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
+			if a, live := agents[s.SessionID]; live {
+				fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+			}
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
 			n.claudeTakeoverRow(s)
 		}
@@ -869,7 +880,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 			classifyTaskTurnFailure(s)
 		}
 		if managesModel {
-			model := st.Model
+			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
+			// else the start's, never what a gateway's replies report (the apps' model pill names this one, #26534)
+			model := cmp.Or(n.pickedModel(s.SessionID), st.Model)
 			s.RequestedModel = &model
 		}
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {
