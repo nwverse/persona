@@ -537,7 +537,12 @@ func TestSeparatedBuiltinManagerExtensionsAndEgressUseItsRelay(t *testing.T) {
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
-	res, err := client.Get("http://" + egress.HubHost + "/api/v1/kb-search?q=sandbox")
+	httpReq, err := http.NewRequest(http.MethodGet, "http://"+egress.HubHost+"/api/v1/kb-search?q=sandbox", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+tok)
+	res, err := client.Do(httpReq)
 	if err != nil {
 		t.Fatalf("through sandbox egress: %v", err)
 	}
