@@ -104,7 +104,10 @@ describe("ComposerPanel with controlled props", () => {
   it("puts roles first for a typed mention and matches purpose after names and handles", async () => {
     mocks.api.mockResolvedValue({ roles: {
       review: { display_name: "Deep review", description: "Review checks first." },
-      checks: { display_name: "Quick checks", description: "Run a short check." },
+      checks: {
+        display_name: "Quick checks", description: " ",
+        effective_resolved: { model_name: "Quick model", model: "quick-model-id" },
+      },
     } });
     const handle = createRef<ComposerPanelHandle>();
     const props: ComposerPanelProps = {
@@ -115,9 +118,11 @@ describe("ComposerPanel with controlled props", () => {
     await act(async () => { await vi.dynamicImportSettled(); });
     expect(options().map((row) => row.textContent)).toEqual([
       expect.stringContaining("Review checks first."),
-      expect.stringContaining("@checks"),
+      expect.stringContaining("Quick model"),
       t("chat-composerpanel.add_files"),
     ]);
+    expect(options()[1].textContent).toContain("@checks");
+    expect(options()[1].textContent).not.toContain("quick-model-id");
 
     await mount({ ...props, query: "checks" });
     expect(options().map((row) => row.textContent)).toEqual([

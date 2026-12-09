@@ -722,17 +722,22 @@ it("loads the handoff computer's eligible launchers independently of the role ca
   vi.stubGlobal("fetch", fetchMock);
   await mount({ sw: { ...makeSwitch(), handoffId: "handoff-example", todoId: "task-example" }, mid: "view-computer" });
   const urls = () => fetchMock.mock.calls.map(([url]) => url);
-  const openChoice = (key: "handoff_choose_engine" | "handoff_choose_role", expectedPath: string) =>
-    act(async () => {
-      Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t(`chat-engine.${key}`))!.click();
+  const choice = (key: "handoff_choose_engine" | "handoff_choose_role") =>
+    Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t(`chat-engine.${key}`))!;
+  const openChoice = async (key: Parameters<typeof choice>[0], expectedPath: string) => {
+    await act(async () => {
+      choice(key).click();
       await vi.waitFor(() => expect(urls()).toEqual(expect.arrayContaining([expect.stringContaining(expectedPath)])));
     });
+    expect(choice(key).getAttribute("aria-pressed")).toBe("true");
+  };
   const options = () => Array.from(host.querySelectorAll("select option")).slice(1).map((option) => option.textContent);
   expect(urls()).toEqual([expect.stringContaining("/todos/task-example/handoffs")]);
   await openChoice("handoff_choose_engine", "/machines/task-computer/launchers?purpose=agent.new");
   expect(options()).toContain("Alternate runtime");
   expect(urls().some((url) => url.includes("/model-roles"))).toBe(false);
   await openChoice("handoff_choose_role", "/model-roles");
+  expect(choice("handoff_choose_engine").getAttribute("aria-pressed")).toBe("false");
   expect(options()).toEqual(["@Everyday helper"]);
   expect(urls().filter((url) => url.includes("/machines/"))).toEqual([expect.stringContaining("/machines/task-computer/launchers?purpose=agent.new")]);
 });

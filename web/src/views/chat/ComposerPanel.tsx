@@ -336,11 +336,14 @@ function RoleMentionRows({ manager, assistant: surrounding, ...props }: Composer
       const purposeMatches: MentionRow[] = [];
       for (const [handle, role] of Object.entries(active?.data?.roles ?? {})) {
         const display = role.display_name?.replace(/^@/, "");
+        const purpose = role.description?.trim();
         const identityMatches = !key || handle.includes(key) || display?.toLowerCase().includes(key);
-        if (!identityMatches && !role.description?.toLowerCase().includes(key)) continue;
+        if (!identityMatches && !purpose?.toLowerCase().includes(key)) continue;
+        const resolved = role.effective_resolved;
         (identityMatches ? roles : purposeMatches).push({
           kind: "role", id: `role:${handle}`, handle, name: `@${display || handle}`,
-          detail: role.description ?? "",
+          detail: purpose || resolved?.model_name?.trim() || resolved?.model?.trim()
+            || role.candidates?.[0]?.model?.trim() || role.model?.trim() || resolved?.provider_name?.trim() || "",
         });
       }
       return [...roles, ...purposeMatches, ...(surrounding?.rows(query) ?? [])];
@@ -588,9 +591,9 @@ function ComposerPanelView({
         <button {...common} title={[r.name, handle !== r.name && handle, r.detail].filter(Boolean).join(" · ")}
           className="relative flex h-11 w-full items-center gap-2 rounded-control px-2.5 text-left">
           <Icon name="sparkles" size={16} className="shrink-0 text-accent-ink" />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-sm leading-tight font-medium text-ink">{r.name}</span>
-            {r.detail && <span className="block truncate text-xs leading-tight text-ink-2">{r.detail}</span>}
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="truncate text-sm leading-tight font-medium text-ink">{r.name}</span>
+            {r.detail && <span className="truncate text-xs leading-tight text-ink-2">{r.detail}</span>}
           </span>
           {handle !== r.name && <span className="max-w-1/3 shrink-0 truncate text-meta text-ink-3">{handle}</span>}
         </button>

@@ -8,7 +8,9 @@ import { Button, cx, toast } from "../../ui/atoms";
 type Choice = "tier" | "launcher";
 type Target = { id: string; label: string };
 
-export function HandoffActions({ todo, machine, primary = "tier" }: { todo: string; machine?: string; primary?: Choice }) {
+const choiceClass = "border border-line-strong shadow-none enabled:hover:border-ink-3 aria-pressed:border-accent-ink aria-pressed:bg-accent-tint pointer-coarse:min-h-11";
+
+export function HandoffActions({ todo, machine }: { todo: string; machine?: string }) {
   const readOnly = useReadOnlyFile();
   const [choice, setChoice] = useState<Choice>();
   const [choices, setChoices] = useState<Target[]>([]);
@@ -87,11 +89,11 @@ export function HandoffActions({ todo, machine, primary = "tier" }: { todo: stri
   return (
     <div className="mt-3 flex flex-col gap-2 border-t border-line pt-3" data-handoff-actions>
       <div className="flex flex-wrap gap-2">
-        <Button className="touch-hit" size="sm" icon="retry" tone={(choice ?? primary) === "tier" ? "secondary" : "quiet"}
+        <Button className={choiceClass} icon="retry" busy={choice === "tier" && loadingChoices}
           aria-pressed={choice === "tier"} disabled={busy || loadingChoices} onClick={() => void choose("tier")}>
           {t("chat-engine.handoff_choose_role")}
         </Button>
-        <Button className="touch-hit" size="sm" icon="arrowRight" tone={(choice ?? primary) === "launcher" ? "secondary" : "quiet"}
+        <Button className={choiceClass} icon="arrowRight" busy={choice === "launcher" && loadingChoices}
           aria-pressed={choice === "launcher"} disabled={busy || loadingChoices || !machine} onClick={() => void choose("launcher")}>
           {t("chat-engine.handoff_choose_engine")}
         </Button>

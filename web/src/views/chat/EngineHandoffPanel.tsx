@@ -289,7 +289,7 @@ function CompactHandoff({ todo, id, sw, fallback, more, mid }: { todo: string; i
           </DisclosureSection>
         )}
       </div>
-      <HandoffActions key={targetMachine} todo={todo} machine={targetMachine} primary="launcher" />
+      <HandoffActions key={targetMachine} todo={todo} machine={targetMachine} />
     </>
   );
 }

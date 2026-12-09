@@ -2228,7 +2228,8 @@ bounded scroll area below the control. On narrow panes the header and row action
 
 Compact handoffs (#26447) show the direction and summary first. The reading area uses chat body typography, with a
 capacity meter and the source references grouped underneath it. Execution details open separately. Changing engine
-or rerunning with another role keeps the preview before the confirmation.
+or rerunning with another role uses outlined secondary buttons with a pressed state and keeps the preview before the
+confirmation. Supervision and delegated roles share a disclosure row with the role name badge and background status.
 
 ### Web skill mentions (#5357)
 
@@ -2243,7 +2244,8 @@ Ordinary Claude Code and Codex Agent chats use this same picker. The catalog bel
 unsupported or unavailable environments show the existing quiet failure status while text and other references remain usable.
 
 Collaboration roles (#26447) use the same picker and load when it opens. A typed `@` places roles before attachment
-actions. Each role shows its display name and what it is used for, with a different handle visible beside them.
+actions. Each role shows its display name and a line for its purpose, falling back to its model when the purpose is
+empty. A different handle stays visible beside them.
 Queries that match a handle or display name rank ahead of matches in the role's purpose text. The `+` menu keeps its
 attachment actions first, and both entry points insert the same handle into the draft.
 

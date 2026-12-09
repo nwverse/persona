@@ -138,47 +138,49 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
             <span className={groupTitle}>{t("settings-collaborationroles.description")}</span>
             <textarea className={proseClass} rows={2} value={description} disabled={busy} onChange={(event) => setDescription(event.target.value)} />
           </label>
-          <fieldset className="min-w-0 rounded-control bg-inset px-3 pb-3" disabled={busy}>
-            <legend className={`${groupTitle} px-1`}>{t("settings-collaborationroles.execution")}</legend>
-            {role?.built_in && (
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-label text-ink-2">{t("settings-collaborationroles.inherit")}</span>
-                <Switch label={t("settings-collaborationroles.inherit")} on={inherit} onChange={setInherit} disabled={busy} />
-              </div>
-            )}
-            {!inherit && <>
-              <RoleBinding manager={manager} role={role} binding={bindings[0]} providers={providers} busy={busy}
-                onChange={(patch) => patchBinding(bindings[0].key, patch)} />
-              {bindings.length > 1 && (
-                <div className="mt-2">
-                  <DisclosureHeader open={fallbacksOpen} onToggle={() => setFallbacksOpen(!fallbacksOpen)} controls={fallbackId}
-                    className="flex w-full items-center gap-2 text-label text-ink-2 pointer-coarse:min-h-11">
-                    {t("settings-collaborationroles.fallbacks", { count: bindings.length - 1 })}
-                  </DisclosureHeader>
-                  <DisclosureBody id={fallbackId} open={fallbacksOpen} lazy>
-                  {bindings.slice(1).map((binding, offset) => {
-                    const index = offset + 1;
-                    return <div className="mt-2 rounded-control bg-surface p-2" key={binding.key}>
-                      <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
-                        <span className="text-submeta text-ink-2">{t("settings-collaborationroles.fallback", { index })}</span>
-                        <div className="flex flex-wrap">
-                          <Button size="sm" tone="quiet" className="pointer-coarse:min-h-11" disabled={busy || index === 1}
-                            aria-label={t("settings-modelprofiles.candidate_move_up_aria", { index })} onClick={() => moveFallback(index, -1)}>{t("settings-modelprofiles.candidate_move_up")}</Button>
-                          <Button size="sm" tone="quiet" className="pointer-coarse:min-h-11" disabled={busy || index === bindings.length - 1}
-                            aria-label={t("settings-modelprofiles.candidate_move_down_aria", { index })} onClick={() => moveFallback(index, 1)}>{t("settings-modelprofiles.candidate_move_down")}</Button>
-                          <Button size="sm" tone="quiet" className="pointer-coarse:min-h-11" disabled={busy}
-                            aria-label={t("settings-modelprofiles.candidate_remove_aria", { index })}
-                            onClick={() => setBindings((current) => current.filter((item) => item.key !== binding.key))}>{t("settings-modelprofiles.remove")}</Button>
-                        </div>
-                      </div>
-                      <RoleBinding manager={manager} binding={binding} providers={providers} busy={busy} onChange={(patch) => patchBinding(binding.key, patch)} />
-                    </div>;
-                  })}
-                  </DisclosureBody>
+          <fieldset className="min-w-0" disabled={busy}>
+            <legend className={groupTitle}>{t("settings-collaborationroles.execution")}</legend>
+            <div className="rounded-control bg-inset px-3 pt-2 pb-2.5">
+              {role?.built_in && (
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-label text-ink-2">{t("settings-collaborationroles.inherit")}</span>
+                  <Switch label={t("settings-collaborationroles.inherit")} on={inherit} onChange={setInherit} disabled={busy} />
                 </div>
               )}
-              <Button tone="quiet" size="sm" icon="plus" className="mt-1 pointer-coarse:min-h-11" disabled={busy || bindings.length >= MAX_TIER_CANDIDATES} onClick={addFallback}>{t("settings-collaborationroles.add_fallback")}</Button>
-            </>}
+              {!inherit && <>
+                <RoleBinding manager={manager} role={role} binding={bindings[0]} providers={providers} busy={busy}
+                  onChange={(patch) => patchBinding(bindings[0].key, patch)} />
+                {bindings.length > 1 && (
+                  <div className="mt-2">
+                    <DisclosureHeader open={fallbacksOpen} onToggle={() => setFallbacksOpen(!fallbacksOpen)} controls={fallbackId}
+                      className="flex w-full items-center gap-2 text-label text-ink-2 pointer-coarse:min-h-11">
+                      {t("settings-collaborationroles.fallbacks", { count: bindings.length - 1 })}
+                    </DisclosureHeader>
+                    <DisclosureBody id={fallbackId} open={fallbacksOpen} lazy>
+                      {bindings.slice(1).map((binding, offset) => {
+                        const index = offset + 1;
+                        return <div className="mt-2 rounded-control bg-surface p-2" key={binding.key}>
+                          <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+                            <span className="text-submeta text-ink-2">{t("settings-collaborationroles.fallback", { index })}</span>
+                            <div className="flex flex-wrap">
+                              <Button size="sm" tone="quiet" className="pointer-coarse:min-h-11" disabled={busy || index === 1}
+                                aria-label={t("settings-modelprofiles.candidate_move_up_aria", { index })} onClick={() => moveFallback(index, -1)}>{t("settings-modelprofiles.candidate_move_up")}</Button>
+                              <Button size="sm" tone="quiet" className="pointer-coarse:min-h-11" disabled={busy || index === bindings.length - 1}
+                                aria-label={t("settings-modelprofiles.candidate_move_down_aria", { index })} onClick={() => moveFallback(index, 1)}>{t("settings-modelprofiles.candidate_move_down")}</Button>
+                              <Button size="sm" tone="quiet" className="pointer-coarse:min-h-11" disabled={busy}
+                                aria-label={t("settings-modelprofiles.candidate_remove_aria", { index })}
+                                onClick={() => setBindings((current) => current.filter((item) => item.key !== binding.key))}>{t("settings-modelprofiles.remove")}</Button>
+                            </div>
+                          </div>
+                          <RoleBinding manager={manager} binding={binding} providers={providers} busy={busy} onChange={(patch) => patchBinding(binding.key, patch)} />
+                        </div>;
+                      })}
+                    </DisclosureBody>
+                  </div>
+                )}
+                <Button tone="quiet" size="sm" icon="plus" className="mt-1 pointer-coarse:min-h-11" disabled={busy || bindings.length >= MAX_TIER_CANDIDATES} onClick={addFallback}>{t("settings-collaborationroles.add_fallback")}</Button>
+              </>}
+            </div>
           </fieldset>
           <label>
             <span className={groupTitle}>{t("settings-collaborationroles.prompt")}</span>
