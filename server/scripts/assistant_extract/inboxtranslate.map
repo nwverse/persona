@@ -8,7 +8,9 @@
 #     -state replyTranslations,translations -field zzinboxtranslate -to internal/assistant/inboxtranslate \
 #     -map scripts/assistant_extract/platform.map,scripts/assistant_extract/inboxtranslate.map rewrite
 # Then the hand edits, which the move's commit lists: s.zzinboxtranslate.X becomes s.inboxtranslate().X
-# (inboxtranslate_wire.go makes the component on first use, and its Host adapter), the Host embeds platform.Routes,
+# (inboxtranslate_wire.go makes the component on first use, and its Host adapter), the component's field moves from
+# the Service onto the inbox's book (inbox_book.go, where the cache was: service.go names nothing of the inbox,
+# archguard's inbox_kernel_test.go), the Host embeds platform.Routes,
 # inboxtranslate/host.go (the package doc, the layer and the Host), inboxtranslate/shared.go (the copy below),
 # inboxtranslate/hooks.go (the root test that empties the cache), the cache's type staying unexported, and the moved
 # test on the platform's fake.

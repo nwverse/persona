@@ -1504,7 +1504,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
 - **The translation component** is `assistant/inboxtranslate`: the manager's translation of short texts, of a mail by
   reference and of a reply block by block as it is written, three files moved with the same codemod
   (`server/scripts/assistant_extract/inboxtranslate.map` has the replay command). Its state (the replies being
-  translated and the translations made) is the component's; the root reaches it through `s.inboxtranslate()`
+  translated and the translations made) is the component's, which the inbox's book holds where the cache was, so
+  `service.go` names nothing of it and the `Service` loses a field; the root reaches it through `s.inboxtranslate()`
   (`inboxtranslate_wire.go`, with its `Host` of five methods over `platform.Base` and `platform.Routes`), which makes
   it on first use. The inbox's side of translation stays in that file, because it reads and writes the inbox's book
   under its lock: the background pass that translates new mail into its item, the translation an item keeps of a

@@ -29,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
-	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -173,9 +172,6 @@ type Service struct {
 	herdrSessions HerdrSessions
 	// orcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go); nil: none.
 	orcaChats OrcaChats
-	// inboxtranslateComponent is the translation component (inboxtranslate_wire.go: inboxtranslate() reads it, and makes
-	// it for a Service a test builds as a literal).
-	inboxtranslateComponent atomic.Pointer[inboxtranslate.Component]
 	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,

@@ -16,15 +16,15 @@ import (
 // stays with the inbox — the background pass that translates new mail into its item before it is opened, the
 // translation an item keeps of a mail, and a mail folder's generation, which keys a mail's translation in the cache.
 
-// inboxtranslate is the Service's translation component (internal/assistant/inboxtranslate). A Service gets it at its
-// first use, a Service a test builds as a literal too, with nothing translated yet, as the Service's own fields had
-// before the move.
+// inboxtranslate is the Service's translation component (internal/assistant/inboxtranslate), which the inbox's book
+// holds, where the translation cache was. A Service gets it at its first use, a Service a test builds as a literal
+// too, with nothing translated yet, as the book's cache and the Service's replies had before the move.
 func (s *Service) inboxtranslate() *inboxtranslate.Component {
-	if c := s.inboxtranslateComponent.Load(); c != nil {
+	if c := s.inbox.translation.Load(); c != nil {
 		return c
 	}
-	s.inboxtranslateComponent.CompareAndSwap(nil, inboxtranslate.New(inboxtranslateHost{s, s, s}))
-	return s.inboxtranslateComponent.Load()
+	s.inbox.translation.CompareAndSwap(nil, inboxtranslate.New(inboxtranslateHost{s, s, s}))
+	return s.inbox.translation.Load()
 }
 
 // inboxtranslateHost is the translation component's Host: the Service it forwards to, held in a field (platform_host.go
