@@ -323,8 +323,16 @@ func TestWebPublishToolDescriptionSchemaAndStateDecode(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("guest_append Run: %v", err)
 	}
-	if port.lastReq.Action != modapi.WebPublishActionGuestAppend || port.lastReq.Enabled == nil || *port.lastReq.Enabled {
+	if port.lastReq.Action != modapi.WebPublishActionGuestAppend || port.lastReq.GuestAppend != modapi.WebPublishSwitchOff {
 		t.Fatalf("unexpected guest_append req: %+v", port.lastReq)
+	}
+	for args, want := range map[string]modapi.WebPublishSwitch{
+		`{"action":"guest_append","target_artifact_id":"art_1","enabled":true}`: modapi.WebPublishSwitchOn,
+		`{"action":"guest_append","target_artifact_id":"art_1"}`:                modapi.WebPublishSwitchUnset,
+	} {
+		if _, err := tool.Run(context.Background(), modapi.ToolCall{Machine: "m1", Session: "s1", Args: modapi.ToolArgs(args)}); err != nil || port.lastReq.GuestAppend != want {
+			t.Fatalf("%s = %q %v", args, port.lastReq.GuestAppend, err)
+		}
 	}
 	if _, err := tool.Run(context.Background(), modapi.ToolCall{
 		Machine: "m1",

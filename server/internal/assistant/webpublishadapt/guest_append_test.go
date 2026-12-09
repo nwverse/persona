@@ -30,19 +30,17 @@ func (f *fakeHubClient) ArtifactsGuestAppendSet(_ context.Context, p assistantwi
 
 var guestLimits = assistantwire.ArtifactGuestAppendLimits{MaxValueBytes: 4096, MaxEntries: 1000, MaxBytes: 1 << 20}
 
-func boolPtr(b bool) *bool { return &b }
-
 func TestPortGuestAppendSwitch(t *testing.T) {
 	caller := modapi.WebPublishCaller{MachineID: "m1", SessionID: "c1"}
-	req := func(enabled *bool) modapi.WebPublishRequest {
-		return modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, TargetArtifactID: "art_g", Enabled: enabled}
+	req := func(sw modapi.WebPublishSwitch) modapi.WebPublishRequest {
+		return modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, TargetArtifactID: "art_g", GuestAppend: sw}
 	}
 
 	t.Run("turning off applies at once", func(t *testing.T) {
 		hub := newFakeHubClient()
 		hub.guestRes = assistantwire.ArtifactGuestAppendSetResult{Status: assistantwire.ArtifactStateStatusApplied, ArtifactID: "art_g", Limits: guestLimits}
 		host := newFakeHost(hub)
-		res, err := webpublishadapt.NewPort(host).Execute(context.Background(), caller, req(boolPtr(false)))
+		res, err := webpublishadapt.NewPort(host).Execute(context.Background(), caller, req(modapi.WebPublishSwitchOff))
 		if err != nil || res.Status != modapi.WebPublishOutcomeGuestAppendOff || res.GuestLimits == nil || res.GuestLimits.MaxEntries != 1000 {
 			t.Fatalf("off = %+v %v", res, err)
 		}
@@ -68,7 +66,7 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 			})
 			return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: ix.Questions[0].Options[0].Label}}, nil
 		}
-		res, err := p.Execute(context.Background(), caller, req(boolPtr(true)))
+		res, err := p.Execute(context.Background(), caller, req(modapi.WebPublishSwitchOn))
 		if err != nil || res.Status != modapi.WebPublishOutcomeGuestAppendOn || res.Scope != assistantwire.ArtifactStateScopeGuestAppend {
 			t.Fatalf("on = %+v %v", res, err)
 		}
@@ -98,12 +96,12 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 			p.OnStateSettled(assistantwire.ArtifactStateSettledEvent{PendingID: "st_g2", InteractionID: wireids.InteractionID(ix.ID), Status: assistantwire.ArtifactStateSettledDeclined})
 			return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: ix.Questions[0].Options[1].Label}}, nil
 		}
-		if res, err := p.Execute(context.Background(), caller, req(boolPtr(true))); err != nil || res.Status != modapi.WebPublishOutcomeDeclined {
+		if res, err := p.Execute(context.Background(), caller, req(modapi.WebPublishSwitchOn)); err != nil || res.Status != modapi.WebPublishOutcomeDeclined {
 			t.Fatalf("declined = %+v %v", res, err)
 		}
 		host.askFn = nil // the card is cancelled: the pending change is cancelled on the hub
 		hub.guestRes.PendingID = "st_g3"
-		if res, err := p.Execute(context.Background(), caller, req(boolPtr(true))); err != nil || res.Status != modapi.WebPublishOutcomeCancelled {
+		if res, err := p.Execute(context.Background(), caller, req(modapi.WebPublishSwitchOn)); err != nil || res.Status != modapi.WebPublishOutcomeCancelled {
 			t.Fatalf("cancelled = %+v %v", res, err)
 		}
 		if len(hub.stCancelIDs) != 1 || hub.stCancelIDs[0] != "st_g3" {
@@ -115,14 +113,14 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 		hub := newFakeHubClient()
 		host := newFakeHost(hub)
 		p := webpublishadapt.NewPort(host)
-		if _, err := p.Execute(context.Background(), caller, req(nil)); err == nil || !strings.Contains(err.Error(), "enabled") {
+		if _, err := p.Execute(context.Background(), caller, req(modapi.WebPublishSwitchUnset)); err == nil || !strings.Contains(err.Error(), "enabled") {
 			t.Fatalf("missing enabled = %v", err)
 		}
-		if _, err := p.Execute(context.Background(), caller, modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, Enabled: boolPtr(true)}); err == nil {
+		if _, err := p.Execute(context.Background(), caller, modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, GuestAppend: modapi.WebPublishSwitchOn}); err == nil {
 			t.Fatal("missing target_artifact_id was accepted")
 		}
 		hub.guestErr = errors.New("boom")
-		if _, err := p.Execute(context.Background(), caller, req(boolPtr(false))); err == nil {
+		if _, err := p.Execute(context.Background(), caller, req(modapi.WebPublishSwitchOff)); err == nil {
 			t.Fatal("hub error was swallowed")
 		}
 	})

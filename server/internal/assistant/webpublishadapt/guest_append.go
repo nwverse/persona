@@ -27,13 +27,13 @@ func (p *Port) executeGuestAppend(ctx context.Context, hub HubClient, resolved r
 	if strings.TrimSpace(string(req.TargetArtifactID)) == "" {
 		return modapi.WebPublishResult{}, errors.New("web_publish: target_artifact_id is required for action=guest_append")
 	}
-	if req.Enabled == nil {
+	if req.GuestAppend != modapi.WebPublishSwitchOn && req.GuestAppend != modapi.WebPublishSwitchOff {
 		return modapi.WebPublishResult{}, errors.New("web_publish: enabled (true or false) is required for action=guest_append")
 	}
 	res, err := hub.ArtifactsGuestAppendSet(ctx, assistantwire.ArtifactGuestAppendSetParams{
 		ArtifactStateCaller: stateCallerOf(resolved),
 		ArtifactID:          req.TargetArtifactID,
-		Enabled:             *req.Enabled,
+		Enabled:             req.GuestAppend == modapi.WebPublishSwitchOn,
 	})
 	if err != nil {
 		return modapi.WebPublishResult{}, p.formatHubError(ctx, err)

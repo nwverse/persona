@@ -212,7 +212,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 		err error
 	}, 1)
 	go func() {
-		res, err := fx.port.Execute(ctx, caller, modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, TargetArtifactID: artID, Enabled: new(true)})
+		res, err := fx.port.Execute(ctx, caller, modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, TargetArtifactID: artID, GuestAppend: modapi.WebPublishSwitchOn})
 		done <- struct {
 			res modapi.WebPublishResult
 			err error
@@ -325,7 +325,7 @@ func TestArtifactsTwoHubGuestAppend(t *testing.T) {
 	}
 
 	// Turning it off applies at once; entries stay readable.
-	offRes, err := fx.port.Execute(ctx, caller, modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, TargetArtifactID: artID, Enabled: new(false)})
+	offRes, err := fx.port.Execute(ctx, caller, modapi.WebPublishRequest{Action: modapi.WebPublishActionGuestAppend, TargetArtifactID: artID, GuestAppend: modapi.WebPublishSwitchOff})
 	if err != nil || offRes.Status != modapi.WebPublishOutcomeGuestAppendOff {
 		t.Fatalf("guest_append off via entry = %+v %v", offRes, err)
 	}

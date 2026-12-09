@@ -146,6 +146,18 @@ var webPublishToolSchema = modapi.ToolSchema(`{
   }
 }`)
 
+// guestAppendSwitch is the tool's enabled flag as the port's closed switch: unset when the call leaves it out.
+func guestAppendSwitch(enabled *bool) modapi.WebPublishSwitch {
+	switch {
+	case enabled == nil:
+		return modapi.WebPublishSwitchUnset
+	case *enabled:
+		return modapi.WebPublishSwitchOn
+	default:
+		return modapi.WebPublishSwitchOff
+	}
+}
+
 func (s service) mcpTool() modapi.MCPTool {
 	tool := modapi.Tool(modapi.WebPublishToolName, webPublishToolDesc, webPublishToolSchema,
 		func(ctx context.Context, call modapi.ToolCall, args mcpWebPublishArgs) (modapi.ToolResult, error) {
@@ -177,7 +189,7 @@ func (s service) mcpTool() modapi.MCPTool {
 				Limit:               args.Limit,
 				Cursor:              args.Cursor,
 				IncludeValues:       args.IncludeValues,
-				Enabled:             args.Enabled,
+				GuestAppend:         guestAppendSwitch(args.Enabled),
 			})
 			if err != nil {
 				return modapi.ToolResult{}, err

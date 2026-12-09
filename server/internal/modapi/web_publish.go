@@ -39,6 +39,20 @@ func (a WebPublishAction) Valid() bool {
 	}
 }
 
+// WebPublishSwitch is the state a web_publish call asks a page switch to take (action guest_append).
+type WebPublishSwitch string
+
+const (
+	WebPublishSwitchUnset WebPublishSwitch = ""
+	WebPublishSwitchOn    WebPublishSwitch = "on"
+	WebPublishSwitchOff   WebPublishSwitch = "off"
+)
+
+// Valid reports whether s is unset, on or off.
+func (s WebPublishSwitch) Valid() bool {
+	return s == WebPublishSwitchUnset || s == WebPublishSwitchOn || s == WebPublishSwitchOff
+}
+
 // WebPublishNetwork selects the network policy requested on a draft.
 type WebPublishNetwork string
 
@@ -126,7 +140,7 @@ type WebPublishRequest struct {
 	Limit               int                                   `json:"limit,omitempty"`
 	Cursor              string                                `json:"cursor,omitempty"`
 	IncludeValues       bool                                  `json:"include_values,omitempty"`
-	Enabled             *bool                                 `json:"enabled,omitempty"`
+	GuestAppend         WebPublishSwitch                      `json:"guest_append,omitempty"`
 }
 
 // WebPublishResult is the structured JSON returned to the assistant model.
