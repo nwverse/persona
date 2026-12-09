@@ -78,7 +78,10 @@ try {
 
       // Its link opens it where the owner looks.
       await page.goto(`${base}/todos?id=todo_demo_release`);
-      await page.waitForTimeout(1500);
+      await (before
+        ? page.waitForTimeout(3000)
+        : page.getByRole("heading", { name: "Release check" }).first().waitFor({ timeout: 15000 }).catch(() => undefined));
+      await settle();
       await shot("release-link");
       if (!shotsOnly) {
         check(/\/tasks\/todo_demo_release/.test(page.url()), `${tag}: the to-do's link opens Tasks (${page.url()})`);

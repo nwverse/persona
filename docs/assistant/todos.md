@@ -298,7 +298,7 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
 
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
-`part_of` request, prerequisites (`after`), a wait (`waiting_kind` / `waiting_on`), a task origin, repositories, an
+`part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an
 external run or an explicit `item_type` of `task`. The rest are the personal checklist's items. While the Personal
 To-dos module is not loaded on the manager, they have no other home, so the list holds every owner to-do but concerns
 and question to-dos: nothing the owner or the assistant makes is filed where the owner cannot look (#26743). With the
