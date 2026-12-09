@@ -91,7 +91,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const isMultiManager = multiManager(roster);
 
   // In a multi-manager hub, omitting the target would read an aggregate even on the default assistant's page.
-  const listManager = isMultiManager ? shownManager : (chosenManager ?? undefined);
+  const listManager = (!selectedId && routeManager?.trim()) || (isMultiManager ? shownManager : (chosenManager ?? undefined));
   const detailCapability = resolveTargetTasksCapability({ roster, linkManager: routeManager, selectedManager: listManager });
   const detailManager = detailCapability.manager ?? defaultManager();
 
@@ -726,7 +726,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                   <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
                   <p className="max-w-xs text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
                   <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button tone="primary" size="sm" onClick={() => navigate("/settings?tab=labs")}>
+                    <Button tone="primary" size="sm" onClick={() => navigate("/settings?tab=hub")}>
                       {t("tasks-core.open_labs")}
                     </Button>
                     <Button tone="secondary" size="sm" icon="retry" onClick={refreshList}>

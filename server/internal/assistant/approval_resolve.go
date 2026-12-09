@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -41,6 +42,12 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		return errInvalidEditedAnswer
 	}
 	if err := validateSenderSelection(p.ix, r); err != nil {
+		return err
+	}
+	s.fleet.mu.Lock()
+	sourceFacts := preparedSourceFacts(p)
+	s.fleet.mu.Unlock()
+	if err := outboundvoice.ValidateVoiceGateResolution(p.ix, r, sourceFacts); err != nil {
 		return err
 	}
 	for _, f := range p.ix.Fields {
@@ -200,6 +207,19 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		s.keepAlways(p.ix, r)
 	}
 	return nil
+}
+
+func preparedSourceFacts(p *pending) string {
+	if p == nil || p.prepared == nil {
+		return ""
+	}
+	if p.prepared.durable != nil {
+		return outboundvoice.DurableSourceFacts(p.prepared.durable.Meta())
+	}
+	if p.prepared.op.Durable != nil {
+		return outboundvoice.DurableSourceFacts(p.prepared.op.Durable.Meta())
+	}
+	return ""
 }
 
 // endPreparedByID routes a lifecycle ending through the prepared card's one

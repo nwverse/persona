@@ -15,15 +15,15 @@ import (
 // system puts into an assistant conversation (supervision messages, task notices, late ask_user answers, messages from
 // other conversations) waits while the owner is talking there, and what waits goes in by rank, not in the order it
 // came. A scheduled run into such a conversation waits as well (runHold, schedule.go runDue). The rules hold for the
-// main conversation and leader conversations alike; they are the manager's, and the queue (assistant.relay) keeps
-// its shape.
+// main conversation and leader conversations alike. Relay messages wait for the owner's turn;
+// scheduled runs retain their separate presence window.
 //
 // The owner-turn gate (#6394) gives the owner's input priority for the round it starts; it ends when a session list
 // shows the conversation stopped after working, or on its safety limits when the list says nothing.
 
 var (
-	// ownerPresentFor is how long after the owner's last message in a conversation nothing from the system is
-	// delivered to it.
+	// ownerPresentFor is the scheduled-run presence window after the owner's last message.
+	// Relay delivery does not wait for owner silence.
 	ownerPresentFor = 2 * time.Minute
 	// relayRankMaxWait bounds priority overtaking so new automatic input cannot consume every idle boundary ahead of an older relay.
 	relayRankMaxWait = 5 * time.Minute
@@ -91,6 +91,19 @@ func relayKind(msg relayMsg) string {
 		return src.Kind
 	}
 	return roundNotice
+}
+
+// holdMainBackground holds main-chat background relays in relayState.Later when assistant.main_background_holds_turn is on.
+// Falls through (false) when disabled, non-main, delivery-tracked (TodoDeliveryID/TaskResultID), urgent/owner/card, or on save failure.
+func (s *Service) holdMainBackground(ctx context.Context, to string, msg relayMsg) bool {
+	cfg := s.settings(ctx)
+	if !cfg.mainBackgroundHoldsTurn() || to == "" || to != cfg.Main || msg.TodoDeliveryID != "" ||
+		msg.Tool == superviseTool && supervisequeue.HasDeliveryTrackedSignal(msg.Signals) ||
+		!supervisequeue.HoldsMainTurn(msg.Tool, msg.State, msg.Card, msg.Urgent || relaypriority.IsUrgent(msg.Priority, false), msg.Quote != nil || msg.Handover != "", msg.Answers != "", msg.Interject, msg.Owner) {
+		return false
+	}
+	_, ok := s.keepRelayLater(to, msg)
+	return ok
 }
 
 // queuedAs is msg taking queued message old's place: it has waited since old was queued.

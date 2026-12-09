@@ -98,7 +98,7 @@ func (h *Hub) routes() http.Handler {
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
 	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
-	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes)
+	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
 	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
@@ -219,7 +219,17 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		public := h.sourceOf(r) == sourcePublic
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if tok == "" {
+		wsSubTok, r2, hasWSSubTok := extractWSSubprotocolToken(r)
+		if hasWSSubTok {
+			r = r2
+			if tok == "" {
+				tok = wsSubTok
+			}
+		}
+		signedAuth := false
+		if tok == "" && hasQueryParam(r.URL.RawQuery, urlSignParam) {
+			signedAuth = true
+		} else if tok == "" && !hasWSSubTok {
 			tok = r.URL.Query().Get("token")
 		}
 		if tok == "" && isReadOnlySessionsRoute(r.URL.Path) {
@@ -256,6 +266,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		var ok, sure bool
 		if forwardedLocal(r) {
 			p, ok = principal{Role: roleFull}, true
+		} else if signedAuth {
+			var err error
+			if p, ok, err = h.verifySignedURL(r); err != nil {
+				retryAfter(w, 5*time.Second)
+				h.securityError(w, r, http.StatusServiceUnavailable, codeTokenStoreUnavailable, 0)
+				return
+			}
 		} else if ext {
 			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
 		} else {
@@ -367,7 +384,11 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		notePeerAuth(r.Context(), p)
-		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
+		ctx := context.WithValue(r.Context(), principalKey{}, p)
+		if signedAuth {
+			ctx = context.WithValue(ctx, signedURLKey{}, true)
+		}
+		r = r.WithContext(ctx)
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
 			defer cancel()
@@ -377,8 +398,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		// Live responses default to no-store. Media can opt back into caching.
-		w.Header().Set("Cache-Control", "no-store")
+		// Live responses default to no-store. Media can opt back into caching unless authenticated by a short-lived signed URL.
+		if signedAuth {
+			w.Header().Set("Cache-Control", signedNoStoreHeader)
+			w = &signedNoStoreWriter{ResponseWriter: w}
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		h.observeClientRequest(next, w, r, p)
 	})
 }
@@ -899,6 +925,17 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		query.Del("v")
 		w.Header().Set("Cache-Control", "private, no-store")
 		u := *r.URL
+		if signedURLOf(r.Context()) {
+			query.Del(urlSignParam)
+			u.RawQuery = query.Encode()
+			signed, _, signErr := h.signURLForPrincipal(principalOf(r.Context()), u.RequestURI(), time.Now().UTC())
+			if signErr != nil {
+				writeErr(w, http.StatusForbidden, signErr)
+				return
+			}
+			http.Redirect(w, r, signed, http.StatusFound)
+			return
+		}
 		u.RawQuery = query.Encode()
 		http.Redirect(w, r, u.RequestURI(), http.StatusFound)
 		return
@@ -933,6 +970,9 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		}
 		tag = fmt.Sprintf("%q", fmt.Sprintf("original-%s-%s", contentType, img.ContentVersion()))
 	}
+	if signedURLOf(r.Context()) {
+		cache = signedNoStoreHeader
+	}
 	w.Header().Set("Cache-Control", cache)
 	w.Header().Set("ETag", tag)
 	if tagMatches(r.Header.Values("If-None-Match"), tag) {
@@ -953,7 +993,11 @@ func (h *Hub) sessionVisualization(w http.ResponseWriter, r *http.Request, m *Ma
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment")
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	vizCache := "private, max-age=31536000, immutable"
+	if signedURLOf(r.Context()) {
+		vizCache = signedNoStoreHeader
+	}
+	w.Header().Set("Cache-Control", vizCache)
 	_, _ = w.Write([]byte(html))
 }
 
@@ -1596,7 +1640,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		var started *assistantwire.StartedSession
 		if p.ResumeSessionID == "" && res.Session.SessionID != "" && res.Session.SourceKind == proto.SourceClaudeDesktop {
 			// Seeded under a placeholder title (node/claudedesktop_new.go): the manager names it from what the start
-			// asked, off the start's path (assistant/desktop_start_naming.go, #13728).
+			// asked, off the start's path (assistant/agentnaming/desktop_start_naming.go, #13728).
 			started = &assistantwire.StartedSession{SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
 				Title: res.Session.Title, NameFrom: cutNameFrom(nameFrom)}
 		}
@@ -1696,6 +1740,14 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			// After the link, so the manager finds the task when the relay delivers it.
 			recordFirstInput()
 		}
+	}
+	if firstInput && !handoff && !hasSubagent && replay == nil && personSent(r.Context()) && res.Session.SessionID != "" {
+		// A first message that goes in with the start is the owner speaking, as one sent after the start is (send.go):
+		// the manager takes it as the owner's activity in the session (last_user_msg_at among it, which keeps it in
+		// Agents Highlights). Only a start the owner makes now: a held start played again when its computer is back may
+		// come hours later, while they are away. The assistant's own starts come as device calls and never pass here.
+		h.asstOf(h.sessionOwner(m.cfg.ID, res.Session.SessionID)).userSpoke(context.WithoutCancel(r.Context()),
+			assistantwire.UserSpokeParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID}, At: time.Now().UTC()})
 	}
 	if poolReservation != "" {
 		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
@@ -2390,7 +2442,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.wsHandlers.Done()
 	upgrade := &wsUpgrade{ResponseWriter: w}
-	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{wsAuthSubprotocol}})
 	if err != nil {
 		return
 	}

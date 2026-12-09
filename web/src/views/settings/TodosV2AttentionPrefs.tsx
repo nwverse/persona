@@ -1,5 +1,5 @@
-// Progressive-disclosure attention & display preferences sub-panel inside the todos_v2 Labs card (#16111).
-// Renders only when todos_v2 === true; writes immediately via PUT /api/v1/assistant and refreshes to-dos.
+// Manager-backed task attention & display preferences panel (#16111, #27236).
+// Writes immediately via PUT /api/v1/assistant and refreshes to-dos.
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
@@ -157,7 +157,7 @@ export function TodosV2AttentionPrefs({
       setSaved(true);
     } catch (e) {
       if (!mounted.current || activeManager.current !== target) return;
-      if (!prefsOverride && e instanceof ApiError && e.status === 409 && getTodosV2State(target) !== snapshot) {
+      if (!prefsOverride && e instanceof ApiError && e.status === 409) {
         setLocalPatch({});
       }
       setError(errorText(e));

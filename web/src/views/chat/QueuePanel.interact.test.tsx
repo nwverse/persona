@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 // The queued messages at the top of the composer, as cindy's pending queue (#5327): each row's actions and the hub
 // requests they make, reordering from the handle by keyboard and by dragging, the fold past four rows, Send now at one
-// press, and relayed rows that only show. The markup checks are in ChatDock.test.tsx.
+// press, relayed rows that only show, and the quotes a message leads with drawn as the sent bubble draws them (#27291).
+// The markup checks are in ChatDock.test.tsx.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api } from "../../lib/api";
-import { onDraftEvent, type DraftEvent } from "../../lib/drafts";
+import { api, setToken } from "../../lib/api";
+import { onDraftEvent, withQuoteBlock, type DraftEvent } from "../../lib/drafts";
 import type { Session } from "../../lib/types";
+import { resetSignedURLCache } from "../../lib/url-sign";
+import { mockUrlSignResponse } from "../../test/url-sign-fixture";
 import { QueuePanel } from "./QueuePanel";
 
 vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), api: vi.fn() }));
@@ -601,44 +604,70 @@ describe("QueuePanel status, always-visible Send now and photo thumbnails (#1087
     expect(host.querySelector("[data-queue-header]")).toBeNull();
   });
 
-  it("renders thumbnails for server-saved photo paths and falls back from thumb to inline download to icon", () => {
-    const raw = withPhotos("shot1");
-    render(<QueuePanel session={{ ...session, queued: [raw] }} draftKey="qp-10871-thumb" canEdit />);
-    const img = rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
-    expect(img).not.toBeNull();
-    expect(img.src).toContain("/file/thumb?");
-    expect(img.src).toContain(encodeURIComponent(photo("shot1")));
+  it("renders thumbnails for server-saved photo paths and falls back from thumb to inline download to icon", async () => {
+    resetSignedURLCache();
+    setToken("tok-test");
+    vi.mocked(api).mockImplementation((path, init) =>
+      path === "/auth/url-sign" ? (Promise.resolve(mockUrlSignResponse(init)) as ReturnType<typeof api>) : Promise.resolve({} as never),
+    );
+    try {
+      const raw = withPhotos("shot1");
+      render(<QueuePanel session={{ ...session, queued: [raw] }} draftKey="qp-10871-thumb" canEdit />);
+      await settle();
+      const img = rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
+      expect(img).not.toBeNull();
+      expect(img.src).toContain("/file/thumb?");
+      expect(img.src).toContain(encodeURIComponent(photo("shot1")));
+      expect(img.src).toContain("sig=v1.test");
+      expect(img.src).not.toContain("token=");
 
-    // first error: fall back to inline file download
-    errorImg(img);
-    const inlineImg = rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
-    expect(inlineImg.src).toContain("/file/download?");
-    expect(inlineImg.src).toContain("inline=1");
+      // first error: fall back to inline file download
+      errorImg(img);
+      await settle();
+      const inlineImg = rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
+      expect(inlineImg.src).toContain("/file/download?");
+      expect(inlineImg.src).toContain("inline=1");
+      expect(inlineImg.src).toContain("sig=v1.test");
 
-    // second error: fall back gracefully to photo icon
-    errorImg(inlineImg);
-    expect(rows()[0].querySelector("[data-queue-photo-thumb]")).toBeNull();
-    expect(rows()[0].querySelector("[data-queue-photo-fallback] svg")).not.toBeNull();
+      // second error: fall back gracefully to photo icon
+      errorImg(inlineImg);
+      expect(rows()[0].querySelector("[data-queue-photo-thumb]")).toBeNull();
+      expect(rows()[0].querySelector("[data-queue-photo-fallback] svg")).not.toBeNull();
+    } finally {
+      resetSignedURLCache();
+    }
   });
 
-  it("uses local preview data URLs when freshly queued and collapses more than three photos into a +N badge", () => {
-    const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
-    const fivePhotos = withPhotos("p1", "p2", "p3", "p4", "p5");
-    render(
-      <QueuePanel
-        session={{ ...session, queued: [fivePhotos] }}
-        draftKey="qp-10871-multi"
-        canEdit
-        pending={[{ id: "local", raw: fivePhotos, before: [], images: [{ mime: "image/png", data: "iVBORw0KGgo=" }] }]}
-      />,
+  it("uses local preview data URLs when freshly queued and collapses more than three photos into a +N badge", async () => {
+    resetSignedURLCache();
+    setToken("tok-test");
+    vi.mocked(api).mockImplementation((path, init) =>
+      path === "/auth/url-sign" ? (Promise.resolve(mockUrlSignResponse(init)) as ReturnType<typeof api>) : Promise.resolve({} as never),
     );
-    const thumbs = [...rows()[0].querySelectorAll<HTMLImageElement>("[data-queue-photo-thumb]")];
-    expect(thumbs).toHaveLength(3);
-    expect(thumbs[0].getAttribute("src")).toBe(dataUrl);
-    expect(thumbs[1].getAttribute("src")).toContain(encodeURIComponent(photo("p2")));
-    expect(thumbs[2].getAttribute("src")).toContain(encodeURIComponent(photo("p3")));
-    const overflow = rows()[0].querySelector<HTMLElement>("[data-queue-photo-overflow]");
-    expect(overflow?.textContent).toBe("+2");
+    try {
+      const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
+      const fivePhotos = withPhotos("p1", "p2", "p3", "p4", "p5");
+      render(
+        <QueuePanel
+          session={{ ...session, queued: [fivePhotos] }}
+          draftKey="qp-10871-multi"
+          canEdit
+          pending={[{ id: "local", raw: fivePhotos, before: [], images: [{ mime: "image/png", data: "iVBORw0KGgo=" }] }]}
+        />,
+      );
+      await settle();
+      const thumbs = [...rows()[0].querySelectorAll<HTMLImageElement>("[data-queue-photo-thumb]")];
+      expect(thumbs).toHaveLength(3);
+      expect(thumbs[0].getAttribute("src")).toBe(dataUrl);
+      expect(thumbs[1].getAttribute("src")).toContain(encodeURIComponent(photo("p2")));
+      expect(thumbs[1].getAttribute("src")).toContain("sig=v1.test");
+      expect(thumbs[2].getAttribute("src")).toContain(encodeURIComponent(photo("p3")));
+      expect(thumbs[2].getAttribute("src")).toContain("sig=v1.test");
+      const overflow = rows()[0].querySelector<HTMLElement>("[data-queue-photo-overflow]");
+      expect(overflow?.textContent).toBe("+2");
+    } finally {
+      resetSignedURLCache();
+    }
   });
 });
 
@@ -726,6 +755,83 @@ describe("QueuePanel pull-back lifecycle and cross-session isolation", () => {
     } finally {
       unsubA();
       unsubB();
+    }
+  });
+});
+
+describe("QueuePanel quotes and comments (#27291)", () => {
+  const two = [
+    { text: "评测接入对齐报告", comment: { body: "排进待办" } },
+    { text: "基准测试认领", comment: { body: "接一下我们的部分" } },
+  ];
+  const previews = (row: number) => [...rows()[row].querySelectorAll<HTMLElement>("[data-comment-preview], [data-quote-preview]")];
+  const more = (row: number) => [...rows()[row].querySelectorAll("[data-queue-more-quotes]")].map((m) => [m.textContent, m.classList.contains("hidden")]);
+
+  it("draws the comments a message leads with as the sent bubble's one-line previews, then its words, never the raw blocks", () => {
+    render(<QueuePanel session={{ ...session, queued: [withQuoteBlock(two, "周五前提醒我"), "第二条"] }} draftKey="qp-quotes" canEdit />);
+    expect(texts()[0]).not.toMatch(/Comment|Selected text|>/);
+    expect(previews(0).map((p) => [p.querySelector("[data-comment-preview-excerpt]")!.textContent, p.querySelector("[data-comment-preview-note]")!.textContent]))
+      .toEqual([["评测接入对齐报告", "排进待办"], ["基准测试认领", "接一下我们的部分"]]);
+    expect(within(0, "[data-queue-row-words]").textContent).toBe("周五前提醒我");
+    // the second preview gives way to "+1" on a line too narrow for both (a container query decides which shows)
+    expect(previews(0)[1].closest("[data-queue-wide-quote]")?.className).toBe("hidden @min-[24rem]/qrow:contents");
+    expect(previews(0)[0].closest("[data-queue-wide-quote]")).toBeNull();
+    expect(more(0)).toEqual([["+1", false]]);
+    // the label (and the tooltip of a cut line) says it all in words
+    expect(rows()[0].getAttribute("aria-label")).toBe("第 1 条排队消息：“评测接入对齐报告” 排进待办 · “基准测试认领” 接一下我们的部分 · 周五前提醒我");
+    // a row without quotes keeps its one paragraph
+    expect(within(1, "[data-queue-row-body]").tagName).toBe("P");
+    expect(previews(1)).toEqual([]);
+  });
+
+  it("counts the quotes past two, and draws a plain quote as its words", () => {
+    const three = [...two, { text: "第三处", comment: { body: "也看看" } }];
+    render(<QueuePanel session={{ ...session, queued: [withQuoteBlock(three, ""), withQuoteBlock([{ text: "周三的会挪到周四" }], "通知参会的人")] }} draftKey="qp-quotes" canEdit />);
+    expect(previews(0)).toHaveLength(2);
+    expect(more(0)).toEqual([["+2", false], ["+1", true]]);
+    expect(rows()[0].querySelector("[data-queue-row-words]")).toBeNull();
+    expect(previews(1).map((p) => [p.hasAttribute("data-quote-preview"), p.textContent])).toEqual([[true, "周三的会挪到周四"]]);
+    expect(within(1, "[data-queue-row-words]").textContent).toBe("通知参会的人");
+    expect(rows()[1].getAttribute("aria-label")).toBe("第 2 条排队消息：“周三的会挪到周四” · 通知参会的人");
+  });
+
+  it("puts the whole message in the tooltip only when a preview or the words are cut", () => {
+    const proto = HTMLElement.prototype;
+    const saved = { sw: Object.getOwnPropertyDescriptor(proto, "scrollWidth"), cw: Object.getOwnPropertyDescriptor(proto, "clientWidth") };
+    const cut = (on: boolean) => {
+      Object.defineProperty(proto, "scrollWidth", { configurable: true, get(this: HTMLElement) { return on && this.hasAttribute("data-comment-preview-note") ? 300 : 100; } });
+      Object.defineProperty(proto, "clientWidth", { configurable: true, get: () => 100 });
+    };
+    try {
+      render(<QueuePanel session={{ ...session, queued: [withQuoteBlock(two, "周五前提醒我")] }} draftKey="qp-quotes" canEdit />);
+      const body = within(0, "[data-queue-row-body]");
+      cut(false);
+      act(() => body.dispatchEvent(new MouseEvent("pointerover", { bubbles: true })));
+      expect(body.hasAttribute("title")).toBe(false);
+      cut(true);
+      act(() => body.dispatchEvent(new MouseEvent("pointerover", { bubbles: true })));
+      expect(body.title).toBe("“评测接入对齐报告” 排进待办 · “基准测试认领” 接一下我们的部分 · 周五前提醒我");
+    } finally {
+      for (const [k, d] of [["scrollWidth", saved.sw], ["clientWidth", saved.cw]] as const) {
+        if (d) Object.defineProperty(proto, k, d);
+        else delete (proto as unknown as Record<string, unknown>)[k];
+      }
+    }
+  });
+
+  it("still pulls a quoted message back to edit as it was queued", async () => {
+    const raw = withQuoteBlock(two, "周五前提醒我");
+    vi.mocked(api).mockResolvedValue({ queue: [raw] });
+    const events: DraftEvent[] = [];
+    const unsub = onDraftEvent("qp-quotes-edit", (e) => events.push(e));
+    try {
+      render(<QueuePanel session={{ ...session, queued: [raw, "第二条"] }} draftKey="qp-quotes-edit" canEdit />);
+      click(within(0, "[data-queue-edit]"));
+      await settle();
+      expect(calls()).toEqual([["/sessions/m/s/queue", { keep: [1] }]]);
+      expect(events).toEqual([{ type: "append", text: raw }]);
+    } finally {
+      unsub();
     }
   });
 });

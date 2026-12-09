@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -148,7 +149,7 @@ func (s *Service) infoTagLatest(machine, sid string, timeout time.Duration) func
 		if sess.Status == proto.StatusWorking {
 			return false // a newer turn: tagged when it ends
 		}
-		ask, answer, err := s.lastTurnOf(ctx, machine, sid)
+		ask, answer, err := turnread.LastOf(ctx, s, machine, sid)
 		if err != nil {
 			return false
 		}
@@ -258,7 +259,7 @@ func tagInfoWith(ctx context.Context, m jsonModel, text string, focus []string) 
 	return cats, nil
 }
 
-// infoTagCache keeps tagging answers, crudely bounded like translateCache.
+// infoTagCache keeps tagging answers, crudely bounded like inboxtranslate's translation cache.
 type infoTagCache struct {
 	mu sync.Mutex
 	m  map[string][]string

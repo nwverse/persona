@@ -2276,6 +2276,17 @@ Clients use the existing settings routes for writes and for reading the settings
   reads and their counts. A row can also have a `capability_availability` entry for a failed or unready related resource.
   Detail returns 503 when the requested resource's source failed and the resource could not be resolved, and 404
   when that source answered and the resource is absent.
+- `availability.reason` is a closed machine-readable code. `not_configured` means the integration was never set up
+  (no credential or sign-in source chosen): the neutral connect entry owns it, so surfaces such as the Inbox source
+  banner stay silent. Every other non-available state is a configured source's problem and is reported: `signed_out`
+  (a credential is missing or was revoked after setup), `not_connected` (a dependency such as the computer supplying
+  `gh` is temporarily unreachable; the connector's internal `offline` diagnosis maps to this public reason),
+  `no_permission` (signed in but missing scopes), `rate_limited`, `runtime_error`, `read_failed`,
+  `managed_elsewhere` and `incompatible`. A connector that has not adopted the granular diagnosis still reports the
+  coarse `needs_setup` without a reason, which clients treat as ambiguous and do not treat as never-configured. GitHub
+  maps an offline `gh` host to `unavailable/not_connected`, a revoked credential to `unavailable/signed_out`, and a
+  missing/removed configured machine or `gh` to `unavailable/not_connected`; only a fresh device sign-in or absent
+  login is `needs_setup/not_configured`.
 - The host reports `module.lark` and `module.mail` in the service entries of `availability`. A service whose
   provider is off or excluded from the build is omitted from the catalog and counts. Its service detail can still
   report `module_off` for an older settings link such as `service/mail`. A readable saved subscription can still
@@ -5232,16 +5243,14 @@ official approval cards, identity chrome, and recovery controls.
 Supply at least one token. Unknown fields are rejected at every level. The contract accepts only the listed values,
 so selectors, CSS declarations, external fonts and URLs, and layout or visibility controls are invalid.
 
-With the owning assistant's `settings_v2` enabled, `GET /api/v1/extensions/-/theme-tokens` returns
-`{themes: [{extension, extension_name, id, name, tokens}]}` for enabled contributions. It returns an empty list
-when the preference is off or unavailable. The legacy Theme Color route lists entries without `tokens`.
+`GET /api/v1/extensions/-/theme-tokens` returns `{themes: [{extension, extension_name, id, name, tokens}]}`
+for enabled contributions. The Theme Color route lists color-only entries.
 
 In Web **Settings › Appearance › Extension theme**, **Messages** lists these themes and **Theme color** lists legacy
 color-only themes when both are available. One choice is active at a time. **Default** restores the built-in
 appearance. Web uses the live assistant profile to scope token catalog reads when Appearance opens or a saved
-token theme needs to be restored. An explicit Settings v2 opt-out pauses these reads. If the profile omits the
-preference, the catalog response determines availability. Web validates the full declaration, including both
-schemes and all supplied text colors, before applying it.
+token theme needs to be restored. Web validates the full declaration, including both schemes and all supplied
+text colors, before applying it.
 
 The theme gives an ordinary Markdown reply one reading surface, including its inline code, file links, quotes,
 code blocks, tables, formulas, images, and footnotes. Image controls and the shell toolbar use built-in styles.
@@ -5252,8 +5261,8 @@ The content and bubble palettes use their declared text and surface together whe
 dark. Without a supplied bubble palette, the bubble uses built-in colors.
 
 Disabling or uninstalling the theme, an empty result, or a 404 restores the built-in appearance and clears the
-missing selection. A temporary network error or a server error keeps the last valid theme for the same assistant. Turning off
-Settings v2 or opening `/?safe_ui=1` restores built-in styling and keeps the saved choice. The choice
+missing selection. A temporary network error or a server error keeps the last valid theme for the same assistant.
+Opening `/?safe_ui=1` restores built-in styling and keeps the saved choice. The choice
 is checked against the catalog before applying it again.
 
 ### Apple management and declarative contributions (#1861)
@@ -6109,10 +6118,10 @@ The `meeting_audio` point lets an installed extension decode realtime audio for 
 
 - **Manifest and permission**: declare `contributes.meeting_audio: [{"id": "<cid>", "name"?: "…", "kinds": ["<kind>"]}]` alongside `runtime.http: true` and `permissions.meeting_audio: true`. Installing or upgrading an extension that adds `permissions.meeting_audio` asks for the owner's consent.
 - **Endpoint**: `GET /meeting-audio/{cid}/ws` on the extension's unix HTTP socket. External app forwarding (`/api/v1/extensions/<id>/…`, legacy `/api/v1/plugins/<id>/…`, and node forwards) answers `404 not_found` for every path under `/meeting-audio/` (`meetingAudioPath`), matching `/transcription/`.
-- **Wire protocol (`extwire.MeetingAudioProtocol` = 1, `sdk/go/wire/meeting_audio.go`)**:
-  - Manager → extension (JSON `MeetingAudioFrame` text frames): `start` (`protocol`, `kind`, `meeting_id`, `recording_id`, `sample_rate: 16000`), `endpoint` (`request_id`, `url` or `code`), and `stop`.
-  - Extension → manager (JSON text frames): `ready`, `get_endpoint` (`request_id`), `seek` (`at` in recording seconds), `warning`, `error` (`fatal`), and `done`.
-  - Extension → manager (binary frames): raw 16 kHz mono PCM16LE audio pushed directly into `CaptureFeed.Audio`. Endpoint URLs may carry live credentials and must never be logged by either side.
+- **Wire protocol (`extwire.MeetingAudioProtocol` = 1, `extwire.MeetingAudioProtocolV2` = 2, `sdk/go/wire/meeting_audio.go`)**:
+  - Manager → extension (JSON `MeetingAudioFrame` text frames): `start` (`protocol: 1`, `max_protocol: 2`, `kind`, `meeting_id`, `recording_id`, `sample_rate: 16000`), `endpoint` (`request_id`, `url` or `code`), and `stop`. When the extension negotiates `ready.protocol >= 2`, the manager may also send `speak_start` (`utterance_id`, `sample_rate`), raw mono PCM16LE uplink binary frames, `speak_end` (`utterance_id`), and `clear` (`utterance_id`, `reason`).
+  - Extension → manager (JSON text frames): `ready` (`protocol`, and under protocol 2 `uplink_sample_rate`, `uplink_frame_ms`), `get_endpoint` (`request_id`), `seek` (`at` in recording seconds), `warning`, `error` (`fatal`), `done`, and under protocol 2 `speaking_start` (`utterance_id`) and `speaking_end` (`utterance_id`, `aborted`, `duration_ms`).
+  - Extension → manager (binary frames): raw 16 kHz mono PCM16LE downlink audio pushed directly into `CaptureFeed.Audio`. Protocol 1 extensions ignore `max_protocol`, answer `ready` with `protocol: 1`, and keep working downlink-only with speaking disabled. Endpoint URLs may carry live credentials and must never be logged by either side.
 - **Lifecycle**: each active stream holds an open HTTP request (`host.Proc.BeginHTTP`), so an `on_http` extension starts on demand and stays running until the meeting ends.
 
 ## Speech
@@ -6322,15 +6331,15 @@ descriptions are at most 200 characters. Use a dedicated directory for each surf
 reviewed Web Bundle or Deno backend. The shell file limits also apply here. Discovery checks the unpacked package
 root, each directory component and every asset. It rejects symbolic links, hidden paths, and paths outside the package.
 
-With `settings_v2` enabled on the owning assistant, `GET /api/v1/extensions/-/web-surfaces` lists its enabled,
-locally available surface descriptors. Each descriptor includes the read contract `version` (currently 1).
+`GET /api/v1/extensions/-/web-surfaces` lists enabled, locally available surface descriptors from the Extension
+Manager's current manifest data. Each descriptor includes the read contract `version` (currently 1).
 `GET /api/v1/extensions/{id}/-/web-surfaces/{surface}` returns `{entry, html, assets, resources?}` as JSON.
 The host passes these resources to the existing HTML worker and opaque frame. Scripts and styles resolve from the
 bundle, and the worker has no network access, hub credentials, or action bridge. Persona owns the frame's placement
 and recovery controls.
 
-With the preference off or unavailable, discovery returns an empty list and a direct payload request returns 404.
-Both reads use live manager state. A disconnected manager cannot replay a cached offer.
+Discovery returns an empty list when the Extension Manager has no available surfaces. A direct payload request
+for an unavailable surface returns 404.
 
 ## Custom Web page review and authorization
 

@@ -78,8 +78,9 @@ extension Interaction {
 
     /// Whether the card offers Always: as the manager says where it does (`alwaysHonored`, #3590: its own cards keep
     /// nothing), else on a conversation's card, and on another agent's (Codex) only when it says what always allows.
+    /// Outbound cards with sender options or voice-lint hard blocks never offer Always.
     var offersAlways: Bool {
-        if hasSenderOptions { return false }
+        if hasSenderOptions || hasVoiceLintHardBlocks { return false }
         if let alwaysHonored { return alwaysHonored }
         if agentName != nil { return !(alwaysLabel ?? "").isEmpty }
         return sessionID != ""
@@ -91,7 +92,9 @@ extension Interaction {
         return kind == .elicitation && elicitation?.isURL == true ? Theme.Icon.link : kind.symbol
     }
 
-    /// Describe the actual remembered rule, not just the command or file in this request.
+    /// Describe the actual remembered rule, not just the command or file in this request. A shell grant is the whole
+    /// tool (`tool:Bash`) for the conversation with no read-only narrowing, so its caption says it reaches every later
+    /// command, ones that change or delete files included (#28030, matching the web's `always_scope_commands`).
     var alwaysScopeDetail: String? {
         if let alwaysLabel, !alwaysLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return alwaysLabel }
         let keys = alwaysKeys ?? []
@@ -103,7 +106,9 @@ extension Interaction {
             return String(localized: "All file edits in this directory in this conversation")
         }
         if keys.isEmpty || keys.allSatisfy({ $0 == "tool:" + (toolName ?? "") }) {
-            if toolName == "Bash" { return String(localized: "All commands in this conversation") }
+            if toolName == "Bash" {
+                return String(localized: "Every shell command in this conversation, not only this one — including later commands that change or delete files")
+            }
             return String(localized: "All uses of this tool in this conversation")
         }
         return String(localized: "The approved scope remains allowed in this conversation")
@@ -1635,7 +1640,7 @@ struct PermissionForm: View {
         if interaction.isSecretRun { SecretRunForm(interaction: interaction).id(interaction.id) }
         else if interaction.isSecretHandoff { SecretHandoffForm(interaction: interaction).id(interaction.id) }
         else if interaction.requiresFieldInput { PermissionInputForm(interaction: interaction) }
-        else if interaction.requiresInteractiveApproval { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
+        else if interaction.usesOutboundPermissionForm { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
         else if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
     }
 
@@ -1717,7 +1722,7 @@ struct AgentPermissionForm: View {
     }
 
     var body: some View {
-        if interaction.requiresInteractiveApproval { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
+        if interaction.usesOutboundPermissionForm { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
         else if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
     }
 
@@ -2867,7 +2872,7 @@ struct BUIPermissionForm: View {
     }
 
     var body: some View {
-        if interaction.requiresInteractiveApproval {
+        if interaction.usesOutboundPermissionForm {
             OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")")
         } else {
             standardBody

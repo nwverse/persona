@@ -99,6 +99,7 @@ go server/internal/assistant/agenthighlights/agenthighlightsadapt core
 go server/internal/assistant/agenthighlights/agenthighlightstest core
 go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
+go server/internal/assistant/agentnaming core
 go server/internal/assistant/answerlang core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
@@ -125,6 +126,7 @@ go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/channelimages core
 go server/internal/assistant/chatsearch core
+go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
@@ -143,6 +145,7 @@ go server/internal/assistant/devicelist core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
+go server/internal/assistant/durablehistory core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsourcestore core
@@ -170,6 +173,7 @@ go server/internal/assistant/inboxoffer core
 go server/internal/assistant/inboxoffer/inboxofferadapt core
 go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/inboxreconcile core
+go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
 go server/internal/assistant/infotagwait core
 go server/internal/assistant/inturn core
@@ -216,10 +220,14 @@ go server/internal/assistant/ownerwords/triage/sorting/sortingadapt core
 go server/internal/assistant/ownerwords/utterance core
 go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/outboundscan core
+go server/internal/assistant/outboundtext core
+go server/internal/assistant/outboundvoice core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
 go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
+go server/internal/assistant/promisecheck core
+go server/internal/assistant/promisecheck/promisecheckadapt core
 go server/internal/assistant/pushgrade core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
@@ -291,7 +299,9 @@ go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
+go server/internal/assistant/turnread core
 go server/internal/assistant/undeliveredbg core
+go server/internal/assistant/urgentcall core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
@@ -484,6 +494,7 @@ go server/internal/settingscatalog core
 go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
+go server/internal/shellread core
 go server/internal/slowlinksoak core
 go server/internal/startdir core
 go server/internal/startdir/settle core
@@ -512,6 +523,7 @@ go server/internal/update core
 go server/internal/update/updatetest core
 go server/internal/upgrade core
 go server/internal/usagesource core
+go server/internal/voicelint core
 go server/internal/webasset core
 go server/internal/webasset/precompress core
 go server/internal/webpush core
@@ -591,6 +603,7 @@ apple apple/Packages/PersonaNavigationSchedules core
 apple apple/Packages/PersonaScreenCore screen-share
 apple apple/Packages/PersonaScreenKit screen-share
 apple apple/Packages/PersonaSSH core
+apple apple/Packages/PersonaTerminalVT core
 apple apple/Packages/PersonaWire core
 apple apple/Packages/TasksKernel core
 apple apple/Packages/TasksKernel/Sources/PersonalTodos personal-todos
@@ -610,6 +623,8 @@ gradle :core:navigation core
 gradle :core:rustcore core
 gradle :core:rustcore-android core
 gradle :core:terminal core
+gradle :core:terminal-vt core
+gradle :core:terminal-vt-android core
 gradle :feature:agents core
 gradle :feature:assistant core
 gradle :feature:chat core
@@ -631,15 +646,6 @@ web web/src/components core
 web web/src/core core
 web web/src/features core
 web web/src/features/external-sources core
-web web/src/features/todos core
-web web/src/features/todos/categories core
-web web/src/features/todos/detail core
-web web/src/features/todos/dialogs core
-web web/src/features/todos/journey core
-web web/src/features/todos/list core
-web web/src/features/todos/model core
-web web/src/features/todos/testdata core
-web web/src/features/todos/traceflow core
 web web/src/features/tasks core
 web web/src/i18n core
 web web/src/i18n/locales core

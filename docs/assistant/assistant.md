@@ -317,6 +317,26 @@ Knowledge state is files in `~/.persona/data`, the manager's `handles.key` (`~/.
 This is hub's same Postgres, with unchanged keys / tables and no data migration; the assistant connects itself using the same `database_url`. Only it reads / writes these keys and tables; hub doesn't touch them.
 Scheduled-task and finished-task Agent-closing loops belong to the assistant (`Service.Run`, beginning only after first hub connection and handshake).
 
+The default-on `assistant.promise_check` setting (through `persona_settings`, with the usual change approval)
+checks settled main and direction-lead replies for narrow explicit first-person follow-up promises in English and Chinese.
+Chinese deferred promises also cover daytime, tomorrow-morning and later prefixes followed by an explicit owner update
+(send/tell you) or a concrete later arrangement. Quoted titles may describe the work; quoted user statements remain excluded.
+Promises to review at a stated time today, tomorrow or in casual later phrasing are also recognized, including after
+Markdown/list or short narration prefixes; open-ended result updates are not. A successful to-do create, task plan/dispatch,
+follow-up/routine schedule or question card in that same turn suppresses it, including when the tool was invoked through
+the folded `persona_tool_call` / `persona_call` envelope: inspect the inner name and arguments with `compat.FoldInnerCall`,
+while keeping the outer call/result IDs for success pairing. A `todo_update` counts only when it carries a
+non-empty `remind`: changing only another to-do's due date, title, notes or priority does not record the new promise.
+A successful `task_review` with verdict `needs_user`, or `parked` with a non-empty `until`, also counts as a recorded
+decision/follow-up; undated or failed parking does not. Plain `agent_send` without a task does not count.
+Otherwise it queues an advisory asking the assistant to record the work or explicitly decline follow-up; it does not block
+or rewrite the original reply and grants no scheduling or execution permission. Quoted examples, code, questions and
+conditional offers are excluded. Per-conversation promise fingerprints in Postgres suppress repeats across turns,
+compaction and restart. Paraphrases can still receive another reminder; this is a conservative heuristic, not a semantic judge.
+The matcher, receipts and settled-turn component live in `server/internal/assistant/promisecheck`; the root adapter keeps
+the existing settings approval, main/direction scope and durable relay, and final-turn/session-row reads are shared through
+`server/internal/assistant/turnread`.
+
 **Assistant settings** (settings `assistant`, exclusively read / written by the assistant since 2026-11-04, `assistant/profile.go`): chat machine, launcher, user timezone (phone `PUT /api/v1/assistant`; `timezone_picked` when a client says the user picked it by hand, which devices then leave alone, #1855), About Me, main chat, replaced old main chats, `main_tasks_quiet`, `approval_mirror_main` (on by default for new cards: non-private write-operation permissions from other Assistant conversations also appear in the main conversation, `docs/assistant/approval-clarification.md` "Main-conversation and direct-chat copies"), `approval_mirror_tools` (the configurable write allowlist for those main and direct-bot copies, with read confirmations excluded by default), `agent_tasks` (off by default, `docs/assistant/unified-entry.md` "Agent tasks"), `inbox_signals` (off by default: new Inbox messages on a supervised task reach its supervisor, `docs/assistant/unified-entry.md` "Supervision (#3124)"), `main_supervises_own_tasks` (a compatibility switch, off by default: new tasks belong to the planning lead or main, and `background_supervisor` names only a legacy conversation finishing older work, `docs/assistant/unified-entry.md` "Background supervisor"), `background_supervisor_keeps_context` (off by default: each of the background supervisor's rounds starts from its first turn with only that round's facts and tools; on, it is one long conversation as before #7315; `persona_settings` only for now, `docs/assistant/unified-entry.md` "Each round starts clean"), `limit_fallbacks` (empty by default: the launchers a conversation the owner relies on moves to when a usage limit stops it, and back from after the reset; `persona_settings` only, `docs/assistant/agent-work.md` "Usage limits: a backup launcher"), `machine_fallbacks` and `machine_fallback_minutes` (empty by default = off, threshold 10 minutes: ordered backup computers that the main conversation, direction leaders and unbound default scheduled routines fail over to when the primary computer stays offline past the threshold; `persona_settings` only, `docs/assistant/agent-work.md` "Offline computer: automatic machine failover").
 `assistant.owner` / `notes` / `machine` / `launcher` in the manager's `manager.json` supply the defaults (laid over the hub's handshake answer); JSON matches the old hub-written form without migration. `assistant.supervision_batch_minutes` is an administrator pin instead: when present, including explicit `0`, it overrides the saved supervision interval; when omitted, the saved setting is unchanged. Reads are cached for 5 seconds (only it writes; `manager.updated` triggers immediate reread).
 `GET/PUT /api/v1/assistant` also reads and saves `default_permission_mode` in this manager’s settings. Reads identify the answering manager with `manager`. New non-guest conversations without an explicit `permission_mode` inherit it, including new main chats, scheduled new conversations and side chats. A stopped Claude Code process resumes with the current default unless the conversation has an explicit mode; a live process keeps its current mode. An explicit session mode, including `default`, always wins over the manager default. Legacy Claude state and transcript modes without that explicit marker are inherited values, not a pin. Non-Claude launchers keep their legacy `AppMode` / in-memory / transcript precedence and do not receive the manager's resume default, even when their declared modes include it. An unset preference selects the built-in `bypassPermissions` default. Web Settings › Persona and Android's native Assistant settings expose the control; on the web, Direction notes links to the same control and Settings search finds it by either the permission or direction name.
@@ -328,7 +348,7 @@ Codex keeps its normal launcher configuration and Claude keeps its existing disp
 matching manager and full role; Agent-initiated changes require owner confirmation. Details and rollback:
 `docs/assistant/todos.md`.
 
-It also exposes a three-tier `orchestration_policy` (`guided` conservative default, `model_led` balanced, and opt-in `autonomous` full autonomy), available as a three-segment control in Web Settings (Settings v2 Automation and legacy Settings › Assistant) and Android Settings (Glass, Brief, and Board styles) and as a menu on the iOS Agent Follow-Up page, and is readable via `persona_settings` as `assistant.orchestration_policy`. `guided` preserves existing step-by-step workflow instructions and strict ceremony checks unchanged. `model_led` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. `autonomous` is a pure opt-in tier that inherits Model-Led orchestration semantics and requires explicit owner confirmation (`confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager, returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false). No AI or MCP tool — including `persona_settings` (single or batch) and an assistant already in `autonomous` mode — can escalate `orchestration_policy` to `autonomous`. Stepping down to `model_led` or `guided` succeeds immediately without confirmation, and `assistant.model_led_bundle` remains scoped to the balanced `model_led` tier (never escalating to `autonomous`). Details: `docs/assistant/todos.md`.
+It also exposes a three-tier `orchestration_policy` (`guided` conservative default, `model_led` balanced, and opt-in `autonomous` full autonomy), available as a three-segment control in Web Settings › Automation and Android Settings (Glass, Brief, and Board styles) and as a menu on the iOS Agent Follow-Up page, and is readable via `persona_settings` as `assistant.orchestration_policy`. `guided` preserves existing step-by-step workflow instructions and strict ceremony checks unchanged. `model_led` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. `autonomous` is a pure opt-in tier that inherits Model-Led orchestration semantics and requires explicit owner confirmation (`confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager, returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false). No AI or MCP tool — including `persona_settings` (single or batch) and an assistant already in `autonomous` mode — can escalate `orchestration_policy` to `autonomous`. Stepping down to `model_led` or `guided` succeeds immediately without confirmation, and `assistant.model_led_bundle` remains scoped to the balanced `model_led` tier (never escalating to `autonomous`). Details: `docs/assistant/todos.md`.
 
 To change the default, name the target explicitly with `X-Persona-Manager: <manager id>` or `?manager=<manager id>`, including the built-in `assistant`. Capture that id when opening the settings and use it for every read and save; do not read a later global page selection. Conflicting header and query targets, an omitted target, an unknown target, an invalid mode, an empty string or `null` are refused without saving mixed fields. Omitting the field preserves it; sending `default` restores ordinary approval mode. Existing role checks apply. Web and Android assistant/model configuration pages show the selected assistant and keep requests and responses scoped to it. Native runtime policy remains subject to node version and managed restrictions; a saved preference alone does not prove the next turn accepted it.
 
@@ -587,21 +607,20 @@ Assistant-owned cards that can prepare their operation also offer **Have a quest
 
 ## Setting cards
 
-The Settings v2 Labs preference is on by default. When enabled, chats that support tool discovery load
-`persona_settings` when needed. The tool's `list` action accepts optional `category` and `query` strings and
-returns up to 24 concise entries within 8 KiB. Category names come from each owner's catalog and default to the
+Chats that support tool discovery load `persona_settings` when needed. The tool's `list` action accepts optional
+`category` and `query` strings and returns up to 24 concise entries within 8 KiB.
+Category names come from each owner's catalog and default to the
 setting key's namespace. Search matches words against keys, categories, titles, and descriptions.
 
 The assistant's settings component reads the manager and extension catalogs locally and requests the hub's own
 entries through `settings.list_filtered`. Each owner filters its own metadata before returning summaries.
-A disconnected or older hub can leave its catalog unavailable while the other entries remain usable. With Labs off,
-the tool uses the original `settings.list` route and full descriptions. Setting changes continue to use the
-existing owner and its approval flow.
+A disconnected or older hub can leave its catalog unavailable while the other entries remain usable. The hub
+keeps the original `settings.list` route for older Managers. Setting changes use the existing owner and its approval flow.
 
-The same Labs preference controls the built-in `persona-settings` skill in each prepared Assistant workspace.
-The short tool description points to the skill, whose index opens the reference for the user's request. The node
-installs one managed copy and links it into the second native skill root. Turning off Settings v2 removes both on the
-next workspace sync.
+The Manager includes the built-in `persona-settings` skill in each prepared Assistant workspace. The short tool
+description points to the skill, whose index opens the reference for the user's request. The node installs one managed
+copy and links it into the second native skill root. The [Settings v2 graduation contract](../protocol/rolling-upgrade-compatibility.md#settings-v2-graduation)
+covers workspace preparation with older peers.
 
 A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
 change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
@@ -2056,8 +2075,10 @@ explicit user-facing actions still follow the usual visibility rules.
   the user's question never folds away. Like a supervision round it lasts until the next genuine input; a queued user
   message never joins it, and recaps or compactions inside it stay inside. Other conversations and Agent sessions are not
   affected: a conversation another one opened shows its first message as before.
-- **Folded**: one muted line, `@<source> · Background round` (`· Running in the background` while it runs), that the
-  user can open and close at any time to see the full transcript, history included (super rule 2.4). A scheduled task's
+- **Folded**: one muted line names the source and shows the round's recorded outcome when available. Only a
+  collaboration role uses an `@` label. The row can be opened and closed at any time to see the full transcript,
+  history included (super rule 2.4). A source marked `owner_subscribed` or `owner_quoted` stays in the main transcript,
+  including the answer to an owner card reply. A scheduled task's
   prompt is never shown in the main chat while folding is on: its source block says only which task ran, closed or open.
   A supervisor message shows its text when opened.
 - **Completed silent rounds**: in the main conversation, a completed round with a successful silent finish, no live
@@ -2109,17 +2130,11 @@ The owner comes first in every assistant conversation, the main chat and leader 
 What the system puts into a conversation (supervision messages, task notices, late `ask_user` answers, messages from
 other conversations) goes through one per-conversation queue (`assistant.relay`, "Managing its own conversations"):
 
-- **Owner present, system messages wait.** The owner is present in a conversation for 2 minutes after their last message
-  to it (`ownerPresentFor`); the time is taken from `session.user_spoke` and stored as `assistant.relay`'s `spoke`. While
-  they are present nothing from the system is delivered there, whether the conversation is idle or not: a message that
-  would have gone straight into an idle conversation is queued instead.
-- **Nothing hangs.** A message that waits on a decision is held for a present owner at most 5 minutes from when it queued
-  (`relayDecisionMax`, the time a card stays on one rung, `askHoldFor`), however long the owner keeps talking. These are a
-  late `ask_user` answer, a supervision message carrying a signal somebody waits on (the queued message's `urgent`,
-  `waitsOnDecision`: the Return and Decision signals supervision sends at once, `docs/assistant/unified-entry.md`
-  "Supervision", except work handed back with its result (`review`, `started`, `agent_send_replies` and a `report` that
-  is neither a question nor blocked), which is told at once but waits on nobody), and a
-  task notice of state `needs`, `interrupted` or `failed`.
+- **Relay messages wait for the current turn, not owner silence.** Recent owner input does not defer an idle
+  conversation. Once the current turn ends, all relay sources are eligible immediately, including
+  `conversation_send`, supervision messages, task notices and late answers. Rate limits, explicit `wake: false`,
+  not-before times and delivery retry safeguards still apply. Concurrent owner input and relays retain their
+  existing queue and node delivery handling.
 - **What ends the hold.** A timer per conversation drains its queue when the first hold ends. The supervision tick (30
   seconds) rechecks queued conversations even when a hold timer still exists: the timer may reflect an owner turn
   whose completion event was missed. It also recovers after a manager restart (the queue and `spoke` are in settings,
@@ -2138,8 +2153,8 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   backoff. One message goes per turn, as before. A supervision message or task notice that
   replaces the one still queued for the same conversation or task keeps the time the first one queued (`queued_at`,
   the time the queue wait of "Availability metrics" below counts from), so merging never restarts its wait; one that
-  only then starts to wait on a decision counts its 5 minutes from then (`decision_at`), its queue wait still from when
-  the first queued. A message that
+  only then starts to wait on a decision keeps its decision timestamp (`decision_at`), with its queue wait still
+  counted from when the first queued. A message that
   could not go in (its agent's computer unreachable for a `needs` notice's recheck, a delivery that failed) is passed
   over at the next drain while another may go, so it holds up nothing but itself.
 - **Scheduled runs wait too.** A follow-up or scheduled task that runs in a conversation the owner is present in (the
@@ -2151,16 +2166,13 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
 - **The owner's own answer is not held.** The answer the owner gives on a card asked with `wait: false`
   ("Asking without holding the turn") is the owner speaking, not the system: the queued message carries `owner`, no
   hold applies to it, and with its first rank it is the next message into the conversation (after a running turn, as
-  ever). Typically the owner wrote, the turn raised the card and ended, and they tap it within the 2 minutes; the
-  conversation takes the answer up at once. That such a card was closed or ran out is the system's to tell and waits
+  ever). After the turn raises the card and ends, the conversation takes the answer up at once. That such a card was closed or ran out is the system's to tell and waits
   as any late answer does, as does the owner's later decision on a question's to-do.
 - **Compatibility.** `urgent`, `decision_at`, `owner`, `handover`, `answers` and `spoke` are optional fields; the queue's
   shape is otherwise unchanged. A previous version reads the queue as before and drops the fields on its next save, after
   which those messages rank and wait as ordinary ones and no hold applies; a hand-over then stays `queued` until it
-  expires, and the one a reply answered stays `delivered`. A message queued before `queued_at` existed counts its 5 minutes from
-  its own time (`at`).
-- **The owner's whole round comes first (#6394).** On top of the two-minute presence window stands the owner-turn
-  gate (`relayBook.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
+  expires, and the one a reply answered stays `delivered`. A message queued before `queued_at` existed counts its queue age from its own time (`at`).
+- **The owner's whole round comes first (#6394).** The owner-turn gate (`relayBook.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
   it and every queued message waits for the whole of the round that starts for them, whatever its rank — including a
   late `ask_user` answer that the five-minute decision cap would otherwise let through. The owner's own message never
   enters this queue, and `interject_background` still moves a running background command out of its way
@@ -2169,7 +2181,7 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   limits keep a gate from sticking when the lists say nothing: `ownerTurnStartWait` (one minute) when the round is
   never seen working (a refused send, a conversation the list dropped), and `ownerTurnMax` (30 minutes) as a hard cap
   for a round seen working but never seen stopped; the owner speaking again refreshes both. A restart loses the
-  in-memory gates, after which the persisted presence window alone holds as before. The owner's cards stay
+  in-memory gates; persisted recent activity alone never holds a relay. The owner's cards stay
   unblocked: a gate holds the queue, never the owner's own answers (`relayMsg.Owner`).
 - **Not covered**: a meeting's feed (`meeting_feed.go`) is the live words of a meeting the owner had the conversation
   attend, so it is not held. Interrupting a round already running is F2 of the proposal.
@@ -2949,7 +2961,7 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   - **A spawned chat reports back** (#4669, `assistant/spawned.go`): a chat `conversation_new` opened is followed (`assistant.relay`'s `spawned`, kept 7 days) until it sends to its opener with `conversation_send`. A turn of it that fails, or one that ends without it ever having reported, leaves one notice in the opener (`OriginRef`; `prompts/assistant/spawn_notice.md`) with its id, link and error or last words. The notice is a message from the spawned chat under the same hop and rate limits as its own `conversation_send`; past them the log says the opener was not told.
   - **A failed turn is a failure** (#4669): the node makes a Claude turn whose result is `is_error`, or whose whole answer is an auth / upstream error line (`assistantwire.ErrorOnlyText`, sharing `AuthErrorWords` with the triage's `userErrorWords`), the session's `turn_error`: the apps show it failed, the push is ⚠️ and goes out however quick the turn was, and the hub logs `assistant <id>: turn failed (launcher …, kind …, code …)` without the error's words.
   - **Queue while running**: if target is running, already queued, or the owner is talking in it, persist in hub settings `assistant.relay` (survives restart), displayed above the input like typed queues
-    (session `queued`). After its turn ends (no longer working) and the owner's hold is over, hub sends one at a time, by rank ("Messages from the system wait for the owner"). Don't write into running processes: Codex merges through `turn/steer`, not queueing.
+    (session `queued`). After its turn ends (no longer working), hub sends one at a time, by rank ("Messages from the system wait for the owner"). Don't write into running processes: Codex merges through `turn/steer`, not queueing.
     They come after the user's own queued messages, and `queued_relayed` counts them: the apps only show and copy them.
   - **A queued send in doubt (#10690) and direct supervision confirmation (#12567).** The manager saves the attempt time before sending. If the answer is lost or
     the manager stops, it checks the most recent three turns for the relay before sending again. It makes up to

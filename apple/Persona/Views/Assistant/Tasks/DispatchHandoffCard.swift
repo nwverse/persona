@@ -8,6 +8,7 @@ import PersonaWire
 /// card in the chat (#8237): a start that failed or a turn the model service cut off shows here, in place, with why.
 struct DispatchHandoffCards: View {
     var tasks: [DispatchedTasks.Entry]
+    var showsRoles: Bool
     private var store: TasksStore { .shared }
 
     private var cards: [DispatchedTasks.Entry] {
@@ -21,7 +22,9 @@ struct DispatchHandoffCards: View {
         if !rows.isEmpty {
             let shared = Set(Dictionary(grouping: rows, by: { $0.todoID ?? $0.id }).filter { $0.value.count > 1 }.map(\.key))
             VStack(alignment: .leading, spacing: Theme.Space.s) {
-                ForEach(rows) { DispatchHandoffCard(entry: $0, disambiguate: shared.contains($0.todoID ?? $0.id)) }
+                ForEach(rows) {
+                    DispatchHandoffCard(entry: $0, showsRoles: showsRoles, disambiguate: shared.contains($0.todoID ?? $0.id))
+                }
             }
         }
     }
@@ -32,6 +35,7 @@ struct DispatchHandoffCards: View {
 /// `Equatable`: a change that leaves it as it was redraws nothing below (docs/apple/performance.md P5, P6).
 struct DispatchHandoffCard: View {
     var entry: DispatchedTasks.Entry
+    var showsRoles: Bool
     /// Two Agents of one task need different accessibility ids. One keeps `dispatch.task.<todo>`.
     var disambiguate = false
     private var store: TasksStore { .shared }
@@ -61,7 +65,39 @@ struct DispatchHandoffCard: View {
         let superseded = todo.flatMap { store.supersededInfo(for: $0) }
         let shown = enriched(session: session, superseded: superseded)
         let meta = meta(entry: shown, todo: todo, session: session, superseded: superseded)
-        DispatchHandoffCardBody(entry: shown, meta: meta, disambiguate: disambiguate).equatable()
+        let binding = Self.bindingLine(entry: shown, session: session, showsRoles: showsRoles)
+        DispatchHandoffCardBody(entry: shown, meta: meta, binding: binding, disambiguate: disambiguate).equatable()
+    }
+
+    nonisolated static func bindingLine(entry: DispatchedTasks.Entry, session: Session?, showsRoles: Bool) -> String? {
+        guard !entry.covered else { return nil }
+        let role = showsRoles ? entry.role.map { "@\($0)" } : nil
+        let agent = executionAgentName(entry: entry, session: session)
+        if let role, let agent { return String(localized: "\(role) · \(agent)") }
+        return role ?? agent
+    }
+
+    nonisolated private static func executionAgentName(entry: DispatchedTasks.Entry, session: Session?) -> String? {
+        if let session {
+            if session.isCodex { return AgentKind(session).name }
+            let label = DispatchedTasks.reportedAgent(session.agentLabelHint)
+            if let agent = DispatchedTasks.reportedAgent(session.agent) {
+                let name = Session.namesOnlyEngine(agent: agent, label: label)
+                    ? DispatchedTasks.reportedAgent(session.launcher)
+                    : DispatchedTasks.reportedAgent(AgentKind(session).name) ?? agent
+                if let name { return AssistantModelChoice.otherEngineName(name) }
+            } else if let label {
+                return AssistantModelChoice.otherEngineName(label)
+            }
+        }
+        if let agent = entry.agent, !Session.providerEngines.contains(agent.lowercased()) {
+            return AssistantModelChoice.otherEngineName(agent)
+        }
+        if let launcher = entry.launcher,
+           entry.agent != nil || AgentKind.brand(named: launcher) != nil || AssistantModelChoice.agentID(launcher) == "omp" {
+            return AssistantModelChoice.otherEngineName(launcher)
+        }
+        return nil
     }
 
     private func enriched(session: Session?, superseded: TodoSupersededInfo?) -> DispatchedTasks.Entry {
@@ -176,6 +212,7 @@ struct DispatchHandoffCard: View {
 struct DispatchHandoffCardBody: View, Equatable {
     var entry: DispatchedTasks.Entry
     var meta: DispatchHandoffCard.Meta
+    var binding: String?
     var disambiguate = false
     private var store: TasksStore { .shared }
 
@@ -212,6 +249,10 @@ struct DispatchHandoffCardBody: View, Equatable {
                 HStack(spacing: Theme.Space.s) {
                     Text(entry.title).font(Theme.Font.bodyStrong).lineLimit(1)
                     if showsBadge { badge }
+                }
+                if let binding {
+                    Text(binding).font(Theme.Font.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 metaLine
                 if let note = entry.quotaNote {

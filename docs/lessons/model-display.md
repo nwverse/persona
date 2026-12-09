@@ -33,12 +33,31 @@ name one step away, never silent about a swap.
 - "Which pick applied to this reply" is only known after a switch notice or from `requested_model` for the replies
   since the model last changed. `model_pick` is the next message's pick: comparing old replies with it flags every
   reply wrong the moment the owner picks another model.
+- Historical windows use their own switch notices. A pending model switch must not let the live requested model
+  label older replies, even when the archived and current replies name the same answering model.
+- Antigravity Orchestrator can change the answering model without changing the selected model. Keep a recorded
+  Orchestrator selection across those responses. A live session snapshot alone only describes the newest reply.
 - Hiding a transcript row changes more than the screen: an older Claude Code's user-line `/model` is in its `/rewind`
   list (`transcript/rewindlist.go`), so only the newer system-line form becomes a notice. A notice placed in a turn
   stretches that turn's "Worked for" time; a switch closes the exchange before it instead.
 - Public pages read names only: a share stores the picked model's name and drops a routed name at serve time.
 
 Session metadata has two encoders: adding a field to `proto.Session` also requires its line and layout hash in `session_wire.go`. Run the wire/reflection equality and allocation tests together; falling back to reflection preserves data but can break otherwise unrelated session-list allocation budgets.
+
+## A confirmation is not an id, and a pill shows the pick (#26534)
+
+- An older Claude Code's `/model` is a user line, which the transcript parser kept as a message without remembering its
+  argument, so the switch notice named the model by Claude Code's confirmation text: "`seed Lite`", Markdown included.
+  Compared as text with the reply's `seed-lite`, every reply after it was flagged "Answered by Seed Lite (you picked
+  `seed Lite`)". Record the id the command passed wherever the command is, clean what is left
+  (`transcript.confirmedModel`), and compare in the formatter by what both name (`Same`, `sameModelId`), never by
+  string: stored conversations keep the old spelling, and only a tolerant comparison fixes them.
+- An Agent's pill read `Session.model` first, the transcript's model, which a gateway reports under its deployment's
+  name; Persona chats already read the pick. `requested_model` comes first now, and the node reports a pick made in the
+  app as one (`pickedModel`), or the pill would fall back to the start's model after a live switch.
+- Claude Code describes a tier alias by its tier ("Custom Opus model"), whatever model the launcher sets it to. Folding
+  aliases into the model's row carried that text onto a model that is not Opus. Describe an alias by what it runs
+  before folding (`tierDescriptions`).
 
 ## Display text is not a wire model (#4663)
 

@@ -81,10 +81,6 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			t.Helper()
 			return callAssistantMCP(t, ctx, e.s, "server", "owner", "task_list", args)
 		}
-		if off := call(`{}`); !off.IsError || !strings.Contains(off.Content[0].Text, "unknown tool task_list") {
-			t.Fatalf("disabled task_list: %+v", off)
-		}
-		enableCoreTaskReads(t, e.s)
 		create := func(body string) assistantwire.TaskID {
 			t.Helper()
 			return decodeTaskReply[assistantwire.TaskWriteReply](t, e.must(http.MethodPost, "/api/v1/tasks", body)).Task.ID
@@ -191,29 +187,24 @@ func TestCoreTaskMCPWritesShareTheTodoLedger(t *testing.T) {
 		t.Helper()
 		return callAssistantMCP(t, ctx, e.s, "server", "owner", name, args)
 	}
-	if off := call("task_create", `{"title":"Kernel is off"}`); !off.IsError || !strings.Contains(off.Content[0].Text, "unknown tool task_create") {
-		t.Fatalf("disabled task_create: %+v", off)
-	}
-	enableCoreTaskReads(t, e.s)
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = ptr(false) })
 	if refused := call("task_create", `{"title":"Piece","part_of":"todo_parent"}`); !refused.IsError || !strings.Contains(refused.Content[0].Text, "part_of") {
 		t.Fatalf("flat create accepted a hierarchy request: %+v", refused)
 	}
-	created := taskMCPReply[assistantwire.TaskWriteReply](t, call("task_create", `{"title":"Prepare a release","notes":"First draft"}`)).Task
-	if created.ID == "" || created.Title != "Prepare a release" || created.Manager != assistantwire.AssistantID {
-		t.Fatalf("create receipt: %+v", created)
-	}
+	res := call("task_create", `{"title":"Prepare a release","notes":"First draft","waiting_on":"the deploy"}`) // its reply says what the owner sees (#27352)
+	created, status := taskMCPReply[assistantwire.TaskWriteReply](t, res).Task, taskMCPReply[struct{ Status string }](t, res).Status
 	id := created.ID.String()
 	row, err := st.GetTodo(ctx, id)
-	if err != nil || row.ItemType != db.ItemTypeTask || row.Notes != "First draft" || row.Origin != "owner" {
-		t.Fatalf("stored task: %+v (%v)", row, err)
+	if created.Title != "Prepare a release" || created.Manager != assistantwire.AssistantID || status != "Waiting · the deploy" || err != nil ||
+		row.ItemType != db.ItemTypeTask || row.Notes != "First draft" || row.Origin != "owner" || row.WaitingKind != db.WaitingKindExternal || row.WaitingOn != "the deploy" {
+		t.Fatalf("create receipt %s, stored task %+v (%v)", res.Content[0].Text, row, err)
 	}
 	if _, err := e.s.reusableTodo(ctx, "owner", id, false); err != nil {
 		t.Fatalf("the creating chat cannot plan on the saved task: %v", err)
 	}
-	out := taskMCPReply[assistantwire.TaskWriteReply](t, call("task_update", `{"id":"`+id+`","notes":"Ready to review","quiet":true}`)).Task
-	if !out.Quiet || out.ID != created.ID || out.Notes != "Ready to review" {
-		t.Fatalf("update receipt: %+v", out)
+	res = call("task_update", `{"id":"`+id+`","notes":"Ready to review","quiet":true,"waiting_on":""}`)
+	if out := taskMCPReply[assistantwire.TaskWriteReply](t, res).Task; !out.Quiet || out.ID != created.ID || out.Notes != "Ready to review" || taskMCPReply[struct{ Status string }](t, res).Status != "Not started" {
+		t.Fatalf("update receipt: %s", res.Content[0].Text)
 	}
 	path := "/api/v1/tasks/" + id
 	get := func() taskDetailRow {

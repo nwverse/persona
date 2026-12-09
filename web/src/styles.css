@@ -277,10 +277,10 @@
     @apply flex min-w-0 flex-col items-start gap-1.5 rounded-card bg-inset p-3 text-ink-2;
   }
   .chat-source-label {
-    @apply max-w-full truncate font-medium text-accent-ink;
+    @apply max-w-full truncate font-medium text-ink-2;
     font-size: var(--chat-secondary);
   }
-  /* #23779: the @conversation title is also the button that opens the relay's source conversation; keep the label's
+  /* #23779: the conversation title is also the button that opens the relay's source conversation; keep the label's
      look and add the usual hover/focus affordance without a button chrome. */
   .chat-source-label-button {
     @apply cursor-pointer rounded-control border-0 bg-transparent p-0 text-left;
@@ -413,8 +413,11 @@ body {
 .card-interactive:active { transform: scale(.994); }
 
 /* ── Persona additions ──────────────────────────────────── */
-[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: var(--green); --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
-[data-terminal-scheme="dark"], .dark { --user-bubble: #1d3557; --neutral-bubble: #222226; --term-magenta: #c678dd; --term-cyan: #4fb6c4; --term-bg: #141517; --term-fg: #e6e7e9; }
+/* The Unread / Just finished dot is the documented state color (DESIGN_SYSTEM.md "Agent state colors", StatusPalette
+   .unread.dot, #27865): light --green is a text green, too dark to tell from the idle dot at mark size. Dark keeps
+   --green, which already reads clearly against --ink-3. */
+[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: #30a46c; --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
+[data-terminal-scheme="dark"], .dark { --status-unread: var(--green); --user-bubble: #1d3557; --neutral-bubble: #222226; --term-magenta: #c678dd; --term-cyan: #4fb6c4; --term-bg: #141517; --term-fg: #e6e7e9; }
 
 /* Tones (#19395, src/ui/tone.ts): each scheme's neutral palette, chosen separately for light and dark. They apply to the
    page; terminals with their own scheme keep the base palettes above. --tone-canvas / --tone-page are what frosted glass
@@ -1017,6 +1020,34 @@ select:not([multiple], [size], .appearance-none) {
   background-repeat: no-repeat;
   background-position: right 10px center;
   background-size: 12px 12px;
+}
+
+/* Provider names and their distinguishing suffixes can wrap in the browser's native picker. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select.model-provider-select:not([multiple], [size], .appearance-none),
+  .model-provider-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .model-provider-select { align-items: center; }
+  .model-provider-select::picker-icon { display: none; }
+
+  .model-provider-select::picker(select) {
+    @apply rounded-control border-0 bg-surface p-1 text-ink shadow-overlay;
+    max-inline-size: anchor-size(width);
+  }
+
+  .model-provider-select option {
+    @apply min-h-9 gap-2 rounded-chip px-2 py-1.5;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .model-provider-select option:is(:hover, :focus-visible) { background: var(--hover); }
+}
+
+@media (pointer: coarse) {
+  .model-provider-select, .model-provider-select option { min-block-size: --spacing(11); }
 }
 
 /* ══ #3559 status marks and the segmented thumb (follows Moshi; own block, kept apart from the reduced-motion work of #3475) ══ */

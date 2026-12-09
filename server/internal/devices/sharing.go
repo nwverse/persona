@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -292,6 +293,12 @@ func reportedShareModel(id string) string {
 	return shareModelName(id)
 }
 
+// assistantShareAgentLabel is the frozen speaker name stamped on every Persona
+// assistant-conversation share. The authenticated catalog/preview and the anonymous
+// public read all return it so the Share dialog and the public viewer name the
+// assistant from one source; the web falls back to its localized brand when absent.
+const assistantShareAgentLabel = "Persona"
+
 func sharePublicMetadata(s sealedShare) (title, agent, agentLabel, model string) {
 	title = sanitizeShareText(s.Meta.Title, 200)
 	if title == "" {
@@ -300,7 +307,7 @@ func sharePublicMetadata(s sealedShare) (title, agent, agentLabel, model string)
 	agent = sanitizeShareText(s.Agent, 64)
 	agentLabel = sanitizeShareText(s.AgentLabel, 128)
 	if agentLabel == "" && s.TargetKind == db.ShareTargetAssistant {
-		agentLabel = "Persona"
+		agentLabel = assistantShareAgentLabel
 	}
 	model = reportedShareModel(s.Model)
 	return title, agent, agentLabel, model
@@ -831,8 +838,52 @@ func pageLimit(r *http.Request) (int, error) {
 	}
 	return n, nil
 }
+
+// shareRecentSnippet is the start of a message for the Share dialog's "Latest messages" (#27787): its lines as written,
+// so the dialog's Markdown still sees a table, a list or a code block as one (run into a single line, a table came out
+// as its raw pipes). Control characters other than tabs go, as do trailing spaces and the blank lines past the first
+// in a run. Longer than maxRunes, it is cut at the last line break when that keeps at least half of it, so a table row
+// or a list item is not cut through, else at maxRunes.
 func shareRecentSnippet(raw string, maxRunes int) string {
-	return sanitizeShareText(raw, maxRunes)
+	var b strings.Builder
+	runes, blanks, lastBreak := 0, 0, -1
+	for line := range strings.SplitSeq(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		line = strings.TrimRightFunc(strings.Map(func(r rune) rune {
+			if r != '\t' && unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, line), unicode.IsSpace)
+		if strings.TrimSpace(line) == "" {
+			blanks++
+			continue
+		}
+		if runes > 0 {
+			sep := "\n"
+			if blanks > 0 {
+				sep = "\n\n"
+			}
+			if runes+len(sep) >= maxRunes {
+				break
+			}
+			lastBreak = b.Len()
+			b.WriteString(sep)
+			runes += len(sep)
+		}
+		blanks = 0
+		for _, r := range line {
+			if runes >= maxRunes {
+				out := b.String()
+				if lastBreak >= 0 && utf8.RuneCountInString(out[:lastBreak]) >= maxRunes/2 {
+					out = out[:lastBreak]
+				}
+				return strings.TrimRightFunc(out, unicode.IsSpace)
+			}
+			b.WriteRune(r)
+			runes++
+		}
+	}
+	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
 }
 
 func shareMessageSummary(msgs []devicewire.ShareProjectionMessage) (firstAt, lastAt *time.Time, recent []map[string]any) {
@@ -1240,6 +1291,14 @@ func publicSharePage(
 
 func buildPublicShareResponse(s sealedShare, res publicSharePageResult, total int) map[string]any {
 	title, agent, agentLabel, model := sharePublicMetadata(s)
+	// Authoritative share kind for the viewer's speaker labels. Agent shares created
+	// before target_kind existed carry the empty value in the sealed body (and agent
+	// creation never set it); normalize every non-assistant share to "agent" so legacy
+	// metadata-less Agent shares are not mistaken for an assistant conversation.
+	targetKind := db.ShareTargetAgent
+	if s.TargetKind == db.ShareTargetAssistant {
+		targetKind = db.ShareTargetAssistant
+	}
 	poll := 30
 	if s.Meta.Publication == "live" {
 		poll = 15
@@ -1253,6 +1312,7 @@ func buildPublicShareResponse(s sealedShare, res publicSharePageResult, total in
 		"open_at":            normalizeShareOpenAt(s.Meta.OpenAt),
 		"publication_status": s.Meta.Publication,
 		"poll_after_seconds": poll,
+		"target_kind":        targetKind,
 		"messages":           res.Messages,
 		"next_cursor":        res.NextCursor,
 	}
