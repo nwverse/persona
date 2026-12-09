@@ -546,9 +546,11 @@ func dirExists(p string) bool {
 
 // paseoBridge runs the bridge for a runtime host while the engine wants it.
 type paseoBridge struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc // ends the running loop; nil while it does not run
-	done   chan struct{}
+	// lifecycleMu serializes start/stop transitions across unlocked waits (<-done); always acquired before mu.
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	cancel      context.CancelFunc // ends the running loop; nil while it does not run
+	done        chan struct{}
 	// status is why the last run could not start or ended, for node.info: what the bridge printed about it when it
 	// did (paseoExited), else the error. "" until a run fails; a run that starts leaves it, so a bridge that exits
 	// again and again keeps saying why while the next run starts.
@@ -567,20 +569,16 @@ var paseoBridgeConnectWait = 30 * time.Second
 // setPaseoBridge runs the bridge (on) or stops it (off) for this runtime host. Called whenever a hub connection says
 // which engine the machine uses.
 func (rh *RuntimeHost) setPaseoBridge(on bool) {
-	b := &rh.paseo
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
+	if !on {
+		rh.stopPaseoBridge("the engine is not Paseo any more")
 		return
 	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("paseo bridge: stopped (the engine is not Paseo any more)")
+	b := &rh.paseo
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -588,8 +586,29 @@ func (rh *RuntimeHost) setPaseoBridge(on bool) {
 		base = context.Background()
 	}
 	ctx, cancel := context.WithCancel(base)
-	b.cancel, b.done, b.status, b.since, b.tail = cancel, make(chan struct{}), "", time.Time{}, nil
-	go rh.paseoBridgeLoop(ctx, b.done)
+	done := make(chan struct{})
+	b.cancel, b.done, b.status, b.since, b.tail = cancel, done, "", time.Time{}, nil
+	go rh.paseoBridgeLoop(ctx, done)
+}
+
+func (rh *RuntimeHost) stopPaseoBridge(reason string) {
+	b := &rh.paseo
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("paseo bridge: stopped (%s)", reason)
+	}
 }
 
 // paseoBridgeNote is node.info's note on a Paseo that answers while its bridge is not connected, "" while the bridge

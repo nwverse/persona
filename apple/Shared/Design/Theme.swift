@@ -292,6 +292,12 @@ nonisolated enum Theme {
         /// view over a lifted message's words reaches that far past them, so a knob there is in it, to be dragged (#5291),
         /// and the edit menu stays that far off them (#6005).
         static let handleReach: CGFloat = 16
+        /// A pressed link's menu under its address (#26211): about as wide as the system's context menus.
+        static let linkMenuWidth: CGFloat = 250
+        /// A pressed link's address (#26211, K3): at most this many lines, its host first and never cut.
+        static let linkAddressLines = 4
+        /// The caution line over an address whose words name another site (#26211, K4): the caution color, washed.
+        static var linkCautionWash: Color { Theme.caution.opacity(0.14) }
     }
     #endif
 
@@ -1229,6 +1235,14 @@ nonisolated enum Theme {
         /// The phone's tab bar along the foot (#24480, `ShellTabBar`): the row of symbols, with the home indicator's
         /// room under it. A tap target tall and a little more, so a symbol is never against the screen's edge.
         static let tabBarHeight: CGFloat = 52
+        /// The bar's places sit in slots this wide, the row centred on the screen rather than spread across it (the
+        /// owner, 2026-12-08, #26731: narrower than the screen). Five of them — Assistant, Agents, two pins, More, the
+        /// most the bar holds — are 320 pt, inside the narrowest phone's width with its margins.
+        static let tabBarSlot: CGFloat = 64
+        /// The capsule behind the chosen place (`ShellTabBar`, `Fill.pressed`): a button's shape around the symbol's
+        /// `Size.well`, inside its slot with a gap to the next and inside the bar's height.
+        static let tabBarBackingWidth: CGFloat = 56
+        static let tabBarBackingHeight: CGFloat = 40
         /// iPhone Duo's side column, where the system puts its bars down the side (both displays: an 84 pt safe-area
         /// inset): the strip at the screen's edge the system's bars keep clear of. The status bar is centred on the rest of
         /// the column (its clock 49 pt from the edge on both displays), and so is the side tab bar.

@@ -1193,6 +1193,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     var send = false
     var interrupt = false
     var approve = false
+    var answerQuestions = false
     var terminal = false
     var attach = false
     var modes: Bool?
@@ -1217,6 +1218,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case read, send, interrupt, approve, terminal, attach, modes, takeover, close, rename, model, rewind
+        case answerQuestions = "answer_questions"
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
         case permissionModes = "permission_modes"
@@ -1228,6 +1230,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         send = try c.decodeIfPresent(Bool.self, forKey: .send) ?? false
         interrupt = try c.decodeIfPresent(Bool.self, forKey: .interrupt) ?? false
         approve = try c.decodeIfPresent(Bool.self, forKey: .approve) ?? false
+        answerQuestions = (try? c.decode(Bool.self, forKey: .answerQuestions)) ?? false
         terminal = try c.decodeIfPresent(Bool.self, forKey: .terminal) ?? false
         attach = try c.decodeIfPresent(Bool.self, forKey: .attach) ?? false
         modes = try c.decodeIfPresent(Bool.self, forKey: .modes)
@@ -3803,6 +3806,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var canCancel: Bool?
     /// Whether the hub can accept an answer before it reaches the Agent (#18270).
     var canQueueAnswer: Bool?
+    var terminalOnly: Bool?
+    var questionSourceUnavailable: Bool?
     var answerDelivery: String?
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
@@ -3999,6 +4004,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
+        case terminalOnly = "terminal_only", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -4038,6 +4044,8 @@ nonisolated extension Interaction {
         questions = try c.decodeIfPresent([Question].self, forKey: .questions)
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
         canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
+        terminalOnly = try c.decodeIfPresent(Bool.self, forKey: .terminalOnly)
+        questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
@@ -4115,6 +4123,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(questions, forKey: .questions)
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
         try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
+        try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
+        try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)
@@ -4753,11 +4763,51 @@ nonisolated struct ScreenDialog: Codable, Hashable, Sendable {
     var deadline: String?
     var deadlineAction: String?
     var deadlineAt: Date?
+    /// Claude Code's "Held message from another session" (#25941): a message another session sent that this one holds
+    /// for the owner's look (`HeldMessage`). Nil for any other dialog, and from a hub before it.
+    var held: Held?
+
+    /// What a held message's dialog is about (the hub's `dialogwire.Held`), every field optional: why it was held
+    /// (`cause`: "no_mode", "mismatch", "setting"), the keys of its Deliver and Deny options ("" when the hub could not
+    /// work them out), and, when the node sent it, who wrote it and its whole text. A field in a shape this build does not
+    /// know is left out, never the dialog with it.
+    struct Held: Codable, Hashable, Sendable {
+        var cause: String?
+        var deliver: String?
+        var deny: String?
+        var from: String?
+        var fromRuntime: String?
+        var fromSession: String?
+        var text: String?
+
+        enum CodingKeys: String, CodingKey {
+            case cause, deliver, deny, from, text
+            case fromRuntime = "from_runtime", fromSession = "from_session"
+        }
+
+        init(cause: String? = nil, deliver: String? = nil, deny: String? = nil, from: String? = nil, fromRuntime: String? = nil,
+             fromSession: String? = nil, text: String? = nil) {
+            self.cause = cause
+            self.deliver = deliver
+            self.deny = deny
+            self.from = from
+            self.fromRuntime = fromRuntime
+            self.fromSession = fromSession
+            self.text = text
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try? decoder.container(keyedBy: CodingKeys.self)
+            func field(_ key: CodingKeys) -> String? { (try? c?.decodeIfPresent(String.self, forKey: key)) ?? nil }
+            self.init(cause: field(.cause), deliver: field(.deliver), deny: field(.deny), from: field(.from),
+                      fromRuntime: field(.fromRuntime), fromSession: field(.fromSession), text: field(.text))
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case header, question, detail, options, rev, multi, submit, steps, review, incomplete
         case command, commandDescription = "description", warning, risk, deadline
-        case deadlineAction = "deadline_action", deadlineAt = "deadline_at"
+        case deadlineAction = "deadline_action", deadlineAt = "deadline_at", held
     }
 
     var parsed: ScreenParser.Dialog {

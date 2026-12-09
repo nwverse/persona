@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -116,10 +116,11 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	open, total := s.snapshotOpenTodos(ctx, web)
 	snapshot := prompts.Snapshot{Now: time.Now().In(loc), Zone: loc.String(), NoPhone: true, TasksKernel: cfg.tasksKernelOn(),
 		Tasks: s.snapshotTasksIncludingRecent(ctx, web, false), OpenTodos: open, OpenTodosTotal: total, OpenTodosLoaded: open != nil}
+	s.addSnapshotRoles(ctx, &snapshot)
 	if s.isMain(ctx, session) {
 		s.addSourceSyncToSnapshot(ctx, &snapshot)
 	}
-	text := fitSnapshot(scopeSnapshot(snapshot, session))
+	text := fitSnapshotWithin(scopeSnapshot(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
 	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
@@ -146,13 +147,13 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 
 // contextState is the last snapshot taken for the live context.
 type contextState struct {
-	mu         sync.Mutex
-	snap       *prompts.Snapshot
-	at         time.Time
-	took       time.Duration // how long the read snap came from took
-	snapping   chan struct{} // closed when the snapshot being taken is in
-	rev        contextRevisions
-	turnRecall memrecall.TurnRecallLedger
+	mu                  sync.Mutex
+	snap                *prompts.Snapshot
+	at                  time.Time
+	took, wait, slowest time.Duration // took: how long the read snap came from took; wait, slowest: tests' snapshotWait, snapshotSlowest (0: the consts)
+	snapping            chan struct{} // closed when the snapshot being taken is in
+	rev                 contextRevisions
+	turnRecall          memrecall.TurnRecallLedger
 }
 
 // contextSnapshot is the live snapshot each message to the assistant starts with: the time, which machines are up,
@@ -180,7 +181,7 @@ func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope strin
 func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, notified bool, lookup func() string) (string, int64) {
 	cs := &s.live
 	cs.mu.Lock()
-	snap, at, took := cs.snap, cs.at, cs.took
+	snap, at, took, most, slowest := cs.snap, cs.at, cs.took, cmp.Or(cs.wait, snapshotWait), cmp.Or(cs.slowest, snapshotSlowest)
 	var wait chan struct{}
 	if snap == nil || time.Since(at) >= snapshotFresh {
 		if wait = cs.snapping; wait == nil {
@@ -191,11 +192,11 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	}
 	cs.mu.Unlock()
 	if wait != nil {
-		limit := snapshotWait
+		limit := most
 		switch {
 		case snap == nil || time.Since(at) > snapshotStale:
-			limit = snapshotSlowest // nothing usable yet: wait for the sources' own deadlines
-		case took > snapshotWait:
+			limit = slowest // nothing usable yet: wait for the sources' own deadlines
+		case took > most:
 			limit = 0 // the last read came too late for a message: this one goes with the snapshot it read
 		}
 		if limit > 0 {
@@ -219,10 +220,13 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if main && !background {
 		s.addSourceSyncToSnapshot(ctx, &out)
 	}
-	if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
-		out.ModelProfile.Lookup = lookup()
+	s.addSnapshotRoles(ctx, &out)
+	if len(out.Roles) == 0 {
+		if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
+			out.ModelProfile.Lookup = lookup()
+		}
 	}
-	out.DefaultCodingAgent = s.defaultCodingAgentSummary(ctx)
+	out.DefaultCodingAgent = s.models().DefaultCodingAgentSummary(ctx)
 	// The recently notified list is read live (the cached snapshot may be 45 s behind), from the log's in-memory view
 	// (never waiting for its lock), and numbered with the read: overlapping sends to one conversation may arrive out of
 	// order, and the node drops the older answer (node/assistant_context.go).
@@ -241,43 +245,19 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if background {
 		out = backgroundSnapshot(out)
 	}
-	return fitSnapshot(out), rev
+	return fitSnapshotWithin(out, autonomy.SnapshotBudget(s.settings(ctx).OrchestrationPolicy, snapshotBudget)), rev
 }
 
-// defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
-// bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
-func (s *Service) defaultCodingAgentSummary(ctx context.Context) string {
-	b, err := s.models().ResolveModel(ctx, "agent.new")
-	if err != nil || b.Provider == "" {
-		return ""
+func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
+	if !s.collaborationRolesEnabled(ctx) {
+		return
 	}
-	name, ok := strings.CutPrefix(b.Provider, "launcher.")
-	if !ok || name == "" {
-		return ""
+	profile, err := s.models().RoleSnapshot(ctx)
+	if err != nil || profile == nil {
+		return
 	}
-	label := name
-	if managed, ok := s.models().ManagedNamed(ctx, name); ok {
-		display := cmp.Or(managed.DisplayName, name)
-		if agent := models.AgentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
-			label = display + " (" + agent + ")"
-		} else {
-			label = display
-		}
-	} else if agent := models.AgentDisplayName(models.InferAgentFromLauncherName(name)); agent != "" {
-		if strings.EqualFold(name, agent) {
-			label = agent
-		} else {
-			label = agent + " (" + name + ")"
-		}
-	}
-	parts := []string{label}
-	if b.Model != "" {
-		parts = append(parts, b.Model)
-	}
-	if b.Effort != "" && !proto.IsOrchestratorModelID(b.Model) {
-		parts = append(parts, b.Effort)
-	}
-	return strings.Join(parts, " · ")
+	out.Language = answerLanguage(s.hello(ctx).Locale)
+	out.SetRoleCatalog(*profile)
 }
 
 // backgroundSnapshot is snap for the background supervisor (#7315): without what only the main conversation acts on,
@@ -426,31 +406,33 @@ var snapshotOmits = []func(*prompts.SnapshotOmit){
 	func(o *prompts.SnapshotOmit) { o.Approvals = true },
 }
 
-// fitSnapshot is s rendered within snapshotBudget: as it is when it fits, else with sections left out in
-// snapshotOmits' order until it does (each keeps its heading and count: prompts.SnapshotOmit), else cut short. It
-// changes nothing but s.Omit: s shares its lists with the cached snapshot other messages render at the same time,
-// and the free text in them was clipped where the snapshot was taken.
-func fitSnapshot(s prompts.Snapshot) string {
+func fitSnapshot(s prompts.Snapshot) string { return fitSnapshotWithin(s, snapshotBudget) }
+
+// fitSnapshotWithin is s rendered within budget (snapshotBudget; autonomy.SnapshotBudget): as it is
+// when it fits, else with sections left out in snapshotOmits' order until it does (each keeps its heading and count:
+// prompts.SnapshotOmit), else cut short. It changes nothing but s.Omit: s shares its lists with the cached snapshot
+// other messages render at the same time, and the free text in them was clipped where the snapshot was taken.
+func fitSnapshotWithin(s prompts.Snapshot, budget int) string {
 	text := prompts.RenderSnapshot(s)
 	for _, omit := range snapshotOmits {
-		if utf8.RuneCountInString(text) <= snapshotBudget {
+		if utf8.RuneCountInString(text) <= budget {
 			return text
 		}
 		omit(&s.Omit)
 		text = prompts.RenderSnapshot(s)
 	}
-	if utf8.RuneCountInString(text) <= snapshotBudget {
+	if utf8.RuneCountInString(text) <= budget {
 		return text
 	}
-	return cutSnapshot(text)
+	return cutSnapshot(text, budget)
 }
 
-// cutSnapshot is text cut short, with the line saying so, within snapshotBudget: for what no section can be left out
+// cutSnapshot is text cut short, with the line saying so, within budget: for what no section can be left out
 // of. The agents waiting for the user come first in the template, so they are what stays; the cut is at a line break
 // unless that would lose more than half the block (one agent list is one line).
-func cutSnapshot(text string) string {
+func cutSnapshot(text string, budget int) string {
 	tail := "\n" + prompts.SnapshotCut()
-	head := textfmt.Cut(text, snapshotBudget-utf8.RuneCountInString(tail))
+	head := textfmt.Cut(text, budget-utf8.RuneCountInString(tail))
 	if i := strings.LastIndexByte(head, '\n'); i > len(head)/2 {
 		head = head[:i]
 	}
@@ -459,7 +441,7 @@ func cutSnapshot(text string) string {
 
 // takeSnapshot reads the sources and keeps the result for contextSnapshot; done is closed when it is in.
 func (s *Service) takeSnapshot(done chan struct{}) {
-	ctx, cancel := context.WithTimeout(context.Background(), snapshotSlowest)
+	ctx, cancel := context.WithTimeout(context.Background(), cmp.Or(s.live.slowest, snapshotSlowest))
 	defer cancel()
 	start := time.Now()
 	loc := s.location(ctx)
@@ -498,11 +480,11 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Followups, snap.FollowupsTotal, snap.Routines, snap.RoutinesTotal, snap.Missed, snap.MissedTotal = s.snapshotSchedule(ctx, loc, now)
 	wg.Wait()
 	took := time.Since(start)
-	if took > snapshotWait {
+	if most := cmp.Or(s.live.wait, snapshotWait); took > most {
 		// Messages go with the snapshot before this one meanwhile (contextSnapshot); the connectors' share says
 		// whether a connector's live state is what is slow.
 		s.logf("assistant: live snapshot: the read took %s (connectors %s), longer than a message waits (%s): messages go with the last one",
-			took.Round(time.Millisecond), connectors.Round(time.Millisecond), snapshotWait)
+			took.Round(time.Millisecond), connectors.Round(time.Millisecond), most)
 	}
 
 	cs := &s.live

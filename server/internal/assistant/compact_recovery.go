@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -181,6 +182,12 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			slugs = append(slugs, d.Project)
 		}
 	}
+	if (main || leader) && cfg.workGuideOn() {
+		out.Rules = append(out.Rules, prompts.RecoveryEntry{
+			Source: "protocol/persona-work",
+			Text:   segmentrotate.DefaultWorkGuideProtocolSummary(answerLanguage(s.hello(ctx).Locale)),
+		})
+	}
 	// Keep the notes whole so a prepared recovery can use the setting in effect when it renders.
 	out.About = s.notes(ctx)
 	var decisions []db.TodoDecisionRow
@@ -263,6 +270,9 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	if leader {
 		if _, projectEntries := s.leaderProjectMemoryEntries(ctx, p.MachineID, p.SessionID); len(projectEntries) > 0 {
 			out.State = append(out.State, projectEntries...)
+		}
+		if _, kbEntries := s.leaderKBMemoryEntries(ctx, p.MachineID, p.SessionID); len(kbEntries) > 0 {
+			out.State = append(out.State, kbEntries...)
 		}
 	}
 	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {

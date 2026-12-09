@@ -15,10 +15,12 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -310,8 +312,9 @@ type todoBook struct {
 	imports   map[[2]string]db.TodoImport
 
 	// remindWake wakes remindLoop when the todos change (todo_plan.go).
-	remindOnce sync.Once
-	remindWake chan struct{}
+	remindOnce  sync.Once
+	remindWake  chan struct{}
+	reclaimWake managedworkspace.ReclaimWake
 
 	// readyWakes persists idempotent todo_ready wake markers per open dependent to-do (todo_after_ready.go).
 	readyWakeMu      sync.Mutex
@@ -1278,6 +1281,7 @@ func (s *Service) todoRoutes() {
 			}
 		}
 		filterConvID := strings.TrimSpace(query.Get("conversation_id"))
+		filterRelatedConvID := strings.TrimSpace(query.Get("related_conversation_id"))
 		filterWaitingKind, err := todoWaitingKind(query.Get("waiting_kind"))
 		if err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
@@ -1288,8 +1292,16 @@ func (s *Service) todoRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeInvalidTodoFields, err)
 			return
 		}
-		filtered := filterConvID != "" || filterWaitingKind != ""
-		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, fields: fields, conversation: filterConvID, waitingKind: filterWaitingKind}
+		filtered := filterConvID != "" || filterRelatedConvID != "" || filterWaitingKind != ""
+		key := todoListQuery{
+			closedLimit:         closedLimit,
+			limit:               limit,
+			paged:               paged,
+			fields:              fields,
+			conversation:        filterConvID,
+			relatedConversation: filterRelatedConvID,
+			waitingKind:         filterWaitingKind,
+		}
 		if after != nil {
 			key.after = *after
 		}
@@ -1343,9 +1355,22 @@ func (s *Service) todoRoutes() {
 				}
 			}
 			if filtered {
+				var related map[string]bool
+				if filterRelatedConvID != "" {
+					related = todolist.RelatedConversationIDs(list, filterRelatedConvID, func(row listedTodo) (string, string, string, string, string, string) {
+						sup := ""
+						if row.Supervision != nil {
+							sup = row.Supervision.Supervisor
+						}
+						return row.ID, row.Origin, row.ConversationID, sup, row.DirectionID, row.PartOf
+					})
+				}
 				matched := make([]listedTodo, 0, len(list))
 				for _, row := range list {
 					if filterConvID != "" && row.ConversationID != filterConvID {
+						continue
+					}
+					if filterRelatedConvID != "" && !related[row.ID] {
 						continue
 					}
 					if filterWaitingKind != "" && row.WaitingKind != filterWaitingKind {
@@ -1622,17 +1647,16 @@ func (s *Service) todoRoutes() {
 		}
 		e.PartOf, e.After = links.PartOf, links.After
 		ctx := r.Context()
+		var stillRunning *taskCloseWork // what the task's Agent still runs as the owner closes it (#25811)
 		if e.Done != nil && *e.Done {
-			if work := s.taskCloseWorkSnapshot(cur, time.Now()); work != nil {
-				if !fullRole(r) {
-					apierr.WriteCode(w, http.StatusConflict, "todo_close_active", &taskCloseHoldError{todo: id, work: work})
+			stillRunning = s.taskCloseWorkSnapshot(cur, time.Now())
+			if !fullRole(r) {
+				if stillRunning != nil {
+					apierr.WriteCode(w, http.StatusConflict, "todo_close_active", &taskCloseHoldError{todo: id, work: stillRunning})
 					return
 				}
-				ctx, err = s.confirmOwnerTaskClose(ctx, cur, work, false)
-				if err != nil {
-					apierr.WriteCode(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
-					return
-				}
+			} else if !ext {
+				ctx = ownerPressedClose(ctx, cur) // the owner's press is the confirmation: no card, no wait
 			}
 		}
 		var observation *todoWriteObservation
@@ -1666,6 +1690,8 @@ func (s *Service) todoRoutes() {
 				apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 			} else if errors.Is(err, db.ErrConcernUnreported) {
 				apierr.Write(w, http.StatusConflict, err) // report its outcome instead: POST …/decisions {source: "reported"}
+			} else if errors.Is(err, db.ErrTodoWorkspaceReclaiming) {
+				apierr.WriteCode(w, http.StatusConflict, "todo_workspace_reclaiming", i18n.Err("http-status.conflict"))
 			} else if hold := (*taskCloseHoldError)(nil); errors.As(err, &hold) {
 				apierr.WriteCode(w, http.StatusConflict, "todo_close_active", i18n.Err("assistant-todos.close_not_confirmed"))
 			} else if errors.Is(err, db.ErrInvalidTodoWaitingKind) || errors.Is(err, db.ErrTodoWaitingOnTooLong) || errors.Is(err, db.ErrTodoWaitingOnRequiresKind) {
@@ -1696,13 +1722,15 @@ func (s *Service) todoRoutes() {
 			}
 		}
 		if taskItemRequest(r) {
-			s.writeTaskReply(w, resTodo)
+			apierr.WriteJSON(w, assistantwire.TaskWriteReply{Task: s.taskWritten(resTodo), StillRunning: stillRunning.stillRunning()})
 			return
 		}
 		if fullRole(r) {
 			s.decorateTodoCategory(ctx, &resTodo)
 		}
-		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, &resTodo))
+		reply := s.todoWriteReply(ctx, id, observation, &resTodo)
+		reply.StillRunning = stillRunning.stillRunning()
+		apierr.WriteJSON(w, reply)
 	})
 
 	// DELETE /api/v1/todos/{id}: delete todo

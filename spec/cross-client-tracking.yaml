@@ -1,5 +1,77 @@
 schema_version: 1
 items:
+  - id: automatic-memory-organization
+    title: Automatic memory organization status, history, and undo
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show the hub's current status, last outcome, and recent changes in Memory settings.
+      - Open available source messages and show when the original conversation was deleted.
+      - Confirm undo and show whether it succeeded, is pending, or would overwrite a newer edit.
+    impact: People can see what Persona changed in their memory and undo changes safely.
+    rollout: Automatic organization defaults to off and honors saved choices. History and undo stay available when it is off. Older hubs keep their existing Memory settings.
+    clients:
+      server:
+        status: gap
+        note: The manager records attempts and coordinates idempotent writes and undo with the node and knowledge base. History checks source visibility when read. Pending release.
+      web:
+        status: gap
+        note: The standard and Settings v2 Memory entries show current and last status, history, source links, and undo. Pending release.
+      ios:
+        status: gap
+        note: Apple Memory settings use the shared contract. Native visual acceptance and release are pending.
+      android:
+        status: gap
+        note: The Assistant profile's Memory settings show the shared status and history. Pending release.
+      harmony:
+        status: gap
+        note: Memory settings show the shared status and history. Native visual acceptance and release are pending.
+    exit_bar: Ship the shared status and undo contract with compatible clients, and verify the Memory entry, source visibility, and safe undo on each supported client.
+    evidence:
+      issues: [26247]
+      paths:
+        - docs/assistant/assistant.md
+        - schema/wire/memory-dream.schema.json
+        - web/src/views/settings/MemoryDreams.tsx
+        - apple/Persona/Views/Settings/MemoryDreamHistory.swift
+        - android/feature/assistant/src/main/kotlin/persona/feature/assistant/settings/MemoryDreamFeedback.kt
+        - harmony/entry/src/main/ets/components/MemoryDreamHistoryPanel.ets
+  - id: agent-communication-grants
+    title: Owner-confirmed scoped Agent communication
+    priority: P1
+    kind: api-migration
+    client_changes:
+      - Show the default-off communication switch and complete grant scope with revocation on Settings, task and Agent surfaces.
+      - Reuse the existing owner-only permission card for one complete grant approval.
+    impact: Native clients can answer the existing permission card but do not yet expose the new setting or scoped grant panel.
+    rollout: Default off; exact-session grants enforce recipient, identity, deadline, task completion and revocation on the server. Delivery remains Draft pending owner acceptance and supervised deployment.
+    clients:
+      server:
+        status: experiment
+        note: Built-in default-off enforcement and auditable send/read through identity-aware connectors; topic is descriptive rather than semantic content classification.
+      web:
+        status: experiment
+        note: Default-off switch in outward-message settings; task details and Agent session information show exact scope and owner-confirmed revocation. Local full-app light/dark desktop/phone verification uses synthetic APIs; deployed transport acceptance remains pending.
+      ios:
+        status: gap
+        note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
+      android:
+        status: gap
+        note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
+      harmony:
+        status: gap
+        note: Settings default-off agent communication switch (`202` owner-approval flow), scoped delegation list, and one-tap revocation shipped; Task Detail and Agent Session Info inline scope panels remain pending for Wave 44.
+    exit_bar: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
+    evidence:
+      issues: [22464]
+      paths:
+        - server/internal/assistant/agent_communication.go
+        - server/internal/assistant/agent_communication_test.go
+        - web/src/views/settings/OutboundMessages.tsx
+        - web/src/views/settings/StandingAuthorizations.tsx
+        - harmony/entry/src/main/ets/core/AgentCommunication.ts
+        - harmony/entry/src/main/ets/components/AgentCommunicationScopesCard.ets
+        - harmony/tests/wave43b-autonomy-comms-held.test.mjs
   - id: assistant-view-v15
     title: UI v15 visual answers contract
     priority: P2
@@ -1242,3 +1314,119 @@ items:
         - harmony/entry/src/main/ets/components/IntegrationsV2Page.ets
         - harmony/entry/src/main/ets/core/ExtensionLinks.ts
         - docs/extensions/extensions.md
+  - id: model-names-and-reply-model
+    title: Friendly model names, the answering model on each reply, and switches that are no message
+    priority: P2
+    kind: feature
+    client_changes:
+      - Name models through the shared formatter checked against `spec/fixtures/model-names`; the composer button and lists name the model picked, never the gateway's echo.
+      - Under each reply, name the model that answered; its exact reported id and a copy button one tap away; say plainly when it is not the model picked.
+      - Draw a `model_switch` notice as "Switched to ..." on the next reply instead of a user message; keep the thinking effort across a switch where the model takes it.
+    impact: People choose and read models by name, see which model actually answered, and never see a switch as a message they did not type.
+    rollout: The new `model_switch` notice field is optional; older clients show it as a notice, and newer clients keep drawing an older hub's `/model` user message as before.
+    clients:
+      server:
+        status: shipped
+        note: "`server/internal/modelname` names models for share pages; the transcript parser turns a newer Claude Code's `/model` system line into one `model_switch` notice."
+      web:
+        status: shipped
+        note: "Composer button, picker rows, reply model label and detail, mismatch note, switch marker, kept effort, one context format and Session info's model chain."
+      ios:
+        status: gap
+        note: "`SessionModes.modelName` keeps its own formatter and the composer names the echoed model; no reply model label or `model_switch` handling yet."
+      android:
+        status: gap
+        note: "Tracked in #26575."
+      harmony:
+        status: gap
+        note: "Tracked in #26576."
+    exit_bar: Every client passes the shared model-names fixture, names the picked model on its composer, labels each reply with the model that answered (loud when it differs from the pick), and draws a switch as a marker on the next reply.
+    evidence:
+      issues: [26534, 26575, 26576]
+      paths:
+        - spec/fixtures/model-names/names.json
+        - server/internal/modelname/modelname.go
+        - server/internal/transcript/user_text.go
+        - server/internal/devices/sharing.go
+        - web/src/lib/model-display.ts
+        - web/src/views/chat/ReplyModel.tsx
+        - docs/assistant/model-config.md
+  - id: share-first-use-and-one-dialog
+    title: First share on a single-owner hub, one Share entry, and the prerequisite-first Share dialog
+    priority: P1
+    kind: feature
+    client_changes:
+      - Put a Share button in the conversation header for Persona conversations and Agent sessions; Share first in the conversation menu and in an Agent's More; developer items in one Developer submenu.
+      - When the share sheet opens, read the links, the share catalog and `GET /api/v1/sharing/site` together, list every missing prerequisite at once with its fix, and show the form only when a link can be made.
+      - Let the owner set the sharing address with `PUT /api/v1/sharing/site` from the sheet and from Settings.
+      - Show each link as one row with Copy and Stop sharing; render previews as Markdown without dropping characters; offer Include work details for Persona conversations too.
+    impact: Without it, an owner on a fresh hub hits hidden administrator steps and a hub.json edit before the first link, and the mobile sheets show raw Markdown and bury revoking.
+    rollout: Additive server routes and behaviour; older clients keep working, and a single-owner hub now enrolls the owner's device on its first share request.
+    clients:
+      server:
+        status: shipped
+        note: "First-share enrollment (`AutoEnrollFirstShareDevice`), the sharing site setting (`server/internal/hub/sharing_site.go`) and `show_tools` for Persona conversation shares (#26515)."
+      web:
+        status: shipped
+        note: "`web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the header Share button and menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515)."
+      ios:
+        status: gap
+        note: "`AgentSharingSheet` and `AssistantTopBar` still follow the earlier flow; the changes are listed in #26515's PR."
+      android:
+        status: gap
+        note: "`AgentShareSheet` still follows the earlier flow (#26554)."
+      harmony:
+        status: gap
+        note: "`AgentSharingSheet.ets` still follows the earlier flow (#26555)."
+    exit_bar: Every client opens one Share sheet from the conversation header that lists missing prerequisites with their fixes, sets the sharing address, shows links with Stop sharing, and previews Markdown losslessly.
+    evidence:
+      issues: [26515, 26554, 26555]
+      paths:
+        - server/internal/hub/sharing_site.go
+        - server/internal/db/owner_subjects.go
+        - web/src/sharing/SharingDialog.tsx
+        - web/src/views/settings/SharingSiteSettings.tsx
+        - docs/server/agent-sharing.md
+        - apple/Persona/Features/AgentSharing/AgentSharingSheet.swift
+        - android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareSheet.kt
+        - harmony/entry/src/main/ets/components/AgentSharingSheet.ets
+  - id: share-default-hub-address
+    title: Default conversation sharing to the hub's own public address
+    priority: P1
+    kind: feature
+    client_changes:
+      - 'Accept valid same-origin `/share/<64-char-token>` URLs (do not reject links whose origin matches the hub''s own address).'
+      - 'Read `default_origin`, `private_network`, and `source: "default"` from `GET /api/v1/sharing/site`; open straight to creating links when ready without requiring a separate sharing domain.'
+      - 'Show a plain private-network notice when `private_network` is true with no active origin, offering a one-click "Use this address" action when connected through a public reverse-proxy URL and mapping `site_private_address`.'
+      - 'Present the separate sharing address in Settings › Hub › Sharing links as optional, with a one-click "Use hub address" revert when a custom address overrides a hub default.'
+    impact: Without it, iOS rejects same-origin share links returned by newly installed hubs and mobile sheets still prompt for a separate sharing address instead of treating it as optional.
+    rollout: 'Additive server fields (`default_origin`, `private_network`, `source: "default"`) and same-origin `/share/...` dispatch; separate `sharing.public_origin` deployments and published pages (`artifacts.public_origin`) keep existing behaviour.'
+    clients:
+      server:
+        status: shipped
+        note: "Defaults conversation sharing to the hub's or entry hub's public address, propagates sharing dispatch targets across mesh entry hubs, and keeps strict CSP/noindex/no-credential protections (#26752)."
+      web:
+        status: shipped
+        note: "Accepts same-origin share links (`web/src/sharing/model.ts`), adds private-network guidance and one-click fix (`web/src/sharing/SharingDialog.tsx`), and makes separate sharing address optional with revert (`web/src/views/settings/SharingSiteSettings.tsx`) (#26752)."
+      ios:
+        status: gap
+        note: "`AgentSharePublicURLValidator` in `apple/Persona/Features/AgentSharing/AgentSharingTypes.swift` still rejects same-origin URLs and the sharing UI needs #26752 updates (listed in #26752's PR)."
+      android:
+        status: gap
+        note: "`AgentShareModel` and `AgentShareSheet` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26768)."
+      harmony:
+        status: gap
+        note: "`AgentSharing.ts` and `AgentSharingSheet.ets` need `default_origin`, `private_network`, optional separate address, and `site_private_address` handling (#26769)."
+    exit_bar: Every client accepts same-origin share links, shares out of the box when the hub has a public address, treats a separate sharing address as optional, and explains private-network hubs with a one-click fix where available.
+    evidence:
+      issues: [26752, 26768, 26769]
+      paths:
+        - server/internal/hub/sharing_site.go
+        - server/internal/hub/sharing_http.go
+        - web/src/sharing/model.ts
+        - web/src/sharing/SharingDialog.tsx
+        - web/src/views/settings/SharingSiteSettings.tsx
+        - docs/server/agent-sharing.md
+        - apple/Persona/Features/AgentSharing/AgentSharingTypes.swift
+        - android/feature/chat/src/main/kotlin/persona/feature/chat/AgentShareModel.kt
+        - harmony/entry/src/main/ets/core/AgentSharing.ts

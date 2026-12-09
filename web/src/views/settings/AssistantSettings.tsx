@@ -35,6 +35,7 @@ import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
 import { textareaClass } from "../assistant/parts";
 import { MemoryDialog, MemoryRow } from "./AssistantMemory";
+import { MemoryDreams } from "./MemoryDreams";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { TaskTrust } from "./TaskTrust";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
@@ -48,6 +49,7 @@ import {
 import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib/task-trust";
 import { ModelLedBundleEntryRow } from "./ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "./WorkspaceCleanupRetention";
 
 const ModelLedBundleDialog = lazyPage(() => import("./ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
@@ -91,6 +93,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  workspace_cleanup_retention?: string;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
   fold_routine_relay_replies?: boolean;
@@ -158,6 +161,11 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   supervision_batch_minutes?: number;
   supervision_todo_interval_minutes?: number;
   supervision_dedup_window_minutes?: number;
+  /** No-next-step to-do supervision (#25853); effective values are always present on a hub that supports them. */
+  stale_todo_enabled?: boolean;
+  stale_todo_after_minutes?: number;
+  stale_todo_brief_after_minutes?: number;
+  stale_todo_owner_after_minutes?: number;
   /** Three-tier PR/Issue delivery closeout gate (#12034): "off", "merged" (default), or "live"; unset from a hub before it. */
   delivery_gate?: string;
   /** Task orchestration policy: "guided" (default), "model_led", or "autonomous"; unset from a hub before it. */
@@ -222,6 +230,7 @@ const LEGACY_AGENT_CARD_SUPERVISION_SCOPES = ["all", "off"] as const;
 const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
   "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
+  "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
 ]);
 const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 const ROTATION_LIMITS = [
@@ -358,6 +367,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [workspaceRetentionBusy, setWorkspaceRetentionBusy] = useState(false);
   const setWorkspacePreference = async (value: "prefer-existing" | "prefer-new") => {
     setWorkspaceBusy(true);
     try {
@@ -367,6 +377,27 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setWorkspaceBusy(false); }
+  };
+  const setWorkspaceCleanupRetention = async (value: string) => {
+    if (!info || info.manager !== manager || workspaceRetentionBusy) return;
+    if (value === resolveWorkspaceCleanupRetention(info.workspace_cleanup_retention)) return;
+    const previous = info.workspace_cleanup_retention;
+    setWorkspaceRetentionBusy(true);
+    setInfo((i) => i ? { ...i, workspace_cleanup_retention: value } : i);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { workspace_cleanup_retention: value } });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || r.workspace_cleanup_retention !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_cleanup_retention_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, workspace_cleanup_retention: r.workspace_cleanup_retention } : i);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((i) => i ? { ...i, workspace_cleanup_retention: previous } : i);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setWorkspaceRetentionBusy(false);
+    }
   };
   const setPermission = async (mode: string) => {
     setPermissionBusy(true);
@@ -558,6 +589,33 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       setInfo(previous);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setDigestBusy(false); }
+  };
+
+  const [staleTodoBusy, setStaleTodoBusy] = useState(false);
+  const supportsStaleTodo = typeof info?.stale_todo_enabled === "boolean" &&
+    typeof info.stale_todo_after_minutes === "number" &&
+    typeof info.stale_todo_brief_after_minutes === "number" &&
+    typeof info.stale_todo_owner_after_minutes === "number";
+  const saveStaleTodo = async (patch: {
+    stale_todo_enabled?: boolean;
+    stale_todo_after_minutes?: number;
+    stale_todo_brief_after_minutes?: number;
+    stale_todo_owner_after_minutes?: number;
+  }) => {
+    if (!info) return;
+    const previous = info;
+    setInfo((i) => i ? { ...i, ...patch } : i);
+    setStaleTodoBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
+        throw new Error(t("settings-assistantsettings.stale_todo_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, ...r } : i);
+    } catch (e) {
+      setInfo(previous);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setStaleTodoBusy(false); }
   };
 
   const [guardBusy, setGuardBusy] = useState(false);
@@ -948,7 +1006,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
   const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
-    typeof info?.supervision_triage === "boolean" || typeof info?.supervision_digest_enabled === "boolean" || typeof info?.delivery_gate === "string" ||
+    typeof info?.supervision_triage === "boolean" || typeof info?.supervision_digest_enabled === "boolean" || typeof info?.stale_todo_enabled === "boolean" || typeof info?.delivery_gate === "string" ||
     typeof info?.orchestration_policy === "string" || typeof info?.claude_interactive === "boolean" ||
     cacheKeepaliveCustomized || workGuideCustomized;
   const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
@@ -1107,6 +1165,11 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
           </select>
         </Row>
+        <WorkspaceCleanupRetentionRow
+          value={info?.workspace_cleanup_retention}
+          disabled={!info || info.manager !== manager || workspaceRetentionBusy}
+          onChange={(val) => void setWorkspaceCleanupRetention(val)}
+        />
         <TaskTrust manager={manager} machineName={(id) => machines.find((machine) => machine.id === id)?.name || id} />
       </Group>
 
@@ -1274,6 +1337,27 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
                   })}
                 </>
               )}
+              {supportsStaleTodo && (
+                <Row label={t("settings-assistantsettings.stale_todo_enabled")} hint={t("settings-assistantsettings.stale_todo_enabled_hint")} wrapHint wrapLabel stackOnNarrow anchor="stale-todo-enabled">
+                  <Switch on={info.stale_todo_enabled === true} onChange={(on) => void saveStaleTodo({ stale_todo_enabled: on })}
+                    disabled={info.manager !== manager || staleTodoBusy} label={t("settings-assistantsettings.stale_todo_enabled")} />
+                </Row>
+              )}
+              {supportsStaleTodo && info.stale_todo_enabled && ([
+                { field: "stale_todo_after_minutes", labelKey: "stale_todo_supervisor", fallback: 1440 },
+                { field: "stale_todo_brief_after_minutes", labelKey: "stale_todo_brief", fallback: 4320 },
+                { field: "stale_todo_owner_after_minutes", labelKey: "stale_todo_owner", fallback: 10080 },
+              ] as const).map(({ field, labelKey, fallback }) => {
+                const label = t(`settings-assistantsettings.${labelKey}`);
+                const anchor = field.replaceAll("_", "-");
+                return (
+                  <Row key={field} label={label} hint={t(`settings-assistantsettings.${labelKey}_hint`)} wrapHint wrapLabel stackOnNarrow anchor={anchor}>
+                    <IntegerSettingField value={info[field] ?? fallback} min={1} max={10080} disabled={info.manager !== manager || staleTodoBusy}
+                      label={label} largeTarget onCommit={(minutes) => void saveStaleTodo({ [field]: minutes })} />
+                    <span className="whitespace-nowrap">{t("settings-assistantsettings.supervision_digest_minutes")}</span>
+                  </Row>
+                );
+              })}
               {typeof info.delivery_gate === "string" && (
                 <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
                   <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
@@ -1399,7 +1483,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       )}
 
       <PageBoundary page="standing-authorizations">
-        <Suspense fallback={<Group anchor="standing-authorizations" title={t("settings-standing.title")}><Loading /></Group>}>
+        <Suspense fallback={<Group title={t("settings-standing.title")}><Loading /></Group>}>
           <StandingAuthorizations key={outboundRevision} manager={manager} />
         </Suspense>
       </PageBoundary>
@@ -1521,6 +1605,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
               label={t("settings-assistantsettings.memory_dreaming")}
             />
           </Row>
+          <MemoryDreams manager={manager} owner={owner} saving={dreamingBusy} readOnly={info.manager !== manager}
+            onMemoryChanged={() => void loadMemory()} />
         </Group>
       )}
 
@@ -1559,7 +1645,16 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
 
       <PageBoundary page="repositories">
         <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
-          <Repositories manager={manager} owner={owner} defaultExpanded={settingsHash === "repositories"} />
+          <Repositories
+            manager={manager}
+            owner={owner}
+            defaultExpanded={
+              settingsHash === "repositories" ||
+              settingsHash === "repository-mirror-defaults" ||
+              revealAnchor === "repositories" ||
+              revealAnchor === "repository-mirror-defaults"
+            }
+          />
         </Suspense>
       </PageBoundary>
       {!workspaceSettingsInModule && typeof info?.tasks_kernel === "boolean" && (

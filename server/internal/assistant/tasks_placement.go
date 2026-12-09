@@ -422,7 +422,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	var keep *models.TierKeep
 	if k := s.taskKeep(ctx, t); k != nil {
-		prof, _, _ := s.models().ActiveModelProfile(ctx)
+		prof, _ := s.models().ActiveTiers(ctx)
 		if models.KeepsTier(prof, params, k.Prev) {
 			if strings.TrimSpace(t.Tier) == "" {
 				t.Tier = k.Prev.Tier
@@ -653,22 +653,41 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		effectiveAgyMode = ""
 	}
-	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, t.Prompt)
+	taskPrompt, promptContinues := t.Prompt, t.Continues
+	var handoff *TodoContextHandoff
+	freshRerun := false
 	if t.HandoffID != "" {
-		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+		handoff, err = s.getTodoContextHandoff(ctx, t.HandoffID)
 		if err != nil {
 			return "", "", err
 		}
-		if handoff == nil || handoff.TodoID != t.TodoID {
+		if handoff == nil || handoff.TodoID.String() != t.TodoID {
 			return "", "", errors.New("the saved handoff for this to-do is unavailable")
 		}
 		if err := checkHandoffBrief(t, *handoff); err != nil {
 			return "", "", err
 		}
-		prompt = agentprompt.WithContext(fit.Agent, prompt, strings.TrimSpace(handoff.Summary))
 		if !retry {
-			params["op_id"] = handoff.ID
+			params["op_id"] = string(handoff.ID)
 		}
+		freshRerun = handoff.Strategy == handoffStrategyOriginalRerun
+		if freshRerun {
+			taskPrompt, promptContinues = handoff.Summary, ""
+		}
+	}
+	prompt := agentprompt.ApplyAgyMode(fit.Agent, effectiveAgyMode, taskPrompt)
+	prompt = s.withRoleInstruction(ctx, fit.Agent, prompt, tierPickRes)
+	if handoff != nil && !freshRerun {
+		handoffContext := strings.TrimSpace(handoff.Summary)
+		if handoff.Budget != nil && s.collaborationRolesEnabled(ctx) {
+			handoffContext = strings.TrimSpace(prompts.RenderEngineHandoffMessage(prompts.EngineHandoffMessage{
+				From: handoff.SourceAgent, To: handoff.TargetAgent, Model: handoff.TargetModel,
+				FromTier: handoff.SourceTier, ToTier: handoff.TargetTier, HandoffID: string(handoff.ID), TodoID: handoff.TodoID.String(),
+				Text: handoffContext,
+			}))
+			params["compact_handoff_id"] = string(handoff.ID)
+		}
+		prompt = agentprompt.WithContext(fit.Agent, prompt, handoffContext)
 	}
 	if t.usesPreparedWorkspace() && len(t.WorkspaceResolved.Repositories) > 0 {
 		rows, err := json.Marshal(t.WorkspaceResolved.Repositories)
@@ -687,8 +706,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if strings.TrimSpace(t.Context) != "" {
 		prompt += "\n\n" + t.Context
 	}
-	if t.Continues != "" && !slim {
-		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: t.Continues, Readonly: t.Readonly})
+	if promptContinues != "" && !slim {
+		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: promptContinues, Readonly: t.Readonly})
 	}
 	if t.Readonly {
 		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(answerLanguage(s.hello(ctx).Locale))
@@ -699,7 +718,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	language := answerLanguage(s.hello(ctx).Locale)
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
-		entry = s.taskEntry(ctx, m.ID, fit)
+		entryHost, _ := params["host"].(string)
+		if t.inPane != "" && entryHost == "" {
+			entryHost = proto.EngineHerdr
+		}
+		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
 	entry.Readonly = t.Readonly
 	criteria := t.DoneWhen
@@ -713,7 +736,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
 			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
-			Continues: t.Continues, Investigation: investigation, PlanFirst: t.planFirst,
+			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst,
 		}))
 	} else {
 		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
@@ -726,7 +749,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		case t.Role == roleLeader: // the leader uses the same verified entry as the handoff note above
 			rules = append(rules, prompts.RenderTaskLeader(prompts.TaskLeader{Terminal: entry.Terminal()}))
 		case t.Parent != "":
-			rules = append(rules, prompts.RenderTaskWorker())
+			rules = append(rules, prompts.RenderTaskWorker(s.autonomousOrchestration(ctx)))
 		}
 	}
 	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
@@ -770,8 +793,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 	}
-	if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
-		background = strings.TrimSpace(background + "\n\n" + decisions)
+	if !freshRerun {
+		if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
+			background = strings.TrimSpace(background + "\n\n" + decisions)
+		}
 	}
 	// The memory entries the task needs (memory_handoff.go, scene 3): general ones its words bear on, sensitive ones
 	// only after the owner confirmed a plan whose words carry their categories. The brief notes which went only once
@@ -822,9 +847,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompt, localTabName(t.Title)
-	if t.WaitInputID != "" {
-		params["client_msg_id"] = t.WaitInputID
+	// The first prompt goes through Persona's route with a source, as an A2A start's: never the owner typing (#26538).
+	startID := "task-start:" + newStartSessionID()
+	if t.startAttempt != nil {
+		startID = "task-start:" + string(t.startAttempt.Key)
 	}
+	params["client_msg_id"], params["message_source"] = cmp.Or(t.WaitInputID, startID), &proto.MessageSource{Kind: proto.SourceConversation}
 	if w := t.WorkspaceResolved; w != nil && w.WorkspaceID != "" {
 		params["workspace_id"] = w.WorkspaceID
 		if w.Created || w.Reused {
@@ -935,13 +963,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// The real ACP id comes back first; only a Companion that actually answers Starting is activated after the link.
 	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (deferredText != "" || len(deferredImages) > 0) {
 		params["defer_mcp"] = true
-		if id, _ := params["client_msg_id"].(string); id == "" {
-			if t.startAttempt != nil {
-				params["client_msg_id"] = "task-start:" + string(t.startAttempt.Key)
-			} else {
-				params["client_msg_id"] = "task-start:" + newStartSessionID()
-			}
-		}
 	}
 	noteDeferredStart := func(session proto.Session) {
 		if params["defer_mcp"] != true || !session.Starting {
@@ -1024,9 +1045,19 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		break
 	}
 	if err == nil && res.Session.SessionID != "" {
-		s.recordCustodyResolvedLaunch(ctx, m.ID, res.Session.SessionID, resolved, launchCustodyMeta{
+		resolved.ActualModel = res.Session.Model
+		t.Resolved = &resolved
+		if dispatch := t.Dispatch; dispatch != nil {
+			dispatch.RequestedTier = resolved.RequestedPreset
+			dispatch.Effort, dispatch.Speed, dispatch.ActualModel = resolved.Effort, resolved.Speed, resolved.ActualModel
+		}
+		meta := launchCustodyMeta{
 			ParentKind: db.CustodyParentConversation, ParentSession: t.Supervisor, Origin: "task_plan", TodoID: t.TodoID,
-		})
+		}
+		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
+			meta.ParentKind, meta.ParentMachine, meta.ParentSession, meta.Origin = db.CustodyParentAgent, spawn.ParentMachine, spawn.ParentSession, proto.SubagentOriginSpawned
+		}
+		s.recordCustodyResolvedLaunch(ctx, m.ID, res.Session.SessionID, resolved, meta)
 	}
 	if err != nil {
 		var stateErr *gatewayQueueStateError
@@ -1322,6 +1353,9 @@ func readTaskNotice(item FeedItem) FeedItem {
 // restarted start read back), else the latest dispatch recorded for its to-do (a task_plan continuation, which shares
 // the to-do it continues). nil for a first start, or when the previous Agent did not run on a tier.
 func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
+	if t.freshRerun {
+		return nil
+	}
 	todo := cmp.Or(t.TodoID, t.ReuseTodo, t.Continues)
 	var prev *models.TaskDispatch
 	if t.Dispatch != nil {
@@ -1375,17 +1409,25 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 		tgt = target[0]
 	}
 	var agent models.StartAgent
-	resolved, pick, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+	req := models.LaunchResolveReq{
 		Draft:   assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID},
 		DraftFn: draftFn, Space: space, Keep: keep, TaskDispatch: true, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
 		RequireLauncher: t.Pool != "", OutAgent: &agent,
 		FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-	})
+	}
+	if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
+		req.DraftFn, req.Caller, req.IgnorePresetPermission = launchadapt.DraftFromTaskSpawn, spawn, true
+	}
+	resolved, pick, err := s.models().ResolveLaunch(ctx, req)
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, err
 	}
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
+	}
+	resolved.RequestedPreset = req.Draft.Preset
+	if pick != nil && !pick.Bypass {
+		resolved.PresetDisplayName = pick.Tier.DisplayName
 	}
 	if resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime); pick == nil && resolvedLauncher != "" {
 		pick = s.models().TaskQuotaBlock(ctx, string(resolved.Machine), resolvedLauncher, resolved.EffectiveModel())

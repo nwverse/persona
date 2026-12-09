@@ -6,7 +6,7 @@
 // Original; the refusal notice is the chat's model divider with its reason. A terminal session (#24276) gets the same
 // card with the /model step in words instead of a button, and the same divider.
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { chatLines } from "../../lib/turns";
@@ -24,8 +24,12 @@ const claude = { model_fallback: { ...fallback, original_model: "claude-opus-5-5
 const card = (extra: Partial<Session> = {}, headless = true, onNewMain?: () => void) =>
   renderToStaticMarkup(<ModelFallbackCard session={{ ...base, ...extra } as Session} headless={headless} onNewMain={onNewMain} />);
 const buttons = (html: string) => [...html.matchAll(/<button[^>]*>(.*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, ""));
+const roots: Root[] = [];
 
 afterEach(() => {
+  act(() => {
+    for (const root of roots.splice(0)) root.unmount();
+  });
   document.body.innerHTML = "";
   localStorage.clear();
 });
@@ -33,6 +37,7 @@ function mount(extra: Partial<Session> = {}, headless = true) {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
+  roots.push(root);
   act(() => root.render(<ModelFallbackCard session={{ ...base, ...extra } as Session} headless={headless} />));
   const press = (name: string) => act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === name)!.click());
   return { host, root, press };
@@ -80,9 +85,9 @@ describe("ModelFallbackCard in a Persona conversation", () => {
     expect(card(pending, true, () => {})).toContain("新建主对话"); // the way out stays while a restore is pending
   });
   it("names the cause the node's recovery gives, and falls back to the configured-model wording without an original", () => {
-    expect(card({ model_fallback: { ...fallback, category: "rate_limited" } })).toContain("已自动从 primary-model 换用 fallback-model（触发限流）。");
+    expect(card({ model_fallback: { ...fallback, category: "rate_limited" } })).toContain("已自动从 Primary Model 换用 Fallback Model（触发限流）。");
     const unknown = card({ model_fallback: { ...fallback, original_model: undefined } } as Partial<Session>);
-    expect(unknown).toContain("上一条请求被拒绝了，已自动换用 fallback-model。");
+    expect(unknown).toContain("上一条请求被拒绝了，已自动换用 Fallback Model。");
     expect(buttons(unknown)[0]).toBe("恢复已配置模型");
   });
   it("once a probe was answered: the model is available again and the next message goes back by itself", () => {
@@ -145,7 +150,7 @@ describe("ModelFallbackCard in a terminal session (#24276)", () => {
   });
   it("names no model it does not know, and drops the step once the model comes back by itself", () => {
     const unknown = card({ model_fallback: { ...fallback, original_model: undefined } } as Partial<Session>, false);
-    expect(unknown).toContain("上一条请求被拒绝了，已自动换用 fallback-model。");
+    expect(unknown).toContain("上一条请求被拒绝了，已自动换用 Fallback Model。");
     expect(unknown).toContain("要换回原来的模型，请在 Claude Code 里输入");
     const back = card({ model_fallback: { ...fallback, original_model: "claude-opus-5-5", recovery_returning: true } }, false);
     expect(back).toContain("Opus 5.5 恢复可用了");

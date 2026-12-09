@@ -443,14 +443,12 @@ type PickerTier struct {
 	Candidate int    `json:"candidate,omitempty"`
 }
 
-// PickerTiers are the presets the New Agent form offers on a machine with these launchers: the tiers of the profile
-// in use, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
+// PickerTiers are the live roles the New Agent form offers on a machine with these launchers, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
 // machine has; under the default pace policy multi-candidate tiers align with pickTierCandidate's default priority
 // (agy > Claude family > other non-Codex > Codex fallback). Tiers with no candidate the machine has (a direct API
-// provider is in no machine's list) or whose latest check failed are omitted. None when no profile is in use or it
-// cannot be read: the form then has no preset row.
+// provider is in no machine's list) or whose latest check failed are omitted.
 func (s *Component) PickerTiers(ctx context.Context, machine string, launchers []assistantwire.ConfiguredLauncher) (*ModelProfile, []PickerTier) {
-	p, _, err := s.ActiveModelProfile(ctx)
+	p, err := s.ActiveTiers(ctx)
 	if err != nil || p == nil {
 		return nil, nil
 	}
@@ -635,6 +633,9 @@ func (c *Component) MachineLauncherRoutes() {
 		for i, l := range left {
 			left[i].DisplayName = shownName(l.ConfiguredLauncher)
 		}
+		if purpose == "" || purpose == "agent.new" {
+			c.populateDefaultPermissionModes(ctx, mid, d.Reachable, shown, stored)
+		}
 		out := map[string]any{"launchers": shown, "default": def}
 		if purpose == "assistant" {
 			// Match the separate assistant.main request, which resolves the default without a picker list.
@@ -803,4 +804,126 @@ func writeLauncherModelsErr(w http.ResponseWriter, err error) {
 		return
 	}
 	apierr.Call(w, err)
+}
+
+const claudeSettingsReadTimeout = 2 * time.Second
+
+func isClaudePickerLauncher(l assistantwire.ConfiguredLauncher) bool {
+	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource || l.Source == "claude_desktop" || l.Source == proto.SourceCodexApp {
+		return false
+	}
+	agent := cmp.Or(l.AgentType, l.Agent)
+	return agent == "" || agent == "claude"
+}
+
+func launcherArgsPermissionMode(args []string) string {
+	mode := ""
+	skip := false
+	for i, a := range args {
+		switch {
+		case a == "--":
+			if mode != "" {
+				return mode
+			}
+			if skip {
+				return proto.ModeBypass
+			}
+			return ""
+		case a == "--dangerously-skip-permissions":
+			skip = true
+		case strings.HasPrefix(a, "--permission-mode="):
+			mode = strings.TrimPrefix(a, "--permission-mode=")
+		case a == "--permission-mode" && i+1 < len(args):
+			mode = args[i+1]
+		}
+	}
+	if mode != "" {
+		return mode
+	}
+	if skip {
+		return proto.ModeBypass
+	}
+	return ""
+}
+
+// claudeDefaultModeOn reads permissions.defaultMode from machine's Claude Code settings; returns "" on error or unset.
+func (c *Component) claudeDefaultModeOn(ctx context.Context, mid string) string {
+	readCtx, cancel := context.WithTimeout(ctx, claudeSettingsReadTimeout)
+	defer cancel()
+	var res struct {
+		Settings []struct {
+			Key   string `json:"key"`
+			Value any    `json:"value"`
+		} `json:"settings"`
+	}
+	if err := c.host.Call(readCtx, mid, assistantwire.DeviceClaudeSettings, map[string]any{}, &res); err != nil {
+		return ""
+	}
+	for _, s := range res.Settings {
+		if mode, _ := s.Value.(string); s.Key == proto.ClaudeDefaultModeSetting && slices.Contains(proto.PermissionModes, mode) {
+			return mode
+		}
+	}
+	return ""
+}
+
+// populateDefaultPermissionModes fills DefaultPermissionMode on each launcher so the New Agent dialog shows the mode
+// that "Launcher default" actually runs in. Matches the node's claudeGatewayDefaultMode fallback for Claude gateways
+// without a configured auto-mode classifier server.
+func (c *Component) populateDefaultPermissionModes(ctx context.Context, mid string, reachable bool, shown []LauncherWithHealth, stored []StoredLauncher) {
+	hasClaude := slices.ContainsFunc(shown, func(l LauncherWithHealth) bool {
+		return isClaudePickerLauncher(l.ConfiguredLauncher)
+	})
+	machineClaudeDefault := ""
+	if hasClaude && reachable {
+		machineClaudeDefault = c.claudeDefaultModeOn(ctx, mid)
+	}
+	for i := range shown {
+		l := shown[i].ConfiguredLauncher
+		if isClaudePickerLauncher(l) {
+			var explicitArgMode string
+			var gateway bool
+			var hasAutoServer bool
+			if proto.CanonicalLauncherSource(l.Source) == "persona" {
+				if j := slices.IndexFunc(stored, func(m StoredLauncher) bool { return m.Name == l.Name }); j >= 0 {
+					m := stored[j]
+					explicitArgMode = launcherArgsPermissionMode(m.Args)
+					gateway = !proto.AnthropicAPI(c.effectiveBaseURL(m))
+					if m.EnvSealed != "" {
+						if env, err := c.OpenKey(m.EnvSealed); err == nil {
+							if v, ok := EnvValue(env, "CLAUDE_CODE_AUTO_MODE_SERVER"); ok && strings.TrimSpace(v) != "" {
+								hasAutoServer = true
+							}
+						}
+					}
+				}
+			} else if strings.TrimSpace(l.BaseURL) != "" {
+				gateway = !proto.AnthropicAPI(l.BaseURL)
+			}
+			switch {
+			case explicitArgMode != "" && slices.Contains(proto.PermissionModes, explicitArgMode):
+				shown[i].DefaultPermissionMode = explicitArgMode
+			case gateway && !hasAutoServer:
+				if machineClaudeDefault != "" && machineClaudeDefault != "auto" {
+					shown[i].DefaultPermissionMode = machineClaudeDefault
+				} else {
+					shown[i].DefaultPermissionMode = proto.ModeDefault
+				}
+			case machineClaudeDefault != "":
+				shown[i].DefaultPermissionMode = machineClaudeDefault
+			}
+			continue
+		}
+		if modes := l.PermissionModes.List(); len(modes) == 1 {
+			shown[i].DefaultPermissionMode = modes[0]
+			continue
+		}
+		agent := cmp.Or(l.AgentType, l.Agent)
+		switch agent {
+		case "agy":
+			shown[i].DefaultPermissionMode = proto.ModeBypass
+		case "codex", "traex":
+			shown[i].DefaultPermissionMode = proto.ModeDefault
+		}
+	}
 }

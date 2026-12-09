@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
@@ -31,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The assistant manages its own conversations (docs/assistant/assistant.md "Managing its own conversations", the user's ask on 2026-11-01):
@@ -866,11 +869,11 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 		}
 	}
 	hop, answer := b.hopLocked(from, to, now)
-	if hop > relayMaxHops {
+	if maxHops := autonomy.RelayMaxHops(s.settings(context.Background()).OrchestrationPolicy, relayMaxHops); hop > maxHops {
 		if !r.fromMain {
-			return relayAdmission{}, fmt.Errorf("not sent: this would be hop %d from the user's own message (at most %d). Tell the user what you have instead", hop, relayMaxHops)
+			return relayAdmission{}, fmt.Errorf("not sent: this would be hop %d from the user's own message (at most %d). Tell the user what you have instead", hop, maxHops)
 		}
-		hop = relayMaxHops
+		hop = maxHops
 	}
 	if to != relayNewKey {
 		if n := b.turnsLocked(from, to, now); n > 2*relayRoundsMax {
@@ -970,7 +973,7 @@ func (s *Service) scheduledWake(id string, now time.Time) {
 // quote was written; Service.quoteWords builds it.
 func relayText(msg relayMsg, w quoteWords) string {
 	return prompts.RenderRelay(prompts.Relay{FromID: msg.From, FromTitle: msg.FromTitle, Tool: msg.Tool, Hop: msg.Hop,
-		MaxHops: relayMaxHops, Language: w.lang, Text: msg.Text, Quote: relayQuoteOf(msg.Quote, w)})
+		MaxHops: cmp.Or(w.maxHops, relayMaxHops), Language: w.lang, Text: msg.Text, Quote: relayQuoteOf(msg.Quote, w)})
 }
 
 // queueRelay keeps a message for a conversation until it may go in: its turn ended and the owner is not talking in it
@@ -2258,7 +2261,7 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 		if q != "" && !strings.Contains(strings.ToLower(name+"\n"+c.LastText), q) {
 			continue
 		}
-		if tag != "" && !hasTag(c, tag) {
+		if tag != "" && !convtags.HasTag(c, tag) {
 			continue
 		}
 		if n >= a.Limit {
@@ -2333,6 +2336,9 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 		transcriptReadOptions
 	}
 	_ = json.Unmarshal(args, &a)
+	if _, err := textfmt.NormalizeTranscriptMode(a.Mode); err != nil {
+		return "", err
+	}
 	c, err := s.accessibleConversation(ctx, self, a.ID)
 	if err != nil {
 		return "", err
@@ -2479,7 +2485,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	}
 	// Validate the tags before anything is started: an over-long or over-count call must not leave a conversation
 	// behind it.
-	tags, err := normalizeConversationTags(a.Tags)
+	tags, err := convtags.NormalizeTags(a.Tags)
 	if err != nil {
 		return "", err
 	}

@@ -109,14 +109,31 @@ the current value. An older node continues to list all discovered sessions until
 Session state carries optional `external_resume` and `launch_transcript` provenance. When the filter is enabled,
 `state.load` also returns `older_persona_starts`, a list of session and transcript IDs outside the full session-state
 window. Enabling the option on a connected node includes that list in the partial `node.configure` update.
-`GET` and `PUT /api/v1/machines/persona-session-filter` return `{on, configured}`. They are a devices manager's
-routes (`devicewire.Routes`): the hub relays them to the manager the request names, else the default one, and
-answers 503 `assistant_offline` while it is away. `PUT` accepts `{on}` from a full-credential device and saves one
-override, in that manager's settings, for all of its computers; the manager then tells the apps
-`persona_session_filter`. Until the switch is first changed, the machines' file defaults hold. A client hides the
-control when the route is absent. Hubs built between #18350 and #18480 answered these routes themselves and sent
-the choice to the managers as `persona_session_filter_mode` in the hello and `devices.config`; no released hub did,
-and a current manager ignores that field.
+`GET` and `PUT /api/v1/machines/{mid}/persona-session-filter` return `{on, source}` (`"machine"` when set on that
+computer, `"default"` when inherited). When the filter is on and the hub has fresh node accounting, the GET also
+returns optional `hidden_count` and `total_count` (the node's `persona_filter` accounting from `sessions.list`:
+`total` is the full inventory and `hidden` the rows the filter hides). The fields are pointer/omitempty: an explicit
+`0` means the node reported zero hidden sessions, while an absent field means the count is unknown (an older node
+that omits `persona_filter`, a node that has not listed since reconnect, or an offline computer); clients render the
+chip without a number in that case. Older hubs do not send these fields at all, and older nodes do not send
+`persona_filter`. They are a devices manager's routes (`devicewire.Routes`): the hub relays them
+by `{mid}` to that computer's manager (404 when the computer does not exist, 503 `assistant_offline` while its manager
+is away). `PUT` accepts `{on}` from a full-credential device, saves that computer's choice in manager settings
+(`agents.persona_started_sessions_only/<machine id>`), applies `node.configure` immediately to that computer's node
+alone, refreshes the hidden-count accounting with a fresh `sessions.list`, and broadcasts `persona_session_filter`
+carrying `machine_id` once for the switch and again after the counts refresh so an open Work chip refetches the
+count. Precedence for each computer is its own setting,
+then the legacy manager-wide default (`agents.persona_started_sessions_only`), then its config file default
+(`machines[].persona_started_sessions_only`), so existing computers keep their prior behavior on upgrade until
+changed. No node binary change is required because `node.configure` is already per node.
+Legacy `GET` and `PUT /api/v1/machines/persona-session-filter` (`{on, configured}`) remain available for older
+clients: they are relayed to the manager the request names (else the default one) and read or update the inherited
+default for computers without a per-computer setting, pushing updates only to those computers and broadcasting
+`persona_session_filter` without `machine_id`. Newer web clients fall back to the legacy route when the per-computer
+route answers 404 or 405 (keeping the hub-wide explanation), and hide the control when both routes are absent. Hubs
+built between #18350 and #18480 answered the legacy routes themselves and sent the choice to the managers as
+`persona_session_filter_mode` in the hello and `devices.config`; no released hub did, and a current manager ignores
+that field.
 
 ### Agent tab naming (#15387)
 
@@ -959,6 +976,18 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
+### The owner's close while an Agent still runs (#25811)
+
+Done or Pass pressed in an app closes the task at once; the manager no longer asks through a permission card in the
+main chat. The success reply carries an optional `still_running` (`TodoStillRunning`) on `PATCH /todos|tasks/{id}`,
+`POST /todos/{id}/accept` and `POST /todos/{id}/asks/{ask}/answer`. No new route or capability.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The task closes at once; the client says what its Agent still runs, with View and Undo. |
+| New client, older manager | The manager still raises its permission card in the main chat and waits up to 45 s; no reply carries `still_running`, so the client says nothing more than it did. |
+| Older client, new manager | The task closes at once; the older client ignores `still_running` and shows its usual "Done". |
+
 ## Outbound sender selection and `outbound_send`
 
 `sender_options`, `default_sender`, and `selected_sender` on `Interaction` / `Resolution`, the connector capability `outbound_send` (`connector.outbound.prepare` / `connector.outbound.send`), and the optional `reply_to`, `reply_in_thread`, `source_account`, and `canonical_target` outbound protocol fields (plus server-internal `dispatch_target` binding) are additive and do not raise any protocol version floor.
@@ -991,6 +1020,24 @@ Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of t
 | New manager upgrading an existing database | On first relay state load, any unconsumed `later` and `later_sends` entries still present in `settings['assistant.relay']` are imported idempotently (`ON CONFLICT DO NOTHING`) into the new tables before those legacy keys are cleared from `settings['assistant.relay']`. Empty or already-migrated databases perform no migration writes. |
 | Older manager reading a database after upgrade | `settings['assistant.relay']` remains a valid JSON object without `later` or `later_sends`; if an older manager briefly runs and writes new legacy entries back into `settings['assistant.relay']`, the next start of a newer manager re-imports them without loss. |
 
+## Conversation tray (`assistant_tray`, #25810)
+
+The manager sorts each conversation's tray (the entries above the composer, their rows, groups and numbers) and sends
+it two ways: `tray` in `GET /api/v1/assistant/conversations/{id}/feed`, and the client message `assistant_tray` when it
+changes ([protocol.md](protocol.md), "Conversation tray"). The hub only lets the message through (`managerMessageTypes`)
+and lists the feature `assistant_tray` always. No route, column or stored field is added.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new hub and manager | The client draws its tray's rows, groups and numbers from `tray` and each newer `assistant_tray` (the highest `rev` of an epoch; a new epoch replaces it). |
+| New client, older hub or manager (no `tray` in the feed answer) | The client sorts the tray itself as before, a frozen fallback, and draws In progress with no number; it still opens (#25810 D5, as the Summary entry does without `entry_count`). Needs you keeps the client's own number. |
+| New client, the manager has not read its to-dos yet since it started | No `tray` yet: as with an older manager, until the first `assistant_tray` arrives. |
+| Older client, new manager | The older client ignores `tray` and `assistant_tray` and sorts and counts as before. |
+| Older hub, new manager | The hub drops `assistant_tray`, a type it does not list; feed answers still carry `tray`, so a new client draws the tray when it opens the conversation and the fallback rule never mixes two numbers in one entry. |
+
+Clients adopt the tray entry by entry (#25810 phases 2 to 4); the fallback goes once a floor release is stable, on
+`docs/protocol/counts.md`'s step 13 conditions.
+
 ## Follow-ups that wait for a reply (`wake_on`)
 
 `schedule_followup`'s optional `wake_on`, the task's stored `wake_on` and the `inbox.thread_page` app call are additive
@@ -1002,9 +1049,25 @@ Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of t
 | Older manager reading a task list a newer one saved | The unknown `wake_on` is ignored and dropped when that manager saves the list: the follow-up runs at its time, without waiting for a reply. |
 | Older clients | They ignore `wake_on` on a task, and their edits keep it: no app route sets or clears it. |
 
+## Collaboration roles (`model_roles`)
+
+The manager announces `model_roles` after it registers `GET /api/v1/model-roles` and the role edit routes. The hub advertises the feature only for the default manager. Clients keep the existing model settings and saved profiles when that manager has no roles route. Existing tier fields and candidate aliases remain readable. `display_name` and `prompt` are optional tier fields. A new manager receiving an older profile edit that omits them keeps their stored values. The standalone catalog lives in the additive `model_tiers` setting. Its absence derives defaults from existing model purposes. The shared `assistant.supervise` override retains its existing binding and revision fields, so older managers still read that binding.
+
+The capability advertises support. The selected Assistant's separate `collaboration_roles` Labs setting enables
+the trial (absent or false is off). An older client can omit it in partial settings updates. Disabling the trial
+leaves persisted roles and the supervision purpose binding in place. Existing profile tiers remain available.
+
 ## Apple 端交接
 
 原生协议兼容跟踪 #6192；本地状态与系统身份跟踪 #6152。Apple 的实现应遵循上述能力和字节约定；本清单不替它们宣称 Keychain、Intent、偏好、Shortcut、旧 controls、活动或 watch 在途数据已经验证。
+
+## Compact handoff for a to-do continuation (#26447)
+
+With the Collaboration roles trial on, new to-do handoffs may include source and target models and roles, `budget`, and omitted-range markers on the existing `source_ranges`. When off, cross-machine and cross-engine continuation use the original bounded text summary. The manager stores the new metadata in an additive column. An old record keeps its original summary and delivery receipt. Older clients ignore the metadata and can still read the saved summary.
+
+A new manager sends the complete compact handoff inline with the start and an optional `compact_handoff_id`. Older nodes use that same inline summary. A node can import it as a history item into a prepared replacement thread when the runtime supports native import. A method-not-found response keeps the inline block. An ambiguous outcome stops the start for reconciliation using its existing delivery operation, with no inline resend.
+
+The owner handoff POST also accepts optional `rerun: true` with a role. Its artifact uses `strategy: "rerun_original_request"` and `summary` holds the verified opening request. Reruns use the ordinary fresh start on both old and new nodes. Older managers reject the extra request field, and clients surface that response rather than resending as a continuation.
 
 ## Wire corpus
 

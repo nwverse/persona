@@ -11,7 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-const PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+const (
+	DiscoveredOptInKey  = "execution.discovered_opt_in"
+	PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+)
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
@@ -25,6 +28,11 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"assistant.agent_communication": {
+			Title: "Agent communication",
+			About: "allow owner-confirmed, exact-session communication grants; disabled by default; no purchase, delete or approval actions",
+			Value: "true or false (default false)",
+		},
 		"assistant.outbound_privacy": {
 			Title: "Outbound privacy screening",
 			About: "how Persona checks content before using an existing external send authorization",
@@ -541,6 +549,26 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "0 (the default) keeps the existing supervision gather and shared spacing. A nonzero interval batches routine signals independently for each final recipient conversation, anchored at that recipient's first routine signal. needs_you, ask, escalated, decide, decision_reply, park_decided, owner_cannot_answer, recheck, undecidable and failed bypass the batch after the existing 15-second gather; any one of them releases that recipient's whole digest. Due batches still use the recipient's existing busy queue",
 			Value: "a whole number from 0 to 1440 minutes",
 		},
+		"assistant.stale_todo_enabled": {
+			Title: "Stalled to-do supervision",
+			About: "on by default. Open to-dos with no Agent, current wait/decision, future reminder, prerequisite, queued start or linked future schedule reach the supervisor at the first threshold, the briefing at the second, and the owner at the third. Off suppresses all three paths, including queued signals and briefing rows",
+			Value: "true or false (default true)",
+		},
+		"assistant.stale_todo_after_minutes": {
+			Title: "Stalled to-do supervisor threshold",
+			About: "minutes since the last to-do update or supervision progress before one unchanged stagnation phase is sent to its supervisor. Must be no greater than the briefing and owner thresholds",
+			Value: "a whole number from 1 to 10080; default 1440",
+		},
+		"assistant.stale_todo_brief_after_minutes": {
+			Title: "Stalled to-do briefing threshold",
+			About: "minutes before an unplanned stalled to-do appears in morning/evening briefing waits. Must be no less than the supervisor threshold and no greater than the owner threshold",
+			Value: "a whole number from 1 to 10080; default 4320",
+		},
+		"assistant.stale_todo_owner_after_minutes": {
+			Title: "Stalled to-do owner escalation threshold",
+			About: "minutes before the owner receives a direct next-step decision for an unplanned stalled to-do. Must be no less than the briefing threshold",
+			Value: "a whole number from 1 to 10080; default 10080",
+		},
 		"assistant.question_timeout_minutes": {
 			Title: "Agents go on when nobody answers a question",
 			About: "0 (the default): an Agent's question waits until someone answers it, as before. A number of minutes: an " +
@@ -643,11 +671,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id: {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
 		},
 		"model_profiles.tiers": {
-			Title: "Agent presets (the model profiles' tiers)",
-			About: "the Agent presets: each model profile's named tiers, what agent_start / task_plan's tier and the New Agent " +
-				"form's presets run on (launcher, model, effort) and when to use each; get lists every profile's, set adds, " +
-				"changes or removes one tier, in every profile unless profiles names some (a switch then keeps it)",
+			Title: "Collaboration roles",
+			About: "the live collaboration roles used by agent_start, task_plan, task_spawn, and New Agent presets. " +
+				"Read to see live roles and saved profile tiers. Edit the standalone roles when no profile is active, " +
+				"or select saved profiles explicitly. Supervision always uses its live role.",
 			Value: ModelTiersValue,
+		},
+		DiscoveredOptInKey: {
+			Title: "Discovered external launchers opt-in",
+			About: "controls which auto-discovered external launchers (custom shell/PATH wrappers, non-core CLIs, runtime sockets, desktop apps) " +
+				"are enabled on each computer for task_plan, a2a_send, and health checks; off by default, every enable/disable requires owner phone confirmation",
+			Value: `{"machine": computer ID or name from get, "launcher": discovered launcher name from get, "source": optional source to disambiguate, "enabled": true | false, "reason": optional note}`,
 		},
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
@@ -717,6 +751,32 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"standing section. Guest, meeting-room and non-owner-machine conversations never receive it; sensitive categories and " +
 				"visibility rules are unchanged. Applies from the next message; turning it off restores main-only behavior at once.",
 			Value: "true or false (default false)",
+		},
+		"assistant.memory_applicability": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_applicability"),
+			About: "off (the default): memory-extension entries are assembled exactly as before, even when they carry the optional " +
+				"where/who/when blocks, and no delivery journal is written. On: an entry with a block is checked against the current " +
+				"system/space/project/task line, the main/leader/worker/background role and its start/end dates or closed to-do event; " +
+				"a proven mismatch is left out while unknown facts fail open. The existing sensitivity, owner-personal, scene, budget " +
+				"and per-turn deduplication rules are unchanged. The same switch records the extension-local entry ids actually " +
+				"delivered, the conversation, role, space/project, scene and time for 30 days; entry text is never recorded and the " +
+				"memory lines shown to the assistant never print ids. An authorized memory extension can query its own ids and date " +
+				"range through assistant.memory_deliveries.list. Applies from the next message; off is the one-step rollback.",
+			Value: "true or false (default false)",
+		},
+		"assistant.memory_handoff_standing": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_handoff_standing"),
+			About: "off (the default): a dispatched worker's first message selects memory exactly as before, with the two-term " +
+				"query match and 1,536-byte hand-off caps. On, and only while assistant.memory_applicability is also on: " +
+				"the extension's standing entries that pass the where/who/when check for a worker are carried whole within " +
+				"the standing budget instead, without matching the task's words; entries limited to main or leader stay out, " +
+				"and provenance tails are appended before budgeting. Non-standing facts and ledger entries keep the old " +
+				"query match and 1,536-byte cap, and the channels are deduplicated by entry id. Sensitive entries still need " +
+				"the owner-confirmed plan topic, and personal entries still go only to the owner's computer. An explicit task " +
+				"project wins; otherwise one unique knowledge-base project whose code directory contains the task's working " +
+				"directory supplies the project coordinate, while no or several matches leave it empty. The main chat and " +
+				"other conversations are unchanged. Applies from the next dispatched task; off is the one-step rollback.",
+			Value: "true or false (default false; requires assistant.memory_applicability)",
 		},
 	}
 })
@@ -809,6 +869,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
+	"assistant.memory_applicability":                "title_memory_applicability",
+	"assistant.memory_handoff_standing":             "title_memory_handoff_standing",
 	"assistant.close_ended_terminals":               "title_close_ended_terminals",
 	"assistant.agent_card_supervision":              "title_agent_card_supervision",
 	"assistant.agent_cards_to_owner":                "title_agent_cards_to_owner",
@@ -819,9 +881,14 @@ var CardTitleKeys = map[string]string{
 	"assistant.pr_events_route_to_agent":            "title_pr_events_route_to_agent",
 	"assistant.main_supervises_own_tasks":           "title_main_supervises_own_tasks",
 	"assistant.supervision_batch_minutes":           "title_supervision_batch_minutes",
+	"assistant.stale_todo_enabled":                  "title_stale_todo_enabled",
+	"assistant.stale_todo_after_minutes":            "title_stale_todo_after_minutes",
+	"assistant.stale_todo_brief_after_minutes":      "title_stale_todo_brief_after_minutes",
+	"assistant.stale_todo_owner_after_minutes":      "title_stale_todo_owner_after_minutes",
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
+	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",

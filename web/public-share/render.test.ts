@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
+import { publicPage } from "./api";
 import { createTranslator, resolveLanguage } from "./i18n";
 import { edgeLoaderView, footerView, headerView, jumpControlsView, messageAnchorId, messageView, parseMessageHash, workSummaryLabel } from "./render";
 import type { PublicSharePage } from "./types";
@@ -85,12 +86,23 @@ describe("public message rendering", () => {
     const collapsed = messageView(message, en, { open: false, onToggleWork, highlight: false });
     const details = collapsed.querySelector("details")!;
     expect(details.open).toBe(false);
-    expect(details.querySelector("summary")?.textContent).toContain("Used 3 tools");
+    const summary = details.querySelector("summary")!;
+    expect(summary.textContent).toContain("Used 3 tools");
+    expect(summary.getAttribute("role")).toBe("button");
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
 
     const expanded = messageView(message, en, { open: true, highlight: false });
     expect(expanded.querySelector("details")?.open).toBe(true);
-    // Pretty-printed JSON arguments
-    expect(expanded.querySelector(".share-tool-pre")?.textContent).toContain('  "path": "main.go"');
+    expect(expanded.querySelector("summary.share-work-summary")?.getAttribute("aria-expanded")).toBe("true");
+    // Readable action summary instead of raw JSON arguments
+    const firstTool = expanded.querySelector(".share-work-tool")!;
+    expect(firstTool.querySelector(".share-tool-verb")?.textContent).toBe("Read");
+    expect(firstTool.querySelector(".share-tool-target")?.textContent).toBe("main.go");
+    // Tool output stays collapsed by default behind a nested disclosure
+    const outputDetails = firstTool.querySelector<HTMLDetailsElement>("details.share-tool-details")!;
+    expect(outputDetails.open).toBe(false);
+    expect(outputDetails.querySelector("summary")?.getAttribute("role")).toBe("button");
+    expect(outputDetails.querySelector("summary")?.textContent).toContain("Show output");
 
     // Truncated output with the shared fold's Show full text / Show less toggle
     const toggle = expanded.querySelector<HTMLButtonElement>(".share-tool-toggle")!;
@@ -105,6 +117,124 @@ describe("public message rendering", () => {
     toggle.click();
     expect(toggle.textContent).toBe("Show full text");
     expect(codeEl.textContent).not.toContain("line-15");
+  });
+
+  it("highlights failed tool calls and preserves secret redaction markers", () => {
+    const view = messageView(
+      {
+        message_id: "m-fail",
+        role: "assistant",
+        text: "Command failed.",
+        execution: [
+          {
+            kind: "tool",
+            tool_id: "t-err",
+            name: "Bash",
+            arguments: JSON.stringify({ command: "curl -H 'Authorization: Bearer [REDACTED]' https://example.com" }),
+            results: [{ text: "Error: permission denied\nexit status 1" }],
+          },
+        ],
+      },
+      en,
+      { open: true, highlight: false },
+    );
+    const tool = view.querySelector(".share-work-tool")!;
+    expect(tool.classList.contains("is-error")).toBe(true);
+    expect(tool.querySelector(".share-tool-target")?.textContent).toContain("[REDACTED]");
+    expect(tool.querySelector(".share-tool-error-badge")?.textContent).toBe("Failed");
+    expect(tool.querySelector(".share-tool-error-line")?.textContent).toContain("permission denied");
+  });
+
+  it("renders a result-less tool as unfinished with a localized badge and never drops the page", () => {
+    // End-to-end shape: the raw server payload omits "results" on the pending
+    // tool (Go omitempty), exactly what used to make publicPage() reject the
+    // whole page and main.ts show the error state.
+    const rawPayload = {
+      revision: 1,
+      content_version: 1,
+      publication_status: "frozen",
+      poll_after_seconds: 30,
+      open_at: "start",
+      messages: [
+        {
+          message_id: "m-unfinished",
+          role: "assistant",
+          text: "The test run is still in progress.",
+          execution: [
+            { kind: "tool", tool_id: "t-pending", name: "Bash", arguments: JSON.stringify({ command: "npm test -- --run" }) },
+          ],
+        },
+      ],
+      next_cursor: null,
+    };
+    const page = publicPage(rawPayload);
+    expect(page.messages).toHaveLength(1);
+
+    for (const [lang, label] of [
+      [en, "Not finished"],
+      [zh, "未完成"],
+      [ja, "未完了"],
+    ] as const) {
+      const view = messageView(page.messages[0], lang, { open: true, highlight: false });
+      const tool = view.querySelector(".share-work-tool")!;
+      expect(tool.classList.contains("is-unfinished"), lang === en ? "en entry class" : "").toBe(true);
+      expect(tool.querySelector(".share-tool-dot.is-pending")).not.toBeNull();
+      const badge = tool.querySelector(".share-tool-unfinished-badge");
+      expect(badge?.textContent).toBe(label);
+      // The readable action and its arguments still render like every other tool.
+      expect(tool.querySelector(".share-tool-verb")?.textContent).toBe(lang === zh ? "运行了" : lang === ja ? "実行" : "Ran");
+      expect(tool.querySelector(".share-tool-target")?.textContent).toBe("npm test -- --run");
+      // No failure styling for a call that simply has no result yet.
+      expect(tool.classList.contains("is-error")).toBe(false);
+      expect(tool.querySelector(".share-tool-error-badge")).toBeNull();
+    }
+
+    // Collapsed by default, the summary still counts the pending call as a tool.
+    const collapsed = messageView(page.messages[0], en, { open: false, highlight: false });
+    expect(collapsed.querySelector(".share-work-summary")?.textContent).toContain("Used 1 tool");
+  });
+
+  it("distinguishes a pending tool (no result entries) from a completed tool whose result has no text", () => {
+    // Server contract after the Codex fix: a completed image-only/empty-content
+    // MCP result is published as one empty-text result entry, while a call with
+    // no result record has zero entries (wire: omitted/null/[]). Only the latter
+    // may carry the unfinished marker.
+    const pageFor = (execution: unknown) =>
+      publicPage({
+        revision: 1,
+        content_version: 1,
+        publication_status: "frozen",
+        poll_after_seconds: 30,
+        open_at: "start",
+        messages: [{ message_id: "m-1", role: "assistant", text: "Done.", execution: [execution] }],
+        next_cursor: null,
+      });
+
+    const pendingMissing = pageFor({ kind: "tool", tool_id: "t-missing", name: "MCP", arguments: "{}" });
+    const pendingNull = pageFor({ kind: "tool", tool_id: "t-null", name: "MCP", arguments: "{}", results: null });
+    const completedImageOnly = pageFor({
+      kind: "tool",
+      tool_id: "t-image",
+      name: "mcp__example__frame",
+      arguments: "{}",
+      results: [{ text: "" }],
+    });
+
+    for (const page of [pendingMissing, pendingNull]) {
+      const view = messageView(page.messages[0], en, { open: true, highlight: false });
+      const tool = view.querySelector(".share-work-tool")!;
+      expect(tool.classList.contains("is-unfinished")).toBe(true);
+      expect(tool.querySelector(".share-tool-dot.is-pending")).not.toBeNull();
+      expect(tool.querySelector(".share-tool-unfinished-badge")?.textContent).toBe("Not finished");
+    }
+
+    const doneView = messageView(completedImageOnly.messages[0], en, { open: true, highlight: false });
+    const doneTool = doneView.querySelector(".share-work-tool")!;
+    expect(doneTool.classList.contains("is-unfinished")).toBe(false);
+    expect(doneTool.querySelector(".share-tool-dot.is-pending")).toBeNull();
+    expect(doneTool.querySelector(".share-tool-unfinished-badge")).toBeNull();
+    // The completed call still renders its readable row and tool label.
+    expect(doneTool.querySelector(".share-tool-label")?.textContent).toBe("example · frame");
   });
 });
 
@@ -138,12 +268,13 @@ describe("public header and footer content", () => {
     expect(header.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-07T09:30:00Z");
     expect(header.textContent).not.toMatch(/sensitive|New messages included|Expires/i);
 
-    const fallbackHeader = headerView({ ...samplePage, title: undefined, total_messages: 1 }, "en", en);
+    const fallbackHeader = headerView({ ...samplePage, title: undefined, agent: undefined, agent_label: undefined, model: undefined, total_messages: 1 }, "en", en);
     expect(fallbackHeader.querySelector("h1")?.textContent).toBe("Shared conversation");
+    expect(fallbackHeader.querySelector(".share-meta-badge")?.textContent).toBe("Persona");
     expect(fallbackHeader.textContent).toContain("1 message");
   });
 
-  it("renders a slim footer with branding, read-only snapshot note, and expiry only when present", () => {
+  it("renders a slim footer with branding, read-only snapshot note only when a page is loaded, and expiry when present", () => {
     const withExpiry = footerView(samplePage, "en", en);
     expect(withExpiry.textContent).toContain("Persona");
     expect(withExpiry.textContent).toContain("Read-only snapshot");
@@ -153,6 +284,11 @@ describe("public header and footer content", () => {
     expect(withoutExpiry.textContent).toContain("Persona");
     expect(withoutExpiry.textContent).toContain("Read-only snapshot");
     expect(withoutExpiry.textContent).not.toContain("Expires");
+
+    const unavailableFooter = footerView(null, "en", en);
+    expect(unavailableFooter.textContent).toContain("Persona");
+    expect(unavailableFooter.textContent).not.toContain("Read-only snapshot");
+    expect(unavailableFooter.classList.contains("share-footer-minimal")).toBe(true);
   });
 });
 

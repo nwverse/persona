@@ -27,8 +27,9 @@ var mcpJapanese = sync.OnceValue(func() map[string]MCPTool { return loadMCP("ja"
 
 // MCPData carries the owner language, never request text or source content.
 type MCPData struct {
-	Lang       string
-	SettingsV2 bool
+	Lang                 string
+	SettingsV2           bool
+	InheritSpawnDefaults bool
 }
 
 func mcpForLanguage(lang string) map[string]MCPTool {
@@ -90,21 +91,39 @@ func SettingsV2Tool(lang string) MCPTool {
 	return tool
 }
 
+// InheritedTaskSpawnTool describes a scoped child start with the parent's execution defaults.
+func InheritedTaskSpawnTool(lang string) MCPTool {
+	tool, err := renderMCPTool("task_spawn", "mcp/agents/task_spawn", MCPData{Lang: lang, InheritSpawnDefaults: true})
+	if err != nil {
+		panic(err)
+	}
+	return tool
+}
+
 // ToolNames is the name of every built-in MCP tool (mcp/<scene>/<name>.md), sorted: the names extmgr reserves so no
 // extension tool takes one.
 func ToolNames() []string { return slices.Sorted(maps.Keys(mcpTools())) }
 
-// Tool is the MCP tool named name (mcp/<scene>/<name>.md); an unknown name is a bug and panics.
-func Tool(name string, language ...string) MCPTool {
+// LookupTool returns the built-in MCP tool named name (mcp/<scene>/<name>.md), if it exists.
+func LookupTool(name string, language ...string) (MCPTool, bool) {
 	lang := ""
 	if len(language) > 0 {
 		lang = language[0]
 	}
 	t, ok := mcpForLanguage(lang)[name]
 	if !ok {
-		panic("prompts: no MCP tool " + name)
+		return MCPTool{}, false
 	}
 	t.InputSchema = bytes.Clone(t.InputSchema)
+	return t, true
+}
+
+// Tool is the MCP tool named name (mcp/<scene>/<name>.md); an unknown name is a bug and panics.
+func Tool(name string, language ...string) MCPTool {
+	t, ok := LookupTool(name, language...)
+	if !ok {
+		panic("prompts: no MCP tool " + name)
+	}
 	return t
 }
 

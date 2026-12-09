@@ -1810,8 +1810,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -8879,6 +8879,16 @@ export interface AssistantConversation {
   title: string;
   /** The main conversation. */
   main?: boolean;
+  /**
+   * The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
+   * conversations, whose space is empty even when they plan work for a space.
+   */
+  space?: string;
+  /**
+   * The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
+   * ordinary conversations without that binding.
+   */
+  project?: string;
   archived?: boolean;
   /** Who opened it: user, channel, inbox, task, spawned, lark_agent or extension. */
   origin: string;
@@ -9015,6 +9025,63 @@ export interface AssistantEntryDecision {
   reversible: unknown;
 }
 
+/**
+ * An extension-local memory.entries id, without the hub's memory-extension: prefix.
+ */
+export type AssistantMemoryEntryID = string & { readonly __brand: "AssistantMemoryEntryID" };
+/** A AssistantMemoryEntryID from its raw string. */
+export function assistantMemoryEntryID(raw: string): AssistantMemoryEntryID {
+  return raw as AssistantMemoryEntryID;
+}
+
+/**
+ * Receiving assistant conversation id; empty for a worker/background delivery with no such conversation.
+ */
+export type AssistantMemoryConversationID = string & { readonly __brand: "AssistantMemoryConversationID" };
+/** A AssistantMemoryConversationID from its raw string. */
+export function assistantMemoryConversationID(raw: string): AssistantMemoryConversationID {
+  return raw as AssistantMemoryConversationID;
+}
+
+/**
+ * assistant.memory_deliveries.list (assistant.entries.read): read the calling memory extension's own delivery
+ * journal. entry_ids are extension-local memory.entries ids (without the hub's memory-extension: prefix), 1 to 100 of
+ * them. since is inclusive, until exclusive; both are RFC 3339 times. limit defaults to 100 and may be 1 to 200. The
+ * caller's extension id comes from its authenticated grant and cannot be supplied in params.
+ */
+export interface AssistantMemoryDeliveriesParams {
+  entry_ids: AssistantMemoryEntryID[];
+  since: string;
+  until?: string;
+  limit?: number;
+}
+
+/**
+ * Executor role for a delivery round; empty when the current role could not be determined.
+ */
+export type AssistantMemoryRole = "" | "main" | "leader" | "worker" | "background" | (string & {});
+export const ASSISTANT_MEMORY_ROLES = ["", "main", "leader", "worker", "background"] as const;
+
+/**
+ * One recorded delivery round chunk: entry ids and assembly metadata only, never entry text. conversation_id is empty
+ * for a dispatched worker or background path with no receiving assistant conversation; space and project are empty
+ * when the assembly could not establish them.
+ */
+export interface AssistantMemoryDelivery {
+  delivered_at: string;
+  entry_ids: AssistantMemoryEntryID[];
+  conversation_id: AssistantMemoryConversationID;
+  actor: AssistantMemoryRole;
+  space: string;
+  project: string;
+  scene: string;
+}
+
+export interface AssistantMemoryDeliveriesResult {
+  deliveries: AssistantMemoryDelivery[];
+  retention_days: number;
+}
+
 export interface AssistantLedgerEntry {
   id: string;
   type: string;
@@ -9107,6 +9174,11 @@ export interface AssistantEntryWhere {
   places?: AssistantEntryPlace[];
   /** Places the owner corrected as not applicable. */
   excluded?: AssistantEntryPlace[];
+  /**
+   * Places where a later correction restores applicability after an exclusion; the deepest covering
+   * excluded/reincluded node wins (equal depth excludes), while the limited places check still applies.
+   */
+  reincluded?: AssistantEntryPlace[];
 }
 
 export interface AssistantEntryWho {
@@ -10719,7 +10791,10 @@ export interface MemoryEntriesResult {
 
 /**
  * One entry as the program keeps it. Only an active entry is carried; the others may be answered (so a page's order
- * stays the program's) and are skipped. An entry that breaks a rule here is dropped alone, never the page.
+ * stays the program's) and are skipped. A violation of the entry's own base rules (id, text, status, origin_space,
+ * categories or rank) drops this entry alone, never the page. Each applicability dimension is independent: a
+ * malformed where, who or when block is ignored as that one dimension while the entry and its other valid dimensions
+ * are kept.
  */
 export interface MemoryEntry {
   /**
@@ -10762,20 +10837,21 @@ export interface MemoryEntry {
   /**
    * Optional applicability location (where the entry's rule or fact holds): the wide-to-narrow line of system, space,
    * project/workspace and task places, with the three-way mode limited / any / unstated. Left out: the extension
-   * states no location condition and the hub's current behavior is unchanged. A malformed block or an unknown enum
-   * drops this entry alone, never the page.
+   * states no location condition and the hub's current behavior is unchanged. A malformed block or an unknown enum is
+   * ignored as the where dimension alone; the entry, who and when are kept.
    */
   where?: MemoryWhere;
   /**
    * Optional applicability actor (who is doing the work the entry is for): main conversation, direction supervisor,
    * dispatched worker assistant or background processing, with the same three-way mode. Left out: no actor condition
-   * and current behavior unchanged. A malformed block or an unknown enum drops this entry alone.
+   * and current behavior unchanged. A malformed block or an unknown enum is ignored as the who dimension alone; the
+   * entry, where and when are kept.
    */
   who?: MemoryWho;
   /**
    * Optional validity window (start and end, a date or an event that closes the window), with the same three-way
    * mode. Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown
-   * enum drops this entry alone.
+   * enum is ignored as the when dimension alone; the entry, where and who are kept.
    */
   when?: MemoryWhen;
 }
@@ -10790,8 +10866,16 @@ export type MemoryApplicabilityMode = "limited" | "any" | "unstated" | (string &
 export const MEMORY_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
 
 /**
- * One level of the wide-to-narrow applicability line: system (the product or platform the words were said on), space
- * (a space slug, the same vocabulary as origin_space), project (a project or workspace), task (one task or session).
+ * One level of the wide-to-narrow applicability line, with the hub's authoritative coordinate: system is the product
+ * or platform (the current hub is persona); space is a space slug (the same vocabulary as origin_space); project is a
+ * knowledge-base project slug (not a local repository or folder name); task is a bare conversation id for an ordinary
+ * or direction-leader conversation, or a bare to-do id for a dispatched task hand-off (never a source ref such as
+ * chats/<id> or agents/<machine>/<session>). The main conversation projects to the system root: positive provenance
+ * and reach use {kind: system, id: persona}, which is equal at the main conversation and an ancestor in every lower
+ * space/project/task, so no provenance tail is attached anywhere. {kind: space, id: main} is reserved for an explicit
+ * exclusion or reinstatement of the main space: it covers the main conversation but does not cover a direction-leader
+ * conversation whose space is empty and whose project/task identify its direction. An excluded main space therefore
+ * does not cascade to direction leaders.
  */
 export type MemoryPlaceKind = "system" | "space" | "project" | "task";
 export const MEMORY_PLACE_KINDS: readonly MemoryPlaceKind[] = ["system", "space", "project", "task"];
@@ -10812,8 +10896,11 @@ export function parseMemoryPlaceKind(raw: string): MemoryPlaceKind | UnknownMemo
 }
 
 /**
- * The stable slug or id of one place, which the hub compares against the conversation's facts (same shape as an entry
- * id). Opaque: never parsed.
+ * An opaque place coordinate, never parsed. It is 1..128 Unicode code points and must contain a non-whitespace
+ * character and no Unicode control character (Cc). Unlike the entry id, it may contain spaces, slash, at sign, plus,
+ * hash, non-ASCII letters and leading dot/underscore. The hub trims the ends, collapses internal whitespace and
+ * lowercases it for validation storage and every comparison; extensions should send the authoritative coordinate in
+ * its natural form. The entry's own id keeps its stricter pattern.
  */
 export type MemoryPlaceID = string & { readonly __brand: "MemoryPlaceID" };
 /** A MemoryPlaceID from its raw string. */
@@ -10822,11 +10909,11 @@ export function memoryPlaceID(raw: string): MemoryPlaceID {
 }
 
 /**
- * One place on the wide-to-narrow applicability line. kind is the level: system (the product or platform the words
- * were said on), space (a space slug, the same vocabulary as origin_space), project (a project or workspace), task
- * (one task or session). id is the stable slug or id the hub compares against the conversation's facts (same shape as
- * an entry id); name is the human-readable name rendered with the entry so the line stands on its own. A place and an
- * ancestor place count as the same line when the hub checks the block.
+ * One place on the wide-to-narrow applicability line. kind is the level; id is the opaque authoritative coordinate
+ * described by MemoryPlaceID; name is the human-readable name rendered with the entry so the line stands on its own.
+ * A place and an ancestor place count as the same line when the hub checks the block. For the main conversation's
+ * positive provenance use {kind: system, id: persona}, not {kind: space, id: main}; the latter would be a descendant
+ * of the system root and could add a false provenance tail.
  */
 export interface MemoryPlaceRef {
   kind: MemoryPlaceKind;
@@ -10840,8 +10927,10 @@ export interface MemoryPlaceRef {
 /**
  * The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said
  * in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not
- * applicable to it. The hub's assembly check (a later package) matches the receiving conversation's place on the same
- * wide-to-narrow line; this protocol version only decodes and validates the block and never filters on it.
+ * applicable to it; reincluded names places where a later correction restores applicability; the deepest
+ * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in H2 assembly
+ * switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail
+ * open. Off or absent, the block never filters.
  */
 export interface MemoryWhere {
   mode: MemoryApplicabilityMode;
@@ -10851,14 +10940,21 @@ export interface MemoryWhere {
   places?: MemoryPlaceRef[];
   /** Places the owner said the entry does not apply to; corrections are evidence on the entry itself. */
   excluded?: MemoryPlaceRef[];
+  /**
+   * Places where a later correction restores applicability after an exclusion. The deepest excluded or reincluded
+   * node covering the current session wins; equal depth keeps the exclusion. A strictly deeper reincluded node lifts
+   * the shallower exclusion, and the limited places positive check still applies. Left out: no reinstatement and
+   * fully backward compatible.
+   */
+  reincluded?: MemoryPlaceRef[];
 }
 
 /**
  * The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry
  * explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor
- * conversation), worker (an agent dispatched on a task), background (background processing). The hub's assembly check
- * (a later package) maps the receiving conversation and the dispatch path to these roles; this version only decodes
- * and validates.
+ * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in H2
+ * assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and applies a limited
+ * list; unknown roles fail open. Off or absent, the block never filters.
  */
 export interface MemoryWho {
   mode: MemoryApplicabilityMode;
@@ -10885,8 +10981,9 @@ export interface MemoryWhenEnd {
  * The when dimension of applicability: the entry's own validity window, independent of its category. mode is the
  * three-way value: limited carries start and/or end bounds; any is a long-standing rule with no stated end (a
  * statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
- * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. The hub's assembly check (a
- * later package) drops an entry whose window has ended; this version only decodes and validates.
+ * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in H2 assembly
+ * switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose referenced
+ * to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
  */
 export interface MemoryWhen {
   mode: MemoryApplicabilityMode;
@@ -12295,6 +12392,7 @@ export const CALLS: Record<string, Call> = {
   "assistant.messages": { from: "program", params: "AssistantMessagesParams", result: "AssistantMessagesResult" },
   "assistant.memory": { from: "program", params: "AssistantMemoryParams", result: "AssistantMemoryResult" },
   "assistant.entries.list": { from: "program", params: "AssistantEntriesParams", result: "AssistantEntriesResult" },
+  "assistant.memory_deliveries.list": { from: "program", params: "AssistantMemoryDeliveriesParams", result: "AssistantMemoryDeliveriesResult" },
   "assistant.rulebooks.list": { from: "program", params: "AssistantRulebooksListParams", result: "AssistantRulebooksListResult" },
   "assistant.entries.write": { from: "program", params: "AssistantEntriesWriteParams", result: "AssistantEntriesWriteResult" },
   "assistant.entries.withdraw": { from: "program", params: "AssistantEntriesWithdrawParams", result: "AssistantEntriesWithdrawResult" },

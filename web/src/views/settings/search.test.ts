@@ -18,6 +18,7 @@ const PAGES = [
   "./TerminalModeSetting.tsx",
   "./SidebarPages.tsx",
   "./AssistantSettings.tsx",
+  "./WorkspaceCleanupRetention.tsx",
   "./InboxTwinSettings.tsx",
   "./AgentAutoNaming.tsx",
   "./TaskTrust.tsx",
@@ -146,6 +147,7 @@ describe("the settings search's index", () => {
     finds(t("settings-assistantsettings.timezone"), "persona", "runs-on");
     finds(t("settings-assistantsettings.recent_task_chats"), "persona", "recent-task-chats");
     finds(t("settings-assistantsettings.workspace_preference"), "persona", "workspace-preference");
+    finds(t("settings-assistantsettings.workspace_cleanup_retention"), "persona", "workspace-cleanup-retention");
     finds(t("workspace-naming.title"), "persona", "workspace-naming");
     finds(t("settings-assistantsettings.default_permissions"), "persona", "default-permissions");
     finds(t("settings-assistantsettings.approval_mirror_main"), "persona", "approval-mirror-main");
@@ -293,7 +295,16 @@ describe("the settings search's index", () => {
     }));
   });
 
-  it.each(languages)("finds each task review trial at its own Labs card in $lang", ({ t, searchSettings }) => {
+  it.each(languages)("finds the worktree build cache switch in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.worktree_build_cache_title");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs",
+      anchor: "configuration-assistant-worktree-build-cache-worktree_build_cache",
+      group: `${t("settings-labs.area_agents")} › ${title}`,
+    }));
+  });
+
+  it.each(languages)("finds each task review trial at its own Labs card in $lang",({ t, searchSettings }) => {
     for (const [key, anchor] of [["verify_drawer_title", "verify-drawer-lab"], ["review_report_title", "review-report-lab"]]) {
       expect(searchSettings(t(`settings-labs.${key}`)).groups).toContainEqual(expect.objectContaining({ tab: "labs", anchor }));
     }
@@ -305,6 +316,15 @@ describe("the settings search's index", () => {
       tab: "labs",
       anchor: "configuration-assistant-tasks-kernel-tasks_kernel",
       group: `${t("settings-labs.work_area")} › ${title}`,
+    }));
+  });
+
+  it.each(languages)("finds the terminal renderer opt-out in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.terminal_renderer");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs",
+      anchor: `configuration-${TERMINAL_LABS_ID}-renderer`,
+      group: `${t("settings-labs.area_agents")} › ${title}`,
     }));
   });
 
@@ -348,15 +368,17 @@ describe("the settings search's index", () => {
 
   it("lands every entry on something a page draws, and lists each once", { timeout: 20_000 }, () => {
     const { SEARCH_INDEX } = english;
+    const literals = new Set(Array.from(sources.matchAll(/\b(?:anchor|data-settings-row|data-settings-group|id)="([^"]*)"/g), (match) => match[1]));
     // anchors a page writes from a value: each one's source, and the values it takes
     const made: [RegExp, string, (rest: string) => boolean][] = [
       [/^shortcut-(.+)$/, "anchor={`shortcut-${s.id}`}", (id) => [...SHORTCUTS, ...LOCAL_SHORTCUTS].some((s) => s.id === id)],
       [/^knowledge-(.+)$/, "anchor={`knowledge-${kind}`}", (kind) => kind === "messages" || kind === "docs"],
       [/^settings-(.+)$/, "id={`settings-${id}`}", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || id === "sidebar-derived-nav-derived_nav" || id === "assistant-todos-v2-todos_v2" || id === "assistant-tasks-kernel-tasks_kernel" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights"],
+      [/^stale-todo-(after|brief-after|owner-after)-minutes$/, 'anchor={field.replaceAll("_", "-")}', () => true],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || id === "sidebar-derived-nav-derived_nav" || id === "assistant-todos-v2-todos_v2" || id === "assistant-tasks-kernel-tasks_kernel" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-collaboration-roles-collaboration_roles" || id === "assistant-agents-highlights-agents_highlights" || id === "assistant-worktree-build-cache-worktree_build_cache"],
     ];
     const drawn = (anchor: string) =>
-      new RegExp(`\\b(anchor|data-settings-row|data-settings-group|id)="${anchor}"`).test(sources) ||
+      literals.has(anchor) ||
       made.some(([re, code, takes]) => {
         const m = re.exec(anchor);
         return !!m && sources.includes(code) && takes(m[1]);

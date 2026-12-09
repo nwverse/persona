@@ -100,7 +100,7 @@ struct ModelConfigurationView: View {
             }
             if !page.categories.isEmpty || showsAdvancedProviders {
                 Section {
-                    DisclosureGroup(isExpanded: $advancedExpanded) {
+                    DisclosureSection(isExpanded: $advancedExpanded) {
                         if !page.categories.isEmpty {
                             VStack(alignment: .leading, spacing: Theme.Space.l) {
                                 ForEach(page.categories) { category in
@@ -122,9 +122,10 @@ struct ModelConfigurationView: View {
                             .accessibilityIdentifier("settings-model-providers")
                         }
                     } label: {
+                        // On the label: on the whole section it would replace the scope's and the providers row's own.
                         Text("Advanced").font(Theme.Font.body).lineLimit(1)
+                            .accessibilityIdentifier("model-config-advanced")
                     }
-                    .accessibilityIdentifier("model-config-advanced")
                 } footer: {
                     Text("Manage connections and keys. Choose how a model runs inside each use's advanced settings.")
                 }
@@ -515,7 +516,7 @@ struct ModelPurposeEditorView: View {
                 }
                 .disabled(page.saving || page.loading)
                 Section {
-                    DisclosureGroup(isExpanded: $advancedExpanded) {
+                    DisclosureSection(isExpanded: $advancedExpanded) {
                         if purpose.supports("provider") { providerPicker }
                         if !page.runtimes.isEmpty { runtimePicker }
                         if let source = purpose.inheritedFrom, !source.isEmpty {
@@ -581,6 +582,8 @@ struct ModelPurposeEditorView: View {
     private var advancedExplanation: String {
         page.isMainChatOverride
             ? String(localized: "Only applies to the background supervisor, the conversation that follows up tasks for the main chat. Empty fields follow Main Chat. Changing the provider clears the previous model and thinking effort. Choose Follow Main Chat and save to clear the independent settings.")
+            : page.isLarkAgent && page.isAgentsOverride // a hub from before #25947: Lark /agent still follows Agents
+            ? String(localized: "Only applies to Lark /agent, not other Agents. Empty fields follow Agents. Changing the provider clears the previous model and thinking effort. Choose Follow Agents and save to clear the independent settings.")
             : page.isLarkAgent
             ? String(localized: "Only applies to Lark /agent requests started by the trigger prefix or self-mention, not the main chat or scheduled tasks. Empty fields follow Conversation defaults. Changing the provider clears the previous model and thinking effort. Choose Follow Conversation defaults and save to clear the independent settings.")
             : page.isAgentsOverride

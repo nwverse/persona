@@ -211,12 +211,20 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if guestHint {
 			return []proto.Tool{}, nil
 		}
+		if !assistant && toolSetOf(ctx) == assistantwire.ToolSetDesktop {
+			return webpublishadapt.AgentDiscoveryTools(ctx, s.modules.WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session), nil
+		}
 		if !assistant && session != "" {
 			if err := s.ensureTodosLoaded(ctx); err != nil {
 				return nil, err
 			}
 		}
 		tools := s.mcpTools(ctx, assistant)
+		if !assistant {
+			if enabled, err := s.agentCommunicationEnabled(ctx); err == nil && enabled {
+				tools = append(tools, toolsNamed([]string{"agent_communication"})...)
+			}
+		}
 		if _, ok := s.store().(systemEventStore); ok && machine != "" && session != "" {
 			tools = append(tools, toolsNamed([]string{expandEventTool})...)
 		}
@@ -240,10 +248,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 				}
 			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
-			if t, ok := s.moduleToolIfAvailable(ctx, modapi.WebPublishToolName); ok &&
-				webpublishadapt.AgentDiscoveryAllowed(ctx, s.modules.WebPublish(), s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust(ctx, firstNonEmpty(s.canonical(machine), machine)), session) {
-				tools = append(tools, t)
-			}
+			tools = append(tools, webpublishadapt.AgentDiscoveryTools(ctx, s.modules.WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
 		_, hasA2A := s.a2aStore()
@@ -327,6 +332,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if res, refused := s.inboxVisibilityToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
+	}
+	if name == "agent_communication" {
+		if assistant {
+			return proto.TextResult("agent_communication is available only to coding Agent sessions", true)
+		}
+		text, err := s.toolAgentCommunication(ctx, machine, session, args)
+		if err != nil {
+			return proto.TextResult(err.Error(), true)
+		}
+		return proto.TextResult(text, false)
 	}
 	if isExternalSourceTool(name) || isExternalWatchTool(name) {
 		if !assistant {

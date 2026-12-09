@@ -207,28 +207,26 @@ var errT3CodeNoCLI = errors.New("这台电脑上找不到 t3 命令行")
 
 // t3codeBridgeState holds the in-process T3 Code bridge lifecycle on RuntimeHost.
 type t3codeBridgeState struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
-	status string
+	// lifecycleMu serializes start/stop transitions across unlocked waits (<-done); always acquired before mu.
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	status      string
 }
 
 // setT3CodeBridge starts or stops the T3 Code runtime bridge on rh.
 func (rh *RuntimeHost) setT3CodeBridge(on bool) {
-	b := &rh.t3code
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
+	if !on {
+		rh.stopT3CodeBridge("the engine is not T3 Code any more")
 		return
 	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("t3code bridge: stopped (the engine is not T3 Code any more)")
+	b := &rh.t3code
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -236,8 +234,29 @@ func (rh *RuntimeHost) setT3CodeBridge(on bool) {
 		base = context.Background()
 	}
 	ctx, cancel := context.WithCancel(base)
-	b.cancel, b.done, b.status = cancel, make(chan struct{}), ""
-	go rh.t3codeBridgeLoop(ctx, b.done)
+	done := make(chan struct{})
+	b.cancel, b.done, b.status = cancel, done, ""
+	go rh.t3codeBridgeLoop(ctx, done)
+}
+
+func (rh *RuntimeHost) stopT3CodeBridge(reason string) {
+	b := &rh.t3code
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("t3code bridge: stopped (%s)", reason)
+	}
 }
 
 func (rh *RuntimeHost) t3codeBridgeStatus() string {
@@ -524,8 +543,11 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 		if sid == "" {
 			continue
 		}
-		if t := claude[th.ThreadID]; t != "" { // its conversation is that Claude transcript (t3codebridge_transcripts.go)
-			row["transcript"] = t
+		if c := claude[th.ThreadID]; c.session != "" { // its conversation is that Claude transcript (t3codebridge_transcripts.go)
+			row["transcript"] = c.session
+			if len(c.earlier) > 0 { // …and was the earlier ones' before (#26214)
+				row["earlier_transcripts"] = c.earlier
+			}
 		}
 		if own := opened[th.ThreadID]; own != "" { // its first message went to a waiting session: it goes on under that id
 			row["session_id"], sid = own, own

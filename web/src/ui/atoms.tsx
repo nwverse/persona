@@ -123,6 +123,7 @@ export function StatePill({ state, awaiting = false, waiting = false, dot = true
 export function IconButton({
   icon,
   label,
+  title = label,
   onClick,
   onKeyDown,
   active,
@@ -135,6 +136,7 @@ export function IconButton({
 }: {
   icon: IconName;
   label: string;
+  title?: string;
   onClick?: (e: React.MouseEvent<HTMLElement>) => void;
   onKeyDown?: React.KeyboardEventHandler<HTMLButtonElement>;
   active?: boolean;
@@ -153,7 +155,7 @@ export function IconButton({
       ref={buttonRef}
       aria-label={label}
       aria-pressed={pressed}
-      title={label}
+      title={title}
       disabled={disabled}
       onClick={onClick}
       onKeyDown={onKeyDown}
@@ -236,7 +238,8 @@ export function Button({
     );
   }
   const tones: Record<BtnTone, string> = {
-    primary: "bg-ink text-surface enabled:hover:opacity-90",
+    // dark: bg-ink (#f5f5f7) at 45% opacity over a dark surface reads as a bright gray block, so disabled primary drops to a muted dark fill
+    primary: "bg-ink text-surface enabled:hover:opacity-90 dark:disabled:bg-hover-2 dark:disabled:text-ink-3 dark:disabled:shadow-hairline dark:disabled:opacity-70",
     accent: "bg-accent-ink text-surface enabled:hover:brightness-105",
     // dark: at 45% the ring and the light label still read as a button you can press, so a disabled one drops both
     secondary: "bg-surface text-ink shadow-btn enabled:hover:bg-hover dark:disabled:bg-transparent dark:disabled:text-ink-3 dark:disabled:shadow-hairline",
@@ -1337,7 +1340,8 @@ export function Dialog({
 
 /** A button on a toast ("Undo"): it runs, and the toast goes. */
 /** `sticky`: stays until it is closed or its button is used (a new version waiting, lib/new-version.ts). */
-export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number };
+/** `second`: one more button before it (e.g. View beside Undo, #25811), the same look. */
+export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number; second?: { label: string; run: () => void } };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
 type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
 let toasts: Toast[] = [];
@@ -1496,6 +1500,12 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
           {/* On a touch screen the button's target (touch-hit) reaches at least 8 px past its word on either side and
               44 px high, and the close button moves over so their targets meet there instead of the close button's
               covering the gap: a tap just past the word still runs it. */}
+          {item.action?.second && (
+            <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold text-accent hover:underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
+              onClick={() => { item.action?.second?.run(); dropToast(item.id); }}>
+              {item.action.second.label}
+            </button>
+          )}
           {item.action && (
             <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold text-accent hover:underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
               onClick={() => { item.action?.run(); dropToast(item.id); }}>

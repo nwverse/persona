@@ -15,7 +15,7 @@ import { activityOf, baseName, sessionTitle } from "../lib/format";
 import { cardState } from "../lib/card-focus";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { autoOrigin, isContinuation, recentConversations } from "../lib/conversation-origins";
-import { groupConversationsByPinnedTags } from "../lib/conversation-tag-groups";
+import { conversationGroups, groupConversations, groupOf, groupsSupported, moveGroupTo, usePendingTags, withPendingTags } from "../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
@@ -31,6 +31,7 @@ import { holdArrangeDown, preloadHoldArrange } from "./assistant/hold-arrange-tr
 import { sameManager, useShownManager } from "../lib/manager-choice";
 import type { Session } from "../lib/types";
 import { Collapse, cx, EASE, Menu } from "../ui/atoms";
+import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
 import { Icon } from "../ui/icons";
 import { ListLoading } from "../ui/ListError";
 import { StateTally } from "../ui/StatusMark";
@@ -52,6 +53,7 @@ import { useAgentListFilters } from "../lib/agent-list-filters";
 import { indexDerivedByConversation } from "../lib/conversation-derived";
 import { NoComputers, useAddComputer } from "./machines/AddComputerEntry";
 import { SectionAdd } from "./SectionAdd";
+import { SidebarFilterSegments } from "./SidebarFilterSegments";
 import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, type RowMenuFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
@@ -96,7 +98,8 @@ const LocalAgentsTab = lazy(() => import("./agents/LocalAgentsTab").then((m) => 
 const ConversationRowMenu = lazyPage(() => import("./ConversationRowMenu").then((m) => m.default));
 const preloadRowMenu = () => void ConversationRowMenu.preload().catch(() => {});
 const SidebarTagGroups = lazy(() => import("./SidebarTagGroups"));
-const SidebarTagGroupsEditor = lazy(() => import("./assistant/SidebarTagGroupsEditor"));
+const ConversationGroupEditor = lazy(() => import("./ConversationGroupEditor"));
+const groupWrites = () => import("../lib/conversation-groups-save");
 
 function reveal(el: HTMLElement): boolean {
   for (let p = el.parentElement; p; p = p.parentElement) {
@@ -280,7 +283,7 @@ function glideStore() {
 
 function GlideHighlight({ box }: { box: ReturnType<typeof glideStore> }) {
   const { at, on, snap } = useSyncExternalStore(box.subscribe, box.get, box.get);
-  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-[7px] bg-hover" style={glideStyle(at, on, EASE, snap)} />;
+  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-row bg-hover" style={glideStyle(at, on, EASE, snap)} />;
 }
 
 const NO_CONVERSATIONS: Session[] = [];
@@ -375,13 +378,20 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = useRecentCount();
   const ownChats = recentConversations(mainline, assistant?.main, leaders, background, false, assistant?.conversation_order);
-  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats);
-  const tagFiltersSupported = assistant?.conversation_tag_filters !== undefined;
-  const tagFiltersCustomized = Array.isArray(assistant?.conversation_tag_filters);
-  const [editingTagGroups, setEditingTagGroups] = useState(false);
+  // the conversation groups (#25940), as in Sidebar.tsx
+  const canGroup = groupsSupported(assistant);
+  const groupList = useMemo(() => conversationGroups(assistant), [assistant]);
+  const pendingTags = usePendingTags();
+  const shownChats = withPendingTags(ownChats, pendingTags);
+  const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
+  const moveToGroup = (id: string, group: string) => {
+    const chat = shownChats.find((c) => c.session_id === id);
+    if (chat) void groupWrites().then((m) => m.moveToGroup(chat, group));
+  };
+  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? moveToGroup : undefined);
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
-    () => groupConversationsByPinnedTags(ownChats, assistant?.conversation_tag_filters),
-    [ownChats, assistant?.conversation_tag_filters],
+    () => groupConversations(shownChats, groupList),
+    [shownChats, groupList],
   );
   const hasPinnedTags = pinnedTagGroups.length > 0;
   const recent = firstAndCurrent(ungroupedChats, recentCount, (c) => activeKey === `j:${c.session_id}`);
@@ -415,7 +425,34 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const hasDimFilter = hasActiveDimensionFilters(dimFilters);
   const [includeDispatched, setIncludeDispatched] = useState(false);
   const toggleIncludeDispatched = useCallback(() => setIncludeDispatched((v) => !v), []);
-  const fullWorkTab = useFullAgentSessions(true, !hasDimFilter);
+  const { nav, track, reg, hover, hoverOver, highlight } = useGlide(activeKey);
+  const go = useGo(onNavigate);
+  const goShell = useGoShell(go, route);
+  const [savedPrimaryTab, setSavedPrimaryTab] = useState<PrimaryTab>(() => {
+    if (hasDimFilter) return "local";
+    const raw = storedValue(SIDEBAR_PRIMARY_TAB_KEY);
+    if (raw === "chats" || raw === "dispatched" || raw === "local") return raw;
+    return chats ? "chats" : "dispatched";
+  });
+  const prevDimFilter = useRef(hasDimFilter);
+  useEffect(() => {
+    const was = prevDimFilter.current;
+    prevDimFilter.current = hasDimFilter;
+    if (!was && hasDimFilter) {
+      storeValue(SIDEBAR_PRIMARY_TAB_KEY, "local");
+      setSavedPrimaryTab("local");
+    }
+  }, [hasDimFilter]);
+  const showWorkTabs = active && !(narrow && route.name === "agent-list");
+  const primaryTab: PrimaryTab = !chats && savedPrimaryTab === "chats"
+    ? (todosSupported === false ? "local" : "dispatched")
+    : !showWorkTabs && chats
+      ? "chats"
+      : todosSupported === false && savedPrimaryTab === "dispatched"
+        ? "local"
+        : savedPrimaryTab;
+  const needFullWork = primaryTab !== "chats" || hasDimFilter || Boolean(derivedPopover);
+  const fullWorkTab = useFullAgentSessions(needFullWork, !hasDimFilter);
   const rawWorkSessions = fullWorkTab.loaded || fullWorkTab.sessions.length > 0 ? fullWorkTab.sessions : agentSessions;
   const scopedWorkSessions = useScoped(rawWorkSessions);
   const dispatchedModel = useMemo(
@@ -447,32 +484,6 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     const unreadCount = listedChats.filter(unreadShown).length;
     return { chatsActiveCount: activeCount, chatsBadgeCount: activeCount > 0 ? activeCount : unreadCount };
   }, [listedChats]);
-  const { nav, track, reg, hover, hoverOver, highlight } = useGlide(activeKey);
-  const go = useGo(onNavigate);
-  const goShell = useGoShell(go, route);
-  const [savedPrimaryTab, setSavedPrimaryTab] = useState<PrimaryTab>(() => {
-    if (hasDimFilter) return "local";
-    const raw = storedValue(SIDEBAR_PRIMARY_TAB_KEY);
-    if (raw === "chats" || raw === "dispatched" || raw === "local") return raw;
-    return chats ? "chats" : "dispatched";
-  });
-  const prevDimFilter = useRef(hasDimFilter);
-  useEffect(() => {
-    const was = prevDimFilter.current;
-    prevDimFilter.current = hasDimFilter;
-    if (!was && hasDimFilter) {
-      storeValue(SIDEBAR_PRIMARY_TAB_KEY, "local");
-      setSavedPrimaryTab("local");
-    }
-  }, [hasDimFilter]);
-  const showWorkTabs = active && !(narrow && route.name === "agent-list");
-  const primaryTab: PrimaryTab = !chats && savedPrimaryTab === "chats"
-    ? (todosSupported === false ? "local" : "dispatched")
-    : !showWorkTabs && chats
-      ? "chats"
-      : todosSupported === false && savedPrimaryTab === "dispatched"
-        ? "local"
-        : savedPrimaryTab;
   const choosePrimaryTab = useCallback((tab: PrimaryTab) => {
     storeValue(SIDEBAR_PRIMARY_TAB_KEY, tab);
     setSavedPrimaryTab(tab);
@@ -579,142 +590,37 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             )}
 
             {showPrimaryTabBar && (
-              <div role="tablist" data-primary-tabs className="mb-1.5 flex min-w-0 items-center gap-0.5 rounded-[8px] bg-hover p-0.5">
-                {chats && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={primaryTab === "chats"}
-                    data-primary-tab="chats"
-                    onClick={() => choosePrimaryTab("chats")}
-                    className={cx(
-                      "flex h-7 min-w-0 flex-[0.82] items-center justify-center gap-1 rounded-[6px] px-1.5 text-[12px] transition-colors",
-                      primaryTab === "chats" ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-2 hover:text-ink",
-                    )}
-                  >
-                    <span className="truncate">{t("sidebar.camp_chats")}</span>
-                    {chatsBadgeCount > 0 && (
-                      <span className={cx("shrink-0 rounded-full bg-field px-1.5 text-[10.5px] font-medium tabular-nums", chatsActiveCount > 0 ? "text-orange" : "text-ink-2")}>
-                        {chatsBadgeCount}
-                      </span>
-                    )}
-                  </button>
-                )}
-                {showWorkTabs && todosSupported !== false && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={primaryTab === "dispatched"}
-                    data-primary-tab="dispatched"
-                    data-work-tab="dispatched"
-                    onClick={() => choosePrimaryTab("dispatched")}
-                    className={cx(
-                      "flex h-7 min-w-0 flex-[1.09] items-center justify-center gap-1 rounded-[6px] px-1.5 text-[12px] transition-colors",
-                      primaryTab === "dispatched" ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-2 hover:text-ink",
-                    )}
-                  >
-                    <span className="truncate">{t("sidebar.camp_dispatched")}</span>
-                    {dispatchedModel.activeBadgeCount > 0 && (
-                      <span className="shrink-0 rounded-full bg-field px-1.5 text-[10.5px] font-medium text-ink-2 tabular-nums">
-                        {dispatchedModel.activeBadgeCount}
-                      </span>
-                    )}
-                  </button>
-                )}
-                {showWorkTabs && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={primaryTab === "local"}
-                    data-primary-tab="local"
-                    data-work-tab="local"
-                    onClick={() => choosePrimaryTab("local")}
-                    className={cx(
-                      "flex h-7 min-w-0 flex-[1.09] items-center justify-center gap-1 rounded-[6px] px-1.5 text-[12px] transition-colors",
-                      primaryTab === "local" ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-2 hover:text-ink",
-                    )}
-                  >
-                    <span className="truncate">{t("sidebar.camp_local")}</span>
-                    {dispatchedModel.localActiveCount > 0 && (
-                      <span className="shrink-0 rounded-full bg-field px-1.5 text-[10.5px] font-medium text-ink-2 tabular-nums">
-                        {dispatchedModel.localActiveCount}
-                      </span>
-                    )}
-                  </button>
-                )}
-              </div>
+              <CampSegments
+                label={t("sidebar.camp_chats")}
+                value={primaryTab}
+                onChange={choosePrimaryTab}
+                data-primary-tabs
+                className="mb-1.5 flex min-w-0 items-center gap-0.5 rounded-control p-0.5"
+                options={[
+                  ...(chats ? [{ id: "chats" as const, label: t("sidebar.camp_chats"), count: chatsBadgeCount, countClass: chatsActiveCount > 0 ? "text-orange" : undefined, segment: "flex-[0.82] gap-1 px-1.5", attrs: { "data-primary-tab": "chats" } }] : []),
+                  ...(showWorkTabs && todosSupported !== false ? [{ id: "dispatched" as const, label: t("sidebar.camp_dispatched"), count: dispatchedModel.activeBadgeCount, segment: "flex-[1.09] gap-1 px-1.5", attrs: { "data-primary-tab": "dispatched", "data-work-tab": "dispatched" } }] : []),
+                  ...(showWorkTabs ? [{ id: "local" as const, label: t("sidebar.camp_local"), count: dispatchedModel.localActiveCount, segment: "flex-[1.09] gap-1 px-1.5", attrs: { "data-primary-tab": "local", "data-work-tab": "local" } }] : []),
+                ]}
+              />
             )}
 
             {chats && primaryTab === "chats" && (
               <div data-sidebar-chats-panel className="flex flex-col gap-1.5">
-                <div className="flex items-center gap-1 border-b border-line/70 px-1">
-                  <div role="tablist" data-chat-sub-tabs className="flex min-w-0 flex-1 items-center gap-3">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={effectiveChatSubTab === "mine"}
-                      data-chat-sub-tab="mine"
-                      onClick={() => setChatSubTab("mine")}
-                      className={cx(
-                        "relative -mb-px flex h-7 shrink-0 items-center gap-1 border-b-2 px-0.5 text-[12px] transition-colors",
-                        effectiveChatSubTab === "mine" ? "border-ink font-medium text-ink" : "border-transparent text-ink-3 hover:text-ink-2",
-                      )}
-                    >
-                      <span>{t("sidebar.chat_tab_mine")}</span>
-                    </button>
-                    {continuations.length > 0 && (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={effectiveChatSubTab === "continuations"}
-                        data-chat-sub-tab="continuations"
-                        onClick={() => setChatSubTab("continuations")}
-                        className={cx(
-                          "relative -mb-px flex h-7 shrink-0 items-center gap-1 border-b-2 px-0.5 text-[12px] transition-colors",
-                          effectiveChatSubTab === "continuations" ? "border-ink font-medium text-ink" : "border-transparent text-ink-3 hover:text-ink-2",
-                        )}
-                      >
-                        <span>{t("sidebar.chat_tab_continuations")}</span>
-                        <span className={cx("text-[11px] tabular-nums", effectiveChatSubTab === "continuations" ? "text-ink-2" : "text-ink-3/80")}>{continuations.length}</span>
-                      </button>
-                    )}
-                    {tasks.length > 0 && (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={effectiveChatSubTab === "tasks"}
-                        data-chat-sub-tab="tasks"
-                        onClick={() => setChatSubTab("tasks")}
-                        className={cx(
-                          "relative -mb-px flex h-7 shrink-0 items-center gap-1 border-b-2 px-0.5 text-[12px] transition-colors",
-                          effectiveChatSubTab === "tasks" ? "border-ink font-medium text-ink" : "border-transparent text-ink-3 hover:text-ink-2",
-                        )}
-                      >
-                        <span>{t("sidebar.chat_tab_tasks")}</span>
-                        <span className={cx("text-[11px] tabular-nums", effectiveChatSubTab === "tasks" ? "text-ink-2" : "text-ink-3/80")}>{tasks.length}</span>
-                      </button>
-                    )}
-                  </div>
-                  {tagFiltersSupported && effectiveChatSubTab === "mine" && (
-                    <SectionAdd
-                      icon="tag"
-                      label={t("sidebar.tag_groups_customize")}
-                      active={editingTagGroups}
-                      className={!hasPinnedTags && !editingTagGroups ? "opacity-0 group-hover/sec:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" : undefined}
-                      onClick={() => {
-                        setEditingTagGroups((v) => !v);
-                      }}
-                    />
-                  )}
-                </div>
+                <SidebarFilterSegments
+                  label={t("sidebar.camp_chats")}
+                  value={effectiveChatSubTab}
+                  onChange={setChatSubTab}
+                  data-chat-sub-tabs
+                  className="px-1"
+                  options={[
+                    { id: "mine", label: t("sidebar.chat_tab_mine"), attrs: { "data-chat-sub-tab": "mine" } },
+                    ...(continuations.length > 0 ? [{ id: "continuations" as const, label: t("sidebar.chat_tab_continuations"), count: continuations.length, attrs: { "data-chat-sub-tab": "continuations" } }] : []),
+                    ...(tasks.length > 0 ? [{ id: "tasks" as const, label: t("sidebar.chat_tab_tasks"), count: tasks.length, attrs: { "data-chat-sub-tab": "tasks" } }] : []),
+                  ]}
+                />
 
                 {effectiveChatSubTab === "mine" && (
                   <>
-                    {editingTagGroups && tagFiltersSupported && (
-                      <Suspense fallback={null}>
-                        <SidebarTagGroupsEditor filters={assistant?.conversation_tag_filters} chats={ownChats} customized={tagFiltersCustomized} onClose={() => setEditingTagGroups(false)} />
-                      </Suspense>
-                    )}
                     {mainlineShown.length > 0 ? (
                       <InGroupFill.Provider value>
                         <div className={GROUP_FILL} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
@@ -728,19 +634,25 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                   onToggleGroup={toggleTagGroup}
                                   counts={counts}
                                   renderRow={(c) => chatRow(c)}
+                                  editable={canGroup}
+                                  onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
+                                  onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
+                                  onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
                                 />
                               </Suspense>
                               {recent.length > 0 && (
                                 <>
-                                  <SubHeading
-                                    label={t("sidebar.recent_chats")}
-                                    folded={recentFolded}
-                                    onToggle={toggleRecent}
-                                    help={t("sidebar.recent_chats_help")}
-                                    tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
-                                  />
+                                  <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-control">
+                                    <SubHeading
+                                      label={t("sidebar.recent_chats")}
+                                      folded={recentFolded}
+                                      onToggle={toggleRecent}
+                                      help={t("sidebar.recent_chats_help")}
+                                      tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
+                                    />
+                                  </div>
                                   <Collapse open={!recentFolded} sidebarFold>
-                                    <div className="sidebar-indent" inert={recentFolded || undefined}>
+                                    <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
                                       {recent.map((c) => chatRow(c))}
                                     </div>
                                   </Collapse>
@@ -751,7 +663,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                         </div>
                       </InGroupFill.Provider>
                     ) : (
-                      <p className="px-2 py-3 text-center text-[12px] text-ink-3">{t("sidebar.no_match")}</p>
+                      <p className="px-2 py-3 text-center text-label text-ink-3">{t("sidebar.no_match")}</p>
                     )}
                   </>
                 )}
@@ -836,7 +748,37 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
               order={ownChats.includes(activeSession) ? ownChats : undefined}
-              onEditTagGroups={tagFiltersSupported ? () => { setChatSubTab("mine"); setEditingTagGroups(true); } : undefined}
+              {...(canGroup && ownChats.includes(activeSession) ? {
+                groups: groupList,
+                group: groupOf(shownChats.find((c) => c.session_id === activeSession.session_id)?.tags ?? activeSession.tags, groupList),
+                onGroup: (action: { kind: "new" } | { kind: "move"; tag: string }) => {
+                  setChatSubTab("mine");
+                  if (action.kind === "new") setGroupEditor({ anchor: convMenu.anchor, chat: activeSession });
+                  else moveToGroup(activeSession.session_id, action.tag);
+                },
+              } : {})}
+            />
+          </Suspense>
+        );
+      })()}
+      {groupEditor && (groupEditor.chat || groupList.some((g) => g.tag === groupEditor.tag)) && (() => {
+        const { chat, tag, anchor } = groupEditor;
+        const index = groupList.findIndex((g) => g.tag === tag);
+        return (
+          <Suspense fallback={null}>
+            <ConversationGroupEditor
+              mode={chat ? "new" : "edit"}
+              anchor={anchor}
+              group={groupList[index]}
+              groups={groupList}
+              conversations={shownChats}
+              chatId={chat?.session_id}
+              onCreate={(name, color) => chat && void groupWrites().then((m) => m.moveToGroup(shownChats.find((c) => c.session_id === chat.session_id) ?? chat, name, color))}
+              onRename={(to) => tag && void groupWrites().then((m) => m.renameGroup(tag, to))}
+              onColor={(color) => void groupWrites().then((m) => m.saveGroups(groupList.map((g) => (g.tag === tag ? { ...g, color } : g))))}
+              onMove={(by) => tag && void groupWrites().then((m) => m.saveGroups(moveGroupTo(groupList, tag, index + by)))}
+              onUngroup={() => tag && void groupWrites().then((m) => m.ungroup(tag))}
+              onClose={() => setGroupEditor(null)}
             />
           </Suspense>
         );
@@ -877,7 +819,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const [folded, toggle] = useFolded("work-pending", false, { all: false });
   return (
     <Section top title={t("work-entry.pending")} folded={folded} onToggle={toggle} right={<>{onCodeProjects && <SectionAdd icon="folder" label={t("lib-agent-groups.by_code_projects")} onClick={onCodeProjects} />}{onShowAgents && <SectionAdd icon="agent" label={t("work-entry.all")} onClick={onShowAgents} />}<AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} /></>}>
-      {loaded && !rows.length && <p className="px-2 py-1.5 text-[12px] text-ink-3">{t("work-entry.pending_empty")}</p>}
+      {loaded && !rows.length && <p className="px-2 py-1.5 text-label text-ink-3">{t("work-entry.pending_empty")}</p>}
       {rows.map((row) => {
         const card = row.cards[0];
         const label = card?.session_title || (row.session && sessionTitle(row.session)) || baseName(card?.cwd) || t("work-entry.pending_request");
@@ -953,15 +895,15 @@ function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }:
             title={p.title ?? p.label}
             aria-label={pageLabel(p)}
             aria-current={active ? "page" : undefined}
-            className={cx("relative z-10 flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-[9px] py-1.5 transition-[background-color,transform] duration-150 active:scale-[0.96]", p.k !== "settings" && "px-0.5", active ? "bg-hover" : "hover:bg-hover")}
+            className={cx("relative z-10 flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-control py-1.5 transition-[background-color,transform] duration-150 active:scale-[0.96]", p.k !== "settings" && "px-0.5", active ? "bg-hover" : "hover:bg-hover")}
           >
             <span className={cx("relative", active ? "text-ink" : "text-ink-3")} style={pageIconStyle(p.color, active)}>
               <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} manager={p.manager} size={17} templateSize={17} stroke={1.8} />
               {p.badge !== undefined && (
-                <span className={cx("absolute -top-1.5 left-2.5 flex h-4 min-w-4 items-center justify-center whitespace-nowrap rounded-full px-1 text-[10px] font-semibold tabular-nums", BADGE_CLASS[p.badgeTone ?? "accent"])}>{p.badge}</span>
+                <span className={cx("absolute -top-1.5 left-2.5 flex h-4 min-w-4 items-center justify-center whitespace-nowrap rounded-full px-1 text-submeta font-semibold tabular-nums", BADGE_CLASS[p.badgeTone ?? "accent"])}>{p.badge}</span>
               )}
             </span>
-            <span className={cx("w-full truncate text-center text-[11px] leading-tight", active ? "font-medium text-ink" : "text-ink-2")}>{p.short ?? p.label}</span>
+            <span className={cx("w-full truncate text-center text-submeta leading-tight", active ? "font-medium text-ink" : "text-ink-2")}>{p.short ?? p.label}</span>
           </a>
         );
       })}
@@ -972,13 +914,13 @@ function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }:
           aria-haspopup="menu"
           aria-expanded={!!menuEl}
           aria-label={morePagesLabel(more)}
-          className={cx("relative z-10 flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-[9px] px-0.5 py-1.5 transition-[background-color,transform] duration-150 active:scale-[0.96]", moreActive || menuEl ? "bg-hover" : "hover:bg-hover")}
+          className={cx("relative z-10 flex min-h-12 min-w-0 flex-col items-center justify-center gap-1 rounded-control px-0.5 py-1.5 transition-[background-color,transform] duration-150 active:scale-[0.96]", moreActive || menuEl ? "bg-hover" : "hover:bg-hover")}
         >
           <span className={cx("relative", moreActive ? "text-ink" : "text-ink-3")}>
             <Icon name="more" size={17} stroke={1.8} />
             {moreBadge && <span aria-hidden className={cx("absolute -top-0.5 -right-1 size-2 rounded-full ring-2 ring-canvas", DOT_CLASS[moreBadge.badgeTone ?? "accent"])} />}
           </span>
-          <span className={cx("w-full truncate text-center text-[11px] leading-tight", moreActive ? "font-medium text-ink" : "text-ink-2")}>{t("sidebar.more_pages")}</span>
+          <span className={cx("w-full truncate text-center text-submeta leading-tight", moreActive ? "font-medium text-ink" : "text-ink-2")}>{t("sidebar.more_pages")}</span>
         </button>
       )}
       {showHubNotice && (
@@ -1009,6 +951,41 @@ type AgentsBlockProps = {
 
 const SIDEBAR_WORK_TAB_KEY = "persona.sidebarWorkTab";
 type WorkTab = "dispatched" | "local";
+
+/** Which list the sidebar shows (Chats, Dispatched, Local): a value picked on the design system's segmented track, not a
+ *  hand-written tab list (src/ui/Tabs.guard.test.ts); each segment carries its live count. */
+function CampSegments<T extends string>({ options, value, onChange, label, className, ...rest }: {
+  options: readonly { id: T; label: string; count: number; countClass?: string; segment: string; attrs: Record<string, string> }[];
+  value: T;
+  onChange: (id: T) => void;
+  label: string;
+  className: string;
+} & Record<`data-${string}`, unknown>) {
+  return (
+    <SegmentedTrack role="radiogroup" label={label} className={className} thumbClassName="rounded-chip" {...rest}>
+      {options.map((o, i) => {
+        const on = o.id === value;
+        return (
+          <button
+            key={o.id}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            data-selected={on}
+            tabIndex={on ? 0 : -1}
+            {...o.attrs}
+            onClick={() => onChange(o.id)}
+            onKeyDown={(e) => onSegmentKey(e, i, options.length, (j) => onChange(options[j]!.id))}
+            className={cx("relative z-[1] flex h-7 min-w-0 items-center justify-center rounded-chip text-label transition-colors", o.segment, on ? "font-medium text-ink" : "text-ink-2 hover:text-ink")}
+          >
+            <span className="truncate">{o.label}</span>
+            {o.count > 0 && <span className={cx("shrink-0 rounded-full bg-field px-1.5 text-submeta font-medium tabular-nums", o.countClass ?? "text-ink-2")}>{o.count}</span>}
+          </button>
+        );
+      })}
+    </SegmentedTrack>
+  );
+}
 
 function AgentsBlock(props: AgentsBlockProps) {
   const todosSupported = useStore((s) => s.todosSupported);
@@ -1051,44 +1028,17 @@ function AgentsBlock(props: AgentsBlockProps) {
 
   const tabSwitcher = todosSupported !== false && (
     <div className="flex items-center gap-1 px-1">
-      <div role="tablist" data-work-tabs className="grid min-w-0 flex-1 grid-cols-2 gap-1 rounded-[8px] bg-hover p-0.5">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={workTab === "dispatched"}
-          data-work-tab="dispatched"
-          onClick={() => chooseWorkTab("dispatched")}
-          className={cx(
-            "flex h-7 min-w-0 items-center justify-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors",
-            workTab === "dispatched" ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-2 hover:text-ink",
-          )}
-        >
-          <span className="truncate">{t("sidebar.camp_dispatched")}</span>
-          {dispatchedModel.activeBadgeCount > 0 && (
-            <span className="shrink-0 rounded-full bg-field px-1.5 text-[10.5px] font-medium text-ink-2 tabular-nums">
-              {dispatchedModel.activeBadgeCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={workTab === "local"}
-          data-work-tab="local"
-          onClick={() => chooseWorkTab("local")}
-          className={cx(
-            "flex h-7 min-w-0 items-center justify-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors",
-            workTab === "local" ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-2 hover:text-ink",
-          )}
-        >
-          <span className="truncate">{t("sidebar.camp_local")}</span>
-          {dispatchedModel.localActiveCount > 0 && (
-            <span className="shrink-0 rounded-full bg-field px-1.5 text-[10.5px] font-medium text-ink-2 tabular-nums">
-              {dispatchedModel.localActiveCount}
-            </span>
-          )}
-        </button>
-      </div>
+      <CampSegments
+        label={t("sidebar.camp_dispatched")}
+        value={workTab}
+        onChange={chooseWorkTab}
+        data-work-tabs
+        className="grid min-w-0 flex-1 grid-cols-2 gap-1 rounded-control p-0.5"
+        options={[
+          { id: "dispatched" as const, label: t("sidebar.camp_dispatched"), count: dispatchedModel.activeBadgeCount, segment: "gap-1.5 px-2", attrs: { "data-work-tab": "dispatched" } },
+          { id: "local" as const, label: t("sidebar.camp_local"), count: dispatchedModel.localActiveCount, segment: "gap-1.5 px-2", attrs: { "data-work-tab": "local" } },
+        ]}
+      />
       {workTab === "dispatched" && props.add && (
         <AgentsAdd onNewAgent={props.onNewAgent} onNavigate={props.onNavigate} className={TITLE_ICON_TOUCH} />
       )}

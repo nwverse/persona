@@ -158,6 +158,7 @@ func TestAcceptedReadsNodeAdapterDelivery(t *testing.T) {
 			})
 			deliveryOn(t, s)
 			s.deploy.forge = &fakeForge{}
+			todosTold(t, s) // Drain the fixture's pending publication before replacing its devices.
 			d := reviewAdapterDevices(s, tc.link, tc.detail)
 
 			reply, err := acceptReview(s, todo.ID, map[string]any{
@@ -201,6 +202,11 @@ func TestCodeHostReadsNodeReviewFromCapableComputer(t *testing.T) {
 	if err != nil || !status.Merged() || status.MergeCommit != "fedcba9876543210fedcba9876543210fedcba98" ||
 		status.UpdatedAt.Format("15:04:05Z07:00") != "06:30:00Z" || status.TerminalAt.Format("15:04:05Z07:00") != "06:29:00Z" {
 		t.Fatalf("review status = %+v, %v", status, err)
+	}
+	proof := status.MergeProof
+	if proof == nil || !proof.Valid() || proof.Repository.Provider != adapterProvider || proof.PRURL != adapterTaskLink ||
+		proof.HeadOID != "0123456789abcdef0123456789abcdef01234567" || string(proof.ResultOID) != status.MergeCommit || !proof.MergedAt.Equal(status.TerminalAt) {
+		t.Fatalf("workspace proof from pr.get: %+v", proof)
 	}
 	calls := d.takeCalls()
 	checkReviewAdapterCalls(t, calls, repositorywire.AdapterOpRepoGet, repositorywire.AdapterOpLinkResolve, repositorywire.AdapterOpLinkResolve, repositorywire.AdapterOpPRGet)

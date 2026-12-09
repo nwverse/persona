@@ -5,9 +5,10 @@ import { Fragment, useRef, useState, type ReactNode } from "react";
 import { t as tr } from "../i18n";
 import { markId } from "../lib/agent-kind";
 import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
-import { canonicalUsageProvider, isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usePinnedUsageAccounts, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
+import { canonicalUsageProvider, isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
 import { AgentMark } from "../ui/AgentMark";
 import { cx } from "../ui/atoms";
+import { Icon } from "../ui/icons";
 import { useEscapeClose } from "../ui/overlay";
 import { lazyDialog } from "./LazyOverlay";
 import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
@@ -48,7 +49,7 @@ function collisionLabel(account: UsageAccount, w?: UsageWindow): string {
 
 /** Inline circular ring with embedded provider/model mark for the single-row sidebar strip (#19559, #20073). */
 function StripRing({
-  remaining,
+  value,
   tone,
   stale,
   label,
@@ -56,7 +57,7 @@ function StripRing({
   markLabel,
   compact,
 }: {
-  remaining?: number;
+  value?: number;
   tone?: RemainingTone;
   stale?: boolean;
   label?: string;
@@ -64,19 +65,19 @@ function StripRing({
   markLabel?: string;
   compact?: boolean;
 }) {
-  if (remaining === undefined || !tone) {
+  if (value === undefined || !tone) {
     return <span className="inline-block h-4 w-4 shrink-0 rounded-full border border-dashed border-ink-3" aria-hidden="true" />;
   }
-  const r = clamp(remaining);
+  const v = clamp(value);
   const size = compact ? 18 : 22;
-  const track = r === 0 && !stale ? "color-mix(in srgb, var(--red) 35%, transparent)" : "var(--line-strong)";
+  const track = v === 0 && tone === "red" && !stale ? "color-mix(in srgb, var(--red) 35%, transparent)" : "var(--line-strong)";
   return (
     <span
       role="progressbar"
       aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-valuenow={Math.round(r)}
+      aria-valuenow={Math.round(v)}
       data-usage-ring
       data-tone={tone}
       className="relative inline-flex shrink-0 items-center justify-center"
@@ -85,7 +86,7 @@ function StripRing({
       <span
         aria-hidden="true"
         className={cx("pointer-events-none absolute inset-0 rounded-full", stale ? "text-ink-3" : TONE_TEXT[tone])}
-        style={{ background: `conic-gradient(currentColor ${r}%, ${track} 0)`, WebkitMaskImage: RING_MASK, maskImage: RING_MASK }}
+        style={{ background: `conic-gradient(currentColor ${v}%, ${track} 0)`, WebkitMaskImage: RING_MASK, maskImage: RING_MASK }}
       />
       <AgentMark agent={agent} label={markLabel} size={compact ? 9 : 11} decorative className="text-ink" />
     </span>
@@ -100,6 +101,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
   const triggerRef = useRef<HTMLButtonElement>(null);
   useEscapeClose(open, () => setOpen(false));
   const pinnedIds = usePinnedUsageAccounts();
+  const percentScale = useUsagePercentScale();
   const live = liveAccounts(accounts, now);
   const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly);
   const notices = live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2);
@@ -107,6 +109,12 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
   const showHistorical = !items.length && live.some(isHistoricalCodexReading);
   const showUnconnected = !items.length && !notices.length && !showHistorical && unconnected.length > 0;
   if (!items.length && !notices.length && !showUnconnected && !showHistorical) return null;
+
+  // The unconnected strip names what it is and where the click goes (UX review D13): the provider list lives in the
+  // popover, while the strip stays one readable line with a chevron instead of a truncated "Claude C… +1".
+  const unconnectedTip = showUnconnected
+    ? tr("usage.sidebar_unconnected_tip", { names: unconnected.map((p) => p.title).join(", ") })
+    : undefined;
 
   const totalCount = items.length + notices.length;
   const dense = totalCount >= 3;
@@ -147,11 +155,15 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
     const a = item.account;
     const w = item.kind === "window" ? item.window : undefined;
     const { remaining, reserve } = w ? { remaining: remainingPercent(w.used_percent), reserve: protectReserve(w.protect_percent) ?? 0 } : tightestRemaining(a);
+    const used = w ? usedPercent(w.used_percent) : usedPercent(100 - remaining);
+    const displayValue = percentScale === "used" ? used : remaining;
     const tone = remainingTone(remaining, reserve);
     const name = w ? sidebarWindowTitle(a, w) : a.name;
     const fullName = w ? `${name} ${w.label}` : a.name;
     const from = sourceNames(a);
-    const title = [fullName, tr("usage.left_short", { percent: shown(remaining) }), from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
+    const metricText = percentScale === "used" ? tr("usage.used_short", { percent: shown(used) }) : tr("usage.left_short", { percent: shown(remaining) });
+    const ringLabel = percentScale === "used" ? tr("usage.used_label", { name: fullName, percent: shown(used) }) : tr("usage.remaining_label", { name: fullName, percent: shown(remaining) });
+    const title = [fullName, metricText, from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
     const subtag = dense && !compact && (markCounts.get(id) ?? 0) > 1 ? collisionLabel(a, w) : "";
     return [
       item.key,
@@ -167,10 +179,10 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         title={title}
       >
         <StripRing
-          remaining={remaining}
+          value={displayValue}
           tone={tone}
           stale={a.stale}
-          label={tr("usage.remaining_label", { name: fullName, percent: shown(remaining) })}
+          label={ringLabel}
           agent={agent}
           markLabel={a.name}
           compact={compact}
@@ -178,7 +190,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         <span className={dense ? "sr-only" : ITEM_NAME}>{name}</span>
         {w && <span className={dense ? "sr-only" : "shrink-0 whitespace-nowrap text-submeta text-ink-3"}>{w.label}</span>}
         {subtag && <span data-usage-subtag className="min-w-0 truncate whitespace-nowrap text-submeta text-ink-3">{subtag}</span>}
-        <span className={cx(ITEM_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{shown(remaining)}</span>
+        <span className={cx(ITEM_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{shown(displayValue)}</span>
       </span>,
     ];
   });
@@ -208,7 +220,10 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         onClick={() => setOpen((o) => !o)}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={tr("usage.title")}
+        // Only override the accessible name for the unconnected strip; a connected button keeps the name built
+        // from its visible provider names, percentages and warnings (review finding 4).
+        aria-label={unconnectedTip}
+        title={unconnectedTip ?? tr("usage.title")}
         className={cx(
           "touch-hit flex w-full items-center rounded-control text-left shadow-hairline transition-colors hover:bg-hover",
           dense
@@ -230,14 +245,15 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
           </span>
         )}
         {showUnconnected && (
-          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-submeta" title={unconnected.map((p) => p.title).join(" · ")}>
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-submeta">
             <StripRing />
-            <span className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-ink-2">
-              <span data-usage-unconnected={unconnected[0].id} className="truncate">{unconnected[0].title}</span>
-              {unconnected[1] && <span data-usage-unconnected={unconnected[1].id} className="sr-only">{unconnected[1].title}</span>}
-              {unconnected.length > 1 && <span className="shrink-0 text-ink-3">+{unconnected.length - 1}</span>}
+            <span
+              data-usage-unconnected={unconnected[0]?.id}
+              className="min-w-0 flex-1 truncate text-left font-medium text-ink-2"
+            >
+              {tr("usage.sidebar_unconnected")}
             </span>
-            <span className="min-w-0 truncate text-ink-3">{tr("usage.not_connected")}</span>
+            <Icon name="chevronRight" size={12} stroke={2.2} className="shrink-0 text-ink-3" aria-hidden="true" />
           </span>
         )}
       </button>

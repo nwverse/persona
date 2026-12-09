@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -188,6 +189,89 @@ func modeFlags(mode, effort string) string {
 		b.WriteString(" --effort " + effort)
 	}
 	return b.String()
+}
+
+const autoModeServerEnv = "CLAUDE_CODE_AUTO_MODE_SERVER"
+
+// claudeGatewayDefaultMode returns proto.ModeDefault when a fresh Claude Code start with no explicit permission mode
+// talks to a non-Anthropic gateway without a configured auto-mode classifier server and without a non-auto
+// permissions.defaultMode. Newer Claude Code releases otherwise default to auto mode, where every tool call fails with
+// no classifier verdict behind a model gateway.
+func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, configDir string, managed proto.ManagedLauncher, managedHere bool) string {
+	var args []string
+	var ownSettings string
+	var endpoint string
+	var autoServer string
+	var p Probe
+	if configDir == "" {
+		if dir := n.claudeStartDir.Load(); dir != nil && *dir != "" {
+			configDir = proto.ExpandHome(*dir, n.home)
+		}
+	}
+	if managedHere {
+		if managed.AgentType() != "claude" {
+			return ""
+		}
+		args = managed.Args
+		if argsPermissionMode(args) != "" {
+			return ""
+		}
+		endpoint = managedBaseURL(managed)
+		if anthropicEndpoint(endpoint) {
+			return ""
+		}
+		ownSettings = settingsArg(args)
+		if configDir == "" {
+			configDir = managedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"]
+		}
+		if configDir == "" && n.home != "" {
+			configDir = filepath.Join(n.home, ".claude")
+		}
+		envHasAutoServer := false
+		for _, kv := range launcherEnvVars(managed.Env) {
+			if kv[0] == autoModeServerEnv {
+				autoServer, envHasAutoServer = strings.TrimSpace(kv[1]), true
+			}
+		}
+		if !envHasAutoServer {
+			autoServer = claudeEffectiveEnv(Probe{}, ownSettings, configDir, cwd, n.home, autoModeServerEnv)
+		}
+	} else {
+		if launcher != "" && launcher != "claude" {
+			if agent := launcherAgentType(launcher); agent != "" && agent != "claude" {
+				return ""
+			}
+			if probed, err := n.keptProbe(ctx, launcher); err == nil {
+				p = probed
+				args = p.Args
+				ownSettings = settingsArg(args)
+				if configDir == "" {
+					configDir = p.Env["CLAUDE_CONFIG_DIR"]
+				}
+			}
+		}
+		if argsPermissionMode(args) != "" {
+			return ""
+		}
+		if configDir == "" {
+			configDir = os.Getenv("CLAUDE_CONFIG_DIR")
+		}
+		if configDir == "" && n.home != "" {
+			configDir = filepath.Join(n.home, ".claude")
+		}
+		endpoint, _ = claudeEndpoint(p, ownSettings, configDir, cwd, n.home)
+		if anthropicEndpoint(endpoint) {
+			return ""
+		}
+		autoServer = claudeEffectiveEnv(p, ownSettings, configDir, cwd, n.home, autoModeServerEnv)
+	}
+	if strings.TrimSpace(autoServer) != "" {
+		return ""
+	}
+	if cfgMode := claudeSettingsDefaultMode(args, cwd, configDir, n.home); cfgMode != "" && cfgMode != "auto" {
+		return ""
+	}
+	return proto.ModeDefault
 }
 
 // setAutoDegraded records whether session id degraded from an explicit "auto" request into bypassPermissions.
@@ -482,12 +566,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			if effortRestart && !p.needsRestartFor(mode) {
 				n.noteModes(id, mode, effort)
 				n.persistModes(id, mode, effort, true)
-				p.mu.Lock()
-				active := p.busy || len(p.tasks) > 0
-				p.mu.Unlock()
-				if !active {
-					n.stopAssistant(id)
-				}
+				n.stopIdleForModeRestart(id, p)
 				n.notifySessions()
 				markChanged()
 				return nil // an active one restarts with it at the next idle message
@@ -498,23 +577,15 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				n.noteModes(id, mode, "")
 				n.persistModes(id, mode, "", true)
 				p.mu.Lock()
-				active := p.busy || len(p.tasks) > 0
 				tui := p.tui && p.tuiNote == ""
 				p.mu.Unlock()
-				if active && tui {
+				stopped, replaced := n.stopIdleForModeRestart(id, p)
+				if stopped || replaced || tui {
 					n.noteModes(id, "", effort)
 					n.persistModes(id, "", effort)
 					n.notifySessions()
 					markChanged()
-					return nil // both wait for the restart at the next idle message
-				}
-				if !active {
-					n.stopAssistant(id)
-					n.noteModes(id, "", effort)
-					n.persistModes(id, "", effort)
-					n.notifySessions()
-					markChanged()
-					return nil
+					return nil // an active or replaced process restarts with it at the next idle message
 				}
 				mode = "" // Keep the active turn; the next idle message restarts it in bypass mode.
 			}
@@ -557,6 +628,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 					if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
 						return err
 					}
+					guestKind = guestRuntimeKind(guestKind)
 				}
 				cwd := guestCwd
 				if !isGuest {
@@ -1352,9 +1424,37 @@ func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 	p.mu.Lock()
 	if p.model.UseEffort {
 		effort = p.model.Effort
+		if effort == "" && p.effort != "" && p.effort != effortAuto &&
+			(p.model.Exec == nil || p.model.Exec.Spec.Effort == "") {
+			// A running Claude process keeps its prior apply_flag_settings effortLevel
+			// until cleared back to auto (effortLevel: null). Folded-suffix models carry
+			// effort in WireModel (Exec.Spec.Effort != "") and skip wire control.
+			effort = effortAuto
+		}
 	}
 	p.mu.Unlock()
 	return n.setAssistantModes(ctx, p, mode, effort)
+}
+
+// stopIdleForModeRestart stops p only if no operation holds assistantLife and p is still the registered, idle process
+// for id. It reports whether p was stopped and whether n.procs[id] already moved on from p.
+func (n *Node) stopIdleForModeRestart(id string, p *assistantProc) (stopped, replaced bool) {
+	unlock, ok := n.assistantLife.tryLock(id)
+	if !ok {
+		n.mu.Lock()
+		replaced = n.procs[id] != p
+		n.mu.Unlock()
+		return false, replaced
+	}
+	defer unlock()
+	if n.stopIdleAssistant(id, p) {
+		n.forgetCacheWarm(id)
+		return true, false
+	}
+	n.mu.Lock()
+	replaced = n.procs[id] != p
+	n.mu.Unlock()
+	return false, replaced
 }
 
 // applyAssistantModes is setAssistantModes for a change made in the app: the list goes out with it at once.

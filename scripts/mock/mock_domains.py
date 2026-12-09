@@ -140,6 +140,13 @@ DOMAINS = [
     "other_conversation_mock",  # the to-dos' conversation as another one, not the main (#25010), MOCK_MAIN_OTHER
     "today_times_mock",  # the Today card's task rows with the hub's times (#25119, #25225), MOCK_TODAY_AT
     "row_steps_mock",  # In Progress rows' step counts, checklists, summaries and subtasks (#25668), MOCK_ROW_STEPS
+    "screen_held_mock",  # Claude Code's held message from another session as a card (#25941), MOCK_SCREEN_HELD
+    "still_running_mock",  # a closed task's Agent still running something: still_running on close (#25811), MOCK_STILL_RUNNING
+    "link_press_mock",  # links to press and hold at the end of the main conversation (#26211), MOCK_LINK_PRESS
+    "assistant_archived_mock",  # n archived Persona chats for the drawer's and All Chats' Archived (#25970), MOCK_ASSISTANT_ARCHIVED
+    "dev_device_mock",  # a reply naming /dev/vda1 that an older node's stat calls a file (D8) and G16's titles, MOCK_DEV_DEVICE
+    "model_names_mock",  # gateway model ids, a re-routed reply and a model switch in Persona chats (#26534), MOCK_MODEL_NAMES
+    "web_publishing_mock",  # published pages with page data and owner sign-in (#26631), MOCK_WEB_PUBLISHING
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

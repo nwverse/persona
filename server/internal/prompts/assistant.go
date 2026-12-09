@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -374,6 +375,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	Language           string
+	Roles              []SnapshotRole
 	SourceSyncHeading  string
 	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
@@ -620,11 +623,15 @@ func RenderNorthStarFacts(lines []string) string { return render("assistant/nort
 func RenderMorningRoutine() string { return render("assistant/routine_morning", nil) }
 func RenderEveningRoutine() string { return render("assistant/routine_evening", nil) }
 
-// FormerMorningRoutines and FormerEveningRoutines are the earlier defaults of those prompts, oldest first: a hub that
-// saved one unchanged gets the current default (assistant: upgradeDefaultRoutines). Never edited: each is what a hub
-// may hold byte for byte.
+// FormerMorningRoutines and FormerEveningRoutines list the earlier defaults, oldest first.
+// Schedule upgrades match the saved prompts byte for byte.
 func FormerMorningRoutines() []string {
-	return []string{render("assistant/routine_morning_former1", nil), render("assistant/routine_morning_former2", nil), render("assistant/routine_morning_former3", nil)}
+	return []string{
+		render("assistant/routine_morning_former1", nil),
+		render("assistant/routine_morning_former2", nil),
+		render("assistant/routine_morning_former3", nil),
+		compat.FormerMorningRoutine4(),
+	}
 }
 func FormerEveningRoutines() []string {
 	return []string{render("assistant/routine_evening_former1", nil), render("assistant/routine_evening_former2", nil)}
@@ -721,7 +728,8 @@ func RenderPRFollowupNotice(n PRFollowupNotice) string { return render("assistan
 
 // RelayRefused tells a conversation that the message it sent another with conversation_send or conversation_new (Tool)
 // was refused for good by that conversation (Title, ID) with a refusal Code, and is not tried again (#11393). Excerpt
-// is how the message began. Language is the owner's (answerLanguage: "" Chinese, "English", "日本語").
+// is how the message began. Language is the owner's (answerLanguage: "" Chinese, "English", "日本語"). Code
+// owner_declined is an agent_send to an outside Claude that held it for approval, declined on its card (#25941).
 type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
@@ -1375,14 +1383,15 @@ func RenderTodoDirection(d DirectionNotes) string {
 
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
-	Language     string
-	FromLauncher string
-	FromModel    string
-	Summary      string
-	Recent       []HandoffTurn
-	OpenTodos    string
-	Text         string
-	Partial      bool
+	Language          string
+	FromLauncher      string
+	FromModel         string
+	Summary           string
+	Recent            []HandoffTurn
+	OpenTodos         string
+	WorkflowProtocols string
+	Text              string
+	Partial           bool
 }
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }

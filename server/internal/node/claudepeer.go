@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -117,20 +118,26 @@ func peerVoiceOf(ctx context.Context) peerVoice {
 	if ownerDeliveryOf(ctx) != nil {
 		return peerVoice{owner: true}
 	}
-	from, _ := ctx.Value(relayFromKey{}).(string)
-	return peerVoice{from: from}
+	return peerVoice{from: relayFromOf(ctx).From}
 }
 
 type relayFromKey struct{}
 
-// withRelayFrom keeps, for a send through the inbox, who the manager says wrote the text (session.send's relay_from:
-// the Agent that called agent_send). It only names the sender in the relay head (peerVoice), never the owner's head,
-// and decides nothing else; the hub drops it from the apps' and extensions' sends.
-func withRelayFrom(ctx context.Context, from string) context.Context {
-	if strings.TrimSpace(from) == "" {
+// withRelayFrom keeps, for a send through the inbox, who the manager says wrote the text (session.send's relay_from,
+// relay_from_runtime and relay_from_session: the conversation that called agent_send). It only names the sender in the
+// relay head (peerVoice) and on the card of a message the session holds (heldsend.go), never the owner's head, and
+// decides nothing else; the hub drops these fields from the apps' and extensions' sends.
+func withRelayFrom(ctx context.Context, from dialogwire.HeldSend) context.Context {
+	if strings.TrimSpace(from.From) == "" && from.FromSession == "" {
 		return ctx
 	}
 	return context.WithValue(ctx, relayFromKey{}, from)
+}
+
+// relayFromOf is who the manager says wrote the text ctx sends (withRelayFrom), zero when it said nothing.
+func relayFromOf(ctx context.Context) dialogwire.HeldSend {
+	from, _ := ctx.Value(relayFromKey{}).(dialogwire.HeldSend)
+	return from
 }
 
 // peerOf is c's inbox, ok false when its file names none.
@@ -442,35 +449,59 @@ func peerSeen(path string, offset int64, needle string) bool {
 // a line is only not confirmed. The notice quotes only the start of the message, the same for every Persona message,
 // so it tells that one of Persona's messages since offset was held, not which.
 func peerHeldSeen(path string, offset int64) bool {
+	_, ok := peerHeldNotice(path, offset)
+	return ok
+}
+
+// peerHeldNotice reads the held-message notice past offset and returns the hold reason the notice names (#25972): the
+// same three classes the on-screen Held dialog shows (screen.heldCauses), plus "" when the notice is a valid held
+// notice but its wording names no reason (older builds, or the generic "being reviewed" line). ok false when no
+// Persona-signed held notice is past offset.
+func peerHeldNotice(path string, offset int64) (dialogwire.HeldCause, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer f.Close()
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return false
+		return "", false
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
 	for {
 		l, err := peerLine(br)
-		if bytes.Contains(l, []byte(peerHeldNotice)) {
+		if bytes.Contains(l, []byte(peerHeldNoticePrefix)) {
 			var e struct {
 				Type    string `json:"type"`
 				Content string `json:"content"`
 			}
-			if json.Unmarshal(l, &e) == nil && e.Type == "system" && strings.HasPrefix(e.Content, peerHeldNotice) &&
+			if json.Unmarshal(l, &e) == nil && e.Type == "system" && strings.HasPrefix(e.Content, peerHeldNoticePrefix) &&
 				strings.Contains(e.Content, "(peer claims name: "+peerSender+")") {
-				return true
+				return heldCauseFromNotice(e.Content), true
 			}
 		}
 		if err != nil {
-			return false
+			return "", false
 		}
 	}
 }
 
-// peerHeldNotice starts the transcript notice of a held peer message (peerHeldSeen).
-const peerHeldNotice = "Held peer message"
+// heldCauseFromNotice maps the reason wording inside Claude Code's "Held peer message" transcript notice to the closed
+// cause set the web card's grey line localizes. The notice carries the same sentences as the on-screen dialog
+// (screen/held.go heldCauses) and the gate's Bro reason map (2.1.337 bundle).
+func heldCauseFromNotice(content string) dialogwire.HeldCause {
+	switch {
+	case strings.Contains(content, "did not attest its permission mode"):
+		return dialogwire.HeldNoMode
+	case strings.Contains(content, "permission mode class doesn't match"):
+		return dialogwire.HeldMismatch
+	case strings.Contains(content, `"crossSessionInbound"`) || strings.Contains(content, "crossSessionInbound"):
+		return dialogwire.HeldSetting
+	}
+	return ""
+}
+
+// peerHeldNoticePrefix starts the transcript notice of a held peer message (peerHeldSeen).
+const peerHeldNoticePrefix = "Held peer message"
 
 // peerScanMax bounds a transcript line peerSeen decodes: a queue-operation or a peer's line carries one inbox message
 // (peerLineMax, JSON-escaped). A longer line (several pasted images inline, a tool result repeating a large output)

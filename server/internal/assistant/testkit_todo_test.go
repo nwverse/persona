@@ -611,8 +611,14 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 			continue
 		}
 		panelCount++
-		if exp, ok := el["expanded"].(bool); !ok || exp {
-			t.Errorf("collapsible_panel expanded = %v, want false", el["expanded"])
+		hdr, _ := el["header"].(map[string]any)
+		titleObj, _ := hdr["title"].(map[string]any)
+		hdrTitle, _ := titleObj["content"].(string)
+		// The standalone screenshot group is open; a budget-driven fallback can keep images in
+		// the collapsed details panel, whose title is the details title instead.
+		isShots := hdrTitle == "Visual captures" || hdrTitle == "可视化截图" || hdrTitle == "スクリーンショット"
+		if exp, ok := el["expanded"].(bool); !ok || exp != isShots {
+			t.Errorf("collapsible_panel %q expanded = %v, want %v", hdrTitle, el["expanded"], isShots)
 		}
 		border, _ := el["border"].(map[string]any)
 		if border["color"] != "grey" || border["corner_radius"] != "6px" {
@@ -621,7 +627,6 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 		if pad, _ := el["padding"].(string); pad == "" {
 			t.Errorf("collapsible_panel missing padding:\n%s", cardJSON)
 		}
-		hdr, _ := el["header"].(map[string]any)
 		icon, _ := hdr["icon"].(map[string]any)
 		if icon["tag"] != "standard_icon" || icon["token"] != "down-small-ccm_outlined" {
 			t.Errorf("collapsible_panel header.icon = %v, want standard_icon down-small-ccm_outlined", hdr["icon"])
@@ -2024,12 +2029,14 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
+	e.f.mu.Lock()
 	e.f.launcherList = []proto.Launcher{
 		{Name: "claude", Agent: "claude"},
 		{Name: "profiles-ag", Agent: "claude"},
 		{Name: "codex", Agent: "codex"},
 	}
 	e.f.ownModels = true
+	e.f.mu.Unlock()
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	if err != nil {
@@ -2073,6 +2080,7 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	}
 	e.sessions("box", srcSess)
 
+	e.f.mu.Lock()
 	e.f.nodes = map[string]nodeAnswer{
 		DeviceSessionItems: func(_ string, _ json.RawMessage) (any, error) {
 			return map[string]any{
@@ -2102,6 +2110,7 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 			}, nil
 		},
 	}
+	e.f.mu.Unlock()
 	return e, todoNow(e.s, todo.ID), brief
 }
 
@@ -2741,17 +2750,20 @@ func setTestTodoLinkRole(t *testing.T, s *Service, todoID, u, role string) {
 // task (a todo from conversation conv1) whose agent box/s1 worked there and said reply last.
 func outcomeEnv(t *testing.T, st Store, reply string) (*Service, *fakeHub, Todo) {
 	t.Helper()
+	return outcomeEnvWithLog(t, st, reply, testLogf(t))
+}
+
+func outcomeEnvWithLog(t *testing.T, st Store, reply string, logf func(string, ...any)) (*Service, *fakeHub, Todo) {
+	t.Helper()
 	f := newFakeHub().withMachine()
 	f.setSessions("box", proto.Session{SessionID: "s1", Title: "修登录", Cwd: "/code/weather/ios"})
 	// The conversation that hands the task out, outside the health space: its outcome goes to a project (todo_scope.go).
 	f.setSessions("server", proto.Session{SessionID: "conv1", Title: "Persona", Assistant: true})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: reply})
-	var s *Service
 	if st == nil {
-		s = newKBService(t, f)
-	} else {
-		s = newKBServiceOn(t, f, st)
+		st = &memStore{}
 	}
+	s := newKBServiceOnWithLog(t, f, st, logf)
 	e := kbEng(t, s)
 	if _, err := e.Apply(kb.KindProject, "天气 App", kb.Update{Dirs: []string{"box:/code/weather"}}); err != nil {
 		t.Fatal(err)

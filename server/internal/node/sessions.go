@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -49,8 +50,7 @@ func (n *Node) hostNoticesIn(id string, s *proto.Session, a host.Agent, pass *co
 }
 
 // sessionList returns live herdr sessions plus recent offline transcripts. One lookup pass (codexListPass) serves the
-// whole rebuild: the rows' decoration and the Codex threads take each rollout's stat and the assistant's project name
-// from it, instead of once per row every second.
+// whole rebuild, sharing rollout stats, Antigravity transcript metadata and the assistant's project name.
 func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Session {
 	return n.sessionListIn(ctx, refreshAgents, newCodexListPass())
 }
@@ -234,9 +234,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		oscBlocked := a.Agent == "claude" && a.OSC7501 != nil && a.OSC7501.Authoritative &&
 			a.OSC7501.State == dialogwire.OSC7501Blocked
-		if (resting || oscBlocked) && !onList[id] && !n.isDriving(id) {
+		kind := host.ParsePane(a.PaneID).Kind
+		restingCodex := a.Agent == "codex" && (kind == host.Herdr || kind == host.HerdrCore) && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone || s.Status == proto.StatusUnknown)
+		if (resting || oscBlocked || restingCodex) && !onList[id] && !n.isDriving(id) {
 			livePanes[a.PaneID] = true
-			if head := n.claudeDialogOn(id, a, resting); head != "" {
+			head := ""
+			if restingCodex {
+				head = n.restingDialogOn(id, a.PaneID, true)
+			} else {
+				head = n.claudeDialogOn(id, a, resting)
+			}
+			if head != "" {
 				s.Status, s.AttentionReason = proto.StatusBlocked, head
 			}
 		} else if s.Status == proto.StatusBlocked && !onList[id] && !n.isDriving(id) {
@@ -431,7 +439,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					}
 					// The companion has already applied the native rewind cut.
 					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
-					n.agyRuntimeTaskLogs(&s, agyConversations[id])
+					n.agyRuntimeTaskLogs(&s, agyConversations[id], pass)
 					if bd := runtimeRow.ContextBreakdown(); bd != nil {
 						if existing := s.ContextBreakdown(); existing == nil || existing.Source != proto.ContextBreakdownExact {
 							s.SetContextBreakdown(bd)
@@ -441,7 +449,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			if a.Agent == agyAgent {
 				conversation := agyConversations[id]
-				u, readable := n.agyTranscriptMeta(conversation)
+				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
 					// Rev changes whenever the transcript does (its size), as on every transcript-backed row: the apps
 					// pull a session's new items from the light revs event, which carries only rows whose Rev changed
@@ -462,13 +470,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					s.LastText = companionPreview.text
 				}
 				if hasRuntimeRow {
-					n.resolveAgyContext(&s, agyConversations[id])
+					n.resolveAgyContextIn(&s, conversation, pass)
 				} else {
-					n.mergeAgyTranscript(&s, conversation)
+					n.mergeAgyTranscriptIn(&s, conversation, pass)
 				}
 				n.agyPaneControls(&s, id)
 				s.AutoDegraded = s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID)
-				n.agyPaneTitle(&s, agyConversations[id]) // its conversation's title, not the terminal's (agytitle.go)
+				n.agyPaneTitleIn(&s, conversation, pass) // its conversation's title, not the terminal's (agytitle.go)
 				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 					liveBusyAgy[a.PaneID] = true
 					s.Queued = n.agyQueuedFor(id, a.PaneID)
@@ -567,7 +575,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 						rowIDs[out[k].SessionID] = true
 					}
 				}
-				aliases := n.aliasesOf(s.SessionID, t, func(id string) bool { return rowIDs[id] })
+				aliases := n.aliasesOf(s.SessionID, t, n.runtimes.earlierOf(s.SessionID), func(id string) bool { return rowIDs[id] })
 				for _, a := range aliases {
 					seen[a] = true
 				}
@@ -577,13 +585,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			n.enrichAgyDesktopSession(s, out[from:])
 		} else if s.Agent == agyAgent {
 			if !s.IsSubagent {
-				n.refreshAgyCompactions(s.SessionID, isAssistant)
+				n.refreshAgyCompactions(s.SessionID, isAssistant, pass)
 			}
-			n.resolveAgyContextWindow(s)
+			n.resolveAgyContextWindowIn(s, pass)
 			if s.SourceInstanceID == agyRuntimeID {
 				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
-					n.agyRuntimeTaskLogs(s, conversation)
+					n.agyRuntimeTaskLogs(s, conversation, pass)
 				}
 			}
 		}
@@ -675,7 +683,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			n.observedRunning(s.SessionID)
 			n.noteGatewayRunning(s)
 		}
-		if earlier[s.SessionID] || n.isRoundFork(s.SessionID) || !n.sessionScopeAllows(s.Cwd) || n.foreignAssistantRow(s.SessionID, s.PaneID, s.Cwd, own) {
+		if earlier[s.SessionID] || !n.sessionSourceVisible(s, own) {
 			continue
 		}
 		if sess := n.paneHerdrSession(s.PaneID); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(s.SessionID, pass) && !n.keptSessions()[s.SessionID] {
@@ -825,7 +833,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	}
 	n.setTerminalQuotaScope(s)
 	n.normalizeSessionRowModel(s) // keep the echoed model for display, clearing stand-in markers ("<synthetic>")
-	n.applyLauncherContextWindow(s)
+	n.applyLauncherContextWindow(s, pass)
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
 	}
@@ -861,17 +869,10 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 			model := st.Model
 			s.RequestedModel = &model
 		}
-		// A row without a pane is listed where its record says it started, when that is an assistant or space
-		// directory: not where a `cd` in its transcript left it (#2368). A pane's directory is its host's. A scoped node's
-		// unlisted built-in directory is no such record (unlistedAssistantDir): the row keeps where it started.
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {
 			s.Space = sp
 		}
-		// A backend Orca pane needs an observed directory, even when none is available.
-		needsObservedCwd := st.OrcaBackendWorkspace && host.ParsePane(s.PaneID).Kind == host.Orca
-		if !needsObservedCwd && (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
-			s.Cwd = st.Cwd
-		}
+		n.restoreSessionCwd(s, st)
 		if st.IsSubagent && !s.Assistant {
 			n.applySubagentState(s, st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin)
 		}
@@ -887,6 +888,15 @@ func legacyTodoCreationID(id string) string {
 		return id
 	}
 	return ""
+}
+
+// An assistant row without a pane uses its recorded directory across a cd
+// (#2368). A backend Orca pane always uses its observed directory.
+func (n *Node) restoreSessionCwd(s *proto.Session, st sessionState) {
+	needsObservedCwd := st.OrcaBackendWorkspace && host.ParsePane(s.PaneID).Kind == host.Orca
+	if !needsObservedCwd && (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
+		s.Cwd = st.Cwd
+	}
 }
 
 func (n *Node) applySubagentState(s *proto.Session, parentSID, parentMID, origin string) {
@@ -1064,12 +1074,12 @@ func (n *Node) pollAgents(ctx context.Context) {
 			}
 		}
 		gen := n.outsideListGen.Load()
-		pass := newCodexListPass()
+		pass := n.newPollListPass()
 		list := n.sessionListIn(ctx, false, pass)
 		listed = time.Now()
 		if n.outsideListGen.Load() != gen {
 			gen = n.outsideListGen.Load()
-			pass = newCodexListPass()
+			pass = n.newPollListPass()
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
 		}
@@ -1211,8 +1221,18 @@ func (n *Node) sessionConfigReceived() {
 
 // visibleSessions is the list sent to the manager. Keep the full inventory for node operations such as update safety.
 func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
-	if !n.personaStartedSessionsOnly.Load() {
-		return list
+	visible, _ := n.visibleSessionsWithCounts(list)
+	return visible
+}
+
+// visibleSessionsWithCounts is visibleSessions together with the Persona-only filter accounting: the full inventory
+// size, the rows kept and the rows hidden. The counts ride the sessions.list reply so the hub can show how many
+// sessions the filter hides on the computer's Work page.
+func (n *Node) visibleSessionsWithCounts(list []proto.Session) ([]proto.Session, devicewire.PersonaFilterCounts) {
+	counts := devicewire.PersonaFilterCounts{On: n.personaStartedSessionsOnly.Load(), Total: len(list)}
+	if !counts.On {
+		counts.Shown = len(list)
+		return list, counts
 	}
 	visible := []proto.Session{}
 	for i := range list {
@@ -1221,7 +1241,9 @@ func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
 			visible[len(visible)-1].StartedByPersona = true
 		}
 	}
-	return visible
+	counts.Shown = len(visible)
+	counts.Hidden = counts.Total - counts.Shown
+	return visible, counts
 }
 
 func (n *Node) startedByPersona(row *proto.Session) bool {

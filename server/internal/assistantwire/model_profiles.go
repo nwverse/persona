@@ -70,6 +70,8 @@ type ModelTier struct {
 	CandidatePolicy string          `json:"candidate_policy,omitempty"`
 	Host            *string         `json:"host,omitempty"` // tier-wide start host. A profile edit can omit it to keep it or send "" to clear it.
 	Description     string          `json:"description,omitempty"`
+	DisplayName     string          `json:"display_name,omitempty"`
+	Prompt          string          `json:"prompt,omitempty"`
 	Candidates      []TierCandidate `json:"candidates,omitempty"`
 	Aliases         []string        `json:"aliases,omitempty"`
 	// Runtime and Channel are candidate 0's runtime and channel (docs/assistant/execution-spec.md): given with no
@@ -112,6 +114,7 @@ func (t ModelTier) List() []TierCandidate {
 // so the code after the pick sees the one-candidate tier it always did.
 func (t ModelTier) On(c TierCandidate) ModelTier {
 	return ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: c.Speed, PermissionMode: c.PermissionMode, Host: t.Host, Description: t.Description,
+		DisplayName: t.DisplayName, Prompt: t.Prompt,
 		Runtime: c.Runtime, Channel: c.Channel, Orchestrator: c.Orchestrator}
 }
 
@@ -163,10 +166,10 @@ func (t *ModelTier) Normalize() {
 	t.Aliases = aliases
 }
 
-// Equal: the same candidates, policy, description and aliases.
+// Equal reports whether two tiers have the same configuration.
 func (t ModelTier) Equal(o ModelTier) bool {
 	return t.First() == o.First() && t.StartHost() == o.StartHost() && t.Description == o.Description && slices.Equal(t.Candidates, o.Candidates) &&
-		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy
+		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy && t.DisplayName == o.DisplayName && t.Prompt == o.Prompt
 }
 
 // CanonicalCandidatePolicy is the stored spelling: "pace" and "" are the default and stored as "". Ordered is the
@@ -237,7 +240,7 @@ func (c TierCandidate) Runs() string {
 
 // LookupTier is tier name of p, by its name, else by one of its aliases; with the tier's own name.
 func (p *ModelProfile) LookupTier(name string) (string, bool) {
-	name = strings.TrimSpace(name)
+	name = strings.TrimPrefix(strings.TrimSpace(name), "@")
 	if _, ok := p.Tiers[name]; ok {
 		return name, true
 	}
@@ -248,3 +251,28 @@ func (p *ModelProfile) LookupTier(name string) (string, bool) {
 	}
 	return "", false
 }
+
+// ProfileQuotaWarning is one tier candidate with no dispatch headroom left, as model_profiles_list and
+// model_profile_get show it in quota_warnings (docs/assistant/model-profiles.md). Percent is the dispatch headroom
+// under the tier's policy, not the quota left on the account: Basis says what it measures, and UsedPercent,
+// RemainingPercent and PaceDeficitPP, present only when a usage window reported them, say how much the account has
+// actually used.
+type ProfileQuotaWarning struct {
+	Launcher   string  `json:"launcher"`
+	Model      string  `json:"model,omitempty"`
+	Percent    float64 `json:"percent"`
+	RecoversAt string  `json:"recovers_at,omitempty"`
+	// Basis is pace_headroom or reserve_headroom from a usage window, or capacity from a gateway's account list.
+	Basis            string   `json:"basis,omitempty"`
+	UsedPercent      *float64 `json:"used_percent,omitempty"`
+	RemainingPercent *float64 `json:"remaining_percent,omitempty"`
+	// PaceDeficitPP is how many percentage points use runs ahead of the pace line (pace_headroom only).
+	PaceDeficitPP *float64 `json:"pace_deficit_pp,omitempty"`
+}
+
+// The bases of a ProfileQuotaWarning.
+const (
+	QuotaWarningBasisPace     = "pace_headroom"
+	QuotaWarningBasisReserve  = "reserve_headroom"
+	QuotaWarningBasisCapacity = "capacity"
+)

@@ -477,13 +477,12 @@ func TestWorkerWithNobodyAboveIsCancelled(t *testing.T) {
 func TestFailedWorkerStartIsTheLeadersToHear(t *testing.T) {
 	// An unanswered start now reconciles with the machine before it fails (#6540); keep that window short here, this
 	// test is about who hears the failure, not how long reconciliation is allowed to take. The fake fails the start at
-	// once, so the start keeps its budget (#14158).
+	// once, so the start keeps its budget (#14158); the session never shows up, so two of the polls do.
 	shortTaskStartAdopt(t)
+	shorten(t, &taskStartAdoptWait, 2*taskStartAdoptPoll)
 	s, f := newQuietService(t)
 	startTaskLeader(t, s, f)
-	f.mu.Lock()
-	f.failStart = context.DeadlineExceeded
-	f.mu.Unlock()
+	f.setFailStart(context.DeadlineExceeded)
 	res := s.mcpCall(context.Background(), "box", "s1", "task_plan", workerArgs(nil), false)
 	if res.IsError {
 		t.Fatalf("%+v", res)
@@ -643,7 +642,7 @@ func TestTaskLeaderMessages(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"handed to you by the leader", "report_to_supervisor", "cannot hand it on", "stop and ask the user"} {
-		if !strings.Contains(prompts.RenderTaskWorker(), want) {
+		if !strings.Contains(prompts.RenderTaskWorker(false), want) {
 			t.Errorf("the worker's brief lacks %q", want)
 		}
 	}

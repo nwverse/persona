@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -104,14 +104,7 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 // Only the planning tools add warnings to the shared profile view.
 type modelProfileToolView struct {
 	models.ModelProfileView
-	QuotaWarnings map[string][]modelProfileQuotaWarning `json:"quota_warnings,omitempty"`
-}
-
-type modelProfileQuotaWarning struct {
-	Launcher   string  `json:"launcher"`
-	Model      string  `json:"model,omitempty"`
-	Percent    float64 `json:"percent"`
-	RecoversAt string  `json:"recovers_at,omitempty"`
+	QuotaWarnings map[string][]assistantwire.ProfileQuotaWarning `json:"quota_warnings,omitempty"`
 }
 
 func (s *Service) modelProfileToolViews(ctx context.Context, machine string, profiles []models.ModelProfileView) []modelProfileToolView {
@@ -134,12 +127,9 @@ func (s *Service) modelProfileToolViews(ctx context.Context, machine string, pro
 			policy := tier.Policy()
 			for _, candidate := range tier.List() {
 				h := m.CandidateHeadroomAtFor(ctx, accounts, machine, candidate.Launcher, candidate.Model, now, policy)
-				if !h.Known || h.Stale || h.H > 0 {
+				warning, ok := models.BuildProfileQuotaWarning(candidate.Launcher, candidate.Model, policy, h, now)
+				if !ok {
 					continue
-				}
-				warning := modelProfileQuotaWarning{Launcher: candidate.Launcher, Model: candidate.Model, Percent: h.Percent}
-				if h.RecoversAt != nil && h.RecoversAt.After(now) {
-					warning.RecoversAt = h.RecoversAt.UTC().Format(time.RFC3339Nano)
 				}
 				if views == nil {
 					views = make([]modelProfileToolView, len(profiles))
@@ -148,7 +138,7 @@ func (s *Service) modelProfileToolViews(ctx context.Context, machine string, pro
 					}
 				}
 				if views[i].QuotaWarnings == nil {
-					views[i].QuotaWarnings = make(map[string][]modelProfileQuotaWarning)
+					views[i].QuotaWarnings = make(map[string][]assistantwire.ProfileQuotaWarning)
 				}
 				views[i].QuotaWarnings[name] = append(views[i].QuotaWarnings[name], warning)
 			}
@@ -275,20 +265,5 @@ func (s *Service) modelProfileContext(ctx context.Context) *prompts.SnapshotProf
 	s.models().LockModels() // the profiles and the state of one switch, not one from either side of it
 	p, active, err := s.models().ActiveModelProfile(ctx)
 	s.models().UnlockModels()
-	switch {
-	case err != nil:
-		return &prompts.SnapshotProfile{Unreadable: true}
-	case p == nil && active != "":
-		return &prompts.SnapshotProfile{ID: active, Gone: true}
-	case p == nil:
-		return nil
-	}
-	out := &prompts.SnapshotProfile{ID: p.ID, Name: p.Name}
-	for _, name := range slices.Sorted(maps.Keys(p.Tiers)) {
-		t := p.Tiers[name]
-		// The first candidate, with how many others follow it: the whole list would grow every turn's snapshot.
-		out.Tiers = append(out.Tiers, prompts.SnapshotTier{Name: name, Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, Speed: t.Speed,
-			PermissionMode: t.PermissionMode, Description: t.Description, More: len(t.List()) - 1, Aliases: t.Aliases})
-	}
-	return out
+	return prompts.ModelProfileSnapshot(p, active, err)
 }

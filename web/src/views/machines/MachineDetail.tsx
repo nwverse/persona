@@ -78,6 +78,7 @@ import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-cat
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
 import { PersonaSessionFilter } from "./PersonaSessionFilter";
+import { PersonaSessionFilterChip } from "./PersonaSessionFilterChip";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
@@ -404,6 +405,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       </div>}
 
       {work && <>
+        <PersonaSessionFilterChip key={`persona-filter-chip-${mid}`} machineID={mid} manager={m.manager} />
         {waiting.length > 0 && <section>
           <Heading title={t("lib-state-labels.needs_you")} count={waiting.length} />
           <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
@@ -546,7 +548,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       {management && <>
         <section>
           <Heading title={t("machines-machinedetail.configuration")} />
-          <PersonaSessionFilter />
+          <PersonaSessionFilter key={m.id} machineID={m.id} manager={m.manager} />
           <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
           <div className="my-3 flex flex-wrap items-center gap-2">
             {canRename && (renaming ? <RenameMachine m={m} onDone={() => setRenaming(false)} /> :

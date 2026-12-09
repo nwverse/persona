@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md, #930). The assistant hands the user a plan
@@ -133,10 +134,11 @@ type PlanTask struct {
 	Ultracode *bool `json:"ultracode,omitempty"`
 	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
 	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
-	AgyMode             *string `json:"agy_mode,omitempty"`
-	Readonly            bool    `json:"readonly,omitempty"`
-	ReadonlyScopeChange bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
-	MultiIssueReport    bool    `json:"multi_issue_report,omitempty"`
+	AgyMode               *string `json:"agy_mode,omitempty"`
+	Readonly              bool    `json:"readonly,omitempty"`
+	ReadonlyScopeChange   bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
+	ReadonlyOwnerApproved bool    `json:"-"`                               // Current owner decision or owner Start satisfies the gate; never tool input.
+	MultiIssueReport      bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested bool `json:"user_requested,omitempty"`
@@ -308,6 +310,8 @@ type PlanTask struct {
 	rememberKind bool
 	// task_spawn preserves the caller's mode instead of applying a fresh task's Claude-family permission default.
 	preservePermission bool
+	// freshRerun is set only by the owner handoff route after resolving the task's original request.
+	freshRerun bool
 	// handoffLauncherSwitch marks a continuation whose launcher or agent kind changed (not only machine);
 	// cross-launcher / cross-provider switches always require explicit owner confirmation on the plan card.
 	handoffLauncherSwitch bool
@@ -1641,6 +1645,9 @@ func (s *Service) taskRoutes() {
 			cards = slices.DeleteFunc(cards, func(c TaskCard) bool { return !shown(c) })
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
+		if tray, known := s.fleet.live.trays.Of(wireids.ConversationID(id)); known && !ext {
+			out["tray"] = tray // the conversation's tray as the last live round sorted it (#25810)
+		}
 		tail.AddFields(out, items)
 		read.AddWatermark(out, now, window.at, !paginated && nextCursor != "")
 		if !skipSnapshot {

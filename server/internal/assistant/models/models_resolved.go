@@ -740,11 +740,12 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 		}
 	}
 	purposeDisplay := cmp.Or(p.Name, PurposeName(l, p.ID), p.ID)
-	parentBroken := p.ID != PurposeAgent && p.Parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
+	parent := PermissionParent(p) // base is its binding (permissionBaseline)
+	parentBroken := p.ID != PurposeAgent && parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
 	var brokenParentID, brokenParentName string
 	if parentBroken {
-		brokenParentID = p.Parent
-		brokenParentName = cmp.Or(PurposeName(l, p.Parent), p.Parent)
+		brokenParentID = parent
+		brokenParentName = cmp.Or(PurposeName(l, parent), parent)
 	}
 	resolveUnpinned := func() resolvedPermission {
 		if p.ID == PurposeAgent {
@@ -762,14 +763,14 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				SourceLabel: Mc(l, "perm_source_launcher_default"),
 			}
 		}
-		if p.Parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
+		if parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
 			if PermissionModeSupportedForPurpose(p.ID, agent, listed, base.PermissionMode) {
-				parentName := cmp.Or(PurposeName(l, p.Parent), p.Parent)
+				parentName := cmp.Or(PurposeName(l, parent), parent)
 				return resolvedPermission{
 					Mode:            base.PermissionMode,
 					SourceKind:      "parent",
 					SourceLabel:     Mc(l, "perm_source_parent", i18n.Args{"parent": parentName}),
-					SourcePurposeID: p.Parent,
+					SourcePurposeID: parent,
 				}
 			}
 		}
@@ -1065,4 +1066,40 @@ func localEffortAppliesToModel(agent, model string, local *proto.LocalCLIDefault
 		return false
 	}
 	return effortAllowedForModel(local.Effort, allowed)
+}
+
+// DefaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
+// bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
+func (c *Component) DefaultCodingAgentSummary(ctx context.Context) string {
+	b, err := c.ResolveModel(ctx, "agent.new")
+	if err != nil || b.Provider == "" {
+		return ""
+	}
+	name, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || name == "" {
+		return ""
+	}
+	label := name
+	if managed, ok := c.ManagedNamed(ctx, name); ok {
+		display := cmp.Or(managed.DisplayName, name)
+		if agent := AgentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
+			label = display + " (" + agent + ")"
+		} else {
+			label = display
+		}
+	} else if agent := AgentDisplayName(InferAgentFromLauncherName(name)); agent != "" {
+		if strings.EqualFold(name, agent) {
+			label = agent
+		} else {
+			label = agent + " (" + name + ")"
+		}
+	}
+	parts := []string{label}
+	if b.Model != "" {
+		parts = append(parts, b.Model)
+	}
+	if b.Effort != "" && !proto.IsOrchestratorModelID(b.Model) {
+		parts = append(parts, b.Effort)
+	}
+	return strings.Join(parts, " · ")
 }

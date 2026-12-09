@@ -164,7 +164,7 @@ const KIND_TONE: Record<CardKind["tone"], string> = { needs: "text-status-needs-
  * Hand back stays in a question's header (#23385) wherever the hub offers it (`card.actions`, else `no_hand_back`), and under the
  * body on the other kinds. `viewSource`: the card's own way to the conversation it came from, outside To decide.
  */
-export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind, onDismiss, headerHandBack = false, skip, viewSource, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; kind?: CardKind; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; viewSource?: () => void; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
+export function Card({ title, titleContent, subtitle, subtitleRole, subtitleTone, kicker, kind, onDismiss, headerHandBack = false, skip, viewSource, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; subtitleTone?: "attention"; kicker: string; kind?: CardKind; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; viewSource?: () => void; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -197,7 +197,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
   // the task a card in To decide is for: its header's source (#23279)
   const source = decision?.source;
   const handBackInHeader = headerHandBack && !compact && Boolean(onDismiss);
-  const handBackHint = handBackInHeader ? t("chat-interactions.hand_back_hint") : undefined;
+  const handBackHint = onDismiss ? t("chat-interactions.hand_back_hint") : undefined;
   // Hand back leaves the request to the computer's terminal.
   const handBack = onDismiss && (
     <button
@@ -210,9 +210,9 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
       aria-description={handBackHint}
       className={handBackInHeader
         ? "touch-hit inline-flex shrink-0 items-center gap-1.5 rounded-control px-2 py-1 text-[length:var(--chat-secondary)] leading-snug whitespace-nowrap text-ink-3 enabled:hover:bg-hover enabled:hover:text-ink-2 disabled:opacity-40"
-        : "touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"}
+        : "touch-hit inline-flex items-center gap-1.5 rounded-control bg-field px-2.5 py-1 text-label font-medium whitespace-nowrap text-ink-2 shadow-btn transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"}
     >
-      {handBackInHeader && <Icon name="monitor" size={14} className="shrink-0" />}
+      <Icon name="monitor" size={handBackInHeader ? 14 : 13} className="shrink-0" />
       {t("chat-interactions.hand_back")}
     </button>
   );
@@ -297,8 +297,9 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                   {marks}
                 </div>
                 {subtitle && (
-                  <p role={subtitleRole} className="mt-0.5 pl-3.5 text-label leading-snug text-ink-2">
-                    {subtitle}
+                  <p role={subtitleRole} className={cx("mt-0.5 pl-3.5 text-label leading-snug", subtitleTone === "attention" ? "flex items-start gap-1.5 font-medium text-attention" : "text-ink-2")}>
+                    {subtitleTone === "attention" && <Icon name="warning" size={13} className="mt-0.5 shrink-0" />}
+                    <span>{subtitle}</span>
                   </p>
                 )}
               </>
@@ -1296,9 +1297,13 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   );
 }
 
+/** A message Claude Code held (#25941), as its own card: its own chunk, loaded only when such a card appears. */
+const HeldMessageCard = lazyPage(() => import("./HeldMessageCard").then((m) => m.HeldMessageCard));
+
 function ScreenCard({ ix }: { ix: Interaction }) {
   // The hub sets `command` only on a shell command's permission prompt (one choice, no free-text field).
   const plain = <PlainScreenCard ix={ix} />;
+  if (ix.dialog?.held) return <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><HeldMessageCard ix={ix} /></Suspense>;
   return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} /></Suspense> : plain;
 }
 
@@ -1603,7 +1608,17 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   useOwnerCardSeen(ix, !held);
   const renderer = useCardRenderer(ix.kind);
   const decision = useContext(DecisionCardContext);
-  const card = held ? <SupervisorHeldCard key={ix.id} ix={ix} />
+  const submittedQuestion = ix.kind === "question" && ix.agent === "codex" && ix.tool_name === "request_user_input_async" &&
+    (ix.answer_delivery === "queued" || ix.answer_delivery === "unconfirmed");
+  const card = submittedQuestion ? (
+    <div className="rounded-control border border-line bg-surface px-3 py-2">
+      {ix.questions?.map((q, index) => <p key={index} className="text-label text-ink-2">{q.question}</p>)}
+      <p className="mt-1 text-sm font-medium text-ink">{t("chat-interactions.question_submitted")}</p>
+      <p data-card-pending role="status" className="mt-0.5 text-label text-ink-2">
+        {ix.answer_delivery === "unconfirmed" && ix.native_question_indices?.length ? t("chat-interactions.question_awaiting_receipt") : line}
+      </p>
+    </div>
+  ) : held ? <SupervisorHeldCard key={ix.id} ix={ix} />
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "web_publish" ? (
@@ -1660,8 +1675,8 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
-            {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
-            {!held && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
+            {block && !pending && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
+            {!held && !submittedQuestion && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
             </CardAbout.Provider>
           </AskedFrom.Provider>
         </SendingAnswer.Provider>

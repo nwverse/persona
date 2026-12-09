@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// The phone's tab bar in the Tab Bar layout (#24480, `NavigationLayout.tabs`): the places flat along the foot, Agents,
-/// Assistant, Messages when it is on, then More, each its symbol only, the chosen one in the text color and the others in
-/// the quiet one, with no capsule and no box round the chosen one (docs/apple/ios.md "Tab Bar layout"). The chosen
+/// The phone's tab bar in the Tab Bar layout (#24480, `NavigationLayout.tabs`): the places along the foot, Assistant,
+/// Agents, Messages when it is on (or the pins), then More, each its symbol only in a fixed slot, the row centred and
+/// narrower than the screen, the chosen one in the text color on a button's capsule and the others in the quiet one
+/// (the owner, 2026-12-08, #26731; docs/apple/ios.md "Tab Bar layout"). The chosen
 /// Assistant shows the persona's face, as the iPhone Duo's tab bar does. Counts rest at the symbol's top trailing corner
 /// (`TabBarCount`): the Agents that need the user and Persona's own; More shows a dot while a page under it waits on the
 /// user (`ShellTabBar.moreWaits`).
@@ -13,29 +14,51 @@ struct ShellTabBar: View {
     enum Item: Hashable, CaseIterable {
         case agents, assistant, messages, more
 
-        /// The places, in the owner's order (2026-12-06): Agents, Assistant, Messages while it is on, then More.
+        /// The places, in the owner's order (2026-12-08, #25980): Assistant, Agents, Messages while it is on, then
+        /// More — the Persona conversation on the left and Agents beside it, the habit of the old Assistant | Agents
+        /// switch. It replaced 2026-12-06's Agents first. Pinned pages go between Agents and More.
         /// One list, because the drawer shows the same places over its chats and the two must not drift (#24480).
         static func places(messages: Bool) -> [Item] {
-            messages ? [.agents, .assistant, .messages, .more] : [.agents, .assistant, .more]
+            messages ? [.assistant, .agents, .messages, .more] : [.assistant, .agents, .more]
         }
     }
 
+    /// A page pinned to the bar (#24480's third batch): one of More's cards, by its key.
+    struct Pin: Hashable, Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+        /// What waits on the user there (a needs-you count), drawn at the symbol's corner as the places' are.
+        var count = 0
+    }
+
     let items: [Item]
-    let chosen: Item
+    /// The place in front; nil while a pin is (`chosenPin`).
+    let chosen: Item?
     /// A page under More waits on the user (its count is a needs-you one): a dot on More.
     var moreWaits = false
+    /// The pins this phone shows, between the places and More.
+    var pins: [Pin] = []
+    var chosenPin: String? = nil
+    var selectPin: (String) -> Void = { _ in }
+    /// Touch and hold on a pin takes it off the bar.
+    var unpin: (String) -> Void = { _ in }
     var select: (Item) -> Void
 
     var body: some View {
         HStack(spacing: Theme.Space.flush) {
-            ForEach(items, id: \.self) { item in
+            ForEach(items.filter { $0 != .more }, id: \.self) { item in
                 button(item)
             }
+            ForEach(pins) { pin in
+                pinButton(pin)
+            }
+            if items.contains(.more) { button(.more) }
         }
-        .padding(.horizontal, Theme.Space.l)
         // The bar's own height and no more: it is drawn on the shell, whose foot already stands clear of the home
         // indicator, so asking for that room again left the symbols a whole indicator's height too high (12-07).
         .frame(height: Theme.Shell.tabBarHeight)
+        // The row in its slots, centred: narrower than the screen (the owner, 2026-12-08, #26731).
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
             // The page fades in under the bar, so a row scrolled behind it never meets the symbols (it has no bar of
@@ -58,14 +81,46 @@ struct ShellTabBar: View {
         } label: {
             glyph(item, selected: selected)
                 .overlay(alignment: .topTrailing) { badge(item) }
-                .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget)
-                .contentShape(.rect)
+                .modifier(TabBarSlot(selected: selected))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Self.title(item))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityShowsLargeContentViewer { ThemedIcon(Self.symbol(item)); Text(Self.title(item)) }
         .accessibilityIdentifier("shell-tab-" + Self.id(item))
+    }
+
+    private func pinButton(_ pin: Pin) -> some View {
+        let selected = pin.id == chosenPin
+        return Button {
+            Haptics.tap()
+            selectPin(pin.id)
+        } label: {
+            ThemedIcon(pin.symbol)
+                .font(Theme.Font.heading)
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .frame(width: Theme.Size.well, height: Theme.Size.well)
+                .overlay(alignment: .topTrailing) {
+                    if pin.count > 0 {
+                        TabBarCount(count: pin.count, label: StateName.count(.needsYou, pin.count))
+                            .tabBarBadgeSpot()
+                            .allowsHitTesting(false)
+                    }
+                }
+                .modifier(TabBarSlot(selected: selected))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button { unpin(pin.id) } label: {
+                Label(String(localized: "shell.pins.unpin", defaultValue: "Unpin from Tab Bar",
+                             comment: "Menu item: take this page off the tab bar"), systemImage: Theme.Icon.unpin)
+            }
+            .accessibilityIdentifier("shell-tab-unpin")
+        }
+        .accessibilityLabel(pin.title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityShowsLargeContentViewer { ThemedIcon(pin.symbol); Text(pin.title) }
+        .accessibilityIdentifier("shell-tab-pin-" + pin.id)
     }
 
     @ViewBuilder private func glyph(_ item: Item, selected: Bool) -> some View {
@@ -123,5 +178,25 @@ struct ShellTabBar: View {
         case .messages: "messages"
         case .more: "more"
         }
+    }
+}
+
+/// A place's slot on the bar (#26731): a fixed width, the whole slot the tap target, and for the chosen place a
+/// button's capsule behind its symbol in the design system's selected fill (`Theme.Fill.pressed`, the system's
+/// secondary fill), which reads in both modes. The symbol itself stays in the text color, as before.
+private struct TabBarSlot: ViewModifier {
+    let selected: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: Theme.Shell.tabBarSlot, height: Theme.Size.tapTarget)
+            .background {
+                if selected {
+                    Capsule(style: .continuous)
+                        .fill(Theme.Fill.pressed)
+                        .frame(width: Theme.Shell.tabBarBackingWidth, height: Theme.Shell.tabBarBackingHeight)
+                }
+            }
+            .contentShape(.rect)
     }
 }

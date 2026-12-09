@@ -225,6 +225,7 @@ Exclusions are case-insensitive. Directory paths are relative to the configured 
     STOP                    # There: nothing is read until a person resumes
     log-YYYY-MM-DD.jsonl    # One line per call, no contents
     log.key                 # The key of the log's chat hashes
+    media-staging/          # Fetched page images kept across an aborted page's resume (#26616); bounded, TTL-pruned, rebuildable, excluded from backups
   .search/                  # The search index ("Search index" below): worked out from the files above, never searched itself
     manifest.json           # Which of the files below make up the index, and what it was built with
     seg-<n>.idx             # Segments: of each file read, its path, mtime, size and keys
@@ -261,7 +262,8 @@ so no two write the same files at once:
   New messages are archived at once; a chat's summary, a project's rewrite or its finished state may come up to a minute later.
 - **topics**: knowledge points (step 3b), two distill calls then two merges, two at a time (topics and their sources' marks, under
   the store's topic lock, a merge applied only while its topic is as it was asked about). Like the archive lane's scans, at most
-  once a minute, sooner while a step used all its calls: finding what to distill reads every chat's and project's files.
+  once a minute, sooner while a step used all its calls. The scan checks file metadata before reusing source marks, chat
+  summary hashes, or project timeline entry counts, and skips checking a chat's summary during its 12-hour cooldown.
 - **minutes**: meeting minutes from recordings ([meeting-minutes.md](meeting-minutes.md)), whose calls can take many minutes.
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
@@ -689,7 +691,14 @@ again. A change that reads less needs no approval and applies from the next page
 - **personal**, from a source with `history_anchors`, whose positions are consecutive numbers:
   1. The owner's messages are gathered for the whole account, one calendar year at a time from this year back as far as a personal read goes
      (`connectors.history_anchors`, paged), into `history/anchors-<source>.json` (resumable; identity hints never written; a selection that goes further back
-     later adds the years before), then grouped by chat. Search hits carry the mine/mention flags and position but no `sender_type`.
+     later adds the years before), then grouped by chat. Search hits carry the mine/mention flags and position but no `sender_type`. A year is the fallback
+     unit but its search is split into newest-first natural-month periods in the store zone, clipped to the year's exact bounds; each period keeps its own
+     cursor, hits and partial flag while the year keeps its old aggregate fields. A file from before periods is read without migration: a completed year
+     stays done, an unfinished year without a cursor expands into months, and one with a cursor continues as a single inherited window. An oversized cursor is
+     discarded before it is sent, and an oversized next cursor or a cursor/request rejection splits the window (wide legacy windows by month, smaller ones by
+     bisection) and restarts the children from their first page. At 24 hours wide a rejected period becomes partial instead of splitting forever; the year
+     aggregates that into the same fallback as before. Authorization, unreadable, timeout and rate-limit outcomes keep their existing handling. Repeated hits
+     from overlapping windows are merged by chat and position, with mine/mention classes combined, so a rescan does not append or write them twice.
   2. In each chat, the window around every anchor is read: the `mine` context positions on each side of the owner's own message and the `mentions` context
      positions on each side of one that only mentions the owner (zero leaves that anchor at its own position). Around the anchor first (`around`), then `before` or `after` until covered. Windows that overlap or touch merge, and positions already
      kept are never asked for again (the state keeps the ranges covered). A message read that is the owner's or mentions the owner becomes an anchor too, since a

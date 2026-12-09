@@ -16,6 +16,7 @@ import (
 
 const Capability = nodeproto.TaskWorkspace
 const MethodPrefix = "task.workspace."
+const MirrorSyncRequired = "mirror_sync_required"
 
 // The preparation budgets are the node contract's (nodeproto), which the hub links too.
 const (
@@ -110,11 +111,13 @@ type Instance struct {
 	CurrentHead    string                           `json:"current_head,omitempty"`
 	// CurrentBranch is the branch the checkout had when it was last inspected:
 	// the task branch, or a feature branch an Agent switched to inside it.
-	CurrentBranch string   `json:"current_branch,omitempty"`
-	Dirty         bool     `json:"dirty"`
-	Removed       bool     `json:"removed"`
-	BranchDeleted bool     `json:"branch_deleted"`
-	Error         *Problem `json:"error,omitempty"`
+	CurrentBranch string                       `json:"current_branch,omitempty"`
+	Dirty         bool                         `json:"dirty"`
+	Removed       bool                         `json:"removed"`
+	BranchDeleted bool                         `json:"branch_deleted"`
+	Error         *Problem                     `json:"error,omitempty"`
+	SeedKind      repository.WorkspaceSeedKind `json:"seed_kind,omitempty"`
+	SeedSource    string                       `json:"seed_source,omitempty"` // Actual Git transport or local common directory.
 }
 
 // WorkspaceOrigin reads explicit provenance or derives it from a pre-origin
@@ -140,6 +143,8 @@ func (r Instance) WorkspaceOrigin() repository.WorkspaceOrigin {
 type CleanupResult struct {
 	Removed       bool     `json:"removed"`
 	RetainedPaths []string `json:"retained_paths"`
+	// ReleasedBytes is measured only for paths actually removed. Nil means unavailable.
+	ReleasedBytes *int64 `json:"released_bytes,omitempty"`
 }
 
 // Launch is the Node receipt for the one session using a backend workspace.
@@ -151,21 +156,31 @@ type Launch struct {
 }
 type Record struct {
 	// IdleChecked acknowledges the strict inspection request on this reply only.
-	IdleChecked         bool                 `json:"idle_checked,omitempty"`
-	Launch              *Launch              `json:"launch,omitempty"`
-	SchemaVersion       int                  `json:"schema_version"`
-	WorkspaceID         string               `json:"workspace_id"`
-	OperationID         string               `json:"operation_id"`
-	NodeOperationID     string               `json:"node_operation_id,omitempty"`
-	PreviousOperationID string               `json:"previous_operation_id,omitempty"`
-	Plan                workspacenaming.Plan `json:"plan"`
-	InputDigest         string               `json:"input_digest"`
-	State               string               `json:"state"`
-	Repositories        []Instance           `json:"repositories"`
-	Revision            int64                `json:"revision"`
-	Error               *Problem             `json:"error,omitempty"`
-	Cleanup             *CleanupResult       `json:"cleanup,omitempty"`
-	Uses                []string             `json:"uses"`
+	IdleChecked         bool                         `json:"idle_checked,omitempty"`
+	Launch              *Launch                      `json:"launch,omitempty"`
+	SchemaVersion       int                          `json:"schema_version"`
+	WorkspaceID         string                       `json:"workspace_id"`
+	OperationID         string                       `json:"operation_id"`
+	NodeOperationID     string                       `json:"node_operation_id,omitempty"`
+	PreviousOperationID string                       `json:"previous_operation_id,omitempty"`
+	Plan                workspacenaming.Plan         `json:"plan"`
+	InputDigest         string                       `json:"input_digest"`
+	State               string                       `json:"state"`
+	Repositories        []Instance                   `json:"repositories"`
+	Revision            int64                        `json:"revision"`
+	Error               *Problem                     `json:"error,omitempty"`
+	Cleanup             *CleanupResult               `json:"cleanup,omitempty"`
+	Uses                []string                     `json:"uses"`
+	ReclaimClaim        *ReclaimClaim                `json:"reclaim_claim,omitempty"`   // Manager only
+	ReclaimAttempt      int64                        `json:"reclaim_attempt,omitempty"` // Node acknowledgement
+	ReclaimError        *Problem                     `json:"reclaim_error,omitempty"`
+	StoragePreview      []repository.StorageResource `json:"storage_preview,omitempty"`  // Node reply only
+	StorageRemovals     []repository.StorageRemoval  `json:"storage_removals,omitempty"` // Node reply only
+	DeliveryMerges      []MergeProof                 `json:"delivery_merges,omitempty"`  // Manager only
+	MergeProbes         []string                     `json:"merge_probes,omitempty"`     // Manager only
+	// MirrorSyncResults are observations for this prepare RPC. They do not
+	// become part of the Node receipt or the Manager's workspace ledger.
+	MirrorSyncResults []repository.MirrorInfo `json:"mirror_sync_results,omitempty"`
 }
 type Request struct {
 	// CheckIdle requests a fresh ownership check on inspect. Older nodes omit IdleChecked.
@@ -184,6 +199,29 @@ type Request struct {
 	// Transient per-call hint only; excluded from InputKey and backward-compatible with older Nodes.
 	MirrorRepos      []string `json:"mirror_repos,omitempty"`
 	MirrorTTLSeconds int      `json:"mirror_ttl_seconds,omitempty"`
+	// InlineMirrorRefresh reserves time to refresh MirrorRepos before fetching
+	// workspace sources. Send it only to Nodes advertising MirrorCacheOnly.
+	InlineMirrorRefresh bool `json:"inline_mirror_refresh,omitempty"`
+	// Cache-only repositories must resolve and seed from their local mirror,
+	// without a fetch or direct fallback to the upstream repository.
+	MirrorCacheOnlyRepos []string        `json:"mirror_cache_only_repos,omitempty"`
+	Reclaim              *ReclaimRequest `json:"reclaim,omitempty"`
+}
+
+// PrepareTimeout preserves the workspace budget for pre-ensured mirror hints.
+// A negotiated inline refresh reserves extra time for each eligible remote.
+func (r Request) PrepareTimeout() time.Duration {
+	remote := 0
+	for _, source := range r.Plan.Source.Repositories.Repositories {
+		if source.Local == nil {
+			remote++
+		}
+	}
+	timeout := PrepareTimeout(remote)
+	if r.InlineMirrorRefresh {
+		timeout += time.Duration(min(remote, len(r.MirrorRepos))) * repository.MirrorEnsureTimeout
+	}
+	return timeout
 }
 
 func (r Record) Request() Request {
@@ -259,7 +297,14 @@ func ValidateReady(r Record) error {
 // its plan. A partial cleanup receipt can account for an already removed path.
 // Any instance still present must satisfy the same checks as a ready checkout.
 func ValidateCleanup(r Record) error {
-	return validateInstances(r, r.Cleanup != nil && !r.Cleanup.Removed)
+	if r.Cleanup != nil && r.Cleanup.Removed {
+		for _, repo := range r.Repositories {
+			if !repo.Removed {
+				return Failure("result_mismatch", "cleanup", r.OperationID, repo.RepoID, repo.Path)
+			}
+		}
+	}
+	return validateInstances(r, r.Cleanup != nil)
 }
 
 func validateInstances(r Record, allowRemoved bool) error {
