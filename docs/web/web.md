@@ -1749,8 +1749,11 @@ and a context it quotes is a chip (#26843).
 conversation and the leader conversations (`AssistantInfo.leaders`), while `main_background_folded` is on
 (Settings › Assistant › **Fold background rounds**, `settings/AssistantSettings.tsx`; gate `lib/background-fold.ts`
 `foldsBackgroundRounds`), a round whose first input's source is `conversation`, `followup` or `patrol` folds into the
-same line as a quiet supervision round, `@<source> · Background round` (`chatLines`' `background` option, `lib/turns.ts`;
-`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round. The hub's
+same one-line disclosure as a quiet supervision round (`chatLines`' `background` option, `lib/turns.ts`;
+`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round. The header
+shows a neutral name for the originating conversation or event. Supervision and collaboration roles use an accent
+mention pill. The row previews the finish summary, a review with its task title, the event's one-line text, or a plain-text
+excerpt of the assistant's final reply. Running rounds show their current status. The hub's
 interject note (`<persona-context kind="context" title="插话">`) is stripped in `parseUserText` and never becomes an
 owner-bubble quote chip; `e2e/leader-background-rounds.mjs` checks the leader chat with synthetic data and takes the
 before/after screenshots.
@@ -2776,7 +2779,7 @@ clients when the save takes effect.
 Turning it on shows the role editor in Models & Engines › By purpose and enables role suggestions in the composer.
 Role dispatches appear as folded rows in the transcript, alongside background supervision. Other tool calls stay in
 the turn's work summary. The assistant can read the roles in its snapshot, use one to start a child task, or pass its
-work to a different model or role with a Compact handoff. Turning it off restores the ordinary picker and transcript
+work to a different model or role with a structured handoff. Turning it off restores the ordinary picker and transcript
 layout, model profile tiers, inherited child launches, and the existing cross-engine handoff workflow. It keeps saved
 roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after verification of role
 selection, legible transcript grouping and a lossless return to the previous behavior.
