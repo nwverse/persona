@@ -41,7 +41,16 @@ func readLarkxDMProjectSummaries(root, kind string, slugs []string) ([]prompts.L
 		if err != nil {
 			return nil, fmt.Errorf("selected %s summary is unavailable", kind)
 		}
-		info, err := os.Stat(path)
+		resolvedRoot, rootErr := filepath.EvalSymlinks(filepath.Join(root, kind))
+		resolvedPath, pathErr := filepath.EvalSymlinks(path)
+		if rootErr != nil || pathErr != nil {
+			return nil, fmt.Errorf("selected %s summary is unavailable", kind)
+		}
+		relResolved, err := filepath.Rel(resolvedRoot, resolvedPath)
+		if err != nil || relResolved != filepath.Join(slug, "summary.md") {
+			return nil, fmt.Errorf("selected %s summary escapes its project directory", kind)
+		}
+		info, err := os.Stat(resolvedPath)
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("selected %s summary is not a regular file", kind)
 		}
@@ -156,7 +165,7 @@ func (s *Service) loadLarkxDMReference(ctx context.Context, turn assistantwire.L
 		var res struct {
 			Files []memoryFileWire `json:"files"`
 		}
-		if err := s.memory(ctx, map[string]any{"op": "list"}, &res); err != nil {
+		if err := s.memory(ctx, map[string]any{"op": "list", "names": turn.MemoryFiles}, &res); err != nil {
 			return larkxDMReferenceBundle{}, err
 		}
 		bundle.Memories = readLarkxDMMemory(res.Files, turn.MemoryFiles)

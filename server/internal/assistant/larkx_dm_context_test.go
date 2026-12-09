@@ -46,6 +46,23 @@ func TestReadLarkxDMProjectSummariesOnlySelectedSummary(t *testing.T) {
 	}
 }
 
+func TestReadLarkxDMProjectSummaryRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "projects", "allowed"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.md"), []byte("OUTSIDE_SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.md"), filepath.Join(root, "projects", "allowed", "summary.md")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if got, err := readLarkxDMProjectSummaries(root, "projects", []string{"allowed"}); err == nil {
+		t.Fatalf("symlink escape was accepted: %+v", got)
+	}
+}
+
 func TestReadLarkxDMMemoryRejectsIndexAndUnselectedFiles(t *testing.T) {
 	files := []memoryFileWire{
 		{Name: "MEMORY.md", Content: "PRIVATE INDEX"},

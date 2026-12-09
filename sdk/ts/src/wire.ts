@@ -7360,6 +7360,11 @@ export interface ChannelMessage {
    * omitted is refused. Optional for an im channel's older messages.
    */
   owner?: boolean;
+  /**
+   * Opt-in private-DM visitor identity for larkx. The manager verifies it against saved policy; it grants no owner
+   * authority on the ordinary receive path.
+   */
+  guest?: ChannelGuestIdentity;
   /** At most 4 are kept. */
   images?: ChannelBlob[];
   files?: ChannelBlob[];
@@ -7377,6 +7382,18 @@ export interface ChannelMessage {
   thread?: string;
   /** What it had that the channel cannot bring, for people (a voice message, a sticker). */
   unsupported?: string[];
+}
+
+/**
+ * An opt-in private-DM visitor identity reported by larkx. The manager verifies it against saved policy; it grants no
+ * owner authority on the ordinary receive path.
+ */
+export interface ChannelGuestIdentity {
+  version: number;
+  sender_id: string;
+  chat_id: string;
+  trigger: string;
+  request_id: string;
 }
 
 /**
