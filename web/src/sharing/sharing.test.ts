@@ -101,6 +101,47 @@ describe("sharing uses the frozen HTTP contract", () => {
     }
   });
 
+  it("renders only non-empty tool results in the authenticated share preview", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n("en");
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const message = {
+      message_id: "exec-1",
+      role: "assistant" as const,
+      text: "Done.",
+      execution: [
+        // Completed Codex MCP call whose result had no publishable text: the
+        // server records empty/whitespace-only result entries (completed-empty marker).
+        { kind: "tool" as const, tool_id: "t-image", name: "mcp__example__frame", arguments: "{}", results: [{ text: "" }, { text: "\n" }] },
+        { kind: "tool" as const, tool_id: "t-ok", name: "Bash", arguments: '{"command":"echo ok"}', results: [{ text: "ok output" }] },
+        // Genuinely pending call with no result record.
+        { kind: "tool" as const, tool_id: "t-pending", name: "Bash", arguments: '{"command":"sleep"}' },
+      ],
+    };
+    try {
+      await act(async () => root.render(createElement(PlainMessage, { message })));
+      // The work disclosure is folded and mounts its panel on click.
+      const toggle = host.querySelector<HTMLButtonElement>(".share-work button");
+      expect(toggle).not.toBeNull();
+      await act(async () => { toggle?.click(); await Promise.resolve(); });
+      for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+
+      const pres = [...host.querySelectorAll("pre")].map((el) => el.textContent ?? "");
+      expect(pres).toContain("ok output");
+      // Empty and whitespace-only marker results (and the pending call) must not
+      // produce an empty/blank result block; the preview filters with trim().
+      expect(pres.some((text) => text.trim().length === 0)).toBe(false);
+      expect(host.textContent).toContain("mcp__example__frame");
+      expect(host.textContent).toContain("ok output");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      await initI18n("zh-Hans");
+    }
+  });
+
   it.each([
     { lang: "en", kind: "agent", message: "Couldn't retrieve a copy of this link. Your previously shared links were kept." },
     { lang: "zh-Hans", kind: "assistant", message: "无法取回这个链接。此前分享的链接已保留。" },
@@ -157,27 +198,36 @@ describe("sharing uses the frozen HTTP contract", () => {
     expect(formatTimeRange(day, day)).not.toContain("–");
   });
 
-  it("drops invalid or same-origin URLs from list and rejects them from issueLink", async () => {
+  it("accepts valid same-origin share URLs while still rejecting invalid shapes", async () => {
+    const sameOriginLink = `${location.origin}/share/${"A".repeat(64)}`;
     const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
       if (String(url).endsWith("/link") && init?.method === "POST") {
-        return response({ share: share(), public_url: `${location.origin}/share/${"A".repeat(64)}` });
+        if (String(url).includes("/bad-path/")) {
+          return response({ share: share({ share_id: "bad-path" }), public_url: "https://share.example.com/not-share/short" });
+        }
+        return response({ share: share({ share_id: "same-origin" }), public_url: sameOriginLink });
       }
       return response({
         shares: [
-          share({ share_id: "same-origin", public_url: `${location.origin}/share/${"A".repeat(64)}` }),
+          share({ share_id: "same-origin", public_url: sameOriginLink }),
           share({ share_id: "bad-path", public_url: "https://share.example.com/not-share/short" }),
+          share({ share_id: "bad-query", public_url: `https://share.example.com/share/${"C".repeat(64)}?x=1` }),
           share({ share_id: "good", public_url: `https://share.example.com/share/${"B".repeat(64)}` }),
         ],
       });
     });
     const model = setup(fetch);
     await model.list();
-    expect(model.state.shares.find((s) => s.share_id === "same-origin")?.public_url).toBeUndefined();
+    expect(model.state.shares.find((s) => s.share_id === "same-origin")?.public_url).toBe(sameOriginLink);
     expect(model.state.shares.find((s) => s.share_id === "bad-path")?.public_url).toBeUndefined();
+    expect(model.state.shares.find((s) => s.share_id === "bad-query")?.public_url).toBeUndefined();
     expect(model.state.shares.find((s) => s.share_id === "good")?.public_url).toBe(`https://share.example.com/share/${"B".repeat(64)}`);
     await model.issueLink("same-origin");
+    expect(model.state.error).toBeNull();
+    expect(model.state.shares.find((s) => s.share_id === "same-origin")?.public_url).toBe(sameOriginLink);
+    await model.issueLink("bad-path");
     expect(model.state.error).toBe("invalid_response");
-    expect(model.state.shares.find((s) => s.share_id === "same-origin")?.public_url).toBeUndefined();
+    expect(model.state.shares.find((s) => s.share_id === "bad-path")?.public_url).toBeUndefined();
     model.dispose();
   });
 

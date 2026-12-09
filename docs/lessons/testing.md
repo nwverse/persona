@@ -1608,3 +1608,34 @@ summary's `setup` / `environment` / `import` sums show where the time went.
 before `hubNodeBinary`, which builds a node with the go tool, skipped with "no go tool" on every machine, so its
 expectation went stale unnoticed (its node had since become a resident one, updated over the update protocol, not
 ssh). Build fixtures before replacing `PATH`, and read `-v` output for `SKIP` before counting a new test as run.
+
+## Ten iOS UI tests red on `main`, none of them a regression (2026-12-09, #26638–#26642, #26693)
+
+Every one had followed an intended change or never passed: the PRs that broke or added them said the native UI tests
+were not run (#4333, #14667, #18144). Before calling such a red a regression, undo only the suspected change on the
+same base and rerun the unchanged test. The traps that kept them red:
+
+- **Flags come from the file's comments.** A run that starts the mocks itself reads a class's `MOCK_*` flags from its
+  file's comments, the first value of each flag. A case that needs other flags than its class (the work line at the
+  oldest end wants `MOCK_LONG_HISTORY=oldest`) gets a file of its own (`UnfoldOldestTests`).
+- **The mock's MacBook agents belong to its second assistant** (`m-3fa21c`). With several assistants the Agents list
+  shows the current one's only (#5587), so a test that looks for the review or widget agent there runs against
+  `MOCK_MANAGERS=1` (`WorkflowUITests`, as `AgentsListTests`).
+- **A finished turn's tool calls fold into its work summary** (#2753), the Workflow call's card with them: open the
+  summary first. `-holdChromeOpen` only stops the chat's header folding by itself; a drag toward the newest still folds
+  it, so measure from whichever top is on screen.
+- **On a phone in the Separate layout** (what `launchPinned()` runs) the conversation menu is on the switch's Assistant
+  segment (`shell-assistant`), not `persona-avatar`, and that menu's items reach the accessibility tree by name only.
+
+## Cutting lines from a package's tests without changing a test (2026-12-09, #26573, #26784)
+
+The `internal/assistant` root package's test lines may only go down (`TestAssistantRootOnlyShrinks`). Two ways took
+lines out with nothing about the tests changed, each checked by a machine rather than by reading:
+
+- **Layout only.** Runs of one-field-per-line keyed literals share lines, then `gofmt`. Compare the file's Go token
+  stream before and after (`go/scanner`, newline semicolons counted as semicolons, comments left out): identical
+  streams prove no test content moved. About 350 lines came out of nine files this way.
+- **Shared setup.** When a new test's subtests repeat their scaffolding, helpers take it, and the assertions stay
+  word for word. Fully reverting the fix the test guards may not compile (another test in the file calls a function the
+  fix added), so break the fix in a few specific ways instead and check that the original tests and the compacted ones
+  fail exactly the same subtests under each break.

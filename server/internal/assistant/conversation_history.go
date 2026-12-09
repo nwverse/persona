@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"golang.org/x/sync/singleflight"
 )
@@ -197,9 +198,9 @@ func (s *Service) historySource(ctx context.Context, machine, method string, par
 	return s.call(context.WithValue(ctx, historySourceKey{}, true), machine, method, params, out)
 }
 
-// Desktop and CLI Antigravity companions both number transcript records from one.
+// Desktop, Remote, and CLI Antigravity companions number transcript records from one.
 func agyHistorySession(sid string) bool {
-	return agyCompanionIDRe.MatchString(strings.TrimPrefix(sid, "desktop-"))
+	return histguard.IsAgyHistorySession(sid)
 }
 
 // historyGeneration reads the current source token without ingesting a page.
@@ -712,7 +713,7 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	for _, row := range windowRows {
 		incomplete := !row.Complete || isIncompleteExternalToolRow(row.Item)
 		payloadIncomplete = payloadIncomplete || incomplete
-		if !p.LazyImages && row.Item.Image != nil && !row.Complete {
+		if histguard.NeedsLiveImageHydration(h.SessionID, p.LazyImages, row.Complete, row.SourceBytes, conversationlog.MaxItemBytes, row.Item) {
 			return nil, false, false, false
 		}
 		items = append(items, historyItem(row, h))
@@ -1416,8 +1417,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 				err := s.historySource(cctx, machine, DeviceAssistantHandoff, map[string]any{"session_id": c.SessionID}, &handoff)
 				cancel()
 				if err == nil {
-					// The summary is read through a separate runtime method. Fence a
-					// rewrite between the page and summary reads before checkpointing it.
+					// The summary is read separately; fence a rewrite between the page and summary reads.
 					cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 					generation, verifyErr := s.historyGeneration(cctx, machine, c.SessionID, intValue(fresh.TailSeq))
 					cancel()
@@ -1427,7 +1427,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 					if generation != fresh.History {
 						return db.ErrConversationHistoryChanged
 					}
-					if err := st.PutConversationSummary(ctx, machine, c.SessionID, fresh.History, fresh.Revision, clip(handoff.Summary, 12000)); err != nil {
+					if err := st.PutConversationSummary(ctx, machine, c.SessionID, fresh.History, fresh.Revision, textfmt.ClipHandoffSummaryBytes(handoff.Summary, textfmt.HandoffSummaryMaxBytes)); err != nil {
 						return err
 					}
 				}

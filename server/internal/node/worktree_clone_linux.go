@@ -13,6 +13,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const platformSupportsCowClone = true
+
 // platformCloneEntry clones with `cp -a --reflink=auto`, but only once a FICLONE ioctl from one of the entry's own
 // files into the destination folder has worked: Btrfs, XFS with reflink, bcachefs, OpenZFS 2.2 with block cloning.
 // On a file system that cannot (ext4, another device) --reflink=auto would copy every byte, so the entry is
@@ -27,6 +29,44 @@ func platformCloneEntry(ctx context.Context, srcDir, destDir, name string) error
 		_ = os.RemoveAll(dest) // nothing was there before (cloneWorktreeCaches checked)
 		return fmt.Errorf("cp: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	return nil
+}
+
+// platformCloneRegularFile clones a single regular file directly via FICLONE without per-file reflinkProbe or cp forks.
+func platformCloneRegularFile(ctx context.Context, srcDir, destDir, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	src := filepath.Join(srcDir, name)
+	dest := filepath.Join(destDir, name)
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if err := unix.IoctlFileClone(int(out.Fd()), int(in.Fd())); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dest)
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EXDEV) || errors.Is(err, unix.EINVAL) ||
+			errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EBADF) {
+			return errCloneUnsupported
+		}
+		return err
+	}
+	_ = out.Chmod(info.Mode().Perm())
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dest)
+		return err
+	}
+	_ = os.Chtimes(dest, info.ModTime(), info.ModTime())
 	return nil
 }
 
