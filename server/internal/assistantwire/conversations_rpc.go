@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Extension-facing reads of the assistant's conversations (#1288, docs/extensions/extensions.md "Assistant
@@ -65,7 +66,7 @@ type AssistantConversationsResult struct {
 // not source references. The raw list is at most AssistantSessionPlacesMost; empty ids are ignored and duplicates
 // collapse.
 type AssistantSessionPlacesParams struct {
-	IDs []string `json:"ids"`
+	IDs []wireids.SessionID `json:"ids"`
 }
 
 // AssistantSessionPlace is one requested id's resolution. ID is the first requested occurrence; LogicalID is the
@@ -73,12 +74,12 @@ type AssistantSessionPlacesParams struct {
 // logical mapping, and the coordinate fields are then omitted. Main and direction-leader rows have no Space; a leader
 // carries Project.
 type AssistantSessionPlace struct {
-	ID        string `json:"id"`
-	LogicalID string `json:"logical_id"`
-	Found     bool   `json:"found"`
-	Main      bool   `json:"main,omitempty"`
-	Space     string `json:"space,omitempty"`
-	Project   string `json:"project,omitempty"`
+	ID        wireids.SessionID `json:"id"`
+	LogicalID wireids.SessionID `json:"logical_id"`
+	Found     bool              `json:"found"`
+	Main      bool              `json:"main,omitempty"`
+	Space     string            `json:"space,omitempty"`
+	Project   string            `json:"project,omitempty"`
 }
 
 // AssistantSessionPlacesResult is assistant.session_places' result: one item per distinct non-empty requested id, in

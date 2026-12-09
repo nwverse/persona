@@ -14,7 +14,16 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func sessionIDs(ids ...string) []wireids.SessionID {
+	out := make([]wireids.SessionID, len(ids))
+	for i, id := range ids {
+		out[i] = wireids.SessionID(id)
+	}
+	return out
+}
 
 func sessionPlaceOptions(index *logicalIndexFixture, machines []string, facts func(context.Context, []string) (map[string]string, map[string]string)) Options {
 	o := NewOptions(false, machines, func(m string) string { return m }, nil, nil).
@@ -44,7 +53,7 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 		}, map[string]string{"conv-leader": "proj-alpha"}
 	}
 	o := sessionPlaceOptions(index, []string{"machine-a"}, facts)
-	ids := []string{"", "conv-main", "conv-space", "conv-leader", "conv-plain", "seg-b", "missing", "conv-main"}
+	ids := sessionIDs("", "conv-main", "conv-space", "conv-leader", "conv-plain", "seg-b", "missing", "conv-main")
 	res, err := o.SessionPlaces(t.Context(), ids)
 	if err != nil {
 		t.Fatal(err)
@@ -54,13 +63,13 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 		t.Fatalf("items = %d, want %d: %+v", len(res.Items), len(wantOrder), res.Items)
 	}
 	for i, id := range wantOrder {
-		if res.Items[i].ID != id {
+		if string(res.Items[i].ID) != id {
 			t.Errorf("item %d id = %q, want %q", i, res.Items[i].ID, id)
 		}
 	}
 	byID := map[string]int{}
 	for i, item := range res.Items {
-		byID[item.ID] = i
+		byID[string(item.ID)] = i
 	}
 	cases := map[string]struct {
 		logical, space, project string
@@ -75,7 +84,7 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 	}
 	for id, want := range cases {
 		got := res.Items[byID[id]]
-		if got.LogicalID != want.logical || got.Found != want.found || got.Main != want.main ||
+		if got.LogicalID.String() != want.logical || got.Found != want.found || got.Main != want.main ||
 			got.Space != want.space || got.Project != want.project {
 			t.Errorf("%s = %+v, want logical=%q found=%v main=%v space=%q project=%q",
 				id, got, want.logical, want.found, want.main, want.space, want.project)
@@ -86,7 +95,7 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 		t.Fatalf("place facts asked = %v, want one batch %v", asked, wantAsked)
 	}
 
-	empty, err := o.SessionPlaces(t.Context(), []string{"", "  "})
+	empty, err := o.SessionPlaces(t.Context(), sessionIDs("", "  "))
 	if err != nil || empty.Items == nil || len(empty.Items) != 0 {
 		t.Fatalf("empty batch = %+v, %v; want a non-nil empty items list", empty, err)
 	}
@@ -94,9 +103,9 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 	if _, err := o.SessionPlaces(t.Context(), nil); !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
 		t.Fatalf("missing ids error = %v, want invalid_params", err)
 	}
-	tooMany := make([]string, assistantwire.AssistantSessionPlacesMost+1)
+	tooMany := make([]wireids.SessionID, assistantwire.AssistantSessionPlacesMost+1)
 	for i := range tooMany {
-		tooMany[i] = fmt.Sprintf("id-%d", i)
+		tooMany[i] = wireids.SessionID(fmt.Sprintf("id-%d", i))
 	}
 	if _, err := o.SessionPlaces(t.Context(), tooMany); !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
 		t.Fatalf("%d ids error = %v, want invalid_params", len(tooMany), err)
@@ -106,8 +115,6 @@ func TestSessionPlacesBatchGeometry(t *testing.T) {
 		t.Fatalf("at-most batch: %d items, %v", len(res.Items), err)
 	}
 }
-
-const assistantSessionPlacesLimitForTest = 200
 
 // Deleted and ambiguous ids are isolated as found=false; a real index outage must not become negative cache data.
 func TestSessionPlacesResolutionFailures(t *testing.T) {
@@ -121,19 +128,19 @@ func TestSessionPlacesResolutionFailures(t *testing.T) {
 		{"machine-b", "ambiguous"}:   other,
 	}}
 	o := sessionPlaceOptions(index, []string{"machine-a", "machine-b"}, nil)
-	res, err := o.SessionPlaces(t.Context(), []string{"deleted-seg", "ambiguous", "good-seg"})
+	res, err := o.SessionPlaces(t.Context(), sessionIDs("deleted-seg", "ambiguous", "good-seg"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Items[0].Found || res.Items[1].Found {
 		t.Fatalf("deleted/ambiguous ids must be unfound: %+v", res.Items)
 	}
-	if !res.Items[2].Found || res.Items[2].LogicalID != "good-root" {
+	if !res.Items[2].Found || res.Items[2].LogicalID.String() != "good-root" {
 		t.Fatalf("good id = %+v", res.Items[2])
 	}
 
 	index.err = errors.New("index unavailable")
-	if _, err := o.SessionPlaces(t.Context(), []string{"good-seg"}); err == nil || errors.Is(err, ErrLogicalUnavailable) {
+	if _, err := o.SessionPlaces(t.Context(), sessionIDs("good-seg")); err == nil || errors.Is(err, ErrLogicalUnavailable) {
 		t.Fatalf("index error = %v, want the original outage", err)
 	}
 }
@@ -147,11 +154,11 @@ func TestLogicalRootDrivesMemoryApplicabilityAfterSegmentSwitch(t *testing.T) {
 		{"machine-a", "seg-b"}:  root,
 	}}
 	o := sessionPlaceOptions(index, []string{"machine-a"}, nil)
-	resolved, err := o.SessionPlaces(t.Context(), []string{"seg-b"})
-	if err != nil || len(resolved.Items) != 1 || !resolved.Items[0].Found || resolved.Items[0].LogicalID != "root-a" {
+	resolved, err := o.SessionPlaces(t.Context(), sessionIDs("seg-b"))
+	if err != nil || len(resolved.Items) != 1 || !resolved.Items[0].Found || resolved.Items[0].LogicalID.String() != "root-a" {
 		t.Fatalf("resolve seg-b = %+v, %v", resolved.Items, err)
 	}
-	rootID := resolved.Items[0].LogicalID
+	rootID := resolved.Items[0].LogicalID.String()
 	place := func(task string) [4]string {
 		return memoryapp.CurrentPlace(memoryapp.SystemPersona, "qa-space", "", task)
 	}

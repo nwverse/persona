@@ -187,7 +187,7 @@ func (s *Service) extensionConversations(ctx context.Context, p assistantwire.As
 
 // extensionSessionPlaces uses the same logical index and placeFacts as assistant.conversations, without a history scan.
 func (s *Service) extensionSessionPlaces(ctx context.Context, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
-	return conversationhistory.SessionPlaces(ctx, s.conversationHistoryOptions(ctx, false), p.IDs)
+	return s.conversationHistoryOptions(ctx, false).SessionPlaces(ctx, p.IDs)
 }
 
 // conversationHistoryOptions wires the Service's live state into the history package without an import cycle.

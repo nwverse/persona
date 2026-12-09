@@ -28,7 +28,6 @@ func TestLogicalHistoryPageForwardCatchUpAndFromSeqContract(t *testing.T) {
 		History:   "logical-h1",
 		Segments:  []conversationlog.Segment{seg1, seg2},
 	}
-
 	singleSeg := reloadSegment("seg-1", 1, "single-chat", "claude", "claude", "active")
 	singleSeg.SourceHistory = "h1"
 	singleConv := &db.LogicalConversation{
@@ -37,7 +36,6 @@ func TestLogicalHistoryPageForwardCatchUpAndFromSeqContract(t *testing.T) {
 		History:   "logical-single",
 		Segments:  []conversationlog.Segment{singleSeg},
 	}
-
 	st := &memLogicalStore{
 		Store: newMemHistoryStore(),
 		convs: map[[2]string]*db.LogicalConversation{

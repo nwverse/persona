@@ -146,6 +146,8 @@ var goTypes = map[string]any{
 	"AssistantEventResult":            assistantwire.AssistantEventResult{},
 	"AssistantConversationsParams":    assistantwire.AssistantConversationsParams{},
 	"AssistantConversationsResult":    assistantwire.AssistantConversationsResult{},
+	"AssistantSessionPlacesParams":    assistantwire.AssistantSessionPlacesParams{},
+	"AssistantSessionPlacesResult":    assistantwire.AssistantSessionPlacesResult{},
 	"AssistantMessagesParams":         assistantwire.AssistantMessagesParams{},
 	"AssistantMessagesResult":         assistantwire.AssistantMessagesResult{},
 	"AssistantEntriesParams":          proto.AssistantEntriesParams{},

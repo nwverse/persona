@@ -324,7 +324,9 @@ func TestMemoryOwnerExtensionReadsEveryTrack(t *testing.T) {
 	}
 }
 func TestCheckMemoryApplicabilityNormalizesLogicalRoot(t *testing.T) {
-	lc := db.LogicalConversation{MachineID: "server", SessionID: "root-a", Segments: []conversationlog.Segment{{MachineID: "server", SessionID: "seg-b"}}}
+	var seg conversationlog.Segment
+	seg.MachineID, seg.SessionID = "server", "seg-b"
+	lc := db.LogicalConversation{MachineID: "server", SessionID: "root-a", Segments: []conversationlog.Segment{seg}}
 	s, f := newQuietServiceOn(t, newLogicalHistoryMemStore(lc))
 	f.mu.Lock()
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "server", []string{"server"}

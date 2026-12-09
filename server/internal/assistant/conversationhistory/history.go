@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // LiveWindow mirrors the node's offlineWindow (server/internal/node/sessions_offline.go): the live assistant
@@ -217,7 +218,7 @@ func (o Options) resolveLogicalRoot(session string) (*db.LogicalConversation, er
 // SessionPlaces resolves a bounded batch in first-seen order. Empty ids are ignored and exact duplicates collapse.
 // Logical roots are resolved first, then all distinct roots' place facts are read in one batch. An unknown id yields
 // found=false; a deleted or ambiguous logical mapping is isolated to that item. A whole-index error fails the call.
-func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire.AssistantSessionPlacesResult, error) {
+func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (assistantwire.AssistantSessionPlacesResult, error) {
 	out := assistantwire.AssistantSessionPlacesResult{Items: []assistantwire.AssistantSessionPlace{}}
 	if ids == nil {
 		return out, invalidParams(assistantwire.MethodAssistantSessionPlaces, "ids is required")
@@ -228,7 +229,8 @@ func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire
 	}
 	order := make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
-	for _, id := range ids {
+	for _, raw := range ids {
+		id := string(raw)
 		if strings.TrimSpace(id) == "" || seen[id] {
 			continue
 		}
@@ -240,7 +242,7 @@ func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire
 	roots := make([]string, 0, len(order))
 	rootSeen := make(map[string]bool, len(order))
 	for i, id := range order {
-		item := assistantwire.AssistantSessionPlace{ID: id, LogicalID: id}
+		item := assistantwire.AssistantSessionPlace{ID: wireids.SessionID(id), LogicalID: wireids.SessionID(id)}
 		c, err := o.resolveLogicalRoot(id)
 		switch {
 		case errors.Is(err, ErrLogicalUnavailable):
@@ -249,13 +251,15 @@ func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire
 		case err != nil:
 			return out, err
 		}
+		rootID := id
 		if c != nil {
-			item.LogicalID, item.Found = c.SessionID, true
+			item.LogicalID, item.Found = wireids.SessionID(c.SessionID), true
+			rootID = c.SessionID
 		}
 		out.Items[i], usable[i] = item, true
-		if !rootSeen[item.LogicalID] {
-			rootSeen[item.LogicalID] = true
-			roots = append(roots, item.LogicalID)
+		if !rootSeen[rootID] {
+			rootSeen[rootID] = true
+			roots = append(roots, rootID)
 		}
 	}
 	spaces, leaders := map[string]string{}, map[string]string{}
@@ -267,7 +271,7 @@ func (o Options) SessionPlaces(ctx context.Context, ids []string) (assistantwire
 			continue
 		}
 		e := &out.Items[i]
-		root := e.LogicalID
+		root := e.LogicalID.String()
 		if root == o.main {
 			e.Found, e.Main, e.Space, e.Project = true, true, "", ""
 			continue
