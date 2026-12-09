@@ -15,7 +15,7 @@ LIBC_VERSIONS = {"libc.so": r"LIBC", "libc.so.6": r"GLIBC_[0-9.]+"}
 def verify(readelf, path, libc=None):
     options = ["--wide", "--symbols"]
     if libc:
-        options.append("--dynamic-table")
+        options.append("-d")
     output = subprocess.check_output(
         [readelf, *options, path], env={**os.environ, "LC_ALL": "C"}, text=True,
     )
