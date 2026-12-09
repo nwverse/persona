@@ -1,4 +1,4 @@
-package dispatchsep
+package dispatchmatch
 
 import (
 	"strings"
@@ -28,6 +28,21 @@ func TestMissing(t *testing.T) {
 	}
 	if got := Missing(nil, reasons); len(got) != 0 {
 		t.Fatalf("no candidates produced %v", got)
+	}
+}
+
+func TestTitleAndSessionMatching(t *testing.T) {
+	if !SameTitle("  Fix   login crash\n", "fix login crash") {
+		t.Fatal("normalized titles should match")
+	}
+	if SameTitle(" ", "") || SameTitle("fix login", "fix billing") {
+		t.Fatal("different or empty titles matched")
+	}
+	if !SessionIDPrefix("01a2b3c4", "01a2b3c4-session") {
+		t.Fatal("valid eight-hex prefix should match")
+	}
+	if SessionIDPrefix("not-hex!", "not-hex!session") || SessionIDPrefix("01a2", "01a2-session") {
+		t.Fatal("invalid or short prefix matched")
 	}
 }
 

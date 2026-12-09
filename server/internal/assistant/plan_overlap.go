@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchsep"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -259,15 +259,6 @@ func (s *Service) cachedTaskRepo(machine, dir string) string {
 		return ""
 	}
 	return strings.TrimSpace(repoOfStatus(entry.val))
-}
-
-func normalizePlanOverlapTitle(title string) string {
-	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(title)), " "))
-}
-
-func sameNormalizedTitle(a, b string) bool {
-	na := normalizePlanOverlapTitle(a)
-	return na != "" && na == normalizePlanOverlapTitle(b)
 }
 
 func cleanScopePath(dir string) string {
@@ -524,7 +515,7 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 		if excludePlanID != "" && todo.PlanID == excludePlanID {
 			continue
 		}
-		if dispatchsep.Covered(todo.ID, distinct) {
+		if dispatchmatch.Covered(todo.ID, distinct) {
 			continue
 		}
 
@@ -536,7 +527,7 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 			}
 		}
 		if sameReq {
-			if sameNormalizedTitle(task.Title, todo.Title) {
+			if dispatchmatch.SameTitle(task.Title, todo.Title) {
 				return s.makeOverlapMatch(ctx, taskIndex, assistantwire.PlanOverlapCertaintyConfirmed, false, todo)
 			}
 			if suspected == nil {
@@ -546,7 +537,7 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 		}
 
 		// 5. Exact normalized title match against an active or recently done reusable to-do.
-		if !sameNormalizedTitle(task.Title, todo.Title) {
+		if !dispatchmatch.SameTitle(task.Title, todo.Title) {
 			continue
 		}
 		if todo.DoneAt == nil {
@@ -894,21 +885,9 @@ func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, taskI
 			todoState: s.todoOverlapState(ctx, todo), hardIdentity: hardIdentity}
 	}
 	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)
-	var err error
-	if canSend {
-		err = fmt.Errorf("existing to-do %s (%q) matches this request. Use agent_send to %s if available, "+
-			"use task_plan with continues and continues_why to replace it on the original to-do, "+
-			"or give distinct_from for every matching todo_id with a nonempty reason why this is separate work; "+
-			"the reasons are kept on the new task. Nothing was dispatched", todo.ID, todo.Title, target)
-	} else {
-		err = fmt.Errorf("existing to-do %s (%q) matches this request. "+
-			"Use task_plan with continues and continues_why to replace it on the original to-do, "+
-			"or give distinct_from for every matching todo_id with a nonempty reason why this work should be separate; "+
-			"the reasons are kept on the new task. Nothing was dispatched", todo.ID, todo.Title)
-	}
-	if missing := dispatchsep.Missing([]string{todo.ID}, distinctReasonMap(task)); len(missing) > 0 {
-		err = fmt.Errorf("%s %w", dispatchsep.NeedsReason(missing), err)
-	}
+	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)
+	err := dispatchmatch.ExistingTodoError(todo.ID, todo.Title, "matches this request", target, canSend,
+		dispatchmatch.Missing([]string{todo.ID}, distinctReasonMap(task)))
 	return dispatchOverlap{
 		error:        err,
 		todoID:       todo.ID,

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -78,8 +77,4 @@ func TestUserCheckScopeExpansionRestartsOriginalTask(t *testing.T) {
 	if result, err := s.acceptTry(t.Context(), todo.ID, old.MessageID); err != nil || result.taken {
 		t.Fatalf("old Pass remains usable: %+v %v", result, err)
 	}
-}
-
-func TestGoldenDispatchSeparation(t *testing.T) {
-	golden(t, "dispatch_separation", prompts.RenderDispatchSeparation())
 }
