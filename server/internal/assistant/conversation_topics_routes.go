@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,23 +158,6 @@ func (s *Service) resolveConversationTopicsMode(ctx context.Context, machine, id
 		LogicalConversationID: key.LogicalConversationID}, logical: c, store: st}, nil
 }
 
-func (s *Service) conversationTopicRequestMachine(ctx context.Context, id string) string {
-	return s.directionMachine(ctx, s.settings(ctx), id)
-}
-
-func (s *Service) conversationTopicPersistent(ctx context.Context, cfg Settings, machine, id string) bool {
-	if id == "" || machine == "" {
-		return false
-	}
-	if id == cfg.Main {
-		return s.sameMachine(machine, cfg.mainRouteMachine())
-	}
-	if slices.Contains(cfg.Leaders, id) {
-		return s.sameMachine(machine, s.directionMachine(ctx, cfg, id))
-	}
-	return false
-}
-
 func (s *Service) conversationTopicsFromRequest(ctx context.Context, id string) (conversationTopicResolved, error) {
 	return s.resolveConversationTopics(ctx, s.conversationTopicRequestMachine(ctx, id), id)
 }
@@ -231,41 +213,6 @@ func (s *Service) conversationTopicSource(ctx context.Context, resolved conversa
 		return "", assistantwire.ConversationTopicSourceMissing
 	}
 	return deeplink.At(deeplink.ConversationOf(resolved.logical.SessionID, resolved.logical.MachineID, s.id), itemID), assistantwire.ConversationTopicSourceAvailable
-}
-
-func (s *Service) conversationTopicTodoViews(ctx context.Context, topics []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
-	out := map[string]assistantwire.ConversationTopicTodoProjection{}
-	ids := map[string]bool{}
-	for _, topic := range topics {
-		if topic.DeletedAt == nil && topic.TodoID != "" {
-			ids[topic.TodoID] = true
-			out[topic.TodoID] = assistantwire.ConversationTopicTodoProjection{State: "missing"}
-		}
-	}
-	if len(ids) == 0 {
-		return out
-	}
-	rows, err := s.listedTodosOf(ctx, false, ids)
-	if err != nil {
-		for id := range ids {
-			out[id] = assistantwire.ConversationTopicTodoProjection{State: "unavailable"}
-		}
-		return out
-	}
-	cfg, _ := s.settingsLastGood(ctx)
-	projection := s.projectTodoRows(ctx, rows, s.todoViewNow(), s.todoSupersededFor(rows, s.todoViewNow()), cfg, true)
-	applyTodoProjection(rows, projection)
-	if projection.err != nil {
-		for id := range ids {
-			out[id] = assistantwire.ConversationTopicTodoProjection{State: "unavailable"}
-		}
-		return out
-	}
-	for i := range rows {
-		summary := projection.views[i]
-		out[rows[i].ID] = assistantwire.ConversationTopicTodoProjection{State: "available", Summary: &summary}
-	}
-	return out
 }
 
 func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) assistantwire.ConversationTopicsRead {

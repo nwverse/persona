@@ -955,19 +955,6 @@ func (s *Service) conversationTopicModel() conversationTopicJSONModel {
 	return s.models().PurposeModel("kb")
 }
 
-func conversationTopicJourneyReader(s *Service) topicprogress.JourneyReader {
-	return func(ctx context.Context, todoID string) (topicprogress.JourneyInput, error) {
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			return topicprogress.JourneyInput{}, err
-		}
-		todo, ok := s.todoNow(todoID)
-		if !ok {
-			return topicprogress.JourneyInput{}, errors.New("linked to-do not found")
-		}
-		return s.todoJourneyInput(ctx, todo, true, false)
-	}
-}
-
 func (s *Service) organizeConversationTopics(ctx context.Context, resolved conversationTopicResolved) error {
 	_, err := s.organizeConversationTopicsWithOptions(ctx, resolved, false)
 	return err
