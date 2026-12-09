@@ -1,4 +1,8 @@
 {
+  "title_auto_fresh_segment": "会話に新しい区切りを自動で作る",
+  "describe_auto_fresh_segment": "{state}、待ち時間 {minutes} 分、履歴の要約 {count} 回",
+  "auto_fresh_segment_changed": "確認を待つ間に設定が変わりました。現在の設定を確認して、もう一度お試しください。",
+  "auto_fresh_segment_saved": "会話の区切りの設定を保存しました。",
   "list_summary": "確認や変更の依頼ができる設定です。",
   "list_categories": "カテゴリ：",
   "list_no_matches": "利用可能な設定に一致する項目がありません。",
@@ -118,7 +122,9 @@
   "tool_folding_sensitive_exclude": "通常会話・Space 会話・コーディング Agent 会話では S2 高感度ツールを既定で除外。メイン・リーダー会話では折りたたみのみで検索可能",
   "tool_folding_sensitive_fold": "S2 高感度ツールは折りたたむだけで、すべてのシーンで検索から発見・呼び出し可能",
   "title_agent_tasks": "Persona が開始した Agent はすべて監督付きタスクにする",
+  "title_wait_until": "Agent が外部結果を待って一時停止できるようにする",
   "change_agent_tasks": "「Persona が開始した Agent はすべて監督付きタスクにする」：{before} → {after}",
+  "change_wait_until": "「Agent が外部結果を待って一時停止できるようにする」：{before} → {after}",
   "title_task_lessons": "完了したタスクから学ぶ",
   "change_task_lessons": "「完了したタスクから学ぶ」：{before} → {after}",
   "title_close_ended_terminals": "エージェントが終了したらターミナルを閉じる",
