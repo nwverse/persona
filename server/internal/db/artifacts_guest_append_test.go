@@ -124,10 +124,14 @@ func TestArtifactGuestAppendStore(t *testing.T) {
 		t.Fatalf("usage = %+v %v", u, err)
 	}
 
-	// Guest bytes count toward the owner's and the hub's totals.
+	// Guest bytes count toward the owner's and the hub's totals, and Hub Admin's per-page totals.
 	ownerBytes, hubBytes, err := d.ArtifactStateTotals(ctx, issuer, "owner-a")
 	if err != nil || ownerBytes != u.TotalBytes() || hubBytes < ownerBytes {
 		t.Fatalf("totals = %d %d %v", ownerBytes, hubBytes, err)
+	}
+	rows, err := d.AdminListArtifacts(ctx, issuer, 10)
+	if err != nil || len(rows) != 1 || rows[0].StateBytes != u.TotalBytes() || rows[0].StateKeys != u.TotalKeys() {
+		t.Fatalf("admin rows = %+v %v", rows, err)
 	}
 	tight := wide
 	tight.MaxOwnerBytes = ownerBytes + 1

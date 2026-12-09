@@ -328,7 +328,7 @@ type AdminArtifactRow struct {
 	RevokedReason     string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
-	// StateBytes and StateKeys total the page's stored data (#26565); administrators never see keys or values.
+	// StateBytes and StateKeys total the page's stored data in every scope (#26565); administrators never see keys or values.
 	StateBytes int64
 	StateKeys  int
 }
@@ -1686,7 +1686,7 @@ func (d *DB) AdminListArtifacts(ctx context.Context, issuer string, limit int) (
 		a.total_bytes, a.file_count, a.auto_update_enabled,
 		a.view_count, a.last_viewed_at, a.expires_at,
 		a.revoked_at, a.revoked_by_kind, a.revoked_reason, a.created_at, a.updated_at,
-		COALESCE(m.mine_bytes + m.public_read_bytes, 0), COALESCE(m.mine_keys + m.public_read_keys, 0)
+		COALESCE(`+artifactStateAllBytes+`, 0), COALESCE(m.mine_keys + m.public_read_keys + m.guest_append_keys, 0)
 		FROM published_artifacts a
 		LEFT JOIN published_artifact_state_meta m ON m.artifact_id = a.artifact_id
 		WHERE a.issuer = $1
