@@ -1084,3 +1084,22 @@ func TestRoundTripDoesNotDropLiveAnswerAfterStaleReplies(t *testing.T) {
 		t.Fatalf("live tap after burst result = %s, want {\"after_burst\":true}", got)
 	}
 }
+
+func TestDrainAnswersReturnsOnClosedChannel(t *testing.T) {
+	ch := make(chan []byte, 2)
+	ch <- []byte(`{"id":"1"}`)
+	close(ch)
+	done := make(chan struct{})
+	go func() {
+		drainAnswers(ch)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("drainAnswers hung on closed channel")
+	}
+	if len(ch) != 0 {
+		t.Fatalf("remaining buffered answers = %d, want 0", len(ch))
+	}
+}

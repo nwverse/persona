@@ -774,7 +774,10 @@ func (s *session) roundTrip(ctx context.Context, c *conn, op string, args json.R
 func drainAnswers(ch <-chan []byte) {
 	for {
 		select {
-		case <-ch:
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
 		default:
 			return
 		}
