@@ -2063,6 +2063,7 @@ private struct AgentsList: View {
                     }
                     if canCap {
                         AgentHighlightsShowMoreRow(expanded: highlightsFocusedExpanded, hiddenCount: preview.hiddenCount,
+                                                   total: preview.items.count + preview.hiddenCount,
                                                    compact: compact, floating: floating) {
                             withAnimation(Theme.Motion.standard) { highlightsFocusedExpanded.toggle() }
                         }

@@ -876,16 +876,15 @@ struct TodoCalendarTimeline: View {
                 Button {
                     withAnimation(Theme.Motion.layout) { allDayOpen.toggle() }
                 } label: {
-                    Text(allDayOpen ? String(localized: "Show Less") : String(localized: "\(fit.more) more"))
-                        .font(Theme.Font.captionStrong)
-                        .foregroundStyle(Theme.accent)
-                        .lineLimit(1)
+                    // Show All N / Show Less, N the day's all-day to-dos (3.10.1 `.all`, #23900).
+                    DisclosureLabel(kind: .all(all.count), open: allDayOpen)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.leading, Theme.Space.s)
                         .scaledFrame(height: Theme.Size.iconS)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .accessibilityValue(allDayOpen ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
                 .accessibilityIdentifier("todo.calendar.allDayMore")
             }
         }
