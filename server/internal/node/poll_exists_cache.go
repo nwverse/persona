@@ -10,14 +10,20 @@ import (
 )
 
 const (
-	pollExistsMax    = 4096
+	// A busy node can check thousands of rollout and App history paths per pass. Leave room for larger
+	// working sets so a full pass does not evict the entries the next pass will need.
+	pollExistsMax = 32768
+
+	// Some mounts or coarse timestamps can hide directory changes, so periodically recheck even a matching stamp.
+	pollExistsMaxAge = 60 * time.Second
 	pollExistsSettle = 2 * time.Second
 	pollExistsOn     = runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 )
 
 type pollExistsEntry struct {
-	dir    os.FileInfo
-	exists bool
+	dir       os.FileInfo
+	exists    bool
+	checkedAt time.Time
 }
 
 type pollExistsCache struct {
@@ -40,7 +46,11 @@ func (n *Node) newPollListPass() *codexListPass {
 func (p *codexListPass) pathPresence(path string) (isDir bool, err error) {
 	if p != nil && p.pollExists != nil {
 		if _, seen := p.stats[path]; !seen {
-			if dir := p.settledPollParent(path); dir != nil {
+			dir, missing := p.settledPollParent(path)
+			if missing {
+				return false, os.ErrNotExist
+			}
+			if dir != nil {
 				return p.pollPathPresence(path, dir)
 			}
 		}
@@ -49,22 +59,23 @@ func (p *codexListPass) pathPresence(path string) (isDir bool, err error) {
 	return err == nil && info.IsDir(), err
 }
 
-func (p *codexListPass) settledPollParent(path string) os.FileInfo {
+// settledPollParent returns a directory eligible for caching, or reports a missing parent for this pass alone.
+func (p *codexListPass) settledPollParent(path string) (os.FileInfo, bool) {
 	// Splitting a relative or unclean path could check a different directory than the kernel would traverse.
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return nil
+		return nil, false
 	}
 	dir, err := p.stat(filepath.Dir(path))
 	if err != nil || !dir.IsDir() {
-		return nil
+		return nil, errors.Is(err, os.ErrNotExist)
 	}
 	changed := fileChangeTime(dir)
 	// Two changes can share a timestamp. Require the directory to have settled before the pass that observes it.
 	if changed.IsZero() || p.pollExistsAt.Sub(changed) <= pollExistsSettle ||
 		p.pollExistsAt.Sub(dir.ModTime()) <= pollExistsSettle {
-		return nil
+		return nil, false
 	}
-	return dir
+	return dir, false
 }
 
 func (p *codexListPass) pollPathPresence(path string, dir os.FileInfo) (bool, error) {
@@ -76,7 +87,9 @@ func (p *codexListPass) pollPathPresence(path string, dir os.FileInfo) (bool, er
 		entry, hit = cache.entries.get(path)
 	}
 	cache.mu.Unlock()
-	if hit && os.SameFile(entry.dir, dir) && entry.dir.ModTime().Equal(dir.ModTime()) &&
+	age := p.pollExistsAt.Sub(entry.checkedAt)
+	if hit && age >= 0 && age < pollExistsMaxAge &&
+		os.SameFile(entry.dir, dir) && entry.dir.ModTime().Equal(dir.ModTime()) &&
 		fileChangeTime(entry.dir).Equal(fileChangeTime(dir)) {
 		if entry.exists {
 			return false, nil
@@ -94,7 +107,7 @@ func (p *codexListPass) pollPathPresence(path string, dir os.FileInfo) (bool, er
 			return true, nil
 		}
 	case errors.Is(err, os.ErrNotExist):
-		// A missing entry is safe to reuse while its directory stamp holds.
+		// A missing entry can be reused under the same limits as a present file.
 	default:
 		info, err := p.stat(path)
 		return err == nil && info.IsDir(), err
@@ -103,7 +116,7 @@ func (p *codexListPass) pollPathPresence(path string, dir os.FileInfo) (bool, er
 	if cache.entries == nil {
 		cache.entries = newLRU[string, pollExistsEntry](pollExistsMax)
 	}
-	cache.entries.put(path, pollExistsEntry{dir: dir, exists: err == nil})
+	cache.entries.put(path, pollExistsEntry{dir: dir, exists: err == nil, checkedAt: p.pollExistsAt})
 	cache.mu.Unlock()
 	return false, err
 }
