@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -463,6 +464,8 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 	fh := &fakeHub{answer: func(proto.Interaction) proto.Resolution { yes := true; return proto.Resolution{Allow: &yes} }}
 	hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
+		case assistantwire.DeviceAssistantResumeCheck:
+			return map[string]any{"allowed": true}, nil
 		case "assistant.lark":
 			return proto.AssistantLark{}, nil
 		case "state.load":

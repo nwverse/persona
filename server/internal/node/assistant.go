@@ -1559,6 +1559,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// unable to send while the conversation kept starting tasks (#1554).
 			p.mu.Lock()
 			launcher, execution = p.launcher, p.model
+			if turnResumeFrom(ctx) != nil {
+				execution.TurnResumeToolsDisabled = true
+			}
 			if p.needsRestartForLocked(mode) {
 				mode = "" // start-only: noted as applied, it would never get its new process
 			}
@@ -1619,6 +1622,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	noteEffort := effectiveNoteEffort(effort, execution)
 	if startTier == "" {
 		n.noteModes(id, mode, noteEffort) // the ordinary start keeps its original ordering
+	}
+	if turnResumeFrom(ctx) != nil {
+		execution.TurnResumeToolsDisabled = true
 	}
 	fresh := p == nil
 	if p == nil {
