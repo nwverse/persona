@@ -398,7 +398,13 @@ func TestDistBudget(t *testing.T) {
 	// inbox-policy/runtime ESM; the measured packed total grows 556 B
 	// (491,253 B -> 491,809 B, Go 1.27.1 at c4b7761c9c). The ARK review on #26958 flagged the missing
 	// ceiling raise as its one non-blocking finding.
-	const budget = 491_809
+	// Excluding Antigravity built-in subagents inside assistant directories from assistant classification and
+	// reporting is_subagent/parent_session_id in listSessions/listHistory adds 381 B (491,809 B -> 492,190 B,
+	// measured with Go 1.27.1).
+	// Rolling back permission mode, effort, and failed model restores consistently in `applySessionOptions`
+	// and clearing stale `appliedModel` before reverting an effort-triggered family switch
+	// (`integrations/antigravity/lib/runtime.js`, #27068) adds 346 B (492,190 B -> 492,536 B).
+	const budget = 492_536
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

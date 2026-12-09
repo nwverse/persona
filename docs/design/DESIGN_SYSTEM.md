@@ -199,6 +199,7 @@ Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android r
 | `ChatBox` | user `#E3EDFD`/`#1C2F47`, persona `#F0F0F3`/`#2A2A2E` | `apple/Shared/Design/ChatLayoutTokens.swift:18-23` |
 | `UsageColor` | input, output, cache write, cache read; color-blind checked; same on web. `projectOther` (web `--project-other`), By project's non-development projects (#16530, development takes the accent); a By project chart's other columns at `Theme.Heat.unpicked` (55%) | `apple/Shared/Design/UsageColor.swift:8-19`, `web/src/styles.css` |
 | `Syntax` | eight colors, each 4.5:1 on `codeBackground` | `apple/Shared/Design/Theme.swift:888` |
+| `Export` | iOS conversation image export card canvas/fill/border/shadow, irreversible solid & mosaic mask palettes, and diagonal tiled watermark ink (#26837) | `apple/Shared/Design/Theme.swift` (`Theme.Export`) |
 
 Android mirrors `Shell`, `ChatBox` and the roles hex for hex (`android/core/designsystem/src/main/kotlin/persona/core/designsystem/HomeTokens.kt`).
 
@@ -3546,6 +3547,17 @@ latest progress and elapsed time. Agents that need a reply are visible while fol
 through the existing drill-down. Task instructions and personal notes use the shared full-text disclosure after four
 lines and expand on focus for editing. The Progress canvas starts folded when it has only routine activity. The brief
 and criteria follow the instructions. Both layouts read and write the same to-do.
+
+### Web To-dos and Tasks progress and Later
+
+For people following delegated work, the detail shows the recent progress entries and folds older entries under
+**Show more**. The section takes no space when the task has no entries. The chat's **All tasks** uses the To-dos list,
+scoped to that conversation, and the main chat opens the full list. The list header retains its Needs you shortcut.
+
+**Later** puts the current request aside for two hours. Use the shared toast with an eight-second Undo action and a
+quiet line in the detail with the local return time and **Show now**. The labels distinguish a timed owner action,
+a task waiting on someone or something else, and a quiet task with no recent progress. The Web draws the same store
+receipt in To-dos and Tasks, with English, Simplified Chinese and Japanese copy.
 
 ### Smart Categories on Web To-dos
 
