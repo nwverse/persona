@@ -35,10 +35,16 @@ func countedPollExistsPass(t *testing.T, n *Node, at time.Time) (*codexListPass,
 
 func TestPollListPassWiring(t *testing.T) {
 	n := &Node{}
+	before := time.Now()
 	poll := n.newPollListPass()
+	after := time.Now()
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		if poll.pollExists != &n.pollExists || poll.lstatPath == nil {
 			t.Fatal("poll pass did not attach the node's existence cache and lstat")
+		}
+		// A zero pass time would make every directory look unsettled, so the cache would never answer.
+		if poll.pollExistsAt.Before(before) || poll.pollExistsAt.After(after) {
+			t.Fatalf("poll pass time = %v, want between %v and %v", poll.pollExistsAt, before, after)
 		}
 	} else if poll.pollExists != nil || poll.lstatPath != nil {
 		t.Fatal("poll pass enabled caching on a platform without directory change times")
