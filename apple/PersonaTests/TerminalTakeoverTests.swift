@@ -73,6 +73,42 @@ struct TerminalTakeoverTests {
         #expect(sent.of("terminal_input").last?["text"] as? String == "ls\r")
     }
 
+    @Test func nativeSelectionOnResubscribePreservesTakeoverResizeAndRelease() async throws {
+        let (model, socket, sent) = try app()
+        let feed = feed(model)
+        await feed.tick(model)
+        deliver(socket, #"{"type":"terminal_control","machine_id":"m","session_id":"pane:w1:p3","state":"busy"}"#)
+        deliver(socket, #"{"type":"terminal","machine_id":"m","session_id":"pane:w1:p3","epoch":"mirror","seq":1,"full":true,"cols":44,"rows":30,"data":"JCA="}"#)
+        #expect(feed.control == .busy && feed.content.liveDamage == nil)
+        feed.wantsNativeVT = true
+        deliver(socket, #"{"type":"terminal","machine_id":"m","session_id":"pane:w1:p3","epoch":"mirror","seq":2,"full":false,"cols":44,"rows":30,"data":"WA=="}"#)
+        #expect(feed.content.liveDamage == nil)
+
+        feed.takeOver(model)
+        let takeover = try #require(sent.of("terminal_subscribe").last)
+        #expect(takeover["epoch"] == nil && takeover["takeover"] as? Bool == true)
+        deliver(socket, #"{"type":"terminal_control","machine_id":"m","session_id":"pane:w1:p3","state":"active","cols":44,"rows":30}"#)
+        deliver(socket, #"{"type":"terminal","machine_id":"m","session_id":"pane:w1:p3","epoch":"phone","seq":1,"full":true,"cols":44,"rows":30,"data":"JCA="}"#)
+        #expect(feed.drives && feed.content.liveDamage?.rows == .full)
+
+        feed.setGrid(TerminalGridSize(cols: 44, rows: 12), model)
+        #expect(sent.of("terminal_input").last?["control"] as? [String: Int] == ["cols": 44, "rows": 12])
+        deliver(socket, #"{"type":"terminal","machine_id":"m","session_id":"pane:w1:p3","epoch":"keyboard","seq":1,"full":true,"cols":44,"rows":12,"data":"JCA="}"#)
+        #expect(feed.screen.count == 12 && feed.content.liveDamage?.rows == .full)
+
+        deliver(socket, #"{"type":"hello","features":["terminal_stream","terminal_control"]}"#)
+        let reconnect = try #require(sent.of("terminal_subscribe").last)
+        #expect(reconnect["epoch"] as? String == "keyboard" && reconnect["after_seq"] as? Int == 1)
+        feed.wantsNativeVT = false
+        feed.setWantsControl(false, model)
+        let release = try #require(sent.of("terminal_subscribe").last)
+        #expect(release["control"] == nil && release["epoch"] == nil)
+        deliver(socket, #"{"type":"terminal","machine_id":"m","session_id":"pane:w1:p3","epoch":"released","seq":1,"full":true,"cols":90,"rows":26,"data":"JCA="}"#)
+        #expect(feed.control == .off && feed.cols == 90 && feed.scrollback.isEmpty && feed.content.liveDamage == nil)
+        feed.stop(model)
+        #expect(sent.of("terminal_unsubscribe").count == 1)
+    }
+
     @Test func aPollingTerminalLeavesItsPageSubscriptionWhenStopped() async throws {
         let (model, socket, sent) = try app()
         let feed = feed(model)
