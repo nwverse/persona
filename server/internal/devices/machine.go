@@ -178,6 +178,10 @@ type Machine struct {
 	// (total/shown/hidden). It is a lock-free atomic pointer so the filter GET never waits on the
 	// personaFilterMu RPC ordering lock; it is cleared when a connection ends or a new one starts.
 	personaFilterCounts atomic.Pointer[devicewire.PersonaFilterCounts]
+	// countsMu guards the stale-while-revalidate metadata below (separate from personaFilterMu).
+	countsMu             sync.Mutex
+	countsAt             time.Time // when personaFilterCounts was last populated
+	countRefreshInFlight bool      // one coalesced background sessions.list refresh per machine
 	// eventRetire admits an ordinary event callback or retires its connection; never lets a retired event follow the replacement.
 	eventRetire sync.Mutex
 	link        *mgrLink      // kind link: the link Persona Link keeps open, nil while there is none

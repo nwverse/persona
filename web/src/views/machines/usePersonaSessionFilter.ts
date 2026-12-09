@@ -61,6 +61,10 @@ export function usePersonaSessionFilter(machineID: string, manager?: string) {
   const legacyPath = withManager(LEGACY_PATH, manager);
   const currentTarget = useRef("");
   currentTarget.current = `${machinePath}\0${legacyPath}`;
+  // The bounded poll is only meaningful for the machine route while the filter is on; event-driven refreshes
+  // (filter events, session hints, focus/visibility) still run for every scope.
+  const pollActiveRef = useRef(false);
+  pollActiveRef.current = value?.scope === "machine" && value.on === true;
 
   useEffect(() => {
     setValue(null);
@@ -99,7 +103,7 @@ export function usePersonaSessionFilter(machineID: string, manager?: string) {
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", schedule);
     const poll = setInterval(() => {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible" && pollActiveRef.current) refresh();
     }, COUNT_POLL_MS);
     return () => {
       offSessions();

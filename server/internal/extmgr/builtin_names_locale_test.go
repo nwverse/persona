@@ -166,3 +166,50 @@ func TestBuiltinConfigFormsFollowUILanguage(t *testing.T) {
 		}
 	}
 }
+
+// TestBuiltinConfigFormTranslationsComplete guards the richer FieldText maps (Japanese titles, enum choice
+// labels, x-confirm text and secret descriptions) so a partial translation map cannot silently drop form text.
+func TestBuiltinConfigFormTranslationsComplete(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	// id -> (Japanese title probe, zh-Hans choice/confirm/secret probes that must appear in the localized schema)
+	cases := []struct {
+		id       string
+		jaTitle  string
+		zhProbes []string
+	}{
+		{cuaExtensionID, "操作できるコンピューター", []string{"自动", "打开后这台 Mac 在扩展开着时一直不会因为空闲锁屏"}},
+		{egoExtensionID, "使用できるブラウザ", []string{"助手每次在浏览器里跑脚本"}},
+		{imessageExtensionID, "読み取る Mac", []string{"完全磁盘访问权限"}},
+		{voiceExtensionID, "サービスアドレス", []string{"OpenAI Realtime（gpt-realtime）"}},
+	}
+	for _, c := range cases {
+		p := h.extensions.reg.Get(c.id)
+		if p == nil {
+			t.Skipf("%s not registered in this build", c.id)
+		}
+		jaRaw, err := json.Marshal(p.L10n.Schema(i18n.Ja, p.Schema))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(jaRaw), c.jaTitle) {
+			t.Errorf("%s Japanese form missing title %q", c.id, c.jaTitle)
+		}
+		zhRaw, err := json.Marshal(p.L10n.Schema(i18n.ZhHans, p.Schema))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, probe := range c.zhProbes {
+			if !strings.Contains(string(zhRaw), probe) {
+				t.Errorf("%s zh-Hans form missing %q", c.id, probe)
+			}
+		}
+	}
+
+	// The voice extension's API-key secret description is localized through the separate Secrets L10n map (the
+	// config schema does not carry secret text); guard that map from going partial.
+	zhVoice := voiceTranslations()[i18n.ZhHans]
+	if zhVoice == nil || zhVoice.Secrets[voiceSecretKey] == nil ||
+		!strings.Contains(zhVoice.Secrets[voiceSecretKey].Description, "作为 Authorization: Bearer 发给服务") {
+		t.Fatalf("voice zh-Hans key secret translation missing: %+v", zhVoice)
+	}
+}

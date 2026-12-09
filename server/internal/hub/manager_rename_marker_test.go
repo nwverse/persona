@@ -100,3 +100,39 @@ func TestBuiltinAssistantRenameMarkerKeepsOwnerChoice(t *testing.T) {
 		t.Fatalf("rename marker not persisted: found=%v custom=%v err=%v", found, custom, err)
 	}
 }
+
+// TestSignInIdentityHonorsRenameMarker covers the sign-in page and mesh branding surface (round-2 finding 5):
+// before the marker, the seed literal is treated as an unrenamed default and suppressed (brand fallback); after an
+// explicit rename marker, the owner's chosen name — even the seed literal itself — reaches customDefaultManagerName
+// and meshSignInIdentity.
+func TestSignInIdentityHonorsRenameMarker(t *testing.T) {
+	h := newTestHub(t)
+	store := newMemManagerStore()
+	h.bus.idents = store
+	ctx := context.Background()
+	if err := store.SaveBusIdentity(ctx, db.BusIdentity{
+		ID: assistantwire.AssistantID, Role: bus.RoleManager, Name: defaultBuiltinMgrName,
+	}, "token-hash"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untouched seed: the sign-in custom name is suppressed and mesh branding stays default (nil record).
+	if got := h.customDefaultManagerName(ctx); got != "" {
+		t.Fatalf("without marker customDefaultManagerName = %q, want empty", got)
+	}
+	if mesh := h.meshSignInIdentity(ctx); mesh != nil {
+		t.Fatalf("without marker mesh identity = %+v, want nil default branding", mesh)
+	}
+
+	// The owner explicitly saved the seed literal as the built-in name (the PATCH handler writes this marker).
+	if err := store.PutSetting(ctx, managerBuiltinNameCustomKey, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.customDefaultManagerName(ctx); got != defaultBuiltinMgrName {
+		t.Fatalf("with marker customDefaultManagerName = %q, want the owner-chosen seed literal", got)
+	}
+	mesh := h.meshSignInIdentity(ctx)
+	if mesh == nil || mesh.AssistantName != defaultBuiltinMgrName {
+		t.Fatalf("with marker mesh identity = %+v, want the owner-chosen name", mesh)
+	}
+}

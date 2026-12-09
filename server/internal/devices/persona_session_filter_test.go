@@ -380,3 +380,54 @@ func TestMachinePersonaFilterCountsClearedOnDetach(t *testing.T) {
 		t.Fatalf("counts not cleared after detach: %+v", c)
 	}
 }
+
+// Round-2 finding 1 (server side): a GET for an on filter with missing/stale cache schedules a coalesced background
+// sessions.list refresh; after the node's hidden total changes (a hidden session starts/exits with no visible-list
+// push), a later GET plus the machine broadcast observes the new count. This must pass against the real server
+// cache/refresh path, not a mocked web fetch.
+func TestMachinePersonaFilterGetTriggersCountRefresh(t *testing.T) {
+	oldTTL := personaFilterCountsTTL
+	personaFilterCountsTTL = 0 // force the stale check on every GET in this test
+	t.Cleanup(func() { personaFilterCountsTTL = oldTTL })
+
+	d, store, m, _ := dirsHub(t)
+	d.opts.Store = personaFilterTestStore{dirsStore{store}}
+	f := connectDirsNode(t, m)
+	supportPersonaFilter(m)
+	f.personaFilter = &devicewire.PersonaFilterCounts{On: true, Total: 7, Shown: 4, Hidden: 3}
+	if err := d.opts.Store.PutSetting(t.Context(), personaSessionFilterMachineKey(m.cfg.ID), true); err != nil {
+		t.Fatal(err)
+	}
+	mux := d.Handler(http.NotFoundHandler())
+	path := "/api/v1/machines/" + m.cfg.ID + "/persona-session-filter"
+
+	beforeBroadcasts := len(d.host().broadcastsOf("persona_session_filter"))
+
+	// The first GET may answer before the async refresh lands; the triggered refresh stores the node accounting and
+	// broadcasts, so polling GETs eventually expose hidden=3.
+	eventually(t, 5*time.Second, "GET exposes the refreshed hidden count", func() bool {
+		code, body := call(t, mux, "GET", path, "")
+		if code != http.StatusOK {
+			return false
+		}
+		h, ok := body["hidden_count"].(float64)
+		return ok && h == 3
+	})
+	if got := len(d.host().broadcastsOf("persona_session_filter")); got <= beforeBroadcasts {
+		t.Fatalf("expected a count-change broadcast after the GET refresh: before=%d after=%d", beforeBroadcasts, got)
+	}
+
+	// The node's hidden inventory changes without a visible-list push; the next stale GET triggers a refresh that
+	// observes the new hidden total.
+	f.mu.Lock()
+	f.personaFilter = &devicewire.PersonaFilterCounts{On: true, Total: 10, Shown: 1, Hidden: 9}
+	f.mu.Unlock()
+	eventually(t, 5*time.Second, "GET exposes the changed hidden count", func() bool {
+		code, body := call(t, mux, "GET", path, "")
+		if code != http.StatusOK {
+			return false
+		}
+		h, ok := body["hidden_count"].(float64)
+		return ok && h == 9
+	})
+}
