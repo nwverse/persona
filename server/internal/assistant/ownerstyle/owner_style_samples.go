@@ -105,12 +105,6 @@ func (c *Component) ownerStyleSamples(ctx context.Context, source, conversationI
 	return c.ownerStyleGuidance(ctx, source, conversationID).Samples
 }
 
-// ownerStyleSamplesWithVisibility uses an already-loaded fresh visibility config
-// from the caller (draftReply / startInboxAgents) so no duplicate config RPC is needed.
-func (c *Component) ownerStyleSamplesWithVisibility(ctx context.Context, target Target, visCfg *assistantwire.InboxVisibilityConfig) []string {
-	return c.GuidanceWithVisibility(ctx, target, visCfg).Samples
-}
-
 // ownerStyleGuidance resolves pure human-typed owner style samples and falls back to the
 // matching KB chat/contact communication_style when fewer than 3 pure human samples exist.
 func (c *Component) ownerStyleGuidance(ctx context.Context, source, conversationID string) Guidance {
@@ -1424,7 +1418,7 @@ func isPrimaryOwnerStyleChat(c *kb.Chat, target Target) bool {
 
 // resolveOwnerStyleColdStartProfile finds an exact, unambiguous KB chat or contact
 // communication_style for cold-start fallback (< 3 pure human samples).
-// Callers must have already enforced ownerStyleVisibilityExcluded for target/chats.
+// Callers must have already enforced VisibilityExcluded for target/chats.
 func (s *Component) resolveOwnerStyleColdStartProfile(
 	ctx context.Context,
 	e *kb.Engine,
