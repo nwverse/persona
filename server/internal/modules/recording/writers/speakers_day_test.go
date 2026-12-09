@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // daySpeakerUpload is a day recording with three long lines on the hour and coverage past that hour, so the recap
@@ -113,12 +114,12 @@ func TestExtensionSpeakerSourceAcceptedForDayAndHubMeeting(t *testing.T) {
 	mustPut(t, day, dayID, daySpeakerUpload(), now)
 	dayReq := daySpeakerImport()
 	dayReq.Run = "extension-day-run"
-	dayReq.Source = SpeakerSourceExtension
+	dayReq.Source = recordingwire.SpeakerSourceExtension
 	if changed, err := day.ImportSpeakerTurns(dayID, dayReq, now); err != nil || !changed {
 		t.Fatalf("extension source on a day recording: changed=%v err=%v", changed, err)
 	}
 	d, err := day.Get(KindRecording, dayID, 0)
-	if err != nil || d.Speakers == nil || d.Speakers.Source != SpeakerSourceExtension {
+	if err != nil || d.Speakers == nil || d.Speakers.Source != recordingwire.SpeakerSourceExtension {
 		t.Fatalf("day detail source: %+v %v", d.Speakers, err)
 	}
 	bad := dayReq
@@ -133,12 +134,12 @@ func TestExtensionSpeakerSourceAcceptedForDayAndHubMeeting(t *testing.T) {
 	setupHubSpeakersMeeting(t, meeting, recID, meetingNow)
 	meetingReq := daySpeakerImport()
 	meetingReq.Run = "extension-meeting-run"
-	meetingReq.Source = SpeakerSourceExtension
+	meetingReq.Source = recordingwire.SpeakerSourceExtension
 	if changed, err := meeting.ImportSpeakerTurns(recID, meetingReq, meetingNow); err != nil || !changed {
 		t.Fatalf("extension source on a hub meeting: changed=%v err=%v", changed, err)
 	}
 	md, err := meeting.Get(KindRecording, recID, 0)
-	if err != nil || md.Speakers == nil || md.Speakers.Source != SpeakerSourceExtension {
+	if err != nil || md.Speakers == nil || md.Speakers.Source != recordingwire.SpeakerSourceExtension {
 		t.Fatalf("meeting detail source: %+v %v", md.Speakers, err)
 	}
 }
