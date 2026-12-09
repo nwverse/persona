@@ -328,7 +328,7 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
           </svg>
         )}
         {width === 0 && <div style={{ height: totalH }} />}
-        {hover !== null && width > 0 && (kind === "candlestick" ? <CandleTip item={item} at={hover} x={xs[hover]} width={width} /> : <Tip item={item} at={hover} x={xs[hover]} width={width} colors={colors} kind={kind} stacked={stacked} />)}
+        {hover !== null && width > 0 && (kind === "candlestick" ? <CandleTip item={item} at={hover} x={xs[hover]} plotW={plotW} /> : <Tip item={item} at={hover} x={xs[hover]} plotW={plotW} colors={colors} kind={kind} stacked={stacked} />)}
         {/* the same numbers as a table, for screen readers (in a div: a table grows past sr-only's 1px) */}
         <div className="sr-only">{kind === "candlestick" ? <CandleTable item={item} /> : <SeriesTable item={item} />}</div>
       </div>
@@ -411,24 +411,24 @@ function CandleTable({ item }: { item: UIItem }) {
   );
 }
 
-// one size for the card (the label over it smaller), tight rows, the dark tooltip colors and a raised shadow: light
-// enough to read the lines around it
+// one type size for the whole card (the text-submeta token; the label over the rows muted), tight rows, the dark
+// tooltip colors and a raised shadow: light enough to read the lines around it
 const tipClass = "pointer-events-none absolute left-0 top-0 z-10 min-w-[96px] rounded-[8px] border border-tooltip-border bg-tooltip-bg px-2 py-1.5 text-submeta leading-tight whitespace-nowrap text-tooltip-fg shadow-raised";
 
 /**
  * The read-out at a label: the label, then per series its swatch, name (muted) and value (in a column on the right).
  * Lines and unstacked areas are listed from the highest value down, as their dots stand; the swatches keep the
- * legend's colors.
+ * legend's colors. Placed within the plot, so the axis numbers on its right stay readable.
  */
-function Tip({ item, at, x, width, colors, kind, stacked }: { item: UIItem; at: number; x: number; width: number; colors: string[]; kind: XYKind; stacked: boolean }) {
+function Tip({ item, at, x, plotW, colors, kind, stacked }: { item: UIItem; at: number; x: number; plotW: number; colors: string[]; kind: XYKind; stacked: boolean }) {
   const series = item.series ?? [];
   const points = series.map((s) => s.points[at]);
   const order = readoutOrder(points.map((p) => p?.value), series.map((s) => s.name), kind === "line" || (kind === "area" && !stacked));
   const label = series[0]?.points[at]?.label ?? "";
   const rows = order.map((k) => [series[k]?.name ?? "", pointText(points[k]!, item.unit)] as const);
   return (
-    <div role="status" className={tipClass} style={glide(tipTransform(x, width, tipWidth(label, rows)))}>
-      <div className="mb-0.5 text-[11px] text-tooltip-muted tabular-nums">{label}</div>
+    <div role="status" className={tipClass} style={glide(tipTransform(x, plotW, tipWidth(label, rows)))}>
+      <div className="mb-0.5 text-tooltip-muted tabular-nums">{label}</div>
       {order.map((k, i) => (
         <div key={k} className="flex items-center gap-1.5">
           {kind === "bar" || kind === "area" ? <span aria-hidden className="inline-block size-2 shrink-0 rounded-[2px]" style={{ background: colors[k] }} /> : <span aria-hidden className="inline-block h-[2px] w-2.5 shrink-0 rounded-full" style={{ background: colors[k] }} />}
@@ -441,13 +441,13 @@ function Tip({ item, at, x, width, colors, kind, stacked }: { item: UIItem; at: 
 }
 
 /** A candle's read-out: its label, then open, high, low, close and the volume. */
-function CandleTip({ item, at, x, width }: { item: UIItem; at: number; x: number; width: number }) {
+function CandleTip({ item, at, x, plotW }: { item: UIItem; at: number; x: number; plotW: number }) {
   const p = item.series?.[0]?.points[at];
   if (!p) return null;
   const facts = candleFacts(p, item.unit);
   return (
-    <div role="status" className={tipClass} style={glide(tipTransform(x, width, tipWidth(p.label, facts)))}>
-      <div className="mb-0.5 text-[11px] text-tooltip-muted tabular-nums">{p.label}</div>
+    <div role="status" className={tipClass} style={glide(tipTransform(x, plotW, tipWidth(p.label, facts)))}>
+      <div className="mb-0.5 text-tooltip-muted tabular-nums">{p.label}</div>
       <dl className="grid grid-cols-[auto_auto] gap-x-3">
         {facts.map(([k, v]) => (
           <div key={k} className="contents">

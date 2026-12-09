@@ -69,9 +69,9 @@ export function tipWidth(header: string, rows: readonly (readonly [string, strin
 }
 
 /**
- * Where the read-out goes beside the crosshair at `x` in a box `width` wide, as a CSS transform: to its right, and to
- * its left only when it would run past the right edge, so it never covers the pointer; a box too narrow for either side
- * keeps it inside on the roomier one. The left side is placed by the read-out's own width (100%), not the estimate, so
+ * Where the read-out goes beside the crosshair at `x` in a plot `width` wide (without the axis numbers on its right,
+ * which it must not cover), as a CSS transform: to its right, and to its left only when it would run past the plot's
+ * right edge, so it never covers the pointer; a plot too narrow for either side keeps it inside on the roomier one. The left side is placed by the read-out's own width (100%), not the estimate, so
  * its gap to the crosshair is exact; a transition between the two glides across.
  */
 export function tipTransform(x: number, width: number, tipW: number): string {

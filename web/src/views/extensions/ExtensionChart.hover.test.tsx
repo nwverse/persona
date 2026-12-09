@@ -114,6 +114,19 @@ describe("a line chart's hover read-out", () => {
     expect(svg().querySelector<SVGLineElement>("g[pointer-events='none'] line")!.style.transition).toBe("");
   });
 
+  it("flips the card left before it reaches the axis numbers", () => {
+    // eight labels 40px apart; at the fifth (x 166) the ~122px card fits right of the crosshair in the whole box (320)
+    // but not in the plot (292, the axis numbers right of it), so it goes left
+    const eight = Array.from({ length: 8 }, (_, i) => `${String(i * 3).padStart(2, "0")}:00`);
+    const item: UIItem = { ...cpu, series: series.map((s) => ({ name: s.name, color: s.color, points: eight.map((label, i) => ({ label, value: s.values[i % 4] })) })) };
+    act(() => root.render(<ExtensionChart item={item} />));
+    act(() => hit().dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 166 })));
+    expect(tip()!.firstElementChild!.textContent).toBe("12:00");
+    expect(tip()!.getAttribute("style")).toContain("calc(156px - 100%)");
+    act(() => hit().dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 86 })));
+    expect(tip()!.getAttribute("style")).toContain("translate3d(96px");
+  });
+
   it("keeps a stacked chart's rows in drawing order", () => {
     act(() => root.render(<ExtensionChart item={{ ...cpu, kind: "area", stacked: true }} />));
     hoverAt(xAt(1));
