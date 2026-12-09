@@ -112,7 +112,7 @@ private struct HeldMessageSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(text).font(Theme.Font.body).textSelection(.enabled).readingContent()
+                Text(text).font(Theme.Font.body).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding()
             }
             .navigationTitle(String(localized: "Message [Held Message]"))

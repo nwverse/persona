@@ -82,11 +82,12 @@ final class HeldMessageCardTests: XCTestCase {
         XCTAssertEqual(answers.first?["dismiss"] as? Bool, true)
     }
 
-    /// Every state there is a hub for, in each look and size; also the card in Beautiful UI and the whole message's sheet.
+    /// Every state, in each look and size; also the card in Beautiful UI and the whole message's sheet.
     @MainActor func testShots() async throws {
-        let states = [("before", "PERSONA_HELD_BEFORE_HUB"), ("after", "PERSONA_HELD_HUB"), ("unknown", "PERSONA_HELD_UNKNOWN_HUB"),
-                      ("nokeys", "PERSONA_HELD_NOKEYS_HUB")].compactMap { state, variable in env[variable].map { (state, $0) } }
-        guard !states.isEmpty else { throw XCTSkip("needs PERSONA_HELD_HUB and the others: mock_hub.py with MOCK_SCREEN_HELD") }
+        let states = try [("before", UITestHub.url("PERSONA_HELD_BEFORE_HUB", flags: "MOCK_SCREEN_HELD=before")),
+                          ("after", UITestHub.url("PERSONA_HELD_HUB", flags: "MOCK_SCREEN_HELD=after")),
+                          ("unknown", UITestHub.url("PERSONA_HELD_UNKNOWN_HUB", flags: "MOCK_SCREEN_HELD=unknown")),
+                          ("nokeys", UITestHub.url("PERSONA_HELD_NOKEYS_HUB", flags: "MOCK_SCREEN_HELD=nokeys"))]
         for (state, hub) in states {
             for look in (env["PERSONA_LOOKS"] ?? "light,dark").split(separator: ",").map(String.init) {
                 for size in (env["PERSONA_SIZES"] ?? "L,XXXL").split(separator: ",").map(String.init) {
