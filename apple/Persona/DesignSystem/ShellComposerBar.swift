@@ -535,6 +535,9 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
     }
 
     private func enlarge() {
+        // A hold on the field is still down (#27743): it ends here with what it heard in the draft, so the finger
+        // lifting later can't write the pre-hold draft back over the page's edits.
+        hold.close(dictation, text: $text, reduceMotion: reduceMotion)
         // What the keyboard is still composing goes into the draft first: the page's editor is another text view (#2203).
         if focused.wrappedValue {
             TypedText.commitFocused(into: $text)

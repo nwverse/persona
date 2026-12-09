@@ -30,6 +30,26 @@ struct ComposerFieldHoldRuleTests {
             #expect(ComposerFieldHold.outcome(releasedAt: t) == DictationHold.onRelease(t, velocity: .zero))
         }
     }
+
+    /// A short fast flick left cancels a field hold as it does the mic (#27743): the touch view's release velocity
+    /// reaches the outcome.
+    @Test func shortFastLeftFlickCancelsThroughReleaseVelocity() {
+        // 30 points left in 16 ms: under the cancel distance, well over the flick speed.
+        let velocity = ComposerFieldHold.releaseVelocity(
+            from: CGPoint(x: 200, y: 400), at: 1.000, to: CGPoint(x: 170, y: 400), at: 1.016)
+        #expect(velocity.width < -Theme.Hold.flickSpeed)
+        let slid = CGSize(width: -30, height: 0)
+        #expect(ComposerFieldHold.outcome(releasedAt: slid) == .keep)
+        #expect(ComposerFieldHold.outcome(releasedAt: slid, velocity: velocity) == .cancel)
+        #expect(ComposerFieldHold.outcome(releasedAt: slid, velocity: velocity) == DictationHold.onRelease(slid, velocity: velocity))
+        // A slow drift the same distance keeps the words.
+        let slow = ComposerFieldHold.releaseVelocity(
+            from: CGPoint(x: 200, y: 400), at: 1.0, to: CGPoint(x: 170, y: 400), at: 1.5)
+        #expect(ComposerFieldHold.outcome(releasedAt: slid, velocity: slow) == .keep)
+        // Samples too close in time (or out of order) give no velocity rather than a spike.
+        #expect(ComposerFieldHold.releaseVelocity(from: .zero, at: 1, to: CGPoint(x: -5, y: 0), at: 1) == .zero)
+        #expect(ComposerFieldHold.releaseVelocity(from: .zero, at: 2, to: CGPoint(x: -5, y: 0), at: 1) == .zero)
+    }
 }
 
 /// One touch on the unfocused field (`ComposerFieldPress`): pressed at once, tap, hold, drift and system cancel.
@@ -193,6 +213,27 @@ struct ComposerHoldTests {
         #expect(hold.begin(dictation, text: text, reduceMotion: true))
         #expect(!hold.holding)
         #expect(draft == "草稿")
+    }
+
+    /// The page editor opening mid-hold closes it (#27743): what was heard lands in the draft now, and the finger's
+    /// later lift can't overwrite the editor's edits with the pre-hold draft.
+    @Test func closingForTheEditorKeepsTheWordsAndALaterLiftChangesNothing() {
+        let dictation = StandInDictation(streamed: "听到的话")
+        let hold = ComposerHold()
+        var draft = "草稿"
+        let text = Binding(get: { draft }, set: { draft = $0 })
+
+        #expect(hold.begin(dictation, text: text, reduceMotion: true))
+        hold.close(dictation, text: text, reduceMotion: true)
+        #expect(!hold.holding)
+        #expect(draft == "草稿 听到的话")
+
+        draft = "在编辑页里改过的"
+        hold.finish(.keep, dictation, text: text, reduceMotion: true)
+        #expect(draft == "在编辑页里改过的")
+        hold.close(dictation, text: text, reduceMotion: true)
+        #expect(draft == "在编辑页里改过的")
+        #expect(dictation.stops == [false])
     }
 
     @Test func fieldPressedFollowsTheFinger() {

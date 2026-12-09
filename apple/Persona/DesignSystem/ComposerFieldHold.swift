@@ -13,6 +13,8 @@ nonisolated extension Theme {
         /// How long a press on the unfocused field waits before it turns into a hold (`ComposerFieldPress`): shorter
         /// than the mic's `Theme.Hold.delay`, as the field's whole width is the target and a tap only focuses it.
         static let delay: Duration = .milliseconds(220)
+        /// Shortest gap between two touch samples the release velocity is measured over (seconds).
+        static let minSampleInterval: TimeInterval = 0.004
     }
 }
 
@@ -27,6 +29,15 @@ nonisolated enum ComposerFieldHold {
     /// drops what was heard and any other release puts it into the draft (`DictationHold.onRelease`).
     static func outcome(releasedAt translation: CGSize, velocity: CGSize = .zero) -> DictationHold.Outcome {
         DictationHold.onRelease(translation, velocity: velocity)
+    }
+
+    /// The finger's speed as it lifts, in points per second (negative leftward), from its last two samples: what a drag
+    /// gesture reports as velocity, so a short fast flick left drops the words as it does on the mic (#27743). Samples
+    /// too close in time (or out of order) give zero rather than a spike.
+    static func releaseVelocity(from: CGPoint, at start: TimeInterval, to end: CGPoint, at stop: TimeInterval) -> CGSize {
+        let dt = stop - start
+        guard dt >= Theme.FieldHold.minSampleInterval else { return .zero }
+        return CGSize(width: (end.x - from.x) / dt, height: (end.y - from.y) / dt)
     }
 }
 
@@ -154,8 +165,9 @@ struct ComposerFieldHoldCatcher: View {
                     hold.finish(outcome, dictation, text: text, reduceMotion: reduceMotion)
                 }
             },
-            release: { translation in
-                hold.finish(ComposerFieldHold.outcome(releasedAt: translation), dictation, text: text, reduceMotion: reduceMotion)
+            release: { translation, velocity in
+                let outcome = ComposerFieldHold.outcome(releasedAt: translation, velocity: velocity)
+                hold.finish(outcome, dictation, text: text, reduceMotion: reduceMotion)
             },
             tap: tap
         )
@@ -190,7 +202,9 @@ final class ComposerFieldTouchView: UIView {
         /// Start the hold; false when it was refused (a live call).
         var begin: () -> Bool = { false }
         var move: (CGSize) -> Void = { _ in }
-        var release: (CGSize) -> Void = { _ in }
+        /// The hold ended: where the finger is from where the hold began, and its velocity as it lifted (zero when the
+        /// system took the touch).
+        var release: (CGSize, CGSize) -> Void = { _, _ in }
         var tap: () -> Void = {}
     }
 
@@ -207,6 +221,9 @@ final class ComposerFieldTouchView: UIView {
     private let claim = ComposerFieldClaim()
     private weak var touch: UITouch?
     private var start: CGPoint = .zero
+    /// The touch's last two samples (location in the window, timestamp), oldest first, for the release velocity: the
+    /// lift often lands where the last move did, so it is measured from the sample before that.
+    private var samples: [(CGPoint, TimeInterval)] = []
     private var timer: Task<Void, Never>?
 
     override init(frame: CGRect) {
@@ -226,6 +243,7 @@ final class ComposerFieldTouchView: UIView {
         guard touch == nil, let first = touches.first else { return }
         touch = first
         start = first.location(in: nil)
+        samples = [(start, first.timestamp)]
         press.down()
         events.pressed(true)
         syncInteraction()
@@ -239,6 +257,7 @@ final class ComposerFieldTouchView: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch, touches.contains(touch) else { return }
+        samples = Array((samples + [(touch.location(in: nil), touch.timestamp)]).suffix(2))
         let wasPressed = press.isPressed
         if let hold = press.move(translation(of: touch)) { events.move(hold) }
         if wasPressed, !press.isPressed {
@@ -250,7 +269,10 @@ final class ComposerFieldTouchView: UIView {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch, touches.contains(touch) else { return }
-        finish(press.up(translation(of: touch)))
+        let from = samples.first ?? (start, touch.timestamp)
+        let velocity = ComposerFieldHold.releaseVelocity(
+            from: from.0, at: from.1, to: touch.location(in: nil), at: touch.timestamp)
+        finish(press.up(translation(of: touch)), velocity: velocity)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -278,7 +300,7 @@ final class ComposerFieldTouchView: UIView {
         }
     }
 
-    private func finish(_ outcome: ComposerFieldPress.Outcome) {
+    private func finish(_ outcome: ComposerFieldPress.Outcome, velocity: CGSize = .zero) {
         timer?.cancel()
         timer = nil
         touch = nil
@@ -288,7 +310,7 @@ final class ComposerFieldTouchView: UIView {
         switch outcome {
         case .none: break
         case .tap: events.tap()
-        case .release(let translation): events.release(translation)
+        case .release(let translation): events.release(translation, velocity)
         }
     }
 

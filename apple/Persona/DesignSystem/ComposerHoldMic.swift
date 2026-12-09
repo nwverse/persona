@@ -61,6 +61,12 @@ final class ComposerHold {
         end(reduceMotion: reduceMotion)
     }
 
+    /// Something else takes the draft while the finger is still down (the page editor opening, #27743): the hold ends
+    /// now, what was heard kept after the draft, and the finger's later lift finds nothing to finish.
+    func close(_ dictation: any DictationStarting, text: Binding<String>, reduceMotion: Bool) {
+        finish(.keep, dictation, text: text, reduceMotion: reduceMotion)
+    }
+
     /// The field's pressed look follows the finger; written only when it changes, so a move redraws nothing.
     func setFieldPressed(_ pressed: Bool) {
         if fieldPressed != pressed { fieldPressed = pressed }
@@ -124,6 +130,33 @@ struct ComposerHoldMic: View {
 
     private func tapped() {
         if let tap { tap() } else { dictation.toggle(into: $text, hints: hints) }
+    }
+}
+
+/// The held transcript's top edge fades over `Theme.Size.fadeEdge` once older lines have scrolled up past it (#27743),
+/// so a line cut there reads as "more above"; words that fit are drawn as they are, with no mask at all.
+private struct TranscriptTopFade: ViewModifier {
+    @State private var scrolled = false
+    @State private var height: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: [CGFloat].self) { g in
+                [g.contentOffset.y + g.contentInsets.top, g.containerSize.height]
+            } action: { _, now in
+                scrolled = now[0] > 1
+                height = now[1]
+            }
+            .mask {
+                if scrolled, height > 0 {
+                    let f = min(Theme.Size.fadeEdge / height, 0.4)
+                    LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: f),
+                                           .init(color: .black, location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                } else {
+                    Rectangle()
+                }
+            }
     }
 }
 
@@ -200,6 +233,7 @@ struct ComposerHoldOverlay: View {
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .defaultScrollAnchor(.bottom)
+        .modifier(TranscriptTopFade())
         .frame(maxHeight: transcriptMax)
     }
 
