@@ -554,10 +554,18 @@ func (h *serviceHost) MachineByName(ctx context.Context, id string) (assistantwi
 	return assistantwire.Device{}, false
 }
 
-// AdmissionLauncherGroups: the root's admission settings as these tests leave them, none saved: no launcher groups,
-// and admission on (Service.admissionLauncherGroups on the zero AdmissionSettings).
-func (h *serviceHost) AdmissionLauncherGroups(context.Context) ([]LauncherGroup, bool) {
-	return nil, true
+// AdmissionLauncherGroups is the root's admissionLauncherGroups: the launcher groups of the admission setting as
+// saved, and whether the gate is on (Enabled nil means on). With no store, nothing saved or a store that cannot be
+// read, that is the zero AdmissionSettings: no launcher groups and the gate on (Service.admissionSettings, whose
+// cache these tests never fill). The root reads this key; a test that saves it gets its own groups here too.
+func (h *serviceHost) AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool) {
+	var v assistantwire.AdmissionSettings
+	if st := h.Store(); st != nil {
+		if _, err := st.Setting(ctx, "assistant.admission", &v); err != nil {
+			v = assistantwire.AdmissionSettings{}
+		}
+	}
+	return v.LauncherGroups, v.Enabled == nil || *v.Enabled
 }
 
 // OrcaChatDefault: the root's test Service is given no OrcaChats (Options{}), so no computer starts New Agents as Orca
