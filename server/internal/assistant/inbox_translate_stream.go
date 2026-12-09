@@ -340,7 +340,7 @@ func segmentKey(fingerprint, target string, b segBlock) string {
 func (s *Service) cachedSegments(j *replyTranslation, blocks []segBlock, fingerprint, target string) []segBlock {
 	var todo []segBlock
 	for _, b := range blocks {
-		if done, ok := s.inbox.translations.get(segmentKey(fingerprint, target, b)); ok {
+		if done, ok := s.translations.get(segmentKey(fingerprint, target, b)); ok {
 			j.add(segEnd(b, done))
 			continue
 		}
@@ -455,7 +455,7 @@ func (s *Service) translateBatch(ctx context.Context, j *replyTranslation, block
 			}
 			done[id] = true
 			translated++
-			s.inbox.translations.put(segmentKey(fingerprint, target, b), finished)
+			s.translations.put(segmentKey(fingerprint, target, b), finished)
 			j.add(segEnd(b, finished))
 		})
 		// The effort is the Translation row's, as text and mail translation send it (#21578): thinking is off only

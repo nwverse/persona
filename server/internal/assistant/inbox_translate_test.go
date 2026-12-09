@@ -71,7 +71,7 @@ func TestNewMailIsTranslatedBeforeItIsOpened(t *testing.T) {
 		t.Fatal("bad json")
 	}
 	// Opening the mail (POST /api/v1/translate/mail) finds the stored translation, by the same model only.
-	h.Service.inbox.translations = translateCache{} // not from the cache: from the item
+	h.Service.translations = translateCache{} // not from the cache: from the item
 	ref := assistantwire.InboxMailRef{AccountID: "a", UID: 7, Mailbox: "INBOX"}
 	if got, err := h.Service.translateMail(ctx, ref, "zh-Hans"); err != nil || got.Subject != "设计评审能改期吗？" || got.ModelFingerprint != fp1 || translated() != 1 {
 		t.Fatalf("opened: %+v %v (%d asked)", got, err, translated())

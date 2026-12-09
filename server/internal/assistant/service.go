@@ -174,6 +174,8 @@ type Service struct {
 	orcaChats OrcaChats
 	// replyTranslations are the replies being translated block by block, and those just done (inbox_translate_stream.go).
 	replyTranslations replyTranslations
+	// translations are the translations made, by model, text or mail and language (inbox_translate.go).
+	translations translateCache
 	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,

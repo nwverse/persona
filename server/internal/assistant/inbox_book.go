@@ -54,8 +54,6 @@ type inboxBook struct {
 	folderCfgMu           sync.Mutex // one read-change-save of the folder settings at a time (inbox_folders.go)
 	foldering             sync.Mutex // one folder pass at a time
 	cardSends             cardLocks  // a message card's id → the lock its "Send" holds (sendFromCard)
-	// translations are the translations made, by model, text or mail and language (inbox_translate.go).
-	translations translateCache
 
 	// What the rounds and the hub's settings said of the sources (under srcMu, which is taken after mu when both
 	// are): the plugins' connectors (their new items are triaged before they enter; InboxConfig.Extensions names them
