@@ -176,12 +176,8 @@ func (s *Service) conversationTopicProofFromItems(ctx context.Context, resolved 
 			}
 		}
 	}
-	if topic.TodoID != "" {
-		if err := s.ensureTodosLoaded(ctx); err == nil {
-			if todo, ok := s.todoNow(topic.TodoID); ok && todo.MergedInto == "" && todo.CancelledAt == nil {
-				return "todo"
-			}
-		}
+	if topic.TodoID != "" && s.conversationTopicTodoOpen(ctx, topic.TodoID) {
+		return "todo"
 	}
 	topicTargetID := s.normalizeConversationTopicTarget(ctx, resolved, topic.TargetConversationID, topic.SourceItemID, items)
 	if topicTargetID == "" {

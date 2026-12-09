@@ -16,6 +16,12 @@ func (s *Service) conversationTopicRequestMachine(ctx context.Context, id string
 	return s.directionMachine(ctx, s.settings(ctx), id)
 }
 
+// conversationTopicBoardPersistent says whether the board of machine's conversation id outlives the conversation, with
+// the settings as they are now.
+func (s *Service) conversationTopicBoardPersistent(ctx context.Context, machine, id string) bool {
+	return s.conversationTopicPersistent(ctx, s.settings(ctx), machine, id)
+}
+
 func (s *Service) conversationTopicPersistent(ctx context.Context, cfg Settings, machine, id string) bool {
 	if id == "" || machine == "" {
 		return false

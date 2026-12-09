@@ -16,10 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -299,28 +297,6 @@ func (s *Service) conversationTopicsClearBackoff(key db.AssistantConversationTop
 	delete(b.backoff, jobKey)
 	b.stopTimerLocked(jobKey)
 	b.mu.Unlock()
-}
-
-func isConversationTopicHistoryNotReady(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if isLogicalRefusal(err, "missing_generation") ||
-		errors.Is(err, errHistoryGenerationUnavailable) ||
-		errors.Is(err, db.ErrConversationHistoryChanged) ||
-		errors.Is(err, db.ErrConversationSwitchBusy) {
-		return true
-	}
-	var callErr *rpc.Error
-	if errors.As(err, &callErr) {
-		if callErr.Code == "missing_generation" {
-			return true
-		}
-		if callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation") {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Service) deferConversationTopicHistoryNotReady(resolved conversationTopicResolved,
@@ -1070,7 +1046,7 @@ func (s *Service) organizeConversationTopicsWithOptions(ctx context.Context, res
 		Freshness: board.Freshness, UpdatedAt: board.UpdatedAt}); err != nil {
 		return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicBoardInvalid, err)
 	}
-	topicprogress.Enrich(ctx, history.items, reconciled.topics, board, conversationTopicJourneyReader(s))
+	topicprogress.Enrich(ctx, history.items, reconciled.topics, board, s.conversationTopicTodoJourney)
 	updated, err := topicprogress.Apply(ctx, resolved.store, resolved.key, expected, board, reconciled.topics, reconciled.pruned...)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {
 		s.conversationTopicsDirty(resolved.key)

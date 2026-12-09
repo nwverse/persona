@@ -60,12 +60,12 @@ func (s *Service) ensureConversationTopicsLogical(ctx context.Context, st conver
 		sourceEngine = proto.AssistantExecutionIdentity(sessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
 	}
 	if sourceEngine == "" {
-		cfg := s.settings(ctx)
-		agent := s.models().LauncherAgent(ctx, machine, cfg.Launcher)
+		launcher := s.conversationTopicLauncher(ctx)
+		agent := s.models().LauncherAgent(ctx, machine, launcher)
 		if models.AssistantKind(agent) == "" {
 			agent = "claude"
 		}
-		sourceEngine = proto.AssistantExecutionIdentity(agent, "", "", cfg.Launcher)
+		sourceEngine = proto.AssistantExecutionIdentity(agent, "", "", launcher)
 	}
 	var historyGen string
 	if hs, ok := s.store().(conversationHistoryStore); ok {
@@ -83,14 +83,7 @@ func (s *Service) ensureConversationTopicsLogical(ctx context.Context, st conver
 	if historyGen == "" {
 		return nil, errors.Join(errConversationTopicsUnavailable, errHistoryGenerationUnavailable)
 	}
-	if known && !row.LogicalPlaceholder && s.isAssistantRow(row) {
-		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: runSpace(row)}})
-	} else {
-		cfg := s.settings(ctx)
-		if id == cfg.Main && machine == cfg.mainRouteMachine() {
-			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: ""}})
-		}
-	}
+	s.conversationTopicNoteSpace(ctx, machine, id, row, known)
 	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, historyGen, s.physicalAliases(machine)); err != nil {
 		if errors.Is(err, db.ErrConversationDeleted) {
 			return nil, errConversationTopicsNotFound
@@ -136,15 +129,9 @@ func (s *Service) resolveConversationTopicsMode(ctx context.Context, machine, id
 	}
 	space, known := s.logicalConversationSpace(ctx, c)
 	if !known {
-		if row, ok := s.historySession(ctx, c.MachineID, c.SessionID); ok && !row.LogicalPlaceholder && s.isAssistantRow(row) {
-			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: c.MachineID, SessionID: c.SessionID, Space: runSpace(row)}})
+		row, listed := s.historySession(ctx, c.MachineID, c.SessionID)
+		if s.conversationTopicNoteSpace(ctx, c.MachineID, c.SessionID, row, listed) {
 			space, known = s.logicalConversationSpace(ctx, c)
-		} else {
-			cfg := s.settings(ctx)
-			if c.SessionID == cfg.Main && c.MachineID == cfg.mainRouteMachine() {
-				s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: c.MachineID, SessionID: c.SessionID, Space: ""}})
-				space, known = s.logicalConversationSpace(ctx, c)
-			}
 		}
 	}
 	if !known {
@@ -168,13 +155,12 @@ func (s *Service) conversationTopicsFromRequestEnsuringLogical(ctx context.Conte
 
 func (s *Service) conversationTopicsEmptyRead(ctx context.Context, machine, id string) assistantwire.ConversationTopicsRead {
 	lang := s.lang(ctx)
-	cfg := s.settings(ctx)
 	return assistantwire.ConversationTopicsRead{
 		Capability: assistantwire.ConversationTopicsAvailable,
 		Labels:     conversationTopicLabels(lang),
 		Board: &assistantwire.ConversationTopicBoard{
 			LogicalConversationID: wireids.ConversationID(id),
-			Persistent:            s.conversationTopicPersistent(ctx, cfg, machine, id),
+			Persistent:            s.conversationTopicBoardPersistent(ctx, machine, id),
 			Freshness:             "unknown",
 			Topics:                []assistantwire.ConversationTopic{},
 		},
@@ -218,10 +204,9 @@ func (s *Service) conversationTopicSource(ctx context.Context, resolved conversa
 func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) assistantwire.ConversationTopicsRead {
 	lang := s.lang(ctx)
 	out := assistantwire.ConversationTopicsRead{Capability: assistantwire.ConversationTopicsAvailable, Labels: conversationTopicLabels(lang)}
-	cfg := s.settings(ctx)
 	board := &assistantwire.ConversationTopicBoard{
 		LogicalConversationID: wireids.ConversationID(resolved.key.LogicalConversationID),
-		Persistent:            s.conversationTopicPersistent(ctx, cfg, resolved.logical.MachineID, resolved.logical.SessionID),
+		Persistent:            s.conversationTopicBoardPersistent(ctx, resolved.logical.MachineID, resolved.logical.SessionID),
 		Freshness:             "unknown", Topics: []assistantwire.ConversationTopic{},
 	}
 	out.Board = board
