@@ -4,9 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -119,33 +118,19 @@ func TestTurnResumeCurrentRefusesLiveProcessAndUserStop(t *testing.T) {
 
 func TestTurnResumeClaudeToolArgsDisableAllTools(t *testing.T) {
 	args := turnResumeClaudeToolArgs()
-	joined := strings.Join(args, " ")
-	for _, want := range []string{"--strict-mcp-config", `{"mcpServers":{}}`, "--tools", "", "--disallowedTools", "*"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("restricted args %q lack %q", args, want)
-		}
+	want := []string{"--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config", "--tools", "", "--disallowedTools", "*"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("restricted args = %q, want %q", args, want)
 	}
 }
 
 func waitTurnResumeTestRunner(t *testing.T, n *Node, id string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitFor(t, "the old assistant process and its runner slot to exit", func() bool {
 		n.mu.Lock()
 		p := n.procs[id]
 		alive := p != nil && p.alive()
 		n.mu.Unlock()
-		slot := runnerSlots.owner(id)
-		if !alive && (slot == nil || slot.childFinished()) {
-			if slot != nil {
-				select {
-				case <-slot.done:
-				case <-time.After(2 * time.Second):
-				}
-			}
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("old assistant runner did not exit")
+		return !alive && runnerSlots.owner(id) == nil
+	})
 }

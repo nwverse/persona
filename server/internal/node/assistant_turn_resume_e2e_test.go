@@ -29,26 +29,7 @@ func TestFencedResumeAfterKillE2E(t *testing.T) {
 	}
 	f.idle(t, id)
 	n.stopAssistantProcess(id)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		slot := runnerSlots.owner(id)
-		n.mu.Lock()
-		live := n.procs[id] != nil && n.procs[id].alive()
-		n.mu.Unlock()
-		if !live && (slot == nil || slot.childFinished()) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("old runner did not exit: live=%v slot=%v", live, slot != nil)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if slot := runnerSlots.owner(id); slot != nil {
-		select {
-		case <-slot.done:
-		case <-time.After(2 * time.Second):
-		}
-	}
+	waitTurnResumeTestRunner(t, n, id)
 
 	ownerText := "Search the knowledge base and answer."
 	lines := (&roundLines{}).user("u1", "", ownerText)
@@ -163,34 +144,25 @@ func TestFencedResumeAfterKillE2E(t *testing.T) {
 	after, _, _ := tf.PageTurns(0, 1, 200)
 	results := 0
 	answers := 0
-	_ = answers
 	for _, it := range after {
 		if it.Kind == proto.KindToolResult && (it.ToolUseID == "call-1" || it.ToolUseID == "call-2") {
 			results++
 		}
-		if it.Role == "assistant" && it.Kind == proto.KindText && strings.Contains(it.Text, "hello") {
+		if it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) == "好" {
 			answers++
 		}
 	}
 	if results != 2 {
 		t.Fatalf("old tool results=%d, want exactly 2", results)
 	}
-	tailItems, _, _ := tf.Page(0, 20)
-	lastText := ""
-	for _, it := range tailItems {
-		if it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "" {
-			lastText = it.Text
-		}
+	if answers != 1 {
+		t.Fatalf("final answers=%d, want exactly 1", answers)
 	}
-	if strings.TrimSpace(lastText) != "好" {
-		t.Fatalf("final answer text=%q, want one answer", lastText)
-	}
-	answers = 1
-	t.Logf("tool_results=%d final_answer_items=%d final_text=%q", results, answers, lastText)
+	t.Logf("tool_results=%d final_answer_items=%d", results, answers)
 	// A second recovery attempt must not write another continuation.
 	before := strings.Count(f.file("stdin.jsonl"), "Continue and give the final answer")
 	n.stopAssistantProcess(id)
-	time.Sleep(100 * time.Millisecond)
+	waitTurnResumeTestRunner(t, n, id)
 	if _, err := n.handle(ctx, assistantwire.DeviceAssistantResumeTurn, raw); err == nil {
 		t.Fatal("second recovery RPC was accepted")
 	}
@@ -210,7 +182,6 @@ func TestFencedResumeAfterKillE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = os.WriteFile("/tmp/zz-e2e-stdin.jsonl", []byte(stdin), 0o600)
 }
 
 func zzLastLines(s string, n int) string {
