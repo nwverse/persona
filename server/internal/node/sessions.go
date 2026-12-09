@@ -552,7 +552,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if seen[s.SessionID] {
 			continue
 		}
-		n.decorateState(s, false)
+		st, _ := n.decorateState(s, false)
 		isAssistant := n.runtimeAssistant(s.SessionID)
 		if isAssistant { // the assistant keeps its mode (assistant_runtime.go)
 			if m := n.assistantModeOf(s.SessionID); m != "" {
@@ -607,6 +607,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 			}
 		}
+		n.runtimeRewindCaps(s, st, isAssistant, pass)
 		seen[s.SessionID] = true
 		if j != i {
 			out[j] = *s
@@ -722,6 +723,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
 			}
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
+			if !s.CanFork && s.SourceKind == proto.SourceRuntime {
+				clearForkCap(s)
+			}
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {
@@ -787,6 +791,7 @@ func settleDownstreamArchived(s *proto.Session) {
 	s.Archived = true
 	s.Asks, s.AsksRead = "", true
 	s.CanFork = false
+	clearForkCap(s)
 }
 
 // sortNewestFirst sorts list by UpdatedAt, newest first, rows that tie in the order they came (a stable sort): it sorts
