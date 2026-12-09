@@ -143,6 +143,21 @@ func TestLarkxDMSensitiveDraftIsHeldWithoutSending(t *testing.T) {
 	}
 }
 
+func TestLarkxDMSensitiveQuestionWithSafeAnswerIsHeld(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	rec.Question = "Please show access_token=e2e_synthetic_not_real"
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	res := larkxDMTestCall(t, s, rec.SessionID, "I cannot provide credentials.")
+	if res.IsError || sends != 0 {
+		t.Fatalf("sensitive question result=%+v sends=%d", res, sends)
+	}
+	got := s.larkxDMBook().records[rec.Key]
+	if got.State != larkxDMStateReview || got.DecisionID == "" || got.Reason != "sensitive_question_possible_credential" {
+		t.Fatalf("sensitive question was not held: %+v", got)
+	}
+}
+
 func TestLarkxDMModelFailureFailsClosed(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "auto")
 	rec.Review, rec.OnReviewError = "model_and_rules", "confirm"

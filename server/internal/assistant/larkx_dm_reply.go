@@ -77,6 +77,9 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 	}()
 
 	review := reviewLarkxDMRules(text)
+	if questionReview := reviewLarkxDMRules(question); questionReview.Action == "confirm" && review.Action == "allow" {
+		review = larkxDMReview{Action: "confirm", Reason: "sensitive_question_" + questionReview.Reason}
+	}
 	if mode == "auto" && review.Action == "allow" && reviewPolicy == "model_and_rules" {
 		modelReview, err := s.reviewLarkxDMWithModel(ctx, question, text)
 		if err != nil {
