@@ -411,9 +411,9 @@ function CandleTable({ item }: { item: UIItem }) {
   );
 }
 
-// one size for the card (the label under it smaller), 16px rows, the dark tooltip colors and a raised shadow: light
+// one size for the card (the label over it smaller), tight rows, the dark tooltip colors and a raised shadow: light
 // enough to read the lines around it
-const tipClass = "pointer-events-none absolute left-0 top-0 z-10 min-w-[96px] rounded-[8px] border border-tooltip-border bg-tooltip-bg px-2 py-1.5 text-submeta leading-4 whitespace-nowrap text-tooltip-fg shadow-raised";
+const tipClass = "pointer-events-none absolute left-0 top-0 z-10 min-w-[96px] rounded-[8px] border border-tooltip-border bg-tooltip-bg px-2 py-1.5 text-submeta leading-tight whitespace-nowrap text-tooltip-fg shadow-raised";
 
 /**
  * The read-out at a label: the label, then per series its swatch, name (muted) and value (in a column on the right).
@@ -428,7 +428,7 @@ function Tip({ item, at, x, width, colors, kind, stacked }: { item: UIItem; at: 
   const rows = order.map((k) => [series[k]?.name ?? "", pointText(points[k]!, item.unit)] as const);
   return (
     <div role="status" className={tipClass} style={glide(tipTransform(x, width, tipWidth(label, rows)))}>
-      <div className="text-[11px] text-tooltip-muted tabular-nums">{label}</div>
+      <div className="mb-0.5 text-[11px] text-tooltip-muted tabular-nums">{label}</div>
       {order.map((k, i) => (
         <div key={k} className="flex items-center gap-1.5">
           {kind === "bar" || kind === "area" ? <span aria-hidden className="inline-block size-2 shrink-0 rounded-[2px]" style={{ background: colors[k] }} /> : <span aria-hidden className="inline-block h-[2px] w-2.5 shrink-0 rounded-full" style={{ background: colors[k] }} />}
@@ -447,7 +447,7 @@ function CandleTip({ item, at, x, width }: { item: UIItem; at: number; x: number
   const facts = candleFacts(p, item.unit);
   return (
     <div role="status" className={tipClass} style={glide(tipTransform(x, width, tipWidth(p.label, facts)))}>
-      <div className="text-[11px] text-tooltip-muted tabular-nums">{p.label}</div>
+      <div className="mb-0.5 text-[11px] text-tooltip-muted tabular-nums">{p.label}</div>
       <dl className="grid grid-cols-[auto_auto] gap-x-3">
         {facts.map(([k, v]) => (
           <div key={k} className="contents">
