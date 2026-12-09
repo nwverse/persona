@@ -1937,9 +1937,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// thread driven through its app-server. Claude Code, the assistant and a runtime that declares `capabilities.modes`
     /// (such as Antigravity) change both, the rest neither.
     var setsEffortOnly: Bool { canSend && !assistant && !isClaude && !canChangeModes && !(efforts ?? []).isEmpty }
-    /// The model this session runs as the web's `sessionDisplayModel` reads it (web/src/lib/session-models.ts): the one
+    /// The model this session runs, by the rule of the web's `sessionDisplayModel` (web/src/lib/session-models.ts): the one
     /// last asked for when the node says (`requestedModel`; "" is the launcher's default), never a gateway's echo in the
-    /// replies; else what the replies name. Nil: unknown (an older node, an observed session before its first reply).
+    /// replies; else what the replies name. Nil: unknown (an older node, an observed session before its first reply). The
+    /// web helper also takes the browser's own launch value as a last fallback; the app has none to pass.
     var displayModel: String? {
         if let requestedModel { return requestedModel }
         return model.flatMap { $0.isEmpty ? nil : $0 }

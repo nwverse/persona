@@ -103,6 +103,28 @@ struct SessionDisplayModelTests {
         #expect(Fmt.model(launcherDefault.shownModel) == nil)
     }
 
+    // MARK: The Agents row's model chip (AgentRowStyles)
+
+    @Test func theRowsModelChipNamesTheRequestedModelBeforeTheFirstReply() throws {
+        // The launcher is claude: before #27911 the chip fell back to it while the replies named no model.
+        #expect(try Self.session(#","launcher":"claude","requested_model":"claude-fable-5-2""#).modelShortName == "claude-fable-5-2")
+        #expect(try Self.session(#","launcher":"claude","model":"","requested_model":"claude-fable-5-2""#).modelShortName == "claude-fable-5-2")
+    }
+
+    @Test func theRowsModelChipFollowsShownModelsOrder() throws {
+        // A gateway's echo in the replies never replaces the model asked for.
+        let echoed = try Self.session(#","launcher":"claude","model":"gateway/claude-fable-5-2-routed","requested_model":"claude-fable-5-2""#)
+        #expect(echoed.modelShortName == "claude-fable-5-2")
+        #expect(echoed.modelShortName == echoed.shownModel)
+        // The launcher's default: the replies' model once there is one, else the launcher.
+        #expect(try Self.session(#","launcher":"claude","model":"claude-opus-5-5","requested_model":"""#).modelShortName == "claude-opus-5-5")
+        #expect(try Self.session(#","launcher":"claude","requested_model":"""#).modelShortName == "claude")
+        // An older node: the replies' model, else the launcher; nothing at all names nothing.
+        #expect(try Self.session(#","launcher":"claude","model":"claude-sonnet-5-5""#).modelShortName == "claude-sonnet-5-5")
+        #expect(try Self.session(#","launcher":" claude ""#).modelShortName == "claude")
+        #expect(try Self.session("").modelShortName == "")
+    }
+
     // MARK: The avatar
 
     @Test func anUnknownAgentsAvatarTakesTheRequestedModelsVendor() throws {
