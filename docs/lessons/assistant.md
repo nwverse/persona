@@ -1671,3 +1671,21 @@ progress. The projection now reads those rows from their runs (`unsettledStop` i
 `server/internal/assistant/todo/projection/canonical.go`). When you add a stored state, name the event that leaves it
 and test the case where that event never comes. Compare a stuck view with the linked sessions (`GET /api/v1/sessions`)
 before trusting the stored state.
+
+## An unrelated turn must not spend a valid park (2026-12-10)
+
+A parked task's Agent starting *any* turn ends the park (`taskWorks` -> `supervisedWorking`), because a send
+normally means the task has work again. The same long-lived session can instead run an unrelated peer turn; its
+final reply is then classified by `taskDoneWithoutModel` as the deterministic `checkReasonSideTurn` not_done
+(the localized "last reply did not report this task"), and `superviseJudged` raised the idle stop all the way
+to the owner's Needs you even though the park's deadline and events were still pending. The fix is at the
+completion-check exit (`restoreParkAfterSideTurn` in `park_restore.go`), keyed only on that mechanical reason key
+(never on a model verdict or on judging relevance): when the ledger's last review is the park this stretch ended
+(`ParkEndedAt` at/after the judged `work`), its deadline is future and no observer trace landed, clear
+`ParkEndedAt`, set `State=parked`, stamp `RestoredAt`, and drop the side-turn `Check`. The same review keeps its
+`At/Until/Reason/Evidence`, so `parked_due` keeps the original key and fires at the original deadline. Do not
+re-append a review: that changes the park identity and the due key. Expired parks, parks an event already woke
+(Reply/ExternalPR/ExternalIssue/DeployObservation/WatchObservation/AgentWait/Handoff/WakeOn traces), tasks that
+were never parked, and model-judged not_done keep the old escalation. Verify with the full
+20:16 park -> 21:10 unrelated turn -> 21:12 check -> 22:40 parked_due timeline, plus expired and never-parked
+controls; a mutation run with the `applyTaskDone` hook removed must fail the timeline test.

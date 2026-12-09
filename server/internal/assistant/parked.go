@@ -568,3 +568,70 @@ func parkedHealth(p *Parked, loc *time.Location) string {
 		parkDate: "等到时间", parkTodoHandoff: "等另一条待办回传结果"}[p.WaitingOn] // i18n-ignore: the snapshot is the assistant's prompt
 	return fmt.Sprintf("已搁置到 %s（%s）：%s", p.Until.In(loc).Format("01-02 15:04"), on, p.Reason) // i18n-ignore: the snapshot is the assistant's prompt
 }
+
+// restoreParkAfterSideTurn is the one completion-check exit that puts a still-valid park back after an unrelated
+// Agent turn. The verdict is the mechanical checkReasonSideTurn ("the last reply did not report this task"), never a
+// model judgment of relevance. A turn that actually reports work never reaches this verdict. Called inside
+// applyTaskDone's completion lock, before turnJudged/superviseJudged, so the restored park's parked branch stays
+// silent instead of escalating to Needs you. Idempotent: after restore ParkEndedAt is zero.
+func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
+	now := time.Now().UTC()
+	absorb := false
+	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		if len(v.Reviews) == 0 {
+			return false
+		}
+		// The park this stretch ended is the last review: supervisedWorking clears State without appending. A newer
+		// review (needs_user, a fresh park) owns the task now and must not be overwritten.
+		r := &v.Reviews[len(v.Reviews)-1]
+		if r.Verdict != reviewParked || !parkWaitStillPending(r, now) {
+			return false
+		}
+		if v.State == reviewParked && v.parking() != nil {
+			absorb = true // already active (restored, or a watch no turn can end): absorb the check only
+			return false
+		}
+		// Only an end this stretch's start wrote is undone; an earlier event/decision end predates work and stands.
+		if r.ParkEndedAt.IsZero() || r.ParkEndedAt.Before(work) {
+			return false
+		}
+		r.ParkEndedAt = time.Time{} // same park again: At/Until/Reason/Evidence untouched, due key unchanged
+		v.State = reviewParked
+		absorb = true
+		return true
+	})
+	if err != nil {
+		s.logf("task %s: restore park after unrelated side turn: %v", id, err)
+		return
+	}
+	if changed {
+		if t, ok := s.todoNow(id); ok {
+			if p := todoParking(t); p != nil {
+				s.logf("task %s: unrelated turn did not end the park; restored the same wait until %s (%s)",
+					id, p.Until.UTC().Format(time.RFC3339), clipOneLine(p.Reason, 120))
+			}
+		}
+	}
+	if absorb && s.storeTaskCheck(ctx, id, nil) {
+		s.todosChanged(ctx) // drop the side-turn check written just before, so the stale reason cannot survive on the park
+	}
+}
+
+// parkWaitStillPending reports whether park r's wait is still valid at now: deadline future and no durable observer
+// trace shows the awaited event landed. Traces are the ones the park observers already write; an unrecognized shape
+// fails closed to "pending" so a valid wait is restored.
+func parkWaitStillPending(r *TaskReview, now time.Time) bool {
+	if r == nil || !r.Until.IsZero() && !now.Before(r.Until) || r.Decided != "" || r.Reply != nil {
+		return false
+	}
+	if r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" {
+		return false
+	}
+	if r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit {
+		return false
+	}
+	if r.AgentWait != nil && r.AgentWait.Outcome != "" || r.Handoff != nil && r.Handoff.Result != "" {
+		return false
+	}
+	return r.Evidence == nil || r.Evidence.WakeOn == nil || r.Evidence.WakeOn.Woke == nil
+}

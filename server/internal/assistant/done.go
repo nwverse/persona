@@ -1579,6 +1579,12 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if !worked {
 		work = t.CreatedAt
 	}
+	// A mechanically classified unrelated side turn ("the last reply did not report this task") must not end a park
+	// that was still valid when this stretch started: restore the same wait before the turn's signal is raised. The
+	// rule is purely mechanical (checkReasonSideTurn); the model's own not_done reasons keep the old behaviour.
+	if c.reasonKey == checkReasonSideTurn {
+		s.restoreParkAfterSideTurn(ctx, t.ID, work)
+	}
 	if err == nil && c.Verdict == verdictDone && t.Supervision.state(t) != reviewUserCheck &&
 		t.Supervision.Supervisor != "" && t.Origin != "" && !s.agentSupervised(t) &&
 		s.supervisionAllowed(ctx, superviseSignal{Kind: sigReview}) {
