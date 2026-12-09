@@ -22,15 +22,21 @@ import {
 import { openPanel, type Panel } from "../../lib/panel";
 import { exactTime } from "../../lib/relative-time";
 import type { ShareSelectionInput } from "../../lib/share-image";
+import { starrable, type StarOrigin } from "../../lib/starred-rows";
 import { getSession, getState, useStore } from "../../lib/store";
 import { mediaMatches, NARROW } from "../../lib/viewport";
 import { copyText, cx, Menu, toast, type MenuItem } from "../../ui/atoms";
+import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { ChatActionsContext, useLiveChatActions, type ChatActions } from "./chat-actions";
 import { CommentMarks } from "./CommentMarks";
+import { LatestReplyId } from "./latest-message-time";
+import { LazyReplyFiles } from "./LazyFileCards";
+import { LazyReplyPorts } from "./LazyTurnExtras";
+import { MessageActions } from "./MessageActions";
 
 export type MessagePanel = Extract<Panel, { kind: "message" }>;
 
@@ -105,7 +111,7 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
   const pins = useMessagePins(mid, sid);
   const canLocate = useHasPinJumper(mid, sid);
   const live = useLiveChatActions(mid, sid);
-  const session = useStore((s) => (s.sessions[mid] ?? []).find((x) => x.session_id === sid));
+  const session = useStore(() => getSession(mid, sid));
   const isAssistant = useStore(
     (s) =>
       live?.actions.assistant ??
@@ -152,6 +158,18 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
     if (!mid || !sid || !id) return undefined;
     return readMemoryPage(feedCacheScope(), mid, sid)?.items.find((it) => it.id === id);
   }, [mid, sid, id]);
+
+  const starSource = useMemo<StarOrigin | undefined>(() => {
+    if (!mid || !sid || !id) return undefined;
+    const candidate: StarOrigin = {
+      mid,
+      sid,
+      item: id,
+      seq: sourceItem?.seq,
+      fingerprint: sourceItem?.source_fingerprint,
+    };
+    return starrable(candidate) ? candidate : undefined;
+  }, [mid, sid, id, sourceItem?.seq, sourceItem?.source_fingerprint]);
 
   const fallbackForwardChat = useCallback((): ForwardChat => {
     const liveSession = getSession(mid, sid);
@@ -501,25 +519,45 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
         >
           <div className="min-w-0">
             {text.trim() ? (
-              <div
-                ref={contentRef}
-                data-items={id || undefined}
-                data-answer={role === "assistant" ? true : undefined}
-                data-user-bubble={role === "user" ? "" : undefined}
-                data-source-fingerprint={sourceItem?.source_fingerprint}
-                className="min-w-0 text-ink [overflow-wrap:anywhere]"
-              >
-                <BlockShareContext.Provider value={handleShareBlock}>
-                  <Markdown
-                    text={text}
-                    mid={mid}
-                    cwd={cwd}
-                    replyItem={role === "assistant" ? id : undefined}
-                    lineBreaks
-                    skipFade
-                  />
-                </BlockShareContext.Provider>
-              </div>
+              <LatestReplyId.Provider value={id || undefined}>
+                <MessageActions
+                  key={`${mid}/${sid}/${id}`}
+                  text={text}
+                  isUser={role === "user"}
+                  ts={ts}
+                  bar
+                  itemId={role === "assistant" ? id : undefined}
+                  messageId={role === "user" ? id : undefined}
+                  starSource={starSource}
+                  textLang={role === "assistant" ? sourceItem?.text_lang : undefined}
+                >
+                  <div
+                    ref={contentRef}
+                    data-items={id || undefined}
+                    data-answer={role === "assistant" ? true : undefined}
+                    data-user-bubble={role === "user" ? "" : undefined}
+                    data-source-fingerprint={sourceItem?.source_fingerprint}
+                    className="min-w-0 text-ink [overflow-wrap:anywhere]"
+                  >
+                    <BlockShareContext.Provider value={handleShareBlock}>
+                      <CardConversation.Provider value={isAssistant ? sid : ""}>
+                        <CardItem.Provider value={id ? { id, text } : null}>
+                          <Markdown
+                            text={text}
+                            mid={mid}
+                            cwd={cwd}
+                            replyItem={role === "assistant" ? id : undefined}
+                            lineBreaks
+                            skipFade
+                          />
+                        </CardItem.Provider>
+                      </CardConversation.Provider>
+                    </BlockShareContext.Provider>
+                  </div>
+                  {role === "assistant" && mid && sid && <LazyReplyFiles text={text} mid={mid} cwd={cwd} />}
+                  {role === "assistant" && mid && sid && <LazyReplyPorts text={text} mid={mid} sid={sid} cwd={cwd} />}
+                </MessageActions>
+              </LatestReplyId.Provider>
             ) : (
               <p data-pinned-message-empty className="text-sm text-ink-3">
                 {panel.excerpt || makePinExcerpt(text) || t("chat-messagepins.panel_empty")}
