@@ -48,10 +48,7 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 		}
 		return false, false, err
 	}
-	sent := false
-	if self != "" { // automatic delegates keep their existing answer path; supervisors get the attribution
-		sent = s.sendCardAttribution(ctx, ix, r.ReceiptMessage)
-	}
+	sent := self != "" && s.sendCardAttribution(ctx, ix, r.ReceiptMessage) // delegates keep their existing answer path
 	return true, sent, nil
 }
 
