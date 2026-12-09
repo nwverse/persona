@@ -179,6 +179,49 @@ describe("Inbox source recovery", () => {
     expect(banner()?.querySelector('[role="status"]')?.textContent).toBe("Can't read GHX");
   });
 
+  it("falls back to a same-id service alias for an extension-owned source without a data capability (gateway Lark)", async () => {
+    hub.graph = {
+      sources: [source("lark", "Lark", false, ["inbox"], "d.gateway")],
+      reads: [{ id: "d.gateway", extension: "gateway" }],
+      extensions: [{ id: "gateway", extension: "gateway" }],
+    };
+    hub.items = [
+      {
+        ref: { kind: "extension", id: "gateway", manager: "assistant" },
+        origin: "installed_extension", name: "Lark gateway", capabilities: ["channels"],
+        availability: { state: "available" },
+      },
+      {
+        ref: { kind: "service", id: "lark", manager: "assistant" },
+        origin: "builtin_service", name: "Lark", capabilities: ["data"],
+        availability: { state: "needs_setup", reason: "not_configured" },
+      },
+    ];
+    await mount();
+    expect(banner()).toBeNull();
+  });
+
+  it("keeps the banner for a failing source when the parent data aggregate mixes multiple connectors", async () => {
+    hub.graph = {
+      sources: [
+        source("alpha", "Alpha", false, ["inbox"], "d.myext"),
+        source("beta", "Beta", false, ["inbox"], "d.myext"),
+      ],
+      reads: [{ id: "d.myext", extension: "myext" }],
+      extensions: [{ id: "myext", extension: "myext" }],
+    };
+    // The single aggregate data capability is setup-only because of the never-configured sibling beta; alpha itself
+    // is available but not reading. The web cannot attribute the aggregate, so it must not suppress alpha.
+    hub.items = [{
+      ref: { kind: "extension", id: "myext", manager: "assistant" },
+      origin: "installed_extension", name: "My extension", capabilities: ["data"],
+      availability: { state: "available" },
+      capability_availability: [{ capability: "data", availability: { state: "needs_setup", reason: "not_configured" } }],
+    }];
+    await mount();
+    expect(banner()?.querySelector('[role="status"]')?.textContent).toBe("Can't read Alpha");
+  });
+
   it.each(["mail", "lark"])("resolves the %s graph source to the service catalog alias", async (id) => {
     hub.graph = {
       sources: [source(id, id[0].toUpperCase() + id.slice(1), false, ["inbox"])],

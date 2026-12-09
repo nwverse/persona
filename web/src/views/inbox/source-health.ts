@@ -34,11 +34,33 @@ function isNeverConfigured(a?: IntegrationAvailability | null): boolean {
   return Boolean(a && a.state === "needs_setup" && a.reason === "not_configured");
 }
 
+/** The owning extension id for a graph source ("" for a hub/Persona built-in). */
+function sourceOwnerExt(source: SourcesGraph["sources"][number], graph: SourcesGraph): string {
+  const read = graph.reads.find((r) => r.id === source.read);
+  const extRecord = graph.extensions.find((e) => e.id === read?.extension);
+  // The catalog names the owning extension by its real id (GraphExtension.extension); the graph key can differ.
+  return extRecord?.extension || (read?.extension && read.extension !== "persona" ? read.extension : "");
+}
+
+/** A top-level connector/service row carrying the same concrete id (the legacy mail/lark service alias). */
+function sameIdAvailability(id: string, catalog: IntegrationCatalog): IntegrationAvailability | undefined {
+  const sameId = catalog.items.filter((i) => (i.ref.kind === "connector" || i.ref.kind === "service") && i.ref.id === id);
+  return sameId.find((i) => i.ref.kind === "connector")?.availability
+    ?? sameId.find((i) => i.ref.kind === "service")?.availability
+    ?? sameId[0]?.availability;
+}
+
 /**
  * Resolve the catalog availability that owns one graph builtin source, matched by resource kind and ownership —
- * never by a global id set across kinds. An extension-owned connector is folded into its parent extension's
- * `capability_availability` for the data capability; a hub built-in is a catalog connector or a host service alias
- * (mail/lark). Returns undefined when the catalog cannot identify the source, which keeps the fail-safe banner.
+ * never by a global id set across kinds.
+ *
+ * - Hub built-ins resolve to a canonical connector or host service alias (mail/lark).
+ * - Extension-owned connectors are folded into the parent extension's aggregate `capability_availability.data`.
+ *   That aggregate is unambiguous only when the extension has a single relevant data source; with several, a
+ *   never-configured sibling can make the aggregate setup-only while this source is failing, so we use a
+ *   source-specific same-id row when present and otherwise fail safe (undefined -> banner).
+ * - When the parent exposes no data capability (for example gateway-owned Lark that is canonically the service
+ *   alias), a same-id connector/service row is consulted before the parent's own availability.
  */
 function graphSourceAvailability(
   source: SourcesGraph["sources"][number],
@@ -47,19 +69,23 @@ function graphSourceAvailability(
 ): IntegrationAvailability | undefined {
   if (!catalog) return undefined;
   const id = source.id.startsWith("b.") ? source.id.slice(2) : source.id;
-  const read = graph.reads.find((r) => r.id === source.read);
-  const extRecord = graph.extensions.find((e) => e.id === read?.extension);
-  // The catalog names the owning extension by its real id (GraphExtension.extension); the graph key can differ.
-  const ownerExt = extRecord?.extension || (read?.extension && read.extension !== "persona" ? read.extension : "");
-  if (ownerExt) {
-    const parent = catalog.items.find((i) => i.ref.kind === "extension" && i.ref.id === ownerExt);
-    const dataCapability = parent?.capability_availability?.find((c) => c.capability === "data")?.availability;
-    return dataCapability ?? parent?.availability;
+  const ownerExt = sourceOwnerExt(source, graph);
+  if (!ownerExt) return sameIdAvailability(id, catalog);
+
+  const parent = catalog.items.find((i) => i.ref.kind === "extension" && i.ref.id === ownerExt);
+  const dataCapability = parent?.capability_availability?.find((c) => c.capability === "data")?.availability;
+  const alias = sameIdAvailability(id, catalog);
+
+  if (dataCapability) {
+    const siblingDataSources = graph.sources.filter(
+      (s) => s.kind === "builtin" && s.id.startsWith("b.") && s.to.length > 0 && sourceOwnerExt(s, graph) === ownerExt,
+    ).length;
+    if (siblingDataSources <= 1) return dataCapability;
+    // Aggregate is shared by several connectors: only a source-specific row can decide this one; otherwise warn.
+    return alias;
   }
-  const sameId = catalog.items.filter((i) => (i.ref.kind === "connector" || i.ref.kind === "service") && i.ref.id === id);
-  return sameId.find((i) => i.ref.kind === "connector")?.availability
-    ?? sameId.find((i) => i.ref.kind === "service")?.availability
-    ?? sameId[0]?.availability;
+  // No source-specific data capability: prefer the concrete service/connector alias, then the parent state.
+  return alias ?? parent?.availability;
 }
 
 /**
