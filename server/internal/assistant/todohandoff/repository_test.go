@@ -12,7 +12,7 @@ import (
 func TestHandoffRecordRoundTrip(t *testing.T) {
 	want := assistantwire.TodoContextHandoff{
 		ID: "handoff_fixture", OperationID: "operation", TodoID: "todo",
-		SourceMachine: "source", SourceSession: "session", TargetMachine: "target",
+		SourceMachine: "source", SourceSession: "session", TargetMachine: "target", TargetSession: "successor",
 		TodoHandoffMetadata: assistantwire.TodoHandoffMetadata{
 			SourceModel: "initial-model", SourceTier: "fast", TargetModel: "next-model", TargetTier: "review",
 			Budget: &assistantwire.TodoHandoffBudget{LimitTokens: 16000, KeptTokens: 3000, OmittedItems: 6},
@@ -36,6 +36,14 @@ func TestHandoffRecordRoundTrip(t *testing.T) {
 	if string(fields["source_model"]) != `"initial-model"` || string(fields["target_tier"]) != `"review"` || fields["budget"] == nil {
 		t.Fatalf("compact metadata must stay at the top level: %s", data)
 	}
+	for key, value := range map[string]string{
+		"source_machine": `"source"`, "source_session": `"session"`,
+		"target_machine": `"target"`, "target_session": `"successor"`,
+	} {
+		if string(fields[key]) != value {
+			t.Errorf("%s = %s, want %s", key, fields[key], value)
+		}
+	}
 }
 
 func TestLegacyHandoffRecordWithoutCompactMetadata(t *testing.T) {
@@ -44,5 +52,18 @@ func TestLegacyHandoffRecordWithoutCompactMetadata(t *testing.T) {
 	})
 	if got.SourceRanges == nil || got.MissingSources == nil || got.Budget != nil || got.TargetTier != "" {
 		t.Fatalf("legacy record lost empty arrays or invented compact metadata: %#v", got)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"source_machine", "source_session", "target_machine", "target_session"} {
+		if _, ok := fields[key]; ok {
+			t.Errorf("empty %s must stay omitted: %s", key, encoded)
+		}
 	}
 }

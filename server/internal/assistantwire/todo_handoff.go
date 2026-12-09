@@ -69,12 +69,12 @@ type TodoContextHandoff struct {
 	ID             TodoHandoffID          `json:"id"`
 	OperationID    TodoHandoffOperationID `json:"operation_id"`
 	TodoID         wireids.TodoID         `json:"todo_id"`
-	SourceMachine  string                 `json:"source_machine,omitempty"`
-	SourceSession  string                 `json:"source_session,omitempty"`
+	SourceMachine  wireids.MachineID      `json:"source_machine,omitempty"`
+	SourceSession  wireids.SessionID      `json:"source_session,omitempty"`
 	SourceLauncher string                 `json:"source_launcher,omitempty"`
 	SourceAgent    string                 `json:"source_agent,omitempty"`
-	TargetMachine  string                 `json:"target_machine,omitempty"`
-	TargetSession  string                 `json:"target_session,omitempty"`
+	TargetMachine  wireids.MachineID      `json:"target_machine,omitempty"`
+	TargetSession  wireids.SessionID      `json:"target_session,omitempty"`
 	TargetLauncher string                 `json:"target_launcher,omitempty"`
 	TargetAgent    string                 `json:"target_agent,omitempty"`
 	SourceRanges   []HandoffSourceRange   `json:"source_ranges"`

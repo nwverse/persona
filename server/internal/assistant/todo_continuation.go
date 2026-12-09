@@ -451,7 +451,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 		return Todo{}, errors.New("to-do disappeared during handoff")
 	}
 	pred, ok := s.todoPredecessor(ctx, todo)
-	if !ok || pred.agent.MachineID != snapshot.SourceMachine || pred.agent.SessionID != snapshot.SourceSession {
+	if !ok || pred.agent.MachineID != snapshot.SourceMachine.String() || pred.agent.SessionID != snapshot.SourceSession.String() {
 		return Todo{}, handoffBlockerError{code: "source_changed", msg: i18n.Err("assistant-machine_handoff.agent_changed").Error()}
 	}
 	if err := s.checkContinuationScope(task); err != nil {
@@ -461,7 +461,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 		return Todo{}, err
 	}
 	// The predecessor can change modes while the transcript and workspace are read.
-	if live, ok := s.session(ctx, snapshot.SourceMachine, snapshot.SourceSession); ok && live.PermissionMode != "" {
+	if live, ok := s.session(ctx, snapshot.SourceMachine.String(), snapshot.SourceSession.String()); ok && live.PermissionMode != "" {
 		pred.session, pred.hasSess = live, true
 	}
 	return todo, checkContinuationPermission(todo.ID, pred, task.Permission, task.Readonly, task.ReadonlyOwnerApproved || ownerStarts(ctx))

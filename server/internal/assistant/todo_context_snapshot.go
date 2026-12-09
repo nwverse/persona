@@ -56,11 +56,11 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 		ID:             assistantwire.TodoHandoffID("handoff_" + randomHex(8)),
 		OperationID:    assistantwire.TodoHandoffOperationID(in.operationID),
 		TodoID:         wireids.TodoID(in.todo.ID),
-		SourceMachine:  in.source.agent.MachineID,
-		SourceSession:  in.source.agent.SessionID,
+		SourceMachine:  wireids.MachineID(in.source.agent.MachineID),
+		SourceSession:  wireids.SessionID(in.source.agent.SessionID),
 		SourceLauncher: in.source.launcher(),
 		SourceAgent:    in.source.agentKind(),
-		TargetMachine:  in.targetMachine,
+		TargetMachine:  wireids.MachineID(in.targetMachine),
 		TargetLauncher: in.targetLauncher,
 		TargetAgent:    in.targetAgent,
 		BriefRevision:  handoffBriefRevision(in.brief),
@@ -95,7 +95,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	transcriptTruncated, seqs := s.enrichHandoffTranscript(ctx, &h, &data)
 	turns := data.RecentTurns
 	initialPrompt, initialSource, remainingTurns, preserveOpening := todohandoff.ResolveInitialPrompt(
-		in.todo.Notes, h.TodoID.String(), h.SourceMachine, h.SourceSession, turns, transcriptTruncated,
+		in.todo.Notes, h.TodoID.String(), h.SourceMachine.String(), h.SourceSession.String(), turns, transcriptTruncated,
 	)
 	initialSeq := 0
 	if len(turns) > len(remainingTurns) {
@@ -104,12 +104,12 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	if compact && initialPrompt == "" && transcriptTruncated && len(h.SourceRanges) > 0 {
 		initialPrompt, initialSeq = s.handoffOpeningPrompt(ctx, h.SourceRanges[0])
 		if initialPrompt != "" {
-			initialSource = todohandoff.TranscriptSourceHint(h.SourceMachine, h.SourceSession)
+			initialSource = todohandoff.TranscriptSourceHint(h.SourceMachine.String(), h.SourceSession.String())
 		}
 	}
 	data.InitialPrompt = initialPrompt
 	data.RecentTurns = remainingTurns
-	s.enrichHandoffWorkspace(ctx, &h, &data, cmp.Or(in.targetMachine, h.SourceMachine), cmp.Or(in.targetCwd, in.source.cwd()))
+	s.enrichHandoffWorkspace(ctx, &h, &data, cmp.Or(in.targetMachine, h.SourceMachine.String()), cmp.Or(in.targetCwd, in.source.cwd()))
 	options := todohandoff.LegacySnapshotOptions()
 	if compact {
 		options = todohandoff.NewSnapshotOptions(s.handoffTargetTokenCap(ctx, in.targetLauncher, in.targetModel), in.prompt, in.context, seqs, initialSeq)
@@ -167,8 +167,8 @@ func (s *Service) enrichHandoffTranscript(ctx context.Context, h *TodoContextHan
 		HasMore bool         `json:"has_more"`
 		History string       `json:"history"`
 	}
-	err := s.call(read, h.SourceMachine, DeviceSessionItems, map[string]any{
-		"session_id": h.SourceSession, "limit": todoHandoffTranscriptLimit, "lazy_images": true,
+	err := s.call(read, h.SourceMachine.String(), DeviceSessionItems, map[string]any{
+		"session_id": h.SourceSession.String(), "limit": todoHandoffTranscriptLimit, "lazy_images": true,
 	}, &page)
 	return todohandoff.AddTranscript(h, data, page.Items, page.HasMore, page.History, err)
 }

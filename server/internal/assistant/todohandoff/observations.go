@@ -84,18 +84,18 @@ func DecisionSummary(rows []db.TodoDecisionRow) []prompts.TodoContextDecision {
 func AddTranscript(h *assistantwire.TodoContextHandoff, data *prompts.TodoContextHandoff, items []proto.Item, hasMore bool, history string, err error) (bool, []int) {
 	if err != nil {
 		h.MissingSources = append(h.MissingSources, assistantwire.HandoffGap{
-			Source: "transcript", Reason: fmt.Sprintf("could not read predecessor transcript %s/%s: %s", h.SourceMachine, textfmt.Short(h.SourceSession), textfmt.Clip(textfmt.OneLine(err.Error()), 120)),
+			Source: "transcript", Reason: fmt.Sprintf("could not read predecessor transcript %s/%s: %s", h.SourceMachine, textfmt.Short(h.SourceSession.String()), textfmt.Clip(textfmt.OneLine(err.Error()), 120)),
 		})
 		return true, nil
 	}
 	if len(items) == 0 {
 		h.MissingSources = append(h.MissingSources, assistantwire.HandoffGap{
-			Source: "transcript", Reason: fmt.Sprintf("predecessor transcript %s/%s had no readable items", h.SourceMachine, textfmt.Short(h.SourceSession)),
+			Source: "transcript", Reason: fmt.Sprintf("predecessor transcript %s/%s had no readable items", h.SourceMachine, textfmt.Short(h.SourceSession.String())),
 		})
 		return true, nil
 	}
 	r := assistantwire.HandoffSourceRange{
-		MachineID: wireids.MachineID(h.SourceMachine), SessionID: wireids.SessionID(h.SourceSession), Agent: h.SourceAgent,
+		MachineID: h.SourceMachine, SessionID: h.SourceSession, Agent: h.SourceAgent,
 		FromSeq: items[0].Seq, ToSeq: items[len(items)-1].Seq, ItemCount: len(items), Truncated: hasMore, History: history,
 	}
 	seqs := make([]int, 0, len(items))
@@ -138,8 +138,8 @@ func NewPrompt(h assistantwire.TodoContextHandoff, title, turnError string) prom
 		HandoffID: string(h.ID), OperationID: string(h.OperationID), TodoID: string(h.TodoID),
 		TodoTitle: textfmt.Clip(textfmt.OneLine(title), 140),
 		Strategy:  h.Strategy, Generator: h.Generator, SupersedesID: string(h.SupersedesID),
-		SourceMachine: h.SourceMachine, SourceSession: h.SourceSession, SourceLauncher: h.SourceLauncher, SourceAgent: h.SourceAgent,
-		TargetMachine: h.TargetMachine, TargetLauncher: h.TargetLauncher, TargetAgent: h.TargetAgent,
+		SourceMachine: h.SourceMachine.String(), SourceSession: h.SourceSession.String(), SourceLauncher: h.SourceLauncher, SourceAgent: h.SourceAgent,
+		TargetMachine: h.TargetMachine.String(), TargetLauncher: h.TargetLauncher, TargetAgent: h.TargetAgent,
 		SourceModel: h.SourceModel, SourceTier: h.SourceTier, TargetModel: h.TargetModel, TargetTier: h.TargetTier,
 		BriefRevision: h.BriefRevision, KnownFailure: textfmt.Clip(textfmt.OneLine(turnError), 240),
 		DiffScope: proto.ReviewUncommitted,
@@ -154,7 +154,7 @@ func RenderRecord(h assistantwire.TodoContextHandoff, data prompts.TodoContextHa
 	snapshot := RenderSnapshot(
 		data,
 		initialSource,
-		TranscriptSourceHint(h.SourceMachine, h.SourceSession),
+		TranscriptSourceHint(h.SourceMachine.String(), h.SourceSession.String()),
 		preserveOpening,
 		options,
 	)

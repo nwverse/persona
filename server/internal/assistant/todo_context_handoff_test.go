@@ -143,7 +143,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			if h.Generator != handoffGeneratorDeterministicV2 || h.Strategy != handoffStrategyFreshFull {
 				t.Fatalf("unexpected generator/strategy: %+v", h)
 			}
-			if h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession != replacement.SessionID || h.DeliveredAt == nil {
+			if h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession.String() != replacement.SessionID || h.DeliveredAt == nil {
 				t.Fatalf("delivery not recorded as accepted: %+v", h)
 			}
 			if h.SourceSession != "agent01" || h.SourceLauncher != "claude" || h.TargetLauncher != tc.targetLauncher {
@@ -316,7 +316,7 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 		t.Fatalf("rerun received the wrong prompt or launch settings: %+v", got)
 	}
 	current := todoNow(e.s, todo.ID)
-	if todoCount(e.s) != 1 || len(current.Agents) != 2 || current.Agents[0].ReleasedAt == nil || current.Agents[1].SessionID != saved.TargetSession {
+	if todoCount(e.s) != 1 || len(current.Agents) != 2 || current.Agents[0].ReleasedAt == nil || current.Agents[1].SessionID != saved.TargetSession.String() {
 		t.Fatalf("rerun did not retain task history: %+v", current.Agents)
 	}
 }
@@ -459,7 +459,7 @@ func TestTodoContextHandoffInterruptionFixturesWithoutOldModelResponse(t *testin
 
 			// 3. Regenerating creates a new artifact superseding the first and preserving both for audit.
 			e.sessions("box", proto.Session{
-				SessionID:      resp.Handoff.TargetSession,
+				SessionID:      resp.Handoff.TargetSession.String(),
 				MachineID:      "box",
 				Cwd:            "/code/app",
 				Agent:          "codex",
