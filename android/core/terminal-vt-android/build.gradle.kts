@@ -11,7 +11,10 @@ plugins {
 val vtWorkspace = rootProject.layout.projectDirectory.dir("../native/terminal-vt")
 val nativeInputs = fileTree(vtWorkspace) {
     include("upstream.json", "c/**", "jni/**", "patches/**")
-    include("scripts/build-android.sh", "scripts/common.sh", "scripts/build_support.py", "scripts/android-package-report.py")
+    include(
+        "scripts/build-android.sh", "scripts/common.sh", "scripts/build_support.py",
+        "scripts/android-package-report.py", "scripts/check-elf-allocator.py",
+    )
 }
 val upstream = JsonSlurper().parseText(providers.fileContents(vtWorkspace.file("upstream.json")).asText.get()) as Map<*, *>
 val androidPin = upstream["android"] as Map<*, *>
