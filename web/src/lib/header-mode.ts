@@ -114,6 +114,33 @@ export function pickerIcon(mode: string | null | undefined): IconName {
   }
 }
 
+/** A session that lists its own modes (#8261) names its launcher's approval "Launcher default": the plain shield. It is
+ *  not the symbol of Full access (#27077), which keeps the warning triangle so one icon never means two modes. */
+export const LISTED_DEFAULT_ICON: IconName = "shield";
+
+/** The semantic colour treatment of a permission mode. `danger` is the only red: Full access is calm at rest and turns
+ *  red solely where the owner must act (a switch waiting to take effect or the confirmation question). */
+export type PermissionModeTone = "neutral" | "accent" | "danger";
+
+export interface PermissionModeLook {
+  icon: IconName;
+  tone: PermissionModeTone;
+}
+
+/** The one mode → icon/tone mapping every web permission-mode surface uses — the composer chip, its menu rows, the `+`
+ *  panel's Plan row and mode summaries — so the same mode cannot look different in two places again (#27077).
+ *  `listedDefault` marks a listed session's own approval (#8261, the shield). `pending` is a switch waiting to take
+ *  effect; `confirming` is the risky choice the owner is being asked to confirm; either paints the mode red. */
+export function permissionModeLook(
+  mode: string | null | undefined,
+  opts: { listedDefault?: boolean; pending?: boolean; confirming?: boolean } = {},
+): PermissionModeLook {
+  return {
+    icon: opts.listedDefault ? LISTED_DEFAULT_ICON : pickerIcon(mode),
+    tone: opts.pending || opts.confirming ? "danger" : mode === "auto" ? "accent" : "neutral",
+  };
+}
+
 /** Where unchecking Plan mode (the + panel's check row, #5324) goes: the mode the agent had before it, as this page saw it,
  *  while it can still switch to it; else Default permissions. Never Full access, which only the picker chooses, with its
  *  confirmation. */

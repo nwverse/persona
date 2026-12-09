@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 // The composer's permission picker (#5324, cindy's, after #5584's menu): a bare chip with the mode's symbol, cindy's name
-// and a chevron; Full access in red. Its menu offers the modes the agent can switch to without Plan mode (the + panel's
-// check row), each with its symbol, its description on hover, the current one checked; Full access asks again (#1379).
-// A mode not known yet is named by no value (#5756).
+// and a chevron. Chip and checked row share one icon and tone (#27077): Full access is a calm neutral warning glyph at
+// rest and red only while pending or confirming. Its menu offers the modes the agent can switch to without Plan mode
+// (the + panel's check row), each with its symbol, its description on hover, the current one checked; Full access asks
+// again (#1379). A mode not known yet is named by no value (#5756).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -237,11 +238,57 @@ describe("Full access on a running agent (#1379)", () => {
     expect(api).toHaveBeenCalledWith(expect.stringContaining("/modes"), { method: "POST", timeout: 95_000, json: { permission_mode: "bypassPermissions" } });
   });
 
-  it("is the checked row, in red, while the agent runs in it, so it can be switched away and back", () => {
+  it("is the checked row, calm neutral with the same warning glyph as the chip while the agent runs in it (#27077)", () => {
     show(agent({ permission_mode: "bypassPermissions" }));
     expect(rows()).toHaveLength(4);
-    expect(bypassRow()!.getAttribute("aria-checked")).toBe("true");
-    expect(bypassRow()!.className).toContain("text-red");
+    const row = bypassRow()!;
+    expect(row.getAttribute("aria-checked")).toBe("true");
+    // the checked current mode is calm, not red: red is only the pending wait or the confirmation ask
+    expect(row.className).not.toContain("text-red");
+    expect(chip().className).not.toContain("text-red");
+    expect(row.querySelector("svg")!.innerHTML).toBe(chip().querySelector("svg")!.innerHTML);
+    expect(row.querySelector("svg")!.innerHTML).toContain("M10.29 3.86"); // the warning triangle, not the shield
+  });
+});
+
+// #27077: one mode, one look. The chip's glyph and its checked menu row's glyph must be the same for every mode, so the
+// two surfaces cannot drift again. The `/permissions` menu is used because the chip's own menu leaves Plan mode to the
+// + panel and therefore has no checked Plan row.
+describe("chip and checked row share one mapping (#27077)", () => {
+  const key = "m/parity";
+  const sessionFor = (permission_mode: string, extra: Partial<Session> = {}) =>
+    ({ machine_id: "m", session_id: "parity", agent: "claude", status: "idle", state: "idle", pane_id: "w1:p1", bypass_available: true, permission_mode, ...extra }) as unknown as Session;
+  const showAll = (s: Session) => {
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => root.render(<PermissionPicker session={s} />));
+    act(() => void requestPermissionPicker(key));
+  };
+  const glyph = (el: Element) => el.querySelector("svg")!.innerHTML;
+
+  it("uses the identical glyph in the chip and the checked row for all five modes", () => {
+    for (const mode of ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]) {
+      showAll(sessionFor(mode));
+      const checked = rows().find((r) => r.getAttribute("aria-checked") === "true");
+      expect(checked, `a checked row for ${mode}`).toBeTruthy();
+      expect(glyph(checked!), `chip vs checked row for ${mode}`).toBe(glyph(chip()));
+    }
+  });
+
+  it("keeps the shield only for a listed session's Launcher default and gives Full access the warning glyph", () => {
+    const grok = (permission_mode?: string) =>
+      ({ machine_id: "m", session_id: "parity", agent: "paseo", source_kind: "runtime", status: "idle", permission_mode,
+        capabilities: { read: true, send: true, modes: false, permission_modes: ["default", "bypassPermissions"] } }) as unknown as Session;
+    showAll(grok());
+    const defaultRow = rows().find((r) => r.getAttribute("aria-checked") === "true")!;
+    expect(glyph(defaultRow)).toBe(glyph(chip()));
+    // the shield path is the launcher-default symbol
+    expect(glyph(chip())).toContain("M20 13c0 5");
+    showAll(grok("bypassPermissions"));
+    const bypassRow = rows().find((r) => r.getAttribute("aria-checked") === "true")!;
+    expect(glyph(bypassRow)).toBe(glyph(chip()));
+    expect(glyph(chip())).toContain("M10.29 3.86");
+    expect(glyph(chip())).not.toContain("M20 13c0 5");
   });
 });
 

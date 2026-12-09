@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bypassNote, bypassRestarts, leavePlanTo, modeConfirmation, modeMenuItems, pickerIcon } from "./header-mode";
+import { bypassNote, bypassRestarts, leavePlanTo, modeConfirmation, modeMenuItems, permissionModeLook, pickerIcon } from "./header-mode";
 import { listedModeNow, listedModesOf } from "./session-actions";
 import { t } from "../i18n";
 import type { Session } from "./types";
@@ -13,6 +13,21 @@ describe("header mode", () => {
     expect(["default", "acceptEdits", "plan", "auto", "bypassPermissions"].map(pickerIcon)).toEqual(["palm", "code", "list", "sparkles", "warning"]);
     // a mode not reported yet, however it comes, keeps the raised hand; the label names no mode (#5756)
     expect([undefined, "", null].map(pickerIcon)).toEqual(["palm", "palm", "palm"]);
+  });
+
+  it("is the one chip/row mapping: Full access is the neutral warning glyph at rest and red only pending or confirming (#27077)", () => {
+    expect(["default", "acceptEdits", "plan", "auto", "bypassPermissions"].map((m) => permissionModeLook(m).icon)).toEqual(["palm", "code", "list", "sparkles", "warning"]);
+    // Full access at rest is calm, never the shield and never red
+    expect(permissionModeLook("bypassPermissions")).toEqual({ icon: "warning", tone: "neutral" });
+    // red only where the owner must act: the waiting switch or the confirmation question
+    expect(permissionModeLook("bypassPermissions", { pending: true }).tone).toBe("danger");
+    expect(permissionModeLook("bypassPermissions", { confirming: true }).tone).toBe("danger");
+    expect(permissionModeLook("bypassPermissions", { pending: true }).icon).toBe("warning");
+    // the shield belongs solely to a listed session's own approval ("Launcher default"), not Full access
+    expect(permissionModeLook("default", { listedDefault: true })).toEqual({ icon: "shield", tone: "neutral" });
+    expect(permissionModeLook("default")).toEqual({ icon: "palm", tone: "neutral" });
+    // Auto keeps its accent; everything else is neutral
+    expect(permissionModeLook("auto").tone).toBe("accent");
   });
 
   it("asks first into Allow all, and out of it where the agent can't come back", () => {
