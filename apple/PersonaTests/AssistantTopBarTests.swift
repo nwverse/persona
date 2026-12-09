@@ -6,15 +6,17 @@ import PersonaWire
 
 struct AssistantTopBarTests {
     @Test func sessionActionsKeepStableIdentifiersAndFollowAvailability() {
-        let full = AssistantSessionAction.available(canCompact: true, canViewContext: true, canInterrupt: true)
+        let full = AssistantSessionAction.available(hasCompactionEndpoint: true, takesContextCommands: true, canInterrupt: true)
         #expect(full == [.switchModel, .compact, .viewContext, .interrupt, .info, .copyID])
         #expect(full.map(\.accessibilityID) == [
             "assistant-session-switch-model", "assistant-session-compact", "assistant-session-view-context",
             "assistant-session-interrupt", "assistant-session-info", "assistant-session-copy-id",
         ])
-        let idle = AssistantSessionAction.available(canCompact: true, canViewContext: true, canInterrupt: false)
-        #expect(idle == [.switchModel, .compact, .viewContext, .info, .copyID])
-        let unsupported = AssistantSessionAction.available(canCompact: false, canViewContext: false, canInterrupt: false)
+        let legacy = AssistantSessionAction.available(hasCompactionEndpoint: false, takesContextCommands: true, canInterrupt: false)
+        #expect(legacy == [.switchModel, .compact, .viewContext, .info, .copyID])
+        let compactOnly = AssistantSessionAction.available(hasCompactionEndpoint: true, takesContextCommands: false, canInterrupt: false)
+        #expect(compactOnly == [.switchModel, .compact, .info, .copyID])
+        let unsupported = AssistantSessionAction.available(hasCompactionEndpoint: false, takesContextCommands: false, canInterrupt: false)
         #expect(unsupported == [.switchModel, .info, .copyID])
     }
 

@@ -19,11 +19,11 @@ nonisolated enum AssistantSessionAction: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var accessibilityID: String { "assistant-session-\(rawValue)" }
 
-    static func available(canCompact: Bool, canViewContext: Bool, canInterrupt: Bool) -> [Self] {
+    static func available(hasCompactionEndpoint: Bool, takesContextCommands: Bool, canInterrupt: Bool) -> [Self] {
         allCases.filter { action in
             switch action {
-            case .compact: canCompact
-            case .viewContext: canViewContext
+            case .compact: hasCompactionEndpoint || takesContextCommands
+            case .viewContext: takesContextCommands
             case .interrupt: canInterrupt
             case .switchModel, .info, .copyID: true
             }
@@ -702,8 +702,8 @@ struct AssistantTopBar: View {
     @ViewBuilder private func sessionActions(_ key: SessionKey) -> some View {
         let current = session
         let actions = AssistantSessionAction.available(
-            canCompact: model.canCompact(key),
-            canViewContext: current?.isClaude == true && current?.canSend == true,
+            hasCompactionEndpoint: model.canCompact(key),
+            takesContextCommands: current?.isClaude == true && current?.canSend == true,
             canInterrupt: current?.status.isActive == true && current?.canInterrupt == true
         )
         ForEach(actions) { action in
@@ -717,14 +717,13 @@ struct AssistantTopBar: View {
         case .switchModel:
             modelPickerMenu(key, title: String(localized: "Switch model"))
         case .compact:
-            CompactContextMenuItem(key: key)
-        case .viewContext:
-            Button {
-                Task { await model.send(key, text: "/context") }
-            } label: {
-                Label("View context", systemImage: Theme.Icon.context)
+            if model.canCompact(key) {
+                CompactContextMenuItem(key: key)
+            } else {
+                contextCommand("/compact", title: "Compact context", icon: Theme.Icon.compactContext, key: key)
             }
-            .disabled(!model.allowSend(key))
+        case .viewContext:
+            contextCommand("/context", title: "View context", icon: Theme.Icon.context, key: key)
         case .interrupt:
             interruptMenuItem(key)
         case .info:
@@ -732,6 +731,14 @@ struct AssistantTopBar: View {
         case .copyID:
             copySessionIDMenuItem(key)
         }
+    }
+
+    /// Claude's own context commands also work on hubs without the compaction endpoint.
+    private func contextCommand(_ text: String, title: LocalizedStringKey, icon: String, key: SessionKey) -> some View {
+        Button { Task { await model.send(key, text: text) } } label: {
+            Label(title, systemImage: icon)
+        }
+        .disabled(!model.allowSend(key))
     }
     #endif
 
