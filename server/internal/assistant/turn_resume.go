@@ -245,6 +245,11 @@ func (s *Service) settleLedgerTurn(ctx context.Context, machine, physicalSession
 		}
 		for _, t := range rows {
 			if t.State != db.TurnResuming {
+				state, reason := db.TurnDone, "runtime turn settled"
+				if failed {
+					state, reason = db.TurnNeedsManual, "runtime turn failed; not an orphaned request"
+				}
+				_, _ = ledger.FinishTurnExecution(ctx, c.MachineID, c.SessionID, t.ClientMsgID, "", state, reason)
 				continue
 			}
 			if failed {

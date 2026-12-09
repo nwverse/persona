@@ -121,3 +121,22 @@ func TestTurnResumeLoopDoesNotScanCurrentProcessRows(t *testing.T) {
 		t.Fatal("invalid recovery timing")
 	}
 }
+
+func TestSettleLedgerTurnClosesCompletedOwnerRow(t *testing.T) {
+	s, _, d, _ := logicalPair(t, "claude")
+	activatePair(t, d)
+	hash := sha256.Sum256([]byte("owner question"))
+	if err := d.RecordOwnerTurnInput(t.Context(), "server", "side-chat", "owner-done", 2, hash[:], nil); err != nil {
+		t.Fatal(err)
+	}
+	s.settleLedgerTurn(t.Context(), "server", "target-chat", false)
+	rows, err := d.RecoverableTurns(t.Context(), "server", "side-chat", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ClientMsgID == "owner-done" {
+			t.Fatalf("completed owner row remained active: %+v", row)
+		}
+	}
+}
