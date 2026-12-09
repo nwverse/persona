@@ -18,7 +18,7 @@ import (
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
 
 // answerQuestion answers as an assistant; self is the trusted answering conversation ("" for a delegate).
-func (s *Service) answerQuestion(machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
+func (s *Service) answerQuestion(ctx context.Context, machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
 	if strings.HasPrefix(id, "orcaitem_") {
 		return false, false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
 	}
@@ -34,19 +34,19 @@ func (s *Service) answerQuestion(machine, session, id string, answers map[string
 	}
 	actor := cardreceipt.ActorAssistant
 	if self != "" {
-		if _, routed := s.routedTo(id, self, s.isMain(context.Background(), self)); routed {
-			actor = s.cardAnswerActor(context.Background(), ix, self)
+		if _, routed := s.routedTo(id, self, s.isMain(ctx, self)); routed {
+			actor = s.cardAnswerActor(ctx, ix, self)
 		}
 	}
 	r := proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
-	cardreceipt.StampAttribution(s.lang(context.Background()), cardreceipt.KindQuestion, actor, &r)
+	cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &r)
 	if err := s.resolve(id, r); err != nil {
 		if errors.Is(err, errNotPending) {
 			return false, false, nil
 		}
 		return false, false, err
 	}
-	return true, s.sendCardAttribution(context.Background(), ix, r.ReceiptMessage), nil
+	return true, s.sendCardAttribution(ctx, ix, r.ReceiptMessage), nil
 }
 
 // endedStatus is how a card that resolve found no longer pending (err) ended: the claim's when another answer took
