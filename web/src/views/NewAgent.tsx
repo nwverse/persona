@@ -2101,7 +2101,7 @@ function RecentSetups({ cards, machines, names, picked, onPick, onForget, onClea
           const parts: React.ReactNode[] = [
             runsOn ? <span key="l" className={cx(!runsId && "font-mono")}>{providerTitle(runsOn)}</span> : t("newagent.follow_model_settings"),
             s.model && <span key="m" className="font-mono">{s.model}</span>,
-            // "Allow everything" uses the shared mode glyph and tone, not a hard-coded colour (#27077 finding 4)
+            // "Allow everything" uses the shared mode glyph and tone, not a hard-coded colour (#27077)
             claude && s.mode && (s.mode === BYPASS_MODE
               ? <span key="p" className={cx("inline-flex items-center gap-0.5 font-medium", permissionModeToneClass(bypassLook.tone))}><Icon name={bypassLook.icon} size={11} className="shrink-0" />{modeTitle(s.mode)}</span>
               : modeTitle(s.mode)),

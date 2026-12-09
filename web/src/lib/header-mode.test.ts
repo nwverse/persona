@@ -14,7 +14,7 @@ describe("header mode", () => {
     // a mode not reported yet, however it comes, keeps the raised hand; the label names no mode (#5756)
     expect([undefined, "", null].map(pickerIcon)).toEqual(["palm", "palm", "palm"]);
     // a known-but-unrecognised non-empty mode gets the generic info glyph: never the shield (which means Launcher
-    // default), palm or the Full-access warning (#27077 finding 1)
+    // default), palm or the Full-access warning (#27077).
     for (const unknown of ["dontAsk", "someFutureMode"]) {
       expect(pickerIcon(unknown)).toBe("info");
       expect(pickerIcon(unknown)).not.toBe("shield");
@@ -60,7 +60,7 @@ describe("header mode", () => {
     expect(without.find((r) => r.key === "default")?.checked).toBe(true);
     const offered = rows(claude("default", { bypass_available: true })).find((r) => r.key === "bypassPermissions")!;
     expect(offered.disabled).toBeFalsy();
-    // calm while merely offered: red is deferred to the asking state (#27077 finding 2)
+    // calm while merely offered: red is deferred to the asking state (#27077).
     expect(offered.danger).toBeFalsy();
     expect(offered.confirmDanger && offered.confirm).toBeTruthy();
     // in it with no way back: listed, checked, and every other row asks first

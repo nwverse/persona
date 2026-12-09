@@ -229,7 +229,7 @@ describe("Full access on a running agent (#1379)", () => {
     show(agent({ bypass_available: true }));
     expect(rows()).toHaveLength(4);
     const row = bypassRow()!;
-    // merely opening the menu: the unchecked offer is neutral, not red (#27077 finding 2)
+    // merely opening the menu: the unchecked offer is neutral, not red (#27077)
     expect(row.className).not.toContain("text-red");
     expect(row.className).not.toContain("text-mode-acts");
     await act(async () => row.click());
@@ -243,7 +243,7 @@ describe("Full access on a running agent (#1379)", () => {
     expect(api).toHaveBeenCalledWith(expect.stringContaining("/modes"), { method: "POST", timeout: 95_000, json: { permission_mode: "bypassPermissions" } });
   });
 
-  it("does not paint the leave-Full-access confirmation red (#27077 finding 2)", async () => {
+  it("does not paint the leave-Full-access confirmation red (#27077)", async () => {
     // in Full access with no way back: switching to Default asks to leave, but that question is not the red allow ask
     show(agent({ permission_mode: "bypassPermissions" }));
     const leaveRow = rows().find((r) => r.textContent?.includes(label("default")))!;
@@ -300,7 +300,7 @@ describe("chip and checked row share one mapping (#27077)", () => {
     expect(toneOf(rows().find((r) => r.getAttribute("aria-checked") === "true")!)).toBe("accent");
   });
 
-  it("gives an unknown non-empty mode the generic info glyph, never the shield, on the chip and menu (#27077 finding 1)", () => {
+  it("gives an unknown non-empty mode the generic info glyph, never the shield, on the chip and menu (#27077)", () => {
     for (const mode of ["dontAsk", "someFutureMode"]) {
       showAll(sessionFor(mode));
       const icon = chip().querySelector("svg")!;

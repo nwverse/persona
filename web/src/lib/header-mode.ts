@@ -145,7 +145,7 @@ export function permissionModeLook(
 }
 
 /** The text colour class a plain (non-badge) mode marker uses for a shared tone, so summary rows such as the New Agent
- *  recent-setup card consume the same mapping as the chip instead of a hard-coded warning colour (#27077 finding 4). */
+ *  recent-setup card consume the same mapping as the chip instead of a hard-coded warning colour (#27077). */
 export function permissionModeToneClass(tone: PermissionModeTone): string {
   if (tone === "danger") return "text-red";
   if (tone === "accent") return "text-mode-acts";
