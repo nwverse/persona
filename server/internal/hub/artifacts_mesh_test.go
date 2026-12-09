@@ -2,6 +2,7 @@ package hub
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -13,11 +14,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -26,8 +32,11 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type artifactMeshNode struct {
@@ -607,18 +616,23 @@ func TestArtifactsTwoHubManagerBusAndWebPublishPort(t *testing.T) {
 		HelloMethod: assistantwire.MethodHello,
 		HelloParams: func() any { return map[string]any{"id": assistantwire.AssistantID} },
 		OnEvent: func(event string, params json.RawMessage) {
-			if event != assistantwire.EventArtifactDraftSettled {
-				return
-			}
-			var ev assistantwire.ArtifactDraftSettledEvent
-			if json.Unmarshal(params, &ev) != nil {
-				return
-			}
 			portMu.RLock()
 			p := port
 			portMu.RUnlock()
-			if p != nil {
-				p.OnDraftSettled(ev)
+			if p == nil {
+				return
+			}
+			switch event {
+			case assistantwire.EventArtifactDraftSettled:
+				var ev assistantwire.ArtifactDraftSettledEvent
+				if json.Unmarshal(params, &ev) == nil {
+					p.OnDraftSettled(ev)
+				}
+			case assistantwire.EventArtifactStateSettled:
+				var ev assistantwire.ArtifactStateSettledEvent
+				if json.Unmarshal(params, &ev) == nil {
+					p.OnStateSettled(ev)
+				}
 			}
 		},
 	}
@@ -937,4 +951,1033 @@ func TestArtifactsTwoHubManagerBusAndWebPublishPort(t *testing.T) {
 		t.Fatalf("bus artifacts.config while center offline = %v, want unavailable", unavailErr)
 	}
 	assertNoHubTopologyLeak(t, "unreachable bus artifacts.config", re.Message)
+}
+
+func TestArtifactsTwoHubAgyDesktopHelper(t *testing.T) {
+	role := os.Getenv("PERSONA_AGY_MESH_ROLE")
+	if role == "" {
+		return
+	}
+	nodeSock := os.Getenv("PERSONA_AGY_MESH_NODE_SOCK")
+	cmdSock := os.Getenv("PERSONA_AGY_MESH_CMD_SOCK")
+	switch role {
+	case "host":
+		conn, err := net.Dial("unix", cmdSock)
+		if err != nil {
+			t.Fatalf("host dial cmdSock: %v", err)
+		}
+		defer conn.Close()
+		if err := json.NewEncoder(conn).Encode(map[string]any{"pid": os.Getpid()}); err != nil {
+			t.Fatalf("host send pid: %v", err)
+		}
+		sc := bufio.NewScanner(conn)
+		if !sc.Scan() {
+			return
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		child := exec.Command(exe, "-test.run=^TestArtifactsTwoHubAgyDesktopHelper$")
+		child.Env = append(os.Environ(),
+			"PERSONA_AGY_MESH_ROLE=mcp",
+			"PERSONA_AGY_MESH_NODE_SOCK="+nodeSock,
+			"PERSONA_AGY_MESH_CMD_SOCK="+cmdSock,
+		)
+		if err := child.Start(); err != nil {
+			t.Fatalf("start mcp child: %v", err)
+		}
+		_ = child.Wait()
+	case "mcp":
+		conn, err := net.Dial("unix", cmdSock)
+		if err != nil {
+			t.Fatalf("mcp dial cmdSock: %v", err)
+		}
+		defer conn.Close()
+		enc := json.NewEncoder(conn)
+		sc := bufio.NewScanner(conn)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			var req nodeclient.Request
+			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+				_ = enc.Encode(map[string]any{"err": err.Error()})
+				continue
+			}
+			callCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			raw, callErr := nodeclient.DialAt(callCtx, nodeSock, req)
+			cancel()
+			out := map[string]any{"raw": string(raw)}
+			if callErr != nil {
+				out["err"] = callErr.Error()
+			}
+			if err := enc.Encode(out); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix peercred lineage test")
+	}
+	store := setupTestDB(t)
+	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{
+		PublicOrigin: "https://pages.example.com",
+	})
+	ctx := t.Context()
+	issuer := center.h.hubID()
+
+	// Single-owner registered center hub with NO manual BindManagerOwner call.
+	sub, err := store.CreateOwnerSubject(ctx, issuer, "Sole Owner", "admin-1", "test")
+	if err != nil {
+		t.Fatalf("CreateOwnerSubject: %v", err)
+	}
+	devID := "dev_" + randomHex(6)
+	ownerTok := "jd_" + randomToken()
+	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
+		t.Fatalf("CreateDeviceToken: %v", err)
+	}
+	if _, err := store.EnrollOwner(ctx, issuer, devID, sub.Subject, "admin-1", "enroll", 0); err != nil {
+		t.Fatalf("EnrollOwner: %v", err)
+	}
+	t.Cleanup(func() { _, _ = store.RevokeDeviceToken(context.Background(), devID) })
+	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager, Name: "Assistant"}, hashToken("center-asst-"+randomHex(4))); err != nil {
+		t.Fatalf("center SaveBusIdentity assistant: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.DeleteBusIdentity(context.Background(), assistantwire.AssistantID)
+	})
+
+	member.h.bus.idents = newMemManagerStore()
+	memberAsstTok := busToken(t, member.h, assistantwire.AssistantID, "Entry Assistant")
+
+	const desktopRawID = "11111111-2222-4333-8444-555555555555"
+	const desktopSID = "desktop-agy-" + desktopRawID
+
+	var port *webpublishadapt.Port
+	var portMu sync.RWMutex
+	asstBus := &bus.Client{
+		Hub:         member.srv.URL,
+		Token:       memberAsstTok,
+		HTTPClient:  member.srv.Client(),
+		HelloMethod: assistantwire.MethodHello,
+		HelloParams: func() any { return map[string]any{"id": assistantwire.AssistantID} },
+		OnEvent: func(event string, params json.RawMessage) {
+			portMu.RLock()
+			p := port
+			portMu.RUnlock()
+			if p == nil {
+				return
+			}
+			switch event {
+			case assistantwire.EventArtifactDraftSettled:
+				var ev assistantwire.ArtifactDraftSettledEvent
+				if json.Unmarshal(params, &ev) == nil {
+					p.OnDraftSettled(ev)
+				}
+			case assistantwire.EventArtifactStateSettled:
+				var ev assistantwire.ArtifactStateSettledEvent
+				if json.Unmarshal(params, &ev) == nil {
+					p.OnStateSettled(ev)
+				}
+			}
+		},
+	}
+	busCtx, busCancel := context.WithCancel(ctx)
+	t.Cleanup(busCancel)
+	go func() { _ = asstBus.Run(busCtx) }()
+	eventually(t, 10*time.Second, "member assistant connected on bus", func() bool {
+		return member.h.busConnOf(assistantwire.AssistantID) != nil && asstBus.Peer() != nil
+	})
+
+	host := &memberBusWebPublishHost{
+		busClient: asstBus,
+		hubClient: webpublishadapt.BusHubClientFrom(busClientProvider{c: asstBus}),
+		machineID: "machine-entry",
+		sessions: map[string]proto.Session{
+			desktopSID: {
+				MachineID: "machine-entry",
+				SessionID: desktopSID,
+				Title:     "Desktop Landing Page",
+				Cwd:       "/workspace/desktop-site",
+				Assistant: false,
+			},
+		},
+	}
+	p := webpublishadapt.NewPort(host)
+	portMu.Lock()
+	port = p
+	portMu.Unlock()
+
+	// Start a real persona-node in a short isolated temp HOME (never touching the real user HOME),
+	// bridged to the member hub's assistant webpublishadapt Port.
+	shortHome, err := os.MkdirTemp("/tmp", "agym-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortHome) })
+	t.Setenv("HOME", shortHome)
+
+	n, err := node.New("test")
+	if err != nil {
+		t.Fatalf("node.New: %v", err)
+	}
+	hubIn, nodeOut := io.Pipe()
+	nodeIn, hubOut := io.Pipe()
+	hubPeer := rpc.New("member-hub-bridge", hubOut)
+	hubPeer.OnRequest = func(reqCtx context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "state.load":
+			return map[string]any{}, nil
+		case assistantwire.NodeMCPTools:
+			var q assistantwire.MCPToolsQuery
+			if err := json.Unmarshal(params, &q); err != nil {
+				return nil, err
+			}
+			if q.ToolSet != assistantwire.ToolSetDesktop {
+				return nil, &rpc.Error{Code: "invalid_request", Message: "expected desktop tool_set"}
+			}
+			lookup := func(lookupCtx context.Context, name string) (proto.Tool, bool) {
+				if name != assistantwire.ArtifactToolName || !p.Available(lookupCtx) {
+					return proto.Tool{}, false
+				}
+				return proto.Tool{Name: assistantwire.ArtifactToolName, Description: "Publish web pages"}, true
+			}
+			return assistantwire.MCPToolsReply{
+				Tools: webpublishadapt.AgentDiscoveryTools(reqCtx, p, lookup, assistantwire.AssistantID, "machine-entry", nil, string(q.SessionID)),
+			}, nil
+		case "mcp.call":
+			var req struct {
+				SessionID string          `json:"session_id"`
+				Name      string          `json:"name"`
+				Args      json.RawMessage `json:"args"`
+			}
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, err
+			}
+			if req.Name != assistantwire.ArtifactToolName {
+				return proto.ToolResult{IsError: true, Content: []proto.Content{{Type: "text", Text: "unexpected tool: " + req.Name}}}, nil
+			}
+			var pubReq modapi.WebPublishRequest
+			if err := json.Unmarshal(req.Args, &pubReq); err != nil {
+				return proto.ToolResult{IsError: true, Content: []proto.Content{{Type: "text", Text: err.Error()}}}, nil
+			}
+			res, err := p.Execute(reqCtx, modapi.WebPublishCaller{
+				MachineID: "machine-entry",
+				SessionID: wireids.SessionID(req.SessionID),
+			}, pubReq)
+			if err != nil {
+				return proto.ToolResult{IsError: true, Content: []proto.Content{{Type: "text", Text: err.Error()}}}, nil
+			}
+			b, _ := json.Marshal(res)
+			return proto.ToolResult{Content: []proto.Content{{Type: "text", Text: string(b)}}}, nil
+		}
+		return map[string]any{}, nil
+	}
+
+	nodeCtx, nodeCancel := context.WithCancel(ctx)
+	nodeDone := make(chan struct{})
+	go func() {
+		defer close(nodeDone)
+		_ = n.Serve(nodeCtx, nodeIn, nodeOut)
+	}()
+	hubPeerDone := make(chan struct{})
+	go func() {
+		defer close(hubPeerDone)
+		_ = hubPeer.Serve(nodeCtx, hubIn)
+	}()
+	t.Cleanup(func() {
+		nodeCancel()
+		_ = hubOut.Close()
+		_ = nodeOut.Close()
+		<-nodeDone
+		<-hubPeerDone
+	})
+
+	nodeSock := filepath.Join(shortHome, ".persona", "node.sock")
+	rtSock := filepath.Join(shortHome, ".persona", "runtime.sock")
+	eventually(t, 10*time.Second, "node and runtime sockets ready", func() bool {
+		_, err1 := os.Stat(nodeSock)
+		_, err2 := os.Stat(rtSock)
+		return err1 == nil && err2 == nil
+	})
+
+	// Launch fake Antigravity Desktop host process (separate OS PID != node PID).
+	cmdSock := filepath.Join(shortHome, "cmd.sock")
+	cmdLn, err := net.Listen("unix", cmdSock)
+	if err != nil {
+		t.Fatalf("listen cmdSock: %v", err)
+	}
+	t.Cleanup(func() { _ = cmdLn.Close() })
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	hostCmd := exec.Command(exe, "-test.run=^TestArtifactsTwoHubAgyDesktopHelper$")
+	hostCmd.Env = append(os.Environ(),
+		"PERSONA_AGY_MESH_ROLE=host",
+		"PERSONA_AGY_MESH_NODE_SOCK="+nodeSock,
+		"PERSONA_AGY_MESH_CMD_SOCK="+cmdSock,
+	)
+	if err := hostCmd.Start(); err != nil {
+		t.Fatalf("start desktop host helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if hostCmd.Process != nil {
+			_ = hostCmd.Process.Kill()
+		}
+		_ = hostCmd.Wait()
+	})
+
+	hostConn, err := cmdLn.Accept()
+	if err != nil {
+		t.Fatalf("accept host helper: %v", err)
+	}
+	t.Cleanup(func() { _ = hostConn.Close() })
+	var hostHello struct {
+		PID int `json:"pid"`
+	}
+	if err := json.NewDecoder(hostConn).Decode(&hostHello); err != nil || hostHello.PID <= 1 {
+		t.Fatalf("decode host pid = %+v err=%v", hostHello, err)
+	}
+
+	// Connect fake local antigravity-desktop companion to runtime.sock vouching for hostHello.PID and desktopSID.
+	rtConn, err := net.Dial("unix", rtSock)
+	if err != nil {
+		t.Fatalf("dial runtime.sock: %v", err)
+	}
+	t.Cleanup(func() { _ = rtConn.Close() })
+	rtPeer := rpc.New("fake-agy-desktop", rtConn)
+	rtPeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "session.resolve_call":
+			return map[string]any{"session_id": desktopSID, "matches": 1}, nil
+		case "session.verify":
+			return map[string]any{"active": true, "session_id": desktopSID}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	rtCtx, rtCancel := context.WithCancel(ctx)
+	t.Cleanup(rtCancel)
+	go func() { _ = rtPeer.Serve(rtCtx, rtConn) }()
+
+	var helloAck map[string]any
+	if err := rtPeer.Call(ctx, "runtime.hello", map[string]any{
+		"runtime":   "antigravity-desktop",
+		"name":      "Antigravity Desktop",
+		"instance":  "desktop-mesh-test",
+		"host_pids": []int{hostHello.PID},
+		"caps": map[string]bool{
+			"verify_session": true,
+			"resolve_call":   true,
+		},
+	}, &helloAck); err != nil {
+		t.Fatalf("runtime.hello: %v", err)
+	}
+	if err := rtPeer.Notify("runtime.sessions", map[string]any{
+		"sessions": []map[string]any{{
+			"session_id": desktopSID,
+			"title":      "Desktop Landing Page",
+			"cwd":        "/workspace/desktop-site",
+			"status":     "working",
+		}},
+	}); err != nil {
+		t.Fatalf("runtime.sessions: %v", err)
+	}
+
+	// Have the fake Desktop host spawn its direct MCP child (runtimeIdx == 1).
+	if _, err := hostConn.Write([]byte("{\"go\":true}\n")); err != nil {
+		t.Fatalf("signal host to start mcp child: %v", err)
+	}
+	mcpConn, err := cmdLn.Accept()
+	if err != nil {
+		t.Fatalf("accept mcp child: %v", err)
+	}
+	t.Cleanup(func() { _ = mcpConn.Close() })
+	mcpEnc := json.NewEncoder(mcpConn)
+	mcpSc := bufio.NewScanner(mcpConn)
+	mcpSc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	callFromDesktop := func(req nodeclient.Request) (string, string) {
+		t.Helper()
+		if err := mcpEnc.Encode(req); err != nil {
+			t.Fatalf("send req to mcp child: %v", err)
+		}
+		if !mcpSc.Scan() {
+			t.Fatalf("mcp child closed unexpectedly: %v", mcpSc.Err())
+		}
+		var out struct {
+			Raw string `json:"raw"`
+			Err string `json:"err"`
+		}
+		if err := json.Unmarshal(mcpSc.Bytes(), &out); err != nil {
+			t.Fatalf("decode mcp child reply: %v", err)
+		}
+		return out.Raw, out.Err
+	}
+
+	// 1. Scoped Desktop discovery via member hub (without local artifacts.public_origin) returns [web_publish].
+	var toolsResp struct {
+		Tools   []proto.Tool `json:"tools"`
+		Folding bool         `json:"folding"`
+	}
+	eventually(t, 10*time.Second, "desktop mcp.tools discovers web_publish through member hub", func() bool {
+		raw, errStr := callFromDesktop(nodeclient.Request{
+			Kind:     "mcp.tools",
+			MCPScope: nodeclient.MCPScopeDesktop,
+		})
+		if errStr != "" {
+			return false
+		}
+		if json.Unmarshal([]byte(raw), &toolsResp) != nil {
+			return false
+		}
+		return len(toolsResp.Tools) == 1 && toolsResp.Tools[0].Name == assistantwire.ArtifactToolName && !toolsResp.Folding
+	})
+
+	toolText := func(res proto.ToolResult) string {
+		var sb strings.Builder
+		for _, c := range res.Content {
+			sb.WriteString(c.Text)
+		}
+		return sb.String()
+	}
+
+	// 2. Disallowed tools remain refused at the node boundary.
+	disallowedRaw, disallowedErr := callFromDesktop(nodeclient.Request{
+		Kind:     "mcp.call",
+		MCPScope: nodeclient.MCPScopeDesktop,
+		Name:     "persona_settings",
+		Args:     json.RawMessage(`{}`),
+	})
+	if disallowedErr != "" {
+		t.Fatalf("disallowed mcp.call transport error: %s", disallowedErr)
+	}
+	var disallowedRes proto.ToolResult
+	if err := json.Unmarshal([]byte(disallowedRaw), &disallowedRes); err != nil || !disallowedRes.IsError || !strings.Contains(toolText(disallowedRes), "web_publish") {
+		t.Fatalf("disallowed tool reply = %s, want error mentioning web_publish", disallowedRaw)
+	}
+
+	// 3. Desktop conversation publishes via member hub -> center hub with zero manual binding.
+	publishDone := make(chan struct {
+		raw string
+		err string
+	}, 1)
+	go func() {
+		raw, errStr := callFromDesktop(nodeclient.Request{
+			Kind:     "mcp.call",
+			MCPScope: nodeclient.MCPScopeDesktop,
+			Name:     assistantwire.ArtifactToolName,
+			Args:     json.RawMessage(`{"action":"publish","title":"Desktop Mesh Page","html":"<!doctype html><html><body>Published From Member Desktop</body></html>"}`),
+		})
+		publishDone <- struct {
+			raw string
+			err string
+		}{raw, errStr}
+	}()
+
+	var confirmCard proto.Interaction
+	eventually(t, 15*time.Second, "desktop web_publish confirmation card visible via member hub", func() bool {
+		select {
+		case out := <-publishDone:
+			t.Fatalf("desktop web_publish returned before confirmation card arrived: raw=%s err=%s", out.raw, out.err)
+		default:
+		}
+		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/interactions", ownerTok, "", nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		var body struct {
+			Interactions []proto.Interaction `json:"interactions"`
+		}
+		if json.Unmarshal(raw, &body) != nil {
+			return false
+		}
+		for _, ix := range body.Interactions {
+			if ix.ToolName == assistantwire.ArtifactToolName && ix.Kind == proto.IxQuestion {
+				confirmCard = ix
+				return true
+			}
+		}
+		return false
+	})
+
+	var cardPayload assistantwire.ArtifactConfirmCardPayload
+	if err := json.Unmarshal(confirmCard.ToolInput, &cardPayload); err != nil {
+		t.Fatalf("unmarshal card payload: %v", err)
+	}
+	if cardPayload.SourceKind != assistantwire.ArtifactSourceAgentSession ||
+		cardPayload.SourceMachineID != "machine-entry" ||
+		cardPayload.SourceMachineName != "Entry Workstation" ||
+		cardPayload.SourceSessionID != desktopSID ||
+		cardPayload.SourceSessionTitle != "Desktop Landing Page" ||
+		!strings.HasPrefix(cardPayload.PreviewURL, "https://pages.example.com/p/") {
+		t.Fatalf("desktop confirmation card lost provenance or publishing origin: %+v", cardPayload)
+	}
+
+	// Single-owner auto-bind happened automatically on center.
+	binding, err := store.ManagerOwnerBindingByID(ctx, issuer, assistantwire.AssistantID)
+	if err != nil || binding == nil || binding.Subject != sub.Subject || binding.BoundBy != db.ManagerBindingActorAuto {
+		t.Fatalf("expected automatic single-owner binding on center, got (%+v, %v)", binding, err)
+	}
+
+	// Owner approves the confirmation card through the member hub.
+	q := confirmCard.Questions[0]
+	resolveBody, _ := json.Marshal(proto.Resolution{Answers: map[string]string{q.Question: q.Options[0].Label}})
+	resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/interactions/"+confirmCard.ID+"/resolve", ownerTok, "application/json", resolveBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve desktop confirmation card via member = %d %s", resp.StatusCode, raw)
+	}
+
+	select {
+	case out := <-publishDone:
+		if out.err != "" {
+			t.Fatalf("desktop web_publish transport error: %s", out.err)
+		}
+		var toolRes proto.ToolResult
+		if err := json.Unmarshal([]byte(out.raw), &toolRes); err != nil || toolRes.IsError {
+			t.Fatalf("desktop web_publish tool result = %s", out.raw)
+		}
+		var pubOut modapi.WebPublishResult
+		if err := json.Unmarshal([]byte(toolText(toolRes)), &pubOut); err != nil {
+			t.Fatalf("unmarshal publish outcome %q: %v", toolText(toolRes), err)
+		}
+		if pubOut.Status != modapi.WebPublishOutcomePublished || !strings.HasPrefix(pubOut.URL, "https://pages.example.com/s/") {
+			t.Fatalf("unexpected desktop publish outcome: %+v", pubOut)
+		}
+		sitePath := strings.TrimPrefix(pubOut.URL, "https://pages.example.com")
+		sResp, sRaw := doArtifactNodeReq(t, center, "pages.example.com", http.MethodGet, sitePath, "", "", nil, nil)
+		if sResp.StatusCode != http.StatusOK || !strings.Contains(string(sRaw), "Published From Member Desktop") {
+			t.Fatalf("center served desktop page = %d %q", sResp.StatusCode, sRaw)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for desktop web_publish settlement across mesh")
+	}
+
+	// 4. Once the Desktop companion disconnects, calls fail again immediately.
+	_ = rtConn.Close()
+	eventually(t, 10*time.Second, "desktop web_publish refused after companion disconnect", func() bool {
+		raw, errStr := callFromDesktop(nodeclient.Request{
+			Kind:     "mcp.call",
+			MCPScope: nodeclient.MCPScopeDesktop,
+			Name:     assistantwire.ArtifactToolName,
+			Args:     json.RawMessage(`{"action":"list"}`),
+		})
+		if errStr != "" {
+			return false
+		}
+		var res proto.ToolResult
+		if json.Unmarshal([]byte(raw), &res) != nil || !res.IsError {
+			return false
+		}
+		txt := toolText(res)
+		return strings.Contains(txt, "not connected") || strings.Contains(txt, "requires a verified local Persona session")
+	})
+}
+
+// TestArtifactsTwoHubPageStorage is page storage and owner sign-in through an entry hub (#26565): the entry hub
+// passes the publishing origin's platform routes and the owner API to the center, the owner's web app on the entry
+// hub is where sign-in goes, a visitor's 401 is no device-token guess, and an unreachable center reads as "try again"
+// (503) for storage, never as a missing page, in words that name no hub.
+func TestArtifactsTwoHubPageStorage(t *testing.T) {
+	store := setupTestDB(t)
+	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{PublicOrigin: "https://pages.example.com"})
+	tok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
+
+	// Publish through the entry hub.
+	draftBody, _ := json.Marshal(map[string]any{"title": "Tracker", "files": []map[string]string{{"path": "index.html", "content_text": "<html><head></head><body>t</body></html>"}}})
+	resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifact-drafts", tok, "application/json", draftBody, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("draft = %d %s", resp.StatusCode, raw)
+	}
+	var draft artifactDraftDetailResponse
+	_ = json.Unmarshal(raw, &draft)
+	pubBody, _ := json.Marshal(map[string]any{"expected_revision": draft.Draft.Revision, "content_sha256": draft.Draft.ContentSHA256, "confirmed": true, "expires_in_days": 7})
+	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+draft.Draft.DraftID+"/publish", tok, "application/json", pubBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish = %d %s", resp.StatusCode, raw)
+	}
+	var art artifactSingleResponse
+	_ = json.Unmarshal(raw, &art)
+	sitePath := strings.TrimPrefix(art.Artifact.URL, "https://pages.example.com")
+
+	// Sign in through the entry hub: the owner API mints, the publishing origin claims.
+	mintBody, _ := json.Marshal(map[string]any{"artifact_id": art.Artifact.ArtifactID})
+	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifacts/owner-session", tok, "application/json", mintBody, nil)
+	var minted artifactOwnerSessionResponse
+	if err := json.Unmarshal(raw, &minted); err != nil || resp.StatusCode != http.StatusOK || !strings.HasPrefix(minted.ClaimURL, "https://pages.example.com"+sitePath+"__persona/claim?c=") {
+		t.Fatalf("owner-session via entry = %d %s", resp.StatusCode, raw)
+	}
+	resp, _ = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, strings.TrimPrefix(minted.ClaimURL, "https://pages.example.com"), "", "", nil, map[string]string{"Sec-Fetch-Dest": "document"})
+	var cookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == artifactOwnerCookie {
+			cookie = &http.Cookie{Name: c.Name, Value: c.Value}
+		}
+	}
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != sitePath || cookie == nil {
+		t.Fatalf("claim via entry = %d %q cookie=%v", resp.StatusCode, resp.Header.Get("Location"), cookie)
+	}
+	stateHdr := map[string]string{"X-Persona-State": "1", "Origin": "https://pages.example.com", "Cookie": cookie.Name + "=" + cookie.Value}
+	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, sitePath+"__state/_session", "", "", nil, stateHdr)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"mode":"owner"`) {
+		t.Fatalf("_session via entry = %d %s", resp.StatusCode, raw)
+	}
+
+	// Write through the entry hub, read it back from the center and from the owner API on either hub.
+	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodPut, sitePath+"__state/mine/item?key=todos", "", "application/json", []byte(`{"value":["milk"]}`), stateHdr)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("ETag") != `"1"` {
+		t.Fatalf("write via entry = %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = doArtifactNodeReq(t, center, "pages.example.com", http.MethodGet, sitePath+"__state/mine/item?key=todos", "", "", nil, stateHdr)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"value":["milk"]`) {
+		t.Fatalf("read on the center = %d %s", resp.StatusCode, raw)
+	}
+	for _, n := range []*artifactMeshNode{member, center} {
+		resp, raw = doArtifactNodeReq(t, n, "app.example.com", http.MethodGet, "/api/v1/artifacts/"+art.Artifact.ArtifactID+"/state", tok, "", nil, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"updated_by":"owner_page"`) {
+			t.Fatalf("panel = %d %s", resp.StatusCode, raw)
+		}
+	}
+	// A cross-site write through the entry hub is refused on the center by its Origin, though the entry hub rewrote Host.
+	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodPut, sitePath+"__state/mine/item?key=todos", "", "application/json", []byte(`{"value":[]}`),
+		map[string]string{"X-Persona-State": "1", "Origin": "https://evil.example.com", "Cookie": cookie.Name + "=" + cookie.Value})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site write via entry = %d %s", resp.StatusCode, raw)
+	}
+
+	// Sign-in from a page goes to the web app of the hub the browser came through.
+	resp, _ = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, sitePath+"__persona/login", "", "", nil, nil)
+	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(resp.Header.Get("Location"), "https://entry.example.com/artifacts/sign-in?return_to=") {
+		t.Fatalf("login via entry = %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	resp, _ = doArtifactNodeReq(t, center, "pages.example.com", http.MethodGet, sitePath+"__persona/login", "", "", nil, map[string]string{hdrArtifactAppOrigin: "https://entry.example.com"})
+	if !strings.HasPrefix(resp.Header.Get("Location"), "https://center.example.com/artifacts/sign-in?return_to=") {
+		t.Fatalf("login on the center with a client-sent app origin = %q", resp.Header.Get("Location"))
+	}
+
+	// A visitor's 401 on a page route from the internet does not count toward the entry hub's token-guess limit.
+	publicReq := func(target string, hdr map[string]string) int {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Host = req.URL.Host
+		req.RemoteAddr = "203.0.113.9:4444"
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		member.srv.Config.Handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	probe := httptest.NewRequest(http.MethodGet, "https://pages.example.com/", nil)
+	probe.RemoteAddr = "203.0.113.9:4444"
+	key := authSourceKey(probe)
+	for range 25 {
+		if code := publicReq("https://pages.example.com"+sitePath+"__state/mine/item?key=todos", map[string]string{"X-Persona-State": "1"}); code != http.StatusUnauthorized && code != http.StatusTooManyRequests {
+			t.Fatalf("visitor mine read via entry = %d", code)
+		}
+	}
+	failures := func() int {
+		member.h.devtok.failures.mu.Lock()
+		defer member.h.devtok.failures.mu.Unlock()
+		return member.h.devtok.failures.buckets[key].failures
+	}
+	if n := failures(); n != 0 {
+		t.Fatalf("visitor 401s counted as %d token guesses", n)
+	}
+	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + randomToken()}); code != http.StatusUnauthorized || failures() != 1 {
+		t.Fatalf("a wrong token = %d, counted %d", code, failures())
+	}
+
+	// The center is unreachable: storage says "try again" (503), the page itself is missing (404), and no word names a hub.
+	center.stop()
+	eventually(t, 10*time.Second, "entry sees the center offline", func() bool {
+		return !member.h.meshView().reachable(center.h.hubID())
+	})
+	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, sitePath+"__state/_session", "", "", nil, stateHdr)
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"code":"UNAVAILABLE"`) || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("storage with the center unreachable = %d %s", resp.StatusCode, raw)
+	}
+	assertNoHubTopologyLeak(t, "unreachable __state", string(raw))
+	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, sitePath, "", "", nil, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("page with the center unreachable = %d", resp.StatusCode)
+	}
+	assertNoHubTopologyLeak(t, "unreachable page", string(raw))
+	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifacts/owner-session", tok, "application/json", mintBody, nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("owner-session with the center unreachable = %d %s", resp.StatusCode, raw)
+	}
+	assertNoHubTopologyLeak(t, "unreachable owner-session", string(raw))
+}
+
+func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) {
+	store := setupTestDB(t)
+	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{
+		PublicOrigin: "https://pages.example.com",
+	})
+	ctx := t.Context()
+	issuer := center.h.hubID()
+
+	// Single-owner registered center hub with automatic built-in assistant owner binding.
+	sub, err := store.CreateOwnerSubject(ctx, issuer, "Sole Owner", "admin-1", "test")
+	if err != nil {
+		t.Fatalf("CreateOwnerSubject: %v", err)
+	}
+	devID := "dev_" + randomHex(6)
+	ownerTok := "jd_" + randomToken()
+	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
+		t.Fatalf("CreateDeviceToken: %v", err)
+	}
+	if _, err := store.EnrollOwner(ctx, issuer, devID, sub.Subject, "admin-1", "enroll", 0); err != nil {
+		t.Fatalf("EnrollOwner: %v", err)
+	}
+	t.Cleanup(func() { _, _ = store.RevokeDeviceToken(context.Background(), devID) })
+	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager, Name: "Assistant"}, hashToken("center-asst-"+randomHex(4))); err != nil {
+		t.Fatalf("center SaveBusIdentity: %v", err)
+	}
+	t.Cleanup(func() { _, _ = store.DeleteBusIdentity(context.Background(), assistantwire.AssistantID) })
+
+	member.h.bus.idents = newMemManagerStore()
+	memberAsstTok := busToken(t, member.h, assistantwire.AssistantID, "Entry Assistant")
+
+	var port *webpublishadapt.Port
+	var portMu sync.RWMutex
+	asstBus := &bus.Client{
+		Hub:         member.srv.URL,
+		Token:       memberAsstTok,
+		HTTPClient:  member.srv.Client(),
+		HelloMethod: assistantwire.MethodHello,
+		HelloParams: func() any { return map[string]any{"id": assistantwire.AssistantID} },
+		OnEvent: func(event string, params json.RawMessage) {
+			portMu.RLock()
+			p := port
+			portMu.RUnlock()
+			if p == nil {
+				return
+			}
+			switch event {
+			case assistantwire.EventArtifactDraftSettled:
+				var ev assistantwire.ArtifactDraftSettledEvent
+				if json.Unmarshal(params, &ev) == nil {
+					p.OnDraftSettled(ev)
+				}
+			case assistantwire.EventArtifactStateSettled:
+				var ev assistantwire.ArtifactStateSettledEvent
+				if json.Unmarshal(params, &ev) == nil {
+					p.OnStateSettled(ev)
+				}
+			}
+		},
+	}
+	busCtx, busCancel := context.WithCancel(ctx)
+	t.Cleanup(busCancel)
+	go func() { _ = asstBus.Run(busCtx) }()
+	eventually(t, 10*time.Second, "member assistant connected on bus", func() bool {
+		return member.h.busConnOf(assistantwire.AssistantID) != nil && asstBus.Peer() != nil
+	})
+
+	host := &memberBusWebPublishHost{
+		busClient: asstBus,
+		hubClient: webpublishadapt.BusHubClientFrom(busClientProvider{c: asstBus}),
+		machineID: "machine-entry",
+		sessions: map[string]proto.Session{
+			"ag-entry-1":   {MachineID: "machine-entry", SessionID: "ag-entry-1", Title: "Tracker Agent", Assistant: false},
+			"asst-entry-1": {MachineID: "machine-entry", SessionID: "asst-entry-1", Title: "Main Chat", Assistant: true},
+		},
+	}
+	p := webpublishadapt.NewPort(host)
+	portMu.Lock()
+	port = p
+	portMu.Unlock()
+
+	// Publish one page via member's Agent session and one page via member's Assistant conversation.
+	publishPage := func(kind assistantwire.ArtifactSourceKind, session, title string) assistantwire.ArtifactID {
+		t.Helper()
+		htmlBytes := []byte("<!doctype html><html><body>" + title + "</body></html>")
+		sum := sha256.Sum256(htmlBytes)
+		sha := hex.EncodeToString(sum[:])
+		if _, err := host.hubClient.ArtifactsBlobPut(ctx, assistantwire.ArtifactBlobPutParams{
+			SHA256: sha, TotalBytes: int64(len(htmlBytes)), Offset: 0, Data: htmlBytes, Done: true,
+		}); err != nil {
+			t.Fatalf("member blob put: %v", err)
+		}
+		subRes, err := host.hubClient.ArtifactsDraftSubmit(ctx, assistantwire.ArtifactDraftSubmitParams{
+			SourceKind:     kind,
+			MachineID:      "machine-entry",
+			ConversationID: wireids.ConversationID(session),
+			Interactive:    true,
+			Title:          title,
+			Files: []assistantwire.ArtifactFileEntry{{
+				Path: "index.html", SHA256: sha, SizeBytes: int64(len(htmlBytes)), ContentType: "text/html; charset=utf-8",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("member draft submit %s: %v", title, err)
+		}
+		pubBody, _ := json.Marshal(map[string]any{
+			"expected_revision": subRes.Revision,
+			"content_sha256":    subRes.ContentSHA256,
+			"confirmed":         true,
+			"expires_in_days":   7,
+		})
+		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+string(subRes.DraftID)+"/publish", ownerTok, "application/json", pubBody, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("member publish %s = %d %s", title, resp.StatusCode, raw)
+		}
+		var out artifactSingleResponse
+		_ = json.Unmarshal(raw, &out)
+		return assistantwire.ArtifactID(out.Artifact.ArtifactID)
+	}
+
+	agentArtID := publishPage(assistantwire.ArtifactSourceAgentSession, "ag-entry-1", "Habit Tracker")
+	asstArtID := publishPage(assistantwire.ArtifactSourceAssistantTool, "asst-entry-1", "Owner Notes")
+
+	agentCaller := modapi.WebPublishCaller{MachineID: "machine-entry", SessionID: "ag-entry-1"}
+	asstCaller := modapi.WebPublishCaller{MachineID: "machine-entry", SessionID: "asst-entry-1"}
+
+	// 1. Direct "mine" write/get/list/delete forwarded through member hub to center DB (updated_by='assistant', data_trust='untrusted_page_state').
+	setMine, err := p.Execute(ctx, agentCaller, modapi.WebPublishRequest{
+		Action:           modapi.WebPublishActionStateSet,
+		TargetArtifactID: agentArtID,
+		Scope:            assistantwire.ArtifactStateScopeMine,
+		Key:              "streak",
+		Value:            assistantwire.ArtifactStateValue(`{"days":7}`),
+	})
+	if err != nil || setMine.Status != modapi.WebPublishOutcomeStateWritten ||
+		setMine.DataTrust != assistantwire.ArtifactStateDataTrust ||
+		setMine.StateItem == nil || setMine.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+		t.Fatalf("member agent mine state_set = (%+v, %v)", setMine, err)
+	}
+	dbItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), db.ArtifactStateMine, "streak")
+	if err != nil || !ok || dbItem.UpdatedBy != db.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
+		t.Fatalf("center DB item = (%+v, %v, %v)", dbItem, ok, err)
+	}
+
+	// Interactive assistant on member hub can read and write the Agent's page too.
+	listMine, err := p.Execute(ctx, asstCaller, modapi.WebPublishRequest{
+		Action:           modapi.WebPublishActionStateList,
+		TargetArtifactID: agentArtID,
+		Scope:            assistantwire.ArtifactStateScopeMine,
+		IncludeValues:    true,
+	})
+	if err != nil || listMine.Status != modapi.WebPublishOutcomeStateListed ||
+		listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
+		t.Fatalf("member assistant state_list = (%+v, %v)", listMine, err)
+	}
+	getMine, err := p.Execute(ctx, asstCaller, modapi.WebPublishRequest{
+		Action:           modapi.WebPublishActionStateGet,
+		TargetArtifactID: agentArtID,
+		Scope:            assistantwire.ArtifactStateScopeMine,
+		Key:              "streak",
+	})
+	if err != nil || getMine.Status != modapi.WebPublishOutcomeStateRead ||
+		getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
+		t.Fatalf("member assistant state_get = (%+v, %v)", getMine, err)
+	}
+
+	// 2. Agent session scoping & cross-hub manager isolation:
+	// 2a. Member Agent CANNOT access the assistant's page.
+	if _, err := p.Execute(ctx, agentCaller, modapi.WebPublishRequest{
+		Action:           modapi.WebPublishActionStateGet,
+		TargetArtifactID: asstArtID,
+		Scope:            assistantwire.ArtifactStateScopeMine,
+		Key:              "any",
+	}); err == nil {
+		t.Fatal("member agent must not access assistant's page state")
+	} else {
+		assertNoHubTopologyLeak(t, "member agent origin_mismatch", err.Error())
+	}
+	// 2b. Center's local manager claiming ("machine-entry", "ag-entry-1") CANNOT access member Agent's page!
+	localCenterMgr := &busConn{ident: db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager}}
+	_, hijackErr := center.h.busArtifactsStateGet(ctx, localCenterMgr, assistantwire.ArtifactStateGetParams{
+		ArtifactStateCaller: assistantwire.ArtifactStateCaller{
+			SourceKind:     assistantwire.ArtifactSourceAgentSession,
+			MachineID:      "machine-entry",
+			ConversationID: "ag-entry-1",
+			Interactive:    true,
+		},
+		ArtifactID: agentArtID,
+		Scope:      assistantwire.ArtifactStateScopeMine,
+		Key:        "streak",
+	})
+	var re *rpc.Error
+	if !errors.As(hijackErr, &re) || re.Code != "origin_mismatch" {
+		t.Fatalf("center local hijack of member agent page = %v, want origin_mismatch", hijackErr)
+	}
+	assertNoHubTopologyLeak(t, "center local hijack", re.Message)
+
+	// 3. public-read state_set across two hubs: relays OutwardWrite card to center, applies only after owner confirms via member hub!
+	waitCardAndResolve := func(execDone <-chan struct {
+		res modapi.WebPublishResult
+		err error
+	}, optionIdx int) proto.Interaction {
+		t.Helper()
+		var card proto.Interaction
+		eventually(t, 15*time.Second, "relayed public-read state confirmation card visible via member hub", func() bool {
+			select {
+			case out := <-execDone:
+				t.Fatalf("Execute returned before confirmation card arrived: res=%+v err=%v", out.res, out.err)
+			default:
+			}
+			resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/interactions", ownerTok, "", nil, nil)
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+			var body struct {
+				Interactions []proto.Interaction `json:"interactions"`
+			}
+			if json.Unmarshal(raw, &body) != nil {
+				return false
+			}
+			for _, ix := range body.Interactions {
+				if ix.ToolName == assistantwire.ArtifactToolName && ix.Kind == proto.IxQuestion && strings.HasPrefix(ix.ID, "artstate_") {
+					card = ix
+					return true
+				}
+			}
+			return false
+		})
+		if !card.OutwardWrite || !cardpolicy.DelegateBlockedInteraction(card) {
+			t.Fatalf("relayed state confirmation card must be OutwardWrite and delegate-blocked: %+v", card)
+		}
+		q := card.Questions[0]
+		resolveBody, _ := json.Marshal(proto.Resolution{Answers: map[string]string{q.Question: q.Options[optionIdx].Label}})
+		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/interactions/"+card.ID+"/resolve", ownerTok, "application/json", resolveBody, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("resolve relayed state card via member = %d %s", resp.StatusCode, raw)
+		}
+		return card
+	}
+
+	pubSetDone := make(chan struct {
+		res modapi.WebPublishResult
+		err error
+	}, 1)
+	go func() {
+		res, err := p.Execute(ctx, asstCaller, modapi.WebPublishRequest{
+			Action:           modapi.WebPublishActionStateSet,
+			TargetArtifactID: asstArtID,
+			Scope:            assistantwire.ArtifactStateScopePublicRead,
+			Key:              "schedule",
+			Value:            assistantwire.ArtifactStateValue(`{"day":"Friday"}`),
+		})
+		pubSetDone <- struct {
+			res modapi.WebPublishResult
+			err error
+		}{res, err}
+	}()
+
+	// Before owner resolves, center DB must NOT have the public-read key!
+	eventually(t, 15*time.Second, "relayed state card present while DB untouched", func() bool {
+		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/interactions", ownerTok, "", nil, nil)
+		return resp.StatusCode == http.StatusOK && strings.Contains(string(raw), "artstate_")
+	})
+	if _, exists, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); exists {
+		t.Fatal("public-read key must not exist in center DB before owner confirms")
+	}
+
+	waitCardAndResolve(pubSetDone, 0) // Confirm
+	select {
+	case out := <-pubSetDone:
+		if out.err != nil || out.res.Status != modapi.WebPublishOutcomeStateWritten ||
+			out.res.DataTrust != assistantwire.ArtifactStateDataTrust ||
+			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+			t.Fatalf("member public-read state_set outcome = (%+v, %v)", out.res, out.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for public-read state_set settlement across mesh")
+	}
+	pubItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule")
+	if err != nil || !ok || pubItem.UpdatedBy != db.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
+		t.Fatalf("center DB public-read item after confirm = (%+v, %v, %v)", pubItem, ok, err)
+	}
+
+	// 4. public-read state_delete across two hubs: decline keeps data, confirm removes data.
+	pubDelDeclineDone := make(chan struct {
+		res modapi.WebPublishResult
+		err error
+	}, 1)
+	go func() {
+		res, err := p.Execute(ctx, asstCaller, modapi.WebPublishRequest{
+			Action:           modapi.WebPublishActionStateDelete,
+			TargetArtifactID: asstArtID,
+			Scope:            assistantwire.ArtifactStateScopePublicRead,
+			Key:              "schedule",
+		})
+		pubDelDeclineDone <- struct {
+			res modapi.WebPublishResult
+			err error
+		}{res, err}
+	}()
+	waitCardAndResolve(pubDelDeclineDone, 1) // Decline
+	select {
+	case out := <-pubDelDeclineDone:
+		if out.err != nil || out.res.Status != modapi.WebPublishOutcomeDeclined {
+			t.Fatalf("member public-read state_delete decline = (%+v, %v)", out.res, out.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for public-read state_delete decline across mesh")
+	}
+	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); !ok {
+		t.Fatal("declined public-read delete must keep key in center DB")
+	}
+
+	pubDelConfirmDone := make(chan struct {
+		res modapi.WebPublishResult
+		err error
+	}, 1)
+	go func() {
+		res, err := p.Execute(ctx, asstCaller, modapi.WebPublishRequest{
+			Action:           modapi.WebPublishActionStateDelete,
+			TargetArtifactID: asstArtID,
+			Scope:            assistantwire.ArtifactStateScopePublicRead,
+			Key:              "schedule",
+		})
+		pubDelConfirmDone <- struct {
+			res modapi.WebPublishResult
+			err error
+		}{res, err}
+	}()
+	waitCardAndResolve(pubDelConfirmDone, 0) // Confirm
+	select {
+	case out := <-pubDelConfirmDone:
+		if out.err != nil || out.res.Status != modapi.WebPublishOutcomeStateDeleted {
+			t.Fatalf("member public-read state_delete confirm = (%+v, %v)", out.res, out.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for public-read state_delete confirm across mesh")
+	}
+	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); ok {
+		t.Fatal("confirmed public-read delete must remove key from center DB")
+	}
+
+	// 5. Direct mine delete through member hub.
+	delMine, err := p.Execute(ctx, agentCaller, modapi.WebPublishRequest{
+		Action:           modapi.WebPublishActionStateDelete,
+		TargetArtifactID: agentArtID,
+		Scope:            assistantwire.ArtifactStateScopeMine,
+		Key:              "streak",
+	})
+	if err != nil || delMine.Status != modapi.WebPublishOutcomeStateDeleted {
+		t.Fatalf("member agent mine delete = (%+v, %v)", delMine, err)
+	}
+
+	// 6. When center goes offline, state RPCs via member hub return topology-free "unavailable".
+	center.stop()
+	eventually(t, 10*time.Second, "member sees center offline for state bus RPC", func() bool {
+		return !member.h.meshView().reachable(center.h.hubID())
+	})
+	_, offlineErr := host.hubClient.ArtifactsStateList(ctx, assistantwire.ArtifactStateListParams{
+		ArtifactStateCaller: assistantwire.ArtifactStateCaller{
+			SourceKind:  assistantwire.ArtifactSourceAssistantTool,
+			Interactive: true,
+		},
+		ArtifactID: asstArtID,
+		Scope:      assistantwire.ArtifactStateScopeMine,
+	})
+	if !errors.As(offlineErr, &re) || re.Code != "unavailable" {
+		t.Fatalf("bus artifacts.state.list while center offline = %v, want unavailable", offlineErr)
+	}
+	assertNoHubTopologyLeak(t, "unreachable bus artifacts.state.list", re.Message)
 }
