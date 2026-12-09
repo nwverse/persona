@@ -1183,8 +1183,9 @@ nonisolated enum Theme {
         /// The held mic stays in its slot (#26755): this much larger at rest, this size at the cancel distance.
         static let micEmphasis: CGFloat = 1.06
         static let micAtCancel: CGFloat = 0.9
-        /// What is heard wraps over at most this many lines above the status row, the newest words kept.
-        static let transcriptLines = 4
+        /// What is heard wraps above the status row up to this height (about four lines of body text at the default
+        /// size, scaled with it), then scrolls, the newest line in view.
+        static let transcriptMaxHeight: CGFloat = 92
     }
 
     /// Categories with no meaning beyond telling them apart (memory types).

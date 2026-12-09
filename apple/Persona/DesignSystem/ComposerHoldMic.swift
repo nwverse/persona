@@ -128,13 +128,15 @@ struct ComposerHoldMic: View {
 }
 
 /// Over the box while the mic is held (#26755): a card the box's width with what is heard so far, wrapped over as many
-/// lines as it takes (up to `Theme.Hold.transcriptLines`, the newest words kept), above one calm row of the recording
+/// lines as it takes (scrolling at the newest line past `Theme.Hold.transcriptMaxHeight`), above one calm row of the recording
 /// dot, the time and "Slide to cancel" level with the mic. The mic stays in its own slot, filled and only slightly
 /// larger (`DictationHold.micScale`), never over the words; the card grows upward when the words need more room.
 struct ComposerHoldOverlay: View {
     let hold: ComposerHold
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.buiTheme) private var theme
+    /// The most the words take before they scroll, following the text size.
+    @ScaledMetric(relativeTo: .body) private var transcriptMax = Theme.Hold.transcriptMaxHeight
 
     var body: some View {
         GeometryReader { box in
@@ -153,7 +155,6 @@ struct ComposerHoldOverlay: View {
         .accessibilityHidden(true)
     }
 
-    private var surface: Color { AppStyle.current.usesBeautifulUI ? theme.colors.surface : Theme.Shell.composer }
 
     /// The mic's slot at the trailing end, kept clear of everything the card draws.
     private func micSlot(_ size: CGSize) -> CGFloat {
@@ -167,12 +168,7 @@ struct ComposerHoldOverlay: View {
         let below = mic == .zero ? 0 : max(0, size.height - mic.maxY)
         return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
             if !hold.heard.isEmpty {
-                Text(verbatim: hold.heard)
-                    .font(Theme.Font.body)
-                    .lineLimit(Theme.Hold.transcriptLines)
-                    .truncationMode(.head)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                transcript
                     .padding(.top, Theme.Space.s)
                     .padding(.trailing, Theme.Space.l)
                     .transition(.opacity)
@@ -185,8 +181,26 @@ struct ComposerHoldOverlay: View {
         .padding(.leading, Theme.Space.l)
         .frame(width: size.width)
         .frame(minHeight: size.height, alignment: .bottom)
-        .background(surface, in: .rect(cornerRadius: Theme.Shell.composerRadius, style: .continuous))
+        // Its own height, not the box's: the card's surface has to reach over every line of the words.
+        .fixedSize(horizontal: false, vertical: true)
+        // The composer's own surface, its edge and shadow included: the card reads as the box grown upward.
+        .modifier(ComposerSurface())
         .animation(reduceMotion ? nil : Theme.Motion.state, value: hold.heard.isEmpty)
+    }
+
+    /// Every word, wrapped across the card's width; past `transcriptMax` it scrolls, held at the newest line, instead
+    /// of being cut off. Under the card's fixed size the scroll view takes its words' height, up to that.
+    private var transcript: some View {
+        ScrollView(.vertical) {
+            Text(verbatim: hold.heard)
+                .font(Theme.Font.body)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .defaultScrollAnchor(.bottom)
+        .frame(maxHeight: transcriptMax)
     }
 
     private var statusRow: some View {
