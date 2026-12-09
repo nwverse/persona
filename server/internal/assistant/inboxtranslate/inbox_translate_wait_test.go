@@ -1,4 +1,4 @@
-package assistant
+package inboxtranslate
 
 import (
 	"context"
@@ -7,12 +7,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 )
 
 // The wait never outlasts the request: a deadline before the pause ends, or a request already given up, answers at
 // once with the busy pause; a used-up quota is never waited for.
 func TestTranslateWaitEndsWithTheRequest(t *testing.T) {
-	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
+	s := New(fakeHost{FakeBase: platformtest.NewBase(t)})
 	busy := &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonBusy, Until: time.Now().Add(5 * time.Second)}}
 	quota := &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonQuota, Until: time.Now().Add(5 * time.Second)}}
 	deadline, cancelDeadline := context.WithTimeout(context.Background(), time.Second)

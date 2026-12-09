@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -90,7 +91,7 @@ func TestTranslateSaysTheModelIsBusy(t *testing.T) {
 			}
 			var body map[string]any
 			_ = json.Unmarshal(res.Body, &body)
-			if res.Status != http.StatusTooManyRequests || body["code"] != codeModelBusy || body["error"] != c.words {
+			if res.Status != http.StatusTooManyRequests || body["code"] != inboxtranslate.CodeModelBusy || body["error"] != c.words {
 				t.Fatalf("%d %v; want 429 model_busy in Japanese", res.Status, body)
 			}
 			retry, _ := strconv.Atoi(http.Header(res.Header).Get("Retry-After"))

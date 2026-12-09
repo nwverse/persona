@@ -4,13 +4,54 @@ import (
 	"context"
 	"sort"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/translatesegment"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// The inbox's side of translation (inbox_translate.go): what translation reads and writes of the inbox's book, each
-// under the book's lock — the background pass that translates new mail into its item before it is opened, the
+// The translation component's side of the root package (internal/assistant/inboxtranslate): the component on first
+// use, its Host, and the inbox's side of translation, which reads and writes the inbox's book under its lock and so
+// stays with the inbox — the background pass that translates new mail into its item before it is opened, the
 // translation an item keeps of a mail, and a mail folder's generation, which keys a mail's translation in the cache.
+
+// inboxtranslate is the Service's translation component (internal/assistant/inboxtranslate). A Service gets it at its
+// first use, a Service a test builds as a literal too, with nothing translated yet, as the Service's own fields had
+// before the move.
+func (s *Service) inboxtranslate() *inboxtranslate.Component {
+	if c := s.inboxtranslateComponent.Load(); c != nil {
+		return c
+	}
+	s.inboxtranslateComponent.CompareAndSwap(nil, inboxtranslate.New(inboxtranslateHost{s, s, s}))
+	return s.inboxtranslateComponent.Load()
+}
+
+// inboxtranslateHost is the translation component's Host: the Service it forwards to, held in a field (platform_host.go
+// says why).
+type inboxtranslateHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
+
+var _ inboxtranslate.Host = inboxtranslateHost{}
+
+func (h inboxtranslateHost) MailBody(ctx context.Context, ref assistantwire.InboxMailRef) (assistantwire.InboxMailMessage, error) {
+	return h.s.inboxMailBody(ctx, ref)
+}
+
+func (h inboxtranslateHost) MailGeneration(folder string) uint32 { return h.s.mailGeneration(folder) }
+
+func (h inboxtranslateHost) ModelJSON(ctx context.Context, purpose string, system string, input string, maxTokens int, out any) error {
+	return h.s.inboxModelJSON(ctx, purpose, system, input, maxTokens, out)
+}
+
+func (h inboxtranslateHost) Models() *models.Component { return h.s.models() }
+
+func (h inboxtranslateHost) StoredMailTranslation(ctx context.Context, ref assistantwire.InboxMailRef, target string, fingerprint string) (inboxtranslate.MailTranslation, bool) {
+	return h.s.storedMailTranslation(ctx, ref, target, fingerprint)
+}
 
 type InboxTranslation = assistantwire.InboxTranslation
 
@@ -34,7 +75,7 @@ func (s *Service) translateInbox(ctx context.Context) {
 	if len(targets) == 0 {
 		return
 	}
-	fingerprint, err := s.translateFingerprint(ctx)
+	fingerprint, err := s.inboxtranslate().Fingerprint(ctx)
 	b := &s.inbox
 	if err != nil || !b.translating.TryLock() {
 		return
@@ -75,7 +116,7 @@ func (s *Service) translateInbox(ctx context.Context) {
 			if !allowed {
 				continue
 			}
-			t, err := s.translateMailFresh(ctx, assistantwire.InboxMailRef{AccountID: j.account, UID: j.uid, Mailbox: j.mailbox}, j.target, fingerprint)
+			t, err := s.inboxtranslate().MailFresh(ctx, assistantwire.InboxMailRef{AccountID: j.account, UID: j.uid, Mailbox: j.mailbox}, j.target, fingerprint)
 			if err != nil {
 				if paused, _ := modelPaused(err); paused { // the rest wait for the next pass
 					return
@@ -103,9 +144,9 @@ func (s *Service) translateInbox(ctx context.Context) {
 }
 
 // storedMailTranslation is the translation an inbox item keeps of this mail, made by the model fingerprint names.
-func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.InboxMailRef, target, fingerprint string) (mailTranslation, bool) {
+func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.InboxMailRef, target, fingerprint string) (inboxtranslate.MailTranslation, bool) {
 	if s.inboxReady(ctx) != nil {
-		return mailTranslation{}, false
+		return inboxtranslate.MailTranslation{}, false
 	}
 	b := &s.inbox
 	b.mu.Lock()
@@ -117,10 +158,10 @@ func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.I
 			continue
 		}
 		if t := it.Translations[target]; t != nil && t.Of == it.Last && t.Text != "" && t.ModelFingerprint == fingerprint {
-			return mailTranslation{Subject: t.Subject, Text: t.Text, Clipped: t.Clipped, ModelFingerprint: fingerprint}, true
+			return inboxtranslate.MailTranslation{Subject: t.Subject, Text: t.Text, Clipped: t.Clipped, ModelFingerprint: fingerprint}, true
 		}
 	}
-	return mailTranslation{}, false
+	return inboxtranslate.MailTranslation{}, false
 }
 
 // mailGeneration is folder's generation: it goes up each time the server renumbers the folder's messages (a new
