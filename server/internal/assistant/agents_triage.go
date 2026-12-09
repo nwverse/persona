@@ -66,7 +66,7 @@ func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine stri
 	}
 	in := prompts.AgentTriageInput{
 		Now: time.Now().In(s.location(ctx)).Format("2006-01-02 15:04 Mon"), Agent: agentLabel(c), Machine: name,
-		Cwd: c.Cwd, Ask: clipMiddleRunes(ask, 500), Reply: clipMiddleRunes(reply, 1500), Others: others,
+		Cwd: c.Cwd, Ask: textfmt.ClipMiddle(ask, 500), Reply: textfmt.ClipMiddle(reply, 1500), Others: others,
 		Project: strings.Join(first(s.projectsFor(ctx, machine, c.SessionID, c.Cwd), 3), "、"),
 	}
 	s.work.mu.Lock()
@@ -266,6 +266,27 @@ func clipMiddleRunes(s string, n int) string {
 	}
 	r := []rune(s)
 	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
+}
+
+// lastTurnOf is a session's latest turn: what the user asked in it ("" when none) and its last reply ("" when none);
+// err when the turn could not be read.
+func (s *Service) lastTurnOf(ctx context.Context, machine, sid string) (ask, answer string, err error) {
+	ask, answer, _, err = s.lastTurnRead(ctx, machine, sid)
+	return ask, answer, err
+}
+
+// lastTurnRead also retains the exact items, so a later asynchronous step cannot mistake a newer turn for this one.
+func (s *Service) lastTurnRead(ctx context.Context, machine, sid string) (ask, answer string, items []proto.Item, err error) {
+	var res struct {
+		Items []proto.Item `json:"items"`
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &res); err != nil {
+		return "", "", nil, err
+	}
+	ask, answer = turnread.Exchange(res.Items)
+	return ask, answer, res.Items, nil
 }
 
 func first[T any](s []T, n int) []T {

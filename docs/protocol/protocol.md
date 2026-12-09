@@ -1682,13 +1682,14 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "format":"markdown",       // optional script-ask opt-in: iOS and web draw summary / question text with the reply Markdown renderer; absent keeps literal text
  "created_at":"…","expires_at":"…","tool_name":"AskUserQuestion","tool_use_id":"…",
  "questions":[{"question":"…","body":"…","body_format":"markdown","header":"…","multi_select":false,
-               "options":[{"label":"…","description":"…"}]}],   // question
+               "options":[{"label":"…","description":"…","preview":"…"}]}],   // question
  "plan":"markdown",                                              // plan
  "review_report":"prioritized findings with file/line evidence", // question with tool_name "persona_session_review" (#1808), omitted otherwise
  "review_count":2,                                              // that review's finding count, parsed from its marker; omitted when unknown
  "reviewer_session_id":"uuid",                                 // that review's hidden reviewer, for correlation, not a list entry
  "plan_then":"acceptEdits",                                     // plan: the supported mode recorded at start, authoritative on every approving surface; absent, plan or unknown keeps legacy choices (#3784)
  "tool_input":{...}, "summary":"rm -rf build",                   // permission
+ "read_only_command":true,     // manager → clients: the shell command only reads; see "Read-only commands" below
  "editable_text":"the current outgoing text",                    // permission, only on an eligible outbound send/reply card (assistant outbound approval, Claude Code, local assistant_environment runtime, or node MCP command-gate Lark send/reply); absent everywhere else
  "sender_options":[{"key":"larkcli:bot","label":"Bot","connector":"larkcli","identity":"bot","chat_scope":"group"}], // manager → clients: prepared sender choices for an outbound approval card; nodes and runtimes cannot declare it
  "default_sender":"larkcli:bot",                                 // manager → clients: initial default sender key matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option)
@@ -1738,6 +1739,16 @@ format travel with the saved interaction. Channels and expired to-do notes can s
 The manager accepts these fields through its own `ask_user` admission path and strips both fields from
 runtime, node, and hub or extension bridge cards.
 
+### Option previews
+
+An option may carry `preview`: what that option would look like, drawn by the asker (Claude Code's `AskUserQuestion`
+`preview`, which T3 Code passes on too) as a mockup, a snippet or a config. A node copies it from the runtime's
+question as given; the field is absent when the asker gave none, and older clients ignore it. Clients show it under
+its option as monospace plain text, keeping its lines and indentation, folded like a body when long; pressing the
+preview never answers the card. A question whose options carry a non-blank preview, like one with a body, offers no
+one-tap answer from a notification (`OneTapQuestion`) and is not asked by voice (`voiceAnswerable` in the voice module):
+the previews are read before choosing.
+
 ### Reviewing a session's work (#1808)
 
 A `question` interaction with `tool_name: "persona_session_review"` is a completed independent review, not an Agent asking
@@ -1761,6 +1772,25 @@ The node derives these fields from the actual command and discards values suppli
 is for display and carries no approval authority. Web renders the risk and clues in its interface language and
 discloses the unchanged `tool_input` on request. Older clients can ignore the optional field and still receive
 `summary` and the original review material.
+
+### Read-only commands
+
+A permission card for a shell tool (`Bash`, `exec_command`, `shell`) from Claude Code or Codex carries
+`read_only_command: true` when the manager proves the command only reads (`server/internal/shellread`). It parses the
+command with a full shell grammar, and every simple command in its pipelines and lists (`|`, `;`, `&&`, `||`, newlines)
+must be a known inspection command (`ls`, `cat`, `find`, `sort`, `head`, `du`, `grep`, `echo` and the like) with
+read-only arguments. `find` without `-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint*` or `-fls` qualifies,
+and so does `sort` without `-o` or `--output`. Input redirection, descriptor duplication such as `2>&1`, and output to
+`/dev/null` are allowed. Globs and `~` are allowed when the expansion cannot become an option (`~/dir/*`, not `*.txt`).
+Command or process substitution, parameter expansion, subshells and groups, `eval`, `source`, `exec`, `sh -c`,
+background `&`, here-documents, and output to any other file all fail. So do assignments other than locale and time
+zone, a program named by path, and an input that replaces the environment or the shell. A gated command, an outward
+write, a form or a secret, an editable send and an owner proposal are never marked.
+
+Only the manager sets the field, when a node's or Codex's card arrives. It discards any value a node, runtime or
+extension sends. Web titles a marked card as an inspection and allows it with one Allow, no second confirmation.
+A command that is not proven keeps the card's ordinary path, and a destructive one still asks for the second
+confirmation that names the danger. Older clients ignore the field, and older managers omit it.
 
 ### Editable Lark approval text
 
@@ -4688,7 +4718,7 @@ Runtime summaries keep the existing snake_case names and decode as a `Session` w
 - State/freshness: `view` (the five-phase view, docs/protocol/agent-states.md "Five phases"), `state`, `status`, `updated_at`, `state_since`, `seen_at`, `pending_interactions`, `rev`, `quiet`, `awaits_reply`, `background_working`, `background_waiting`, `background_stalled_since`, `starting`, `awaiting_first_message`, `start_error`, turn-error fields; `bypass_pending` when Allow Everything waits for a restart after the current turn (#10309).
 - Session hierarchy (see "Session hierarchy" below): `parent_agent_id`, `parent_machine_id`, `folded_under`, `folded_under_machine_id`, `folded_as`, `folded_side`, `a2a_task_id`, `subagent_origin`, `children`, `started_at`, `asking_parent_session_id`, and the node's `aliases`.
 - Row content/progress: `last_text`, `activity`, `activity_at`, `activity_summary`, `activity_original`, `model`, `effort`, context-token/window counts; bounded `work` (phase/on/line/wait/then/wake/attempts/agent/deferred/just_finished), `plan`, `goal`, and `loop` timing with its prompt omitted.
-- Model identity: `model` is the runtime/transcript-reported display name. A node may also send `requested_model` on a Persona-managed session: the last model ID passed to its process, persisted with node state. An empty string explicitly means launcher default; omission means no recorded identity (observed session or older node). Assistant carry-over uses this identity before the reported name; explicit picks and configured model purposes still win. Missing-model fallback is returned through the existing localized `launcher_note` response, as with launcher replacement.
+- Model identity: `model` is the runtime/transcript-reported display name. A node may also send `requested_model` on a Persona-managed session: the last model ID passed to its process, persisted with node state, or a model picked in the app since (a switch typed into its Claude Code, a launcher switch's model), which the node keeps while it runs. The apps' model pill names it, not `model` (#26534). An empty string explicitly means launcher default; omission means no recorded identity (observed session or older node). Assistant carry-over uses this identity before the reported name; explicit picks and configured model purposes still win. Missing-model fallback is returned through the existing localized `launcher_note` response, as with launcher replacement.
 - Routing/action safety: `capabilities`, `attached`, `can_fork`, `read_only_reason`, `started_by_persona`, `assistant`, `archived`, `space`, `origin`, `origin_ref`, and an assistant chat's `model_pick` (clients that replace a chat with its summary row keep it, #5033).
 - Additional scalar summaries: **`waiting`** (loop, running background tasks/subagents/workflows or an eligible hub wake), **`background_count`**, **`running_subagents`**, **`running_workflows`**. Counts of zero may be omitted; `waiting` is always a boolean. A summary-aware client uses these rather than inferring “none running” from missing arrays.
 

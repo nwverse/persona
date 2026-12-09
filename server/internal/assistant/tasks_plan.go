@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -86,7 +87,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if lead, err = s.planSupervisor(ctx, sessionID, in.Supervisor); err != nil {
 			return "", err
 		}
-		todosV2 := s.settings(ctx).todosV2On()
 		for i, t := range in.Tasks {
 			contract, err := t.validatedContract()
 			if err != nil {
@@ -97,7 +97,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			t.PlanTask.Parent = "" // the hub's, set only for a task leader's workers
 			t.PlanTask.Supervisor = lead
 			t.PlanTask.WriteScope = nil
-			if todosV2 && (len(t.WritePrefixes) > 0 || len(t.ChangedFiles) > 0) {
+			if len(t.WritePrefixes) > 0 || len(t.ChangedFiles) > 0 {
 				t.PlanTask.WriteScope = &planWriteScope{WritePrefixes: t.WritePrefixes, ChangedFiles: t.ChangedFiles, ForceParallel: t.ForceParallel}
 			}
 			a.Tasks = append(a.Tasks, t.PlanTask)
@@ -228,16 +228,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if err := s.checkTodoDirectionLabel(ctx, t.DirectionID); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
-		if s.settings(ctx).todosV2On() {
-			if len(t.BlockedByPR) > 0 {
-				normPRs, err := parseBlockedByPRURLs(t.BlockedByPR)
-				if err != nil {
-					return "", fmt.Errorf("task %d: %w", i+1, err)
-				}
-				t.BlockedByPR = normPRs
+		if len(t.BlockedByPR) > 0 {
+			normPRs, err := parseBlockedByPRURLs(t.BlockedByPR)
+			if err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
-		} else {
-			t.BlockedByPR = nil
+			t.BlockedByPR = normPRs
 		}
 		if modelLed && scope == nil && strings.TrimSpace(t.Role) == "" {
 			t.Role = "worker"
@@ -597,11 +593,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if wait > 0 && len(a.Tasks) == 1 && scope == nil {
 		a.Tasks[0].WaitInputID = "wait_" + randomHex(16)
 	}
-	if s.settings(ctx).todosV2On() {
-		for i := range a.Tasks {
-			if a.Tasks[i].ReuseTodo == "" {
-				s.applyTodosV2DispatchDefaults(ctx, sessionID, cmp.Or(a.Tasks[i].Supervisor, sessionID), &a.Tasks[i], nil)
-			}
+	for i := range a.Tasks {
+		if a.Tasks[i].ReuseTodo == "" {
+			s.applyTaskDispatchDefaults(ctx, sessionID, cmp.Or(a.Tasks[i].Supervisor, sessionID), &a.Tasks[i], nil)
 		}
 	}
 	var reuseSpace *string
@@ -636,6 +630,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	var autoStartReasons []string
 	if scope == nil && !needsOwner && !orchestrates {
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
+		if autoStartReasons == nil && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks) {
+			autoStartReasons = make([]string, len(p.Tasks))
+			for i := range autoStartReasons {
+				autoStartReasons[i] = cardpolicy.FleetAutonomyPlanReason
+			}
+			s.logf("task plan %s: auto-start (%s)", p.ID, cardpolicy.FleetAutonomyPlanReason)
+		}
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
 	var autonomousPlanCaller *autonomyPlanAudit
@@ -1239,6 +1240,29 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 			need = planCapReadonly
 		}
 		if need > ceiling {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) planFleetAutonomyAllowed(ctx context.Context, machine, sessionID, space string, tasks []PlanTask) bool {
+	if len(tasks) == 0 || strings.TrimSpace(space) != "" || !s.internalFleetAutonomyCallerOK(ctx, machine, sessionID) {
+		return false
+	}
+	if !s.planCapabilityCovers(ctx, machine, sessionID, tasks) {
+		return false
+	}
+	homes := s.trustHomes(ctx)
+	for _, t := range tasks {
+		if t.Skipped {
+			continue
+		}
+		if !s.confirmedFleetMachine(ctx, t.Machine) {
+			return false
+		}
+		h := homes[t.Machine]
+		if !cardpolicy.ValidFleetTaskDir(t.Cwd, h.home, h.real) || !cardpolicy.ValidFleetTaskDir(taskRunDir(t), h.home, h.real) {
 			return false
 		}
 	}

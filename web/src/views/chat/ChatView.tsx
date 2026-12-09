@@ -148,7 +148,7 @@ import { ChatSidebarButton } from "../ShellSwitch";
 import { useArchived } from "../../lib/agent-archives";
 import { UltracodeLostNote } from "./Ultracode";
 import { isUltracodeQueued, ultracodeQueueDone } from "../../lib/ultracode";
-import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
+import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } from "./chat-actions";
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
 import { agentQueuesFollowUp, followUpDeliveryMode, type FollowUpDeliveryMode } from "./follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "./queue-entries";
@@ -2632,11 +2632,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const displayItems = reCtl?.items ?? earlier.liveItems;
   const displayFeed = reCtl?.feed ?? feed;
   const compactingTail = compactingOnly && !detached && !viewingHistory;
-  // what the latest replies were picked to run on, for their footers (#26534): never the pick for the next message
-  const askedModel = session?.requested_model || undefined;
+  // Historical windows use their own transcript evidence for model footers.
+  const liveModelState = !viewingHistory && !detached;
+  const askedModel = liveModelState ? session?.requested_model : undefined;
+  const replyModelAgent = liveModelState ? session?.agent : undefined;
+  const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const allLines = useMemo(
-    () => stabilizeLines(lastLines.current, chatLines(displayItems, { live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail, asked: askedModel })),
-    [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown, compactingTail, askedModel],
+    () => stabilizeLines(lastLines.current, chatLines(displayItems, { live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail, asked: askedModel, replyModelAgent, activeModelFallback })),
+    [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown, compactingTail, askedModel, replyModelAgent, activeModelFallback],
   );
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
@@ -4058,6 +4061,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const addCommentImages = useCallback<CommentImagePicker>(async (target, files, signal) => {
     await commentImagesRef.current?.(target, files, signal);
   }, []);
+  const commentImagePicker = canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined;
+  useEffect(() => {
+    if (notFound || !mid || !sid) return;
+    return registerChatActions(mid, sid, { actions, onAddCommentImages: commentImagePicker });
+  }, [notFound, mid, sid, actions, commentImagePicker]);
   const composerBlocked = gate.blocked ?? noRowBlock;
   const composerPlaceholder = offlineLine || (
     waitsFirst ? t("chat-chatview.codex_first_placeholder") :
@@ -4228,7 +4236,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {!embedded && !chrome && !notFound && !archivedHere && !readOnlySession && (isMain || isDirectionLeader) &&
         assistantInfo?.auto_fresh_segment?.enabled && skillManager && assistantInfo.manager === skillManager && (
           <Suspense fallback={null}>
-            <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} history={live.history} />
+            <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} history={live.history} clearFloorSeq={live.clearFloorSeq} />
           </Suspense>
         )}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
@@ -4519,7 +4527,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               </Suspense>
             ) : <ChatTail {...slotPage} />}
           </div>
-          <Suspense fallback={null}><CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} /></Suspense>
+          <Suspense fallback={null}><CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={commentImagePicker} /></Suspense>
         </div>
         {/* NavRail uses the natural right gutter beside the centered transcript, where the user's own messages sit. */}
         {railOn && (

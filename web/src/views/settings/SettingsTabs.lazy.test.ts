@@ -8,6 +8,7 @@ const retiredPages = ["Extensions", "Channels", "Connectors", "HubConnector", "F
 // each module, and the modules allowed to import it statically (admin/ is an entry of its own)
 const pages: Record<string, string[]> = {
   SettingsV2Entry: [],
+  BrowserExtensionCard: [],
   AdmissionSettingsPage: [],
   IntegrationDetail: [],
   Integrations: [],
@@ -77,17 +78,21 @@ describe("Settings loading boundaries", () => {
   });
 
   it("loads Integrations from Settings and its detail from the catalog on demand", () => {
-    const settings = readFileSync(new URL("../SettingsLegacy.tsx", import.meta.url), "utf8");
-    expect(settings).toContain('const Integrations = lazyPage(() => import("./settings/Integrations").then((m) => m.Integrations))');
-    expect(settings).not.toMatch(new RegExp(`["']\\./settings/(?:${retiredPages.join("|")})(?:\\.tsx)?["']`));
+    const settings = readFileSync(new URL("../settings-v2/SystemIntegrationsPages.tsx", import.meta.url), "utf8");
+    expect(settings).toContain('const Integrations = lazyPage(() => import("../settings/Integrations").then((m) => m.Integrations))');
     const integrations = readFileSync(new URL("./Integrations.tsx", import.meta.url), "utf8");
     expect(integrations).toContain('const IntegrationDetail = lazyPage(() => import("./IntegrationDetail").then((m) => m.IntegrationDetail))');
   });
 
   it("loads extension UI when a launcher's extension sections mount", () => {
-    const settings = readFileSync(new URL("../SettingsLegacy.tsx", import.meta.url), "utf8");
-    expect(settings).not.toMatch(/^import\s+[^;]*from\s+["']\.\/settings\/ExtensionView["']/m);
-    expect(settings).toContain('lazyPage(() => import("./settings/ExtensionView").then((m) => m.LauncherExtensionSections))');
+    const providers = readFileSync(new URL("./ModelProviders.tsx", import.meta.url), "utf8");
+    expect(providers).not.toMatch(/^import\s+[^;]*from\s+["']\.\/ExtensionView["']/m);
+    expect(providers).toContain('lazyPage(() => import("./ExtensionView").then((m) => m.LauncherExtensionSections))');
+  });
+
+  it("loads the browser extension card on demand in Devices", () => {
+    const devices = readFileSync(new URL("./Devices.tsx", import.meta.url), "utf8");
+    expect(devices).toContain('lazyPage(() => import("./BrowserExtensionCard").then((m) => m.BrowserExtensionCard), { listed: false })');
   });
 
   it("loads the catalog, market item, and market management only through lazy routes", () => {
@@ -100,18 +105,18 @@ describe("Settings loading boundaries", () => {
   it("keeps the Sources renderer and graph on demand in every host", () => {
     const loader = readFileSync(new URL("../subscriptions/lazy-sources.ts", import.meta.url), "utf8");
     expect(loader).toMatch(/lazyPage\(\(\) => import\("\.\/SourcesUI"\)/);
-    for (const path of ["../SettingsLegacy.tsx", "./Integrations.tsx", "./IntegrationDetail.tsx", "./integrations/IntegrationsFlow.tsx", "../subscriptions/SubscriptionsPage.tsx"]) {
+    for (const path of ["../settings-v2/SystemIntegrationsPages.tsx", "./Integrations.tsx", "./IntegrationDetail.tsx", "./integrations/IntegrationsFlow.tsx", "../subscriptions/SubscriptionsPage.tsx"]) {
       const source = readFileSync(new URL(path, import.meta.url), "utf8");
       expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/Sources(?:UI|Graph)["']/m);
     }
   });
 
   it("keeps Labs and its forms off the sidebar's import path", () => {
-    const settings = readFileSync(new URL("../SettingsLegacy.tsx", import.meta.url), "utf8");
-    expect(settings).toMatch(/const LabsSettings = lazyPage\(\(\) => import\("\.\/settings\/Labs"\)/);
+    const settings = readFileSync(new URL("../settings-v2/SystemIntegrationsPages.tsx", import.meta.url), "utf8");
+    expect(settings).toContain('const LabsSettings = lazyPage(() => import("../settings/Labs")');
     for (const path of ["views/SidebarParts.tsx", "lib/labs-catalog.ts", "lib/labs-seen.ts"]) {
       const source = readFileSync(new URL(path, root), "utf8");
-      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/(?:Labs|ConfigurationForm|labs-seen-write|labs-(?:terminal|todos-v2|integrations-v2|timeline-highlights|collaboration-roles|agents-highlights|settings-v2))["']/m);
+      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/(?:Labs|ConfigurationForm|labs-seen-write|labs-(?:terminal|todos-v2|integrations-v2|timeline-highlights|collaboration-roles|agents-highlights))["']/m);
     }
   });
 });

@@ -9,7 +9,11 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf
 // The pages the search covers, by the files that draw their rows. Lists of things (connectors, channels, extensions,
 // assistants, purposes, profiles) are named by what is in them, not by fixed labels, and are left out.
 const PAGES = [
-  "../SettingsLegacy.tsx",
+  "../settings-v2/GeneralPage.tsx",
+  "./About.tsx",
+  "./Devices.tsx",
+  "./LocalApprovalSettings.tsx",
+  "./ModelProviders.tsx",
   "./LookSettings.tsx",
   "./LanguageRow.tsx",
   "./AccountLanguageRow.tsx",
@@ -39,6 +43,7 @@ const PAGES = [
 const WRAPPERS: Record<string, string> = { text: "settings-knowledge.", word: "settings-assistantsettings.trust_" };
 // Row labels that are not settings, with why.
 const NOT_SETTINGS: Record<string, string> = {
+  "settings-desktop.open": "opens the native Desktop app's local options window",
   "settings-notifications.load_failed": "the row that says the page could not be read, with its retry",
   "settings-assistantsettings.cache_keepalive": "a recovery row mounted only while a persisted cache keepalive value differs from the Hub default",
   "settings-assistantsettings.work_guide": "a recovery row mounted only while the persisted work_guide value differs from the Hub default",
@@ -311,13 +316,14 @@ describe("the settings search's index", () => {
     }
   });
 
-  it.each(languages)("finds the Task Kernel switch in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.tasks_kernel_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: "configuration-assistant-tasks-kernel-tasks_kernel",
-      group: `${t("settings-labs.work_area")} › ${title}`,
-    }));
+  it.each(languages)("routes Personal To-dos and Task Attention searches to formal settings without retired Labs anchors in $lang", ({ t, searchSettings }) => {
+    const modules = searchSettings(t("settings-labs.personal_todos_module_title")).groups;
+    expect(modules).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "manager-modules" }));
+    expect(modules.some((g) => g.anchor === "configuration-assistant-tasks-kernel-tasks_kernel")).toBe(false);
+
+    const attention = searchSettings(t("settings-labs.todos_v2_prefs_title")).groups;
+    expect(attention).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "task-attention" }));
+    expect(attention.some((g) => g.anchor === "configuration-assistant-todos-v2-todos_v2")).toBe(false);
   });
 
   it.each(languages)("finds the terminal renderer opt-out in Labs in $lang", ({ t, searchSettings }) => {
@@ -383,9 +389,9 @@ describe("the settings search's index", () => {
     const made: [RegExp, string, (rest: string) => boolean][] = [
       [/^shortcut-(.+)$/, "anchor={`shortcut-${s.id}`}", (id) => [...SHORTCUTS, ...LOCAL_SHORTCUTS].some((s) => s.id === id)],
       [/^knowledge-(.+)$/, "anchor={`knowledge-${kind}`}", (kind) => kind === "messages" || kind === "docs"],
-      [/^settings-(.+)$/, "id={`settings-${id}`}", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
+      [/^settings-(.+)$/, "tab: (id: AgentTab) => `settings-${id}`", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
       [/^stale-todo-(after|brief-after|owner-after)-minutes$/, 'anchor={field.replaceAll("_", "-")}', () => true],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || id === "assistant-todos-v2-todos_v2" || id === "assistant-tasks-kernel-tasks_kernel" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-collaboration-roles-collaboration_roles" || id === "assistant-agents-highlights-agents_highlights" || id === "assistant-worktree-build-cache-worktree_build_cache"],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-collaboration-roles-collaboration_roles" || id === "assistant-agents-highlights-agents_highlights" || id === "assistant-worktree-build-cache-worktree_build_cache"],
     ];
     const drawn = (anchor: string) =>
       literals.has(anchor) ||

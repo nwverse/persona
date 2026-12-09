@@ -1041,6 +1041,28 @@ func onlyCall(t *testing.T, calls []capturedCall) capturedCall {
 	return calls[0]
 }
 
+// isTabNamingCall reports whether a captured call is the detached agent.title naming turn rather than the inbox
+// judge. The title call is best-effort and can land after a test swapped in its capture model (#27459), so judge
+// assertions count only the real turn.
+func isTabNamingCall(c capturedCall) bool {
+	return strings.Contains(c.System, "Name the Agent session after what the user is asking it to do")
+}
+
+// onlyJudgeCall is onlyCall excluding best-effort agent.title naming calls.
+func onlyJudgeCall(t *testing.T, calls []capturedCall) capturedCall {
+	t.Helper()
+	var judge []capturedCall
+	for _, c := range calls {
+		if !isTabNamingCall(c) {
+			judge = append(judge, c)
+		}
+	}
+	if len(judge) != 1 {
+		t.Fatalf("%d judge model calls (of %d total), want 1", len(judge), len(calls))
+	}
+	return judge[0]
+}
+
 // sourceOf is a connector as a round names it (what the inbox may ask of it), without its things.
 func sourceOf(c connector.Connector) assistantwire.InboxSource {
 	src := assistantwire.InboxSource{ID: c.ID(), Name: c.Name(), MetaDescription: strings.TrimSpace(c.Manifest().MetaDescription)}
@@ -2299,8 +2321,9 @@ func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTim
 	}
 	s := newServiceOnOpts(t, f, st, opts)
 	// Cleanups run last registered first: the digest and notice timers below are stopped and drained, then the
-	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), and only
-	// then are the timings above put back.
+	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), then the relay
+	// drains all these started, whose retry timers would fire into later tests, and only then are the timings put back.
+	quiesceRelaysBeforeRestore(t, s)
 	t.Cleanup(func() { waitAnsweredCardHooks(t, s) })
 	t.Cleanup(s.stopQuietTimers)
 	superviseTimed(t, s, times)

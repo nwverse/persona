@@ -35,6 +35,10 @@ func (c *testWSMeetingAudioConn) WriteText(ctx context.Context, data []byte) err
 	return c.conn.Write(ctx, websocket.MessageText, data)
 }
 
+func (c *testWSMeetingAudioConn) WriteBinary(ctx context.Context, data []byte) error {
+	return c.conn.Write(ctx, websocket.MessageBinary, data)
+}
+
 func (c *testWSMeetingAudioConn) Close() error { return c.conn.CloseNow() }
 
 func TestAudioExtensionStreamEndpointsPCMSeekStopAndNoURLLogged(t *testing.T) {
@@ -528,5 +532,616 @@ func TestAudioExtensionLogsSanitizedRealtimeEndpointError(t *testing.T) {
 	}
 	if strings.Contains(allLogs, "secret-token-999") || strings.Contains(allLogs, "leak.example.com") {
 		t.Fatalf("logs leaked raw upstream error message or URL:\n%s", allLogs)
+	}
+}
+
+type failingAudioFeed struct {
+	audioErr  error
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newFailingAudioFeed(audioErr error) *failingAudioFeed {
+	return &failingAudioFeed{audioErr: audioErr, done: make(chan struct{})}
+}
+
+func (f *failingAudioFeed) closeDone() {
+	f.closeOnce.Do(func() { close(f.done) })
+}
+
+func (f *failingAudioFeed) Start(*recordingwire.Timeline) error  { return nil }
+func (f *failingAudioFeed) Seek(float64) error                   { return f.audioErr }
+func (f *failingAudioFeed) Role(float64, string) error           { return nil }
+func (f *failingAudioFeed) Speaking(bool, float64, string) error { return nil }
+func (f *failingAudioFeed) SetCanSpeak(bool)                     {}
+func (f *failingAudioFeed) End(float64) error                    { f.closeDone(); return nil }
+func (f *failingAudioFeed) Close() error                         { f.closeDone(); return nil }
+func (f *failingAudioFeed) Done() <-chan struct{}                { return f.done }
+func (f *failingAudioFeed) Audio([]byte) error {
+	if f.audioErr != nil {
+		f.closeDone()
+		return f.audioErr
+	}
+	return nil
+}
+
+func TestRunAudioStreamStopsWhenCaptureFeedTerminates(t *testing.T) {
+	t.Run("stops after terminal feed error without reconnecting", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"feed_closed", recordingwire.ErrFeedClosed},
+			{"audio_full", &recordingwire.CaptureFeedError{Code: "audio_full", Err: recordingwire.ErrAudioFull}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var dials atomic.Int32
+				extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					dials.Add(1)
+					c, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer c.CloseNow()
+					ctx := r.Context()
+					if _, _, err := c.Read(ctx); err != nil {
+						return
+					}
+					_ = c.Write(ctx, websocket.MessageBinary, make([]byte, 320))
+					_, _, _ = c.Read(ctx)
+				}))
+				defer extSrv.Close()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				host := &fakeHost{
+					t:       t,
+					runCtx:  ctx,
+					enabled: true,
+					dialAudio: func(dctx context.Context, kind string) (meetingAudioConn, error) {
+						wsURL := "ws" + strings.TrimPrefix(extSrv.URL, "http")
+						c, _, err := websocket.Dial(dctx, wsURL, nil)
+						if err != nil {
+							return nil, err
+						}
+						return &testWSMeetingAudioConn{conn: c}, nil
+					},
+				}
+				svc := NewService(host)
+				svc.SetAudioRetryDelay(5 * time.Millisecond)
+				sess := &session{svc: svc, meetingID: "m1", recordingID: "rec_1"}
+				feed := newFailingAudioFeed(tc.err)
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					sess.runAudioStream(ctx, feed)
+				}()
+
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					cancel()
+					<-done
+					t.Fatalf("runAudioStream did not stop after %s (dials=%d)", tc.name, dials.Load())
+				}
+				if got := dials.Load(); got != 1 {
+					t.Fatalf("dials = %d, want 1", got)
+				}
+			})
+		}
+	})
+
+	t.Run("stops idle connection gracefully when feed Done closes", func(t *testing.T) {
+		var (
+			dials     atomic.Int32
+			gotStop   atomic.Bool
+			connected = make(chan struct{})
+		)
+		extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			dials.Add(1)
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			ctx := r.Context()
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+			select {
+			case <-connected:
+			default:
+				close(connected)
+			}
+			for {
+				_, raw, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				var msg extwire.MeetingAudioFrame
+				if json.Unmarshal(raw, &msg) == nil && msg.Type == extwire.MAFStop {
+					gotStop.Store(true)
+					doneRaw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFDone})
+					_ = c.Write(ctx, websocket.MessageText, doneRaw)
+					return
+				}
+			}
+		}))
+		defer extSrv.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		host := &fakeHost{
+			t:       t,
+			runCtx:  ctx,
+			enabled: true,
+			dialAudio: func(dctx context.Context, kind string) (meetingAudioConn, error) {
+				wsURL := "ws" + strings.TrimPrefix(extSrv.URL, "http")
+				c, _, err := websocket.Dial(dctx, wsURL, nil)
+				if err != nil {
+					return nil, err
+				}
+				return &testWSMeetingAudioConn{conn: c}, nil
+			},
+		}
+		svc := NewService(host)
+		svc.SetAudioRetryDelay(5 * time.Millisecond)
+		sess := &session{svc: svc, meetingID: "m1", recordingID: "rec_idle"}
+		feed := newFailingAudioFeed(nil)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.runAudioStream(ctx, feed)
+		}()
+
+		select {
+		case <-connected:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("audio extension did not connect")
+		}
+		feed.closeDone()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("runAudioStream did not exit when feed.Done() closed while idle")
+		}
+		if !gotStop.Load() {
+			t.Fatal("extension did not receive MAFStop when feed.Done() closed")
+		}
+		if got := dials.Load(); got != 1 {
+			t.Fatalf("dials = %d, want 1", got)
+		}
+	})
+
+	t.Run("exits retry backoff immediately when feed Done closes", func(t *testing.T) {
+		var (
+			dials        atomic.Int32
+			firstDialHit = make(chan struct{})
+		)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		host := &fakeHost{
+			t:       t,
+			runCtx:  ctx,
+			enabled: true,
+			dialAudio: func(dctx context.Context, kind string) (meetingAudioConn, error) {
+				if dials.Add(1) == 1 {
+					close(firstDialHit)
+				}
+				return nil, errors.New("temporary dial failure")
+			},
+		}
+		svc := NewService(host)
+		svc.SetAudioRetryDelay(10 * time.Second)
+		sess := &session{svc: svc, meetingID: "m1", recordingID: "rec_backoff"}
+		feed := newFailingAudioFeed(nil)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.runAudioStream(ctx, feed)
+		}()
+
+		select {
+		case <-firstDialHit:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("first dial was not attempted")
+		}
+		feed.closeDone()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("runAudioStream did not abort retry backoff when feed.Done() closed")
+		}
+		if got := dials.Load(); got != 1 {
+			t.Fatalf("dials = %d, want 1", got)
+		}
+	})
+}
+
+func TestAudioExtensionProtocol2UplinkSpeakingAndProtocol1Compat(t *testing.T) {
+	t.Run("protocol 1 extension stays downlink-only and disables speaking", func(t *testing.T) {
+		var gotStart extwire.MeetingAudioFrame
+		var startMu sync.Mutex
+		extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			ctx := r.Context()
+			_, raw, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			var st extwire.MeetingAudioFrame
+			_ = json.Unmarshal(raw, &st)
+			startMu.Lock()
+			gotStart = st
+			startMu.Unlock()
+
+			// Protocol 1 extension ignores max_protocol and responds protocol=1.
+			readyRaw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFReady, Protocol: extwire.MeetingAudioProtocol})
+			_ = c.Write(ctx, websocket.MessageText, readyRaw)
+			for {
+				_, raw, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				var msg extwire.MeetingAudioFrame
+				if json.Unmarshal(raw, &msg) == nil && msg.Type == extwire.MAFStop {
+					doneRaw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFDone})
+					_ = c.Write(ctx, websocket.MessageText, doneRaw)
+					return
+				}
+			}
+		}))
+		t.Cleanup(extSrv.Close)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		host := &fakeHost{
+			t:       t,
+			runCtx:  ctx,
+			enabled: true,
+			dialAudio: func(dctx context.Context, kind string) (meetingAudioConn, error) {
+				wsURL := "ws" + strings.TrimPrefix(extSrv.URL, "http")
+				c, _, err := websocket.Dial(dctx, wsURL, nil)
+				if err != nil {
+					return nil, err
+				}
+				return &testWSMeetingAudioConn{conn: c}, nil
+			},
+		}
+		svc := NewService(host)
+		sess := &session{svc: svc, meetingID: "m_v1", recordingID: "rec_v1"}
+		feed := &fakeCaptureFeed{done: make(chan struct{})}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.runAudioStream(ctx, feed)
+		}()
+
+		waitUntil(t, "v1 uplink attached", func() bool {
+			return sess.currentAudioUplink() != nil
+		})
+		if sess.SupportsSpeak() {
+			t.Fatal("SupportsSpeak() = true for protocol 1 extension, want false")
+		}
+		if err := sess.currentAudioUplink().SpeakStart(ctx, "u1", 24000, ""); !errors.Is(err, errUplinkUnsupported) {
+			t.Fatalf("SpeakStart on v1 = %v, want errUplinkUnsupported", err)
+		}
+		startMu.Lock()
+		st := gotStart
+		startMu.Unlock()
+		if st.Protocol != extwire.MeetingAudioProtocol || st.MaxProtocol != extwire.MeetingAudioProtocolV2 {
+			t.Fatalf("start negotiation = (protocol=%d, max=%d), want (1, 2)", st.Protocol, st.MaxProtocol)
+		}
+
+		cancel()
+		<-done
+	})
+
+	t.Run("protocol 2 uplink forwards PCM, clear, and speaking_start/end to CaptureFeed.Speaking", func(t *testing.T) {
+		var (
+			extMu        sync.Mutex
+			extFrames    []extwire.MeetingAudioFrame
+			extAudioLen  int
+			uplinkReady  = make(chan struct{}, 1)
+			clearArrived = make(chan struct{}, 1)
+		)
+		extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			ctx := r.Context()
+
+			_, raw, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			var st extwire.MeetingAudioFrame
+			_ = json.Unmarshal(raw, &st)
+			if st.MaxProtocol < extwire.MeetingAudioProtocolV2 {
+				return
+			}
+			readyRaw, _ := json.Marshal(extwire.MeetingAudioFrame{
+				Type:             extwire.MAFReady,
+				Protocol:         extwire.MeetingAudioProtocolV2,
+				UplinkSampleRate: 24000,
+				UplinkFrameMs:    20,
+			})
+			_ = c.Write(ctx, websocket.MessageText, readyRaw)
+			// Send 1 second of 16 kHz downlink PCM so audioPositionSec advances to 1.0s.
+			_ = c.Write(ctx, websocket.MessageBinary, make([]byte, 32000))
+
+			for {
+				typ, data, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				if typ == websocket.MessageBinary {
+					extMu.Lock()
+					extAudioLen += len(data)
+					extMu.Unlock()
+					continue
+				}
+				var msg extwire.MeetingAudioFrame
+				if json.Unmarshal(data, &msg) != nil {
+					continue
+				}
+				extMu.Lock()
+				extFrames = append(extFrames, msg)
+				extMu.Unlock()
+				switch msg.Type {
+				case extwire.MAFSpeakStart:
+					ssRaw, _ := json.Marshal(extwire.MeetingAudioFrame{
+						Type:        extwire.MAFSpeakingStart,
+						UtteranceID: msg.UtteranceID,
+					})
+					_ = c.Write(ctx, websocket.MessageText, ssRaw)
+				case extwire.MAFSpeakEnd:
+					seRaw, _ := json.Marshal(extwire.MeetingAudioFrame{
+						Type:        extwire.MAFSpeakingEnd,
+						UtteranceID: msg.UtteranceID,
+						DurationMs:  400,
+					})
+					_ = c.Write(ctx, websocket.MessageText, seRaw)
+				case extwire.MAFClear:
+					seRaw, _ := json.Marshal(extwire.MeetingAudioFrame{
+						Type:        extwire.MAFSpeakingEnd,
+						UtteranceID: msg.UtteranceID,
+						Aborted:     true,
+						DurationMs:  100,
+					})
+					_ = c.Write(ctx, websocket.MessageText, seRaw)
+					select {
+					case clearArrived <- struct{}{}:
+					default:
+					}
+				case extwire.MAFStop:
+					doneRaw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFDone})
+					_ = c.Write(ctx, websocket.MessageText, doneRaw)
+					return
+				}
+			}
+		}))
+		t.Cleanup(extSrv.Close)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		host := &fakeHost{
+			t:       t,
+			runCtx:  ctx,
+			enabled: true,
+			dialAudio: func(dctx context.Context, kind string) (meetingAudioConn, error) {
+				wsURL := "ws" + strings.TrimPrefix(extSrv.URL, "http")
+				c, _, err := websocket.Dial(dctx, wsURL, nil)
+				if err != nil {
+					return nil, err
+				}
+				return &testWSMeetingAudioConn{conn: c}, nil
+			},
+		}
+		svc := NewService(host)
+		sess := &session{
+			svc:         svc,
+			meetingID:   "m_v2",
+			recordingID: "rec_v2",
+			onUplinkChange: func(canSpeak bool) {
+				if canSpeak {
+					select {
+					case uplinkReady <- struct{}{}:
+					default:
+					}
+				}
+			},
+		}
+		var tapBytes atomic.Int64
+		sess.setAudioDownlinkTap(func(pcm []byte) {
+			tapBytes.Add(int64(len(pcm)))
+		})
+		feed := &fakeCaptureFeed{done: make(chan struct{})}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.runAudioStream(ctx, feed)
+		}()
+
+		select {
+		case <-uplinkReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for protocol 2 uplink ready callback")
+		}
+		waitUntil(t, "downlink audio reached tap and feed", func() bool {
+			return tapBytes.Load() == 32000 && sess.audioPositionSec() == 1.0
+		})
+		if !sess.SupportsSpeak() {
+			t.Fatal("SupportsSpeak() = false on protocol 2 extension")
+		}
+
+		up := sess.currentAudioUplink()
+		// Utterance 1: normal completion with streamed final text.
+		if err := up.SpeakStart(ctx, "utt-1", 24000, ""); err != nil {
+			t.Fatalf("SpeakStart u1: %v", err)
+		}
+		if err := up.WriteAudio(ctx, make([]byte, 1920)); err != nil {
+			t.Fatalf("WriteAudio u1: %v", err)
+		}
+		if err := up.SpeakEnd(ctx, "utt-1", "The release ships Friday."); err != nil {
+			t.Fatalf("SpeakEnd u1: %v", err)
+		}
+		waitUntil(t, "u1 speaking_start and speaking_end forwarded to feed", func() bool {
+			feed.mu.Lock()
+			defer feed.mu.Unlock()
+			return len(feed.speaking) >= 2
+		})
+
+		// Utterance 2: interrupted by barge-in clear.
+		if err := up.SpeakStart(ctx, "utt-2", 24000, "Let me check"); err != nil {
+			t.Fatalf("SpeakStart u2: %v", err)
+		}
+		if err := up.Clear(ctx, "utt-2", extwire.MAClearBargeIn); err != nil {
+			t.Fatalf("Clear u2: %v", err)
+		}
+		select {
+		case <-clearArrived:
+		case <-time.After(2 * time.Second):
+			t.Fatal("extension never received clear frame")
+		}
+		waitUntil(t, "u2 speaking_end forwarded to feed", func() bool {
+			feed.mu.Lock()
+			defer feed.mu.Unlock()
+			return len(feed.speaking) >= 4
+		})
+
+		cancel()
+		<-done
+
+		feed.mu.Lock()
+		evs := append([]fakeSpeakingEvent(nil), feed.speaking...)
+		feed.mu.Unlock()
+		if len(evs) != 4 {
+			t.Fatalf("feed.Speaking events = %d (%+v), want 4", len(evs), evs)
+		}
+		if !evs[0].on || evs[0].at != 1.0 || evs[1].on || evs[1].at < 1.4 || evs[1].text != "The release ships Friday." {
+			t.Fatalf("unexpected u1 speaking events: %+v", evs[:2])
+		}
+		if !evs[2].on || evs[2].text != "Let me check" || evs[3].on || evs[3].text != "Let me check" {
+			t.Fatalf("unexpected u2 speaking events: %+v", evs[2:4])
+		}
+
+		extMu.Lock()
+		gotAudioLen := extAudioLen
+		gotFrames := append([]extwire.MeetingAudioFrame(nil), extFrames...)
+		extMu.Unlock()
+		if gotAudioLen != 1920 {
+			t.Fatalf("uplink binary PCM received by extension = %d bytes, want 1920", gotAudioLen)
+		}
+		var sawClear bool
+		for _, f := range gotFrames {
+			if f.Type == extwire.MAFClear && f.UtteranceID == "utt-2" && f.Reason == extwire.MAClearBargeIn {
+				sawClear = true
+			}
+		}
+		if !sawClear {
+			t.Fatalf("clear frame missing from extension log: %+v", gotFrames)
+		}
+	})
+}
+
+type noopMeetingAudioConn struct {
+	writeErr error
+}
+
+func (c *noopMeetingAudioConn) Read(context.Context) (bool, []byte, error) { return false, nil, nil }
+func (c *noopMeetingAudioConn) WriteText(context.Context, []byte) error    { return c.writeErr }
+func (c *noopMeetingAudioConn) WriteBinary(context.Context, []byte) error  { return c.writeErr }
+func (c *noopMeetingAudioConn) Close() error                               { return nil }
+
+func TestAudioUplinkSupersededSpeakingEndDoesNotCloseActive(t *testing.T) {
+	feed := &fakeCaptureFeed{done: make(chan struct{})}
+	var writeMu sync.Mutex
+	conn := &noopMeetingAudioConn{}
+	up := newAudioUplink(conn, &writeMu, feed, extwire.MeetingAudioFrame{
+		Type:     extwire.MAFReady,
+		Protocol: extwire.MeetingAudioProtocolV2,
+	})
+
+	ctx := t.Context()
+	if err := up.SpeakStart(ctx, "utt-1", 24000, "first"); err != nil {
+		t.Fatalf("SpeakStart utt-1: %v", err)
+	}
+	if err := up.onSpeakingStart("utt-1", 10.0); err != nil {
+		t.Fatalf("onSpeakingStart utt-1: %v", err)
+	}
+	if err := up.SpeakStart(ctx, "utt-2", 24000, "second"); err != nil {
+		t.Fatalf("SpeakStart utt-2: %v", err)
+	}
+	if err := up.onSpeakingStart("utt-2", 12.0); err != nil {
+		t.Fatalf("onSpeakingStart utt-2: %v", err)
+	}
+	// Delayed speaking_end for the superseded utterance must not close utt-2.
+	if err := up.onSpeakingEnd("utt-1", 12.5, 400); err != nil {
+		t.Fatalf("onSpeakingEnd utt-1: %v", err)
+	}
+	// Empty utterance ID must not match idle activeSpeaking == "".
+	if err := up.onSpeakingEnd("", 13.0, 0); err != nil {
+		t.Fatalf("onSpeakingEnd empty: %v", err)
+	}
+	if err := up.onSpeakingEnd("utt-2", 18.0, 6000); err != nil {
+		t.Fatalf("onSpeakingEnd utt-2: %v", err)
+	}
+
+	// Empty utterance ID on idle uplink must also emit nothing.
+	if err := up.onSpeakingEnd("", 19.0, 0); err != nil {
+		t.Fatalf("onSpeakingEnd empty idle: %v", err)
+	}
+
+	feed.mu.Lock()
+	evs := append([]fakeSpeakingEvent(nil), feed.speaking...)
+	feed.mu.Unlock()
+
+	want := []fakeSpeakingEvent{
+		{on: true, at: 10.0, text: "first"},
+		{on: false, at: 12.0, text: "first"},
+		{on: true, at: 12.0, text: "second"},
+		{on: false, at: 18.0, text: "second"},
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("feed.Speaking events = %+v, want %+v", evs, want)
+	}
+	for i := range want {
+		if evs[i] != want[i] {
+			t.Fatalf("event[%d] = %+v, want %+v (all=%+v)", i, evs[i], want[i], evs)
+		}
+	}
+
+	// Failed SpeakStart must not leak an unstarted entry into u.utterances.
+	conn.writeErr = errors.New("broken pipe")
+	if err := up.SpeakStart(ctx, "utt-failed", 24000, "lost"); err == nil {
+		t.Fatal("SpeakStart with writeErr succeeded, want error")
+	}
+	up.mu.Lock()
+	_, leaked := up.utterances["utt-failed"]
+	up.mu.Unlock()
+	if leaked {
+		t.Fatal("failed SpeakStart leaked utt-failed in audioUplink.utterances")
 	}
 }

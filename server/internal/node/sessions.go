@@ -599,7 +599,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
 					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
-					// A row the companion gave its own activity keeps it when there is no step to show.
+					// The switch suppresses only this transcript-derived step overlay, never activity supplied by the
+					// companion itself. With no step to show, that companion activity stays as it was.
 					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable && u.turn.activity != "" && !n.live.agyOff.Load() {
 						n.applyAgyActivity(s, u.turn)
 					}
@@ -880,7 +881,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 			classifyTaskTurnFailure(s)
 		}
 		if managesModel {
-			model := st.Model
+			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
+			// else the start's, never what a gateway's replies report (the apps' model pill names this one, #26534)
+			model := cmp.Or(n.pickedModel(s.SessionID), st.Model)
 			s.RequestedModel = &model
 		}
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {

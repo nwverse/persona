@@ -32,8 +32,8 @@ import { useTodoLookup } from "../../lib/todo-owner-needs";
 import { askOptions, askTake, laterRound, openAsk, todoAgentState, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
-import { HandoverDialog } from "../../features/todos/dialogs/lazy-dialogs";
-import { DecisionLaterNotice, useDecisionLater } from "../../features/todos/detail/DecisionLater";
+import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
+import { DecisionLaterNotice, useDecisionLater } from "../../features/tasks/DecisionLater";
 import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { sayStillRunning } from "../../lib/still-running";
 import { AttachmentTray } from "../../ui/AttachmentTray";
@@ -1618,7 +1618,7 @@ export function TaskDetailView({
             <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
             <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              <Button tone="primary" onClick={() => navigate("/settings?tab=labs")}>
+              <Button tone="primary" onClick={() => navigate("/settings?tab=hub")}>
                 {t("tasks-core.open_labs")}
               </Button>
               <Button tone="secondary" icon="retry" onClick={reload}>

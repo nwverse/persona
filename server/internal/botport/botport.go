@@ -147,6 +147,16 @@ type MeetingClient = interface {
 type MeetingAudioConn = interface {
 	Read(ctx context.Context) (isBinary bool, data []byte, err error)
 	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
+	Close() error
+}
+
+// MeetingVoiceConn is one manager-side stream connection to the running voice extension (/ws),
+// declared as an unnamed alias so internal/modules/lark/meetingbot never imports botport.
+type MeetingVoiceConn = interface {
+	Read(ctx context.Context) (isBinary bool, data []byte, err error)
+	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
 	Close() error
 }
 
@@ -157,6 +167,7 @@ type MeetingHost interface {
 	Capture() recordingwire.Capture
 	HasMeetingAudio(kind string) bool
 	DialMeetingAudio(ctx context.Context, kind string) (MeetingAudioConn, error)
+	DialVoice(ctx context.Context) (MeetingVoiceConn, error)
 	MeetingPreferences(ctx context.Context) (transcription, attendance string)
 	RunContext() context.Context
 	Logf(format string, args ...any)
@@ -175,6 +186,7 @@ type MeetingService interface {
 	Start(ctx context.Context)
 	OnInvite(ctx context.Context, invite larkmeetingwire.Invite)
 	OnEnded(ctx context.Context, ended larkmeetingwire.Ended)
+	SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error)
 }
 
 // Provider is what the lark module provides.
@@ -284,6 +296,9 @@ type nopMeetingService struct{}
 func (nopMeetingService) Start(context.Context)                            {}
 func (nopMeetingService) OnInvite(context.Context, larkmeetingwire.Invite) {}
 func (nopMeetingService) OnEnded(context.Context, larkmeetingwire.Ended)   {}
+func (nopMeetingService) SetAttendance(context.Context, string, string) (*botcard.CardResponse, error) {
+	return nil, nil
+}
 
 // NopMeetingService returns a no-op MeetingService used when no meeting session implementation is wired.
 func NopMeetingService() MeetingService { return nopMeetingService{} }
