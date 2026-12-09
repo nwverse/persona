@@ -1,14 +1,17 @@
-package assistant
+package topics
 
 import (
 	"context"
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/conversationtopicsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/topicsnapshot"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -16,18 +19,18 @@ const (
 	conversationTopicsContextMaxBytes = 1024
 	// conversationTopicsRecoveryMaxBytes caps the topics state entry injected only on RecoveryOnly compaction hooks.
 	conversationTopicsRecoveryMaxBytes = 512
-	// conversationTopicsContextTimeout bounds the fail-open DB read so slow storage never blocks turn feedback.
-	conversationTopicsContextTimeout = 500 * time.Millisecond
+	// ContextTimeout bounds the fail-open DB read so slow storage never blocks turn feedback.
+	ContextTimeout = 500 * time.Millisecond
 )
 
-type conversationTopicContextStore interface {
+type ContextStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 	AssistantConversationTopics(context.Context, db.AssistantConversationTopicKey) (*db.AssistantConversationTopicSnapshot, error)
 }
 
-func (s *Service) readPhysicalLogicalConversation(ctx context.Context, st conversationTopicContextStore, machine, session string) (*db.LogicalConversation, error) {
+func (s *Component) ReadPhysicalLogicalConversation(ctx context.Context, st ContextStore, machine, session string) (*db.LogicalConversation, error) {
 	var found *db.LogicalConversation
-	for _, alias := range s.physicalAliases(machine) {
+	for _, alias := range s.host.PhysicalAliases(machine) {
 		c, err := st.LogicalConversation(ctx, alias, session)
 		if err != nil {
 			return nil, err
@@ -49,26 +52,26 @@ func (s *Service) readPhysicalLogicalConversation(ctx context.Context, st conver
 // conversationTopicsForContext loads the current logical conversation's durable topic board strictly within
 // (machine, expectedSpace, logicalConversationID). It is read-only, bounded in latency, and fails open on any
 // store unavailability or error without fabricating an empty state.
-func (s *Service) conversationTopicsForContext(ctx context.Context, machine, session, expectedSpace string) (*db.AssistantConversationTopicSnapshot, string) {
-	if machine == "" || !validSessionID(session) || s.isGuest(ctx, machine, session) {
+func (s *Component) conversationTopicsForContext(ctx context.Context, machine, session, expectedSpace string) (*db.AssistantConversationTopicSnapshot, string) {
+	if machine == "" || !validSessionID(session) || s.host.IsGuest(ctx, machine, session) {
 		return nil, ""
 	}
-	st, ok := s.store().(conversationTopicContextStore)
+	st, ok := s.host.Store().(ContextStore)
 	if !ok {
 		return nil, ""
 	}
-	readCtx, cancel := context.WithTimeout(ctx, conversationTopicsContextTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, ContextTimeout)
 	defer cancel()
 
-	c, err := s.readPhysicalLogicalConversation(readCtx, st, machine, session)
+	c, err := s.ReadPhysicalLogicalConversation(readCtx, st, machine, session)
 	if errors.Is(err, db.ErrConversationDeleted) || c == nil || c.Deleted {
 		return nil, ""
 	}
 	if err != nil {
-		s.logf("assistant: conversation topics lookup skipped for %s: %v", short(session), err)
+		s.host.Logf("assistant: conversation topics lookup skipped for %s: %v", textfmt.Short(session), err)
 		return nil, ""
 	}
-	if space, known := s.logicalConversationSpace(readCtx, c); known && space != expectedSpace {
+	if space, known := s.host.LogicalConversationSpace(readCtx, c); known && space != expectedSpace {
 		return nil, ""
 	}
 	key, err := conversationtopicsadapt.Key(c.MachineID, expectedSpace, c.SessionID)
@@ -81,47 +84,47 @@ func (s *Service) conversationTopicsForContext(ctx context.Context, machine, ses
 		LogicalConversationID: key.LogicalConversationID,
 	})
 	if err != nil {
-		s.logf("assistant: conversation topics context unavailable for %s: %v", short(session), err)
+		s.host.Logf("assistant: conversation topics context unavailable for %s: %v", textfmt.Short(session), err)
 		return nil, ""
 	}
 	if snap == nil {
 		return nil, ""
 	}
-	if snap.Board.LogicalConversationID != c.SessionID || snap.Board.Space != expectedSpace || !s.physicalSameMachine(snap.Board.MachineID, c.MachineID) {
+	if snap.Board.LogicalConversationID != c.SessionID || snap.Board.Space != expectedSpace || !s.host.PhysicalSameMachine(snap.Board.MachineID, c.MachineID) {
 		return nil, ""
 	}
 	return snap, c.SessionID
 }
 
-// conversationTopicsSection renders the current conversation's bounded <persona-context> topics section, or "" when
+// Section renders the current conversation's bounded <persona-context> topics section, or "" when
 // the setting is off, no active topics exist or the store is unavailable. Off reads nothing from the topic store.
-func (s *Service) conversationTopicsSection(ctx context.Context, machine, session, expectedSpace string) string {
-	if !s.conversationTopicsContextOn(ctx) {
+func (c *Component) Section(ctx context.Context, machine, session, expectedSpace string) string {
+	if !c.host.ContextOn(ctx) {
 		return ""
 	}
-	snap, _ := s.conversationTopicsForContext(ctx, machine, session, expectedSpace)
+	snap, _ := c.conversationTopicsForContext(ctx, machine, session, expectedSpace)
 	if snap == nil {
 		return ""
 	}
-	return topicsnapshot.Fit(snap, answerLanguage(s.hello(ctx).Locale), conversationTopicsContextMaxBytes)
+	return topicsnapshot.Fit(snap, answerlang.Of(c.host.Hello(ctx).Locale), conversationTopicsContextMaxBytes)
 }
 
-// conversationTopicsRecoveryEntry renders a compact [state | conversation/<id>/topics] entry for RecoveryOnly
+// RecoveryEntry renders a compact [state | conversation/<id>/topics] entry for RecoveryOnly
 // mid-turn compaction hooks (where no live <persona-context> snapshot accompanies the hook). Normal post-compaction
 // turns receive the live topics section directly via Context and omit this entry to avoid duplication.
-func (s *Service) conversationTopicsRecoveryEntry(ctx context.Context, p ContextParams) (prompts.RecoveryEntry, bool) {
-	if !s.conversationTopicsContextOn(ctx) || p.MachineID == "" || !validSessionID(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID) {
+func (c *Component) RecoveryEntry(ctx context.Context, p assistantwire.ContextParams) (prompts.RecoveryEntry, bool) {
+	if !c.host.ContextOn(ctx) || p.MachineID == "" || !validSessionID(p.SessionID) || c.host.IsGuest(ctx, p.MachineID, p.SessionID) || c.host.IsBackgroundSession(ctx, p.SessionID) {
 		return prompts.RecoveryEntry{}, false
 	}
-	expectedSpace, ok := s.conversationTopicsRecoverySpace(ctx, p)
+	expectedSpace, ok := c.host.RecoverySpace(ctx, p)
 	if !ok {
 		return prompts.RecoveryEntry{}, false
 	}
-	snap, logicalID := s.conversationTopicsForContext(ctx, p.MachineID, p.SessionID, expectedSpace)
+	snap, logicalID := c.conversationTopicsForContext(ctx, p.MachineID, p.SessionID, expectedSpace)
 	if snap == nil || logicalID == "" {
 		return prompts.RecoveryEntry{}, false
 	}
-	text := topicsnapshot.Fit(snap, answerLanguage(s.hello(ctx).Locale), conversationTopicsRecoveryMaxBytes)
+	text := topicsnapshot.Fit(snap, answerlang.Of(c.host.Hello(ctx).Locale), conversationTopicsRecoveryMaxBytes)
 	if text == "" {
 		return prompts.RecoveryEntry{}, false
 	}

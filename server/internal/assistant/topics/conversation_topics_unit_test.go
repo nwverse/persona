@@ -1,6 +1,6 @@
 //go:build !assistant_shard || assistant_conversation
 
-package assistant
+package topics
 
 import (
 	"errors"
@@ -152,7 +152,7 @@ func TestConversationTopicsReconcileAtLimitEvictsOldestAutomaticResolvedAndPrese
 		conversationTopicRow("new-topic-1", "New decision 1", "needs_action"),
 		conversationTopicRow("new-topic-2", "New decision 2", "needs_action"),
 	}
-	res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, map[string]string{
+	res, err := ReconcileWithRemovals(current, proposed, nil, map[string]string{
 		"new-topic-1": "none",
 		"new-topic-2": "none",
 	})
@@ -164,7 +164,7 @@ func TestConversationTopicsReconcileAtLimitEvictsOldestAutomaticResolvedAndPrese
 	}
 	liveCount, tombstones := 0, 0
 	byID := map[string]db.AssistantConversationTopicRow{}
-	for _, row := range res.topics {
+	for _, row := range res.Topics {
 		byID[row.ID] = row
 		if row.DeletedAt != nil {
 			tombstones++
@@ -205,7 +205,7 @@ func TestConversationTopicsReconcileModelMergeShrinksAndProtectsOverrides(t *tes
 	}
 	// Model requests removing duplicate topic-b, plus erroneously lists topic-a (kept), topic-owner, and tombstone.
 	removed := []string{"topic-b", "topic-a", "topic-owner", "topic-tombstone", "nonexistent-id"}
-	res, err := reconcileConversationTopicsWithRemovals(current, proposed, removed, map[string]string{"topic-a": "none"})
+	res, err := ReconcileWithRemovals(current, proposed, removed, map[string]string{"topic-a": "none"})
 	if err != nil {
 		t.Fatalf("merge shrink failed: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestConversationTopicsReconcileModelMergeShrinksAndProtectsOverrides(t *tes
 		t.Fatalf("pruned = %v, want [topic-b]", res.pruned)
 	}
 	byID := map[string]db.AssistantConversationTopicRow{}
-	for _, row := range res.topics {
+	for _, row := range res.Topics {
 		byID[row.ID] = row
 	}
 	if _, exists := byID["topic-b"]; exists {
@@ -239,7 +239,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			row.UserOverride = true
 			current[i] = row
 		}
-		_, err := reconcileConversationTopicsWithRemovals(current, []db.AssistantConversationTopicRow{
+		_, err := ReconcileWithRemovals(current, []db.AssistantConversationTopicRow{
 			conversationTopicRow("auto-overflow", "New auto topic", "needs_action"),
 		}, nil, map[string]string{"auto-overflow": "none"})
 		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
@@ -254,14 +254,14 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			row.UpdatedAt = conversationTopicTestAt.Add(time.Duration(i) * time.Second)
 			current[i] = row
 		}
-		res, err := reconcileConversationTopicsWithRemovals(current, []db.AssistantConversationTopicRow{
+		res, err := ReconcileWithRemovals(current, []db.AssistantConversationTopicRow{
 			conversationTopicRow("new-active", "Recent active topic", "needs_action"),
 		}, nil, map[string]string{"new-active": "none"})
 		if err != nil {
 			t.Fatalf("active eviction failed: %v", err)
 		}
-		if len(res.pruned) != 1 || res.pruned[0] != "active-00" || len(res.topics) != db.AssistantConversationTopicsMost {
-			t.Fatalf("pruned=%v len=%d", res.pruned, len(res.topics))
+		if len(res.pruned) != 1 || res.pruned[0] != "active-00" || len(res.Topics) != db.AssistantConversationTopicsMost {
+			t.Fatalf("pruned=%v len=%d", res.pruned, len(res.Topics))
 		}
 	})
 
@@ -329,7 +329,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			t.Fatalf("precondition failed: len(proposed) = %d, want 35", len(proposed))
 		}
 
-		res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		res, err := ReconcileWithRemovals(current, proposed, nil, evidence)
 		if err != nil {
 			t.Fatalf("full-board over-cap proposal failed: %v", err)
 		}
@@ -344,7 +344,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 		}
 		liveCount, tombstones := 0, 0
 		byID := map[string]db.AssistantConversationTopicRow{}
-		for _, row := range res.topics {
+		for _, row := range res.Topics {
 			byID[row.ID] = row
 			if row.DeletedAt != nil {
 				tombstones++
@@ -389,12 +389,12 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			proposed = append(proposed, row)
 			evidence[id] = "none"
 		}
-		res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		res, err := ReconcileWithRemovals(current, proposed, nil, evidence)
 		if err != nil {
 			t.Fatalf("echoed active eviction failed: %v", err)
 		}
-		if len(res.pruned) != 3 || res.pruned[0] != "active-00" || res.pruned[1] != "active-01" || res.pruned[2] != "active-02" || len(res.topics) != db.AssistantConversationTopicsMost {
-			t.Fatalf("pruned=%v len=%d", res.pruned, len(res.topics))
+		if len(res.pruned) != 3 || res.pruned[0] != "active-00" || res.pruned[1] != "active-01" || res.pruned[2] != "active-02" || len(res.Topics) != db.AssistantConversationTopicsMost {
+			t.Fatalf("pruned=%v len=%d", res.pruned, len(res.Topics))
 		}
 	})
 
@@ -413,7 +413,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 		overflow := conversationTopicRow("auto-overflow", "New auto topic", "needs_action")
 		proposed = append(proposed, overflow)
 		evidence[overflow.ID] = "none"
-		_, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		_, err := ReconcileWithRemovals(current, proposed, nil, evidence)
 		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
 			t.Fatalf("echoed overflow against 30 user_override rows = %v, want ErrAssistantConversationTopicLimit", err)
 		}
@@ -429,7 +429,7 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			proposed[i] = conversationTopicRow(id, "Brand new", "needs_action")
 			evidence[id] = "none"
 		}
-		_, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		_, err := ReconcileWithRemovals(current, proposed, nil, evidence)
 		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
 			t.Fatalf("31 brand-new topics against existing board = %v, want ErrAssistantConversationTopicLimit", err)
 		}
@@ -440,18 +440,18 @@ func TestConversationTopicsInputBudgetDoesNotCoverTheUnreadTail(t *testing.T) {
 	items := make([]proto.Item, 14)
 	for i := range items {
 		items[i] = proto.Item{ID: fmt.Sprintf("item-%d", i+1), Seq: i + 1, Role: "user", Kind: proto.KindText,
-			Text: strings.Repeat("x", conversationTopicItemRunes)}
+			Text: strings.Repeat("x", ItemRunes)}
 	}
-	materials, truncated, cutoff := conversationTopicMaterials(items)
+	materials, truncated, cutoff := Materials(items)
 	if !truncated || cutoff == 0 || len(materials) == 0 {
 		t.Fatalf("budget result: materials=%d truncated=%v cutoff=%d", len(materials), truncated, cutoff)
 	}
-	history := conversationTopicHistory{items: items, materials: materials, throughID: "item-14", throughSeq: 14}
+	history := ConversationTopicHistory{Items: items, Materials: materials, ThroughID: "item-14", ThroughSeq: 14}
 	history.excludeFrom(cutoff, "previous", 7)
-	if history.throughID != fmt.Sprintf("item-%d", cutoff-1) || history.throughSeq != cutoff-1 {
+	if history.ThroughID != fmt.Sprintf("item-%d", cutoff-1) || history.ThroughSeq != cutoff-1 {
 		t.Fatalf("coverage advanced over unread input: %+v", history)
 	}
-	for _, item := range history.items {
+	for _, item := range history.Items {
 		if item.Seq >= cutoff {
 			t.Fatalf("unread item %d remained in the model batch", item.Seq)
 		}
@@ -473,7 +473,7 @@ func TestConversationTopicsMaterialsAttachConversationSendResult(t *testing.T) {
 		{ID: "r3", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu-other",
 			Text: "unrelated tool output"},
 	}
-	materials, truncated, cutoff := conversationTopicMaterials(items)
+	materials, truncated, cutoff := Materials(items)
 	if truncated || cutoff != 0 || len(materials) != 3 {
 		t.Fatalf("materials = %d truncated=%v cutoff=%d", len(materials), truncated, cutoff)
 	}
@@ -508,15 +508,15 @@ func TestConversationTopicsSourceIndexShortRefsAndCompatibility(t *testing.T) {
 		{ID: "topic-deleted", Title: "Deleted topic", Status: "needs_action", SourceItemID: "deleted-src", DeletedAt: &deletedAt},
 		{ID: "topic-overlap", Title: "Overlaps new history", Status: "needs_action", SourceItemID: uuidItem},
 	}
-	history := conversationTopicHistory{
-		items: []proto.Item{
+	history := ConversationTopicHistory{
+		Items: []proto.Item{
 			{ID: uuidItem, Seq: 91, Role: "user", Kind: proto.KindText, Text: "Choose release date"},
 			{ID: segItem, Seq: 93, Role: "assistant", Kind: proto.KindText, Text: "Handing off now"},
 			{ID: sendItem, Seq: 93, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__conversation_send"},
 			{ID: dupSegOne, Seq: 95, Role: "user", Kind: proto.KindText, Text: "Seg one"},
 			{ID: dupSegTwo, Seq: 96, Role: "user", Kind: proto.KindText, Text: "Seg two"},
 		},
-		materials: []conversationTopicMaterial{
+		Materials: []ConversationTopicMaterial{
 			{ItemID: uuidItem, Seq: 91, Role: "user", Kind: proto.KindText, Text: "Choose release date"},
 			{ItemID: segItem, Seq: 93, Role: "assistant", Kind: proto.KindText, Text: "Handing off now"},
 			{ItemID: sendItem, Seq: 93, Role: "assistant", Kind: proto.KindToolUse, Text: "conversation_send"},
@@ -525,7 +525,7 @@ func TestConversationTopicsSourceIndexShortRefsAndCompatibility(t *testing.T) {
 		},
 	}
 
-	idx := newConversationTopicSourceIndex(current, history)
+	idx := NewSourceIndex(current, history)
 
 	// 1. Model-facing new_history and current_topics use short monotonic refs instead of long opaque IDs.
 	if len(idx.modelNew) != 5 || idx.modelNew[0].ItemID != "m1" || idx.modelNew[1].ItemID != "m2" || idx.modelNew[2].ItemID != "m3" {
@@ -547,28 +547,28 @@ func TestConversationTopicsSourceIndexShortRefsAndCompatibility(t *testing.T) {
 	// 2. Short refs, canonical IDs, unique unprefixed segment IDs, and bare seq numbers resolve cleanly.
 	cases := []struct {
 		name      string
-		candidate conversationTopicModelTopic
+		candidate ModelTopic
 		want      string
 		ok        bool
 	}{
-		{"short ref new UUID", conversationTopicModelTopic{SourceItemID: "m1"}, uuidItem, true},
-		{"short ref new segment", conversationTopicModelTopic{SourceItemID: "m2"}, segItem, true},
-		{"short ref current", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: "c1"}, currOldID, true},
-		{"empty source inherits existing", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: ""}, currOldID, true},
-		{"canonical UUID compat", conversationTopicModelTopic{SourceItemID: uuidItem}, uuidItem, true},
-		{"canonical segment compat", conversationTopicModelTopic{SourceItemID: segItem}, segItem, true},
-		{"canonical current compat", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: currOldID}, currOldID, true},
-		{"unprefixed unique segment suffix", conversationTopicModelTopic{SourceItemID: segItemRaw}, segItem, true},
-		{"ambiguous unprefixed segment suffix rejected", conversationTopicModelTopic{SourceItemID: sharedRaw}, "", false},
-		{"bare seq unique", conversationTopicModelTopic{SourceItemID: "91"}, uuidItem, true},
-		{"bare seq multi-item prefers conversation_send for handoff", conversationTopicModelTopic{Status: "handed_off", TargetConversationID: "conv-b", SourceItemID: "93"}, sendItem, true},
-		{"bare seq multi-item default first material", conversationTopicModelTopic{Status: "needs_action", SourceItemID: "93"}, segItem, true},
-		{"dropped hex char rejected", conversationTopicModelTopic{SourceItemID: "138@bbbbbbbbbbbbbbbbbbb#0"}, "", false},
-		{"mistyped UUID rejected", conversationTopicModelTopic{SourceItemID: "11111111-2222-4333-8444-555555555556#0"}, "", false},
-		{"placeholder rejected", conversationTopicModelTopic{SourceItemID: "1016-placeholder"}, "", false},
-		{"unknown seq rejected", conversationTopicModelTopic{SourceItemID: "9999"}, "", false},
-		{"deleted source rejected for new topic id", conversationTopicModelTopic{ID: "topic-new", SourceItemID: "deleted-src"}, "", false},
-		{"deleted source matches tombstone when id empty", conversationTopicModelTopic{ID: "", SourceItemID: "deleted-src"}, "deleted-src", true},
+		{"short ref new UUID", ModelTopic{SourceItemID: "m1"}, uuidItem, true},
+		{"short ref new segment", ModelTopic{SourceItemID: "m2"}, segItem, true},
+		{"short ref current", ModelTopic{ID: "topic-existing", SourceItemID: "c1"}, currOldID, true},
+		{"empty source inherits existing", ModelTopic{ID: "topic-existing", SourceItemID: ""}, currOldID, true},
+		{"canonical UUID compat", ModelTopic{SourceItemID: uuidItem}, uuidItem, true},
+		{"canonical segment compat", ModelTopic{SourceItemID: segItem}, segItem, true},
+		{"canonical current compat", ModelTopic{ID: "topic-existing", SourceItemID: currOldID}, currOldID, true},
+		{"unprefixed unique segment suffix", ModelTopic{SourceItemID: segItemRaw}, segItem, true},
+		{"ambiguous unprefixed segment suffix rejected", ModelTopic{SourceItemID: sharedRaw}, "", false},
+		{"bare seq unique", ModelTopic{SourceItemID: "91"}, uuidItem, true},
+		{"bare seq multi-item prefers conversation_send for handoff", ModelTopic{Status: "handed_off", TargetConversationID: "conv-b", SourceItemID: "93"}, sendItem, true},
+		{"bare seq multi-item default first material", ModelTopic{Status: "needs_action", SourceItemID: "93"}, segItem, true},
+		{"dropped hex char rejected", ModelTopic{SourceItemID: "138@bbbbbbbbbbbbbbbbbbb#0"}, "", false},
+		{"mistyped UUID rejected", ModelTopic{SourceItemID: "11111111-2222-4333-8444-555555555556#0"}, "", false},
+		{"placeholder rejected", ModelTopic{SourceItemID: "1016-placeholder"}, "", false},
+		{"unknown seq rejected", ModelTopic{SourceItemID: "9999"}, "", false},
+		{"deleted source rejected for new topic id", ModelTopic{ID: "topic-new", SourceItemID: "deleted-src"}, "", false},
+		{"deleted source matches tombstone when id empty", ModelTopic{ID: "", SourceItemID: "deleted-src"}, "deleted-src", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

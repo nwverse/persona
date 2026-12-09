@@ -1,4 +1,4 @@
-package assistant
+package topics
 
 import (
 	"errors"
@@ -29,24 +29,24 @@ func conversationTopicStoredRow(record conversationtopicsadapt.Record) db.Assist
 }
 
 type conversationTopicReconcileResult struct {
-	topics []db.AssistantConversationTopicRow
+	Topics []db.AssistantConversationTopicRow `json:"-"`
 	pruned []string
 }
 
 // reconcileConversationTopics merges one model proposal into the complete current board. The database repeats the
 // owner/tombstone checks transactionally; this reducer makes the same rule visible and testable without IO.
 func reconcileConversationTopics(current, proposed []db.AssistantConversationTopicRow, evidence map[string]string) ([]db.AssistantConversationTopicRow, error) {
-	res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+	res, err := ReconcileWithRemovals(current, proposed, nil, evidence)
 	if err != nil {
 		return nil, err
 	}
-	return res.topics, nil
+	return res.Topics, nil
 }
 
-// reconcileConversationTopicsWithRemovals merges one automatic proposal and optional model-requested removals into the
+// ReconcileWithRemovals merges one automatic proposal and optional model-requested removals into the
 // current board, keeping at most db.AssistantConversationTopicsMost live topics. Deletion tombstones stay in the result
 // without consuming live capacity, and user_override topics are never modified, removed, or evicted automatically.
-func reconcileConversationTopicsWithRemovals(current, proposed []db.AssistantConversationTopicRow, removed []string,
+func ReconcileWithRemovals(current, proposed []db.AssistantConversationTopicRow, removed []string,
 	evidence map[string]string) (conversationTopicReconcileResult, error) {
 	currentAt := make(map[string]int, len(current))
 	for i := range current {
@@ -170,7 +170,7 @@ func reconcileConversationTopicsWithRemovals(current, proposed []db.AssistantCon
 		}
 		out = kept
 	}
-	return conversationTopicReconcileResult{topics: out, pruned: pruned}, nil
+	return conversationTopicReconcileResult{Topics: out, pruned: pruned}, nil
 }
 
 // conversationTopicEvictionRank orders pre-existing automatic topics from most-evictable to least-evictable when a
