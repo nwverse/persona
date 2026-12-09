@@ -78,6 +78,7 @@ class LabsScreenTest {
                     todosV2 = config.todosV2,
                     timelineHighlights = config.timelineHighlights,
                     agentsHighlights = config.agentsHighlights,
+                    collaborationRoles = config.collaborationRoles,
                 )
             }
         }
@@ -109,6 +110,7 @@ class LabsScreenTest {
                     todosV2 = update.todosV2 ?: current.todosV2,
                     timelineHighlights = update.timelineHighlights ?: current.timelineHighlights,
                     agentsHighlights = update.agentsHighlights ?: current.agentsHighlights,
+                    collaborationRoles = update.collaborationRoles ?: current.collaborationRoles,
                 )
                 configs[manager] = updated
                 return updated
@@ -335,6 +337,27 @@ class LabsScreenTest {
             rule.onNodeWithTag("labs-toggle-${flag.wireKey}").assertIsNotEnabled().assertIsOff()
         }
         assertTrue(management.updates.isEmpty())
+    }
+
+    @Test fun collaborationRolesTracksSelectedAssistantSettingAndWritesCas() {
+        val repo = FakeAssistantRepo(AssistantSnapshot(managerId = "work", collaborationRoles = false))
+        val management = FakeAssistantManagement(mutableMapOf("work" to AssistantConfig(manager = "work", collaborationRoles = true)))
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                LabsPage(services(assistant = repo, management = management), currentAssistantOf("work", "Work"),
+                    ConnectionState.Online, onBack = {})
+            }
+        }
+        val toggle = rule.onNodeWithTag("labs-toggle-collaboration_roles")
+        toggle.assertIsOn().performClick()
+        toggle.assertIsOff()
+        assertEquals("work" to AssistantConfigUpdate(collaborationRoles = false, expectedCollaborationRoles = true),
+            management.updates.single())
+        rule.runOnIdle { repo.mutable.value = repo.mutable.value.copy(collaborationRoles = true) }
+        toggle.assertIsOn()
+        rule.runOnIdle { repo.mutable.value = repo.mutable.value.copy(collaborationRoles = null) }
+        toggle.assertIsOff().assertIsNotEnabled()
+        assertEquals(1, management.updates.size)
     }
 
     @Test fun demoModeIsReadOnlyWithZeroNetworkCallsWhileDeviceSwitchWorks() {
