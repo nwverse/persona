@@ -559,6 +559,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	lead := func(fns ...func(*Todo)) func(*Todo) {
 		return func(td *Todo) {
 			td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+			td.DirectionID = "conv_lead_a"
 			for _, fn := range fns {
 				fn(td)
 			}
@@ -692,7 +693,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		{"owner_decide", idOwnerDecide, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides, treeNeedsYou},
 		{"can_wait", idCanWait, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait, treeNeedsYou},
 		{"supervisor_held", idSupHeld, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeWorking},
-		{"pending_review", idReview, assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen, treeReview},
+		{"pending_review", idReview, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeReview},
 		{"pending_review_running", idReviewRunning, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"working", idWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"parked_active", idParkedActive, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWorking},
