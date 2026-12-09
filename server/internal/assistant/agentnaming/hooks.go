@@ -50,12 +50,17 @@ func (c *Component) SetPassDelay(d time.Duration) {
 	b.interval = d
 }
 
-// PassesIdle says no background pass runs and none is queued.
-func (c *Component) PassesIdle() bool {
+// PassesIdle says no background pass runs and none is queued, and gives the records the book holds under keys (Key)
+// at that same moment: one hold of the lock, so the answer is never half from before a pass and half from after it.
+func (c *Component) PassesIdle(keys ...string) (bool, []Record) {
 	b := &c.agentNames
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return !b.running && b.timer == nil
+	records := make([]Record, len(keys))
+	for i, key := range keys {
+		records[i] = b.records[key]
+	}
+	return !b.running && b.timer == nil, records
 }
 
 // StopPassTimer disarms a queued background pass, which a callback already firing sees as retired.

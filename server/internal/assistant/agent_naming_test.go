@@ -305,9 +305,10 @@ func TestAgentNamesDrainAnIdleInventoryWithoutAnotherEvent(t *testing.T) {
 	s.running.Store(&ctx)
 	t.Cleanup(cancel)
 	s.agentNaming().SetPassDelay(5 * time.Millisecond)
-	list := []proto.Session{}
+	list, keys := []proto.Session{}, []string{}
 	for _, id := range []string{"s1", "s2", "s3"} {
 		list = append(list, proto.Session{SessionID: id, Title: "Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusIdle})
+		keys = append(keys, agentnaming.Key("server", id))
 	}
 	f.setSessions("server", list...)
 	s.agentNaming().SessionsChanged(DeviceSessions{MachineID: "server", Sessions: list})
@@ -320,9 +321,9 @@ func TestAgentNamesDrainAnIdleInventoryWithoutAnotherEvent(t *testing.T) {
 		case <-deadline.C:
 			t.Fatal("one initial list did not drain all eligible idle names")
 		case <-tick.C:
-			complete := s.agentNaming().PassesIdle()
-			for _, c := range list {
-				complete = complete && s.agentNaming().LedgerRecord(agentnaming.Key("server", c.SessionID)).Changes == 1
+			complete, records := s.agentNaming().PassesIdle(keys...)
+			for _, r := range records {
+				complete = complete && r.Changes == 1
 			}
 			if complete {
 				if calls.Load() != 3 {
