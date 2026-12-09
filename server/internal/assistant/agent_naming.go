@@ -157,7 +157,6 @@ func badAgentName(title, cwd string) bool {
 }
 
 func ValidAgentName(title string) bool {
-	// G16: kebab/snake slugs are identifiers, not readable localized titles (titlelang.IsSlugTitle).
 	if title == "" || utf8.RuneCountInString(title) > agentNamingTitleRunes || badAgentName(title, "") || titlelang.IsSlugTitle(title) {
 		return false
 	}

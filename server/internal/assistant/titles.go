@@ -636,7 +636,6 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 	refining := len(input.Exchanges) > 1
 	thin := !refining && len(first.Contexts) == 0 && genericTitleText.MatchString(first.User) && genericTitleText.MatchString(input.Source)
 	day := titleDay(started, s.location(ctx))
-	tag := titletag.LeadingTag(first.User)
 	fallback := func(final, answered bool) (string, bool, bool) {
 		if refining {
 			return "", true, false
@@ -652,7 +651,7 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		if topic == "" {
 			topic = "新对话"
 		}
-		return titletag.Compose(day, titleFallback, topic, tag), final, answered && (thin || genericTitleText.MatchString(topic))
+		return titletag.Compose(day, titleFallback, topic, titletag.LeadingTag(first.User)), final, answered && (thin || genericTitleText.MatchString(topic))
 	}
 	if first.User == "" && len(first.Contexts) == 0 && !refining {
 		return fallback(false, false)
@@ -700,12 +699,12 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			return "", true, false
 		}
 		if ok && !leaked {
-			return titletag.Compose(day, kind, topic, tag), true, thin || generic
+			return titletag.Compose(day, kind, topic, titletag.LeadingTag(first.User)), true, thin || generic
 		}
 		if misformed {
 			if kind != "" && topic != "" && !leaked { // a known kind and a topic that is still too long: cut it
 				topic = cutRunes(topic, max)
-				return titletag.Compose(day, kind, topic, tag), true, thin || genericTitleText.MatchString(topic)
+				return titletag.Compose(day, kind, topic, titletag.LeadingTag(first.User)), true, thin || genericTitleText.MatchString(topic)
 			}
 			return fallback(true, true)
 		}
