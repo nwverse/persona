@@ -1139,7 +1139,20 @@ func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID
 	if sessionID == "" {
 		return false
 	}
+	home := machine
+	if home == "" {
+		home = s.directionMachine(ctx, s.settings(ctx), sessionID)
+	}
+	if home != "" {
+		if _, guest, err := s.guestOf(ctx, home, sessionID); err != nil || guest {
+			return false // guests and an unreadable guest book never start owner-authorized work without Start
+		}
+	}
 	if s.isLeader(ctx, sessionID) {
+		return true
+	}
+	if space := s.conversationSpaces(ctx, []string{sessionID})[sessionID].space; space != "" &&
+		s.spaceSupervisor(ctx, space) == sessionID && s.liveSideSupervisor(ctx, sessionID) {
 		return true
 	}
 	if machine != "" {
@@ -1156,10 +1169,6 @@ func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID
 		if s.isBackground(ctx, sessionID) {
 			return true
 		}
-	}
-	home := machine
-	if home == "" {
-		home = s.directionMachine(ctx, s.settings(ctx), sessionID)
 	}
 	if home != "" {
 		if role, ok := s.workingSupervisionRole(ctx, home, sessionID); ok {

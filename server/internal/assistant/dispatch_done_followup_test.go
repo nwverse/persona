@@ -36,9 +36,9 @@ func TestDoneAgentFollowupWithoutSemanticMatch(t *testing.T) {
 					f.mu.Unlock()
 				}
 
-				distinct = []TaskDistinctFrom{{TodoID: todo.ID, Reason: "Already deployed and awaiting acceptance; this is a new requirement"}}
-				if match == "same title" {
-					distinct = nil
+				distinct = nil
+				if match == "same title generic reason" {
+					distinct = []TaskDistinctFrom{{TodoID: todo.ID, Reason: " "}}
 				}
 				// An explicit request already finds the original task even in the old guard.
 				// This case independently exposes the done-availability bypass.
@@ -95,7 +95,7 @@ func TestDoneAgentFollowupAfterUserCheckAndSendTask(t *testing.T) {
 	}
 	startsBefore := len(f.started())
 	f.setSessions(agent.MachineID, proto.Session{MachineID: agent.MachineID, SessionID: agent.SessionID, Cwd: agent.Cwd, Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread})
-	got, refused = tool(t, s, "task_plan", briefTask(map[string]any{"title": todo.Title, "readonly": true, "distinct_from": []TaskDistinctFrom{{TodoID: todo.ID, Reason: "Already deployed and awaiting acceptance; this is a new requirement"}}}))
+	got, refused = tool(t, s, "task_plan", briefTask(map[string]any{"title": todo.Title, "readonly": true}))
 	if !refused || !strings.Contains(got, agent.SessionID) || !strings.Contains(got, "resume=true") {
 		t.Fatalf("post-user_check done Agent bypassed guard: %v %s", refused, got)
 	}

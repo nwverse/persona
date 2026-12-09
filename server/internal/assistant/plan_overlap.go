@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchsep"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -456,15 +457,6 @@ func (s *Service) overlapCandidateTodos(ctx context.Context) []Todo {
 	return todos
 }
 
-func hasExplicitDistinctReason(task PlanTask, todoID string) bool {
-	for _, d := range task.DistinctFrom {
-		if strings.TrimSpace(d.TodoID) == todoID && strings.TrimSpace(d.Reason) != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Service) makeOverlapMatch(ctx context.Context, taskIndex int, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool, todo Todo) *planOverlapMatch {
 	return &planOverlapMatch{
 		overlap: assistantwire.PlanTaskOverlap{
@@ -527,11 +519,12 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 		req = task.Brief.Request
 	}
 	var suspected *planOverlapMatch
+	distinct := distinctReasonMap(task)
 	for _, todo := range candidates {
 		if excludePlanID != "" && todo.PlanID == excludePlanID {
 			continue
 		}
-		if hasExplicitDistinctReason(task, todo.ID) {
+		if dispatchsep.Covered(todo.ID, distinct) {
 			continue
 		}
 
@@ -894,7 +887,7 @@ func (s *Service) overlapAuthorizedAgentSendTarget(ctx context.Context, caller s
 	return "its Agent", true
 }
 
-func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, taskIndex int, todo Todo, certainty assistantwire.PlanOverlapCertainty, hardIdentity, readonlyTask bool) error {
+func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, certainty assistantwire.PlanOverlapCertainty, hardIdentity, readonlyTask bool) error {
 	if s.todoStages(ctx)[todo.ID].Readonly && !readonlyTask {
 		return dispatchOverlap{error: i18n.Err("assistant-tasks.readonly_overlap", i18n.Args{"todo": todo.ID}),
 			todoID: todo.ID, todoTitle: todo.Title, taskIndex: taskIndex, certainty: certainty,
@@ -905,16 +898,16 @@ func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, taskI
 	if canSend {
 		err = fmt.Errorf("existing to-do %s (%q) matches this request. Use agent_send to %s if available, "+
 			"use task_plan with continues and continues_why to replace it on the original to-do, "+
-			"or give distinct_from with this todo_id and a concrete reason why the original Agent should not do this work "+
-			"(different functional scope or independent validation). Already deployed, awaiting user_check, or new requirements alone do not separate work. "+
-			"For follow-up requirements use task_scope with the full expanded done_when, then agent_send "+
-			"(resume=true and resume_why if stopped) to the original session. Nothing was dispatched", todo.ID, todo.Title, target)
+			"or give distinct_from for every matching todo_id with a nonempty reason why this is separate work; "+
+			"the reasons are kept on the new task. Nothing was dispatched", todo.ID, todo.Title, target)
 	} else {
 		err = fmt.Errorf("existing to-do %s (%q) matches this request. "+
 			"Use task_plan with continues and continues_why to replace it on the original to-do, "+
-			"or give distinct_from with this todo_id and a concrete reason why this work should be separate "+
-			"(different functional scope or independent validation). Already deployed, awaiting user_check, or new requirements alone do not separate work. "+
-			"Nothing was dispatched", todo.ID, todo.Title)
+			"or give distinct_from for every matching todo_id with a nonempty reason why this work should be separate; "+
+			"the reasons are kept on the new task. Nothing was dispatched", todo.ID, todo.Title)
+	}
+	if missing := dispatchsep.Missing([]string{todo.ID}, distinctReasonMap(task)); len(missing) > 0 {
+		err = fmt.Errorf("%s %w", dispatchsep.NeedsReason(missing), err)
 	}
 	return dispatchOverlap{
 		error:        err,
@@ -994,7 +987,7 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 				todoURL:      m.overlap.TodoURL,
 				todoState:    m.overlap.TodoState,
 				hardIdentity: m.hardIdentity,
-				err:          s.overlapErrorForMatch(ctx, p.Conversation, i, m.todo, m.overlap.Certainty, m.hardIdentity, p.Tasks[i].Readonly),
+				err:          s.overlapErrorForMatch(ctx, p.Conversation, i, p.Tasks[i], m.todo, m.overlap.Certainty, m.hardIdentity, p.Tasks[i].Readonly),
 			})
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -17,28 +18,38 @@ import (
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
 
 // answerQuestion resolves the pending question id of machine's session with answers, as the assistant answered it
-// (and why, "" when it did not say); false when it is no longer pending.
-func (s *Service) answerQuestion(machine, session, id string, answers map[string]string, reason string) (bool, error) {
+// (and why, "" when it did not say); false when it is no longer pending. self is the trusted manager conversation
+// on whose behalf the answer was made ("" for an automatic delegate). The second result reports whether the
+// non-owner attribution was accepted by the Agent session.
+func (s *Service) answerQuestion(machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
 	if strings.HasPrefix(id, "orcaitem_") {
-		return false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
+		return false, false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
 	}
 	ix, ok := s.pendingIx(id)
 	if !ok {
-		return false, nil
+		return false, false, nil
 	}
 	if ix.Kind != proto.IxQuestion {
-		return false, fmt.Errorf("interaction %s is a %s, not a question", id, ix.Kind)
+		return false, false, fmt.Errorf("interaction %s is a %s, not a question", id, ix.Kind)
 	}
 	if ix.MachineID != machine || ix.SessionID != session {
-		return false, fmt.Errorf("interaction %s is not machine=%s session_id=%s's", id, machine, session)
+		return false, false, fmt.Errorf("interaction %s is not machine=%s session_id=%s's", id, machine, session)
 	}
-	if err := s.resolve(id, proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: reason}); err != nil {
-		if errors.Is(err, errNotPending) {
-			return false, nil
+	actor := cardreceipt.ActorAssistant
+	if self != "" {
+		if _, routed := s.routedTo(id, self, s.isMain(context.Background(), self)); routed {
+			actor = s.cardAnswerActor(context.Background(), ix, self)
 		}
-		return false, err
 	}
-	return true, nil
+	r := proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
+	cardreceipt.StampAttribution(s.lang(context.Background()), cardreceipt.KindQuestion, actor, &r)
+	if err := s.resolve(id, r); err != nil {
+		if errors.Is(err, errNotPending) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	return true, s.sendCardAttribution(context.Background(), ix, r.ReceiptMessage), nil
 }
 
 // endedStatus is how a card that resolve found no longer pending (err) ended: the claim's when another answer took

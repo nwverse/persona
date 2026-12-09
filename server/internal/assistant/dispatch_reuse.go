@@ -3,15 +3,13 @@ package assistant
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchsep"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -74,6 +72,9 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 	// Repeating the exact title of current work is deterministic evidence.
 	// A separation declaration alone does not establish overlapping scope.
 	remaining := eligible[:0]
+	distinct := distinctReasonMap(task)
+	var firstOverlap error
+	var missing []string
 	for _, todo := range eligible {
 		titleMatch := strings.TrimSpace(task.Title) != "" && sameNormalizedTitle(task.Title, todo.Title)
 		activeSameTitle := titleMatch && todo.DoneAt == nil && s.todoHasActiveAgent(ctx, todo)
@@ -88,8 +89,19 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 			certainty = assistantwire.PlanOverlapCertaintyConfirmed
 		}
 		if err := s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, false); err != nil {
-			return err
+			if firstOverlap == nil {
+				firstOverlap = err
+			}
+			if !dispatchsep.Covered(todo.ID, distinct) {
+				missing = append(missing, todo.ID)
+			}
 		}
+	}
+	if firstOverlap != nil {
+		if len(missing) > 1 {
+			return fmt.Errorf("%w %s", firstOverlap, dispatchsep.NeedsReason(missing))
+		}
+		return firstOverlap
 	}
 	// An accepted separation clears only that task, never other request, Inbox
 	// or semantic matches. Exclude it so it cannot mask another candidate.
@@ -167,18 +179,21 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 	return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, similar, certainty, hardIdentity)
 }
 
+func distinctReasonMap(task PlanTask) map[string]string {
+	reasons := make(map[string]string, len(task.DistinctFrom))
+	for _, d := range task.DistinctFrom {
+		reasons[strings.TrimSpace(d.TodoID)] = strings.TrimSpace(d.Reason)
+	}
+	return reasons
+}
+
 func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool) error {
-	for _, reason := range task.DistinctFrom {
-		if strings.TrimSpace(reason.TodoID) == todo.ID && strings.TrimSpace(reason.Reason) != "" {
-			if (ownerStarts(ctx) && strings.TrimSpace(reason.Reason) == ownerOverlapOverrideReason) ||
-				(!s.todoHasActiveAgent(ctx, todo) && !s.reusableDispatchAgent(ctx, todo)) {
-				return nil
-			}
-			separate, err := s.dispatchSeparation(ctx, task, todo, reason.Reason)
-			if err != nil || separate {
-				return err
-			}
-			break
+	reasons := distinctReasonMap(task)
+	if dispatchsep.Covered(todo.ID, reasons) {
+		// Only an owner Start may use the internal override wording. Another caller cannot mint it by quoting it.
+		if reasons[todo.ID] != ownerOverlapOverrideReason || ownerStarts(ctx) ||
+			!s.todoHasActiveAgent(ctx, todo) && !s.reusableDispatchAgent(ctx, todo) {
+			return nil
 		}
 	}
 	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)
@@ -195,16 +210,18 @@ func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string
 	if canSend {
 		err = fmt.Errorf("existing to-do %s (%q) %s. Use agent_send to %s if available, "+
 			"use task_plan with continues and continues_why to replace it on the original to-do, "+
-			"or give distinct_from with this todo_id and a concrete reason why the original Agent should not do this work "+
-			"(different functional scope or independent validation). Already deployed, awaiting user_check, or new requirements alone do not separate work. "+
+			"or give distinct_from for every matching todo_id with a nonempty reason why this is separate work "+
+			"(for example a different functional scope or independent validation); the reasons are kept on the new task. "+
 			"For follow-up requirements use task_scope with the full expanded done_when, then agent_send "+
 			"(resume=true and resume_why if stopped) to the original session. Nothing was dispatched", todo.ID, todo.Title, match, target)
 	} else {
 		err = fmt.Errorf("existing to-do %s (%q) %s. "+
 			"Use task_plan with continues and continues_why to replace it on the original to-do, "+
-			"or give distinct_from with this todo_id and a concrete reason why this work should be separate "+
-			"(different functional scope or independent validation). Already deployed, awaiting user_check, or new requirements alone do not separate work. "+
-			"Nothing was dispatched", todo.ID, todo.Title, match)
+			"or give distinct_from for every matching todo_id with a nonempty reason why this is separate work; "+
+			"the reasons are kept on the new task. Nothing was dispatched", todo.ID, todo.Title, match)
+	}
+	if missing := dispatchsep.Missing([]string{todo.ID}, reasons); len(missing) > 0 {
+		err = fmt.Errorf("%s %w", dispatchsep.NeedsReason(missing), err)
 	}
 	return dispatchOverlap{
 		error:        err,
@@ -236,26 +253,6 @@ func (s *Service) reusableDispatchAgent(ctx context.Context, t Todo) bool {
 		}
 	}
 	return false
-}
-
-// Validate the explanation semantically; uncertainty keeps the original Agent.
-func (s *Service) dispatchSeparation(ctx context.Context, task PlanTask, todo Todo, reason string) (bool, error) {
-	judgeCtx, cancel := context.WithTimeout(ctx, dispatchSimilarityTimeout)
-	defer cancel()
-	raw, _ := json.Marshal(map[string]string{"existing": todo.Title, "proposed": task.Title + "\n" + task.Goal + "\n" + stripContext(task.Prompt), "reason": reason})
-	var result struct {
-		Separate *bool  `json:"separate"`
-		Evidence string `json:"evidence"`
-	}
-	err := s.models().PurposeModelFor("inbox.judge", "dispatch_reuse").JSON(judgeCtx, prompts.RenderDispatchSeparation(), string(raw), &result)
-	if err != nil || result.Separate == nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(judgeCtx.Err(), context.DeadlineExceeded) {
-			return false, i18n.Err("assistant-tasks.automatic_start_timeout")
-		}
-		return false, i18n.Err("assistant-tasks.automatic_start_unavailable")
-	}
-	quote := strings.TrimSpace(result.Evidence)
-	return *result.Separate && len([]rune(quote)) >= 4 && strings.Contains(reason, quote), nil
 }
 
 func sessionIDPrefix(token, session string) bool {
