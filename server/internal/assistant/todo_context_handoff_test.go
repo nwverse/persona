@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/wireids"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,7 +23,21 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+type todoHandoffTestResponse struct {
+	Handoff TodoContextHandoff `json:"handoff"`
+}
+
+func decodeTodoHandoffResponse(t *testing.T, w *httptest.ResponseRecorder) todoHandoffTestResponse {
+	t.Helper()
+	var result todoHandoffTestResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode handoff response (%d), body %s: %v", w.Code, w.Body, err)
+	}
+	return result
+}
 
 // Acceptance Criterion A1:
 // On authorized Claude Code -> Codex and Claude profile -> different profile continuations,
@@ -188,7 +201,9 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 				var extBody struct {
 					Handoff *TodoContextHandoff `json:"handoff"`
 				}
-				_ = json.Unmarshal(extDetail.Body.Bytes(), &extBody)
+				if err := json.Unmarshal(extDetail.Body.Bytes(), &extBody); err != nil {
+					t.Fatal(err)
+				}
 				if extBody.Handoff != nil {
 					t.Fatal("extension token received private handoff on to-do detail")
 				}
@@ -256,16 +271,10 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 	execute := func(body string) TodoContextHandoff {
 		t.Helper()
 		w := todoHandoffHTTPReq(t, e.s, http.MethodPost, path, body, "")
-		var got struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
 		if w.Code != http.StatusOK {
 			t.Fatalf("rerun: %d %s", w.Code, w.Body)
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-			t.Fatal(err)
-		}
-		h := got.Handoff
+		h := decodeTodoHandoffResponse(t, w).Handoff
 		if h.Strategy != handoffStrategyOriginalRerun || h.Summary != original || h.TargetTier != "verify" || h.TargetLauncher != "codex" ||
 			h.Budget != nil || len(h.SourceRanges) != 0 || h.DiffRef != nil {
 			t.Fatalf("rerun artifact: %+v", h)
@@ -440,12 +449,7 @@ func TestTodoContextHandoffInterruptionFixturesWithoutOldModelResponse(t *testin
 			if w.Code != http.StatusOK {
 				t.Fatalf("handoff = %d %s", w.Code, w.Body.String())
 			}
-			var resp struct {
-				Handoff TodoContextHandoff `json:"handoff"`
-			}
-			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-				t.Fatal(err)
-			}
+			resp := decodeTodoHandoffResponse(t, w)
 			if resp.Handoff.DeliveryStatus != handoffDeliveryAccepted || resp.Handoff.TargetSession == "" {
 				t.Fatalf("handoff not accepted: %+v", resp.Handoff)
 			}
@@ -469,12 +473,7 @@ func TestTodoContextHandoffInterruptionFixturesWithoutOldModelResponse(t *testin
 			if w2.Code != http.StatusOK {
 				t.Fatalf("regenerate handoff = %d %s", w2.Code, w2.Body.String())
 			}
-			var resp2 struct {
-				Handoff TodoContextHandoff `json:"handoff"`
-			}
-			if err := json.Unmarshal(w2.Body.Bytes(), &resp2); err != nil {
-				t.Fatal(err)
-			}
+			resp2 := decodeTodoHandoffResponse(t, w2)
 			if resp2.Handoff.SupersedesID != resp.Handoff.ID {
 				t.Fatalf("supersedes_id = %q, want %q", resp2.Handoff.SupersedesID, resp.Handoff.ID)
 			}
@@ -482,7 +481,9 @@ func TestTodoContextHandoffInterruptionFixturesWithoutOldModelResponse(t *testin
 			var listed struct {
 				Handoffs []TodoContextHandoff `json:"handoffs"`
 			}
-			_ = json.Unmarshal(listW.Body.Bytes(), &listed)
+			if err := json.Unmarshal(listW.Body.Bytes(), &listed); err != nil {
+				t.Fatal(err)
+			}
 			if len(listed.Handoffs) != 2 {
 				t.Fatalf("expected 2 preserved handoffs for audit, got %d", len(listed.Handoffs))
 			}
@@ -623,10 +624,7 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "target_start_rejected") {
 			t.Fatalf("expected 409 target_start_rejected, got %d %s", w.Code, w.Body.String())
 		}
-		var rejected struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		_ = json.Unmarshal(w.Body.Bytes(), &rejected)
+		rejected := decodeTodoHandoffResponse(t, w)
 		if rejected.Handoff.DeliveryStatus != handoffDeliveryRejected || !strings.Contains(rejected.Handoff.DeliveryError, "codex is missing") {
 			t.Fatalf("rejected handoff metadata mismatch: %+v", rejected.Handoff)
 		}
@@ -645,10 +643,7 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		if w2.Code != http.StatusOK {
 			t.Fatalf("recovery handoff failed: %d %s", w2.Code, w2.Body.String())
 		}
-		var recovered struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		_ = json.Unmarshal(w2.Body.Bytes(), &recovered)
+		recovered := decodeTodoHandoffResponse(t, w2)
 		if recovered.Handoff.DeliveryStatus != handoffDeliveryAccepted || recovered.Handoff.SupersedesID != rejected.Handoff.ID {
 			t.Fatalf("recovery handoff mismatch: %+v", recovered.Handoff)
 		}
@@ -666,11 +661,8 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		if w1.Code != http.StatusOK || w2.Code != http.StatusOK {
 			t.Fatalf("codes = %d, %d", w1.Code, w2.Code)
 		}
-		var r1, r2 struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		_ = json.Unmarshal(w1.Body.Bytes(), &r1)
-		_ = json.Unmarshal(w2.Body.Bytes(), &r2)
+		r1 := decodeTodoHandoffResponse(t, w1)
+		r2 := decodeTodoHandoffResponse(t, w2)
 		if r1.Handoff.ID != r2.Handoff.ID || len(e.f.starts) != 1 {
 			t.Fatalf("idempotent retry duplicated work: id1=%s id2=%s starts=%d", r1.Handoff.ID, r2.Handoff.ID, len(e.f.starts))
 		}
@@ -743,10 +735,7 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		if w.Code != http.StatusAccepted {
 			t.Fatalf("expected 202 for unknown delivery, got %d %s", w.Code, w.Body.String())
 		}
-		var unknown struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		_ = json.Unmarshal(w.Body.Bytes(), &unknown)
+		unknown := decodeTodoHandoffResponse(t, w)
 		if unknown.Handoff.DeliveryStatus != handoffDeliveryUnknown {
 			t.Fatalf("expected delivery_status=unknown, got %+v", unknown.Handoff)
 		}
@@ -760,10 +749,7 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		if wRetry.Code != http.StatusOK {
 			t.Fatalf("retry of unknown op = %d %s", wRetry.Code, wRetry.Body.String())
 		}
-		var retried struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		_ = json.Unmarshal(wRetry.Body.Bytes(), &retried)
+		retried := decodeTodoHandoffResponse(t, wRetry)
 		if retried.Handoff.ID != unknown.Handoff.ID || retried.Handoff.DeliveryStatus != handoffDeliveryUnknown {
 			t.Fatalf("unknown op replayed or mutated: %+v", retried.Handoff)
 		}
@@ -804,10 +790,7 @@ func TestTodoContextHandoffRejectionIdempotencyConcurrencyUnknownAndGaps(t *test
 		if goW.Code != http.StatusOK {
 			t.Fatalf("handoff with gaps = %d %s", goW.Code, goW.Body.String())
 		}
-		var got struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		_ = json.Unmarshal(goW.Body.Bytes(), &got)
+		got := decodeTodoHandoffResponse(t, goW)
 		if len(got.Handoff.MissingSources) < 2 {
 			t.Fatalf("expected transcript and git_diff gaps, got %+v", got.Handoff.MissingSources)
 		}
@@ -863,12 +846,7 @@ func TestTodoContextHandoffPostgresPersistence(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("handoff = %d %s", w.Code, w.Body.String())
 	}
-	var got struct {
-		Handoff TodoContextHandoff `json:"handoff"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
+	got := decodeTodoHandoffResponse(t, w)
 	// Reload in a brand new Service backed by the same database: handoff survives restarts
 	// and preserves idempotency for op_pg_1.
 	restarted := newServiceOn(t, e.f, database)
@@ -896,11 +874,9 @@ func TestTodoContextHandoffPostgresPersistence(t *testing.T) {
 	if retryW.Code != http.StatusOK {
 		t.Fatalf("restarted idempotent retry = %d %s", retryW.Code, retryW.Body.String())
 	}
-	var retried struct {
-		Handoff TodoContextHandoff `json:"handoff"`
-	}
-	if err := json.Unmarshal(retryW.Body.Bytes(), &retried); err != nil || retried.Handoff.ID != got.Handoff.ID {
-		t.Fatalf("restarted retry created new handoff: %+v err=%v", retried, err)
+	retried := decodeTodoHandoffResponse(t, retryW)
+	if retried.Handoff.ID != got.Handoff.ID {
+		t.Fatalf("restarted retry created new handoff: %+v", retried)
 	}
 	if len(e.f.starts) != startsBefore {
 		t.Fatalf("restarted retry started another worker: before=%d after=%d", startsBefore, len(e.f.starts))
@@ -1392,12 +1368,7 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("handoff = %d %s", response.Code, response.Body.String())
 	}
-	var result struct {
-		Handoff TodoContextHandoff `json:"handoff"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := decodeTodoHandoffResponse(t, response)
 	if seen == nil || seen.ID != string(result.Handoff.ID) || seen.DeliveryStatus != handoffDeliveryPending ||
 		seen.BriefRevision != handoffBriefRevision(&brief) || seen.SupersedesID != string(prior.ID) ||
 		seen.Summary != result.Handoff.Summary || !strings.Contains(seen.Summary, "pre-stop failure") ||
@@ -1534,10 +1505,8 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "handoff_delivery_record_failed") {
 			t.Fatalf("expected 503 handoff_delivery_record_failed, got %d %s", w.Code, w.Body.String())
 		}
-		var resp struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Handoff.ID == "" {
+		resp := decodeTodoHandoffResponse(t, w)
+		if resp.Handoff.ID == "" {
 			t.Fatalf("expected non-empty saved handoff in 503 response, got %s", w.Body.String())
 		}
 	})
@@ -1559,12 +1528,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 		if fs.linkAttempts < 2 {
 			t.Fatalf("linkAttempts = %d, want retry (>=2)", fs.linkAttempts)
 		}
-		var resp struct {
-			Handoff TodoContextHandoff `json:"handoff"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-			t.Fatal(err)
-		}
+		resp := decodeTodoHandoffResponse(t, w)
 		if resp.Handoff.DeliveryStatus != handoffDeliveryUnknown {
 			t.Fatalf("delivery_status = %q, want %q on link failure", resp.Handoff.DeliveryStatus, handoffDeliveryUnknown)
 		}
