@@ -50136,29 +50136,6 @@
       },
       "extractionState": "manual"
     },
-    "Changes take effect immediately. [Settings Labs]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Changes take effect immediately."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "変更はすぐに反映されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更改立即生效。"
-          }
-        }
-      }
-    },
     "Changes the extension ID from %@ to %@. Needs your confirmation; its settings and data stay.": {
       "localizations": {
         "en": {
@@ -107079,29 +107056,6 @@
         }
       }
     },
-    "Hold to transcribe": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold to transcribe"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可按住 转文字"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長押しで文字起こし"
-          }
-        }
-      }
-    },
     "Holds an agent's stop once to ask what's done, merged, deployed and missing": {
       "extractionState": "manual",
       "localizations": {
@@ -140748,29 +140702,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "New Settings layout [Settings Labs]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New Settings layout"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新しい設定レイアウト"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新版设置布局"
-          }
-        }
-      }
     },
     "New Tab": {
       "localizations": {
@@ -228806,29 +228737,6 @@
         }
       }
     },
-    "Tap to type, or touch and hold to transcribe.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tap to type, or touch and hold to transcribe."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "轻点输入文字，按住可语音转文字。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "タップして入力、長押しで文字起こし。"
-          }
-        }
-      }
-    },
     "Tapping a remote branch makes a local branch here that tracks it.": {
       "extractionState": "manual",
       "localizations": {
@@ -240206,29 +240114,6 @@
         }
       }
     },
-    "The new Settings layout is on by default. [Settings Labs]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The new Settings layout is on by default."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新しい設定レイアウトはデフォルトでオンです。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新版设置布局默认开启。"
-          }
-        }
-      }
-    },
     "The new chat is ready. You can archive the previous one.": {
       "localizations": {
         "en": {
@@ -248484,6 +248369,28 @@
         }
       }
     },
+    "This conversation has its own model. Following the default makes its next messages use Model configuration › Assistant again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation has its own model. Following the default makes its next messages use Model configuration › Assistant again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話には専用のモデルがあります。デフォルトに戻すと、次のメッセージからは「モデル設定 › アシスタント」を使います。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个对话有自己的模型。跟随默认后，它的下一轮消息会重新使用「模型配置 › 助手」。"
+          }
+        }
+      }
+    },
     "This conversation has its own model. Following the default makes its next messages use Model configuration › Background supervisor again.": {
       "localizations": {
         "en": {
@@ -248685,6 +248592,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "此对话的上下文已封存，请改在新会话中继续。"
+          }
+        }
+      }
+    },
+    "This conversation's launcher is no longer available. Follow the Assistant default or choose another launcher.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation's launcher is no longer available. Follow the Assistant default or choose another launcher."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話のランチャーは利用できなくなりました。アシスタントのデフォルトに戻すか、別のランチャーを選んでください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个对话的启动器已不可用。请跟随助手默认设置，或另选启动器。"
           }
         }
       }
@@ -262449,29 +262378,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "向右旋转"
-          }
-        }
-      }
-    },
-    "Turn it off to return to standard Settings. [Settings Labs]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Turn it off to return to standard Settings."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オフにすると標準の設定レイアウトに戻ります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭后可返回标准设置布局。"
           }
         }
       }
