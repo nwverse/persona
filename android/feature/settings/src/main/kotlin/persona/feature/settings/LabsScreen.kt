@@ -357,10 +357,9 @@ private fun DeviceNativeInboxRow(styleStore: AppStyleStore) {
 
 internal fun AssistantSnapshot.toSeededLabsConfig(owner: String): AssistantConfig? {
     if (managerId != owner) return null
-    if (integrationsV2 == null && todosV2 == null && timelineHighlights == null && agentsHighlights == null) return null
+    if (todosV2 == null && timelineHighlights == null && agentsHighlights == null) return null
     return AssistantConfig(
         manager = owner,
-        integrationsV2 = integrationsV2,
         todosV2 = todosV2,
         timelineHighlights = timelineHighlights,
         agentsHighlights = agentsHighlights,
