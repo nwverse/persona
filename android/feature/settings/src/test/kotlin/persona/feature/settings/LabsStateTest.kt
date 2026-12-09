@@ -11,6 +11,7 @@ import org.junit.Test
 import persona.core.contracts.api.ASSISTANT_CONFIGURATION_CONFLICT_CODE
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.FieldUpdate
 import persona.core.contracts.api.HubCodedFailure
 
 class LabsStateTest {
@@ -33,8 +34,12 @@ class LabsStateTest {
         override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig {
             updates += update
             val next = onUpdate?.invoke(update) ?: current.copy(
-                integrationsV2 = update.integrationsV2 ?: current.integrationsV2,
                 todosV2 = update.todosV2 ?: current.todosV2,
+                tasksKernel = when (val change = update.tasksKernel) {
+                    null -> current.tasksKernel
+                    FieldUpdate.Clear -> true
+                    is FieldUpdate.Set -> change.value
+                },
                 timelineHighlights = update.timelineHighlights ?: current.timelineHighlights,
                 agentsHighlights = update.agentsHighlights ?: current.agentsHighlights,
                 collaborationRoles = update.collaborationRoles ?: current.collaborationRoles,
@@ -49,11 +54,43 @@ class LabsStateTest {
         override val code: String = ASSISTANT_CONFIGURATION_CONFLICT_CODE
     }
 
+    @Test fun tasksKernelOptOutAndResetCompareAgainstTheConfirmedValue() = runTest {
+        val api = FakeLabsApi(AssistantConfig(manager = "work", tasksKernel = true))
+        val controller = LabsController("work", api)
+        val flag = AssistantLabFlag.TasksKernel
+        controller.load()
+        assertTrue(flag.defaultValue)
+        assertEquals(true, controller.state.value.valueOf(flag))
+
+        controller.toggle(flag, false)
+        assertEquals(false, controller.state.value.valueOf(flag))
+        controller.toggle(flag, true)
+        assertEquals(true, controller.state.value.valueOf(flag))
+        assertEquals(listOf(
+            AssistantConfigUpdate(tasksKernel = FieldUpdate.Set(false), expectedTasksKernel = true),
+            AssistantConfigUpdate(tasksKernel = FieldUpdate.Clear, expectedTasksKernel = false),
+        ), api.updates)
+    }
+
+    @Test fun tasksKernelResetConflictRefreshesTheSettingFromItsAssistant() = runTest {
+        lateinit var api: FakeLabsApi
+        api = FakeLabsApi(AssistantConfig(manager = "work", tasksKernel = false)) {
+            api.setServerConfig(AssistantConfig(manager = "work", tasksKernel = true))
+            throw ConflictError()
+        }
+        val controller = LabsController("work", api)
+        controller.load()
+        controller.toggle(AssistantLabFlag.TasksKernel, true)
+        assertEquals(AssistantConfigUpdate(tasksKernel = FieldUpdate.Clear, expectedTasksKernel = false), api.updates.single())
+        assertEquals(2, api.configCalls)
+        assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.TasksKernel))
+        assertEquals(R.string.settings_labs_conflict, controller.state.value.notice?.messageRes)
+    }
+
     @Test fun togglesEveryFlagWithExpectedCasAndSyncsImmediately() = runTest {
         val api = FakeLabsApi(
             AssistantConfig(
                 manager = "assistant",
-                integrationsV2 = true,
                 todosV2 = true,
                 timelineHighlights = false,
                 agentsHighlights = false,
@@ -68,24 +105,20 @@ class LabsStateTest {
         assertEquals(1, synced.size)
         assertFalse(synced.last().second)
 
-        controller.toggle(AssistantLabFlag.IntegrationsV2, false)
-        assertEquals(AssistantConfigUpdate(integrationsV2 = false, expectedIntegrationsV2 = true), api.updates[0])
-        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.IntegrationsV2))
+        controller.toggle(AssistantLabFlag.TodosV2, false)
+        assertEquals(AssistantConfigUpdate(todosV2 = false, expectedTodosV2 = true), api.updates[0])
+        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.TodosV2))
         assertEquals(LabsNoticeKind.Info, controller.state.value.notice?.kind)
         assertEquals(R.string.settings_labs_saved, controller.state.value.notice?.messageRes)
         assertTrue(synced.last().second)
-        assertEquals(false, synced.last().first.integrationsV2)
-
-        controller.toggle(AssistantLabFlag.TodosV2, false)
-        assertEquals(AssistantConfigUpdate(todosV2 = false, expectedTodosV2 = true), api.updates[1])
-        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.TodosV2))
+        assertEquals(false, synced.last().first.todosV2)
 
         controller.toggle(AssistantLabFlag.TimelineHighlights, true)
-        assertEquals(AssistantConfigUpdate(timelineHighlights = true, expectedTimelineHighlights = false), api.updates[2])
+        assertEquals(AssistantConfigUpdate(timelineHighlights = true, expectedTimelineHighlights = false), api.updates[1])
         assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.TimelineHighlights))
 
         controller.toggle(AssistantLabFlag.AgentsHighlights, true)
-        assertEquals(AssistantConfigUpdate(agentsHighlights = true, expectedAgentsHighlights = false), api.updates[3])
+        assertEquals(AssistantConfigUpdate(agentsHighlights = true, expectedAgentsHighlights = false), api.updates[2])
         assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.AgentsHighlights))
 
         val roleFlag = AssistantLabFlag.CollaborationRoles
@@ -126,23 +159,21 @@ class LabsStateTest {
         api = FakeLabsApi(
             current = AssistantConfig(
                 manager = "assistant",
-                integrationsV2 = true,
                 todosV2 = true,
                 timelineHighlights = false,
                 agentsHighlights = false,
             ),
             onUpdate = {
-                // Another device already turned integrations_v2 off and agents_highlights on.
+                // Another device already turned todos_v2 off and agents_highlights on.
                 api.setServerConfig(
                     AssistantConfig(
                         manager = "assistant",
-                        integrationsV2 = false,
-                        todosV2 = true,
+                        todosV2 = false,
                         timelineHighlights = false,
                         agentsHighlights = true,
                     ),
                 )
-                throw ConflictError("integrations_v2 setting changed")
+                throw ConflictError("todos_v2 setting changed")
             },
         )
         val synced = mutableListOf<AssistantConfig>()
@@ -151,11 +182,11 @@ class LabsStateTest {
         controller.load()
         assertEquals(1, api.configCalls)
 
-        controller.toggle(AssistantLabFlag.IntegrationsV2, false)
+        controller.toggle(AssistantLabFlag.TodosV2, false)
         // Expected CAS was sent, 409 triggered automatic refresh, latest values synced, error notice surfaced.
-        assertEquals(AssistantConfigUpdate(integrationsV2 = false, expectedIntegrationsV2 = true), api.updates.single())
+        assertEquals(AssistantConfigUpdate(todosV2 = false, expectedTodosV2 = true), api.updates.single())
         assertEquals(2, api.configCalls)
-        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.IntegrationsV2))
+        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.TodosV2))
         assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.AgentsHighlights))
         assertTrue(controller.state.value.savingFlags.isEmpty())
         assertEquals(LabsNoticeKind.Error, controller.state.value.notice?.kind)
@@ -195,7 +226,7 @@ class LabsStateTest {
     @Test fun demoNullApiPerformsZeroNetworkWork() = runTest {
         val controller = LabsController("assistant", api = null)
         controller.load()
-        controller.toggle(AssistantLabFlag.IntegrationsV2, false)
+        controller.toggle(AssistantLabFlag.TodosV2, false)
         assertFalse(controller.state.value.loading)
         assertNull(controller.state.value.config)
         assertNull(controller.state.value.notice)

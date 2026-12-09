@@ -8,10 +8,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -31,11 +28,11 @@ import persona.core.contracts.api.InboxAssistantTransport
 import persona.core.contracts.api.SessionsRepository
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AssistantIntegrationsV2RepositoryTest {
+class AssistantLabsRepositoryTest {
     @After fun reset() = AssistantManagerChoice.reset()
 
     private class FakeTransport(
-        var payloadFor: (String?) -> JsonObject,
+        private val payloadFor: (String?) -> JsonObject,
     ) : InboxAssistantTransport {
         override val scope = "scope"
         override suspend fun assistantOf(manager: String?): JsonObject = payloadFor(manager)
@@ -50,13 +47,6 @@ class AssistantIntegrationsV2RepositoryTest {
         override suspend fun media(ref: String): ByteArray = error("unused")
     }
 
-    private fun assistantJson(manager: String?, integrationsV2: JsonElement?): JsonObject = buildJsonObject {
-        put("machine_id", "mac")
-        put("main", "${manager ?: "assistant"}-main")
-        if (integrationsV2 != null) put("integrations_v2", integrationsV2)
-        put("conversations", buildJsonArray { })
-    }
-
     private fun sessions(): SessionsRepository = object : SessionsRepository {
         override val machines: StateFlow<List<Machine>> = MutableStateFlow(emptyList())
         override val sessions: StateFlow<List<Session>> = MutableStateFlow(emptyList())
@@ -67,7 +57,7 @@ class AssistantIntegrationsV2RepositoryTest {
         override val current: StateFlow<InboxAssistantTransport?> = MutableStateFlow(transport)
     }
 
-    @Test fun collaborationRolesUpdateOnlyOnEventsForTheSelectedAssistant() = runTest {
+    @Test fun labsUpdateOnlyOnEventsForTheSelectedAssistant() = runTest {
         var enabled: Boolean? = false
         val reads = mutableListOf<String?>()
         val transport = FakeTransport { manager ->
@@ -75,6 +65,7 @@ class AssistantIntegrationsV2RepositoryTest {
             buildJsonObject {
                 put("conversations", buildJsonArray { })
                 enabled?.let { put("collaboration_roles", it) }
+                enabled?.let { put("tasks_kernel", !it) }
             }
         }
         val events = MutableSharedFlow<AssistantSettingsChangedEvent>(extraBufferCapacity = 1)
@@ -84,6 +75,7 @@ class AssistantIntegrationsV2RepositoryTest {
         bgScope.advanceUntilIdle()
         assertEquals(listOf("work"), reads)
         assertFalse(repo.assistant.value.collaborationRolesEnabled)
+        assertTrue(repo.assistant.value.tasksKernelEnabled)
 
         enabled = true
         events.tryEmit(AssistantSettingsChangedEvent("assistant"))
@@ -93,94 +85,25 @@ class AssistantIntegrationsV2RepositoryTest {
         bgScope.advanceUntilIdle()
         assertEquals(listOf("work", "work"), reads)
         assertTrue(repo.assistant.value.collaborationRolesEnabled)
+        assertEquals(false, repo.assistant.value.tasksKernel)
 
         enabled = null
         events.tryEmit(AssistantSettingsChangedEvent("work"))
         bgScope.advanceUntilIdle()
         assertNull(repo.assistant.value.collaborationRoles)
         assertFalse(repo.assistant.value.collaborationRolesEnabled)
+        assertNull(repo.assistant.value.tasksKernel)
+        assertFalse(repo.assistant.value.tasksKernelEnabled)
     }
 
-    @Test fun decodesModernTrueFalseOlderHubAbsentAndMalformedSafely() = runTest {
-        var payload: JsonElement? = JsonPrimitive(true)
-        val transport = FakeTransport { assistantJson(it, payload) }
-        val bgScope = TestScope(StandardTestDispatcher(testScheduler))
-        val repo = RealAssistantRepository(connection(transport), sessions(), bgScope)
-        bgScope.advanceUntilIdle()
-
-        repo.refresh()
-        assertEquals(true, repo.assistant.value.integrationsV2)
-        assertTrue(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        payload = JsonPrimitive(false)
-        repo.refresh()
-        assertEquals(false, repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        // Older hub omits integrations_v2 completely -> safe degradation to false.
-        payload = null
-        repo.refresh()
-        assertNull(repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        // Explicit null or malformed non-boolean value -> safe degradation to false.
-        payload = JsonNull
-        repo.refresh()
-        assertNull(repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        payload = JsonPrimitive("true")
-        repo.refresh()
-        assertNull(repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
-    }
-
-    @Test fun isolatesIntegrationsV2PerAssistantAcrossSwitches() = runTest {
-        val byManager = mutableMapOf<String?, JsonElement?>(
-            "assistant" to JsonPrimitive(true),
-            "work" to JsonPrimitive(false),
-            "legacy" to null,
-        )
-        val transport = FakeTransport { manager -> assistantJson(manager, byManager[manager]) }
-        val bgScope = TestScope(StandardTestDispatcher(testScheduler))
-        val repo = RealAssistantRepository(connection(transport), sessions(), bgScope)
-        bgScope.advanceUntilIdle()
-
-        repo.refresh()
-        assertEquals("assistant", repo.assistant.value.managerId)
-        assertTrue(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        AssistantManagerChoice.choose("hub", "work", "assistant")
-        bgScope.advanceUntilIdle()
-        repo.refresh()
-        assertEquals("work", repo.assistant.value.managerId)
-        assertEquals(false, repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        AssistantManagerChoice.choose("hub", "legacy", "assistant")
-        bgScope.advanceUntilIdle()
-        repo.refresh()
-        assertEquals("legacy", repo.assistant.value.managerId)
-        assertNull(repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
-
-        // Hub toggles work assistant ON -> refresh picks up immediately.
-        byManager["work"] = JsonPrimitive(true)
-        AssistantManagerChoice.choose("hub", "work", "assistant")
-        bgScope.advanceUntilIdle()
-        repo.refresh()
-        assertEquals("work", repo.assistant.value.managerId)
-        assertEquals(true, repo.assistant.value.integrationsV2)
-        assertTrue(repo.assistant.value.unifiedIntegrationsEnabled)
-    }
-
-    @Test fun decodesAllFourLabsFlagsStrictlyAndAppliesConfirmedConfigPerAssistant() = runTest {
-        val payloads = mutableMapOf<String?, JsonObject>(
+    @Test fun decodesLabsFlagsStrictlyAndAppliesConfirmedConfigPerAssistant() = runTest {
+        val payloads = mapOf<String?, JsonObject>(
             "assistant" to buildJsonObject {
                 put("machine_id", "mac")
                 put("main", "assistant-main")
                 put("integrations_v2", true)
                 put("todos_v2", false)
+                put("tasks_kernel", true)
                 put("timeline_highlights", true)
                 put("agents_highlights", "true") // malformed string must degrade to null
                 put("conversations", buildJsonArray { })
@@ -188,8 +111,7 @@ class AssistantIntegrationsV2RepositoryTest {
             "work" to buildJsonObject {
                 put("machine_id", "mac")
                 put("main", "work-main")
-                put("integrations_v2", false)
-                put("todos_v2", true)
+                put("todos_v2", false)
                 put("conversations", buildJsonArray { })
             },
         )
@@ -199,8 +121,8 @@ class AssistantIntegrationsV2RepositoryTest {
         bgScope.advanceUntilIdle()
 
         repo.refresh()
-        assertEquals(true, repo.assistant.value.integrationsV2)
         assertEquals(false, repo.assistant.value.todosV2)
+        assertTrue(repo.assistant.value.tasksKernelEnabled)
         assertEquals(true, repo.assistant.value.timelineHighlights)
         assertNull(repo.assistant.value.agentsHighlights)
 
@@ -209,15 +131,14 @@ class AssistantIntegrationsV2RepositoryTest {
             "assistant",
             AssistantConfig(
                 manager = "assistant",
-                integrationsV2 = false,
                 todosV2 = true,
+                tasksKernel = false,
                 timelineHighlights = false,
                 agentsHighlights = true,
             ),
         )
-        assertEquals(false, repo.assistant.value.integrationsV2)
-        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
         assertEquals(true, repo.assistant.value.todosV2)
+        assertEquals(false, repo.assistant.value.tasksKernel)
         assertEquals(false, repo.assistant.value.timelineHighlights)
         assertEquals(true, repo.assistant.value.agentsHighlights)
 
@@ -226,14 +147,21 @@ class AssistantIntegrationsV2RepositoryTest {
             "work",
             AssistantConfig(
                 manager = "work",
-                integrationsV2 = true,
                 todosV2 = false,
                 timelineHighlights = true,
                 agentsHighlights = false,
             ),
         )
         assertEquals("assistant", repo.assistant.value.managerId)
-        assertEquals(false, repo.assistant.value.integrationsV2)
+        assertEquals(true, repo.assistant.value.todosV2)
         assertEquals(true, repo.assistant.value.agentsHighlights)
+
+        AssistantManagerChoice.choose("hub", "work", "assistant")
+        bgScope.advanceUntilIdle()
+        repo.refresh()
+        assertEquals("work", repo.assistant.value.managerId)
+        assertEquals(false, repo.assistant.value.todosV2)
+        assertNull(repo.assistant.value.timelineHighlights)
+        assertNull(repo.assistant.value.agentsHighlights)
     }
 }

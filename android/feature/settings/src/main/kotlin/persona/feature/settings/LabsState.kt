@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.update
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantManagement
+import persona.core.contracts.api.FieldUpdate
 import persona.core.contracts.api.isAssistantConfigurationConflict
 
 /**
@@ -22,17 +23,17 @@ internal enum class AssistantLabFlag(
     @param:StringRes val titleRes: Int,
     @param:StringRes val subtitleRes: Int,
 ) {
-    IntegrationsV2(
-        wireKey = "integrations_v2",
-        defaultValue = true,
-        titleRes = R.string.settings_labs_integrations_v2_title,
-        subtitleRes = R.string.settings_labs_integrations_v2_subtitle,
-    ),
     TodosV2(
         wireKey = "todos_v2",
         defaultValue = true,
         titleRes = R.string.settings_labs_todos_v2_title,
         subtitleRes = R.string.settings_labs_todos_v2_subtitle,
+    ),
+    TasksKernel(
+        wireKey = "tasks_kernel",
+        defaultValue = true,
+        titleRes = R.string.settings_labs_tasks_kernel_title,
+        subtitleRes = R.string.settings_labs_tasks_kernel_subtitle,
     ),
     TimelineHighlights(
         wireKey = "timeline_highlights",
@@ -55,8 +56,8 @@ internal enum class AssistantLabFlag(
 }
 
 internal fun AssistantConfig.labValue(flag: AssistantLabFlag): Boolean? = when (flag) {
-    AssistantLabFlag.IntegrationsV2 -> integrationsV2
     AssistantLabFlag.TodosV2 -> todosV2
+    AssistantLabFlag.TasksKernel -> tasksKernel
     AssistantLabFlag.TimelineHighlights -> timelineHighlights
     AssistantLabFlag.AgentsHighlights -> agentsHighlights
     AssistantLabFlag.CollaborationRoles -> collaborationRoles
@@ -67,13 +68,13 @@ internal fun labConfigUpdate(
     nextValue: Boolean,
     expectedValue: Boolean,
 ): AssistantConfigUpdate = when (flag) {
-    AssistantLabFlag.IntegrationsV2 -> AssistantConfigUpdate(
-        integrationsV2 = nextValue,
-        expectedIntegrationsV2 = expectedValue,
-    )
     AssistantLabFlag.TodosV2 -> AssistantConfigUpdate(
         todosV2 = nextValue,
         expectedTodosV2 = expectedValue,
+    )
+    AssistantLabFlag.TasksKernel -> AssistantConfigUpdate(
+        tasksKernel = if (nextValue) FieldUpdate.Clear else FieldUpdate.Set(false),
+        expectedTasksKernel = expectedValue,
     )
     AssistantLabFlag.TimelineHighlights -> AssistantConfigUpdate(
         timelineHighlights = nextValue,
