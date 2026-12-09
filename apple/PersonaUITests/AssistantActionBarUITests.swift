@@ -38,9 +38,10 @@ final class AssistantActionBarUITests: XCTestCase {
         for gone in ["action-bar.pending", "action-bar.progress", "action-bar.agents", "action-bar.start", "task-dock.board"] {
             XCTAssertFalse(app.buttons[gone].exists, "\(gone) still shows beside the two entries")
         }
-        // The tasks, the sessions and their states come in separate pulls: wait until the counts are in.
+        // The tasks, the sessions and their states come in separate pulls: wait until Needs You's count is in (In
+        // Progress shows none from a hub without trays, #27118).
         let deadline = Date.now.addingTimeInterval(20)
-        while !(needs.label.contains(where: \.isNumber) && running.label.contains(where: \.isNumber)) && Date.now < deadline { usleep(200_000) }
+        while !needs.label.contains(where: \.isNumber) && Date.now < deadline { usleep(200_000) }
         XCTAssertTrue(needs.label.hasPrefix("要你处理"), needs.label)
         XCTAssertTrue(running.label.hasPrefix("进行中"), running.label)
 
@@ -66,7 +67,8 @@ final class AssistantActionBarUITests: XCTestCase {
         XCTAssertFalse(runningRows.isEmpty, app.debugDescription)
         XCTAssertTrue(running.isSelected, "In Progress is not marked open")
         XCTAssertEqual(running.frame.height, height, accuracy: 0.5, "the open entry changed its height")
-        XCTAssertTrue(running.label.contains("\(runningRows.count)"), "\(running.label) counts other than its \(runningRows.count) rows")
+        // its number is the hub's tray's (#27118): this mock sends none, as an older hub, so the entry shows none (#25810 D5)
+        XCTAssertNil(running.label.rangeOfCharacter(from: .decimalDigits), "\(running.label): a number without the hub's tray")
         sleep(1)
         try shot(app, "running")
 
@@ -135,7 +137,7 @@ final class AssistantActionBarUITests: XCTestCase {
                     let running = app.buttons["action-bar.running"]
                     XCTAssertTrue(running.waitForExistence(timeout: 20), "\(name): no action bar:\n\(app.debugDescription)")
                     let deadline = Date.now.addingTimeInterval(20)
-                    while !(needs.label.contains(where: \.isNumber) && running.label.contains(where: \.isNumber)) && Date.now < deadline {
+                    while !needs.label.contains(where: \.isNumber) && Date.now < deadline {
                         usleep(200_000)
                     }
                     sleep(2) // the conversation above settles

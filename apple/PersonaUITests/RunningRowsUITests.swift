@@ -68,11 +68,10 @@ final class RunningRowsUITests: XCTestCase {
         }
         let cache = row(Self.cache)
         XCTAssertTrue(cache.label.contains("第 1/3 步"), cache.label)
-        // the entry's count stays every task's: the rows and the three folded subtasks still open (the done one is
-        // Finished's)
-        let shown = app.trayTasks.count + app.trayAgents.count
+        // the entry's number is the hub's tray's (#27118, #25810): this mock sends none, as an older hub, so it shows none
+        // and still opened (D5)
         let entry = app.buttons["action-bar.running"]
-        XCTAssertTrue(entry.label.contains("\(shown + 3)"), "\(entry.label): not \(shown) rows and 3 folded")
+        XCTAssertNil(entry.label.rangeOfCharacter(from: .decimalDigits), "\(entry.label): a number without the hub's tray")
 
         reveal(tests)
         tests.tap()

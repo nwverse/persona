@@ -119,6 +119,8 @@ nonisolated enum ServerEvent: Sendable {
     /// `extension_ui` with extension `-pages`.
     case assistantPages
     case assistantFeed(FeedItem)
+    /// A conversation's tray as the manager sorts it (#25810; read since #27118), sent when it changes.
+    case assistantTray(conversation: String, tray: ConversationTray)
     case assistantView(ExtensionAssistantView)
     case assistantViewAction(conversation: String, action: ExtensionViewAction)
     case assistantViewBlock(conversation: String, key: String)
@@ -285,6 +287,11 @@ nonisolated enum ServerEvent: Sendable {
     }
 
     private struct AssistantViewFrame: Decodable { var view: ExtensionAssistantView }
+    /// `assistant_tray` (docs/protocol/protocol.md "Conversation tray"): the conversation and its whole tray.
+    private struct AssistantTrayFrame: Decodable {
+        var conversation: String
+        var tray: ConversationTray
+    }
 
     /// The hello's `mesh`; anything else there is no mesh rather than a lost hello.
     private struct MeshField: Decodable {
@@ -407,6 +414,9 @@ nonisolated enum ServerEvent: Sendable {
         case "navigation": return .navigation(data)
         case "assistant_pages": return .assistantPages
         case "assistant_feed": return e.item.map { .assistantFeed($0) }
+        case "assistant_tray":
+            guard let frame = try? JSON.decoder.decode(AssistantTrayFrame.self, from: data), !frame.conversation.isEmpty else { return nil }
+            return .assistantTray(conversation: frame.conversation, tray: frame.tray)
         case "assistant_view":
             guard let view = (try? JSON.decoder.decode(AssistantViewFrame.self, from: data))?.view, !view.id.isEmpty, view.version > 0,
                   !view.conversation.isEmpty, view.conversation == e.conversation else { return nil }
@@ -489,7 +499,7 @@ nonisolated extension ServerEvent {
             return .sessionsDelta(machineID: machine, upsert: upsert.map { var s = $0; s.group = group; return s }, remove: remove)
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
         case .sessionsList, .hello, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
-             .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
+             .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantTray, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
              .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings, .modelProfile,
              .conversationTopics, .textLookupChanged, .navigation, .readSettings: return self
         }

@@ -18,6 +18,10 @@ final class TasksStore {
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id → its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
+    /// Each conversation's tray as the hub sorts it (#25810; read since #27118), from the feed answer and `assistant_tray`:
+    /// the highest `rev` of an epoch, a new epoch replacing it (`ConversationTrays.newer`). None from an older hub: the
+    /// bar then sorts its rows itself and In Progress shows no number.
+    private(set) var trays: [String: ConversationTray] = [:]
     /// Conversation id → the task the next message goes straight to (Message “xx”), set by @ or Message.
     var routes: [String: String] = [:]
     /// The task whose detail sheet is open, and whether the board is.
@@ -102,6 +106,7 @@ final class TasksStore {
         viewStore.forget()
         plans = [:]
         feeds = [:]
+        trays = [:]
         routes = [:]
         detailTask = nil
         detailAgent = nil
@@ -227,6 +232,7 @@ final class TasksStore {
                 }
                 // The cards' snapshot comes whole with every page: what an event missed comes back here.
                 receiveSnapshot(res, conversation: conversation, group: api.group)
+                keepTray(res.tray?.tray, conversation: conversation)
                 let items = res.items.filter {
                     $0.conversation == conversation && writes[$0.id] == messageWrites[$0.id]
                 }
@@ -315,6 +321,17 @@ final class TasksStore {
     }
 
     nonisolated private enum EarlierFeedError: Error { case windowChanged, incomplete }
+
+    /// A tray from the feed answer or `assistant_tray`, kept when it is newer than the one kept (`ConversationTrays.newer`).
+    func keepTray(_ tray: ConversationTray?, conversation: String) {
+        guard let tray, !conversation.isEmpty, ConversationTrays.newer(tray, than: trays[conversation]) else { return }
+        trays[conversation] = tray
+    }
+
+    /// A deleted conversation's tray goes with it.
+    func dropTray(conversation: String) {
+        trays[conversation] = nil
+    }
 
     private func receiveSnapshot(_ res: APIClient.FeedResponse, conversation: String, group: String) {
         viewStore.receive(res.views ?? [:], conversation: conversation, group: group)

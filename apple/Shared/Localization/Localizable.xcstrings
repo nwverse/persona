@@ -134444,6 +134444,54 @@
         }
       }
     },
+    "Nothing waiting for Persona to review [Action Bar]": {
+      "comment": "An entry over the assistant's composer and the tray it opens (#27118, the web's): the Persona reviewing tray when it is empty (tray_empty_review)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing waiting for Persona to review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona の確認待ちのタスクはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无待 Persona 验收的任务"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No tasks waiting [Action Bar]": {
+      "comment": "An entry over the assistant's composer and the tray it opens (#27118, the web's): the Parked tray when it is empty (tray_empty_parked)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No tasks waiting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機中のタスクはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无等待中的任务"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Open Tasks [Task Blockers]": {
       "extractionState": "manual",
       "localizations": {
@@ -134605,6 +134653,30 @@
           }
         }
       }
+    },
+    "Persona Reviewing [Action Bar]": {
+      "comment": "An entry over the assistant's composer and the tray it opens (#27118, the web's): tasks waiting for their supervisor's review (assistant-tasks.tray_review)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona Reviewing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona の確認待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Persona 验收"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Publishes a new version at the same link. [Web Publishing]": {
       "extractionState": "manual",
@@ -135227,6 +135299,30 @@
           }
         }
       }
+    },
+    "Waiting [Action Bar]": {
+      "comment": "An entry over the assistant's composer and the tray it opens (#27118, the web's): Parked, tasks waiting on something outside (todos.section_parked)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待中"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Waiting for %@ [Task Handoff]": {
       "extractionState": "manual",

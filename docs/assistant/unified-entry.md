@@ -176,7 +176,7 @@ rule below. Native clients keep their existing two-entry presentation until they
   direction tree's `review` state, the Today card's "Waiting for your review" and pushes. Before 2026-11-15 every
   `pending_review` task was listed under Needs you, a rule older than the background supervisor (#4927): most of what
   the owner was shown there was a review Persona finished on its own minutes later.
-  - **Web: Persona reviewing** (#8678, zh 等 Persona 验收, ja Persona の確認待ち): every such task with nothing of it
+  - **Web and Apple: Persona reviewing** (#8678; Apple since #27118, #25810 D1; zh 待 Persona 验收, ja Persona の確認待ち): every such task with nothing of it
     running (its status a finished turn, `awaitsReview`) is a row in an entry of its own, after In progress, however
     long the review has waited and whether or not the hub sends `pending_since`. The entry is there only while one
     waits (or its tray is open), is drawn neutral (a grey `ink-3` dot and `ink-2` label, never the attention or
@@ -184,29 +184,29 @@ rule below. Native clients keep their existing two-entry presentation until they
     reviewing" (zh 督办验收中, ja 監督の確認待ち) and open the task. A task under
     review whose PR is open and waits for a maintainer is here, not in Parked (`supervisor_review_with_open_pr`). A
     review whose agent is at work again is In progress with it. Until #8678 the web put a review overdue by an hour
-    (or with no `pending_since`) in Needs you, as Apple still does: users opened such a row, found only the
+    (or with no `pending_since`) in Needs you, as Apple did until #27118: users opened such a row, found only the
     Agent's finished conversation and nothing to answer, and could not tell what was wanted of them. The entry keeps a
     stalled or missing supervisor's review in sight without making it the owner's.
   - **Android** (#11917): a task waiting on its supervisor stays in **In progress**. Its resting row reads
     “Supervisor reviewing” regardless of the review's age, whether an older hub supplies its start time, or whether
     a PR is open. An Agent question, a delivery approval, an explicit verification request or a decision for the owner
     takes precedence and puts the task in Needs you.
-  - **Apple**: the review stays in **In progress** for its first hour. At one hour, or when the hub omits
-    `supervision.pending_since`, it moves to Needs you (`AssistantEntries.reviewOverdueAfter`). The app rechecks
-    the clock once a minute. The shared examples in `spec/fixtures/entries` cover each client's placement.
-- **Parked** (web only, #9325): explicit supervisor holds and ready review/merge waits share one peer group. A fresh,
+  - The shared examples in `spec/fixtures/entries` cover each client's placement (`web_review`, which Apple replays
+    too since #27118; before it Apple moved a review to Needs you at one hour, or when the hub omitted `pending_since`).
+- **Parked** (web, #9325; Apple since #27118; the To-dos page's Waiting): explicit supervisor holds and ready review/merge waits share one peer group. A fresh,
   matching open non-draft PR with nothing active or awaiting the owner keeps the existing `pr_open` rule, now displayed
   inside Parked. Generic person-reply holds do not become merge waits. The To-dos status list and All board use the
   same classification. Multiple PRs keep their own links/blockers but the task has one row and count. Overdue holds stay
   here until the hub actually wakes/reviews them, never auto-shelved or silently filed as finished. The entry appears
   while it has rows or its tray is open; a hold's neutral clock replaces the Agent's finished-turn check. This slice
   keeps the existing until/reason line; contact evidence, waiting age/order and reminders are separate work in #9289.
-  Android and iOS still use their earlier presentation and do not adopt this web group in this PR.
+  Apple draws each row with what it waits for (`TodoWaitText.rowSummary`) and counts its groups, the idle subtasks of a
+  parked task folding under it, as the web does. Android still uses its earlier presentation.
 - **In progress**: every other task the To-dos page counts open (#3331), and in the main chat each working Agent opened by
   hand. A task's agents are never rows of their own: the task's row carries their state and progress meter, and opens the
   task's details, which switch between its agents' chats. Shelved tasks fold under one uncounted line. An unaccepted
-  review still counts after Seen (#5732). On the web, the In progress badge and tray header show the manager's number, which counts groups of related work
-  (#25810; see [the web tray](../web/web.md#assistant-task-rows-2878)). The To-dos header counts individual open tasks. Live
+  review still counts after Seen (#5732). On the web and Apple (#27118), the In progress badge and tray header show the manager's number, which counts groups of related work,
+  and its rows and groups are the manager's (#25810; see [the web tray](../web/web.md#assistant-task-rows-2878)); from a hub without trays the entry shows no number, still opens, and keeps its Working mark while any of its rows is at work (the owner's B). The To-dos header counts individual open tasks. Live
   questions, owner decisions and active work outrank both types of wait. The supervisor's review keeps its
   own entry. Existing acceptance/deployed precedence, delivered-awaiting-review behavior and PR freshness stay unchanged.
 - Finished tasks (done, cancelled, accepted) are in neither. The ones the conversation handed out that finished in the

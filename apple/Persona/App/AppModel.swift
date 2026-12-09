@@ -4407,6 +4407,7 @@ final class AppModel {
         retainedSessionKeys.remove(key)
         clearMissingSessionDetail(key)
         assistantItemManagers[key] = nil
+        TasksStore.shared.dropTray(conversation: key.sessionID) // its tray goes with it (#25810)
         if let list = sessionsByMachine[ref], list.contains(where: { $0.key == key }) {
             sessionsByMachine[ref] = list.filter { $0.key != key }
         }
@@ -4928,6 +4929,8 @@ final class AppModel {
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
         case .assistantFeed(let item):
             if isHub { TasksStore.shared.received(item, group: group) }
+        case .assistantTray(let conversation, let tray):
+            if isHub { TasksStore.shared.keepTray(tray, conversation: conversation) }
         case .assistantView(let view):
             AssistantViewsStore.shared.receive(view, conversation: view.conversation, group: group)
         case .assistantViewBlock(let conversation, let key):
@@ -5177,6 +5180,7 @@ final class AppModel {
         case .assistantPages: "assistant_pages"
         case .navigation: "navigation"
         case .assistantFeed: "assistant_feed"
+        case .assistantTray: "assistant_tray"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
         case .assistantViewBlock: "assistant_view_block"

@@ -1634,13 +1634,22 @@ nonisolated extension APIClient {
         /// nil: legacy hub; empty: the frozen recovery window is complete.
         var nextCursor: String?
         var clearFloorAt: Date?
+        /// The conversation's tray the hub sorts (#25810, read since #27118): nil from an older hub or manager, before the
+        /// manager's first read, and for an extension's token.
+        var tray: FeedTray?
 
         enum CodingKeys: String, CodingKey {
-            case items, plans, views
+            case items, plans, views, tray
             case nextCursor = "next_cursor", clearFloorAt = "clear_floor_at"
             case viewActions = "view_actions"
             case viewBlocks = "view_blocks"
         }
+    }
+
+    /// The feed answer's `tray`: one in a shape this build cannot read is no tray, never a lost feed.
+    struct FeedTray: Decodable, Sendable {
+        var tray: ConversationTray?
+        init(from decoder: Decoder) throws { tray = try? ConversationTray(from: decoder) }
     }
 
     private struct PlanResponse: Decodable { var plan: TaskPlan }

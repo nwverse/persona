@@ -69,7 +69,7 @@ struct AssistantActionBarTests {
     /// Needs You and In Progress are always visible on the bar; To Verify appears while `user_check` rows exist (or its
     /// tray is open); Finished appears on the bar only while its tray is open, reachable from any open tray's header.
     @Test func finishedIsNotPersistentOnCollapsedBar() {
-        #expect(ActionTray.allCases == [.needsYou, .running, .verify, .finished, .summary])
+        #expect(ActionTray.allCases == [.needsYou, .running, .verify, .parked, .review, .finished, .summary])
         let empty = ActionTrayContent(split([]))
         #expect(empty.entries(open: nil) == [.needsYou, .running])
         #expect(empty.entries(open: .running) == [.needsYou, .running])
@@ -93,12 +93,15 @@ struct AssistantActionBarTests {
         #expect(verifying.count(.needsYou) == 0)
     }
 
-    /// A task waiting for a decision or review is only in Needs You; once answered it is back in In Progress.
+    /// A task waiting for a decision is only in Needs You, one waiting for its supervisor's review (with no start the hub
+    /// gives, as an older hub's) only in Persona reviewing (#27118, #25810 D1: never Needs You); once answered it is back
+    /// in In Progress.
     @Test func taskWaitingForADecisionIsOnlyInNeedsYou() {
         let waiting = split([todo("review", agent: "w", supervision: "pending_review"),
                              todo("decide", agent: "d", ask: ["verdict": "Pick a cache", "asked_at": iso(2), "outcome": "decide"])],
                             [session("w", "idle"), session("d", "idle")])
-        #expect(Set(ids(waiting.needsYou)) == ["task:review", "task:decide"])
+        #expect(ids(waiting.needsYou) == ["task:decide"])
+        #expect(ids(waiting.review) == ["task:review"])
         #expect(waiting.running.isEmpty)
         let answered = split([todo("review", agent: "w", supervision: "")], [session("w", "working")])
         #expect(answered.needsYou.isEmpty)
@@ -468,10 +471,17 @@ struct AssistantActionBarTests {
         #expect(dismissed.running.isEmpty)
     }
 
+    /// The main conversation lists only what asks the owner directly; another conversation keeps a task the model service
+    /// cut off in Needs You, and a review is Persona reviewing in both (#27118).
     @Test func directRuleAppliesOnlyToTheMainConversation() {
-        let side = split([todo("review", agent: "w", origin: "side", supervision: "pending_review")], [session("w", "idle")],
-                         conversation: "side", direct: true)
-        #expect(ids(side.needsYou) == ["task:review"])
+        let cut = session("w", "idle", turnError: "API Error: 503 Service Unavailable", turnErrorKind: "transient")
+        let side = split([todo("cut", agent: "w", origin: "side")], [cut], conversation: "side", direct: true)
+        #expect(ids(side.needsYou) == ["task:cut"])
+        let main = split([todo("cut", agent: "w")], [cut], direct: true)
+        #expect(main.needsYou.isEmpty)
+        let review = split([todo("review", agent: "r", origin: "side", supervision: "pending_review")], [session("r", "idle")],
+                           conversation: "side", direct: true)
+        #expect(review.needsYou.isEmpty && ids(review.review) == ["task:review"])
     }
 
     @Test func emptyConversationCountsNothing() {

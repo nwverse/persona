@@ -127,14 +127,9 @@ final class DispatchedTaskCardTests: XCTestCase {
             XCTAssertTrue(working.label.contains("工作中"), working.label)
             XCTAssertEqual(working.descendants(matching: .any).matching(identifier: "action-tray.working-mark").count, 1, working.label)
 
-            // Adding the plain to-do changes neither the tray's definition of open nor its count: the count is its rows.
-            let deadline = Date.now.addingTimeInterval(20)
-            var rows = app.trayTasks.count + app.trayAgents.count
-            while !running.label.contains("\(rows)") && Date.now < deadline {
-                usleep(200_000)
-                rows = app.trayTasks.count + app.trayAgents.count
-            }
-            XCTAssertTrue(running.label.contains("\(rows)"), "\(running.label) does not count its \(rows) rows")
+            // Adding the plain to-do changes the tray's definition of open in nothing; its number is the hub's tray's
+            // (#27118), and this mock sends none, as an older hub, so In Progress shows none (#25810 D5).
+            XCTAssertNil(running.label.rangeOfCharacter(from: .decimalDigits), "\(running.label): a number without the hub's tray")
             try shot(app, "tray-start-in-flight-\(largest ? "largest" : "default")")
             app.terminate()
         }
