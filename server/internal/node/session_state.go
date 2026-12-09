@@ -84,6 +84,10 @@ type sessionState struct {
 	WorkspaceHost           string                        `json:"workspace_host,omitempty"`
 	WorkspaceLabel          string                        `json:"workspace_label,omitempty"`
 	IsMain                  bool                          `json:"is_main,omitempty"`
+	// IsLeader attests the conversation is a current direction lead (assistant.leaders) as the
+	// manager decides, symmetric with IsMain. It gates the manager's idle/turn-end compaction
+	// state on the node; a request that merely carries an idle_compaction policy cannot set it.
+	IsLeader                bool                          `json:"is_leader,omitempty"`
 	SupervisionInstructions string                        `json:"supervision_instructions,omitempty"`
 	SupervisionRole         assistantwire.SupervisionRole `json:"supervision_role,omitempty"`
 	StartedAt               time.Time                     `json:"started_at"`
