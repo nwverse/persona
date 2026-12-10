@@ -101,7 +101,7 @@ func TestMainConversationWaitingCountAndExactItems(t *testing.T) {
 	}
 	s.fleet.mu.Unlock()
 
-	main := s.decorateInventory("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusBlocked}}, false)
+	main := s.decorateInventory("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle}}, false)
 	if len(main) != 1 || main[0].PendingInteractions != 4 || main[0].State != proto.StateNeedsYou {
 		t.Fatalf("main row = %+v, want exactly the four direct user cards", main)
 	}
