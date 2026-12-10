@@ -73,7 +73,7 @@ final class AssistantWelcomeTests: XCTestCase {
         let rows = { self.app.buttons.matching(NSPredicate(format: "identifier IN %@", ["shell-needs-agent", "shell-needs-inbox"])).count }
         let shown = rows()
         let more = app.buttons["shell-needs-more"].firstMatch
-        // With no room for a row and its "N more" line, the count line alone (#28095).
+        // With no room for a row and its "N more" line, the first row and "+N" on one line (#28095).
         XCTAssertGreaterThan(shown + (more.exists ? 1 : 0), 0, "not one line of what needs the user")
         let rest = more.exists ? more.label : nil
         app.descendants(matching: .any)["shell-composer-field"].firstMatch.tap()
@@ -85,7 +85,7 @@ final class AssistantWelcomeTests: XCTestCase {
     }
 
     /// At the largest text size the greeting and what Persona can reach fill most of the page, and the welcome's first
-    /// things to ask are below it: Needs You keeps one line (a row, or with more than one waiting their count, #28095),
+    /// things to ask are below it: Needs You keeps one line (a row, or a row and "+N", #28095),
     /// and the greeting stays in view above it (#4073: the cards' lazy grid never made the ones below the page, so their
     /// end was never measured, and three rows and "N more" covered the welcome).
     ///
@@ -95,8 +95,10 @@ final class AssistantWelcomeTests: XCTestCase {
     @MainActor func testNeedsYouAtTheLargestTextSize() {
         launch(newConversation: true, needsYou: true, textSize: "UICTContentSizeCategoryAccessibilityXXXL")
         sleep(6)
-        let rows = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["shell-needs-agent", "shell-needs-inbox"])).count
-            + app.buttons.matching(identifier: "shell-needs-more").count
+        // Lines, not buttons: a folded row and its "+N" share one (#28095).
+        let lines = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["shell-needs-agent", "shell-needs-inbox", "shell-needs-more"]))
+            .allElementsBoundByIndex.map { Int($0.frame.midY.rounded()) }
+        let rows = Set(lines).count
         shot("needs you at the largest text size")
         let needs = app.descendants(matching: .any)["shell-needs-you"].firstMatch
         XCTAssertTrue(needs.waitForExistence(timeout: 15), "nothing needs the user over the composer")
