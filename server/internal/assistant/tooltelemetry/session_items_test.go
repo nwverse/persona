@@ -1,11 +1,11 @@
 package tooltelemetry
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,8 +56,10 @@ func TestPassiveSessionTools(t *testing.T) {
 	check := func(scene, kind, name string, count int64) {
 		t.Helper()
 		got := int64(0)
-		err := store.Pool().QueryRow(storeCtx, `SELECT coalesce(sum(calls_total), 0) FROM capability_usage_daily
-			WHERE manager_id = 'owner' AND scene = $1 AND kind = $2 AND name = $3`, scene, kind, name).Scan(&got)
+		err := store.Transaction(storeCtx, func(tx pgx.Tx) error {
+			return tx.QueryRow(storeCtx, `SELECT coalesce(sum(calls_total), 0) FROM capability_usage_daily
+				WHERE manager_id = 'owner' AND scene = $1 AND kind = $2 AND name = $3`, scene, kind, name).Scan(&got)
+		})
 		if err != nil || got != count {
 			t.Errorf("%s %s %s: got %d, %v, want %d", scene, kind, name, got, err, count)
 		}
@@ -79,7 +81,7 @@ func TestPassiveSessionTools(t *testing.T) {
 func TestPassiveToolNames(t *testing.T) {
 	for _, tc := range []struct {
 		tool, input string
-		kind        assistantwire.CapabilityKind
+		kind        assistantwire.CapabilityUsageKind
 		name        string
 	}{
 		{"mcp__persona__tool", `{}`, "", ""},

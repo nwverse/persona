@@ -106,7 +106,7 @@ func (c *Component) observeSession(batch sessionObservation, now time.Time) {
 	}
 }
 
-func observedTool(engine assistantwire.CLIEngine, builtins []assistantwire.CLIBuiltinTool, item proto.Item) (kind assistantwire.CapabilityKind, name, id string) {
+func observedTool(engine assistantwire.CLIEngine, builtins []assistantwire.CLIBuiltinTool, item proto.Item) (kind assistantwire.CapabilityUsageKind, name, id string) {
 	tool, id := item.ToolName, item.ToolUseID
 	if qualified, ok := strings.CutPrefix(tool, "mcp__"); ok {
 		server, name, _ := strings.Cut(qualified, "__")
@@ -155,7 +155,7 @@ func observedTool(engine assistantwire.CLIEngine, builtins []assistantwire.CLIBu
 	return assistantwire.CapabilityCLITool, tool, id
 }
 
-func externalMCPCall(server, tool, id string) (assistantwire.CapabilityKind, string, string) {
+func externalMCPCall(server, tool, id string) (assistantwire.CapabilityUsageKind, string, string) {
 	if tool == "" || !validName(server) || compat.IsMCPServer(server) || server == "persona-desktop" {
 		return "", "", id
 	}
