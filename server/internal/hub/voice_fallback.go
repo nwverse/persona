@@ -712,6 +712,7 @@ func (h *Hub) serveMemberVoiceRoute(w http.ResponseWriter, r, r2 *http.Request, 
 					}
 				}
 				if res.StatusCode == http.StatusSwitchingProtocols {
+					res.Header.Del(hdrPeerAuth) // written past codeWriter: no verdict of any kind goes on to the client
 					return nil
 				}
 				if res.StatusCode == http.StatusOK {

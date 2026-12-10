@@ -136,6 +136,10 @@ type devTokens struct {
 	extFailures authLimiter
 	// Proxy totals are separate too: unverified extensions must not consume devices' budget.
 	proxyFailures, proxyExtFailures authLimiter
+	// A member's ingress (peer_http.go refuseBlockedSource): the credentials its center accepted lately, and the few
+	// others a blocked source may still have the center check.
+	vouched       vouchedTokens
+	blockedChecks authLimiter
 }
 
 type cachedToken struct {
