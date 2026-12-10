@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
@@ -29,14 +30,8 @@ import (
 //
 // The Agy proxy passthrough/fallback matrix lives in integrations/antigravity/test/mcp-proxy-fold.test.js.
 
-// foldNodeTool is one tool in a fake node mcp.tools reply, using the wire json tags of proto.Tool.
-type foldNodeTool struct {
-	Name          string          `json:"name"`
-	Description   string          `json:"description"`
-	InputSchema   json.RawMessage `json:"input_schema"`
-	DeferLoading  bool            `json:"defer_loading,omitempty"`
-	WorkGuideTool bool            `json:"work_guide_tool,omitempty"`
-}
+// foldNodeTool is one tool in a fake node mcp.tools reply.
+type foldNodeTool = proto.Tool
 
 func foldReplyBody(t *testing.T, revision string, folding bool, tools []foldNodeTool) []byte {
 	t.Helper()
