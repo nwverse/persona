@@ -584,10 +584,11 @@ func TestMinutesOneCallStoppedEarly(t *testing.T) {
 }
 
 // A merging call whose answer can't be used even with fewer notes (cut off at its output limit) leaves the minutes
-// to the parts' own answers instead of none (#28751), their topics on the card when they fit; a merge that can't be
-// reached (an HTTP error) still leaves the minutes pending.
+// to the parts' own answers instead of none (#28751), their topics on the card when they fit; another unusable answer
+// (refused) does so only at the last try, the earlier ones counted as before; a merge that can't be reached (an HTTP
+// error) still leaves the minutes pending.
 func TestMinutesMergeUnusableKeepsTheParts(t *testing.T) {
-	for _, mergeErr := range []error{fmt.Errorf("%w (max_tokens 6000)", ai.ErrTruncated), errors.New("ai: HTTP 503: overloaded")} {
+	for _, mergeErr := range []error{fmt.Errorf("%w (max_tokens 6000)", ai.ErrTruncated), ai.ErrRefused, errors.New("ai: HTTP 503: overloaded")} {
 		var merges int
 		model := &funcModel{f: func(n int, system, user string) (string, error) {
 			if strings.Contains(system, "已经分段整理过") { // i18n-ignore: the merging prompt's words
@@ -603,13 +604,23 @@ func TestMinutesMergeUnusableKeepsTheParts(t *testing.T) {
 		u := longMeeting(start)
 		putRecording(t, e, recID, u, start.Add(2*time.Hour))
 		wrote := e.WriteMinutes(context.Background(), 1)
-		if !errors.Is(mergeErr, ai.ErrTruncated) {
+		switch {
+		case errors.Is(mergeErr, ai.ErrRefused):
+			for try := 2; try <= minutesTries && wrote == 0; try++ {
+				if r := recordingNow(t, e, recID); r.MinutesState != MinutesPending || r.MinutesFails != try-1 {
+					t.Fatalf("refused, try %d: %q after %d unusable answers", try, r.MinutesState, r.MinutesFails)
+				}
+				wrote = e.WriteMinutes(context.Background(), 1)
+			}
+			if wrote != 1 || merges != minutesTries {
+				t.Fatalf("refused: wrote %d after %d merges", wrote, merges)
+			}
+		case !errors.Is(mergeErr, ai.ErrTruncated):
 			if wrote != 0 || recordingNow(t, e, recID).MinutesState != MinutesPending {
 				t.Errorf("%v: wrote %d", mergeErr, wrote)
 			}
 			continue
-		}
-		if wrote != 1 || merges != 2 {
+		case wrote != 1 || merges != 2:
 			t.Fatalf("wrote %d after %d merges", wrote, merges)
 		}
 		m, err := e.Store.ReadMinutes(recID)
