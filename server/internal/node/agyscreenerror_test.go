@@ -352,3 +352,43 @@ func TestAgyTurnWithScreenErrorGapAndSystemWakeActivity(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyScreenErrorDueAfterRewindIgnoresDistantError(t *testing.T) {
+	old := agyScreenErrorReadFn
+	t.Cleanup(func() { agyScreenErrorReadFn = old })
+	now := time.Date(2026, 12, 9, 5, 49, 22, 0, time.UTC)
+	n := &Node{}
+	bound := func() bool { return true }
+
+	// First record a screen error at a much later step index (before a rewind).
+	laterInput := 3 + agyScreenErrorGap + 5
+	agyScreenErrorReadFn = func(*Node, context.Context, string, int) (string, error) {
+		return agyErrorScreen(agyTestID, laterInput), nil
+	}
+	laterTurn := agyTurnEvidence{inputSeq: laterInput, lastSeq: laterInput, inputAt: now}
+	if !n.agyScreenErrorOf("wJ:p1", agyTestID, proto.StatusIdle, laterTurn, true, now.Add(time.Minute), bound) {
+		t.Fatal("initial later screen error was not kept")
+	}
+
+	// After a rewind to an earlier silent turn (inputSeq = 3), the retained error is beyond agyScreenErrorGap,
+	// so agyScreenErrorDue must still allow reading the screen for the new silent turn.
+	rewoundTurn := agySilentTurn(now) // inputSeq = 3, lastSeq = 3
+	if !n.agyScreenErrorDue("wJ:p1", agyTestID, proto.StatusIdle, rewoundTurn, true, now.Add(time.Minute)) {
+		t.Fatal("agyScreenErrorDue blocked reading after rewind due to distant retained error")
+	}
+	reads := 0
+	agyScreenErrorReadFn = func(*Node, context.Context, string, int) (string, error) {
+		reads++
+		return agyErrorScreen(agyTestID, 3, "⚠️ "+agyScreenThirdParty), nil
+	}
+	if !n.agyScreenErrorOf("wJ:p1", agyTestID, proto.StatusIdle, rewoundTurn, true, now.Add(time.Minute), bound) || reads != 1 {
+		t.Fatalf("agyScreenErrorOf did not read screen after rewind (reads=%d)", reads)
+	}
+	got, _ := n.agyTurnScreenError(agyTestID, rewoundTurn)
+	if got.turnError != agyScreenThirdParty || got.turnErrorKind != proto.TurnErrorUsageLimit {
+		t.Fatalf("rewound turn did not attach newly read error: %+v", got)
+	}
+	if n.agyScreenErrorDue("wJ:p1", agyTestID, proto.StatusIdle, rewoundTurn, true, now.Add(time.Minute)) {
+		t.Fatal("agyScreenErrorDue stayed true after the rewound turn's own error was recorded")
+	}
+}

@@ -186,7 +186,7 @@ func (n *Node) agyScreenErrorDue(pane, conversation, status string, turn agyTurn
 	if !ok {
 		return true
 	}
-	if slices.ContainsFunc(e.steps, func(s agyStep) bool { return s.seq > turn.inputSeq }) {
+	if slices.ContainsFunc(e.steps, func(s agyStep) bool { return s.seq > turn.inputSeq && s.seq-turn.inputSeq <= agyScreenErrorGap }) {
 		return false // already read: the turn's error is kept
 	}
 	return e.input != turn.inputSeq || !e.read
