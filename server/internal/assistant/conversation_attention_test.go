@@ -496,3 +496,55 @@ func TestConversationAttentionPersistencePostgres(t *testing.T) {
 		t.Fatalf("Postgres restart round-trip failed: state=%s reads=%d", row.State, attentionReads(f2))
 	}
 }
+
+// The row decoration below classified the main conversation's row on the inventory's path until #16214 moved the scan
+// off the node's read loop: the inventory now reads only the cached verdict (applyMainConversationAttention). No
+// production code calls it, so it lives here, as these tests' read of a verdict through the scan.
+
+// decorateMainConversationAttention preserves working and needs-you first. A
+// silent round clears only its own unread mark; an earlier visible round remains
+// unread until seen_at reaches that round's end.
+func (s *Service) decorateMainConversationAttention(row *proto.Session, cfg Settings) {
+	s.decorateMainConversationAttentionForRoute(row, cfg.Main, cfg.mainRouteMachine())
+}
+
+func (s *Service) decorateMainConversationAttentionForRoute(row *proto.Session, mainSession, mainMachine string) {
+	if row.Compaction.Running() || !mainConversationAttentionCandidate(row.Assistant, row.Status, row.State, row.Starting, row.PendingInteractions) || row.SessionID != mainSession || row.MachineID != mainMachine {
+		return
+	}
+	row.State = s.mainConversationAttentionState(row.MachineID, row.SessionID, row.State, row.Rev, row.SeenAt)
+}
+
+// mainConversationAttentionState takes only the fields the classification
+// needs. In particular, the fleet inventory's row storage must not escape into
+// the scanner's RPC calls: those calls retain their session argument.
+func (s *Service) mainConversationAttentionState(machine, session, state string, rev int64, seenAt time.Time) string {
+	if rev == 0 {
+		// A revision-less row has no durable disposition to classify. Keep its
+		// current state; in particular, never resurrect an already-seen row.
+		return state
+	}
+	if state == proto.StateIdle {
+		// Only a previously silent verdict needs reclassification while idle:
+		// its revision may now carry a promotion. An already-seen ordinary row
+		// (or one with no verdict yet) is not reopened by a history read.
+		cached, ok := s.conversationAttentionCached(machine, session, rev)
+		if !ok || !cached.Silent {
+			return state
+		}
+	}
+	entry, ok := s.mainConversationAttention(context.Background(), machine, session, rev)
+	if !ok {
+		return state // an unread row fails open; an already-seen row is not resurrected on a read error
+	}
+	// A non-silent entry is the latest visible round. For a silent entry it is
+	// the nearest earlier visible round; without one, only the silent round is
+	// retired and there is no unread work to preserve.
+	if !entry.HasVisible {
+		return proto.StateIdle
+	}
+	if seenAt.IsZero() || entry.VisibleAt.IsZero() || seenAt.Before(entry.VisibleAt.Add(-2*time.Second)) {
+		return proto.StateUnread
+	}
+	return proto.StateIdle
+}
