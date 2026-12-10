@@ -89,8 +89,6 @@
     <string name="agents_grouping_app">アプリ別</string>
     <string name="agents_grouping_recent">最近使用した項目</string>
     <string name="agents_grouping_direction">常駐別</string>
-    <string name="agents_menu_compact">コンパクト表示</string>
-    <string name="agents_menu_detailed">詳細表示</string>
     <string name="agents_menu_display">表示</string>
     <string name="agents_menu_collapse_all">すべて折りたたむ</string>
     <string name="agents_menu_expand_all">すべて展開</string>
@@ -106,7 +104,6 @@
     <string name="agents_history_resume">このセッションを続ける</string>
     <string name="agents_todo_move_title">別のToDoに移動</string>
     <string name="agents_todo_link_title">ToDoに関連付け</string>
-    <string name="agents_new_session_unavailable">セッションの作成はまだこのアプリに接続されていません。</string>
     <string name="agents_close">閉じる</string>
     <string name="agents_approve_blocked">このセッションはスマートフォンから承認できません。セッションを開くか、コンピューターで対応してください。</string>
     <string name="agents_request_fields_elsewhere">このリクエストは許可する前に入力が必要です。会話を開いて入力してください。ここでは拒否のみできます。</string>

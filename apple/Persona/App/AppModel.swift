@@ -1897,8 +1897,10 @@ final class AppModel {
             ForwardMemory.forget(group: group) // and where forwards went (#3807)
             AgentsDisplayStore.forget(group: group, in: stateFolder)
             // And the lists saved for it (#28380): the next hub paired takes the first group again, and Demo Mode is in it
-            // too; either would show the forgotten hub's machines, Agents and cards at its next launch.
-            StateCache.remove(Self.snapshotName(group), in: stateFolder)
+            // too; either would show the forgotten hub's machines, Agents and cards at its next launch. In write order
+            // (#28517): a save already queued goes first (`saveSnapshot`), and one still waiting in its throttle finds
+            // the app unpaired and writes nothing.
+            StateCache.removeInWriteOrder(Self.snapshotName(group), in: stateFolder)
         }
         LarkDrafts.shared.forget()
         pairingEngineMachine = nil
@@ -4739,6 +4741,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.reconnected()
                 MeetingArtifacts.shared.reconnected()
+                HubMeetingAttendance.shared.reconnected()
             }
             // The meeting flags a start without the app in front reads follow every hello, not only the Recordings page.
             if isHub, !hello.features.isEmpty {
@@ -4975,6 +4978,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs)
                 MeetingArtifacts.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
+                HubMeetingAttendance.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
             }
         #else
         case .meetingLive:
@@ -6908,13 +6912,16 @@ final class AppModel {
             for g in self.groupIDs {
                 let assistant = g == hubGroup && self.assistantManagerID == nil ? self.assistantConfig : self.assistantByGroup[g]
                 let pick = self.assistantPick(in: g)
-                StateCache.save(Self.snapshotName(g), DevSnapshot(
+                let name = Self.snapshotName(g), folder = self.stateFolder
+                let snapshot = DevSnapshot(
                     machines: self.machines.filter { $0.group == g },
                     sessions: self.sessionsByMachine.filter { $0.key.group == g }.values.flatMap { $0 },
                     interactions: Array(self.interactions.values.filter { $0.group == g }), assistant: assistant,
                     managers: self.managerRosters[g]?.managers, defaultManager: self.managerRosters[g]?.defaultID,
-                    picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick),
-                    in: self.stateFolder)
+                    picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick)
+                // In write order with the other disk caches (#28517): Disconnect's delete of these lists comes after
+                // any write queued before it, and leaving for the background drains the queue (`CacheWrites.drain`).
+                CacheWrites.enqueue { StateCache.saveNow(name, snapshot, in: folder) }
             }
         }
     }
