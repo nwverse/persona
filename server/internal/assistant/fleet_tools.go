@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
@@ -56,7 +57,7 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 		tools = append(tools, toolsNamed(resourceToolNames)...)
 	}
 	if !assistant {
-		tools = append(tools, s.knowledgeFolderTools(ctx)...)
+		tools = append(tools, s.knowledge.FolderTools(ctx)...)
 		tools = append(tools, s.AgentTools()...)       // report_to_supervisor, todo_decisions, todo_decision_add, todo_bind_thread (agentToolNames)
 		tools = append(tools, s.dispatchTools(ctx)...) // dispatch_start, dispatch_read, when agents.dispatch is on (dispatch.go)
 	}
@@ -176,6 +177,7 @@ func (s *Service) homeTerminalListed(ctx context.Context, machine, session strin
 
 // Discovery with a cursor must distinguish a denied/empty list from a failed state read. Otherwise the failed list is cached until an unrelated link changes.
 func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) ([]proto.Tool, error) {
+	ctx = s.moduleRuntime.Capture(ctx)
 	return s.sessionMCPToolsVisible(ctx, machine, session, assistant, guestHint, s.toolVisibilityDecision(ctx, machine, session, true), s.toolLanguage(ctx))
 }
 
@@ -234,7 +236,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			return []proto.Tool{}, nil
 		}
 		if !assistant && toolSetOf(ctx) == assistantwire.ToolSetDesktop {
-			return webpublishadapt.AgentDiscoveryTools(ctx, s.modules.WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session), nil
+			return webpublishadapt.AgentDiscoveryTools(ctx, s.moduleKernel(ctx).WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session), nil
 		}
 		if !assistant && session != "" {
 			if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -273,7 +275,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 				}
 			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
-			tools = append(tools, webpublishadapt.AgentDiscoveryTools(ctx, s.modules.WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
+			tools = append(tools, webpublishadapt.AgentDiscoveryTools(ctx, s.moduleKernel(ctx).WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
 		_, hasA2A := s.a2aStore()
@@ -334,6 +336,7 @@ func (s *Service) mcpCall(ctx context.Context, machine, session, name string, ar
 
 // mcpCallWithOrigin also takes the node's attested conversation origin. It is needed before assistant.send returns: the manager's origin book is written from the returned session afterwards.
 func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool, origin string) proto.ToolResult {
+	ctx = s.moduleRuntime.Capture(ctx)
 	if extwire.IsWebBundleReviewSession(session) {
 		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
 	}
@@ -389,7 +392,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if name == expandEventTool {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
-	if isKnowledgeFolderTool(name) && !assistant {
+	if knowledge.IsFolderTool(name) && !assistant {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if slices.Contains(agentKnowledgeToolNames, name) {

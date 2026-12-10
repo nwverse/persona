@@ -43,7 +43,11 @@ Kiro stores one writer per session; keep one companion per Kiro installation.
 
 ## Limits
 
-- Text input only. Images are rejected with an unsupported error.
+- Supports text and image input. Pages and pushes carry image placeholders; clients fetch the original
+  bytes with `session.image` when they need them.
+- A Kiro session has one writer at a time. If another `kiro-cli` process still holds the session (for example a
+  chat left open in a terminal), Kiro refuses `session/load`; close that terminal session and then reopen the
+  conversation in Persona.
 - The model can be chosen when creating an Agent or switched in the chat: the launcher lists the models Kiro
   reports and the companion asks Kiro to switch only when the session offers that model. If Kiro cannot
   switch, the session stays on its current model. Reasoning effort is not supported.

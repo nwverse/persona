@@ -4,17 +4,19 @@ import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import type { PluggableList } from "unified";
 import { clickLink, linkHref, linkRoute, prefetchLink, type LinkRoute } from "../lib/links";
-import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef } from "../lib/files";
+import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef, windowsFilePath } from "../lib/files";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
 import { useStore } from "../lib/store";
 import { useReviewSourceContext } from "./review-source-context";
 import remarkMath from "remark-math";
 import { copyText, toast } from "./atoms";
-import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
+import { tableHtml, tableToTsv } from "./tableCopy";
+import { writeRichClipboard } from "./richClipboard";
 import { t } from "../i18n";
 import { Icon, type IconName } from "./icons";
 import { lazyPage } from "../lib/lazy-page";
+import { openRestCatalogGate } from "../lib/first-screen-gate";
 import { lazyOverlay } from "../views/LazyOverlay";
 import { ExternalImage } from "./ExternalImage";
 import { outwardPlace } from "./outward-place";
@@ -353,6 +355,10 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
+function machineMarkdownUrl(url: string): string {
+  return windowsFilePath(url) ? url : markdownUrl(url);
+}
+
 // Share preview links are strictly http/https only (no persona://, mailto:, javascript:, data:, file:, or relative paths).
 export function sharePreviewUrl(url: string): string {
   const trimmed = url.trim();
@@ -565,13 +571,18 @@ function MermaidPending({ code }: { code: string }) {
       <pre className="opacity-60">
         <code>{code}</code>
       </pre>
+      <p className="mt-1 text-label text-ink-2" role="status">{t("common.loading")}</p>
     </div>
   );
 }
 
 /** Draws a fenced ```mermaid <pre> via the lazy MermaidBlock chunk, leaving other blocks as plain <pre>. */
 export function MermaidPre({ children }: { children?: React.ReactNode }) {
-  if (codeLanguage(children) !== "mermaid") return <pre>{children}</pre>;
+  const isDiagram = codeLanguage(children) === "mermaid";
+  useEffect(() => {
+    if (isDiagram) openRestCatalogGate();
+  }, [isDiagram]);
+  if (!isDiagram) return <pre>{children}</pre>;
   const source = textOf(children).replace(/\n$/, "");
   return (
     <Suspense fallback={<MermaidPending code={source} />}>
@@ -699,7 +710,7 @@ export function cellFits(node: unknown): boolean {
 }
 
 // Convert only parsed break tags in cells before ReactMarkdown escapes its remaining raw nodes.
-function rehypeTableBreaks() {
+export function rehypeTableBreaks() {
   const walk = (node: HastNode, inCell: boolean) => {
     const cell = inCell || node.tagName === "td" || node.tagName === "th";
     node.children?.forEach((child, i, children) => {
@@ -979,7 +990,7 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
               return;
             }
             const html = tableHtml(table);
-            void writeTableClipboard(tsv, html).then((ok) => {
+            void writeRichClipboard({ text: tsv, html }).then((ok) => {
               toast(ok ? t("ui-atoms.copied") : t("ui-atoms.copy_failed"), ok ? "ok" : "error");
             });
           }}
@@ -1158,6 +1169,7 @@ function LongMarkdown({ text, ...props }: RenderProps) {
 
 function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, outward, sharePreview, over }: RenderProps) {
   const inheritedReadOnly = useReadOnlyFile();
+  const openFile = useContext(MarkdownFileLinks);
   const ro = Boolean(readOnly || inheritedReadOnly);
   const components = useMemo<Components>(() => {
     if (sharePreview) return SHARE_PREVIEW_COMPONENTS;
@@ -1197,7 +1209,7 @@ function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFad
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key, highlight, katex, images, wantsAgentEmbed, Boolean(mid), streaming, over, sharePreview],
   );
-  const urlTransform = sharePreview ? sharePreviewUrl : markdownUrl;
+  const urlTransform = sharePreview ? sharePreviewUrl : !outward && (mid || openFile) ? machineMarkdownUrl : markdownUrl;
   // Keep the first parser (and its paragraph/selection) mounted when a stream settles. Parse the
   // finished text as a whole document so cross-block references and footnotes still resolve.
   const streamed = useRef(false);
@@ -1209,8 +1221,8 @@ function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFad
     () =>
       chunks || !markdownCache.on
         ? null
-        : cachedMarkdown(markdownKey(md, `${sharePreview ? "sharePreview" : ""}|${outward ? "outward" : ""}|${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`, sharePreview ? undefined : mid, sharePreview ? undefined : cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform }),
-    [chunks, md, sharePreview, outward, katex, highlight, images, wantsAgentEmbed, ro, key, mid, cwd, remarkPlugins, rehypePlugins, components, urlTransform],
+        : cachedMarkdown(markdownKey(md, `${sharePreview ? "sharePreview" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`, sharePreview ? undefined : mid, sharePreview ? undefined : cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform }),
+    [chunks, md, sharePreview, outward, openFile, katex, highlight, images, wantsAgentEmbed, ro, key, mid, cwd, remarkPlugins, rehypePlugins, components, urlTransform],
   );
   return (
     <HighlightWanted.Provider value={fenced && inBlock}>

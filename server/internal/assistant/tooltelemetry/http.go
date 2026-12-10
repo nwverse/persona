@@ -17,7 +17,8 @@ import (
 
 // Routes registers the full-access Manager endpoints. changed runs after a committed settings update.
 func (c *Component) Routes(handle func(string, http.HandlerFunc), catalog func(context.Context) Catalog,
-	sensitivity func() func(string) toolfold.Sensitivity, changed func(context.Context)) {
+	sensitivity func() func(string) toolfold.Sensitivity, changed func(context.Context), inventory Inventory) {
+	c.inspectRoute(handle, catalog, sensitivity, inventory)
 	handle(assistantwire.RouteCapabilityUsage, ownerOnly(func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		query, ctx := r.URL.Query(), r.Context()
@@ -26,25 +27,20 @@ func (c *Component) Routes(handle func(string, http.HandlerFunc), catalog func(c
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		p, err := c.readPins(ctx)
+		reply, err = c.usageReport(ctx, reply, scene, func() Catalog { return catalog(ctx) }, sensitivity, now)
 		if err != nil {
 			c.unavailable(w, err)
 			return
 		}
-		rows, err := c.usageRows(ctx, reply)
-		if err != nil {
-			c.unavailable(w, err)
-			return
-		}
-		apierr.WriteJSON(w, summarizeUsage(reply, scene, rows, catalog(ctx), p, sensitivity(), now))
+		apierr.WriteJSON(w, reply)
 	}))
 	handle(assistantwire.RouteCapabilityPins, ownerOnly(func(w http.ResponseWriter, r *http.Request) {
-		p, err := c.readPins(r.Context())
+		p, err := c.Pinning(r.Context())
 		if err != nil {
 			c.unavailable(w, err)
 			return
 		}
-		apierr.WriteJSON(w, p.wire())
+		apierr.WriteJSON(w, p)
 	}))
 	handle(assistantwire.RouteSetCapabilityPins, ownerOnly(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()

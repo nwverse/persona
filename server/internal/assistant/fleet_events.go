@@ -46,6 +46,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 	if event == "session.items" {
 		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
 		s.topics().ItemsChanged(machine, params)
+		s.observeToolItems(machine, params, SessionItems{})
 	}
 	if !s.fleetOn() {
 		return true
@@ -608,7 +609,7 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
-	s.liveChanged(true)
+	s.fleetLive().LiveChanged(true)
 }
 
 // FleetEvent takes the hub's fleet.* events.
@@ -640,7 +641,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			if c.AppOnline && !wasOnline {
 				go s.ownerAppeared(context.WithoutCancel(ctx), "app_online", "")
 			} else if !c.AppOnline && wasOnline {
-				go s.modules.OwnerWordsProgress().Presence(time.Now().UTC(), "app_offline") // ownerwords/progress
+				go s.moduleKernel(ctx).OwnerWordsProgress().Presence(time.Now().UTC(), "app_offline") // ownerwords/progress
 			}
 		}
 	case assistantwire.EventMutes:
@@ -652,7 +653,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		for _, m := range s.fleetMachines() {
 			s.publishSessions(m.ID)
 		}
-		s.liveChanged(false)
+		s.fleetLive().LiveChanged(false)
 	case assistantwire.EventPins:
 		var p assistantwire.FleetPins
 		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
@@ -690,7 +691,8 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
 	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
-		if wp := s.modules.WebPublish(); wp != nil {
+		// Settlement belongs to the manager's port, including work admitted before a live switch.
+		if wp := s.moduleRuntime.Current().Kernel().WebPublish(); wp != nil {
 			wp.OnHubEvent(name, params)
 		}
 	default:

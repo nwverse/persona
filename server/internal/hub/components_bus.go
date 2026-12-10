@@ -15,30 +15,18 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// ComponentUIEntry describes a destination declared by a peer component.
-type ComponentUIEntry struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Path  string `json:"path"`
-	Icon  string `json:"icon"`
-	Order int    `json:"order"`
-}
-
-type componentInfo struct {
-	ID           string             `json:"id"`
-	Prefixes     []string           `json:"prefixes"`
-	WSEvents     []string           `json:"ws_events"`
-	Capabilities []string           `json:"capabilities"`
-	UIEntries    []ComponentUIEntry `json:"ui_entries"`
-}
+type componentInfo = extwire.ComponentDeclaration
 
 func (h *Hub) componentHello(ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-	info := componentInfo{Prefixes: []string{}, WSEvents: []string{}, Capabilities: []string{}, UIEntries: []ComponentUIEntry{}}
+	info := componentInfo{Prefixes: []string{}, WSEvents: []string{}, Capabilities: []string{}, UIEntries: []extwire.ComponentUIEntry{}}
 	if err := json.Unmarshal(params, &info); err != nil {
 		return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
 	}
 	if info.ID != c.ident.ID {
 		return c.refuse(h, fmt.Errorf("manager.hello says %q but the token is %q's", clip(info.ID, 64), c.ident.ID))
+	}
+	if info.ID == h.devicesOwner() {
+		return nil, &rpc.Error{Code: bus.CodeWrongIdentity, Message: "devices_owner requires a manager identity"}
 	}
 	if len(info.Prefixes) > 0 {
 		extAPIs := h.extReport().APIs
@@ -100,6 +88,11 @@ func (h *Hub) releaseComponentPrefixes(id string) {
 	}
 }
 
+// componentsResponse is the reply to GET /api/v1/components: the online peer components.
+type componentsResponse struct {
+	Components []componentInfo `json:"components"`
+}
+
 func (h *Hub) componentRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/components", func(w http.ResponseWriter, r *http.Request) {
 		components := []componentInfo{}
@@ -108,7 +101,7 @@ func (h *Hub) componentRoutes(api *http.ServeMux) {
 				components = append(components, *p.component)
 			}
 		}
-		writeJSON(w, map[string]any{"components": components})
+		writeJSON(w, componentsResponse{Components: components})
 	})
 }
 

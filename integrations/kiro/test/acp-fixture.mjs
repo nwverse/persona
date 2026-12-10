@@ -52,6 +52,8 @@ async function acp() {
   const reply = (id, result) => write({ id, result })
   const update = (sessionId, update) => write({ method: 'session/update', params: { sessionId, update } })
   const user = (text) => ({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } })
+  const userImage = (block) => ({ sessionUpdate: 'user_message_chunk',
+    content: { type: 'image', mimeType: block.mimeType, data: block.data } })
   const agent = (text, messageId) => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId })
   const tool = { toolCallId: 'tool-1', title: 'Echo', kind: 'execute', rawInput: { command: 'echo sample' } }
   // Real Kiro reports the same list on session/new and session/load.
@@ -132,12 +134,22 @@ async function acp() {
           write({ id, error: { code: -32603, message: 'Internal error', data: `The model '${session.model}' is not available` } })
           break
         }
-        const text = params.prompt[0].text
-        active = { id, text }
+        const prompt = Array.isArray(params.prompt) ? params.prompt : []
+        const text = prompt.find((block) => block.type === 'text')?.text ?? ''
+        const images = prompt.filter((block) => block.type === 'image')
+        active = { id, text, images }
+        // A disconnecting prompt may carry images too; the saved transcript keeps both.
         if (text === 'disconnect') process.exit(1)
         if (text === 'saved disconnect') {
           await save([agent('saved before exit')])
           process.exit(1)
+        }
+        // A pure-image prompt can disconnect too: this image name makes the worker
+        // exit before saving, so only the companion's local copy holds the turn.
+        if (images[0]?.data === 'ZGlzY29ubmVjdA==') process.exit(1)
+        if (images.length) {
+          await finish([agent(`images: ${images.length} ${images[0].mimeType || 'image/png'}`)])
+          break
         }
         if (text === 'close input') {
           await finish([agent('input closed')])
@@ -196,7 +208,7 @@ async function acp() {
 
   async function save(events) {
     session.info.updatedAt = new Date().toISOString()
-    session.updates.push(user(active.text), ...events)
+    session.updates.push(...active.images.map(userImage), ...(active.text ? [user(active.text)] : []), ...events)
     await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
   }
 }

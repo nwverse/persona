@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -178,10 +179,11 @@ func (c *ownChange) card(l i18n.Lang) string {
 	return c.summary
 }
 
-func (s *Service) ownSettings() []ownSetting {
+func (s *Service) ownSettings(ctx context.Context) []ownSetting {
 	// A module's setting is listed only while its module is loaded (modules.go): its value stays stored, hidden.
+	modules := s.moduleKernel(ctx)
 	return slices.DeleteFunc(s.allOwnSettings(), func(o ownSetting) bool {
-		_, loaded := s.modules.Setting(o.Key)
+		_, loaded := modules.Setting(o.Key)
 		return moduleSettingKeys[o.Key] && !loaded
 	})
 }
@@ -195,21 +197,21 @@ func (s *Service) ownModuleSetting(key, cardKey, applied string) ownSetting {
 
 func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	st := s.store()
-	replacement, err := settings.PrepareModuleReplacement(ctx, st, s.modules, raw)
+	replacement, err := settings.PrepareModuleReplacement(ctx, st, s.moduleKernel(ctx), raw)
 	if err != nil {
 		return nil, err
 	}
-	if replacement.Unchanged() {
+	if replacement.Unchanged() && s.moduleRuntime.For(ctx).HotMatchesSwitch(replacement.SavedSwitch()) {
 		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.modules_unchanged")}, nil
 	}
 	if st == nil {
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{applyChecksProposal: true, cardText: replacement.CardText, apply: func(ctx context.Context) (string, error) {
-		if err := s.moduleSettings.changes.Replace(ctx, s.store(), replacement); err != nil {
+		if err := s.moduleChanges.Replace(ctx, s.store(), replacement); err != nil {
 			return "", err
 		}
-		return replacement.SavedText(s.lang(ctx)), nil
+		return replacement.SavedText(s.lang(ctx), s.moduleRuntime.Current().RestartRequired(replacement.SavedSwitch())), nil
 	}}, nil
 }
 
@@ -307,6 +309,15 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry(orchestrationPolicyKey, getSet),
 			get: func(ctx context.Context) (string, error) { return orchestrationPolicyOf(s.settings(ctx)), nil },
 			set: s.setOrchestrationPolicy},
+		{Setting: settings.ManagerEntry(settings.CapabilityPinningKey, getSet), set: s.setCapabilityPinning,
+			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.pinning_title") },
+			get: func(ctx context.Context) (string, error) {
+				p, err := s.fleet.telemetry.Pinning(ctx)
+				return string(reversibleSettingJSON(p)), err
+			}},
+		{Setting: settings.ManagerEntry(settings.CapabilityUsageKey, []string{"get"}), get: func(ctx context.Context) (string, error) {
+			return s.fleet.telemetry.WeeklyUsageForSettings(ctx, func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) }, s.capabilitySensitivity)
+		}},
 		{Setting: settings.ManagerEntry(settings.ModelLedBundleKey, []string{"get"}),
 			get: func(ctx context.Context) (string, error) {
 				snap, err := s.readModelLedBundleSnapshot(ctx)
@@ -586,7 +597,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
-	own := append(s.ownSettings(), s.modelGroupOwnSettings()...)
+	own := append(s.ownSettings(ctx), s.modelGroupOwnSettings()...)
 	return append(own, s.directionOwnSettings(ctx)...)
 }
 
@@ -944,6 +955,38 @@ func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call Tool
 		card, key, action, switchKey, class,
 		r.toolName, r.operation, r.restoreTool, r.restoreArgs, r.before, r.after, r.checkRaw,
 		r.applied, r.customSave, r.afterSave, r.assign, r.current)
+}
+
+func (s *Service) setCapabilityPinning(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	catalog := func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) }
+	edit, err := s.fleet.telemetry.PreparePinEdit(ctx, raw, s.capabilitySensitivity, catalog)
+	if err != nil {
+		return nil, err
+	}
+	before, after, restore := edit.Preview()
+	if before == after {
+		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-capabilities.pinning_unchanged")}, nil
+	}
+	undo := personaSettingsInput{Action: "set", Key: settings.CapabilityPinningKey, Value: reversibleSettingJSON(restore)}
+	apply := func(ctx context.Context) (string, error) {
+		p, err := s.fleet.telemetry.CommitPinEdit(ctx, edit, s.capabilitySensitivity, func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) })
+		if errors.Is(err, tooltelemetry.ErrPinsChanged) {
+			return "", approvalops.ErrStale
+		}
+		if err != nil {
+			return "", err
+		}
+		s.capabilityPinningChanged(ctx)
+		return string(reversibleSettingJSON(map[string]any{"overrides": p.Overrides, "reversible": true, "restore": undo})), nil
+	}
+	return &ownChange{applyChecksProposal: true, apply: apply, preview: &settingChangePreview{before: before, after: after},
+		cardText: func(l i18n.Lang) string {
+			if edit.Reset() {
+				return i18n.T(l, "assistant-capabilities.pinning_reset")
+			}
+			return i18n.T(l, "assistant-capabilities.pinning_change")
+		}, reversible: &reversibleSetting{before: json.RawMessage(before), after: json.RawMessage(after), customSave: apply,
+			restoreTool: settings.ToolName, restoreArgs: reversibleSettingJSON(undo)}}, nil
 }
 
 func orNone(s string) string {

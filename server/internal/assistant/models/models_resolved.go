@@ -407,7 +407,7 @@ func (c *Component) pickOnlineMachineForProvider(ctx context.Context, eff *Model
 	if fallbackMachine != "" {
 		return fallbackMachine
 	}
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	var online []string
 	for _, d := range devices {
 		if d.Online {
@@ -1020,18 +1020,22 @@ func (c *Component) ActiveModelProfileResolved(ctx context.Context) (*ModelProfi
 		return cloned, active, err
 	}
 	stored := c.StoredLaunchers(ctx)
+	decl := c.ExecDecl(ctx)
 	for name, tier := range cloned.Tiers {
-		cloned.Tiers[name] = c.resolveTierCandidatesDisplay(ctx, "", tier, stored)
+		cloned.Tiers[name] = c.resolveTierCandidatesDisplay(ctx, "", tier, stored, decl)
 	}
 	return cloned, active, nil
 }
 
-func (c *Component) resolveTierCandidatesDisplay(ctx context.Context, machine string, tier ModelTier, stored []StoredLauncher) ModelTier {
+func (c *Component) resolveTierCandidatesDisplay(ctx context.Context, machine string, tier ModelTier, stored []StoredLauncher, decl ExecDecl) ModelTier {
 	list := tier.List()
 	if len(list) == 0 {
 		return tier
 	}
 	resolveCand := func(cand TierCandidate) TierCandidate {
+		if alias, ok := decl.Alias(cand.Launcher); ok {
+			cand.Runtime = cmp.Or(cand.Runtime, alias.Spec.Runtime)
+		}
 		rawModel := cand.Model
 		model, effort := c.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(cand), true, stored)
 		cand.Model = cmp.Or(model, rawModel)
@@ -1102,7 +1106,7 @@ func (c *Component) ResolveConcreteModelAndEffortOn(ctx context.Context, machine
 		machine = c.host.Settings(ctx).machineID
 	}
 	if machine == "" {
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if d.Online {
 				machine = d.ID
 				break

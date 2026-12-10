@@ -71,14 +71,20 @@ export function restoreFailures(state, failures) {
   let copied = 0
   for (const failure of failures) {
     const begin = users[failure.userIndex] ?? state.items.length
+    // A failed turn may start with image items, which carry no text; compare the native
+    // input with the failure's first user text. A failure without user text (an image-only
+    // turn) was not classified as saved and is appended as it was.
+    const input = failure.items.find(isUserText)
     // Classify the failed input on its first reload, before a retry of the same text
     // can occupy the same native position.
-    failure.persisted ??= state.items[begin]?.text === failure.items[0].text
+    failure.persisted ??= Boolean(input) && state.items[begin]?.text === input.text
     const end = failure.persisted ? (users[failure.userIndex + 1] ?? state.items.length) : begin
     state.items.slice(copied, begin).forEach(copy)
     if (failure.persisted && begin < end) {
       const user = copy(state.items[begin])
-      if (failure.items[0].client_msg_id) user.client_msg_id = failure.items[0].client_msg_id
+      // The client message ID may sit on the turn's leading image item.
+      const original = failure.items.find((item) => item.client_msg_id)
+      if (original?.client_msg_id) user.client_msg_id = original.client_msg_id
       state.items.slice(begin + 1, end).forEach(copy)
       copy(failure.items.at(-1))
     } else {
@@ -146,7 +152,17 @@ export function toolInput(update) {
 export function applyUpdate(state, update, replay, envelope) {
   switch (update.sessionUpdate) {
     case 'user_message_chunk':
-      if (replay) chunk(state, update, 'user', 'text', envelope)
+      if (replay) {
+        if (update.content?.type === 'image') {
+          flush(state)
+          const ts = updateTs(update, envelope)
+          addItem(state, { role: 'user', kind: 'image',
+            image: { mime: update.content.mimeType || 'image/png', data: update.content.data || '' },
+            ...(ts ? { ts } : {}) })
+        } else {
+          chunk(state, update, 'user', 'text', envelope)
+        }
+      }
       break
     case 'agent_message_chunk':
       chunk(state, update, 'assistant', 'text', envelope)
