@@ -3,9 +3,12 @@ package assistant
 import (
 	"cmp"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -14,18 +17,6 @@ import (
 // goal folding and blocked/needs-you child surfacing), direction groups (preferring explicit
 // direction_id), the By-to-do sidebar folded tree, and unified summary counts in one deterministic
 // pass so clients stay thin renderers.
-
-const (
-	boardSectionNeedsYou      = assistantwire.TodoBoardSectionKeyNeedsYou
-	boardSectionCanWait       = assistantwire.TodoBoardSectionKeyCanWait
-	boardSectionInProgress    = assistantwire.TodoBoardSectionKeyInProgress
-	boardSectionPendingReview = assistantwire.TodoBoardSectionKeyPendingReview
-	boardSectionWaiting       = assistantwire.TodoBoardSectionKeyWaiting
-	boardSectionTodo          = assistantwire.TodoBoardSectionKeyTodo
-	boardSectionSomeday       = assistantwire.TodoBoardSectionKeySomeday
-	boardSectionDone          = assistantwire.TodoBoardSectionKeyDone
-	boardSectionCancelled     = assistantwire.TodoBoardSectionKeyCancelled
-)
 
 type todoBoardItemMeta struct {
 	item        listedTodo
@@ -38,18 +29,6 @@ type todoBoardItemMeta struct {
 	carried     bool
 	directionID string
 	itemType    string
-}
-
-type todoBoardOptions struct {
-	foldChildren        bool
-	includeOpenChildren bool
-	listCounts          *assistantwire.TodoCounts // Legacy rollup. When nil, count all tasks in their own buckets.
-}
-
-// buildTodoBoardProjectionWithOptions deterministically computes the complete server-owned board projection tree
-// for GET /api/v1/todos under todos_v2=true from the projected rows and their list counts.
-func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[string]string, foldChildren bool, listCounts assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
-	return projectTodoBoard(items, directions, todoBoardOptions{foldChildren: foldChildren, listCounts: &listCounts})
 }
 
 func projectTodoBoard(items []listedTodo, directions map[string]string, options todoBoardOptions) *assistantwire.TodoBoardProjection {
@@ -372,72 +351,6 @@ func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool {
 	}
 }
 
-// classifyBoardSection maps a listedTodo to a board section and a deterministic
-// sub-section priority, respecting the server-computed todo_view when present.
-func classifyBoardSection(t listedTodo) (section assistantwire.TodoBoardSectionKey, subOrder int) {
-	if t.stateSection != "" {
-		if t.stateSection == "can_wait" && t.View != nil && t.View.Section == assistantwire.TodoListSectionNeedsYou && t.View.CanWait {
-			return boardSectionNeedsYou, 0
-		}
-		if t.stateSection == string(assistantwire.TodoListSectionWorking) {
-			return boardSectionInProgress, 0
-		}
-		return assistantwire.TodoBoardSectionKey(t.stateSection), 0
-	}
-	if v := t.View; v != nil {
-		switch {
-		case v.Reason == assistantwire.TodoReasonCanceled || projectionViewIsClosed(*v) && t.Cancelled():
-			return boardSectionCancelled, 0
-		case v.Section == assistantwire.TodoListSectionCanWait:
-			return boardSectionCanWait, 0
-		case v.Section == assistantwire.TodoListSectionNeedsYou || v.Phase == assistantwire.TodoPhaseNeedsYou:
-			return boardSectionNeedsYou, 0
-		case projectionViewIsClosed(*v):
-			if v.Section == assistantwire.TodoListSectionJustFinished {
-				return boardSectionDone, 0
-			}
-			return boardSectionDone, 1
-		case v.Section == assistantwire.TodoListSectionSomeday || v.Phase == assistantwire.TodoPhaseSomeday:
-			return boardSectionSomeday, 0
-		case t.Supervision != nil && t.Supervision.State == reviewPending:
-			return boardSectionPendingReview, 0
-		case v.Section == assistantwire.TodoListSectionJustFinished:
-			return boardSectionPendingReview, 1
-		case v.Section == assistantwire.TodoListSectionWorking || v.Phase == assistantwire.TodoPhaseWorking:
-			return boardSectionInProgress, 0
-		case v.Section == assistantwire.TodoListSectionWaiting || v.Phase == assistantwire.TodoPhaseWaiting:
-			return boardSectionWaiting, 0
-		default:
-			return boardSectionTodo, 0
-		}
-	}
-
-	// Fallback for direct unit-test inputs without precomputed View.
-	switch {
-	case t.Cancelled():
-		return boardSectionCancelled, 0
-	case t.closedForGood():
-		return boardSectionDone, 1
-	case t.SomedayUntil != nil:
-		return boardSectionSomeday, 0
-	case t.StartError != "" || t.Ask != nil || (t.Supervision != nil && t.Supervision.State == reviewNeedsUser):
-		return boardSectionNeedsYou, 0
-	case t.Supervision != nil && t.Supervision.State == reviewPending:
-		return boardSectionPendingReview, 0
-	case t.Supervision != nil && t.Supervision.State == reviewParked,
-		t.Wait != nil,
-		repoGateOpenNonDraftPR(t.RepoGate):
-		return boardSectionWaiting, 0
-	default:
-		for _, a := range t.Agents {
-			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				return boardSectionInProgress, 0
-			}
-		}
-		return boardSectionTodo, 0
-	}
-}
-
 // resolveBoardFoldTarget walks part_of to the root of the folded group. In the direction tree the group ends
 // at the first nonterminal ancestor or direction boundary.
 func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, directionTree bool) string {
@@ -634,21 +547,6 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 	return resolved
 }
 
-// populateTodoEffectiveDirections attaches read-only effective_direction_id and
-// effective_direction_name onto each listedTodo in items. Callers must invoke this only when
-// todos_v2 is enabled.
-func (s *Service) populateTodoEffectiveDirections(items []listedTodo, directions map[string]string) {
-	if len(items) == 0 {
-		return
-	}
-	resolved := s.directionOwners(items).resolveEffectiveDirections(items, directions)
-	for i := range items {
-		dirID := resolved[items[i].ID]
-		items[i].EffectiveDirectionID = dirID
-		items[i].EffectiveDirectionName = strings.TrimSpace(directions[dirID])
-	}
-}
-
 func compareBoardMeta(a, b *todoBoardItemMeta) int {
 	return cmp.Or(
 		cmp.Compare(boardSectionPriority(a.section), boardSectionPriority(b.section)),
@@ -712,4 +610,68 @@ func compareBoardDirectionGroup(a, b assistantwire.TodoBoardDirectionGroup) int 
 		cmp.Compare(b.Counts.Total, a.Counts.Total),
 		cmp.Compare(a.DirectionID, b.DirectionID),
 	)
+}
+
+// Each to-do belongs to one group: its explicit project, its bound repository set, or its direction's remaining
+// work. The repository set keeps all bindings even when several repositories share a name.
+func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRepository, titles map[string]string) []assistantwire.TodoBoardProjectGroup {
+	groups := make(map[string]*assistantwire.TodoBoardProjectGroup)
+	for _, row := range list {
+		direction := row.EffectiveDirectionID
+		key := "direction:" + url.QueryEscape(direction)
+		group := assistantwire.TodoBoardProjectGroup{DirectionID: wireids.ConversationID(direction), Project: row.Project}
+		if row.Project != "" {
+			key += "/project:" + url.QueryEscape(row.Project)
+			group.Label = cmp.Or(titles[row.Project], row.Project)
+		} else if bindings := repos[row.ID]; len(bindings) > 0 {
+			repositories := make([]assistantwire.TodoBoardRepository, 0, len(bindings))
+			for _, b := range bindings {
+				repositories = append(repositories, assistantwire.TodoBoardRepository{RepoID: assistantwire.TodoRepositoryID(b.RepoID), Label: taskapp.WorkspaceRepositoryLabel(b)})
+			}
+			slices.SortFunc(repositories, func(a, b assistantwire.TodoBoardRepository) int { return cmp.Compare(a.RepoID, b.RepoID) })
+			group.Repositories = repositories
+			key += "/repositories"
+			for _, repo := range repositories {
+				key += "/" + url.QueryEscape(string(repo.RepoID))
+			}
+		} else {
+			group.Label = row.EffectiveDirectionName
+		}
+		current := groups[key]
+		if current == nil {
+			group.Key = key
+			current = &group
+			groups[key] = current
+		}
+		current.TodoIds = append(current.TodoIds, wireids.TodoID(row.ID))
+		current.Counts.Total++
+		section, _ := classifyBoardSection(row)
+		if isBoardOpenSection(section) {
+			current.Counts.Open++
+		}
+		if section == boardSectionNeedsYou && !row.Quiet {
+			current.Counts.NeedsYou++
+		}
+	}
+	out := make([]assistantwire.TodoBoardProjectGroup, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, *g)
+	}
+	slices.SortFunc(out, func(a, b assistantwire.TodoBoardProjectGroup) int { return cmp.Compare(a.Key, b.Key) })
+	return out
+}
+
+// projectionViewCountsAsOpen reports whether a projected view is open (matching projection.Counts.Open
+// and assistantwire.TodoBoardProjection.Counts.OpenTotal: neither done nor someday).
+func projectionViewCountsAsOpen(v assistantwire.TodoSummary) bool {
+	return !projectionViewIsClosed(v) && v.Section != assistantwire.TodoListSectionSomeday
+}
+
+func projectionViewIsClosed(v assistantwire.TodoSummary) bool {
+	return v.Phase == assistantwire.TodoPhaseDone || v.Section == assistantwire.TodoListSectionDone
+}
+
+// projectionViewNeedsYou is the immediate, non-quiet attention counted by projection.Counts.
+func projectionViewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
+	return v.Section == assistantwire.TodoListSectionNeedsYou && !quiet
 }
