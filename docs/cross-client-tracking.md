@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
@@ -60,6 +61,26 @@
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### quiet-relay-deliver-now
+
+**Title:** Deliver kept quiet conversation messages now · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer an owner-controlled Deliver now action for quiet and deferred relays without a throwaway message.
+   - Parse both quiet and deferred sender labels and distinguish queue admission from execution.
+2. **Impact**: Owners can release quiet relays while preserving sender provenance and non-interrupting delivery.
+3. **Rollout**: Web action beside the existing queue summary; existing wake defaults stay unchanged. Native queue-strip controls remain follow-up work under issue 28393.
+4. **Client status**:
+   - **Server** (`experiment`): Owner-only endpoint atomically promotes kept rows and cancels deadlines; race-tested admission, rollback, reservations, and restart recovery pass. Not deployed.
+   - **Web** (`experiment`): Guarded queue action and three-language feedback; 217 focused tests, production build, first-screen budget, and isolated light/dark narrow-screen checks pass. Two unrelated full-suite failures reproduce on the base.
+   - **iOS** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
+   - **Android** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
+   - **Harmony** (`gap`): No corresponding queue-strip action yet; the shared owner endpoint is available.
+5. **Exit bar**: Verify and ship the server and Web action, then add native queue-strip parity or record a product decision.
+6. **Evidence**:
+   - Issues: [#28393](https://github.com/nwverse/persona/issues/28393)
+   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`
 
 ### park-watch-auto-approve
 
@@ -215,7 +236,7 @@
 3. **Rollout**: Server and Web graduated `tasks_kernel` and `todos_v2` together (#27236). `personal-todos` and `task-workspace` are off on fresh databases. On the first GA startup of an unseeded database, eligible legacy usage enables the matching optional modules once. Explicit module choices take priority.
 4. **Client status**:
    - **Server** (`shipped`): `GET /api/v1/assistant` always reports `tasks_kernel: true`, and attempts to disable it return `409 tasks_kernel_graduated`. Stored `false` is preserved for binary rollback. Core Tasks and `/api/v1/todos*` share one ledger through Phase 5.
-   - **Web** (`shipped`): Both Labs switches and the writable `features/todos/` shell have been retired. Saved `/todos*` links normalize against the target Manager and preserve link scope. Confirmed legacy Managers use a thin read-only adapter. The sidebar shows Personal To-dos when the module is loaded and visible, and explicit calendar links offer setup while it is off. Settings › Modules controls the selected Manager's modules, including save, restart and reload. Settings › Automation has six task attention controls.
+   - **Web** (`shipped`): Both Labs switches and the writable `features/todos/` shell have been retired. Saved `/todos*` links normalize against the target Manager and preserve link scope. Confirmed legacy Managers use a thin read-only adapter. The sidebar shows Personal To-dos when the module is loaded and visible, and explicit calendar links offer setup while it is off. The module's detail in Settings › Integrations controls the selected Manager's switch. Settings › Automation has six task attention controls.
    - **iOS** (`experiment`): On supporting hubs, Tasks replaces To-dos by default in the sidebar, More, and Sidebar Pages (#25201). Personal To-dos joins once its module loads. Item links and the calendar can open setup while the module is off (#24893). Labs can return to standard To-dos, which older hubs without `tasks_contracts_v1` also use. The split views use manager-scoped `TasksDiscovery`, server-ordered Core Tasks cursor/ETag/revision reads, and Personal To-dos CRUD, calendar (#24892), and delegation to Core `TaskAddress`. The native Task Workspace board and reorganization use the module contracts (#27130).
    - **Android** (`shipped`): Defaults directly to Core Tasks via per-manager `tasks_contracts_v1` / `tasks_write_routes_v1` / `tasks_search_v1` discovery with no `tasks_kernel` Labs switch or legacy `TodosScreen` fallback (#27128). When `module.personal-todos` is active on the target manager, the sidebar and task surface expose both Core Tasks and Personal To-dos (list with server due buckets, Day/Week/Month calendar, Someday/Restore, checklist, delegation to Core Tasks, and AI handoff); when `module.personal-todos` is off, Personal To-dos is hidden and all to-dos route single-home to Core Tasks. Unsupported older hubs show a read-only upgrade notice and unknown capabilities forbid blind writes. Core Tasks details render timeline, actions, and blocker/dependent relationships by task title.
    - **Harmony** (`experiment`): With `tasks_kernel` on, Core Tasks uses `tasks_contracts_v1` and has every to-do until the selected manager announces `module.personal-todos`. The Personal To-dos tab then uses manager-scoped `/api/v1/modules/personal-todos` for items, due groups, Someday, restore, calendar and delegation to a Core Task. The client also supports the handoff offers and receipts contract (#27129). Opt-out or an older hub returns to standard `/todos` (#25612). Core Tasks includes `CoreTaskIdle` and localized idle reasons, "Waiting on you for" and "Decisions made", Agent handoff, read-only criterion expiry and observations, progress `entry_count`, and `directDetailOnly` routing. Task dependencies show linked task titles and follow the single-home routing rule (#26775).

@@ -357,6 +357,16 @@ thousands of times a meeting and let the extension ask once a second. Classify a
 once for all of them, and give a refusal that will not change on retry its own slow schedule and a typed reason the
 owner sees.
 
+## One holder per Feishu user grant (#28706)
+
+Feishu's user refresh tokens are single-use: a refresh returns a new pair and the old refresh token stops working at once.
+Two holders of one grant (two hub features each refreshing it, or the hub and lark-cli sharing a profile) knock each
+other out, and the loser's next refresh gets `20064` and must authorize again. When a second feature needs the owner's
+user token for the same app, as the meeting bot does when Feishu refuses its app identity, borrow the existing holder's
+refresh: here the user sync's `accessToken`, under the binding's one refresh lock. Never keep a second copy, and never
+read lark-cli's config. An authorization that only one feature needs should not switch on the others: a meeting-only
+grant makes a sync binding with the daily sync off.
+
 ## Message search: the last page is not the end (#28799)
 
 `POST /open-apis/search/v2/message` gives at most 100 distinct messages of a time window and then answers
