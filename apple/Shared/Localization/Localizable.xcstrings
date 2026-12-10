@@ -103743,19 +103743,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Go back to Settings › Persona Server to pair again."
+            "value": "Go back to Settings › Devices & Persona Server to pair again."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「設定 › Persona サーバー」に戻って再度ペアリングしてください。"
+            "value": "「設定 › デバイスと Persona サーバー」に戻って再度ペアリングしてください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回到「设置 › Persona 服务器」重新配对。"
+            "value": "回到「设置 › 设备与 Persona 服务器」重新配对。"
           }
         }
       },
@@ -265517,19 +265517,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turns on the built-in extension “Phone control” on your Persona server. You can turn it off again in Settings › Extensions."
+            "value": "Turns on the built-in extension “Phone control” on your Persona server. You can turn it off again in Settings › Integrations & Extensions."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーの内蔵機能拡張「iPhone操作」をオンにします。「設定 › 機能拡張」でいつでもオフにできます。"
+            "value": "Persona サーバーの内蔵機能拡張「iPhone操作」をオンにします。「設定 › 連携と拡張機能」でいつでもオフにできます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开 Persona 服务器上的内置扩展「手机操控」。之后可以在「设置 › 扩展」里再关掉。"
+            "value": "打开 Persona 服务器上的内置扩展「手机操控」。之后可以在「设置 › 连接与扩展」里再关掉。"
           }
         }
       }
