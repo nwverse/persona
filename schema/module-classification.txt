@@ -207,6 +207,7 @@ go server/internal/assistant/nodeupdate core
 go server/internal/assistant/outboundonce core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
+go server/internal/assistant/ownerstyle core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
 go server/internal/assistant/ownerwords/progress core
@@ -226,6 +227,7 @@ go server/internal/assistant/outboundvoice core
 go server/internal/assistant/placement core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
+go server/internal/assistant/ports core
 go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/promisecheck core
@@ -296,6 +298,7 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core

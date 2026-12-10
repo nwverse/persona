@@ -555,7 +555,8 @@ class ShardTests(unittest.TestCase):
         self.assertIn('ci_run "Server $shard tests with Postgres" "$shard_budget"', script)
         self.assertIn('GOFLAGS="$GOFLAGS -tags=persona_core_only" ci_run "Server $shard tests with Postgres, core only" "$shard_budget"', script)
         workflow = (ROOT / ".github/workflows/server-test.yml").read_text()
-        self.assertIn("timeout-minutes: 20", workflow)
+        # The hosted job limit: 60 minutes for managers and core-managers, 20 for the other shards (#28119).
+        self.assertIn("timeout-minutes: ${{ (matrix.shard == 'managers' || matrix.shard == 'core-managers') && 60 || 20 }}", workflow)
         # The inner Go timeout, test selection and assertions stay unchanged: a genuinely stuck test still gets 10m.
         shards = (ROOT / "scripts/ci/server-shards.py").read_text()
         self.assertIn('"--", "go", "test", "-json", "-p", str(workers), "-count=1", "-timeout=10m"]', shards)
@@ -623,54 +624,60 @@ class ShardTests(unittest.TestCase):
         self.assertLessEqual(len(bounded), 500 + len("…[earlier output truncated]…\n"))
 
     def test_server_go_cache_is_saved_only_by_main_dispatches(self):
-        # actions/cache saves on every ref; branch entries pushed main's out of the 10 GB repository cache.
-        workflow = yaml.safe_load((ROOT / ".github/workflows/server-test.yml").read_text())
-        steps = workflow["jobs"]["server"]["steps"]
-        caches = [step for step in steps if step.get("uses", "").startswith("actions/cache")]
-        self.assertEqual([step["uses"] for step in caches],
-                         ["actions/cache/restore@v4", "actions/cache/save@v4"] * 2)
-        module_restore, module_save, build_restore, build_save = caches
-        self.assertEqual(module_restore["id"], "go-mod-cache")
-        self.assertEqual(build_restore["id"], "go-build-cache")
-        self.assertNotIn("matrix.", module_restore["with"]["key"])
-        self.assertIn("server/go.sum", module_restore["with"]["key"])
-        self.assertIn("matrix.shard", build_restore["with"]["key"])
-        self.assertNotIn("restore-keys", module_restore["with"])
-        for restore, save, path in ((module_restore, module_save, "~/go/pkg/mod"),
-                                    (build_restore, build_save, "~/.cache/go-build")):
-            self.assertNotIn("if", restore)
-            self.assertEqual(restore["with"]["path"], path)
-            self.assertEqual(save["with"]["path"], path)
-            self.assertEqual(save["with"]["key"], "${{ steps." + restore["id"] + ".outputs.cache-primary-key }}")
-
-        download = next(step for step in steps if step.get("id") == "go-mod-download")
-        checks = next(step for step in steps if step.get("id") == "checks")
+        # Only one job runs, so both modes can share the module key with a single writer per run.
+        source = (ROOT / ".github/workflows/server-test.yml").read_text()
+        jobs = yaml.safe_load(source)["jobs"]
         main_dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
-        self.assertEqual(download["if"],
-                         main_dispatch + " && matrix.shard == 'node' && steps.go-mod-cache.outputs.cache-hit != 'true'")
-        self.assertTrue(download["continue-on-error"])
-        self.assertIs(module_save.get("continue-on-error"), True)
-        self.assertEqual(module_save["if"], "${{ !cancelled() && steps.go-mod-download.outcome == 'success' }}")
-        self.assertLess(steps.index(module_restore), steps.index(download))
-        self.assertLess(steps.index(download), steps.index(module_save))
-        self.assertLess(steps.index(module_save), steps.index(checks))
-        self.assertLess(steps.index(checks), steps.index(build_save))
-        self.assertEqual(build_save["if"],
-                         "${{ !cancelled() && " + main_dispatch + " && steps.go-build-cache.outputs.cache-hit != 'true' && "
-                         "(steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}")
-
-        build_steps = workflow["jobs"]["build"]["steps"]
-        for job_steps in (steps, build_steps):
-            setup_go = next(step for step in job_steps if step.get("uses") == "actions/setup-go@v5")
+        cache_inputs = {}
+        for job_name, condition, writer in (
+            ("server", "inputs.tests", "node"),
+            ("build", "${{ !inputs.tests }}", "build"),
+        ):
+            job = jobs[job_name]
+            self.assertEqual(job["if"], condition)
+            steps = job["steps"]
+            setup_go = next(step for step in steps if step.get("uses") == "actions/setup-go@v5")
             self.assertIs(setup_go["with"]["cache"], False)
-        build_caches = [step for step in build_steps if step.get("uses", "").startswith("actions/cache")]
-        self.assertEqual([step["uses"] for step in build_caches], ["actions/cache/restore@v4"] * 2)
-        build_module, build_objects = build_caches
-        self.assertEqual(build_module["with"], module_restore["with"])
-        self.assertEqual(build_objects["with"]["path"], build_restore["with"]["path"])
-        self.assertEqual(build_objects["with"]["key"], build_restore["with"]["key"])
-        self.assertEqual(build_objects["with"]["restore-keys"].splitlines(),
-                         build_restore["with"]["restore-keys"].splitlines()[:2])
+            caches = [step for step in steps if step.get("uses", "").startswith("actions/cache")]
+            self.assertEqual([step["uses"] for step in caches],
+                             ["actions/cache/restore@v4", "actions/cache/save@v4"] * 2)
+            module_restore, module_save, build_restore, build_save = caches
+            self.assertEqual(module_restore["id"], "go-mod-cache")
+            self.assertEqual(build_restore["id"], "go-build-cache")
+            self.assertNotIn("matrix.", module_restore["with"]["key"])
+            self.assertIn("server/go.sum", module_restore["with"]["key"])
+            self.assertNotIn("restore-keys", module_restore["with"])
+            self.assertIn("matrix.shard", build_restore["with"]["key"])
+            for restore, save, path in ((module_restore, module_save, "~/go/pkg/mod"),
+                                        (build_restore, build_save, "~/.cache/go-build")):
+                self.assertNotIn("if", restore)
+                self.assertEqual(restore["with"]["path"], path)
+                self.assertEqual(save["with"]["path"], path)
+                self.assertEqual(save["with"]["key"], "${{ steps." + restore["id"] + ".outputs.cache-primary-key }}")
+
+            download = next(step for step in steps if step.get("id") == "go-mod-download")
+            checks = next(step for step in steps if step.get("id") == "checks")
+            self.assertEqual(download["if"],
+                             main_dispatch + f" && matrix.shard == '{writer}' && steps.go-mod-cache.outputs.cache-hit != 'true'")
+            self.assertIs(download.get("continue-on-error"), True)
+            self.assertIs(module_save.get("continue-on-error"), True)
+            self.assertEqual(module_save["if"], "${{ !cancelled() && steps.go-mod-download.outcome == 'success' }}")
+            self.assertLess(steps.index(module_restore), steps.index(download))
+            self.assertLess(steps.index(download), steps.index(module_save))
+            self.assertLess(steps.index(module_save), steps.index(checks))
+            self.assertLess(steps.index(checks), steps.index(build_save))
+            self.assertEqual(build_save["if"],
+                             "${{ !cancelled() && " + main_dispatch + " && steps.go-build-cache.outputs.cache-hit != 'true' && "
+                             "(steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}")
+            cache_inputs[job_name] = module_restore["with"], build_restore["with"]
+
+        test_modules, test_objects = cache_inputs["server"]
+        compile_modules, compile_objects = cache_inputs["build"]
+        self.assertEqual(test_modules, compile_modules)
+        self.assertNotEqual(test_objects["key"], compile_objects["key"])
+        test_fallbacks = test_objects["restore-keys"].splitlines()
+        compile_fallbacks = compile_objects["restore-keys"].splitlines()
+        self.assertEqual(compile_fallbacks[-1], test_fallbacks[1])
 
 
 # Synthetic go -> compile process tree for the group-reaping tests. The driver stands in for the `go test` wrapper

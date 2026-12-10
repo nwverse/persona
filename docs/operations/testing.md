@@ -181,9 +181,10 @@ private Actions minutes; billing multipliers and plans may change. Measure actua
 With `full=false` and `lanes=auto`, Apple is selected by Apple/shared schema/spec/simulator/localization inputs,
 not by a plain docs/web/server edit. The default `full=true` always includes it. Go/npm/Gradle/SPM download/build caches are used;
 caches on dispatched branches are read-only except for the cache-writing paths explicitly restricted to `main`, and no credentials
-are stored. On a `workflow_dispatch` of `main` with the test shards enabled, the Server node shard saves its shared Go module
-downloads before its checks start. Each shard in that job can save compiled packages after checks finish even if they fail,
-provided the job has not been cancelled. The routine compile-only job restores both caches.
+are stored. A `workflow_dispatch` of `main` can save shared Go module downloads before checks start. The `node` shard writes
+that cache with tests enabled, and the `build` shard writes it in compile-only mode. Shards in either job can save compiled
+packages after checks finish, including failures, provided the job has not been cancelled. The compile-only job uses its
+own build-cache keys and can restore compiled packages from the test job as a fallback.
 Android's lint/build lane saves Gradle downloads after a successful run at the dispatched commit. Each successful Android
 lane can still save its public Robolectric cache. Other refs restore these caches while preserving the shared 10 GB budget
 (`scripts/ci/test_shards.py`, `scripts/ci/test_android_shards.py`). The initial SPM/runtime download makes a cold Apple run materially slower. Cache and parallelization work remains
