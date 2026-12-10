@@ -12,7 +12,6 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -55,7 +54,7 @@ type externalSourceChangeStore interface {
 }
 
 // RunSourceTool runs external_sources_read or external_sources_write for call.
-func (c *Component) RunSourceTool(ctx context.Context, call assistantwire.ToolCall, raw json.RawMessage) proto.ToolResult {
+func (c *Component) RunSourceTool(ctx context.Context, call w.ToolCall, raw json.RawMessage) proto.ToolResult {
 	if !c.ToolCaller(ctx, call.MachineID, call.SessionID) {
 		return proto.TextResult("Manage external source routing from the main Persona conversation.", true)
 	}
@@ -160,7 +159,7 @@ type externalSourceChange struct {
 	apply   func(context.Context) (any, error)
 }
 
-func (c *Component) writeExternalSources(ctx context.Context, call assistantwire.ToolCall, store externalSourceChangeStore, raw json.RawMessage) (string, error) {
+func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, store externalSourceChangeStore, raw json.RawMessage) (string, error) {
 	var in *externalSourcesWriteInput
 	if err := jsonv2.Unmarshal(raw, &in, jsonv2.RejectUnknownMembers(true)); err != nil || in == nil {
 		return "", errors.New("invalid external source change")

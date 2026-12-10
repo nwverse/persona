@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -61,7 +60,7 @@ type watchSourceInput struct {
 }
 
 // RunWatchTool runs watch_source for call.
-func (c *Component) RunWatchTool(ctx context.Context, call assistantwire.ToolCall, raw json.RawMessage) proto.ToolResult {
+func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.RawMessage) proto.ToolResult {
 	if c.host.IsPageRoutineConversation(ctx, call.MachineID, call.SessionID) || c.host.IsGuest(ctx, call.MachineID, call.SessionID) {
 		return proto.TextResult("watch_source is not available in this conversation.", true)
 	}
@@ -145,7 +144,7 @@ func (c *Component) RunWatchTool(ctx context.Context, call assistantwire.ToolCal
 	}
 }
 
-func (c *Component) createExternalWatchTool(ctx context.Context, call assistantwire.ToolCall, store WatchStore, space string, in *watchSourceInput) (string, error) {
+func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall, store WatchStore, space string, in *watchSourceInput) (string, error) {
 	if in.Ref == nil {
 		return "", errors.New("create requires external_ref")
 	}
@@ -230,7 +229,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call assistantw
 	return outcome.Text, err
 }
 
-func (c *Component) resumeExternalWatchTool(ctx context.Context, call assistantwire.ToolCall, store WatchStore, space string, in *watchSourceInput) (string, error) {
+func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall, store WatchStore, space string, in *watchSourceInput) (string, error) {
 	if in.WatchID == "" {
 		return "", errors.New("resume requires watch_id")
 	}

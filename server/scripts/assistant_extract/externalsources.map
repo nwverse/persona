@@ -15,12 +15,15 @@
 # externalSourcesLeaders, externalSourcesMainOn, externalSourcesTodoTitle, externalSourcesTrackTitle,
 # externalSourcesOwnerTurnTexts, externalSourcesToolsNamed and externalSourcesCardWait go) and embeds platform.Request;
 # externalsources/host.go (the package doc, the layer, the Host over platform.Base and platform.Request, Component and
-# New); externalsources/shared.go (the copies below); externalsources/host_test.go; and the comments that name a moved
-# file. dispatch_guard.go, task_writes.go and orchestration_policy.go (#19908's lane), inbox_external_watch.go,
-# modules.go and the root's tests, which the rewrite edits, come back from the commit before the move: they read the
-# root's one-line forwarders in externalsources_wire.go under the names they used (externalSourceToolCaller,
-# externalSourceTools, externalWatchTools, externalDirectionExists, the tools' three names and the two store
-# interfaces). tools.go keeps the tools' names and calls the component's RunSourceTool and RunWatchTool.
+# New); externalsources/shared.go (the copies below); externalsources/host_test.go; the comments that name a moved
+# file; and the plain assistantwire import the rewrite adds to external_sources_tools.go and external_watch_tools.go
+# beside their w alias, which goes for w.ToolCall. dispatch_guard.go, task_writes.go and orchestration_policy.go
+# (#19908's lane), inbox_external_watch.go, modules.go and the root's tests, which the rewrite edits, come back from the
+# commit before the move: they read the root's one-line forwarders in externalsources_wire.go under the names they used
+# (externalSourceToolCaller, externalSourceTools, externalWatchTools, externalDirectionExists, the tools' three names
+# and the two store interfaces). tools.go keeps the tools' names and calls the component's RunSourceTool and
+# RunWatchTool. Of the forwarders, the store alias externalSourceStore, and so SourceStore's export, serve only the
+# root's external_sources_test.go fixture: both go when that test moves into the component.
 #
 # What stays in the root, and why: broadcastWatchesChanged (externalsources_wire.go), which the Inbox's watch delivery
 # and the orchestration policy call too, and which the hub's broadcast guard reads as the root's event; and the tests

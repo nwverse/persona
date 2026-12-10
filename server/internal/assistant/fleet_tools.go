@@ -236,8 +236,8 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		}
 		if assistant {
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
-			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
-			tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+			tools = append(tools, s.externalSources().SourceTools(ctx, machine, session)...)
+			tools = append(tools, s.externalSources().WatchTools(ctx, machine, session)...)
 			tools = append(tools, s.homeTerminalTools(ctx, machine, session)...)
 			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
