@@ -205,6 +205,9 @@ func (e *engine) putMeetingFields(id string, u *RecordingUpload, now time.Time) 
 			if u.Capture.CardChatID != "" {
 				c.CardChatID = u.Capture.CardChatID
 			}
+			if len(u.Capture.Participants) > 0 {
+				c.Participants = slices.Clone(u.Capture.Participants)
+			}
 			m.Capture = &c
 		}
 	}

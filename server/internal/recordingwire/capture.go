@@ -62,6 +62,9 @@ type MeetingCapture struct {
 	JoinedAt      time.Time        `json:"joined_at,omitzero"`
 	CardMessageID CaptureCardID    `json:"card_message_id,omitempty"`
 	CardChatID    CaptureChatID    `json:"card_chat_id,omitempty"`
+	// Participants is who the meeting platform says joined, by name: meeting rooms, the bot and people only called
+	// are left out; empty when it said nothing. The minutes list them as the attendees (#28751).
+	Participants []string `json:"participants,omitempty"`
 }
 
 // CaptureLiveSnapshot is a read-only snapshot of an online meeting's live notes, shared material,
