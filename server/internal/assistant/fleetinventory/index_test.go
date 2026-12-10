@@ -124,6 +124,54 @@ func TestLogicalIndexOutage(t *testing.T) {
 	})
 }
 
+func TestLogicalIndexApplyRevisionsSequentialRootsStayAligned(t *testing.T) {
+	var book fleetinventory.Index
+	rows := []db.LogicalConversation{
+		{MachineID: "mac", SessionID: "a", Revision: 1, Segments: []conversationlog.Segment{
+			revisionSegment("a-active", "a-sid", "active", 2),
+		}},
+		{MachineID: "mac", SessionID: "b", Revision: 3, Segments: []conversationlog.Segment{
+			revisionSegment("b-active", "b-sid", "active", 4),
+		}},
+		{MachineID: "mac", SessionID: "c", Revision: 5, Segments: []conversationlog.Segment{
+			revisionSegment("c-active", "c-sid", "active", 6),
+		}},
+	}
+	load := func(context.Context) ([]db.LogicalConversation, error) { return rows, nil }
+	_, before, err := book.Read(false, load, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldA, oldB := before[[2]string{"mac", "a"}], before[[2]string{"mac", "b"}]
+
+	book.ApplyRevisions("mac", map[string]int64{"a-sid": 10},
+		map[string]map[string]int64{"mac": {"a": 11}})
+	book.ApplyRevisions("mac", map[string]int64{"b-sid": 20},
+		map[string]map[string]int64{"mac": {"b": 21}})
+
+	_, after := book.Cached()
+	a, b, c := after[[2]string{"mac", "a"}], after[[2]string{"mac", "b"}], after[[2]string{"mac", "c"}]
+	if a == nil || b == nil || c == nil {
+		t.Fatalf("root aliases missing: %+v", after)
+	}
+	if a.Revision != 11 || a.Segments[0].SourceRevision != 10 {
+		t.Fatalf("a = revision %d segment %d, want 11/10", a.Revision, a.Segments[0].SourceRevision)
+	}
+	if b.Revision != 21 || b.Segments[0].SourceRevision != 20 {
+		t.Fatalf("b = revision %d segment %d, want 21/20", b.Revision, b.Segments[0].SourceRevision)
+	}
+	if c.Revision != 5 || c.Segments[0].SourceRevision != 6 {
+		t.Fatalf("c changed: revision %d segment %d", c.Revision, c.Segments[0].SourceRevision)
+	}
+	if after[[2]string{"mac", "a-sid"}] != a || after[[2]string{"mac", "b-sid"}] != b || after[[2]string{"mac", "c-sid"}] != c {
+		t.Fatal("segment alias points at the wrong root after sequential updates")
+	}
+	if oldA.Revision != 1 || oldA.Segments[0].SourceRevision != 2 ||
+		oldB.Revision != 3 || oldB.Segments[0].SourceRevision != 4 {
+		t.Fatal("an earlier published snapshot was mutated")
+	}
+}
+
 func revisionSegment(id, session, state string, revision int64) conversationlog.Segment {
 	var segment conversationlog.Segment
 	segment.ID, segment.MachineID, segment.SessionID = id, "mac", session

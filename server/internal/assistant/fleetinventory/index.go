@@ -6,7 +6,6 @@ package fleetinventory
 import (
 	"cmp"
 	"context"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -133,35 +132,29 @@ func (b *Index) ApplyRevisions(physicalMachine string, physical map[string]int64
 	if b.index == nil || len(b.rows) == 0 {
 		return
 	}
-	positions := make(map[*db.LogicalConversation]int, len(b.rows))
+	rowAt := make(map[[2]string]int, len(b.rows))
 	for i := range b.rows {
-		positions[&b.rows[i]] = i
+		rowAt[[2]string{b.rows[i].MachineID, b.rows[i].SessionID}] = i
 	}
 	rows := slices.Clone(b.rows)
-	index := maps.Clone(b.index)
-	clones := map[*db.LogicalConversation]*db.LogicalConversation{}
-	changed := false
-	ensure := func(old *db.LogicalConversation) *db.LogicalConversation {
-		if c := clones[old]; c != nil {
-			return c
+	cloned := map[int]bool{}
+	ensure := func(rootKey [2]string) *db.LogicalConversation {
+		i, ok := rowAt[rootKey]
+		if !ok {
+			return nil
 		}
-		i := positions[old]
-		rows[i].Segments = slices.Clone(rows[i].Segments)
-		c := &rows[i]
-		clones[old] = c
-		index[[2]string{c.MachineID, c.SessionID}] = c
-		for _, seg := range c.Segments {
-			index[[2]string{seg.MachineID, seg.SessionID}] = c
+		if !cloned[i] {
+			rows[i].Segments = slices.Clone(rows[i].Segments)
+			cloned[i] = true
 		}
-		return c
+		return &rows[i]
 	}
+	changed := false
 	for rootMachine, sessions := range roots {
 		for rootSession, revision := range sessions {
-			if old := b.index[[2]string{rootMachine, rootSession}]; old != nil {
-				if c := ensure(old); revision > c.Revision {
-					c.Revision = revision
-					changed = true
-				}
+			if c := ensure([2]string{rootMachine, rootSession}); c != nil && revision > c.Revision {
+				c.Revision = revision
+				changed = true
 			}
 		}
 	}
@@ -170,7 +163,10 @@ func (b *Index) ApplyRevisions(physicalMachine string, physical map[string]int64
 		if old == nil {
 			continue
 		}
-		c := ensure(old)
+		c := ensure([2]string{old.MachineID, old.SessionID})
+		if c == nil {
+			continue
+		}
 		for i := range c.Segments {
 			seg := &c.Segments[i]
 			if seg.MachineID == physicalMachine && seg.SessionID == session && revision > seg.SourceRevision {
@@ -181,6 +177,14 @@ func (b *Index) ApplyRevisions(physicalMachine string, physical map[string]int64
 	}
 	if !changed {
 		return
+	}
+	index := map[[2]string]*db.LogicalConversation{}
+	for i := range rows {
+		c := &rows[i]
+		index[[2]string{c.MachineID, c.SessionID}] = c
+		for _, seg := range c.Segments {
+			index[[2]string{seg.MachineID, seg.SessionID}] = c
+		}
 	}
 	b.rows, b.index = rows, index
 }

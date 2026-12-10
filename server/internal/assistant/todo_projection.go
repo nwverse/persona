@@ -159,7 +159,7 @@ func (s *Service) projectionQueuedTask(ctx context.Context, todo Todo, bounded b
 			return &task, err
 		}
 	}
-	tasks, err := roundread.Do(ctx, "todo-queued-plans", func() (map[string]*PlanTask, error) {
+	tasks, err := roundread.Do(ctx, queuedplans.ReadKey(bounded, ids), func() (map[string]*PlanTask, error) {
 		if bounded {
 			return s.queuedTodoTasksForIDs(ctx, ids)
 		}

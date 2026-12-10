@@ -27,6 +27,19 @@ func TestFirstByTodo(t *testing.T) {
 	}
 }
 
+func TestReadKeySeparatesModesAndLists(t *testing.T) {
+	boundedAB := ReadKey(true, []string{"a", "b"})
+	if boundedAB != ReadKey(true, []string{"a", "b"}) {
+		t.Fatal("the same mode and id list produced different keys")
+	}
+	if boundedAB == ReadKey(false, []string{"a", "b"}) {
+		t.Fatal("bounded and full queue reads share a memo key")
+	}
+	if boundedAB == ReadKey(true, []string{"a"}) {
+		t.Fatal("different id subsets share a memo key")
+	}
+}
+
 func TestUniqueMarksOnlyDistinctPlansAmbiguous(t *testing.T) {
 	type row struct {
 		raw   string

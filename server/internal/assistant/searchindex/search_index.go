@@ -53,9 +53,10 @@ type searchCursor struct {
 
 // searchRefusal is one conversation's deterministic visibility-refusal backoff and log throttle.
 type searchRefusal struct {
-	delay  time.Duration
-	key    string
-	logged time.Time
+	delay   time.Duration
+	key     string
+	logged  time.Time
+	version int64
 }
 
 // searchPage is a session.items answer read after a seq.
@@ -94,6 +95,29 @@ func (x *searchIndex) init() {
 	}
 }
 
+// retryWait applies an existing failure wait. A conversation whose search version changed gets a fresh attempt:
+// a segment may have become readable again, so neither the old refusal backoff nor its log throttle survives.
+// The caller holds x.mu.
+func (x *searchIndex) retryWait(k searchKey, version int64, now time.Time) (time.Duration, bool) {
+	if r, ok := x.refusal[k]; ok && r.version != version {
+		delete(x.refusal, k)
+		delete(x.retry, k)
+	}
+	if at, ok := x.retry[k]; ok && now.Before(at) {
+		return at.Sub(now), true
+	}
+	return 0, false
+}
+
+// forgetRefusals drops deterministic-refusal backoff after a structural logical change. Ordinary transient-failure
+// waits are untouched. The caller holds x.mu.
+func (x *searchIndex) forgetRefusals() {
+	for k := range x.refusal {
+		delete(x.refusal, k)
+		delete(x.retry, k)
+	}
+}
+
 // searchDB is the index's store, nil when there is none.
 func (c *Component) searchDB() searchStore {
 	if c.search.store != nil {
@@ -116,6 +140,13 @@ func (c *Component) Wake() {
 	case wake <- struct{}{}:
 	default:
 	}
+}
+
+// ForgetRefusals clears deterministic-refusal backoff after a structural logical clear, unbind or segment change.
+func (c *Component) ForgetRefusals() {
+	c.search.mu.Lock()
+	c.search.forgetRefusals()
+	c.search.mu.Unlock()
 }
 
 // Loop keeps the index current until ctx ends.
@@ -230,8 +261,8 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 		if read && s.search.readRev[k] == searchVersion(c) {
 			continue
 		}
-		if at, ok := s.search.retry[k]; ok && now.Before(at) {
-			next = min(next, at.Sub(now))
+		if wait, blocked := s.search.retryWait(k, searchVersion(c), now); blocked {
+			next = min(next, wait)
 			continue
 		}
 		if c.Status == proto.StatusWorking {
@@ -324,6 +355,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 					r.key, r.logged, r.delay = refusal, time.Time{}, 0
 				}
 				r.delay = conversationhistory.PermanentReadRetryAfter(r.delay)
+				r.version = searchVersion(d.c)
 				now := time.Now()
 				if conversationhistory.PermanentReadLogDue(r.logged, now) {
 					r.logged = now

@@ -54,7 +54,12 @@ func (s *Service) readLogicalIndex(useLastGood bool, coalesce ...bool) ([]db.Log
 	return s.logical.index.Read(useLastGood, st.LogicalConversations, s.logf)
 }
 
-func (s *Service) logicalChanged() { s.logical.index.Invalidate() }
+func (s *Service) logicalChanged() {
+	s.logical.index.Invalidate()
+	if search := s.search.Load(); search != nil {
+		search.ForgetRefusals()
+	}
+}
 
 // logicalIndexCached returns the in-memory logical conversation projection without touching
 // Postgres. Used by transaction-boundary guards (taskCloseWorkSnapshot, ownerResultDelivery)
