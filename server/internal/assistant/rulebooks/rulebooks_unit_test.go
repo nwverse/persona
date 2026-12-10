@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_tools_prompts
-
-package assistant
+package rulebooks
 
 import (
 	"encoding/json"
@@ -43,7 +41,7 @@ func TestRenderRulebookIsDeterministic(t *testing.T) {
 		compact, expired, expiring, wrong, foreign,
 		exampleRule("e-extra", "extra", "c.extra", 0, "A group the rulebook does not list."),
 	}
-	r := RenderRulebook(exampleRulebook(), entries, now)
+	r := Render(exampleRulebook(), entries, now)
 	want := "# Example rules\n\nRead-only view.\n\n## style\n\n- High priority.\n- Short form.\n- Tie, first id.\n- Tie, second id.\n- Low priority.\n" +
 		"\n## safety\n\n- Expires soon.\n- Review this.\n\n## extra\n\n- A group the rulebook does not list.\n\n## Other\n\n- No group.\n"
 	if r.ActiveMarkdown != want {
@@ -61,10 +59,10 @@ func TestRenderRulebookIsDeterministic(t *testing.T) {
 		t.Fatalf("history:\n%s", r.HistoryMarkdown)
 	}
 	slices.Reverse(entries)
-	if again := RenderRulebook(exampleRulebook(), entries, now); again.ActiveSHA256 != r.ActiveSHA256 || again.HistoryMarkdown != r.HistoryMarkdown {
+	if again := Render(exampleRulebook(), entries, now); again.ActiveSHA256 != r.ActiveSHA256 || again.HistoryMarkdown != r.HistoryMarkdown {
 		t.Fatal("rendering depends on the input order")
 	}
-	empty := RenderRulebook(exampleRulebook(), nil, now)
+	empty := Render(exampleRulebook(), nil, now)
 	if empty.ActiveCount != 0 || empty.HistoryMarkdown != "" || empty.ExpiringSoon == nil || empty.ReviewDue == nil {
 		t.Fatalf("empty: %+v", empty)
 	}

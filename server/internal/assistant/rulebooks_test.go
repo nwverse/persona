@@ -21,7 +21,7 @@ import (
 func rulebookCall(t *testing.T, s *Service, ctx context.Context, method string, params any, out any) error {
 	t.Helper()
 	raw, _ := json.Marshal(params)
-	res, ok, err := s.rulebooksRequest(ctx, method, raw)
+	res, ok, err := s.rulebooks().Request(ctx, method, raw)
 	if !ok {
 		t.Fatalf("%s not answered", method)
 	}
@@ -156,7 +156,7 @@ func TestRulebookWriteWithdrawAndRead(t *testing.T) {
 	}
 	read := func(args string) string {
 		t.Helper()
-		out, err := e.s.toolRulebookRead(ctx, "box", "main-example", json.RawMessage(args), time.Now())
+		out, err := e.s.rulebooks().ToolRead(ctx, "box", "main-example", json.RawMessage(args), time.Now())
 		if err != nil {
 			t.Fatalf("%s: %v", args, err)
 		}
@@ -177,10 +177,10 @@ func TestRulebookWriteWithdrawAndRead(t *testing.T) {
 	if out := read(`{"entry_id":"` + string(w.ID) + `"}`); !strings.Contains(out, `"key":"reply.length"`) {
 		t.Fatalf("entry: %s", out)
 	}
-	if _, err := e.s.toolRulebookRead(ctx, "box", "main-example", json.RawMessage(`{"entry_id":"entry-plain-rule"}`), time.Now()); err == nil {
+	if _, err := e.s.rulebooks().ToolRead(ctx, "box", "main-example", json.RawMessage(`{"entry_id":"entry-plain-rule"}`), time.Now()); err == nil {
 		t.Fatal("rulebook_read returned an unmanaged entry")
 	}
-	if _, err := e.s.toolRulebookRead(ctx, "box", "main-example", json.RawMessage(`{"rulebook":"not-set-up"}`), time.Now()); err == nil {
+	if _, err := e.s.rulebooks().ToolRead(ctx, "box", "main-example", json.RawMessage(`{"rulebook":"not-set-up"}`), time.Now()); err == nil {
 		t.Fatal("an unknown rulebook was read")
 	}
 }
@@ -209,7 +209,7 @@ func TestRulebookWriteStrictUnknownFields(t *testing.T) {
 		"nested rule": `{"entry":{"type":"rule","text":"Be brief.","rule":{"rulebook":"example-book","key":"reply.tone","group":"style","bogus":true}},"caller_session":"main-example"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, ok, err := e.s.rulebooksRequest(agent, method, json.RawMessage(raw)); !ok || rpcCode(err) != bus.CodeInvalidParams {
+			if _, ok, err := e.s.rulebooks().Request(agent, method, json.RawMessage(raw)); !ok || rpcCode(err) != bus.CodeInvalidParams {
 				t.Fatalf("handled=%v code=%q err=%v", ok, rpcCode(err), err)
 			}
 		})
@@ -217,7 +217,7 @@ func TestRulebookWriteStrictUnknownFields(t *testing.T) {
 
 	// A well-formed raw entry still crosses the same strict decoder and lands.
 	valid := `{"entry":{"type":"rule","text":"Be brief.","by":"user","trust":"user_verbatim","expires_at":null,"rule":{"rulebook":"example-book","key":"reply.tone","group":"style"}},"caller_session":"main-example","idempotency_key":"strict-valid"}`
-	if _, ok, err := e.s.rulebooksRequest(agent, method, json.RawMessage(valid)); !ok || err != nil {
+	if _, ok, err := e.s.rulebooks().Request(agent, method, json.RawMessage(valid)); !ok || err != nil {
 		t.Fatalf("valid entry rejected: handled=%v err=%v", ok, err)
 	}
 	page, err := database.ListAssistantEntries(ctx, proto.AssistantEntriesParams{Limit: 50}, true)
@@ -230,8 +230,8 @@ func TestRulebookWriteStrictUnknownFields(t *testing.T) {
 }
 
 // TestFactbookRPCWiring is the root-package seam test for the factbooks component: the dispatch in
-// rulebooks_rpc.go, the factbookHost adapter and the real db transaction must work end to end through the same
-// rulebookCall boundary the extension manager uses. The full authorization matrix is unit-tested in
+// rulebooks/rulebooks_rpc.go, the factbookHost adapter and the real db transaction must work end to end through
+// the same rulebookCall boundary the extension manager uses. The full authorization matrix is unit-tested in
 // internal/assistant/factbooks with a fake Host, and the transaction semantics in internal/db.
 func TestFactbookRPCWiring(t *testing.T) {
 	database := todoTestDB(t)
@@ -325,7 +325,7 @@ func TestFactbookSettingsWiring(t *testing.T) {
 	if _, err := change.apply(ctx); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	got := e.s.LoadFactbooks(ctx)
+	got := e.s.rulebooks().LoadFactbooks(ctx)
 	if len(got) != 1 || got[0].Slug != "book-a" || !got[0].ExtensionSelfWrite || !slices.Equal(got[0].AllowedExtensions, []string{"ext-a"}) {
 		t.Fatalf("saved factbooks: %+v", got)
 	}
