@@ -142,8 +142,8 @@ func (f *hubRD1) Lang(ctx context.Context) i18n.Lang {
 	return i18n.Lang(f.Hello(ctx).Locale).Or(i18n.Default)
 }
 
-// Devices are devices.list's answer, asked of the hub (the root's devices).
-func (f *hubRD1) Devices(ctx context.Context) []assistantwire.Device {
+// DeviceList is devices.list's answer, asked of the hub (the root's devices).
+func (f *hubRD1) DeviceList(ctx context.Context) []assistantwire.Device {
 	var reply struct {
 		Devices []assistantwire.Device `json:"devices"`
 	}
@@ -154,7 +154,7 @@ func (f *hubRD1) Devices(ctx context.Context) []assistantwire.Device {
 }
 
 func (f *hubRD1) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
-	for _, d := range f.Devices(ctx) {
+	for _, d := range f.DeviceList(ctx) {
 		if d.ID == id {
 			return d, true
 		}
