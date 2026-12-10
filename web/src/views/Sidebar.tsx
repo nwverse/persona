@@ -49,7 +49,7 @@ import { isAside, recentConversations } from "../lib/conversation-origins";
 import { availableConversation } from "../lib/conversation-deleted";
 import { conversationGroups, groupConversations, groupOf, groupsSupported, moveGroupTo, usePendingTags, withPendingTags } from "../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
-import { recentRows, useRecentCount } from "../lib/sidebar-recent";
+import { ALWAYS_SHOWN_CAP, type AlwaysKind, planRecent, type RecentPlan, useRecentCount } from "../lib/sidebar-recent";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { countsLabel, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
 import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection, SidebarMainChatTasks, type SidebarDirectionEntry } from "./SidebarDirections";
@@ -194,13 +194,26 @@ function useReleaseSeenOnScope(machineKey: string, assistantId: string, onChange
 }
 
 const NO_CONVERSATIONS: Session[] = [];
-// Recent's chats that take none of its count's places (#28535): one at work (its row's arc) or holding a reply nobody
-// has read (its row's Unread dot). The rows are the store's, which the seen outbox already holds seen (lib/store.ts).
-const alwaysInRecent = (c: Session) => activityOf(c) === "working" || unreadShown(c);
-// 等你回复 (#28535): a chat with a question or an approval waiting on you (Needs you), or whose reply asked you something
-// you have not answered (Awaiting your reply). Such chats are what needs a hand, not just a look: a subgroup of their own
-// above Recent, all of them, taking none of Recent's places.
-const waitsOnYou = (c: Session, mutes: AgentMutes) => activityOf(c) === "needs_you" || awaitsReply(c, mutes);
+// Recent's chats that take none of its count's places (#28535), by kind: 等你回复, a question or an approval waiting on
+// you (Needs you) or a reply that asked you something you have not answered (Awaiting your reply), which is what needs a
+// hand and so gets a subgroup of its own above Recent; one at work (its row's arc); one holding a reply nobody has read
+// (its row's Unread dot). Just finished's plain dot stays an ordinary chat. The rows are the store's, which the seen
+// outbox already holds seen (lib/store.ts).
+const alwaysKind = (c: Session, mutes: AgentMutes): AlwaysKind | undefined => {
+  const st = activityOf(c);
+  if (st === "needs_you" || awaitsReply(c, mutes)) return "waiting";
+  if (st === "working") return "running";
+  if (unreadShown(c)) return "unread";
+};
+const NO_PLAN: RecentPlan<Session> = { waiting: NO_CONVERSATIONS, recent: NO_CONVERSATIONS, folded: { waiting: 0, running: 0, unread: 0 }, foldAt: null };
+/** The fold row's words: how many the cap folds away, and of which kinds. */
+function foldedLabel(folded: Record<AlwaysKind, number>): string {
+  const kinds = (["waiting", "running", "unread"] as const).filter((k) => folded[k] > 0);
+  const count = kinds.reduce((n, k) => n + folded[k], 0);
+  if (kinds.length === 1) return t(`sidebar.more_always_${kinds[0]}`, { count });
+  const parts = kinds.map((k) => t(`sidebar.always_part_${k}`, { count: folded[k] })).join(t("sidebar.always_part_separator"));
+  return t("sidebar.more_always_mixed", { count, parts });
+}
 type SidebarGrouping = AgentGrouping | typeof CODE_PROJECTS_GROUPING | "pending";
 type ChooseSidebarGrouping = (g: SidebarGrouping) => void;
 const CODE_PROJECTS_GROUPING_ITEM = {
@@ -336,11 +349,15 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const codeProjectsSelected = codeProjectsLabs && codeProjectsView && lensInSidebar;
   const codeProjects = codeProjectsSelected && !chatList;
   const mutes = useStore((s) => s.mutes);
-  const waitingChats = useMemo(() => codeProjects ? NO_CONVERSATIONS : ungroupedChats.filter((c) => waitsOnYou(c, mutes)), [codeProjects, ungroupedChats, mutes]);
-  const topRecent = useMemo(
-    () => codeProjects ? NO_CONVERSATIONS : recentRows(waitingChats.length ? ungroupedChats.filter((c) => !waitingChats.includes(c)) : ungroupedChats, recentCount, alwaysInRecent),
-    [codeProjects, ungroupedChats, waitingChats, recentCount],
+  // the chats past the cap, shown after a click on the row that folds them (this page only)
+  const [alwaysOpen, setAlwaysOpen] = useState(false);
+  const plan = useMemo(
+    () => codeProjects ? NO_PLAN : planRecent(ungroupedChats, recentCount, ALWAYS_SHOWN_CAP, (c) => alwaysKind(c, mutes), alwaysOpen),
+    [codeProjects, ungroupedChats, recentCount, mutes, alwaysOpen],
   );
+  if (alwaysOpen && !plan.foldAt) setAlwaysOpen(false);
+  const waitingChats = plan.waiting;
+  const topRecent = plan.recent;
   const activeChatId = activeKey.startsWith("j:") && activeKey !== "j:new" ? activeKey.slice(2) : undefined;
   const activeInDirections = directions.some((d) => d.id === activeChatId);
   const activeInTags = pinnedTagGroups.some((g) => g.items.some((c) => c.session_id === activeChatId));
@@ -489,9 +506,16 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       {allChatsCount}
     </SidebarFooterLink>
   );
+  // the cap's row (#28535): what it folds away, by kind; open, Show less in the same place
+  const alwaysFold = plan.foldAt && (
+    <button type="button" data-always-fold aria-expanded={alwaysOpen} onClick={() => setAlwaysOpen((open) => !open)} className="relative z-10 flex w-full sidebar-row items-center rounded-row px-2 text-left text-label font-medium text-ink-3 transition-colors hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11">
+      {alwaysOpen ? t("sidebar.show_less") : foldedLabel(plan.folded)}
+    </button>
+  );
   const recentContent = (
     <>
       {recent.map(recentRow)}
+      {plan.foldAt === "recent" && alwaysFold}
       {allChatsFooter}
     </>
   );
@@ -635,7 +659,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 {waitingChats.length > 0 && (
                   <div data-waiting-chats>
                     <SubHeading label={t("sidebar.waiting_chats")} />
-                    <div className="sidebar-indent">{waitingChats.map(waitingRow)}</div>
+                    <div className="sidebar-indent">
+                      {waitingChats.map(waitingRow)}
+                      {plan.foldAt === "waiting" && alwaysFold}
+                    </div>
                   </div>
                 )}
                 {hasRecentGroup ? (

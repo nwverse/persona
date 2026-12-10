@@ -485,6 +485,53 @@ describe("the leader conversations in the sidebar", () => {
       expect(rowIds()).toEqual(["lead-a", "lead-b", "c09", ...own.slice(0, 5)]);
     });
 
+    // the cap (#28535): 等你回复, running and unread chats show at most 12 together; a row folds the rest, by kind
+    const foldRow = () => host.querySelector<HTMLButtonElement>("button[data-always-fold]");
+    const nums = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, i) => `c${String(from - i).padStart(2, "0")}`);
+
+    it("folds what is past 12 into a row that says what it holds, shown in place by a click and folded again (#28535)", async () => {
+      // 2 waiting, 8 running, 4 unread: the last two unread ones the list reaches (c08, c07) fold
+      withStates({ ...Object.fromEntries(nums(20, 19).map((id) => [id, needsYou])), ...Object.fromEntries(nums(18, 11).map((id) => [id, working])), ...Object.fromEntries(nums(10, 7).map((id) => [id, unread])) });
+      await renderSidebar();
+      expect(waitingIds()).toEqual(["c20", "c19"]);
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "c20", "c19", "twin", "newest", "wx", "mine", ...nums(18, 9), "c06"]);
+      expect(foldRow()!.textContent).toBe(t("sidebar.more_always_unread", { count: 2 }));
+      expect(foldRow()!.getAttribute("aria-expanded")).toBe("false");
+      // at the end of Recent, before View all chats
+      expect(foldRow()!.nextElementSibling?.getAttribute("href")).toBe("/history");
+      act(() => foldRow()!.click());
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "c20", "c19", "twin", "newest", "wx", "mine", ...nums(18, 6)]);
+      expect(foldRow()!.textContent).toBe(t("sidebar.show_less"));
+      act(() => foldRow()!.click());
+      expect(rowIds()).not.toContain("c08");
+      expect(foldRow()!.textContent).toBe(t("sidebar.more_always_unread", { count: 2 }));
+    });
+
+    it("names each kind the row folds when they are mixed (#28535)", async () => {
+      // 13 running and 2 unread after them: one running and both unread fold
+      withStates({ ...Object.fromEntries(nums(20, 8).map((id) => [id, working])), ...Object.fromEntries(nums(7, 6).map((id) => [id, unread])) });
+      await renderSidebar();
+      const parts = [t("sidebar.always_part_running", { count: 1 }), t("sidebar.always_part_unread", { count: 2 })].join(t("sidebar.always_part_separator"));
+      expect(foldRow()!.textContent).toBe(t("sidebar.more_always_mixed", { count: 3, parts }));
+      expect(rowIds()).not.toContain("c08");
+    });
+
+    it("folds under 等你回复 when more than 12 chats wait on you (#28535)", async () => {
+      withStates({ ...Object.fromEntries(nums(20, 7).map((id) => [id, needsYou])), c05: working });
+      await renderSidebar();
+      expect(waitingIds()).toEqual(nums(20, 9));
+      expect(host.querySelector("[data-waiting-chats] button[data-always-fold]")!.textContent)
+        .toBe(t("sidebar.more_always_mixed", { count: 3, parts: [t("sidebar.always_part_waiting", { count: 2 }), t("sidebar.always_part_running", { count: 1 })].join(t("sidebar.always_part_separator")) }));
+      expect(rowIds()).not.toContain("c05");
+    });
+
+    it("draws no fold row while 12 or fewer wait on you, work or are unread (#28535)", async () => {
+      withStates(Object.fromEntries(nums(20, 9).map((id) => [id, working])));
+      await renderSidebar();
+      expect(foldRow()).toBeNull();
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "twin", "newest", "wx", "mine", ...nums(20, 9), "c08"]);
+    });
+
     it("has no Show more when the count covers every Recent chat", async () => {
       conversations = [...base, ...older.slice(0, 13)];
       setRecentCount(25);
