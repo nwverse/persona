@@ -470,7 +470,11 @@ func TestDistBudget(t *testing.T) {
 	// adds 254 B packed (498,339 B -> 498,593 B).
 	// Pairing out-of-order parallel GENERIC tool and plan results by step_index in `integrations/antigravity/lib/map.js`
 	// (#28668) adds 226 B packed (498,593 B -> 498,819 B).
-	const budget = 498_819
+	// Aborting in-flight refreshWaiting queries on offline and removed Desktop sessions in
+	// `integrations/antigravity/lib/desktop.js` (#28698) adds 34 B packed (498,819 B -> 498,853 B).
+	// Looping readSync across short reads in `integrations/antigravity/lib/media-guard.js` (#28767)
+	// adds 50 B packed (498,853 B -> 498,903 B).
+	const budget = 498_903
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
