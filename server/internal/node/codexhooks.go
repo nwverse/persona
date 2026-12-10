@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -39,6 +40,26 @@ func codexHookHandlerBinary(path string) bool {
 	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
 	name = strings.TrimSuffix(name, ".cmd")
 	return codexHookBinary(name) || name == codexHookLauncherBase
+}
+
+// codexHookCommandLineFor builds the session-scoped write-boundary hook command. Its declaration and trust are scoped
+// to one Codex session; the persistent observation hooks use codexHookCommandLine's stable launcher instead.
+func codexHookCommandLineFor(dir, bin, command string) string {
+	name := "persona-node"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	resolved := filepath.Join(dir, "bin", name)
+	if st, err := os.Stat(resolved); err != nil || !st.Mode().IsRegular() {
+		resolved = bin // selfProgram supplies the stable spelling of monolithic installs too.
+	}
+	quote := shellQuote
+	prefix := "exec " // Keep Codex as the hook's parent when its command shell is POSIX.
+	if runtime.GOOS == "windows" {
+		quote = func(arg string) string { return `"` + arg + `"` } // Codex uses cmd.exe /C on Windows.
+		prefix = ""
+	}
+	return prefix + quote(resolved) + " " + command + " " + nodeclient.HomeFlag + " " + quote(dir)
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {

@@ -30,6 +30,7 @@ import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useCodexThread, waitsForFirstMessage } from "../../lib/codex-waiting";
 import { useManualRead } from "../../lib/manual-read";
 import { foldRows } from "../../lib/folded-rows";
@@ -38,10 +39,11 @@ import { buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSA
 import { runStep, sameStep, turnDone, type RunStep } from "../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../lib/stable-lines";
 import { planProgress, workLineStyle } from "../../lib/work-groups";
-import { echoed, taggedSeen } from "../../lib/echo";
+import { echoed, taggedSeen, type Sent } from "../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../lib/undelivered";
 import { lazyPage } from "../../lib/lazy-page";
-import { acceptOutgoing, discardOutbox, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, placeFailed, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../lib/outbox";
+import { acceptOutgoing, discardOutbox, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, placeFailed, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../lib/outbox";
+import { effectiveRequestedModel } from "../../lib/model-change";
 import { apiOp } from "../../lib/ops";
 import { beginMessageSend, markMessageQueued, observeMessageItems, resumeMessageHandoff, settleMessageEcho, useMessageFeedback } from "../../lib/message-send";
 import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../lib/own-sends";
@@ -105,7 +107,7 @@ const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.C
 const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
 import { FoldRow } from "./FoldRow";
 import { ChatHeaderActions } from "./ChatHeaderActions";
-import { CONVERSATION_TASKS, resolveChatHeaderPlacement, type ChatHeaderPlacement } from "./conversation-header-placements";
+import { CONVERSATION_TASKS, projectConversationTasks, resolveChatHeaderPlacement, type ChatHeaderPlacement } from "./conversation-header-placements";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { mainDefault, subscribeModelLists, switchRefused } from "../../lib/session-models";
@@ -142,6 +144,7 @@ import type { MessageView } from "./land-message";
 import { applyConversationClear, publishTranscript, unpublishTranscript } from "./transcript-share";
 import { useEarlierStretches } from "./useEarlierStretches";
 import { dayRowKey, withDayDividers } from "./day-dividers";
+import type { AutoFreshSection } from "./AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "./mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
@@ -165,9 +168,8 @@ import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSea
 import type { SearchLoadOutcome } from "../../lib/chat-search-history";
 import { chatFiles } from "../../lib/mentions";
 import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
-import { MainRuntimeSlot } from "../assistant/MainRuntimeSlot";
+import { MainRotationSlot, MainRuntimeSlot } from "../assistant/MainRuntimeSlot";
 import { AssistantFace, CompactionStrip, useAssistantMenu } from "../assistant/AssistantChat";
-import { MainRotationNotice } from "../assistant/MainRotationNotice";
 import { PageBoundary } from "../PageBoundary";
 import { ViewLayer } from "../session/ViewLayer";
 import { conversationTitle } from "../assistant/conversations";
@@ -341,12 +343,45 @@ function visibleHistoryFront(scroller: HTMLElement, live: number, hasStretches: 
 }
 
 type ReadingPlace = { line: string; offset: number };
-type ReadingAnchor = ReadingPlace & { session: string; contentTop: number };
+type ReadingBlock = { element: HTMLElement; text: string; index: number; offset: number };
+type ReadingAnchor = ReadingPlace & { session: string; contentTop: number; block?: ReadingBlock };
+const REPLY_BLOCK = "[data-answer] :is(p, li, h1, h2, h3, h4, h5, h6, pre, table)";
 
 function chatLineRow(scroller: HTMLElement | null, line: string): HTMLElement | null {
   const key = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(line) : line.replace(/["\\]/g, "\\$&");
   const row = scroller?.querySelector(`[data-line="${key}"]`)?.firstElementChild;
   return row instanceof HTMLElement ? row : null;
+}
+
+function firstReplyBlock(row: HTMLElement, view: DOMRect): ReadingBlock | undefined {
+  const blocks = row.querySelectorAll<HTMLElement>(REPLY_BLOCK);
+  for (let index = 0; index < blocks.length; index++) {
+    const element = blocks[index];
+    const rect = element.getBoundingClientRect();
+    if (rect.top >= view.bottom) break;
+    if (rect.height && rect.bottom > view.top && element.textContent) {
+      return { element, text: element.textContent, index, offset: rect.top - view.top };
+    }
+  }
+  return undefined;
+}
+
+function currentReplyBlock(row: HTMLElement, block: ReadingBlock): HTMLElement | undefined {
+  if (row.contains(block.element) && block.element.textContent?.startsWith(block.text) && block.element.getBoundingClientRect().height) {
+    return block.element;
+  }
+  // Lazy rendering can replace a block. Match its words, using the previous position to disambiguate repeated text.
+  const blocks = [...row.querySelectorAll<HTMLElement>(REPLY_BLOCK)];
+  const matches = (element: HTMLElement | undefined) =>
+    element?.tagName === block.element.tagName && element.textContent === block.text && element.getBoundingClientRect().height > 0;
+  return matches(blocks[block.index]) ? blocks[block.index] : blocks.find(matches);
+}
+
+function readerScrollDelta(view: HTMLElement, lastTop: number, height: number): number {
+  const top = view.scrollTop;
+  const delta = top - lastTop;
+  // Chromium clamps the position when the scroll range shrinks under it.
+  return delta < 0 && top >= Math.max(0, height - view.clientHeight) ? 0 : delta;
 }
 
 interface Pending extends QueueCandidate {
@@ -368,6 +403,8 @@ interface Pending extends QueueCandidate {
   /** Dequeued from Session.queued before transcript echo arrived. */
   handoff?: boolean;
 }
+
+const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at });
 
 /** How many times a message held back for an ultracode change goes again before it is taken as not sent. */
 const ULTRACODE_SEND_TRIES = 4;
@@ -665,12 +702,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the list as pushed: its updated_at and rev are what tell the page it fell behind (useTranscript)
   const atEnd = useRef(true);
   const scrollMode = useRef<ScrollMode>("following");
+  const previewInput = useRef<Sent>(undefined);
   const isFollowing = useCallback(() => atEnd.current && scrollMode.current === "following", []);
   const onMainNewestItemsRequested = useCallback(() => {
     onNewestItemsRequested?.();
     warmMarkdown();
   }, [onNewestItemsRequested]);
-  const live = useTranscript(mid, sid, { starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant, idle, onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing });
+  const live = useTranscript(mid, sid, {
+    starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant,
+    idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
+    onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
+  });
   const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
   const clearTargetOnline = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.online);
@@ -807,6 +849,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // (not one this page still draws as sending: the row can come before the send's answer)
   const keptUndelivered = shownUndelivered(session, live.items, pending.map((p) => p.id));
   const outgoing = shownPending.length + visibleOutbox.filter((e) => e.state !== "failed").length;
+  const newestPending = shownPending.at(-1);
+  const newestOutbox = visibleOutbox.findLast((entry) => entry.state !== "failed");
+  previewInput.current = useMemo(() => newestOutbox && (!newestPending || newestOutbox.at >= newestPending.at)
+    ? outboxSent(newestOutbox) : newestPending && pendingSent(newestPending), [newestOutbox, newestPending]);
   const persona = usePersona();
   // what the chat slots are told (core/ChatSlots.tsx): this page's own id (the same chat may be open twice, a page and a
   // side panel), and who answers here
@@ -823,8 +869,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const endedThrough = live.streamEndedThrough;
   const inputAfterPreview = endedThrough !== undefined && endedThrough > 0 &&
     live.items.some((item) => item.seq > endedThrough && !item.queued && !item.withdrawn && isUserInput(item));
-  const streamEnded = live.streamEnded && !inputAfterPreview;
   const replyPreview = inputAfterPreview ? "" : live.streaming;
+  const streamEnded = !inputAfterPreview && (live.streamEnded || state === "needs_you" && Boolean(replyPreview));
   const [awaitNow, setAwaitNow] = useState(() => Date.now());
   // a message whose wait the hub took a stop for (#2450): it is no longer worked on, so Working… and Interrupt go at
   // once instead of after AWAIT_MS; a turn the hub reports later still shows through `state`
@@ -891,7 +937,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return () => clearTimeout(timer);
   }, [waitUntil]);
   const stopped = Boolean(stoppedTurn && stoppedTurn === lastSeg?.user?.id);
-  const canShowPreview = state !== "offline" && state !== "needs_you" && !stopped && !turnFailure;
+  const canShowPreview = state !== "offline" && !stopped && !turnFailure;
   const streaming = Boolean(replyPreview) && !streamEnded && (state === "working" || canShowPreview);
   const compacting = session?.compaction?.state === "running";
   // Compaction can report a working session before there is a reply to show.
@@ -1200,19 +1246,29 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }), [session?.cwd, skillManager, draftKey, assistant, sid, skillLauncher, skillEnvironment, collaborationRoles]);
   const reviewSource = useMemo(() => ({ sid: session?.session_id, assistant: Boolean(assistant) }), [session?.session_id, assistant]);
 
-  // a sent message stays as a "sending" bubble until the transcript has it (lib/echo.ts): an item the hub tied to it
-  // (any kind, a notice too), or else a latest user message with its words; one that answered one answers no other
-  const claimed = useRef(new Set<string>());
+  const deliveryEchoes = useCallback(() => [
+    ...segs.flatMap((seg) => seg.user && !seg.user.injected ? [seg.user] : []),
+    ...taggedSeen(live.items),
+  ], [segs, live.items]);
   useEffect(() => {
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
     // and not before this chat is known: a restored bubble's Retry posts without passing through deliver
     if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, pending.map((p) => p.id));
     observeMessageItems(mid, sid, live.items);
-    const users = [...segs.flatMap((seg) => (seg.user && !seg.user.injected ? [seg.user] : [])), ...taggedSeen(live.items)];
+    const users = deliveryEchoes();
     users.forEach((user) => acknowledgeLaunch(mid, sid, user));
     settleOutbox(mid, sid, users);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a transcript update supplies the delivery evidence
+  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
+
+  // Reconcile visible sending bubbles before paint so the reply moves to its saved turn with the echo.
+  const claimed = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    if (!pending.length && !outbox.length) return;
+    const users = deliveryEchoes();
+    if (outbox.length) settleOutbox(mid, sid, users);
     if (!pending.length) return;
-    const shown = echoed(pending, users, (p) => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at }), claimed.current);
+    const shown = echoed(pending, users, pendingSent, claimed.current);
     const drop = new Set([...shown].map((p) => p.id));
     const now = Date.now();
     for (const p of pending) {
@@ -1225,10 +1281,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // a sent one waits for its copy while the agent works and SENT_GRACE_MS after, as the outbox and the apps do: the
       // transcript can write it late (a long context compacted first, #1119); one held back for an ultracode change
       // waits as long as the turn does
-      return ps.filter((p) => !drop.has(p.id) && (p.queued || p.queueAccepted || p.waits || p.posting || state === "working" || now - (p.acceptedAt ?? p.at) < SENT_GRACE_MS));
+      const remaining = ps.filter((p) => !drop.has(p.id) && (p.queued || p.queueAccepted || p.waits || p.posting || state === "working" || now - (p.acceptedAt ?? p.at) < SENT_GRACE_MS));
+      return remaining.length === ps.length ? ps : remaining;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [segs, live.firstRead, refusedNoRow]);
+  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
   // A quiet transcript must not leave accepted bubbles forever. Reloads use the same stored deadline; local
   // composer bubbles retain their existing grace while the agent works. Never expire a POST still in flight.
@@ -1507,21 +1564,39 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       return;
     }
     const v = firstLineInView(el);
-    readingAnchor.current = v.line ? { session: sessionKey, line: v.line, offset: v.offset, contentTop: v.offset + el.scrollTop } : null;
+    const row = v.line && chatLineRow(el, v.line);
+    const block = row && firstReplyBlock(row, el.getBoundingClientRect()) || undefined;
+    readingAnchor.current = v.line ? { session: sessionKey, line: v.line, offset: v.offset, contentTop: v.offset + el.scrollTop, block } : null;
   }, [sessionKey]);
   const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number, changes: readonly SizeChange[] = []) => {
     // Compare content coordinates so a scroll that precedes its browser event is kept.
     const rowTop = row.getBoundingClientRect().top;
     const contentTop = rowTop - viewTop + el.scrollTop;
     const beforeRow = contentTop - saved.contentTop;
-    // Changes before the row are already measured. Keep the existing compensation inside a partially visible reply.
-    const withinView = changes.length ? shiftAbove(changes.filter((change) => change.top >= rowTop), viewTop + beforeRow) : 0;
-    const shift = beforeRow + withinView;
-    if (Math.abs(shift) < 0.5) return;
-    setScrollTop(el, el.scrollTop + shift);
+    const block = saved.block && currentReplyBlock(row, saved.block);
+    let shift: number;
+    let movement = 0;
+    if (saved.block && block) {
+      // The row's top stays put when work folds inside it. Restore the paragraph's screen offset
+      // from where Chromium put the viewport, including when it has already clamped the old position.
+      movement = readerScrollDelta(el, scrollWriter.current.lastTop, el.scrollHeight);
+      shift = block.getBoundingClientRect().top - viewTop - saved.block.offset + movement;
+      saved.block.element = block;
+    } else {
+      saved.block = undefined;
+      // Rows without rich reply blocks still use the measured resize of partially visible content.
+      const withinView = changes.length ? shiftAbove(changes.filter((change) => change.top >= rowTop), viewTop + beforeRow) : 0;
+      shift = beforeRow + withinView;
+    }
+    const moved = Math.abs(shift) >= 0.5;
+    if (moved) setScrollTop(el, el.scrollTop + shift);
+    else if (!block) return;
     saved.contentTop = contentTop;
     saved.offset = contentTop - el.scrollTop;
-  }, [setScrollTop]);
+    // A reader can move before the scroll event is delivered. If this write absorbed the event's
+    // delta, record the new reading position now.
+    if (moved && movement) captureReadingAnchor(el);
+  }, [captureReadingAnchor, setScrollTop]);
   const follow = useCallback((on: boolean) => {
     atEnd.current = on;
     setAway(!on);
@@ -1563,11 +1638,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
   } | null>(null);
-  const keepAssistantReadingRow = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
+  const restoreReadingAnchor = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
     const settled = settledHistory.current;
     const saved = readingAnchor.current;
     const row = scrollMode.current === "reading" && settled?.el === el &&
-      settled.assistantLines !== NO_DISPLAY_LINES && saved?.session === settled.session && chatLineRow(el, saved.line);
+      saved?.session === settled.session && (saved.block || settled.assistantLines !== NO_DISPLAY_LINES) &&
+      chatLineRow(el, saved.line);
     if (!saved || !row) return false;
     keepReadingRow(el, row, saved, viewTop, changes);
     return true;
@@ -1827,12 +1903,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (atEnd.current) setScrollTop(sc, height);
     else {
-      // Deferred Assistant activity can resize the timeline without resizing any transcript segment.
-      if (keepAssistantReadingRow(sc, viewTop, changes)) return;
+      // A paragraph can move within its own segment. Deferred activity can move whole rows.
+      if (restoreReadingAnchor(sc, viewTop, changes)) return;
       const shift = shiftAbove(changes, viewTop);
       if (shift) setScrollTop(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, keepAssistantReadingRow, setScrollTop]);
+  }, [holdLanding, restoreReadingAnchor, setScrollTop]);
   const sizes = useCallback(() => (resized.current ??= new ResizeObserver((entries) => {
       if (!scroller.current) return;
       compensate(segmentChanges(entries, heights.current));
@@ -2021,11 +2097,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!el) return;
     const height = el.scrollHeight;
     const settled = settledHistory.current;
-    const delta = el.scrollTop - scrollWriter.current.lastTop;
+    const delta = readerScrollDelta(el, scrollWriter.current.lastTop, height);
     if (settled?.el === el && settled.height !== height) {
       settled.height = height;
-      // A scroll event can arrive before the resize observer that would correct the reading row.
-      keepAssistantReadingRow(el, el.getBoundingClientRect().top);
+      // Apply layout compensation before this scroll event captures a fresh anchor.
+      restoreReadingAnchor(el, el.getBoundingClientRect().top);
     }
     const gap = height - el.scrollTop - el.clientHeight;
     scrollWriter.current.lastTop = el.scrollTop;
@@ -2043,7 +2119,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       setScrollTop(el, height);
     }
     if (returnPlace && !atEnd.current && delta < 0 && gap > CHAT_PLACE_BOTTOM_GAP) dismissReturnPlace();
-    captureReadingAnchor(el);
+    if (delta || scrollMode.current !== "reading" || !readingAnchor.current?.block) captureReadingAnchor(el);
     loadEarlierNearTop(delta < 0);
   };
 
@@ -2643,7 +2719,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const compactingTail = compactingOnly && !detached && !viewingHistory;
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
-  const askedModel = liveModelState ? session?.requested_model : undefined;
+  const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const allLines = useMemo(
@@ -2854,10 +2930,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [modes, mid, sid, dayRows, tr.hasMore, earlier.stretches.length, earlier.liveItems],
   );
   const feedFrom = assistant ? historyFrom : undefined;
-  const assistantLines = useMemo(
-    () => (assistant && !holdUnanchoredFeed ? displayLines(lines, quiet.timelineFeed, feedFrom) : NO_DISPLAY_LINES),
-    [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom],
-  );
+  const sectionScope = !embedded && !chrome && !notFound && !archivedHere && !readOnlySession && !viewingHistory && !detached &&
+    (isMain || isDirectionLeader) && assistantInfo?.auto_fresh_segment?.enabled && skillManager && assistantInfo.manager === skillManager
+    ? JSON.stringify([skillManager, draftKey, live.clearFloorSeq]) : undefined;
+  const [autoFreshSection, setAutoFreshSection] = useState<AutoFreshSection>();
+  const section = autoFreshSection?.scope === sectionScope ? autoFreshSection : undefined;
+  const oldestSectionSeq = live.firstRead && !live.replacing ? (tr.hasMore ? firstLiveSeq : 0) : Infinity;
+  const assistantLines = useMemo(() => {
+    if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
+    const rows = displayLines(lines, quiet.timelineFeed, feedFrom);
+    return section ? section.insertDivider(rows, oldestSectionSeq, section) : rows;
+  }, [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom, section, oldestSectionSeq]);
   const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
@@ -2865,6 +2948,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const timelineHasVisibleRows = assistant ? groupedAssistantLines.length > 0 : chatRows.length > 0;
   // where each card answer sits against its card (plan B, CardReplyNote): a day divider does not come between them
   const cardPlaces = useMemo(() => cardReplyPlaces(groupedAssistantLines.flatMap((d) => (d.kind === "day" ? [] : [d.kind === "chat" ? d.line : null]))), [groupedAssistantLines]);
+
+  // A pending send or a folded background round owns its own working state, leaving the previous reply's bar usable.
+  const busySegment = useMemo(() => {
+    if (!lastLive || outgoing) return undefined;
+    const index = lines.findLastIndex((line) => line.kind === "segment");
+    if (index < 0) return undefined;
+    if (lines.slice(index + 1).some((line) => line.kind === "supervision" && line.live)) return undefined;
+    return lines[index].id;
+  }, [lastLive, outgoing, lines]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -2934,7 +3026,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       land(row, place.offset);
     } else if (canPinEndInLayout(scrollMode.current) && !gliding.current && scrollMode.current !== "jumping_to_end") {
       pinEnd();
-    } else if (historyRewritten || (!gliding.current && !anchor.current && scrollMode.current !== "jumping_to_end" && (prepended || tailReconciled || rowsChanged))) {
+    } else if (historyRewritten || (!gliding.current && !anchor.current && scrollMode.current !== "jumping_to_end" &&
+      (prepended || tailReconciled || rowsChanged || scrollMode.current === "reading" && readingAnchor.current?.block))) {
       // Transcript frames and feed entries can insert above the reading row without changing the first seq. Measure
       // the row's offset when either changes. A held jump wins, and the resize observer keeps the same offset as sizes settle.
       const held = !historyRewritten && landing.current;
@@ -2943,7 +3036,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (held && (held.row instanceof Range ? held.row.startContainer : held.row).isConnected) {
         if (alignRow(held.row, held.at)) holdLanding(1200);
       } else if (savedAnchor && anchorRow) {
-        if (assistant && !historyRewritten) keepReadingRow(el, anchorRow, savedAnchor, el.getBoundingClientRect().top);
+        if (!historyRewritten && (assistant || savedAnchor.block)) keepReadingRow(el, anchorRow, savedAnchor, el.getBoundingClientRect().top);
         else if (alignRow(anchorRow, savedAnchor.offset) || historyRewritten) land(anchorRow, savedAnchor.offset);
       } else if (!historyRewritten && prepended) {
         setScrollTop(el, el.scrollTop + height - prevHistory.height);
@@ -2956,22 +3049,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
-  }, [scrollEl, tr.items, assistant, assistantLines, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, tr.streaming, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isMain, live.firstRead]);
+  }, [scrollEl, tr.items, assistant, assistantLines, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isMain, live.firstRead]);
 
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
-  // A pending send belongs to the next exchange. Keep the completed reply and its translation usable
-  // until that prompt reaches the transcript, matching chatLines' outgoing guard above.
-  // A running background supervision round folds into one top-level `supervision` line placed after the owner's
-  // finished exchange, so the last top-level segment is that already-finished reply. It must not be marked busy:
-  // doing so removes its ReplyBar and translation/actions for the whole patrol (#todo). The round's own segments
-  // render inside the supervision line and never receive this marker.
-  const busySegment = useMemo(() => {
-    if (!lastLive || outgoing) return undefined;
-    const index = lines.findLastIndex((line) => line.kind === "segment");
-    if (index < 0) return undefined;
-    if (lines.slice(index + 1).some((line) => line.kind === "supervision" && line.live)) return undefined;
-    return lines[index].id;
-  }, [lastLive, outgoing, lines]);
   // the last two exchanges are always drawn (the one going on, the one just done); those before them skip drawing while
   // off screen (SegmentView `offscreen`). Not on a touch-only screen: a script moving the view (keeping it still as one
   // is drawn) can stop a fling there.
@@ -3502,9 +3582,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Before the prompt's echo arrives, its reply follows the local bubble instead of replacing the last saved answer.
   const timelinePreview = backgroundTail ? undefined : replyPreview || undefined;
   const endedPreview = streamEnded && canShowPreview;
-  const pendingReply = !detached && !viewingHistory && outgoing > 0 && timelinePreview && (streaming || endedPreview);
+  const previewLine = endedPreview ? lines.findLast((line) => line.kind === "segment" || line.kind === "supervision") : undefined;
+  const pendingReply = !detached && !viewingHistory && timelinePreview &&
+    (outgoing > 0 ? streaming || endedPreview : endedPreview && !previewLine);
   const wordsFor = (line: ChatLine) => !detached && !outgoing && (line.kind === "segment" || line.kind === "supervision") &&
-    (line.live && streaming || line === lastLine && endedPreview) ? timelinePreview : undefined;
+    (line.live && streaming || line === previewLine) ? timelinePreview : undefined;
   // "Retry" on the error banner and the failure note: sends "continue" alone, not what is in the box. Whether it went:
   // deliver can refuse without leaving a bubble (the setup gate, a row that cannot send, a refused launcher switch)
   const retry = useCallback(() => deliver({ text: t("chat-chatview.continue_text"), images: [] }, uuid()), [deliver]);
@@ -4261,13 +4343,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         </Suspense>
       )}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
-      {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
-      {!embedded && !chrome && !notFound && !archivedHere && !readOnlySession && (isMain || isDirectionLeader) &&
-        assistantInfo?.auto_fresh_segment?.enabled && skillManager && assistantInfo.manager === skillManager && (
-          <Suspense fallback={null}>
-            <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} history={live.history} clearFloorSeq={live.clearFloorSeq} />
-          </Suspense>
-        )}
+      {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
@@ -4359,6 +4435,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <ChatActionsContext.Provider value={actions}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
           <div data-chat-content className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
+            {sectionScope && skillManager && <Suspense fallback={null}>
+              <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} scope={sectionScope} history={live.history} onSection={setAutoFreshSection} />
+            </Suspense>}
             {session?.start_error && (session.start_error_code ? (
               // a refusal with a code (#1642): the hub's whole sentence in the user's language, its remedy last, under a title
               <div role="alert" data-testid="start-error-coded" className="rounded-control bg-inset px-3 py-2 text-[13px]">
@@ -4461,6 +4540,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                       <QuickResultCard key={d.id} result={d.result} />
                     ) : d.kind === "day" ? (
                       <DayLine key={d.id} date={d.date} />
+                    ) : d.kind === "auto_section" ? (
+                      d.divider
                     ) : d.line.id === bannerError?.id ? null : (
                       <ChatLineView
                         key={d.id}
@@ -5110,7 +5191,10 @@ export const Header = memo(function Header({
     observer.observe(header, { box: "border-box" });
     return () => observer.disconnect();
   }, []);
-  const { compact, toolbar, overflow } = resolveChatHeaderPlacement(logicalWidth, placement);
+  const publicPlacements = usePublicUIPlacements();
+  const projectedPlacements = useMemo(() => publicPlacements &&
+    projectConversationTasks(publicPlacements.layout, publicPlacements.recommendation), [publicPlacements]);
+  const { compact, toolbar, overflow } = resolveChatHeaderPlacement(logicalWidth, placement, projectedPlacements);
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const menu = useMenu();

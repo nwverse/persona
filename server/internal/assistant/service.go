@@ -59,6 +59,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
@@ -446,7 +447,7 @@ type Service struct {
 	noInfoTag      bool
 	background     backgroundBook         // supervise_background.go
 	autoRuns       autoReviewBook         // supervise_autoreview.go
-	sessionReviews sessionReviewBook      // agents_session_review.go
+	sessionReviews sessionReviewRef       // sessionreview_wire.go: the independent session reviews (assistant/sessionreview)
 	reports        reportBook             // reports.go
 	dispatch       dispatchBook           // dispatch.go: dispatch_start, dispatch_read
 	admission      admissionBook          // admission.go: execution-agent resource and direction gate
@@ -634,7 +635,7 @@ func New(o Options) *Service {
 	}
 	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf)
 	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
-	s.commandGate = commandgate.New(commandGateHost{s})
+	s.commandGate = commandgate.New(commandGateHost{s}, s.mcpChanges.Notify)
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
@@ -679,6 +680,7 @@ func New(o Options) *Service {
 	s.dispatchGuardRoutes()  // dispatch_guard.go
 	s.toolVisibilityRoutes()
 	s.capabilityRoutes()
+	settings.ToolSurfaceRoutes(s.handle, s)
 	s.startPresetRoutes()
 	s.startDefaultsRoutes()    // start_defaults_routes.go
 	s.machineResourcesRoutes() // machine_resources_routes.go
@@ -737,7 +739,10 @@ func New(o Options) *Service {
 	s.agentRoutes()
 	s.sessionReviewRoutes()
 	s.workspaceBoardRoutes()
-	s.navigationRoutes() // navigation.go: the page the apps open on
+	s.navigationRoutes()
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, func(ctx context.Context, event assistantwire.UIPlacementInvalidation) {
+		s.broadcastEvent(ctx, assistantwire.UIPlacementChangedEvent{Type: assistantwire.UIPlacementChangedType, UIPlacementInvalidation: event})
+	}, upgradePlacementBaseline)
 	s.webFontRoutes()
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -821,6 +826,11 @@ func (s *Service) store() Store {
 		return (*fn)()
 	}
 	return nil
+}
+
+func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
+	st, _ := s.store().(uiplacementshttp.Store)
+	return st
 }
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
