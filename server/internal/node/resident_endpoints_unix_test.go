@@ -44,7 +44,7 @@ func TestResidentEndpointsSurviveManagerChanges(t *testing.T) {
 	}
 	rh := r.node.Load().runtimeHost
 	rt := dialRuntimeAt(t, config.RuntimePath, withInstance(agyTestHello("agy"), "resident-agy"))
-	registration := rh.reg.byRuntime("agy")
+	registration := lookupTestRuntime(rh.reg, "agy")
 	if registration == nil {
 		t.Fatal("agy hello did not register")
 	}
@@ -55,7 +55,7 @@ func TestResidentEndpointsSurviveManagerChanges(t *testing.T) {
 				t.Fatalf("manager transition rebound %s", path)
 			}
 		}
-		if rh.reg.byRuntime("agy") != registration {
+		if lookupTestRuntime(rh.reg, "agy") != registration {
 			t.Fatal("agy registered again during a manager transition")
 		}
 	}

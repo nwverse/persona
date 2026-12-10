@@ -52,6 +52,12 @@ func testRuntimeHost(t testing.TB, version, path string) *RuntimeHost {
 	return NewRuntimeHost(version, filepath.Dir(path), path)
 }
 
+func lookupTestRuntime(reg *runtimeRegistry, id string) *runtimeConn {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.byRuntime(id)
+}
+
 // listenTestRuntime isolates the runtime protocol fixtures from the manager
 // and hook endpoints. Production starts runtime acceptance with its owner.
 func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {

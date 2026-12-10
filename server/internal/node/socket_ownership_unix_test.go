@@ -240,7 +240,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	callCtx, end := context.WithTimeout(ctx, 3*time.Second)
 	defer end()
 	var models map[string]string
-	if err := rh.reg.byRuntime("agy").peer.Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
+	if err := lookupTestRuntime(rh.reg, "agy").peer.Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
 		t.Fatalf("first business request on the new stream: %v, %v", models, err)
 	}
 	t.Logf("runtime path repaired at %v, agy hello at %v, first model request at %v", repaired, registered, time.Since(began))
