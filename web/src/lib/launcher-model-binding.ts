@@ -94,13 +94,17 @@ export function launcherBindingState(
     : undefined;
   // A canonical patch identical to the saved binding is not a rewrite; emitting it would loop the canonical effect.
   const legacy = canonicalPatch
-    && !(keepEffortField && canonicalPatch.model === model && canonicalPatch.effort === effort)
+    && !(canonicalPatch.model === model && canonicalPatch.effort === effort)
     ? canonicalPatch
     : undefined;
   const value = preserveEmptyEffort && emptyEffort ? effort : resolvedValue;
-  const defaultEffort = variants
-    ? levelOf(model ? recommended(variants) : levelModel(variants, followed.effort) ?? variant!)
-    : followed.effort || selected?.default_effort;
+  // An empty/off/none state must not label the follow-default option with the variant's recommended level;
+  // the caller supplies the truthful resolved default instead.
+  const defaultEffort = preserveEmptyEffort && emptyEffort
+    ? undefined
+    : variants
+      ? levelOf(model ? recommended(variants) : levelModel(variants, followed.effort) ?? variant!)
+      : followed.effort || selected?.default_effort;
   const choices = variants
     ? effortOrder.filter((level) => levelModel(variants, level))
     : selected && !selected.custom
@@ -122,7 +126,6 @@ export function launcherBindingState(
         if (preserveEmptyEffort && emptyEffort) return { model: choice.id, effort };
         return keepEffortField ? { model: choice.id, effort: choice.default_effort ?? "" } : asVariant(choice);
       }
-      if (preserveEmptyEffort && emptyEffort) return { model: next, effort };
       // Leaving a variant family drops the level folded into the old model id for purpose bindings.
       if (keepEffortField && variants && effort && !emptyEffort) return { model: next, effort: "" };
       return { model: next };

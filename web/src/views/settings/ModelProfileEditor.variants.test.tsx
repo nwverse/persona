@@ -27,6 +27,11 @@ const delegatePurpose: ModelPurpose = {
   override: {}, effective: {}, fields: ["provider", "model", "effort"],
   provider_ids: providers.map((provider) => provider.id),
 };
+// A catalog default that already carries a concrete level, so it differs from the profile resolution (off).
+const delegateInheritedPurpose: ModelPurpose = {
+  ...delegatePurpose,
+  effective: { provider: "launcher.agy", model: `${neon}-medium`, effort: "medium" },
+};
 
 let host: HTMLDivElement;
 let root: Root;
@@ -39,11 +44,13 @@ const modelPicker = (scope: ParentNode) =>
   [...scope.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].filter((node) => !node.closest("[data-launcher-extra-fields]")).at(-1)!;
 const saveButton = () =>
   [...host.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent === t("settings-modelprofiles.save"))!;
+const followDefaultOffLabel = () =>
+  t("settings-modelconfiguration.api_effort_inherit", { effort: t("settings-modelconfiguration.api_effort_off") });
 
-async function render(profile: Partial<ModelProfile>, revision = 2) {
+async function render(profile: Partial<ModelProfile>, revision = 2, purposesList: ModelPurpose[] = [purpose, delegatePurpose]) {
   await act(async () => root.render(<ModelProfileEditor manager="assistant" revision={revision}
     profile={{ id: "test-profile", name: "Test profile", changes: [], ...profile }}
-    purposes={[purpose, delegatePurpose]} providers={providers} busy={false} error="" conflict={false}
+    purposes={purposesList} providers={providers} busy={false} error="" conflict={false}
     onSave={saved} onReload={async () => {}} onCancel={() => {}} />));
 }
 
@@ -388,4 +395,28 @@ it("saves an explicitly chosen agent.delegate level and stays stable after reope
   expect(saved.mock.calls.at(-1)?.[0]?.purposes?.["agent.delegate"]).toEqual({
     provider: "launcher.agy", model: `${neon}-high`, effort: "high",
   });
+});
+
+it("labels the follow-default option with Off for a stored explicit off token", async () => {
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+  });
+  await settle();
+  const select = effort(card("purpose-agent.delegate"));
+  expect(select.value).toBe("off");
+  // The empty follow-default option must not inherit the variant's recommended Medium level.
+  expect(select.options[0]?.textContent).toBe(followDefaultOffLabel());
+});
+
+it("uses the resolved off effort for the default label when inherited effort differs", async () => {
+  // The catalog default inherits Medium, while the profile resolution is Off; the saved binding is empty.
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium` } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+  }, 2, [purpose, delegateInheritedPurpose]);
+  await settle();
+  const select = effort(card("purpose-agent.delegate"));
+  expect(select.value).toBe("");
+  expect(select.options[0]?.textContent).toBe(followDefaultOffLabel());
 });

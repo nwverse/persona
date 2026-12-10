@@ -688,9 +688,6 @@ function PurposeBindingCard({
     keepEffortField: true,
     preserveEmptyEffort: allowOff,
   });
-  // ProfileEffortSelect prefers the helper's variant-recommended default effort over the parent
-  // default. For an empty allow-off choice the resolved default (e.g. Off) must win instead.
-  const effortBinding = allowOff && !entry.effort ? { ...binding, defaultEffort: undefined } : binding;
   useCanonicalLauncherBinding(binding.legacy, onChange);
 
   const activeModel = (binding.model || followed.model || "").trim();
@@ -844,7 +841,7 @@ function PurposeBindingCard({
           {(effortAllowed || entry.effort) && !isOrch && (
             <ProfileEffortSelect
               chosen={chosen}
-              launcherBinding={effortBinding}
+              launcherBinding={binding}
               discoveredModels={apiModels.models}
               model={entry.model}
               followed={followed}

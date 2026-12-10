@@ -105,6 +105,7 @@ describe("launcher model and effort bindings", () => {
       const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "" }, {}, preserveEmpty);
       expect(state.legacy).toBeUndefined();
       expect(state.value).toBe("");
+      expect(state.defaultEffort).toBeUndefined();
       // The model id still follows the existing sibling rule (the saved suffix level is medium),
       // but the effort stays empty instead of becoming the picked sibling's default.
       expect(state.pickModel(`${neon}-high`)).toEqual({ model: `${neon}-medium`, effort: "" });
@@ -114,6 +115,7 @@ describe("launcher model and effort bindings", () => {
       const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: token }, {}, preserveEmpty);
       expect(state.legacy).toBeUndefined();
       expect(state.value).toBe(token);
+      expect(state.defaultEffort).toBeUndefined();
       expect(state.pickModel(`${neon}-high`)).toMatchObject({ effort: token });
     });
 
