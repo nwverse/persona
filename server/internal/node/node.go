@@ -403,7 +403,9 @@ type Node struct {
 	usageRetried map[string]time.Time
 
 	// agyIdle*: Antigravity idle auto-compaction policy, per-session idle tracking, and hub-reported pending
-	// interaction session IDs (agy_idle_compact.go).
+	// interaction session IDs (agy_idle_compact.go). agyIdlePolicyMu serializes policy disk load/persist and is
+	// always acquired before agyIdleMu.
+	agyIdlePolicyMu     sync.Mutex
 	agyIdleMu           sync.Mutex
 	agyIdleClock        func() time.Time // nil uses time.Now (tests override per-node)
 	agyIdlePolicy       *assistantwire.AgyIdleCompaction
@@ -808,7 +810,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 
 	n.cdirs.report = func(dirs []string) { _ = n.peer.Notify("claude.dirs", map[string]any{"dirs": dirs}) }
 	go n.watchClaudePlugin(ctx) // claudeplugin.go
-	go n.watchOrcaEngine(ctx)   // orcaengine.go
+	n.engRep.extraKick = make(chan struct{}, 1)
+	go n.watchEngineReports(ctx) // orcaengine.go
 	n.codices.report = func(cfg proto.CodexConfig) { _ = n.peer.Notify("codex.inventory", cfg) }
 	go n.runCodex(ctx)
 	var adopted []*assistantProc
@@ -1892,8 +1895,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"engine": n.engine(), "hosts": c.Hosts, "default": c.Default}, nil
 	case "node.configure":
 		var c struct {
-			// HubFeatures comes from the authenticated hub through devices.connected. Partial
-			// configuration updates omit it; a full handover without it means an older hub.
+			// HubFeatures comes from the hub at handoff or when a live module changes. A full handoff without
+			// it means an older hub, and other partial configuration updates leave it alone.
 			HubFeatures *[]string `json:"hub_features"`
 			ClaudeDirs  []string  `json:"claude_dirs"`
 			// ClaudeConfigDirs: the configured subset of ClaudeDirs, when the hub names it (claudedirs.go, #17288).
@@ -2014,7 +2017,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
 		}
-		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil) { // partial updates leave the directories
+		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
+			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
+			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {

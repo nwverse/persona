@@ -117,8 +117,8 @@ var movedClusters = []struct {
 	// The conversation switch book (#7891): the conversations_switch tool and routes, the durable batches of logical
 	// switches, restore and cancel, the wake, and the marks the automatic batches carry. convswitch_wire.go is the
 	// root's side of that boundary, and the automatic batches that stay in the root (limit_fallback.go,
-	// machine_fallback.go, auto_fresh_segment.go, models_lark_agent_existing.go) match no prefix; the root's
-	// conversations_switch_*_test.go integration tests are tests, which this check does not read.
+	// machine_fallback.go, models_lark_agent_existing.go; the idle rotation is assistant/autofresh's) match no prefix;
+	// the root's conversations_switch_*_test.go integration tests are tests, which this check does not read.
 	{"assistant", "assistant/convswitch", []string{"conversations_switch"}, nil},
 	// The chat search index (#7891): the index, its sweep and reads, the dropped conversations' rows and the search
 	// route. The root keeps search_reindex.go (emptying the index from the command line) and
@@ -168,6 +168,41 @@ var movedClusters = []struct {
 	// the fleet's side of a restored card and the root's own families' executors) is the root's side and matches no
 	// prefix; the root's restart tests keep their files' names.
 	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, nil},
+	// The Inbox's chat visibility boundary on the model's tool calls (#7891): which source a chat tool reads, the veto
+	// before an Inbox conversation's call and the filter on a global search's or chat list's result. inbox_visibility.go
+	// (the Host, and the Inbox's side of the boundary, which reads and writes the Inbox's book under its lock) stays in
+	// the root and matches neither prefix; the root's integration tests keep their files' names.
+	{"assistant", "assistant/inboxvisibility", []string{"inbox_visibility_tools", "inbox_visibility_results"}, nil},
+	// The memory dreaming (#7891): the loop that settles the runs a restart left open and runs the preferences and the
+	// style passes, and the review routes of the runs and the proposals. memorydream_wire.go (the Host, the two privacy
+	// gates, the settings switch and the forwarders service_run.go, profile.go and settings_tool.go call) is the
+	// root's side and matches no prefix; the root's integration tests keep their files' names. The names are the
+	// set's own in the root: the component exports Store and Snapshot, which the root also declares (the platform's
+	// Store, the hub's Snapshot).
+	{"assistant", "assistant/memorydream", []string{"memory_dream"}, []string{
+		"memoryDreamProgress", "memoryDreamRun", "memoryDreamChange", "memoryDreamSource", "memoryDreamKind",
+		"memoryDreamState", "memoryDreamReason", "memoryDreamWriteState", "memoryDreamKey", "dreamStyle",
+		"dreamNoChange", "dreamChanged", "dreamFailed", "dreamModel", "dreamMemory", "dreamInterrupted",
+		"dreamWriteUndone", "dreamWriteConflict", "dreamWriteMissing", "dreamBinding", "newDreamBinding", "dreamHost",
+		"memoryDreamStyleKey", "memoryDreamStyleTimeout", "memoryDreamStyleInterval", "memoryDreamStyleMinEdits",
+		"memoryDreamStyleMaxEntities", "memoryDreamStyleMaxDiffs", "memoryDreamStyleMaxPages",
+		"memoryDreamStyleMaxWatermarks", "memoryDreamStyleLookbackDays", "memoryDreamSentStore",
+		"memoryDreamStyleProgress", "memoryDreamStyleEntityState", "dreamStyleEditRow", "dreamStyleEntityRef",
+		"dreamStyleCandidate", "dreamBoundaryBucket", "parseDreamStyleEditRow", "extractDreamStyleTarget",
+		"isDreamStyleNoisePayload", "cleanDreamStyleDiffSide", "cleanDreamStyleDiffPair", "resolveDreamStyleEntity",
+		"expandDreamStylePeopleSiblingsStrict", "verifyDreamStyleProposalRecord", "listMemoryDreamProposals",
+		"approveMemoryDreamProposal", "rejectMemoryDreamProposal", "dreamStyleCheckpointKey", "dreamStyleMaxEntities"}},
+	// The main conversation's silent-round unread cache (#7891): the cache, the bounded scan of the conversation's tail
+	// off the node's read loop, and the main row's decoration from a verdict. convattention_wire.go (the Host, the
+	// accessor and the scan's page bound under the name supervise_owner_result.go reads) and conversation_fanout.go stay
+	// in the root and match no prefix here; the root's integration tests keep their files' names.
+	{"assistant", "assistant/convattention", []string{"conversation_attention"}, nil},
+	// The idle fresh_segment rotation (#7891): the minute loop and its sweep, the fences, the segment probe, the
+	// automatic switch batch, what a settled batch leaves and the last rotation's receipt. autofresh_wire.go (the Host,
+	// the policy read from the settings and the manager's config, and the loop's forwarder) and
+	// auto_fresh_segment_settings.go stay in the root and match no prefix; the root's integration tests keep their
+	// files' names.
+	{"assistant", "assistant/autofresh", []string{"auto_fresh_segment.go"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
