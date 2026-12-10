@@ -1962,7 +1962,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					b.stuck[id] = msg // the next drain takes another one first (pickLocked)
 				}
 			}
-			if validationDeferred {
+			if validationDeferred && len(b.st.Queue[id]) > 1 {
 				now := b.clock()
 				b.recordMsgFailedLocked(id, msg, now)
 				// The selected digest waits while the queue considers any eligible siblings.
