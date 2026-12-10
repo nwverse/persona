@@ -18,9 +18,9 @@
 # before the move and call the root's one-line forwarders handleTodoAndTask, handleTask, putTaskQuiet, ownerTaskID,
 # taskItemRequest, writeTaskItemNotFound and taskCapabilities; the moved task_writes.go calls the package's own
 # WithKernel instead of importing routes; the rewrite's host.go gives way to routes/host.go (the Host over platform.Base
-# and platform.Routes, Component and New), whose platform import is internal/assistant/platform; reads.go's package doc
-# names the write routes; routes/shared.go (the copies the ident lines below name, each naming its source); and the doc
-# comments of the exported names. The component's own tests on the platform's fake base come in the next commit.
+# and platform.Routes, Component and New), whose platform import is internal/assistant/platform; routes/shared.go (the
+# copies the ident lines below name, each naming its source); and the doc comments of the exported names. The
+# component's own tests on the platform's fake base come in the next commit.
 #
 # What stays in the root, and why: the root's own part of the writes and links in taskroutes_wire.go: the task as
 # written (taskWritten, writeTaskReply, from the root's Todo), the inbox commit and change (CommitInboxTask,
