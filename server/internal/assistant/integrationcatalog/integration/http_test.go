@@ -268,7 +268,7 @@ func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 			t.Fatalf("%s must resolve to the same detail as %s", alias, canonical)
 		}
 	}
-	path := filepath.Join("..", "..", "..", "..", "spec", "fixtures", "integrations-projection", "builtin-details.json")
+	path := filepath.Join("..", "..", "..", "..", "..", "spec", "fixtures", "integrations-projection", "builtin-details.json")
 	got, err := json.MarshalIndent(views, "", "  ")
 	if err != nil {
 		t.Fatal(err)
