@@ -81,8 +81,8 @@ func (h convswitchHost) FailoverEligibleOffline(ctx context.Context, machine str
 	return h.s.isFailoverEligibleOffline(ctx, machine, sid)
 }
 
-// FallbacksLocked moves the root's automatic batches on, each in turn: the usage-limit fallbacks, the cross-machine
-// failovers and the idle fresh_segment rotations.
+// FallbacksLocked moves the automatic batches on, each in turn: the usage-limit fallbacks, the cross-machine
+// failovers and the idle fresh_segment rotations (autofresh's SettleLocked).
 func (h convswitchHost) FallbacksLocked(ctx context.Context, state *convswitch.ConversationSwitchState, now time.Time) bool {
 	changed := h.s.limitFallbacksLocked(ctx, state, now)
 	if h.s.machineFallbacksLocked(ctx, state, now) {
