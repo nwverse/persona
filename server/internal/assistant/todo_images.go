@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -189,6 +192,19 @@ func (s *Service) decisionImageContent(ctx context.Context, todoID, imageID stri
 			ask.VisualEvidence == nil || index >= len(ask.VisualEvidence.Screenshots) || s.askPolicyBlocked(ctx, task, ask) {
 			continue
 		}
+		if st, ok := s.store().(interface {
+			DecisionImageContent(context.Context, string, string, int) (db.DecisionImage, error)
+		}); ok {
+			if im, storedErr := st.DecisionImageContent(ctx, todoID, at.Format(time.RFC3339Nano), index); storedErr == nil {
+				if mime, _, valid := botcard.DetectImageMIME(im.Data); valid {
+					return db.TodoImage{Mime: mime, Name: im.Name, Data: im.Data}, nil
+				}
+			} else if !errors.Is(storedErr, db.ErrTodoImageNotFound) {
+				return db.TodoImage{}, storedErr
+			}
+		}
+		// Legacy asks without committed bytes keep one best-effort source read. New decisions
+		// always have a row for successfully preflighted bytes and never depend on /tmp here.
 		readCtx, cancel := context.WithTimeout(ctx, visualEvidencePerImageTimeout)
 		shot := ask.VisualEvidence.Screenshots[index]
 		_, data, _, err := s.readVisualScreenshotBytes(readCtx, task, shot)
@@ -250,4 +266,60 @@ func todoProtoImages(rows []db.TodoImage) []proto.Image {
 			Size: len(row.Data), Width: row.Width, Height: row.Height})
 	}
 	return out
+}
+
+// todoEvidenceAddArgs is one explicit, task-scoped screenshot import. There is no directory
+// listing, glob, cross-task destination or arbitrary byte payload.
+type todoEvidenceAddArgs struct {
+	TodoID    string `json:"todo_id"`
+	Path      string `json:"path"`
+	MachineID string `json:"machine_id,omitempty"`
+	Label     string `json:"label,omitempty"`
+}
+
+// toolTodoEvidenceAdd copies one validated image into private task evidence storage. The caller
+// must be able to review the task; the same roots, privacy gate, magic-byte and size limits as
+// decision screenshots apply. The returned pending evidence id is usable only by that task.
+func (s *Service) toolTodoEvidenceAdd(ctx context.Context, self string, args json.RawMessage) (string, error) {
+	var a todoEvidenceAddArgs
+	if err := json.Unmarshal(args, &a); err != nil {
+		return "", fmt.Errorf("arguments: %w", err)
+	}
+	a.TodoID, a.Path, a.MachineID = strings.TrimSpace(a.TodoID), strings.TrimSpace(a.Path), strings.TrimSpace(a.MachineID)
+	if a.TodoID == "" || a.Path == "" {
+		return "", errors.New("todo_id and path are required")
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return "", err
+	}
+	t, ok := s.todoNow(a.TodoID)
+	if !ok {
+		return "", fmt.Errorf("no task %q", a.TodoID)
+	}
+	if !s.canReviewLedger(ctx, self, t, t.Supervision) {
+		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
+	}
+	if s.askPolicyBlocked(ctx, t, &acceptAsk{}) {
+		return "", errors.New("task privacy/isolation policy blocks importing evidence")
+	}
+	ss := visualScreenshot{Label: a.Label, Path: a.Path, MachineID: a.MachineID}
+	name, data, code, err := s.readVisualScreenshotBytes(ctx, t, ss)
+	if err != nil {
+		return "", fmt.Errorf("evidence import rejected (%s): %s", code, visualevidence.FixEnglish(code))
+	}
+	st, ok := s.store().(interface {
+		PutPendingDecisionImage(context.Context, db.DecisionImage) error
+	})
+	if !ok {
+		return "", errors.New("task evidence storage is unavailable")
+	}
+	evidenceID := "ev_" + randomHex(12)
+	mime, _, _ := botcard.DetectImageMIME(data)
+	if err := st.PutPendingDecisionImage(ctx, db.DecisionImage{TodoID: t.ID, EvidenceID: evidenceID,
+		Mime: mime, Name: name, Data: data}); err != nil {
+		return "", err
+	}
+	out, _ := json.Marshal(map[string]any{"evidence_id": evidenceID, "todo_id": t.ID, "mime": mime,
+		"size": len(data), "usage": "put this id in visual_evidence.screenshots[].evidence_id on task_review(verdict=needs_user) for the same todo_id"})
+	return string(out), nil
 }

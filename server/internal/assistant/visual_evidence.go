@@ -68,6 +68,10 @@ type visualScreenshot struct {
 	// client view omits it; readTodoImageScreenshot requires the id on this to-do. The card carries
 	// only the resulting Feishu img_key or a text label, never the id as a local path.
 	TodoImage string `json:"todo_image,omitempty"`
+	// EvidenceID references a pending task-scoped import (todo_evidence_add). It is accepted
+	// only from the review tool and only for the same task; committed bytes use the ask time
+	// and screenshot position, so this id never becomes a client path or URL.
+	EvidenceID string `json:"evidence_id,omitempty"`
 	// Bytes validated by this review's preflight, reused by the immediate card send. Never
 	// serialized: a restart retries from durable ask/review state or the legacy source.
 	preflightName string
@@ -181,7 +185,7 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			item.PreviewURL = u
 		}
-		if ss.Path != "" {
+		if ss.Path != "" || ss.EvidenceID != "" {
 			item.FileIndex = i + 1
 		}
 		if item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
@@ -248,11 +252,12 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 			break
 		}
 		item := visualScreenshot{
-			Label:     clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes),
-			Caption:   clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes),
-			ImgKey:    strings.TrimSpace(ss.ImgKey),
-			Path:      strings.TrimSpace(ss.Path),
-			MachineID: strings.TrimSpace(ss.MachineID),
+			Label:      clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes),
+			Caption:    clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes),
+			ImgKey:     strings.TrimSpace(ss.ImgKey),
+			Path:       strings.TrimSpace(ss.Path),
+			MachineID:  strings.TrimSpace(ss.MachineID),
+			EvidenceID: strings.TrimSpace(ss.EvidenceID),
 		}
 		if item.ImgKey != "" && !botcard.ValidImageKey(item.ImgKey) {
 			return nil, fmt.Errorf("visual_evidence.screenshots[%d].img_key: invalid Feishu img_key format", idx)
@@ -271,7 +276,7 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 			}
 			item.Path = cleanPath
 		}
-		if item.ImgKey == "" && item.Path == "" && item.PreviewURL == "" {
+		if item.ImgKey == "" && item.Path == "" && item.PreviewURL == "" && item.EvidenceID == "" {
 			return nil, fmt.Errorf("visual_evidence.screenshots[%d]: must specify at least one of img_key, path, or preview_url", idx)
 		}
 		out.Screenshots = append(out.Screenshots, item)
@@ -343,6 +348,7 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 // unexported byte slices into the in-memory supervision book.
 type preparedVisualShot struct {
 	name string
+	mime string
 	data []byte
 }
 
@@ -360,22 +366,28 @@ func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t Todo, decis
 		privacyAsk.MachineID, privacyAsk.SessionID = ag.MachineID, ag.SessionID
 	}
 	if s.askPolicyBlocked(ctx, t, privacyAsk) {
+		s.logf("task %s: visual evidence preflight skipped by privacy/isolation policy", t.ID)
 		return nil, "", nil
 	}
 	prepared := make(map[int]preparedVisualShot)
 	refused, warnings := visualevidence.Preflight(ctx, len(ve.Screenshots),
 		func(i int) (label, imgKey, p, preview string) {
 			ss := ve.Screenshots[i]
-			return ss.Label, ss.ImgKey, ss.Path, ss.PreviewURL
+			p = ss.Path
+			if p == "" && ss.EvidenceID != "" {
+				p = "task-evidence:" + ss.EvidenceID
+			}
+			return ss.Label, ss.ImgKey, p, ss.PreviewURL
 		},
 		func(imgCtx context.Context, i int) (string, error) {
 			ss := ve.Screenshots[i]
-			if ss.TodoImage != "" || strings.TrimSpace(ss.Path) == "" || botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) {
+			if ss.TodoImage != "" || (ss.Path == "" && ss.EvidenceID == "") || botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) {
 				return "", nil
 			}
 			name, data, code, err := s.readVisualScreenshotBytes(imgCtx, t, ss)
 			if err == nil {
-				prepared[i] = preparedVisualShot{name: name, data: data}
+				mime, _, _ := botcard.DetectImageMIME(data)
+				prepared[i] = preparedVisualShot{name: name, mime: mime, data: data}
 			}
 			return code, err
 		}, visualEvidencePerImageTimeout, visualEvidenceTotalTimeout)
@@ -655,6 +667,8 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 		var data []byte
 		if len(ss.preflightData) > 0 {
 			name, data = ss.preflightName, ss.preflightData
+		} else if stored := s.readStoredDecisionImage(imgCtx, t, a, i); len(stored) > 0 {
+			name, data = "evidence", stored
 		} else {
 			var code string
 			var readErr error
@@ -695,9 +709,32 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 	return changed
 }
 
+// readStoredDecisionImage reads bytes committed for this exact ask/slot. It is used for Feishu
+// retries after restart; failures fall through to the legacy source-read path, which remains
+// fail-open. The caller has already applied the task privacy gate.
+func (s *Service) readStoredDecisionImage(ctx context.Context, t Todo, a *acceptAsk, index int) []byte {
+	if a == nil || a.AskedAt.IsZero() {
+		return nil
+	}
+	st, ok := s.store().(interface {
+		DecisionImageContent(context.Context, string, string, int) (db.DecisionImage, error)
+	})
+	if !ok {
+		return nil
+	}
+	im, err := st.DecisionImageContent(ctx, t.ID, a.AskedAt.UTC().Format(time.RFC3339Nano), index)
+	if err != nil || len(im.Data) == 0 {
+		return nil
+	}
+	if _, _, valid := botcard.DetectImageMIME(im.Data); !valid {
+		return nil
+	}
+	return im.Data
+}
+
 // visualScreenshotNeedsUpload reports whether ss still has bytes the manager must read and upload.
 func visualScreenshotNeedsUpload(ss visualScreenshot) bool {
-	return strings.TrimSpace(ss.Path) != "" || strings.TrimSpace(ss.TodoImage) != ""
+	return strings.TrimSpace(ss.Path) != "" || strings.TrimSpace(ss.TodoImage) != "" || strings.TrimSpace(ss.EvidenceID) != ""
 }
 
 // readTodoImageScreenshot reads one image attached to the same to-do. The id must be in the
@@ -748,6 +785,28 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 }
 
 func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visualScreenshot) (name string, data []byte, errCode string, err error) {
+	if ss.EvidenceID != "" {
+		st, ok := s.store().(interface {
+			PendingDecisionImageContent(context.Context, string, string) (db.DecisionImage, error)
+		})
+		if !ok {
+			return "", nil, visualevidence.CodeNotFound, errors.New("task evidence storage is unavailable")
+		}
+		im, err := st.PendingDecisionImageContent(ctx, t.ID, ss.EvidenceID)
+		if err != nil {
+			if errors.Is(err, db.ErrTodoImageNotFound) {
+				return "", nil, visualevidence.CodeNotFound, err
+			}
+			return "", nil, visualevidence.CodeRemoteUnavailable, err
+		}
+		if len(im.Data) == 0 || int64(len(im.Data)) > visualEvidenceMaxImageBytes {
+			return "", nil, visualevidence.CodeTooLarge, errors.New("imported image is empty or too large")
+		}
+		if _, _, ok := botcard.DetectImageMIME(im.Data); !ok {
+			return "", nil, visualevidence.CodeInvalidFormat, errors.New("imported bytes are not a supported image")
+		}
+		return im.Name, im.Data, "", nil
+	}
 	if ss.TodoImage != "" {
 		name, data, err = s.readTodoImageScreenshot(ctx, t, ss.TodoImage)
 		if err != nil {

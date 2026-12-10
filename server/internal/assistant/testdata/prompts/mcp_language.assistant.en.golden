@@ -5728,6 +5728,33 @@
     "defer_loading": true
   },
   {
+    "name": "todo_evidence_add",
+    "description": "Copy one explicit image into this task's private decision evidence. Requires task review permission. Use only a path inside the task agent bound Cwd, configured artifact root or manager scratch; no directory listing or cross-task read. Returns evidence_id for visual_evidence.screenshots[].evidence_id in task_review(needs_user).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "todo_id",
+        "path"
+      ],
+      "properties": {
+        "todo_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
     "name": "task_list",
     "description": "List tasks by latest update. The default active filter shows open tasks. Search titles or notes case-insensitively with query. Pass next_cursor as cursor for the next page. Counts cover all visible tasks.",
     "input_schema": {
