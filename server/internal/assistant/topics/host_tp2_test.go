@@ -30,8 +30,9 @@ import (
 // tp2Host is tp1Host with the answers the routes and the source reads take.
 type tp2Host struct {
 	*tp1Host
-	// leaders are the root settings' Leaders (historyFixtureWithHub sets "lead-chat"), whose boards outlive their
-	// conversations as the main conversation's does (Persistent).
+	// leaders are the root settings' Leaders, whose boards outlive their conversations as the main conversation's
+	// does (Persistent): "lead-chat" as historyFixtureWithHub sets it, none on a storeless Service, which has no
+	// settings.
 	leaders []string
 }
 
@@ -40,7 +41,7 @@ type tp2Host struct {
 // logicalHistoryHostTP2, and the runtime rt answers a source item's read too, as the root's historyFixtureWithHub has
 // it answer (rt nil: the fixture has no runtime).
 func useTP2(s *Component, f *tp1Host, rt *historyRuntimeTP1) *tp2Host {
-	h := &tp2Host{tp1Host: f, leaders: []string{"lead-chat"}}
+	h := &tp2Host{tp1Host: f}
 	f.history = logicalhistory.New(logicalHistoryHostTP2{logicalHistoryHostTP1{FakeBase: f.FakeBase}})
 	if rt != nil {
 		f.answerNode("session.item", rt.itemTP2)
@@ -51,14 +52,18 @@ func useTP2(s *Component, f *tp1Host, rt *historyRuntimeTP1) *tp2Host {
 }
 
 // conversationTopicIntegrationFixtureTP2 is conversationTopicIntegrationFixtureTP1 (the root's
-// conversationTopicIntegrationFixture) on a tp2Host.
+// conversationTopicIntegrationFixture) on a tp2Host, with the leader "lead-chat" of the root's settings.
 func conversationTopicIntegrationFixtureTP2(t *testing.T) (*Component, *tp2Host, *db.DB, *historyRuntimeTP1, *conversationTopicIntegrationModelTP1) {
 	t.Helper()
 	s, f, d, rt, model := conversationTopicIntegrationFixtureTP1(t)
-	return s, useTP2(s, f, rt), d, rt, model
+	h := useTP2(s, f, rt)
+	h.mu.Lock()
+	h.leaders = []string{"lead-chat"}
+	h.mu.Unlock()
+	return s, h, d, rt, model
 }
 
-// newStorelessServiceTP2 is newStorelessServiceTP1 (the root's newStorelessService) on a tp2Host.
+// newStorelessServiceTP2 is newStorelessServiceTP1 (the root's newStorelessService) on a tp2Host with no leader.
 func newStorelessServiceTP2(t *testing.T, h *tp1Host) *Component {
 	t.Helper()
 	s := newStorelessServiceTP1(t, h)
