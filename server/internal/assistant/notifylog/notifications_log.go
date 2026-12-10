@@ -265,7 +265,9 @@ func startingAck(rec assistantwire.NotificationRecord, needsOwner bool) assistan
 
 // Record appends a notify_user or scheduled-task push record to the durable log and broadcasts an update:
 // in is the record as its writer knows it (the root's recordNotification, notifylog_wire.go), and needsOwner says the record
-// starts unhandled whatever its kind (startingAck).
+// starts unhandled whatever its kind (startingAck). The ack, the delivery outcome, the follow-up flag and the fallback
+// are the log's own, so in's Ack, DeliveryOutcome, DeliveryFollowupSent and Fallback* are ignored; its DeliveryReason
+// counts only with DeliveryFailed.
 func (c *Component) Record(ctx context.Context, in assistantwire.NotificationRecord, needsOwner bool) {
 	machine, session := string(in.MachineID), string(in.SessionID)
 	title := textfmt.Clip(strings.TrimSpace(in.Title), MaxTitleRunes)
