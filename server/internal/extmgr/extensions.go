@@ -303,6 +303,7 @@ type extensions struct {
 	// once registered, "" when there is none (voice_extension.go).
 	voice            *ExtensionConfig
 	voiceID          string
+	voiceConfigID    string // accepted config entry for the built-in program, even with the module off
 	voiceGatewaySent string
 	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceVolcSpec).
 	voiceVolcSent string
@@ -354,6 +355,9 @@ func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...
 				logf("plugin %q: skipped (duplicate id)", c.ID)
 				continue
 			}
+		}
+		if ps.voiceConfigID == "" && takesOverVoice(moduleswitch.Set{}, c) {
+			ps.voiceConfigID = c.ID
 		}
 		// Known before it runs: its socket (the model settings ask a voice plugin for its models through it).
 		hp := &hubExtension{id: c.ID, kind: kind, socket: socket, status: host.StateStarting, pending: true, stats: ps.stats.of(c.ID)}
@@ -1155,6 +1159,10 @@ func (hp *hubExtension) closeIdle() {
 // serveExtensionHTTP hands one request to the plugin's HTTP side, counted by route (extension_metrics_relay.go).
 func (hp *hubExtension) serveExtensionHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Del("Cache-Control") // set by the hub's auth for its own answers: the plugin's own goes instead
+	// The relay stream's HTTP/1 server (relayServer) would close the request's body as the plugin's answer starts, while
+	// the proxy's transport may still read it once more to see it end: the answer was then cut off. HTTP/2 is always
+	// full duplex. docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	if hp.stats == nil {
 		hp.proxy.ServeHTTP(w, r)
 		return
@@ -1485,6 +1493,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return ps.extensionAssistantCall(ctx, id, method, params)
 		case assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw: // assistant.entries.write (rulebook_tokens.go)
 			return ps.extensionRulebookCall(ctx, id, method, params)
+		case assistantwire.MethodStyleResolve, assistantwire.MethodStyleCurrent, assistantwire.MethodStylePropose,
+			assistantwire.MethodStyleProposal: // style.read / style.write (extension_style.go)
+			return ps.extensionStyleCall(ctx, id, method, params)
 		case "machines.pair_link", "machines.status": // machines.pair / machines.read (extension_machines.go)
 			return ps.extensionMachinesCall(ctx, id, method, params)
 		case "browser.machines", "browser.run": // browser.run (extension_browser.go)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -34,10 +35,29 @@ func (s *Service) loadToolPlan(ctx context.Context, self string, tools []proto.T
 		toolfold.WithCleanRound(cleanRound), toolfold.WithTaskKernel(true),
 	}
 	if folding {
-		opts = append(opts, toolfold.WithFolding(true), toolfold.WithLoadAll(loadAll), toolfold.WithSizes(foldadapt.Sizes(tools)))
+		opts = append(opts, toolfold.WithFolding(true), toolfold.WithLoadAll(loadAll), toolfold.WithSizes(foldadapt.Sizes(tools)),
+			toolfold.WithSensitivity(s.capabilitySensitivity()), s.fleet.telemetry.PinOption(ctx, scene))
 	}
 	plan := toolfold.Decide(toolfold.NewInput(scene, foldadapt.Names(tools), opts...))
 	return foldadapt.ApplyMarks(tools, plan), plan.Fold()
+}
+
+func (s *Service) capabilitySensitivity() func(string) toolfold.Sensitivity {
+	return foldadapt.SensitivityCallback(s.ext)
+}
+
+func (s *Service) capabilityPinningChanged(ctx context.Context) {
+	s.mcpChanges.Notify()
+	s.settingsChanged(ctx)
+}
+
+func (s *Service) capabilityRoutes() {
+	s.fleet.telemetry.Routes(s.handle, s.capabilityCatalog, s.capabilitySensitivity, s.capabilityPinningChanged)
+	s.fleet.telemetry.MCPServerRoutes(s.handle, func(ctx context.Context) ([]proto.AssistantMCPServer, error) {
+		var out []proto.AssistantMCPServer
+		err := s.appCall(ctx, AppPlugins, assistantwire.PluginsMCPServers, nil, &out)
+		return out, err
+	}, s.models().SealKey, s.models().OpenKey)
 }
 func (s *Service) toolFoldingScene(ctx context.Context, machine, session string, assistant, guest bool, tools []proto.Tool) toolfold.Scene {
 	role := ""

@@ -465,9 +465,14 @@ func TestDistBudget(t *testing.T) {
 	// Writing that code in the file's compact style, with its explanation moved to docs/integrations/runtimes.md, and
 	// removing two functions nothing calls (`extractPermissionPaths` in `lib/inbox-policy.js`, `stepsPrefixMatches` in
 	// `lib/map.js`) take 391 B back (498,730 B -> 498,339 B, measured at 7428bff835).
+	// Guarding concurrent refreshWaiting asks/clearWaiting races in `integrations/antigravity/lib/desktop.js` and
+	// `createCompatProbe` observe/reset generation races in `integrations/antigravity/lib/probe.js` (#28498)
+	// adds 254 B packed (498,339 B -> 498,593 B).
+	// Pairing out-of-order parallel GENERIC tool and plan results by step_index in `integrations/antigravity/lib/map.js`
+	// (#28668) adds 226 B packed (498,593 B -> 498,819 B).
 	// Packing runtime packages without their JavaScript comments (jscomments.go, #28442) brings the packages to
-	// 437,366 B (measured at 64ebe20c1b). The budget goes back to 498,025 B, its value before #28420: this lowers it and
-	// takes back that temporary raise; it does not loosen it.
+	// 437,818 B (measured after merging a5504dcae0). The budget goes back to 498,025 B, its value before #28420: this
+	// lowers it and takes back that temporary raise; it does not loosen it.
 	const budget = 498_025
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)

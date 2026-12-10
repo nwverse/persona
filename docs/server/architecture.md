@@ -24,7 +24,8 @@ The phone connects to the hub directly: HTTPS / WSS over the public internet (TL
                      stdio JSON-RPC over `ssh <host> personad node --stdio`
                      (on the hub machine itself, started directly as a child process)
                                                     ▼
-                              personad node (one per machine, lifetime follows the hub's connection)
+                              resident node (one per machine, serves successive manager sessions)
+                               ├─ node-attach.sock ◄── local and SSH relays
                                ├─ herdr socket API (~/.config/herdr/herdr.sock, CLI fallback): create tab, start claude, prompt,
                                │   send-keys, read, agent status; events.subscribe pushes changes
                                ├─ tail ~/.claude/projects/*/<session>.jsonl → structured events
@@ -38,14 +39,47 @@ The hub keeps `listen` (HTTP `:18660` by default); TLS is enabled separately wit
 
 Candidate addresses come from config and the local network interfaces, ordered IPv6, domain names, LAN, public IPv4. After auth they are sent through `/api/v1/endpoints` and the WS `hello`; address change events go only to connections that declare the `endpoints` capability. An address on an interface does not mean the modem or firewall lets traffic in; it still has to be verified from outside. Existing iOS / Watch apps, without code changes, keep using the original LAN / VPN address.
 
-A single binary `personad`, four modes:
+The same `personad` binary provides these modes.
 
 | Mode | Where it runs | What it does |
 | --- | --- | --- |
 | `hub` | An always-on machine, resident under systemd --user | The app's API, event fan-out, push delivery, forwarding to the managers (the built-in manager keeps the interactions and mail and connects to the nodes) |
-| `node --stdio` | Every machine, started by the manager over SSH | Relays local herdr / claude / transcript / hooks |
+| `node --attach` | Each computer with the resident service installed | Owns the local protocol endpoints and serves successive manager sessions |
+| `node --stdio` | Every machine, started by the manager over SSH | Relays to the resident node or serves the manager directly when the resident is absent |
 | `hook <event>` | Called by Claude Code hooks | Hands events to the node; for things a person must decide (questions, plans, permissions) it blocks waiting for the phone's answer |
 | `mcp` | Claude Code MCP (stdio) | Exposes phone data, mail and other tools; a phone tool's call goes node → manager → hub → phone |
+
+## Resident node and manager sessions
+
+The resident process holds the run lock and owns three independent local protocol listeners through
+`ResidentTransport` and `AttachWithTransport`. Each endpoint has one accept loop for the resident's lifetime.
+
+- `node-attach.sock` accepts local and SSH relays. A remote transport can also deliver a manager session to the resident.
+- `node.sock` serves hooks, MCP, CLI requests, plugin HTTP and terminal output. The connection keeps the identity of
+  the listener that accepted it and the handler selected at admission. Windows keeps this endpoint in the
+  DACL-protected socket directory and checks restricted peers before interpreting their requests.
+- `runtime.sock` serves runtime registration and streaming. Windows companions can also use the host's private
+  named pipe. The `RuntimeHost` holds registrations across manager reconnects.
+
+The node startup configuration provides the data directory and the three addresses separately. Runtime configuration,
+packages and runner data live under the data directory. The default disk layout and addresses stay compatible with
+older nodes and clients. Standalone stdio claims its local endpoints under the same write lock and yields through the
+restart barrier when a resident arrives and the work is safe to move.
+
+`Node.Serve` serves one manager session with injected local services. Authorization, pending RPCs and subscriptions
+belong to that session. A successful `rpc.resume` replaces its transport and keeps the session. A fresh manager
+connection replaces the session. During an outage the resident dispatches local requests to standby, which can
+spool notifications. When the manager returns, already accepted standby requests finish writing the spool and
+the session replays it before opening online dispatch. Entries the replay cannot deliver are retained for retry under
+the spool's delivery rules. An admitted MCP operation finishes or is canceled with its original session.
+
+A Unix executable update pauses accept so new connections stay in the kernel backlog. Upgrade checks answer three
+separate questions.
+
+1. The resident transport checks ownership of the public listeners and the binding identities of retained optional slots.
+2. `sessionhost/handover` verifies the worker identities and their applied cursors.
+3. `RuntimeHost` observes `runtime.hello` from the expected runtime instance in the replacement image. A slow companion
+   can continue reconnecting while the resident and the handed-over workers are running.
 
 ## Why it is designed this way
 
@@ -1227,7 +1261,8 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   unknown field, more than 1 MiB and more than one object, and `NewBusMethod`'s decoder would loosen that; `fn`
   answers what it refuses itself. archguard's `TestModuleBusMethodsAreNoCentralCase` keeps the list off the central
   dispatch: it reads the cases of `BusHub.request`, of each function in package assistant it hands the method name
-  to, and of the extension manager's and the devices' `Request`, and fails on a listed name among them or on a case
+  to, of the components' functions it hands the name to (the rulebooks' `Request`, the models' `ModelsRequest`), and
+  of the extension manager's and the devices' `Request`, and fails on a listed name among them or on a case
   whose name is not a string literal or constant. `TestTheCentralSwitchLeavesTheKernelsBusMethods`
   (`server/internal/assistant/inbox_module_test.go`) sends each listed name through `BusHub.request` with a kernel
   that has no module.
@@ -1719,8 +1754,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   start is saved is the component's, held by the `Service` in one field in its place; the root reaches it through
   `s.northStar()` (`northstar_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`), which makes it on
   first use. The `Host` asks for the build, the history timeout, the id of a session's to-do (not the to-do) and the
-  work-event writes. The readout keeps copies of the few root words it reads (`shared.go`): the settings key, the zone
-  lookup, and the fields of a direction, a leader's progress and the leader reports that the proactive-sync gauge reads.
+  work-event writes. The readout keeps copies of the few root words it reads (`shared.go`): the settings key and the
+  fields of a direction, a leader's progress and the leader reports that the proactive-sync gauge reads. The zone lookup,
+  whose fallback is the machine's own zone, moved down to `settings.Zone` instead, so the time-zone guard
+  (`internal/tzguard`) still allows it in one file; the root's `zoneOf` forwards to it.
   The weekly readout (`north_star_weekly.go`) stays in the root, because it counts the to-do, task and supervise records
   in their own types; the command reaches it, and hub.json's database, through `northstar.CommandHost`. The hub's report
   of an app's send (`ConversationSent`), which four other parts hear too, and the facts a task's run opens with stay
@@ -1729,6 +1766,68 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `recordNotify`). The root's integration tests stay in the root while they record through a `Service`, and reach the
   records' words, the readout's reads and the command's day through `hooks.go`; the tests that need no root production
   code (the readout's rules and the briefing's lines) are the component's own, beside `TestNewTakesNoService`.
+- **The kept owner messages** are `assistant/undelivered` (#7891): an owner's message the hub could not hand a
+  conversation (`assistant.keep_undelivered`), saved in order, sent once the conversation can start, looked for rather
+  than sent again when its first attempt's outcome is unknown, and the `/undelivered/{msg}` retry and drop routes,
+  `undelivered.go` moved with the codemod (`server/scripts/assistant_extract/undelivered.map` has the replay command and
+  the hand edits). The root reaches it through `s.keptMessages()` (`undelivered_wire.go`, with its `Host` over
+  `platform.Base` and `platform.Routes`), which makes it on first use. The hub and the computers come through the
+  `Host` as their ports (`ports.Hub` for a credential's revocation, `ports.Devices` for the held Agent messages the
+  Retry and Delete routes fall through to); what the book asks of the rest stays behind it as single steps (voiding a
+  human send, draining a conversation's queue, claiming and settling a supervisor's choice that waits on a kept
+  message, the owner's relay-later carry, a logical conversation's input), so no root type is in its signatures. The
+  book's lock stays the root's, in the `undeliveredSide` the `Service` holds in the field's place, and `New` is handed
+  it: `decision_supervisor_reply.go` (#19908's lane) holds it while it looks at a kept message, through the one-line
+  `keptLocked` forwarder, and the root keeps `keptMessage`, `undeliveredGiveUp` and `undeliveredLocked` the same way.
+  The root's tests stay in the root while they build a `Service`, reaching the book through `hooks.go` and keeping
+  their spellings on forwarders in `testkit_inbox_test.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **The notifications log's component** is `assistant/notifylog` (#7891): the durable log of what `notify_user` and
+  the scheduled tasks' pushes told the owner (`assistant.notifications` in `persona_settings`), the scheduled runs with
+  no record of their own merged into it, the owner's handled state, the hub's late word that a push reached no device,
+  and its two routes. `notifications_log.go` moved by hand, along the names in
+  `server/scripts/assistant_extract/notifylog.map`, whose header says why the codemod's rewrite does not fit: the log
+  shares the `Service`'s `notifs` book with root code that stays. The book keeps the log's lock and records
+  (`notifylog_wire.go`), and `New` is handed both, because the delivery follow-ups (`push_delivery_followup.go`), the
+  owner quotes (`notify_decision_gate.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
+  follow-ups mark records in place, and a test of #19908's lane reads the records; the log's own state (what it read,
+  the acknowledged and reopened runs, the early delivery failures and the lock-free view) is the component's, so the
+  `Service` gains no field. The root reaches it through `s.notifyLog()`, with its `Host` over `platform.Base` and
+  `platform.Routes`, which asks in narrow words: the apps' event, the follow-up of a push nobody got, the to-do's ID,
+  the main conversation and the schedule with its lock held. `recordNotification` and its entry stay the root's way to
+  write a record, so their writers (`stale_todo_owner.go`, #19908's lane, among them) compile unchanged. The root's
+  integration tests (the `notify_user` tool, the fleet's routine pushes, the snapshot, the delivery follow-ups) stay
+  in the root and take the setting's key and a restart's forgetting through `hooks.go`; the tests that need no root
+  production code are the component's own.
+- **The feed component** is `assistant/feed` (#7891): a conversation feed as the manager hands it out a page at a time
+  (the window a read covers, the cursor that continues it, the clear floor it stops at, and the cards from before the
+  window that still ask something of the owner) and what an extension's token is shown of it (the assistant's
+  conversations, whether it may read a feed, and which of the feed's items, the plans they name, their digests' rows and
+  the task cards worked out from them, failing closed), `feed_scope.go` and `feed_pagination.go` moved with the codemod
+  (`server/scripts/assistant_extract/feed.map` has the replay command and the hand edits). It holds no state, so the
+  `Service` gains no field: the root makes it on each use through `feedOf(s)` (`feed_wire.go`, with its `Host` over
+  `platform.Base`), a function, so the `Service` gains no method either. The `Host` asks for values and single steps in
+  its own words (the settings' machine check, the hidden and open to-dos, the to-dos an Agent session works on, the
+  later asks' to-dos, the routines' conversations, the feed kept without a database, handed to the component's predicate
+  under its lock), so no root type is in its signatures; a plan is read through the caller's type, which a plan card
+  decodes into, so `TaskPlan` stays in `tasks.go`. What the feed route in `tasks.go` reads besides the component stays
+  in the root: the 404 an extension's token gets, the clear window whose fields the route reads, and the feed as the
+  apps read it (`shownFeed`), which is the tasks' presentation and logical history's archive. `tasks.go` (#19908's lane)
+  and `profile.go` (Settings v2) compile unchanged through one-line forwarders under the names they call. The root's
+  integration tests of the feed stay in the root while they read it through a `Service`; the component's own tests run
+  on a `platformtest.FakeBase`.
+- **The fleet's live content** is `assistant/fleetlive` (#7891): the "Fleet" Live Activity's content and the island's
+  numbers the manager tells the hub, Persona Link's "Needs you" summary it hands the devices, and the counts view's
+  fill of the same agents and cards, worked out by one loop. `fleet_live.go` and `fleet_attention.go` moved with the
+  codemod (`server/scripts/assistant_extract/fleetlive.map` has the replay command). What was told the hub last and
+  the round the summary reuses are the component's; the root reaches it through `s.fleetLive()`
+  (`fleetlive_wire.go`, with its `Host` over `platform.Base`), which makes it on first use through an atomic pointer in
+  the fleet's book, so the `Service` gains no field. The hub and the devices come in as ports, and the fleet as narrow
+  questions: its machines, their decorated lists, the mutes, the visible pending cards, the turns' starts and the
+  to-dos' counts. The counts view's and the trays' tellers stay in the root (`counts_view.go`), as does the session
+  lists' report (`fleet_snapshot.go`), which root files of #19908's lane read field by field; `task_close_work.go` and
+  `fleet_sessions.go` compile unchanged through two one-line forwarders in the wire file. The root's integration tests
+  run the live content through a whole `Service` and reach it through `hooks.go`; the builds' and the summary's own
+  tests and the oracle, which need no root production code, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

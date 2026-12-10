@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/idleness"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -73,22 +74,22 @@ func TestPublishedManagerFollowsVerifiedPackageAfterLocalRedeploy(t *testing.T) 
 	}})
 	d.Configure(devicewire.Config{HubVersion: target.Version, PublishedTarget: &target})
 	dir := t.TempDir()
-	idle := func(context.Context) (bool, string) { return true, "" }
-	if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, nil, nil); image != nil || err != nil {
+	idle := func(context.Context) idleness.Report { return idleness.Report{} }
+	if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, nil, nil, nil); image != nil || err != nil {
 		t.Fatalf("auto-update opted out: %v, %v", image, err)
 	}
 	localRedeploy := func(bool) bool { return true }
 	wrongEdition.Store(true)
-	if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, localRedeploy, nil); image != nil || err == nil || !strings.Contains(err.Error(), "edition") {
+	if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, localRedeploy, nil, nil); image != nil || err == nil || !strings.Contains(err.Error(), "edition") {
 		t.Fatalf("full index served to a Core Manager: %v, %v", image, err)
 	}
 	wrongEdition.Store(false)
 	tampered.Store(true)
-	if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, localRedeploy, nil); image != nil || err == nil {
+	if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, localRedeploy, nil, nil); image != nil || err == nil {
 		t.Fatalf("tampered package: %v, %v", image, err)
 	}
 	tampered.Store(false)
-	image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, localRedeploy, nil)
+	image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, localRedeploy, nil, nil)
 	if err != nil || image == nil || image.Target != target || image.SHA256 != digest || image.FromGeneration != 1 {
 		t.Fatalf("verified package after local Redeploy: %v, %v", image, err)
 	}
@@ -151,37 +152,58 @@ func TestDevelopmentManagerChecksPolicyActivityAndConfirmedTarget(t *testing.T) 
 			cfg := devicewire.Config{HubVersion: target.Version, DevelopmentTarget: &target}
 			d.Configure(cfg)
 			dir := t.TempDir()
-			idle := func(context.Context) (bool, string) { return true, "" }
-			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, nil, nil); image != nil || err != nil {
+			idle := func(context.Context) idleness.Report { return idleness.Report{} }
+			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, nil, nil, nil); image != nil || err != nil {
 				t.Fatal("disabled fleet updates", image, err)
 			}
 			cfg.AutoUpdateNodes = true
 			d.Configure(cfg)
-			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, func(context.Context) (bool, string) { return false, "active" }, nil, nil); image != nil || err != nil || requests.Load() != 0 {
+			var held []idleness.Report
+			busy := func(context.Context) idleness.Report { return blockedBy(idleness.HubRequest, "active") }
+			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, busy, nil, nil, func(r idleness.Report) { held = append(held, r) }); image != nil || err != nil || requests.Load() != 0 {
 				t.Fatal("busy manager fetched a program", err)
 			}
+			// The refusal reason is kept, not dropped: held got the report with its code and sentence.
+			if len(held) != 1 || held[0].Reason() != "active" || held[0].Blockers()[0].Code() != idleness.HubRequest {
+				t.Fatalf("busy manager's reason was dropped: %+v", held)
+			}
 			checks := 0
-			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, func(context.Context) (bool, string) {
+			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, func(context.Context) idleness.Report {
 				checks++
-				return checks == 1, ""
-			}, nil, nil); err != nil || image != nil || checks != 2 {
+				return idleWhen(checks == 1)
+			}, nil, nil, nil); err != nil || image != nil || checks != 2 {
 				t.Fatal("manager became busy during download", err, checks)
 			}
 			checks = 0
-			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, func(context.Context) (bool, string) {
+			if image, err := prepareDevelopmentManager(t.Context(), dir, target, d, func(context.Context) idleness.Report {
 				checks++
 				if checks == 2 {
 					gone.Store(true)
 				}
-				return true, ""
-			}, nil, nil); err == nil || image != nil {
+				return idleness.Report{}
+			}, nil, nil, nil); err == nil || image != nil {
 				t.Fatal("withdrawn target restarted after an idle wait", err)
 			}
 			gone.Store(false)
-			image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, nil, nil)
+			image, err := prepareDevelopmentManager(t.Context(), dir, target, d, idle, nil, nil, nil)
 			if err != nil || image == nil || image.Target != target || image.SHA256 != f.BinarySHA256 {
 				t.Fatal("confirmed idle manager could not stage its program", image, err)
 			}
 		})
 	}
+}
+
+// blockedBy is an idle report with one blocker, for tests.
+func blockedBy(code idleness.Code, message string) idleness.Report {
+	var r idleness.Report
+	r.Add(code, 1, message)
+	return r
+}
+
+// idleWhen is an idle report that is idle when ok.
+func idleWhen(ok bool) idleness.Report {
+	if ok {
+		return idleness.Report{}
+	}
+	return blockedBy(idleness.HubRequest, "busy")
 }

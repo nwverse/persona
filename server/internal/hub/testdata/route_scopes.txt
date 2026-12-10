@@ -233,7 +233,12 @@ assistant.ask        GET /api/v1/assistant
 -                    GET /api/v1/assistant/calls
 -                    GET /api/v1/assistant/calls/{id}
 assistant.ask        GET /api/v1/assistant/capabilities
+-                    GET /api/v1/assistant/capabilities/mcp-servers
+-                    GET /api/v1/assistant/capabilities/pinning
+-                    GET /api/v1/assistant/capabilities/usage
+-                    GET /api/v1/assistant/capabilities/{kind}/{id}
 -                    GET /api/v1/assistant/captures
+-                    GET /api/v1/assistant/cli-capabilities
 -                    GET /api/v1/assistant/conversation-switches/{batch}
 -                    GET /api/v1/assistant/conversations/{id}/always
 spaces               GET /api/v1/assistant/conversations/{id}/categories
@@ -330,6 +335,7 @@ bots.feishu.identity GET /api/v1/bots/feishu/identity
 -                    GET /api/v1/channels/{id}
 -                    GET /api/v1/collab/groups
 -                    GET /api/v1/collab/groups/{id}
+-                    GET /api/v1/components
 -                    GET /api/v1/connectors
 -                    GET /api/v1/connectors/github/auth
 -                    GET /api/v1/connectors/sent
@@ -399,6 +405,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/hub/update/backups
 -                    GET /api/v1/hub/update/backups/{id}/entries
 -                    GET /api/v1/hub/update/history
+-                    GET /api/v1/hub/update/layers/{id}
 -                    GET /api/v1/imessage
 -                    GET /api/v1/imessage/chats
 -                    GET /api/v1/imessage/chats/{id}/messages
@@ -608,6 +615,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/settings/web-fonts
 -                    GET /api/v1/sharing/site
 -                    GET /api/v1/skills
+style.read           GET /api/v1/style/resolve
 -                    GET /api/v1/subscriptions
 -                    GET /api/v1/subscriptions/-/graph
 -                    GET /api/v1/subscriptions/catalog
@@ -700,6 +708,7 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/a2a/{mid}/{sid}/rpc
 -                    POST /api/v1/admin/artifacts/{id}/permanent-delete
 -                    POST /api/v1/admin/artifacts/{id}/revoke
+-                    POST /api/v1/admin/cli/bus-token
 -                    POST /api/v1/admin/devices/pair
 -                    POST /api/v1/admin/doctor
 -                    POST /api/v1/admin/extensions/install
@@ -1216,6 +1225,8 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/assistant
 -                    PUT /api/v1/assistant/admission
 -                    PUT /api/v1/assistant/attention
+-                    PUT /api/v1/assistant/capabilities/mcp-servers
+-                    PUT /api/v1/assistant/capabilities/pinning
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/group
 -                    PUT /api/v1/assistant/conversations/{id}/model

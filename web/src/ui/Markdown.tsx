@@ -11,10 +11,12 @@ import { useStore } from "../lib/store";
 import { useReviewSourceContext } from "./review-source-context";
 import remarkMath from "remark-math";
 import { copyText, toast } from "./atoms";
-import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
+import { tableHtml, tableToTsv } from "./tableCopy";
+import { writeRichClipboard } from "./richClipboard";
 import { t } from "../i18n";
 import { Icon, type IconName } from "./icons";
 import { lazyPage } from "../lib/lazy-page";
+import { openRestCatalogGate } from "../lib/first-screen-gate";
 import { lazyOverlay } from "../views/LazyOverlay";
 import { ExternalImage } from "./ExternalImage";
 import { outwardPlace } from "./outward-place";
@@ -565,13 +567,18 @@ function MermaidPending({ code }: { code: string }) {
       <pre className="opacity-60">
         <code>{code}</code>
       </pre>
+      <p className="mt-1 text-label text-ink-2" role="status">{t("common.loading")}</p>
     </div>
   );
 }
 
 /** Draws a fenced ```mermaid <pre> via the lazy MermaidBlock chunk, leaving other blocks as plain <pre>. */
 export function MermaidPre({ children }: { children?: React.ReactNode }) {
-  if (codeLanguage(children) !== "mermaid") return <pre>{children}</pre>;
+  const isDiagram = codeLanguage(children) === "mermaid";
+  useEffect(() => {
+    if (isDiagram) openRestCatalogGate();
+  }, [isDiagram]);
+  if (!isDiagram) return <pre>{children}</pre>;
   const source = textOf(children).replace(/\n$/, "");
   return (
     <Suspense fallback={<MermaidPending code={source} />}>
@@ -699,7 +706,7 @@ export function cellFits(node: unknown): boolean {
 }
 
 // Convert only parsed break tags in cells before ReactMarkdown escapes its remaining raw nodes.
-function rehypeTableBreaks() {
+export function rehypeTableBreaks() {
   const walk = (node: HastNode, inCell: boolean) => {
     const cell = inCell || node.tagName === "td" || node.tagName === "th";
     node.children?.forEach((child, i, children) => {
@@ -979,7 +986,7 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
               return;
             }
             const html = tableHtml(table);
-            void writeTableClipboard(tsv, html).then((ok) => {
+            void writeRichClipboard({ text: tsv, html }).then((ok) => {
               toast(ok ? t("ui-atoms.copied") : t("ui-atoms.copy_failed"), ok ? "ok" : "error");
             });
           }}

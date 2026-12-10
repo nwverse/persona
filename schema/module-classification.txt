@@ -154,6 +154,7 @@ go server/internal/assistant/externalsourcestore core
 go server/internal/assistant/externalwatch core
 go server/internal/assistant/exttools core
 go server/internal/assistant/factbooks core
+go server/internal/assistant/feed core
 go server/internal/assistant/feedwindow core
 go server/internal/assistant/feishutier core
 go server/internal/assistant/filetransfer core
@@ -161,10 +162,12 @@ go server/internal/assistant/fleetcount core
 go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetinventory core
+go server/internal/assistant/fleetlive core
 go server/internal/assistant/fleetstate core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/foldadapt core
 go server/internal/assistant/githubdiag core
+go server/internal/assistant/idleness core
 go server/internal/assistant/handoffstats core
 go server/internal/assistant/histguard core
 go server/internal/assistant/hometerm core
@@ -178,6 +181,7 @@ go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
 go server/internal/assistant/infotagwait core
+go server/internal/assistant/instprep core
 go server/internal/assistant/inturn core
 go server/internal/assistant/isolatedreview core
 go server/internal/assistant/kblark core
@@ -208,6 +212,7 @@ go server/internal/assistant/models core
 go server/internal/assistant/navprefs core
 go server/internal/assistant/nodeupdate core
 go server/internal/assistant/northstar core
+go server/internal/assistant/notifylog core
 go server/internal/assistant/outboundonce core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
@@ -289,11 +294,14 @@ go server/internal/assistant/task/taskapp core
 go server/internal/assistant/threadguard core
 go server/internal/assistant/titleguard core
 go server/internal/assistant/titlelang core
+go server/internal/assistant/todo/boardview core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/projection core
+go server/internal/assistant/todo/queuedplans core
+go server/internal/assistant/todo/roundread core
 go server/internal/assistant/todo/runtime core
 go server/internal/assistant/todo/state core
 go server/internal/assistant/todo/state/stateadapt core
@@ -305,6 +313,10 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/tonecard core
+go server/internal/assistant/tonecard/tonecardadapt core
+go server/internal/assistant/tonecardstore core
+go server/internal/assistant/tonecards core
 go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/translatesegment core
@@ -312,6 +324,7 @@ go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
+go server/internal/assistant/undelivered core
 go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/urgentcall core
 go server/internal/assistant/usagelimit core

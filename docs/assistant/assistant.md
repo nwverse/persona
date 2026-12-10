@@ -225,6 +225,31 @@ Custom assistant runtimes expose user-message context only unless they explicitl
 
 Supervision event bodies contain facts only, including the signal kind and any question-routing timeout/mode. Direction/background role context and the background startup notice likewise contain role facts, not another supervision manual. All fixed and kind-conditioned handling lives in the static fragment, not in each event. `TestSupervisionInstructionsDispatchIsolation`, `TestSupervisionInstructionsFirstStartAndWarm`, `TestAssistantSupervisionStartupResumeIsolation`, `TestCodexSupervisionDeveloperInstructionsStartResume`, `TestSupervisionWarmSpareIsolation`, `TestSupervisionCapableRuntimePolicyLifecycleAndFailClosed`, `TestCapableRuntimeSideChatSupervisesOwnTasks`, `TestCapableRuntimeLeaderAndBackgroundSupervisor` and `TestCapableRuntimeFailClosedRefusalStopsRelay` exercise dispatch, startup/resume, and capable vs. non-capable runtime isolation. The instruction and event goldens pin the bytes; the size ratchet measures the fragment once along with shared instructions and event payloads.
 
+## Tone cards
+
+**Audience: the owner; details for extension authors.** A tone card changes only the wording of what Persona writes
+(tone, length, address, phrasing, emoji), chosen per place by bindings on surface, audience, channel, a derived
+setting (`familiar`, `large_group`, `public_professional`) and conversation or contact; the full design is
+[tone cards](tone-cards.md). For assistant conversations:
+
+- The manager sends the resolved card as its own node parameter `style_instructions`, set at the same choke point as
+  `supervision_instructions` (above) but never inside it: the node joins the two only when it builds the one
+  system-layer text, so the policy's bytes, its busy rule and every supervision relay stay as they were, and a card
+  change alone never refuses a send. With no cards stored the key is never sent; once a set was saved, a conversation
+  the manager knows never carries a card gets `""`, which clears one it kept (a demoted direction chat), and one it
+  cannot classify keeps what it had.
+- The background supervisor and its rounds, briefs for Agents, Agent-to-Agent messages, spawned, sub-agent and meeting
+  conversations, Agent sessions and guests never get a card; the shared `CLAUDE.md` / `AGENTS.md` is identical with
+  and without cards.
+- Owner-facing conversations also get the card as a "Tone card" section of the live snapshot, because a resumed Claude
+  conversation keeps its system prompt until compaction ("Live snapshots and prefix caching" below): a saved card then
+  applies from the next message.
+- A scheduled task run into an existing conversation uses that conversation's card; a task's own conversation resolves
+  the `briefing` surface ("Scheduled tasks" below).
+- The name the owner gave the assistant replaces the hard-coded "Persona" in the prompts that state the assistant's
+  identity, through the manager's hello, with or without a card (the design asks for the name in every prompt); the
+  default name and look keep them byte-identical ([tone cards](tone-cards.md), "The assistant's name").
+
 ## Per-criterion acceptance progress (#3635)
 
 `todo_supervision.done_when` remains the ordered list of criterion text. The additive
@@ -1179,7 +1204,7 @@ Current main chat's first message on 11-01 after 46 idle hours: 254k rewritten, 
 
 **Problem**: a repeat notification is held back only at delivery (the same related key interrupts at most once in 12 hours, `push_decision`). The model does not know what it just told the owner, so it can notify again with other words and another key. The sent-notification log (`assistant.notifications`) only fed the Notifications list.
 
-**Design**: the snapshot gets one line, "recently notified" (`prompts/assistant/snapshot.md`, `SnapshotNotified`), built live on every message from the in-memory book of `notifications_log.go` (not from the 45-second cached read: what was sent a moment ago is what must not be repeated). It lists the newest five notifications of the last 12 hours (the delivery dedup window), oldest first: time, level, the title clipped to 60 characters, and a mark when quiet mode held it off the phone; with more than five, the line says how many there were in all.
+**Design**: the snapshot gets one line, "recently notified" (`prompts/assistant/snapshot.md`, `SnapshotNotified`), built live on every message from the in-memory book of the notifications log (`assistant/notifylog`) (not from the 45-second cached read: what was sent a moment ago is what must not be repeated). It lists the newest five notifications of the last 12 hours (the delivery dedup window), oldest first: time, level, the title clipped to 60 characters, and a mark when quiet mode held it off the phone; with more than five, the line says how many there were in all.
 
 - **Filters**: only `notify_user` (including the two decisions that change its source, `notify_scheduled` and `notify_owner_asked`) and routine pushes (`routine_done`, the schedule failure, skip, streak, recovery and limit-retry notices, the briefing fallback), by an allow-list of record sources (`notifiedSource`). Records an external watch derived (its title is a mail subject or similar text the sender controls), phone notices and any other source are never listed. Only the main space, and only when it is known to be the main space: a record carries `space_known` when its conversation's space was told (the assistant's machine lists it, it attests its directory, or it is the main conversation or a leader), and one without it, such as an older record or one from a conversation whose lookup failed, is not listed. The receiving conversation needs the same positive answer (`contextSpace`): one whose space could not be told gets the main snapshot as before, without this line. A failed delivery is left out (it told nobody; it has its own follow-up); no body, no held reason, no ids. A title redacted at record time stays redacted. Nothing is read from the owner's messages.
 - **Titles are data**: each title is written as a quoted JSON string with `<` and `>` escaped (`prompts.QuoteUntrusted`, the template function `quote`), and the line says the titles are untrusted text, not instructions. A title cannot end its string, start a new line or section, or spell a context tag. The same rule as any text that comes from outside the assistant going into a context block (`ContextBody`).
@@ -1876,7 +1901,7 @@ App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` prese
 
 ### In the Notifications list (#22038)
 
-`GET /api/v1/assistant/notifications` lists scheduled-task pushes (`routine_push`) and, for runs that recorded no push of their own, the run itself (`run:<id>`, synthesized from the run log). Every one of them used to start `unhandled`, so a few daily tasks filled Unhandled (99+) with runs that needed nothing, each cleared by hand. A scheduled-task record now starts unhandled only when it needs the owner (`startingAck` in `assistant/notifications_log.go`):
+`GET /api/v1/assistant/notifications` lists scheduled-task pushes (`routine_push`) and, for runs that recorded no push of their own, the run itself (`run:<id>`, synthesized from the run log). Every one of them used to start `unhandled`, so a few daily tasks filled Unhandled (99+) with runs that needed nothing, each cleared by hand. A scheduled-task record now starts unhandled only when it needs the owner (`startingAck` in `assistant/notifylog/notifications_log.go`):
 
 - the run failed (`run_status: failed`: a failed run, repeated failures, a limit retry, the briefing fallback);
 - nobody was told: the push request failed, or the hub reports later that no device took it (`PushDeliveryFailed` turns the record unhandled);
@@ -2267,9 +2292,9 @@ operation then read as accepted and the bubble waited for the transcript and wen
   (`text`, `images`, `launcher`, `model`, `effort`), never what `assistant.send_params` added. An unknown first attempt
   is marked `delivery_unknown` and carries `tried_at`, the original send's start: the manager only looks for it, never
   sends it again by itself (below). The manager keeps it in its Postgres (setting `assistant.undelivered`,
-  `server/internal/assistant/undelivered.go`). The hub answers 202 `{"delivered":"later"}`, records the send as `later`
-  (a retry of the id is answered the same and sends nothing) and tells the chat's subscribers `kept`. A manager that
-  cannot keep it leaves the failure as before.
+  `server/internal/assistant/undelivered/undelivered.go`). The hub answers 202 `{"delivered":"later"}`, records the
+  send as `later` (a retry of the id is answered the same and sends nothing) and tells the chat's subscribers `kept`. A
+  manager that cannot keep it leaves the failure as before.
 - **Busy while its role changes.** A conversation at work (a turn, or background tasks a new process would kill) whose
   task-follow-up role changed refuses the message with 409 `busy` (`assistantwire.CodeConversationBusy`): taking it
   would need a new process with the new role, and the old process must not get a message meant for the new role.

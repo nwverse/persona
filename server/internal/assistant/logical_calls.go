@@ -29,6 +29,8 @@ type logicalRefusalError struct {
 func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalError) Unwrap() error { return e.rpc }
 
+func (e *logicalRefusalError) RefusalCode() string { return e.code }
+
 func isLogicalRefusal(err error, code string) bool {
 	var re *logicalRefusalError
 	return errors.As(err, &re) && re.code == code
@@ -610,6 +612,7 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 	params := maps.Clone(p)
 	delete(params, "supervision_instructions")
 	delete(params, "supervision_role")
+	delete(params, "style_instructions")
 	queued := logicalInput{Method: method, Params: params}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake

@@ -147,15 +147,9 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	stop := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	home, _ := os.UserHomeDir()
-	dataDir := identity.DataDir(home)
-	if err := prepareResidentSocketDirs(dataDir); err != nil {
-		return err
-	}
-	if node.SocketHandoverSupported {
-		node.RetainSockets() // node.sock and runtime.sock stay listening between owners and through an exec (sockkeep.go)
-	}
-	transport, err := node.OpenResidentTransport()
+	local := node.DefaultLocalConfig()
+	dataDir := local.DataDir
+	transport, err := node.OpenResidentTransport(ctx, local)
 	if err != nil {
 		return err
 	}
@@ -190,7 +184,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 		if err != nil {
 			return err
 		}
-		files, err := prepareResidentRecovery(transport, check.ResidentHandover, check.SocketHandover)
+		files, err := prepareResidentRecovery(transport, check)
 		if err != nil {
 			return err
 		}
@@ -262,7 +256,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return
 		}
 	}()
-	runtimeHost := node.NewRuntimeHost(b.Version, "")
+	runtimeHost := node.NewRuntimeHost(b.Version, dataDir, local.RuntimePath)
 	configureResidentRuntimeHost(runtimeHost, handoverPipe)
 	runtimeHost.EnableAutoCompanions()
 	err = node.AttachWithTransport(ctx, func() (*node.Node, error) {
@@ -323,7 +317,7 @@ type residentHandoverPlan struct {
 	program     string
 	preflight   func(context.Context, *log.Logger, string, string) (*nodeupdate.Check, error)
 	prepare     func(context.Context) error
-	prepareExec func(bool) (*node.ResidentFiles, error)
+	prepareExec func(nodeupdate.Check) (*node.ResidentFiles, error)
 	announce    func(context.Context) error
 }
 
@@ -412,7 +406,7 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 			prepareExecFn = p.transport.PrepareExec
 		}
 		var err error
-		if files, err = prepareExecFn(check.SocketHandover); err != nil {
+		if files, err = prepareExecFn(*check); err != nil {
 			p.reload.Resume()
 			abortKeepCurrent(err)
 			p.logger.Printf("resident reload: cannot retain the attach listener; keeping the current node")

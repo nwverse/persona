@@ -70,16 +70,13 @@ type fakeHub struct {
 	zshrc                map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
 	// hostLaunchers: a machine's launchers.list for a start in its engine host (the call names a host), answered as an
 	// engine that runs only its own launchers would (host_runtime, #8140).
-	hostLaunchers       map[string][]proto.Launcher
-	rcFiles             map[string]string                  // a machine's launchers.list rc_file (its shell follows: bash or zsh)
-	slowLaunchers       map[string]bool                    // a machine whose launchers.list answers only when the call gives up
-	launcherGate        chan struct{}                      // when set, every launchers.list answer waits for this gate
-	onLauncherModels    func(context.Context, string)      // before the requested launcher returns its models, under mu
-	failLauncherRefresh bool                               // launchers.list with refresh:true fails, ordinary reads still answer
-	launcherListParams  []map[string]any                   // launchers.list params in order
-	agentModels         map[string][]proto.AgentModel      // the nodes' launchers.models, by launcher
-	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
-	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
+	hostLaunchers      map[string][]proto.Launcher
+	slowLaunchers      map[string]bool                    // a machine whose launchers.list answers only when the call gives up
+	launcherGate       chan struct{}                      // when set, every launchers.list answer waits for this gate
+	launcherListParams []map[string]any                   // launchers.list params in order
+	agentModels        map[string][]proto.AgentModel      // the nodes' launchers.models, by launcher
+	modelsLocked       map[string]string                  // launchers.models's locked, by launcher
+	managed            map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
 	catalogNodes bool
 	catalog      map[string][]proto.ManagedLauncher
@@ -248,16 +245,9 @@ type fakeHub struct {
 	// (node/assistant_round.go), for example.
 	assistantAnswer func(p map[string]any) map[string]any
 	// doctor is each machine's node.doctor claude-version detail (none: the report has no such check).
-	doctor      map[string]string
-	doctorState map[string]string // each machine's claude-version state ("unanswered": no version came this time)
-	// auth is claude.auth_status's answer by "machine/launcher" (nil: the node has no such method), and the
-	// questions it got. authBy, when set, answers claude.auth_status from the full RPC params.
-	auth       map[string]proto.ClaudeAuthStatus
-	authBy     func(device string, params map[string]any) proto.ClaudeAuthStatus
-	authAsked  []string
-	authParams []map[string]any
-	// authHold, when set, holds claude.auth_status's answer until it is closed (a node running a slow launcher).
-	authHold chan struct{}
+	doctor map[string]string
+	// auth is claude.auth_status's answer by "machine/launcher" (nil: the node has no such method).
+	auth map[string]proto.ClaudeAuthStatus
 	// nodes answer node methods on any machine, by method, before the answers below (answerNode).
 	nodes map[string]nodeAnswer
 	// loopbacks answer node methods the hub hands back to the manager, before nodes (answerNodeLoopback).
@@ -698,19 +688,12 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			f.mu.Lock()
 			return nil, ctx.Err()
 		}
-		if a["refresh"] == true && f.failLauncherRefresh {
-			return nil, errors.New("launcher refresh failed")
-		}
 		if host, _ := a["host"].(string); host != "" {
 			if l, ok := f.hostLaunchers[p.Device]; ok {
 				return json.Marshal(map[string]any{"launchers": l, "host": host, "host_runtime": true})
 			}
 		}
 		if l, ok := f.zshrc[p.Device]; ok {
-			if rc := f.rcFiles[p.Device]; rc != "" {
-				shell := map[bool]string{true: "bash", false: "zsh"}[strings.HasSuffix(rc, "bashrc")]
-				return json.Marshal(map[string]any{"launchers": l, "shell": shell, "rc_file": rc})
-			}
 			return json.Marshal(map[string]any{"launchers": l})
 		}
 		if f.launcherList == nil {
@@ -719,12 +702,6 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		return json.Marshal(map[string]any{"launchers": f.launcherList})
 	case assistantwire.DeviceLaunchersModels:
 		name, _ := a["name"].(string)
-		if f.onLauncherModels != nil {
-			f.onLauncherModels(ctx, name)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
 		models := f.agentModels[name]
 		if models == nil {
 			models = []proto.AgentModel{}
@@ -759,19 +736,6 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		return json.RawMessage(`{"ok":true}`), nil
 	case assistantwire.DeviceClaudeAuthStatus:
 		name, _ := a["name"].(string)
-		f.authAsked = append(f.authAsked, p.Device+"/"+name)
-		f.authParams = append(f.authParams, maps.Clone(a))
-		if hold := f.authHold; hold != nil {
-			f.mu.Unlock()
-			select {
-			case <-hold:
-			case <-ctx.Done():
-			}
-			f.mu.Lock()
-		}
-		if f.authBy != nil {
-			return json.Marshal(f.authBy(p.Device, a))
-		}
 		if f.auth == nil {
 			return nil, errors.New("unknown method claude.auth_status")
 		}
@@ -783,7 +747,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	case readiness.NodeDoctor:
 		checks := []map[string]string{}
 		if detail, ok := f.doctor[p.Device]; ok {
-			checks = append(checks, map[string]string{"name": "claude-version", "status": "ok", "state": f.doctorState[p.Device], "detail": detail})
+			checks = append(checks, map[string]string{"name": "claude-version", "status": "ok", "detail": detail})
 		}
 		return json.Marshal(map[string]any{"ok": true, "checks": checks})
 	case assistantwire.DeviceAssistantDirectory:

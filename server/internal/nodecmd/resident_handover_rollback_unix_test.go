@@ -188,7 +188,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 					return &nodeupdate.Check{Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, ResidentHandover: true}, nil
 				}
 				p.prepare = func(context.Context) error { return nil }
-				p.prepareExec = func(bool) (*node.ResidentFiles, error) {
+				p.prepareExec = func(nodeupdate.Check) (*node.ResidentFiles, error) {
 					return nil, errors.New("prepare exec boom")
 				}
 			},
@@ -238,7 +238,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 			exe := filepath.Join(binDir, "persona-node")
 			copyFixtureExe(t, oldBin, exe)
 
-			transport, err := node.OpenResidentTransport()
+			transport, err := node.OpenResidentTransport(t.Context(), node.DefaultLocalConfig())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -272,7 +272,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 						n.SetResidentReload(reload)
 					}
 					return n, err
-				}, nil, nil, transport)
+				}, nil, node.NewRuntimeHost("old", node.DefaultLocalConfig().DataDir, node.RuntimeSocketPath()), transport)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -431,7 +431,7 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	transport, err := node.OpenResidentTransport()
+	transport, err := node.OpenResidentTransport(t.Context(), node.DefaultLocalConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 				n.SetResidentReload(reload)
 			}
 			return n, err
-		}, nil, nil, transport)
+		}, nil, node.NewRuntimeHost("old", node.DefaultLocalConfig().DataDir, node.RuntimeSocketPath()), transport)
 	}()
 	t.Cleanup(func() {
 		cancel()
