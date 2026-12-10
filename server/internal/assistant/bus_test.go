@@ -47,18 +47,18 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 				path != "/api/v1/assistant/health/tell" && path != "/api/v1/assistant/health/workouts"
 		})
 	}
-	if !s.modules.Loaded("weekly-review") { // the weekly review's routes are its module's (internal/modules/weekly-review)
+	if !s.moduleRuntime.Current().Kernel().Loaded("weekly-review") { // the weekly review's routes are its module's (internal/modules/weekly-review)
 		want = slices.DeleteFunc(want, func(r string) bool {
 			return strings.Contains(r, " /api/v1/weekly-review")
 		})
 	}
-	if !s.modules.Loaded("personal-todos") {
+	if !s.moduleRuntime.Current().Kernel().Loaded("personal-todos") {
 		want = slices.DeleteFunc(want, func(r string) bool {
 			_, path, _ := strings.Cut(r, " ")
 			return strings.HasPrefix(path, modapi.PersonalTodosPath+"/")
 		})
 	}
-	if !s.modules.Loaded("task-workspace") {
+	if !s.moduleRuntime.Current().Kernel().Loaded("task-workspace") {
 		want = slices.DeleteFunc(want, func(r string) bool {
 			_, path, _ := strings.Cut(r, " ")
 			return strings.HasPrefix(path, modapi.TaskWorkspacePath+"/")
@@ -169,6 +169,16 @@ func TestBusHubUncompressedOnTheHubsMachine(t *testing.T) {
 		b := NewBusHub(BusOptions{ID: c.id, Deploy: c.deploy, Hub: c.hub, Token: "t"})
 		if b.client.Uncompressed != c.want {
 			t.Errorf("%+v: Uncompressed %v", c, b.client.Uncompressed)
+		}
+	}
+}
+
+func TestIntegrationProjectionCapabilityInHello(t *testing.T) {
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"})
+	params := b.client.HelloParams().(map[string]any)
+	for _, capability := range []string{assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityNavigationTabs} {
+		if !slices.Contains(params["capabilities"].([]string), capability) {
+			t.Fatalf("manager.hello does not advertise %s", capability)
 		}
 	}
 }

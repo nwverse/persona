@@ -2,9 +2,12 @@ package bus
 
 import (
 	"context"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ManagerStatusReporter sends a manager's live roster state over a client connection.
@@ -16,6 +19,9 @@ type ManagerStatusReporter struct {
 	live                bool       // the hub supports live capability and module lists
 	helloPendingRestart bool       // the restart flag sent in the handshake
 	pendingRestart      bool       // waiting to restart onto a replaced binary
+	pendingSince        time.Time  // when pendingRestart last became true, for the switch object
+	sentPeer            *rpc.Peer
+	sentStatus          assistantwire.ManagerStatus
 }
 
 // NewManagerStatusReporter uses read to sample the manager's current effective capabilities and module flags.
@@ -41,7 +47,8 @@ func (r *ManagerStatusReporter) AfterHello(ctx context.Context, live bool) {
 			if r.client.Wait(ctx) == nil {
 				r.mu.Lock()
 				defer r.mu.Unlock()
-				r.send(r.pendingRestart != r.helloPendingRestart)
+				// A restart still pending at hello is sent again too: the switch object is not in the handshake.
+				r.send(r.pendingRestart != r.helloPendingRestart || r.pendingRestart)
 			}
 		}()
 	}
@@ -53,6 +60,9 @@ func (r *ManagerStatusReporter) SetPendingRestart(pending bool) {
 	defer r.mu.Unlock()
 	if r.pendingRestart == pending {
 		return
+	}
+	if pending {
+		r.pendingSince = time.Now()
 	}
 	r.pendingRestart = pending
 	r.send(true)
@@ -71,7 +81,17 @@ func (r *ManagerStatusReporter) snapshot() assistantwire.ManagerStatus {
 		PendingRestart: r.pendingRestart,
 		Capabilities:   append([]string{}, capabilities...),
 		ModuleFeatures: append([]string{}, modules...),
+		Switch:         r.switchStatus(),
 	}
+}
+
+// switchStatus is the manager's switch object as it is now: pending while a restart waits for idle, not needed otherwise.
+// Its blockers are not reported yet: the idle report is taken only when the restart is attempted.
+func (r *ManagerStatusReporter) switchStatus() *assistantwire.SwitchStatus {
+	if !r.pendingRestart {
+		return &assistantwire.SwitchStatus{State: assistantwire.SwitchNotNeeded}
+	}
+	return &assistantwire.SwitchStatus{State: assistantwire.SwitchPending, Since: r.pendingSince}
 }
 
 // send uses the peer that finished its hello. The caller holds mu.
@@ -80,9 +100,16 @@ func (r *ManagerStatusReporter) send(restartChanged bool) {
 	if peer == nil || !r.live && !restartChanged {
 		return
 	}
-	status := assistantwire.ManagerStatus{PendingRestart: r.pendingRestart}
+	status := assistantwire.ManagerStatus{PendingRestart: r.pendingRestart, Switch: r.switchStatus()}
 	if r.live {
 		status = r.snapshot()
+		if peer == r.sentPeer && status.PendingRestart == r.sentStatus.PendingRestart &&
+			slices.Equal(status.Capabilities, r.sentStatus.Capabilities) &&
+			slices.Equal(status.ModuleFeatures, r.sentStatus.ModuleFeatures) {
+			return
+		}
 	}
-	_ = peer.Notify(assistantwire.EventManagerStatus, status)
+	if err := peer.Notify(assistantwire.EventManagerStatus, status); err == nil && r.live {
+		r.sentPeer, r.sentStatus = peer, status
+	}
 }
