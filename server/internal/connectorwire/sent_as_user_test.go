@@ -98,18 +98,18 @@ func TestSentAsUserVoiceGateJSONRoundTrip(t *testing.T) {
 // Who wrote a row's text and its tone card (#28305) round-trip, a newer peer's authorship keeps its string, and a row
 // that names neither says nothing of them.
 func TestSentAsUserAuthoredJSON(t *testing.T) {
-	raw, err := json.Marshal(SentAsUser{Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief"})
+	raw, err := json.Marshal(SentAsUser{Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief", ToneCardVersion: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got SentAsUser
-	if err := json.Unmarshal(raw, &got); err != nil || got.Authored != proto.SentAuthoredModelEdited || got.ToneCard != "warm-brief" {
+	if err := json.Unmarshal(raw, &got); err != nil || got.Authored != proto.SentAuthoredModelEdited || got.ToneCard != "warm-brief" || got.ToneCardVersion != 2 || !strings.Contains(string(raw), `"tone_card_version":2`) {
 		t.Fatalf("round trip: %s -> %+v (%v)", raw, got, err)
 	}
 	if err := json.Unmarshal([]byte(`{"authored":"someone_new"}`), &got); err != nil || got.Authored.Valid() || got.Authored != "someone_new" {
 		t.Fatalf("an unknown authorship keeps its string and is not valid: %+v (%v)", got, err)
 	}
-	if raw, _ := json.Marshal(SentAsUser{}); strings.Contains(string(raw), "authored") || strings.Contains(string(raw), "tone_card") {
+	if raw, _ := json.Marshal(SentAsUser{}); strings.Contains(string(raw), "authored") || strings.Contains(string(raw), "tone_card") { // tone_card_version too
 		t.Fatalf("empty fields are omitted: %s", raw)
 	}
 }

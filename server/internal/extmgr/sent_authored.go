@@ -93,9 +93,8 @@ func (h *Manager) recordInboxDraft(ctx context.Context, d *assistantwire.InboxDr
 		Summary: cutRunes(oneLine(text), sentSummaryMost), Origin: mustJSON(origin),
 		LetThrough: mustJSON(map[string]string{"kind": "user_direct", "surface": inboxDraftSurface(d), "outcome": outcome}),
 		MessageRef: proto.CleanMessageRef(messageRef), OriginKind: connectorwire.SentOriginInboxAgent, Authored: authored}
-	if d.ToneCard.Valid() {
-		row.ToneCard = d.ToneCard
-	}
+	kept := proto.ToneCardRef{ID: d.ToneCard, Version: d.ToneCardVersion}.Kept()
+	row.ToneCard, row.ToneCardVersion = kept.ID, kept.Version
 	h.writeSentRow(ctx, row, "inbox reply through "+source)
 }
 

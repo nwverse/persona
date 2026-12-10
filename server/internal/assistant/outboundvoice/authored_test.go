@@ -70,26 +70,26 @@ func TestStampSentAuthorshipAndInboxDraft(t *testing.T) {
 		t.Fatal("HandedDraftSent")
 	}
 	var r connectorwire.SentAsUser
-	StampSentAuthorship(&r, "user", "card", "", "final", "warm-brief", "", "draft")
-	if r.Authored != proto.SentAuthoredModelEdited || r.ToneCard != "warm-brief" {
+	StampSentAuthorship(&r, "user", "card", "", "final", proto.ToneCardRef{ID: "warm-brief", Version: 2}, "", "draft")
+	if r.Authored != proto.SentAuthoredModelEdited || r.ToneCard != "warm-brief" || r.ToneCardVersion != 2 {
 		t.Fatalf("the owner's account: %+v", r)
 	}
 	bot := connectorwire.SentAsUser{Connector: "larkcli", Target: json.RawMessage(`{"identity":"bot"}`)}
-	StampSentAuthorship(&bot, "bot", "standing_authorization", "", "auto", "warm-brief")
-	if bot.Authored != proto.SentAuthoredModel || bot.ToneCard != "" {
+	StampSentAuthorship(&bot, "bot", "standing_authorization", "", "auto", proto.ToneCardRef{ID: "warm-brief", Version: 2})
+	if bot.Authored != proto.SentAuthoredModel || bot.ToneCard != "" || bot.ToneCardVersion != 0 {
 		t.Fatalf("a bot's send keeps who wrote it but no tone card: %+v", bot)
 	}
-	StampSentAuthorship(&r, "user", "card", "", "final", " not kept")
-	if r.Authored != proto.SentAuthoredModel || r.ToneCard != "" {
-		t.Fatalf("an id the ledger cannot keep is dropped: %+v", r)
+	StampSentAuthorship(&r, "user", "card", "", "final", proto.ToneCardRef{ID: " not kept", Version: 2})
+	if r.Authored != proto.SentAuthoredModel || r.ToneCard != "" || r.ToneCardVersion != 0 {
+		t.Fatalf("an id the ledger cannot keep is dropped, with its version: %+v", r)
 	}
-	StampSentAuthorship(nil, "user", "card", "", "", "")
+	StampSentAuthorship(nil, "user", "card", "", "", proto.ToneCardRef{})
 
-	d := InboxDraftSent(assistantwire.InboxDraftSuggestion, "See you at 3.", "See you at 4.", "warm-brief", &assistantwire.SessionRef{MachineID: "mac-1", SessionID: "s-1"})
-	if d.Authored != proto.SentAuthoredModelEdited || d.ToneCard != "warm-brief" || d.MachineID != "mac-1" || d.SessionID != "s-1" {
+	d := InboxDraftSent(assistantwire.InboxDraftSuggestion, "See you at 3.", "See you at 4.", proto.ToneCardRef{ID: "warm-brief", Version: 4}, &assistantwire.SessionRef{MachineID: "mac-1", SessionID: "s-1"})
+	if d.Authored != proto.SentAuthoredModelEdited || d.ToneCard != "warm-brief" || d.ToneCardVersion != 4 || d.MachineID != "mac-1" || d.SessionID != "s-1" {
 		t.Fatalf("an edited draft: %+v", d)
 	}
-	if d := InboxDraftSent(assistantwire.InboxDraftTaskCard, "Same.", "Same.", "", nil); d.Authored != proto.SentAuthoredModel || d.Surface != assistantwire.InboxDraftTaskCard || d.ToneCard != "" || d.MachineID != "" {
+	if d := InboxDraftSent(assistantwire.InboxDraftTaskCard, "Same.", "Same.", proto.ToneCardRef{}, nil); d.Authored != proto.SentAuthoredModel || d.Surface != assistantwire.InboxDraftTaskCard || d.ToneCard != "" || d.MachineID != "" {
 		t.Fatalf("a draft sent as it was: %+v", d)
 	}
 	if EditedDraft("Draft.", "Draft.\n") != "" || EditedDraft("Draft.", "Changed.") != "Draft." || EditedDraft("", "Typed.") != "" {
@@ -138,7 +138,7 @@ func TestHandedDrafts(t *testing.T) {
 		t.Fatalf("ReplyDraft: a handed one: %+v", d)
 	}
 	var r connectorwire.SentAsUser
-	if StampSentAuthorship(&r, "user", "user_direct", SurfaceInboxReply, "Draft.", "", "", "Draft."); r.Authored != proto.SentAuthoredModel {
+	if StampSentAuthorship(&r, "user", "user_direct", SurfaceInboxReply, "Draft.", proto.ToneCardRef{}, "", "Draft."); r.Authored != proto.SentAuthoredModel {
 		t.Fatalf("the first draft given counts: %+v", r)
 	}
 }

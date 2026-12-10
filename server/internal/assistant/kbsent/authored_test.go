@@ -148,7 +148,7 @@ func TestDayMarksALarkChatThroughItsPair(t *testing.T) {
 	}
 	ledger := &kbSentLedger{rows: []connectorwire.SentAsUser{
 		{ID: 1, At: at.Add(15 * time.Second), Connector: "larkcli", Action: "message_send", Target: json.RawMessage(`{"chat":"oc_grp","identity":"user"}`),
-			Text: "See you at four.", MessageRef: "om_1", Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief"},
+			Text: "See you at four.", MessageRef: "om_1", Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief", ToneCardVersion: 7},
 		{ID: 2, At: at.Add(time.Minute + 15*time.Second), Connector: "larkcli", Action: "message_send", Target: json.RawMessage(`{"chat":"oc_grp","identity":"user"}`),
 			Text: "Typed by hand.", MessageRef: "om_2", Authored: proto.SentAuthoredOwner},
 	}}
@@ -182,7 +182,7 @@ func TestDayMarksALarkChatThroughItsPair(t *testing.T) {
 	if got, err = day(); err != nil {
 		t.Fatal(err)
 	}
-	if m := got["我: See you at four."]; m.SentBy != "assistant" || m.SentLedgerID != 1 || m.Authored != proto.SentAuthoredModelEdited || m.ToneCard != "warm-brief" { // i18n-ignore: archive owner data
+	if m := got["我: See you at four."]; m.SentBy != "assistant" || m.SentLedgerID != 1 || m.Authored != proto.SentAuthoredModelEdited || m.ToneCard != "warm-brief" || m.ToneCardVersion != 7 { // i18n-ignore: archive owner data
 		t.Fatalf("the model's line: %+v", got)
 	}
 	if m := got["我: Typed by hand."]; m.SentBy != "" || m.SentLedgerID != 0 || m.Authored != "" { // i18n-ignore: archive owner data

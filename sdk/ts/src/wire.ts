@@ -7164,6 +7164,12 @@ export interface ConnectorSentRecordParams {
    * cannot keep (empty, longer than 128 characters, space at either end, control characters) is invalid_params.
    */
   tone_card?: string;
+  /**
+   * The version of that tone card, when the extension knows it (#28305): tone cards change, so the id alone does not
+   * say which wording was used. Only with tone_card; one below 1, above 2147483647 or without tone_card is
+   * invalid_params. A hub from before the field ignores it.
+   */
+  tone_card_version?: number;
 }
 
 export interface ConnectorGhToken {
@@ -7513,6 +7519,8 @@ export interface KBSentMarker {
   authored?: string;
   /** The tone card the marked line was written with, when its ledger row names one. */
   tone_card?: string;
+  /** That tone card's version, when its ledger row knows it. */
+  tone_card_version?: number;
 }
 
 export interface KBSentMarkersResult {
@@ -8040,6 +8048,8 @@ export interface KBDayMessage {
   authored?: string;
   /** The tone card a marked line was written with, when its ledger row names one. */
   tone_card?: string;
+  /** That tone card's version, when its ledger row knows it. */
+  tone_card_version?: number;
 }
 
 /**

@@ -6904,6 +6904,10 @@ type ConnectorSentRecordParams struct {
 	// The id of the tone (style) card the text was composed with, when one was (#28305). Opaque to the hub; one it
 	// cannot keep (empty, longer than 128 characters, space at either end, control characters) is invalid_params.
 	ToneCard string `json:"tone_card,omitempty"`
+	// The version of that tone card, when the extension knows it (#28305): tone cards change, so the id alone does not
+	// say which wording was used. Only with tone_card; one below 1, above 2147483647 or without tone_card is
+	// invalid_params. A hub from before the field ignores it.
+	ToneCardVersion int `json:"tone_card_version,omitempty"`
 }
 
 type ConnectorGhToken struct {
@@ -7221,6 +7225,8 @@ type KBSentMarker struct {
 	Authored string `json:"authored,omitempty"`
 	// The tone card the marked line was written with, when its ledger row names one.
 	ToneCard string `json:"tone_card,omitempty"`
+	// That tone card's version, when its ledger row knows it.
+	ToneCardVersion int `json:"tone_card_version,omitempty"`
 }
 
 type KBSentMarkersResult struct {
@@ -7713,6 +7719,8 @@ type KBDayMessage struct {
 	Authored string `json:"authored,omitempty"`
 	// The tone card a marked line was written with, when its ledger row names one.
 	ToneCard string `json:"tone_card,omitempty"`
+	// That tone card's version, when its ledger row knows it.
+	ToneCardVersion int `json:"tone_card_version,omitempty"`
 }
 
 // KBSearchParams: kb.search: lines that match, messages too unless messages is false.

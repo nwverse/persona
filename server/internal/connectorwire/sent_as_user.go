@@ -108,10 +108,12 @@ type SentAsUser struct {
 	PipelineVersion string                    `json:"pipeline_version,omitempty"`
 	LintHits        *proto.VoiceLintReport    `json:"lint_hits,omitempty"`
 	EditReason      proto.VoiceLintEditReason `json:"edit_reason,omitempty"`
-	// Authored is who wrote the text and ToneCard the tone card the composing path used (#28305); both empty on a row
-	// written before they existed, ToneCard also when no card was used.
-	Authored proto.SentAuthored `json:"authored,omitempty"`
-	ToneCard proto.ToneCardID   `json:"tone_card,omitempty"`
+	// Authored is who wrote the text, ToneCard the tone card the composing path used and ToneCardVersion that card's
+	// version (#28305); all empty on a row written before they existed, ToneCard also when no card was used, and
+	// ToneCardVersion also when the version was not known.
+	Authored        proto.SentAuthored    `json:"authored,omitempty"`
+	ToneCard        proto.ToneCardID      `json:"tone_card,omitempty"`
+	ToneCardVersion proto.ToneCardVersion `json:"tone_card_version,omitempty"`
 }
 
 // NodeSentContext carries manager-attested provenance and voice-gate metadata from the assistant

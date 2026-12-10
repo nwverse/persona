@@ -86,7 +86,7 @@ func TestInboxDraftReplyIsKeptInTheLedger(t *testing.T) {
 		}
 		return out, err
 	}
-	draft := &assistantwire.InboxDraftSent{Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief", MachineID: "mac-1", SessionID: "s-1"}
+	draft := &assistantwire.InboxDraftSent{Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief", ToneCardVersion: 5, MachineID: "mac-1", SessionID: "s-1"}
 	reply := func(sendID string, d *assistantwire.InboxDraftSent) (json.RawMessage, error) {
 		return inbox(assistantwire.InboxReply, map[string]any{"source": "examplechat", "send_id": sendID, "draft": d,
 			"reply": connector.InboxReply{Thread: "chat:feed-1", Text: "See you at four."}})
@@ -102,7 +102,7 @@ func TestInboxDraftReplyIsKeptInTheLedger(t *testing.T) {
 	}
 	row := rows[0]
 	if row.Connector != "examplechat" || row.Action != "message_send" || row.Text != "See you at four." || row.MessageRef != "om_reply_1" ||
-		row.Authored != proto.SentAuthoredModelEdited || row.ToneCard != "warm-brief" || row.OriginKind != connectorwire.SentOriginInboxAgent {
+		row.Authored != proto.SentAuthoredModelEdited || row.ToneCard != "warm-brief" || row.ToneCardVersion != 5 || row.OriginKind != connectorwire.SentOriginInboxAgent {
 		t.Fatalf("row %+v", row)
 	}
 	if o := objectOf(t, row.Origin); o["machine_id"] != "mac-1" || o["session_id"] != "s-1" {
@@ -280,24 +280,29 @@ func TestSentRowsSayWhoWroteThem(t *testing.T) {
 		`{"contribution":"authorchat","target":{"chat":"c1"},"text":"x"}`,
 		`{"contribution":"authorchat","target":{"chat":"c1"},"text":"x","authored":"owner"}`,
 		`{"contribution":"authorchat","target":{"chat":"c1"},"text":"x","authored":"model_edited","tone_card":"warm-brief"}`,
+		`{"contribution":"authorchat","target":{"chat":"c1"},"text":"x","tone_card":"warm-brief","tone_card_version":4}`,
 	} {
 		if err := sentRecord(spec, params); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rows := led.all()
-	if len(rows) != 3 || rows[0].Authored != "model" || rows[1].Authored != "owner" || rows[2].Authored != "model_edited" ||
-		rows[2].ToneCard != "warm-brief" || rows[0].ToneCard != "" {
+	if len(rows) != 4 || rows[0].Authored != "model" || rows[1].Authored != "owner" || rows[2].Authored != "model_edited" ||
+		rows[2].ToneCard != "warm-brief" || rows[2].ToneCardVersion != 0 || rows[0].ToneCard != "" || rows[3].ToneCard != "warm-brief" || rows[3].ToneCardVersion != 4 {
 		t.Fatalf("sent.record: %+v", rows)
 	}
 	for what, params := range map[string]string{
 		"an authorship outside the set": `{"contribution":"authorchat","target":{},"text":"x","authored":"assistant"}`,
 		"an empty tone card":            `{"contribution":"authorchat","target":{},"text":"x","tone_card":" "}`,
 		"a tone card too long":          `{"contribution":"authorchat","target":{},"text":"x","tone_card":"` + strings.Repeat("x", proto.ToneCardIDMost+1) + `"}`,
+		"a version without its card":    `{"contribution":"authorchat","target":{},"text":"x","tone_card_version":2}`,
+		"a version of 0":                `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":0}`,
+		"a version too high":            `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":2147483648}`,
+		"a version that is no integer":  `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":1.5}`,
 	} {
 		wantRPCCode(t, what, sentRecord(spec, params), "invalid_params")
 	}
-	if len(led.all()) != 3 {
+	if len(led.all()) != 4 {
 		t.Fatalf("refused, yet written: %+v", led.all())
 	}
 }

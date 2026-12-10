@@ -48,7 +48,7 @@ func TestKBProviderMarkerPagination(t *testing.T) {
 			line.SentBy, line.Authored = "assistant", proto.SentAuthoredModel
 		}
 		if n == 202 {
-			line.Authored, line.ToneCard = proto.SentAuthoredModelEdited, "warm-brief"
+			line.Authored, line.ToneCard, line.ToneCardVersion = proto.SentAuthoredModelEdited, "warm-brief", 3
 		}
 		rows = append(rows, line)
 	}
@@ -58,7 +58,7 @@ func TestKBProviderMarkerPagination(t *testing.T) {
 	}
 	last := kbMarkerPage(rows, first.NextAfter)
 	got, err := json.Marshal(last)
-	if err != nil || string(got) != `{"markers":[{"n":202,"sent_by":"assistant","authored":"model_edited","tone_card":"warm-brief"}]}` {
+	if err != nil || string(got) != `{"markers":[{"n":202,"sent_by":"assistant","authored":"model_edited","tone_card":"warm-brief","tone_card_version":3}]}` {
 		t.Fatalf("last page %s (%v)", got, err)
 	}
 	exact := kbMarkerPage(rows[:201], 0)

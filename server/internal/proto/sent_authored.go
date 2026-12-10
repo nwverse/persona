@@ -65,3 +65,32 @@ func (id ToneCardID) Valid() bool {
 	}
 	return true
 }
+
+// ToneCardVersionMost is the highest tone card version the ledger keeps (the column is an integer).
+const ToneCardVersionMost = 1<<31 - 1
+
+// ToneCardVersion is the version of the tone card a message was composed with (#28305): tone cards change, so the id
+// alone does not say which wording was used. 0 is none; a kept one is 1 to ToneCardVersionMost, and only beside a card.
+type ToneCardVersion int
+
+// Valid reports whether v can be kept: 1 to ToneCardVersionMost.
+func (v ToneCardVersion) Valid() bool { return v >= 1 && v <= ToneCardVersionMost }
+
+// ToneCardRef is a tone card as a composing path hands it to the ledger: its id and, when known, its version (0: not
+// known). The zero ToneCardRef is no card.
+type ToneCardRef struct {
+	ID      ToneCardID
+	Version ToneCardVersion
+}
+
+// Kept is r as a ledger row keeps it: a card the ledger cannot keep is none, and a version the ledger cannot keep, or
+// one without its card, is dropped.
+func (r ToneCardRef) Kept() ToneCardRef {
+	if !r.ID.Valid() {
+		return ToneCardRef{}
+	}
+	if !r.Version.Valid() {
+		r.Version = 0
+	}
+	return r
+}

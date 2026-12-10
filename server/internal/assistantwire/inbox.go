@@ -196,13 +196,14 @@ type InboxSent struct {
 // composer. The extension manager then keeps the send in the sent-as-user ledger, as the audited sends are. Absent for
 // every other reply; an older extension manager ignores it and keeps no row, as before. Authored is model or
 // model_edited, Surface where the draft was sent from (empty: a suggestion, as before the field), ToneCard the tone card
-// the draft used, MachineID and SessionID the conversation that wrote it.
+// the draft used and ToneCardVersion its version (0: not known), MachineID and SessionID the conversation that wrote it.
 type InboxDraftSent struct {
-	Authored  proto.SentAuthored `json:"authored"`
-	Surface   InboxDraftSurface  `json:"surface,omitempty"`
-	ToneCard  proto.ToneCardID   `json:"tone_card,omitempty"`
-	MachineID wireids.MachineID  `json:"machine_id,omitempty"`
-	SessionID wireids.SessionID  `json:"session_id,omitempty"`
+	Authored        proto.SentAuthored    `json:"authored"`
+	Surface         InboxDraftSurface     `json:"surface,omitempty"`
+	ToneCard        proto.ToneCardID      `json:"tone_card,omitempty"`
+	ToneCardVersion proto.ToneCardVersion `json:"tone_card_version,omitempty"`
+	MachineID       wireids.MachineID     `json:"machine_id,omitempty"`
+	SessionID       wireids.SessionID     `json:"session_id,omitempty"`
 }
 
 // InboxDraftSurface is where a model's draft that a reply sends with the default sender came from: the ledger row's

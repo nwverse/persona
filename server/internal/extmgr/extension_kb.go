@@ -120,6 +120,7 @@ func extensionKBDay(ctx context.Context, call assistantCaller, params json.RawMe
 			result.Messages[i].RecalledAt = nil
 			result.Messages[i].Authored = ""
 			result.Messages[i].ToneCard = ""
+			result.Messages[i].ToneCardVersion = 0
 		}
 	}
 	return result, nil

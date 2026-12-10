@@ -400,7 +400,7 @@ func (ps *extensions) extensionSentRecord(ctx context.Context, id string, raw js
 	if err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: "sent.record: " + err.Error()}
 	}
-	authored, err := recordedAuthorship(p.Authored, p.ToneCard)
+	authored, err := recordedAuthorship(p.Authored, p.ToneCard, p.ToneCardVersion)
 	if err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: "sent.record: " + err.Error()}
 	}
@@ -431,6 +431,9 @@ func (ps *extensions) extensionSentRecord(ctx context.Context, id string, raw js
 		Text: cutRunes(cleanText(*p.Text), connector.SentTextMost), Summary: cutRunes(strings.TrimSpace(summary), sentSummaryMost),
 		Origin: mustJSON(origin), LetThrough: mustJSON(through), MessageRef: proto.CleanMessageRef(p.MessageRef),
 		OriginKind: connectorwire.SentOriginAPI, Authored: authored, ToneCard: p.ToneCard}
+	if p.ToneCardVersion != nil {
+		row.ToneCardVersion = *p.ToneCardVersion
+	}
 	if v := shortValue(p.MachineID); v != "" {
 		row.NodeID = wireids.MachineID(v)
 	}
@@ -474,8 +477,9 @@ func recordedTarget(fields map[string]any) (map[string]any, string, error) {
 }
 
 // recordedAuthorship is who wrote a recorded send's text (#28305), the extension's word: model when it says nothing,
-// an error for a value outside the closed set; and an error for a tone card id the ledger cannot keep.
-func recordedAuthorship(authored proto.SentAuthored, card proto.ToneCardID) (proto.SentAuthored, error) {
+// an error for a value outside the closed set; and an error for a tone card id the ledger cannot keep, or a version
+// that is not 1 to proto.ToneCardVersionMost or comes without its card.
+func recordedAuthorship(authored proto.SentAuthored, card proto.ToneCardID, version *proto.ToneCardVersion) (proto.SentAuthored, error) {
 	if authored == "" {
 		authored = proto.SentAuthoredModel
 	}
@@ -484,6 +488,9 @@ func recordedAuthorship(authored proto.SentAuthored, card proto.ToneCardID) (pro
 	}
 	if card != "" && !card.Valid() {
 		return "", fmt.Errorf("tone_card: 1 to %d characters, no space at either end and no control characters", proto.ToneCardIDMost)
+	}
+	if version != nil && (!version.Valid() || card == "") {
+		return "", fmt.Errorf("tone_card_version: an integer from 1 to %d, and only with tone_card", proto.ToneCardVersionMost)
 	}
 	return authored, nil
 }

@@ -264,7 +264,7 @@ func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 			if authored := outboundvoice.LedgerAuthored(row); authored.ByModel() && !outboundvoice.IsBotIdentitySend(row) {
 				m := lines[i].message
 				m.SentBy, m.SentLedgerID, m.RecalledAt = "assistant", row.ID, row.RecalledAt
-				m.Authored, m.ToneCard = authored, row.ToneCard
+				m.Authored, m.ToneCard, m.ToneCardVersion = authored, row.ToneCard, row.ToneCardVersion
 			}
 		}
 	}

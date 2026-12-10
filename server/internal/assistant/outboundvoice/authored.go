@@ -69,10 +69,10 @@ func LedgerAuthored(row connectorwire.SentAsUser) proto.SentAuthored {
 }
 
 // StampSentAuthorship sets row's authorship for an audited outward write (AuthoredBy, against the first of drafts
-// given: the model's text the owner saw) and the tone card the composing path used. Like the voice pipeline's fields
-// (StampSentVoiceMeta), the tone card is never kept for a bot's send, and an id the ledger cannot keep is dropped
-// rather than failing the send's record.
-func StampSentAuthorship(row *connectorwire.SentAsUser, identity, kind, surface, sent string, card proto.ToneCardID, drafts ...string) {
+// given: the model's text the owner saw) and the tone card the composing path used, with its version. Like the voice
+// pipeline's fields (StampSentVoiceMeta), the tone card is never kept for a bot's send, and a card or version the
+// ledger cannot keep is dropped (proto.ToneCardRef.Kept) rather than failing the send's record.
+func StampSentAuthorship(row *connectorwire.SentAsUser, identity, kind, surface, sent string, card proto.ToneCardRef, drafts ...string) {
 	if row == nil {
 		return
 	}
@@ -83,23 +83,22 @@ func StampSentAuthorship(row *connectorwire.SentAsUser, identity, kind, surface,
 		}
 	}
 	row.Authored = AuthoredBy(kind, surface, draft, sent)
-	row.ToneCard = ""
-	if card.Valid() && !IsBotIdentity(identity, row) {
-		row.ToneCard = card
+	row.ToneCard, row.ToneCardVersion = "", 0
+	if kept := card.Kept(); kept.ID != "" && !IsBotIdentity(identity, row) {
+		row.ToneCard, row.ToneCardVersion = kept.ID, kept.Version
 	}
 }
 
 // InboxDraftSent is what a reply that sends a model's draft with the default sender tells the hub for its ledger row
 // (assistantwire.InboxDraftSent): surface where the draft came from, draft its text, sent what goes out, author the
 // conversation that wrote it (nil: not known).
-func InboxDraftSent(surface assistantwire.InboxDraftSurface, draft, sent string, card proto.ToneCardID, author *assistantwire.SessionRef) *assistantwire.InboxDraftSent {
+func InboxDraftSent(surface assistantwire.InboxDraftSurface, draft, sent string, card proto.ToneCardRef, author *assistantwire.SessionRef) *assistantwire.InboxDraftSent {
 	d := &assistantwire.InboxDraftSent{Authored: AuthoredBy("", "", draft, sent), Surface: surface}
 	if author != nil {
 		d.MachineID, d.SessionID = wireids.MachineID(author.MachineID), wireids.SessionID(author.SessionID)
 	}
-	if card.Valid() {
-		d.ToneCard = card
-	}
+	kept := card.Kept()
+	d.ToneCard, d.ToneCardVersion = kept.ID, kept.Version
 	return d
 }
 
@@ -190,9 +189,9 @@ func HandedDraftSent(handed, sent, audited string) string {
 // composer, that text was made from (HandedDraft); nil for the owner's own words.
 func ReplyDraft(fromCard bool, cardDraft string, handed []string, text string) *assistantwire.InboxDraftSent {
 	if fromCard && strings.TrimSpace(cardDraft) != "" {
-		return InboxDraftSent(assistantwire.InboxDraftTaskCard, cardDraft, text, "", nil)
+		return InboxDraftSent(assistantwire.InboxDraftTaskCard, cardDraft, text, proto.ToneCardRef{}, nil)
 	} else if d, ok := HandedDraft(handed, text); ok && !fromCard {
-		return InboxDraftSent(assistantwire.InboxDraftOnDemand, d, text, "", nil)
+		return InboxDraftSent(assistantwire.InboxDraftOnDemand, d, text, proto.ToneCardRef{}, nil)
 	}
 	return nil
 }

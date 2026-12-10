@@ -32,3 +32,22 @@ func TestSentAuthoredAndToneCardID(t *testing.T) {
 		}
 	}
 }
+
+// A tone card's version is 1 to ToneCardVersionMost, kept only beside a card the ledger can keep (#28305).
+func TestToneCardVersionAndRef(t *testing.T) {
+	for v, ok := range map[ToneCardVersion]bool{0: false, -1: false, 1: true, ToneCardVersionMost: true, ToneCardVersionMost + 1: false} {
+		if v.Valid() != ok {
+			t.Errorf("ToneCardVersion(%d).Valid() = %v", v, !ok)
+		}
+	}
+	for _, c := range []struct{ in, want ToneCardRef }{
+		{ToneCardRef{ID: "warm-brief", Version: 3}, ToneCardRef{ID: "warm-brief", Version: 3}},
+		{ToneCardRef{ID: "warm-brief", Version: -2}, ToneCardRef{ID: "warm-brief"}},
+		{ToneCardRef{ID: " padded", Version: 3}, ToneCardRef{}},
+		{ToneCardRef{Version: 3}, ToneCardRef{}},
+	} {
+		if got := c.in.Kept(); got != c.want {
+			t.Errorf("%+v.Kept() = %+v, want %+v", c.in, got, c.want)
+		}
+	}
+}

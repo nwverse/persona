@@ -170,7 +170,7 @@ type outboundApproval struct {
 	VoiceTier                                                                                                                              connectorwire.VoiceTier
 	LintReport                                                                                                                             *proto.VoiceLintReport
 	EditReason                                                                                                                             proto.VoiceLintEditReason
-	ToneCard                                                                                                                               proto.ToneCardID // the tone card the text was written with (#28305)
+	ToneCard                                                                                                                               proto.ToneCardRef // the tone card the text was written with, and its version (#28305)
 }
 type outboundApprovalKey struct{}
 
@@ -184,7 +184,7 @@ func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
 		d, _ := ctx.Value(sentDraftKey{}).(*assistantwire.InboxDraftSent) // an automatic send never comes with one
 		return d
 	}
-	return outboundvoice.InboxDraftSent(assistantwire.InboxDraftSuggestion, a.Proposal.Text, a.Text, "", a.Proposal.Owner)
+	return outboundvoice.InboxDraftSent(assistantwire.InboxDraftSuggestion, a.Proposal.Text, a.Text, proto.ToneCardRef{}, a.Proposal.Owner)
 }
 
 func classifySentOrigin(s *Service, ctx context.Context, kind, scenario, machine, session string) connectorwire.SentOriginKind {

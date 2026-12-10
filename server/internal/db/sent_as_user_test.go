@@ -622,7 +622,7 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		t.Fatal(err)
 	}
 	modelID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "larkcli", Action: "message_send",
-		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief"})
+		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief", ToneCardVersion: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,13 +633,13 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 	}
 	check := func(label string, rows []SentAsUser) {
 		t.Helper()
-		want := map[int64][2]string{legacyID: {"", ""}, modelID: {"model_edited", "warm-brief"}, ownerID: {"owner", ""}}
+		want := map[int64][3]string{legacyID: {"", "", "0"}, modelID: {"model_edited", "warm-brief", "3"}, ownerID: {"owner", "", "0"}}
 		if len(rows) != len(want) {
 			t.Fatalf("%s: %d rows, want %d", label, len(rows), len(want))
 		}
 		for _, r := range rows {
-			if w := want[r.ID]; string(r.Authored) != w[0] || string(r.ToneCard) != w[1] {
-				t.Errorf("%s: row %d authored %q tone card %q, want %q %q", label, r.ID, r.Authored, r.ToneCard, w[0], w[1])
+			if w := want[r.ID]; string(r.Authored) != w[0] || string(r.ToneCard) != w[1] || fmt.Sprint(r.ToneCardVersion) != w[2] {
+				t.Errorf("%s: row %d authored %q tone card %q v%d, want %q", label, r.ID, r.Authored, r.ToneCard, r.ToneCardVersion, w)
 			}
 		}
 	}
@@ -661,9 +661,11 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		t.Fatalf("an unset tone card is NULL: %v %v", null, err)
 	}
 	for name, bad := range map[string]SentAsUser{
-		"authored":  {Connector: "larkcli", Action: "send", Authored: proto.SentAuthored("assistant")},
-		"tone_card": {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(" padded")},
-		"long_card": {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(strings.Repeat("x", proto.ToneCardIDMost+1))},
+		"authored":               {Connector: "larkcli", Action: "send", Authored: proto.SentAuthored("assistant")},
+		"tone_card":              {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(" padded")},
+		"long_card":              {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(strings.Repeat("x", proto.ToneCardIDMost+1))},
+		"version without a card": {Connector: "larkcli", Action: "send", ToneCardVersion: 2},
+		"version below 1":        {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: -1},
 	} {
 		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
 			t.Errorf("RecordSentAsUser accepted an invalid %s", name)
@@ -673,6 +675,8 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		"authored_chk":  `INSERT INTO sent_as_user (connector, action, authored) VALUES ('larkcli', 'send', 'assistant')`,
 		"tone_card_chk": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', '')`,
 		"tone_card_len": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', repeat('x', 129))`,
+		"version_alone": `INSERT INTO sent_as_user (connector, action, tone_card_version) VALUES ('larkcli', 'send', 2)`,
+		"version_zero":  `INSERT INTO sent_as_user (connector, action, tone_card, tone_card_version) VALUES ('larkcli', 'send', 'warm-brief', 0)`,
 	} {
 		if _, err := d.pool.Exec(ctx, stmt); err == nil {
 			t.Errorf("CHECK constraint %s did not refuse its insert", name)
