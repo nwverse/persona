@@ -473,16 +473,6 @@ type probeRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f probeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Intercept every request, including those with the official hostname: no test contacts DeepSeek.
-func interceptProbe(t *testing.T, f probeRoundTrip) {
-	t.Helper()
-	old := http.DefaultTransport
-	http.DefaultTransport = f
-	t.Cleanup(func() { http.DefaultTransport = old })
-}
-func probeResponse(r *http.Request, status int, body string) *http.Response {
-	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}
-}
 func externalTestLauncher() proto.Launcher {
 	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
 		ID: "sample-target", Name: "Sample connection", Engine: "claude-code", Revision: "recipe-one",
@@ -1107,13 +1097,7 @@ type viaDevs struct {
 	saw   proto.ModelHTTPParams
 }
 
-func (d *viaDevs) setErr(err error) { d.viaMu.Lock(); d.err = err; d.viaMu.Unlock() }
-func (d *viaDevs) getErr() error    { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
-func (d *viaDevs) lastSaw() proto.ModelHTTPParams {
-	d.viaMu.Lock()
-	defer d.viaMu.Unlock()
-	return d.saw
-}
+func (d *viaDevs) getErr() error                { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
 func (d *viaDevs) Has(id string) bool           { return id == "server" }
 func (d *viaDevs) Canonical(id string) string   { return id }
 func (d *viaDevs) List() []devices.Summary      { return nil }

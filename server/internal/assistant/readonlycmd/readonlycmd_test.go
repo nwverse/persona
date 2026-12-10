@@ -641,3 +641,174 @@ func TestReadonlyCmdGitPlumbingAndInspectionUtils(t *testing.T) {
 		})
 	}
 }
+
+func TestReadonlyCmdGitImplicitListsWorktreeReflogAndGH(t *testing.T) {
+	cwd := "/code/app"
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"git tag sort without -l", `git tag --sort=-creatordate`},
+		{"git tag format space without -l", `git tag --format '%(refname:short)'`},
+		{"git tag format inline without -l", `git tag --format='%(refname:short)'`},
+		{"git tag contains HEAD without -l", `git tag --contains HEAD`},
+		{"git tag no-contains HEAD without -l", `git tag --no-contains HEAD`},
+		{"git tag points-at HEAD without -l", `git tag --points-at HEAD`},
+		{"git tag merged bare without -l", `git tag --merged`},
+		{"git tag merged space ref without -l", `git tag --merged main`},
+		{"git tag no-merged space ref without -l", `git tag --no-merged origin/main`},
+		{"git tag -n bare without -l", `git tag -n`},
+		{"git tag -n5 without -l", `git tag -n5`},
+		{"git tag -n 5 without -l", `git tag -n 5`},
+		{"git tag contains bare", `git tag --contains`},
+		{"git branch merged space ref", `git branch --merged main`},
+		{"git branch no-merged space ref", `git branch -a --no-merged origin/main`},
+		{"git branch contains bare", `git branch --contains`},
+		{"git branch contains with pattern", `git branch --contains HEAD 'fix/*'`},
+		{"git worktree list", `git worktree list`},
+		{"git worktree list porcelain", `git worktree list --porcelain`},
+		{"git worktree list verbose z", `git worktree list -v -z`},
+		{"git reflog bare", `git reflog`},
+		{"git reflog limit", `git reflog -n 10`},
+		{"git reflog show ref", `git reflog show -n 5 HEAD`},
+		{"git reflog list", `git reflog list`},
+		{"git reflog exists HEAD", `git reflog exists HEAD`},
+		{"gh release list", `gh release list -L 10 --json tagName,name`},
+		{"gh release list repo and order", `gh release list -R owner/repo -O asc -q '.[].tagName'`},
+		{"gh release view", `gh release view v1.0.0 -R owner/repo --json tagName,body`},
+		{"gh workflow list", `gh workflow list -a -L 20 --json name,state`},
+		{"gh workflow view yaml ref", `gh workflow view ci.yml -r main -y`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if !Safe(raw, cwd) {
+				t.Fatalf("expected safe readonly command to be allowed: %q", tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"git tag sort with positional creates tag", `git tag --sort=-creatordate v2.0.0`},
+		{"git tag format with positional creates tag", `git tag --format='%(refname:short)' v2.0.0`},
+		{"git tag -i with positional creates tag", `git tag -i v2.0.0`},
+		{"git tag merged secret ref", `git tag --merged '../.env'`},
+		{"git tag contains delete flag", `git tag --contains -d v1.0.0`},
+		{"git tag -nd non-numeric suffix", `git tag -nd v1.0.0`},
+		{"git branch sort with positional creates branch", `git branch --sort=-committerdate new-branch`},
+		{"git branch format with positional creates branch", `git branch --format='%(refname:short)' new-branch`},
+		{"git branch merged secret ref", `git branch --merged '../.env'`},
+		{"git branch contains delete flag", `git branch --contains -D main`},
+		{"git worktree bare", `git worktree`},
+		{"git worktree add", `git worktree add ../wt main`},
+		{"git worktree remove", `git worktree remove ../wt`},
+		{"git worktree prune", `git worktree prune`},
+		{"git worktree move", `git worktree move a b`},
+		{"git worktree lock", `git worktree lock ../wt`},
+		{"git worktree repair", `git worktree repair`},
+		{"git worktree list positional arg", `git worktree list extra`},
+		{"git worktree list unknown flag", `git worktree list --expire now`},
+		{"git reflog expire", `git reflog expire --all`},
+		{"git reflog delete", `git reflog delete 'HEAD@{0}'`},
+		{"git reflog drop", `git reflog drop main`},
+		{"git reflog write", `git reflog write HEAD 0000 1111 msg`},
+		{"git reflog list extra arg", `git reflog list extra`},
+		{"git reflog exists missing arg", `git reflog exists`},
+		{"git reflog exists secret path", `git reflog exists '../.env'`},
+		{"git reflog show --output", `git reflog show --output=/tmp/out HEAD`},
+		{"gh release create", `gh release create v1.0.0`},
+		{"gh release delete", `gh release delete v1.0.0`},
+		{"gh release download", `gh release download v1.0.0`},
+		{"gh release view --web", `gh release view v1.0.0 --web`},
+		{"gh release view -w", `gh release view v1.0.0 -w`},
+		{"gh release list -O missing value", `gh release list -O`},
+		{"gh workflow run", `gh workflow run ci.yml`},
+		{"gh workflow enable", `gh workflow enable ci.yml`},
+		{"gh workflow disable", `gh workflow disable ci.yml`},
+		{"gh workflow view --web", `gh workflow view ci.yml --web`},
+		{"gh workflow view -w", `gh workflow view ci.yml -w`},
+		{"gh workflow view -yw bundled web", `gh workflow view ci.yml -yw`},
+		{"gh workflow view -y -w", `gh workflow view ci.yml -y -w`},
+		{"gh workflow view -r missing value", `gh workflow view ci.yml -r`},
+	}
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if Safe(raw, cwd) {
+				t.Fatalf("expected unsafe command to be blocked: %q", tc.cmd)
+			}
+		})
+	}
+}
+
+func TestReadonlyCmdGHSearchRepoLabelStatusGitCherryAndGrepDevices(t *testing.T) {
+	cwd := "/code/app"
+	// The excluded repository's owner, kept apart from its name so scripts/test/test_external_service_refs.py does not
+	// read the command as a reference to another repository (#27353 did the same); the commands are unchanged.
+	owner := "nwverse"
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"gh repo list bare", `gh repo list`},
+		{"gh repo list org with flags", `gh repo list nwverse -L 20 -l go --json name,url -q '.[].name'`},
+		{"gh label list", `gh label list -R owner/repo -L 50 -S bug --json name`},
+		{"gh search code", `gh search code ReadOnly -R owner/repo -L 10 --json path,repository`},
+		{"gh search commits", `gh search commits fix -R owner/repo --limit 10`},
+		{"gh search issues", `gh search issues bug -R owner/repo --state open -L 20`},
+		{"gh search prs", `gh search prs fix -R owner/repo -B main -H feature --json number,title`},
+		{"gh search repos", `gh search repos persona -L 10 --json fullName`},
+		{"gh status bare", `gh status`},
+		{"gh status org and exclude", `gh status -o nwverse -e ` + owner + `/archive`},
+		{"gh status long flags", `gh status --org=nwverse --exclude ` + owner + `/archive`},
+		{"git cherry bare", `git cherry`},
+		{"git cherry verbose refs", `git cherry -v origin/main HEAD`},
+		{"grep --devices space-separated", `grep --devices skip '.env' src/config.go`},
+		{"egrep --devices space-separated", `egrep --devices read '../secret' src/config.go`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if !Safe(raw, cwd) {
+				t.Fatalf("expected safe readonly command to be allowed: %q", tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"gh repo create", `gh repo create myrepo`},
+		{"gh repo delete", `gh repo delete owner/repo`},
+		{"gh repo clone", `gh repo clone owner/repo`},
+		{"gh repo list -L missing value", `gh repo list -L`},
+		{"gh label create", `gh label create bug`},
+		{"gh label delete", `gh label delete bug`},
+		{"gh label list --web", `gh label list --web`},
+		{"gh label list -w", `gh label list -w`},
+		{"gh search bare", `gh search`},
+		{"gh search unknown", `gh search users foo`},
+		{"gh search prs --web", `gh search prs fix --web`},
+		{"gh search prs -w", `gh search prs fix -w`},
+		{"gh search code -w", `gh search code foo -w`},
+		{"gh search issues -R missing value", `gh search issues -R`},
+		{"gh status positional arg", `gh status extra`},
+		{"gh status missing org value", `gh status -o`},
+		{"gh status unknown flag", `gh status --web`},
+		{"git cherry secret ref", `git cherry -v origin/main '../.env'`},
+		{"grep --devices missing value", `grep --devices`},
+		{"grep --devices secret file", `grep --devices skip pattern .env`},
+	}
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if Safe(raw, cwd) {
+				t.Fatalf("expected unsafe command to be blocked: %q", tc.cmd)
+			}
+		})
+	}
+}

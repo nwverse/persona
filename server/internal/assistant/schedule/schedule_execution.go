@@ -449,6 +449,8 @@ func taskEditConfig(t Task) Task {
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
+	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
+	t.EmptyAnswerFails, t.EmptyAnswerUntil, t.EmptyAnswerInput = 0, time.Time{}, ""
 	t.clearSkip() // a skip can be armed or consumed while a configuration edit is being validated
 	if t.Repeat == RepeatInterval {
 		t.At = time.Time{} // due runs advance At; ArmedAt records a deliberate retime
@@ -489,6 +491,12 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
+	if task.EmptyAnswerFails == before.EmptyAnswerFails && task.EmptyAnswerUntil.Equal(before.EmptyAnswerUntil) {
+		// Runs recorded while the edit was validated keep their empty-answer streak; an edit that reset it (switched
+		// back on) keeps the reset (#26235).
+		task.EmptyAnswerFails, task.EmptyAnswerUntil, task.EmptyAnswerInput =
+			current.EmptyAnswerFails, current.EmptyAnswerUntil, current.EmptyAnswerInput
+	}
 	if before.Repeat == RepeatInterval && task.Repeat == RepeatInterval && task.EveryMinutes == before.EveryMinutes &&
 		task.ArmedAt.Equal(before.ArmedAt) && task.Enabled == before.Enabled && !current.At.Equal(before.At) {
 		task.At = current.At

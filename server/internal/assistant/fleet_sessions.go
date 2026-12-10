@@ -193,7 +193,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
 	s.sessionsChanged(machine)
-	s.searchWake() // the chat search index reads what changed (search_index.go)
+	s.searchIndex().Wake() // the chat search index reads what changed (searchindex)
 	s.historyWake()
 	// Messages from other conversations, for those no longer running; the todos' links and herdr marks (newest list only).
 	s.fleet.q.lists.Put(machine, DeviceSessions{MachineID: machine, Sessions: list, Connected: connected}, s.inOrder, func(d DeviceSessions) { s.SessionsChanged(context.Background(), d) })
@@ -722,7 +722,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 				list[i].Undelivered = &kept
 			}
 			clearStoppedAgentFromAssistant(&list[i])
-			s.applyAssistantRewindSwitch(context.Background(), &list[i])
+			s.logicalHistory().ApplyRewindSwitch(context.Background(), &list[i])
 		} else if u := held[list[i].SessionID]; len(u) > 0 {
 			kept := u // an Agent's, fresh from HeldMessages; its own variable, so only a row with some is allocated
 			list[i].Undelivered = &kept

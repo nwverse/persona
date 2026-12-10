@@ -26,6 +26,11 @@ enum ChatStyle {
     }
 }
 
+nonisolated enum AssistantReplyPresentation {
+    static let preferenceKey = "assistant.minimalReplies"
+    static let enabledByDefault = true
+}
+
 private struct RouteAttachmentPrompt: Equatable {
     var conversation: String
     var todoID: String
@@ -42,6 +47,10 @@ struct ChatView: View {
     @State private var key: SessionKey
     var style: ChatStyle = .dev
     @StoredValue(BotmuxDisplayMode.storageKey) private var botmuxMode: BotmuxDisplayMode = .decoded
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @StoredValue(AssistantReplyPresentation.preferenceKey) private var prefersMinimalReplies = AssistantReplyPresentation.enabledByDefault
+    #endif
 
     private var isBotmuxSession: Bool { session?.host == "botmux" || session?.hostKind == "botmux" }
     @State private var position = ScrollPosition(edge: .top) // .top is the newest end of the flipped list
@@ -137,6 +146,7 @@ struct ChatView: View {
         /// and came back on release (the Mac, 2026-11-04: 80 pt into a drag the list was at the newest again, 380 pt
         /// away as it glided, then back).
         var text = ""
+        var minimalReplyProgress = false
         /// By `ChatLines.frozenKey`, which a resend keeps (its id changes).
         var pending: Set<String> = []
         /// Where the failed ones among them were drawn: the line each sat before (`ChatLines.placeFrozen`).
@@ -700,6 +710,9 @@ struct ChatView: View {
             scratch.visibleLines.removeAll()
             planLineShown = false
             editBranches.resetForSessionSwitch()
+            #if os(iOS)
+            menu.clearCopyToast()
+            #endif
         }
         // Leaving the conversation (another agent shown in place, the page gone, or hidden in the shell: `onTabVisibility`)
         // leaves the phone's voice chat bound to it with the bar back to it at the top, and coming back takes the bar away
@@ -1108,6 +1121,7 @@ struct ChatView: View {
                                        runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
                                        holdUnanchoredFeed: feedWindow.holdUnanchored,
                                        streaming: branchView?.viewingHistory == true ? false : (drawsLive && (frozen.map { !$0.text.isEmpty } ?? liveShown)),
+                                       minimalReplies: minimalReplies,
                                        quietAgents: quietSubagents, workflowCalls: workflowCalls,
                                        day: style == .assistant ? Calendar.current.startOfDay(for: .now) : nil,
                                        supervision: openSupervision, active: branchView?.viewingHistory == true ? false : shownRoundActive, background: foldsBackground,
@@ -1203,10 +1217,17 @@ struct ChatView: View {
         lines = ChatLines.sourceRuns(lines)
         // The card in the header says the closeout (#3612): the reply that carried the raw block shows without it.
         if key.closeout { lines = ChatLines.hidingCloseout(lines) }
+        if key.minimalReplies, frozen == nil, !historyActive, !scratch.lines.isEmpty,
+           scratch.linesKey?.store == key.store, scratch.linesKey?.minimalReplies == true,
+           let answer = lines.last(where: { if case .row(.assistant) = $0.content { true } else { false } }),
+           !scratch.lines.reversed().contains(where: { $0.id == answer.id }) {
+            scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
+        }
         scratch.lines = lines
         scratch.cardReplyPlaces = CardReplyPlacement.places(in: lines)
         scratch.linesKey = key
-        ChatTrace.shared.note(shownKey, ChatTrace.screen(lines, live: store.liveText.count, streaming: key.streaming, running: key.live != nil,
+        ChatTrace.shared.note(shownKey, ChatTrace.screen(lines, live: key.minimalReplies ? 0 : store.liveText.count,
+                                                         streaming: key.streaming, running: key.live != nil,
                                                          frozen: frozen != nil, withheld: items.count - cut))
         return lines
     }
@@ -1264,7 +1285,8 @@ struct ChatView: View {
                   foldSupervision: style == .assistant, foldBackground: foldsBackground,
                   main: shownKey.sessionID == model.assistantMain?.sessionID,
                   foldRoutineRelayReplies: foldRoutineRelayReplies, latestReplyNeedsAttention: latestReplyNeedsAttention,
-                  openSupervision: openSupervision, openAllSupervision: Self.debugOpenSupervision, active: shownRoundActive)
+                  openSupervision: openSupervision, openAllSupervision: Self.debugOpenSupervision, active: shownRoundActive,
+                  minimalReplies: minimalReplies)
     }
     private func isOpen(_ work: String) -> Bool { lineBuilder.isOpen(work, live: false) }
     private func isOpen(_ work: String, live: Bool) -> Bool { lineBuilder.isOpen(work, live: live) }
@@ -1674,7 +1696,7 @@ struct ChatView: View {
             rise = how == .rising ? workRise(id) : 0
             pin.hold(id, from: id, slow: true, rise: rise, keep: anchored)
         }
-        if wasOpen { scratch.foldedAt = .now }
+        if wasOpen { scratch.foldedAt = .now; scratch.foldedAnchored = anchored }
         // Not taking the list: while the header settles nothing pulls it away (the pin has it) and nothing is held
         // back (the running turn opened at the newest keeps growing: it froze, #1046); then the chat goes on as before.
         holdFollow(anchored: anchored)
@@ -1823,7 +1845,15 @@ struct ChatView: View {
         case .collaboration(let collaboration):
             CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
-            if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) { card } else { rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt) }
+            if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
+                card
+            } else if minimalReplies, case .assistant = r {
+                rowView(r, isLatest: false, live: true)
+                    .unfolding(Unfolding(revealing: scratch.revealingReply?.id == line.id
+                                         && (scratch.revealingReply?.until ?? .distantPast) > .now))
+            } else {
+                rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt)
+            }
         case .answerPart(let item, let part, let index, let count):
             VStack(alignment: .leading, spacing: 0) {
                 AssistantTextPart(item: item, part: part, index: index, count: count).equatable()
@@ -1877,6 +1907,7 @@ struct ChatView: View {
             WorkLine(items: items, live: live, start: start, end: end, open: isOpen(id, live: live), agents: live ? agentsWorking : nil,
                      compaction: live ? model.liveCompaction(key) : nil,
                      accepting: live && items.isEmpty && sendPhase == .processing && !status.isActive,
+                     minimal: minimalReplies,
                      openTerminal: live && style == .dev && session?.canTerminal == true ? { openTerminal() } : nil) {
                 toggleWork(id, fromHeader: true)
             }
@@ -2175,7 +2206,7 @@ struct ChatView: View {
         (editBranches.viewingHistory || branchProjection.tailDisclosure == nil || store.tailBranches.isEmpty)
             && !(viewing == nil && !editBranches.viewingHistory && (model.voice?.isBound(to: key) ?? false))
             && (store.error == nil || store.shouldShowItemsLoadError)
-            && (editBranches.viewingHistory || !drawsLive || (frozen?.text ?? store.liveText).isEmpty)
+            && (editBranches.viewingHistory || !hasLiveTail)
             && (editBranches.viewingHistory || frozen != nil || (sendPhase == nil && !startingTurn(shownPending)))
     }
 
@@ -2676,7 +2707,16 @@ struct ChatView: View {
                 // Flipped: the scroll view's bottom edge is the top of the screen.
                 position.scrollTo(id: key, anchor: .bottomLeading)
                 try? await Task.sleep(for: .milliseconds(100))
-                if let y = scratch.workHeadY[key], scratch.listFrame.height > 0 { scrollList(to: chrome.offset + (target - y)) } // > 0: too high, toward older lowers it
+                // The rest on the list itself, as the pin moves it (`ChatPin.list`): a point asked of `ScrollPosition`
+                // was taken now as the offset, now as the offset past the content inset at the newest end (80 pt), and
+                // the header was left that much short, under the top bar (y 69 for 149, 2026-12-10), where the pin then
+                // kept it.
+                if let y = scratch.workHeadY[key], scratch.listFrame.height > 0, let list = pin.list {
+                    position = ScrollPosition(idType: String.self)
+                    // > 0: too high; toward older lowers it.
+                    let x = list.contentOffset.x
+                    list.setContentOffset(CGPoint(x: x, y: list.contentOffset.y + (target - y)), animated: false)
+                }
                 try? await Task.sleep(for: .milliseconds(100))
                 pin.hold(key, slow: true, keep: true)
             }
@@ -2703,7 +2743,25 @@ struct ChatView: View {
     private var liveShown: Bool { ChatLiveText.shows(store) }
     /// The chat draws live text: the assistant's in the main chat, and an agent's as Claude shows it in any chat of it
     /// (docs/integrations/claude-integration.md "Live replies (MessageDisplay)"), the same way.
-    private var drawsLive: Bool { !backgroundActivity && (style == .assistant || store.liveIsAgents) }
+    private var drawsLive: Bool { !minimalReplies && !backgroundActivity && (style == .assistant || store.liveIsAgents) }
+
+    private var minimalReplies: Bool {
+        #if os(iOS)
+        style == .assistant && !backgroundActivity && horizontalSizeClass == .compact
+            && UIDevice.current.userInterfaceIdiom == .phone && prefersMinimalReplies
+        #else
+        false
+        #endif
+    }
+
+    /// A delta can arrive before the session reports working. In that gap the same pill takes the live text slot.
+    private var showsMinimalReplyProgress: Bool {
+        minimalReplies && (frozen?.minimalReplyProgress ?? (liveTurnID == nil && sendPhase == nil && store.hasLiveText))
+    }
+
+    private var hasLiveTail: Bool {
+        showsMinimalReplyProgress || (drawsLive && !(frozen?.text ?? store.liveText).isEmpty)
+    }
 
     /// Local feedback is per conversation, never a speculative change to the runtime's session state.
     private var sendPhase: ChatSendFeedback.Phase? {
@@ -2968,6 +3026,9 @@ struct ChatView: View {
                 // centred in it as before, and a piece too wide only overflows itself.
                 .frame(minWidth: .zero, maxWidth: .infinity)
                 .layoutPriority(usesShellComposer ? 1 : 0)
+                #if os(iOS)
+                .overlay(alignment: .top) { MessageCopyToast(menu: menu) }
+                #endif
                 // What the footer takes of the page: the pending cards grow into the rest while the keyboard is up.
                 // Exact, like the cards' own height inside it (`PendingCards.shown`): the cards take one from the other for
                 // what the footer holds besides them, which must not move with their own height (#1580).
@@ -3799,6 +3860,8 @@ struct ChatView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     footerComposer()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if abs(footerRoom.composer - $0) >= 1 { footerRoom.composer = $0 } }
+                        .onDisappear { footerRoom.composer = 0 }
                 }
             }
             return AnyView(column)
@@ -3991,8 +4054,15 @@ struct ChatView: View {
             }
             // Streamed text, the typing line and unsent messages sit at the newest end too: while you read
             // history they wait with the rest, as they were drawn then (`Frozen`).
-            if !editBranches.viewingHistory, drawsLive, !ChatLines.hidesLiveSupervision(lines, open: openSupervision, openAll: Self.debugOpenSupervision) {
-                ChatLiveText(store: store, held: frozen?.text, hidesBotmuxSentinel: isBotmuxSession && botmuxMode == .decoded)
+            if !editBranches.viewingHistory, !ChatLines.hidesLiveSupervision(lines, open: openSupervision, openAll: Self.debugOpenSupervision) {
+                if showsMinimalReplyProgress {
+                    TypingIndicator(text: String(localized: "Working…"), compact: true)
+                        .accessibilityIdentifier("assistant-reply-progress")
+                        .id("live")
+                        .flippedBack()
+                } else if drawsLive {
+                    ChatLiveText(store: store, held: frozen?.text, hidesBotmuxSentinel: isBotmuxSession && botmuxMode == .decoded)
+                }
             }
             // Sent, and the agent not on it yet: the line the new-conversation page showed under the first message
             // (`FirstMessagePending`), where the turn's work line comes in. Without it the chat that took over showed
@@ -4040,7 +4110,7 @@ struct ChatView: View {
             if style == .assistant, lines.isEmpty, !pending.isEmpty { DayLine(date: .now).flippedBack() }
             switch ChatLines.placeholder(lines: lines, hasTranscript: !backgroundActivity && (!rows.isEmpty || !store.tailBranches.isEmpty || editBranches.viewingHistory),
                                          hasPending: !kept.isEmpty || !pending.isEmpty || !store.pending.isEmpty || !store.arriving.isEmpty,
-                                         hasLiveText: drawsLive && !(frozen?.text ?? store.liveText).isEmpty,
+                                         hasLiveText: hasLiveTail,
                                          loadedOnce: store.blocksWindow.loadedOnce || store.blocksWindow.anchored, historyNotFound: store.historyNotFound) {
             case .loading:
                 ChatSkeleton().flippedBack().accessibilityIdentifier("chat-loading-placeholder")
@@ -4298,7 +4368,12 @@ struct ChatView: View {
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(TapGesture().onEnded { menu.dismiss(); Keyboard.dismiss() })
         // Only the user's own scrolling closes the bar; content streaming in also moves the offset (.animating).
-        .onScrollGeometryChange(for: ListScroll.self, of: { ListScroll(offset: $0.contentOffset.y, height: $0.containerSize.height - under, x: $0.contentOffset.x, top: $0.contentInsets.top, content: $0.contentSize.height) }) { old, new in
+        .onScrollGeometryChange(for: ListScroll.self, of: {
+            ListScroll(offset: $0.contentOffset.y, height: $0.containerSize.height - under, x: $0.contentOffset.x,
+                       top: $0.contentInsets.top, content: $0.contentSize.height,
+                       shown: $0.containerSize.height + $0.contentInsets.top + $0.contentInsets.bottom - under,
+                       farthest: $0.contentSize.height - $0.containerSize.height - $0.contentInsets.top)
+        }) { old, new in
             #if os(iOS)
             scratch.observeQuestionReads(questionLayout)
             #endif
@@ -4312,10 +4387,29 @@ struct ChatView: View {
             // list drew nothing there, ever: the content area blank, nothing to drag, no new line arriving in a held-back
             // chat to lay it out again, until the app was killed (#686). It is built again; all of it fits, so nothing
             // of where it was is lost. Nothing above to read any more either: it follows again.
-            if new.content < old.content, new.content <= new.height, old.content > old.height,
-               Date.now.timeIntervalSince(scratch.foldedAt) < 1.5, !scratch.userDragging {
+            // Fits on one screen by what the page shows of the list (`shown`): `height` leaves out the content insets
+            // (80 pt at each end in Persona's chat, 2026-12-09), and a work line folded to about 600 pt there, shorter
+            // than the screen and longer than `height`, was left blank now and then (ScrollToBottomTests' testC).
+            // The content goes in two steps, up to a second apart (3400, 1300, 600 pt): after the first, the list already
+            // rested past the end of what was left, blank and with ↓ up for that second. Left past its end after folding
+            // a line it held anchored (opened at the newest end, and going back there now), it is built again then too.
+            // Not after a fold where the user reads: at the oldest end the list rests past it for a moment too, and the
+            // scroll view puts it back, the tapped row under the finger (`KeepTappedRowTests`); built again, it went to
+            // the newest end.
+            if new.content < old.content, Date.now.timeIntervalSince(scratch.foldedAt) < 1.5, !scratch.userDragging,
+               new.content <= new.shown && old.content > old.shown
+                || scratch.foldedAnchored && new.offset > new.farthest + 0.5 {
                 listBuild += 1
                 setFollow { $0.follow() }
+                // Built again, the list goes to its newest end, and SwiftUI did not always report that last move: the
+                // page kept the offset from before (49 pt short) and took the chat for one not at its newest. Read from
+                // the list.
+                Task { @MainActor in
+                    for _ in 0..<12 where (pin.measuredNewestGap ?? .infinity) > 0.5 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                    reconcileNewestGeometry()
+                }
             }
             scratch.atNewest = new.offset <= -new.top + 0.5
             scratch.newestGap = new.offset + new.top
@@ -4458,6 +4552,7 @@ struct ChatView: View {
                 let failed = ChatLines.placeFailed(currentLines(), store.pending, writtenAt: store.writtenAt).before
                 frozen = Frozen(seq: last.seq, part: last.part, live: liveTurnID,
                                 text: drawsLive && liveShown ? store.liveText : "",
+                                minimalReplyProgress: showsMinimalReplyProgress,
                                 pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed))
             }
         }
@@ -4484,7 +4579,7 @@ struct ChatView: View {
             Task { await editBranches.syncBranchOverlayIfNeeded(key: shownKey, store: store, model: model) }
         }
         let tailedC = tailedB
-        .modifier(ChatStreamFollow(store: store) { contentArrived(foldChrome: true) })
+        .modifier(ChatStreamFollow(store: store, enabled: !minimalReplies) { contentArrived(foldChrome: true) })
         .background { model.voice?.tailFollower(key: key) { contentArrived(foldChrome: false) } } // a voice call's captions, likewise
         // Your own message brings you to the newest — only yours (one typed on the computer, or sent by another session,
         // used to pull you out of the history you were reading too), and only if you have not scrolled since sending it:
@@ -5441,9 +5536,21 @@ struct ChatView: View {
     /// The fog over the list's end: clear `newestGap` above the footer, where the newest message rests, and solid from
     /// the bottom of the capsules behind the footer down to the list's bottom edge. A fixed size at the list's bottom:
     /// scrolling and typing do not draw it again.
+    ///
+    /// Over a floating composer the list runs on under the glass, so the fog stops at the composer's top: it is solid
+    /// behind what the footer holds above the composer (the capsule row, cards, the queue) and the gap down to it, and
+    /// fades out over `newestGap` above them, so scrolled messages do not read through between those (#28095). With
+    /// nothing over the composer there is no fog at all.
     @ViewBuilder private func footerFog(under: CGFloat) -> some View {
         if !floatsComposer {
             FooterFog(height: Self.newestGap + under, solid: under > 0 ? Self.underDockSolid : 0)
+        } else if footerRoom.composer > 0 {
+            // The footer: what is over the composer, `Space.m` (the column's spacing), the composer, `Space.s` (its padding).
+            let above = footerRoom.footer - footerRoom.composer - Theme.Space.s - Theme.Space.m
+            if above > 1 {
+                FooterFog(height: above + Theme.Space.m + Self.newestGap, solid: above + Theme.Space.m)
+                    .padding(.bottom, footerRoom.composer + Theme.Space.s + paneSafeBottom)
+            }
         }
     }
 
@@ -9315,8 +9422,9 @@ private nonisolated struct WorkCardEdges: Shape {
 nonisolated struct WorkSummary: Equatable {
     let full: [String]
     let short: [String]
+    let steps: Int
 
-    init(_ items: [WorkItem]) {
+    init(_ items: [WorkItem], minimal: Bool = false) {
         var calls = 0, thoughts = 0, notices = 0, texts = 0
         for item in items {
             switch item {
@@ -9330,6 +9438,12 @@ nonisolated struct WorkSummary: Equatable {
                 } else { thoughts += 1 }
             case .text: texts += 1
             }
+        }
+        steps = calls + thoughts + notices + texts
+        if minimal {
+            full = []
+            short = []
+            return
         }
         var full: [String] = []
         var short: [String] = []
@@ -9357,7 +9471,7 @@ struct WorkLine: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.isEmpty == b.isEmpty && a.counts == b.counts && a.live == b.live && a.accepting == b.accepting && a.start == b.start && a.end == b.end
             && a.open == b.open && (a.openTerminal == nil) == (b.openTerminal == nil) && a.agents == b.agents && a.doing == b.doing
-            && a.compaction == b.compaction
+            && a.compaction == b.compaction && a.minimal == b.minimal
     }
 
     private let isEmpty: Bool
@@ -9367,6 +9481,7 @@ struct WorkLine: View, Equatable {
     let start: Date?
     let end: Date?
     let open: Bool
+    let minimal: Bool
     /// The subagents the running line waits on: what it says instead of its counts.
     let agents: AgentsWorking?
     /// Otherwise, while it runs, the step it names instead of its counts (#2987); drawn as `shown`, which follows it at
@@ -9381,17 +9496,18 @@ struct WorkLine: View, Equatable {
 
     init(items: [WorkItem], live: Bool, start: Date?, end: Date?, open: Bool, agents: AgentsWorking? = nil,
          compaction: SessionLiveCompactionPresentation? = nil,
-         accepting: Bool = false, openTerminal: (() -> Void)?, toggle: @escaping () -> Void) {
+         accepting: Bool = false, minimal: Bool = false, openTerminal: (() -> Void)?, toggle: @escaping () -> Void) {
         isEmpty = items.isEmpty
-        counts = WorkSummary(items)
+        counts = WorkSummary(live && minimal ? [] : items, minimal: minimal)
         self.live = live
         self.accepting = accepting
-        self.start = start
-        self.end = end
+        self.start = minimal ? nil : start
+        self.end = minimal ? nil : end
         self.open = open
-        self.agents = live ? agents : nil
-        self.compaction = live ? compaction : nil
-        doing = live && self.agents == nil ? WorkNow.of(items) : nil
+        self.minimal = minimal
+        self.agents = live && !minimal ? agents : nil
+        self.compaction = live && !minimal ? compaction : nil
+        doing = live && !minimal && self.agents == nil ? WorkNow.of(items) : nil
         _shown = State(initialValue: doing)
         self.openTerminal = openTerminal
         self.toggle = toggle
@@ -9401,8 +9517,34 @@ struct WorkLine: View, Equatable {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("WorkLine")
         #endif
-        Group { if AppStyle.current.usesBeautifulUI { beautiful } else { plain } }
+        Group { if minimal { compact } else if AppStyle.current.usesBeautifulUI { beautiful } else { plain } }
             .task(id: doing) { await follow(doing) }
+    }
+
+    private var compact: some View {
+        let progress = accepting ? String(localized: "Processing…") : String(localized: "Working…")
+        let summary = live ? progress : String(localized: "Completed \(max(1, counts.steps)) steps")
+        return Button(action: toggle) {
+            if live {
+                TypingIndicator(text: progress, compact: true)
+                    .tapTargetHeight(alignment: .leading)
+                    .contentShape(.rect)
+            } else {
+                HStack(spacing: Theme.Space.sm) {
+                    Text(summary).lineLimit(1)
+                    DisclosureChevron(open: open).font(Theme.Font.labelStrong)
+                }
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .tapTargetHeight(alignment: .leading)
+                .contentShape(.rect)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isEmpty)
+        .accessibilityLabel(isEmpty ? progress : (open ? String(localized: "Collapse steps") : String(localized: "Expand steps")))
+        .accessibilityValue(isEmpty ? "" : summary)
+        .accessibilityIdentifier("work-head")
     }
 
     /// Lets `next` through once half a second has passed since the last step shown (`WorkNow.hold`); a newer step in
@@ -9606,6 +9748,11 @@ private struct ListScroll: Equatable {
     /// The content inset at the newest end (the offset there is minus this).
     var top: CGFloat = 0
     var content: CGFloat = 0
+    /// What the page shows of the list, over the footer: `height` with the content insets at both ends, which
+    /// `containerSize` leaves out. Content no longer than this fits on one screen.
+    var shown: CGFloat = 0
+    /// The farthest offset the content lets the list rest at, toward the oldest end.
+    var farthest: CGFloat = 0
 }
 
 /// The composer's draft, read in a body of its own: the footer around it (cards, dock, the composer's own view) is not
@@ -9684,10 +9831,13 @@ private struct ChatLiveText: View {
 
 private struct ChatStreamFollow: ViewModifier {
     let store: ChatStore
+    let enabled: Bool
     let follow: () -> Void
 
     func body(content: Content) -> some View {
-        content.onChange(of: store.liveText.count / 40) { _, _ in follow() }
+        content.onChange(of: enabled ? store.liveText.count / 40 : 0) { _, _ in
+            if enabled { follow() }
+        }
     }
 }
 
@@ -9894,6 +10044,7 @@ private struct GoneWhen: ViewModifier {
 final class ChatScratch {
     var prewarmSource = ""
     var prewarmedIDs = Set<String>()
+    var revealingReply: (id: String, until: Date)?
     struct LinesKey: Equatable {
         var store: String
         var version: Int
@@ -9910,6 +10061,7 @@ final class ChatScratch {
         var holdUnanchoredFeed = false
         /// The running turn's next words are streaming (`ChatLines.lines`).
         var streaming = false
+        var minimalReplies = false
         /// Subagent status affects the running summary even when all cards are folded.
         var quietAgents: Set<String> = []
         /// Listed Workflow calls keep their own cards outside chip runs, inside the work summary.
@@ -9979,6 +10131,9 @@ final class ChatScratch {
     #endif
     /// When a work line was last folded (the list may follow again if that leaves it at the newest end).
     var foldedAt = Date.distantPast
+    /// That fold was of a line held anchored (`ChatFollow.hold(anchored:)`: opened at the newest end), and the list
+    /// goes back to the newest end from it; not one folded where the user reads.
+    var foldedAnchored = false
     /// Where the lazy stack last placed its first row, the end sentinel, from the stack's top (0 when laid out right;
     /// `ChatView.mendMisplacedStart`), and when the list was last built again for it.
     var startY: CGFloat = 0

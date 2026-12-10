@@ -59678,6 +59678,41 @@
         }
       }
     },
+    "Completed %lld steps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Completed %1$lld step"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Completed %1$lld steps"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld ステップ完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成 %1$lld 步"
+          }
+        }
+      }
+    },
     "Completed [Child Session]": {
       "extractionState": "manual",
       "localizations": {
@@ -64688,6 +64723,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Copied to clipboard": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied to clipboard"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クリップボードにコピーしました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制到剪贴板"
+          }
+        }
+      }
     },
     "Copied “%@” to %@": {
       "extractionState": "manual",
@@ -87775,6 +87832,30 @@
       },
       "extractionState": "manual"
     },
+    "Each chat runs in the background in this directory on %@ — not as a terminal session you can take over. Transcripts and memory stay on that machine; About Me, scheduled tasks and settings live on the Persona server. Choose the model under Settings › Models › Main Chat. You can change it for a single chat from that chat's menu.": {
+      "comment": "Footer under the assistant profile's Settings section; %@ is the computer the chats run on",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each chat runs in the background in this directory on %1$@ — not as a terminal session you can take over. Transcripts and memory stay on that machine; About Me, scheduled tasks and settings live on the Persona server. Choose the model under Settings › Models › Main Chat. You can change it for a single chat from that chat's menu."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "各チャットは%1$@のこのディレクトリでバックグラウンド実行されます。引き継げるターミナルではありません。会話記録とメモリはそのパソコンに、「自分について」、定期タスク、設定は Persona サーバーに保存されます。モデルを変えるには「設定 › モデル › メインチャット」を開きます。個別のチャットはそのチャットのメニューで変更できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每段对话都在 %1$@ 的这个目录里后台运行，不是可以接管的终端会话。对话记录和记忆保存在那台电脑上；「关于我」、定时任务和设置保存在 Persona 服务器上。要换模型，去「设置 › 模型 › 主对话」。单段对话可以在它自己的菜单里换。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Each Day": {
       "comment": "Token usage page: the calendar's heading",
       "localizations": {
@@ -87888,29 +87969,6 @@
           }
         }
       }
-    },
-    "Each chat runs Claude in the background in this directory on %@, outside herdr. Choose the model in Settings › Models › Main Chat; change it for a single chat from that chat's menu.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Each chat runs Claude in the background in this directory on %1$@, outside herdr. Choose the model in Settings › Models › Main Chat; change it for a single chat from that chat's menu."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "各チャットは%1$@のこのディレクトリでClaudeをバックグラウンド実行します（herdrは使いません）。モデルは「設定 › モデル設定 › メインチャット」で選び、個別のチャットはそのチャットのメニューで変更できます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "每段对话在 %1$@ 的这个目录里后台运行一个 Claude，不进 herdr。用哪个模型在「设置 › 模型配置 › 主对话」里选，单段对话在它自己的菜单里换。"
-          }
-        }
-      },
-      "extractionState": "manual"
     },
     "Each computer fetches the key as soon as it connects, so it still starts while the hub can't be reached. Off: a computer fetches it the first time it needs it.": {
       "extractionState": "manual",
@@ -132983,6 +133041,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Minimal Replies": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minimal Replies"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "シンプルな返信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "极简回复"
+          }
+        }
+      }
     },
     "Minimize [Call Screen]": {
       "localizations": {
@@ -213409,6 +213490,29 @@
       },
       "extractionState": "manual"
     },
+    "Show replies when they’re ready, with steps in one line. Turn off to see replies as they’re written.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show replies when they’re ready, with steps in one line. Turn off to see replies as they’re written."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信がまとまってから表示し、手順は1行にまとめます。オフにすると、作成中の返信をリアルタイムで表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回复完成后再显示正文，步骤收在一行。关闭后可实时查看正在生成的回复。"
+          }
+        }
+      }
+    },
     "Show Rendered": {
       "localizations": {
         "en": {
@@ -282809,6 +282913,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Working… [Assistant Top Bar]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Working…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作中…"
+          }
+        }
+      }
     },
     "Workout report": {
       "extractionState": "manual",

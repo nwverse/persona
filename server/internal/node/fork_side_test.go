@@ -272,5 +272,43 @@ func TestSideStartPreservesHostEffortLauncherAndCwd(t *testing.T) {
 		if _, has := gotTrae["effort"]; has {
 			t.Errorf("invalid traex effort %q must be omitted: %v", effortAuto, gotTrae)
 		}
+
+		// Invalid parent permission_mode must be omitted, and invalid parent effort must not shadow valid fallback state effort.
+		n.state.put("s-fallback", sessionState{Cwd: "/w/fb", Model: "gpt-5.4", ModelEffort: "high"})
+		gotFallback := n.sideStartParams(proto.Session{
+			SessionID:      "s-fallback",
+			Agent:          traexAgent,
+			Model:          "gpt-5.4",
+			PermissionMode: "unknownMode",
+			Effort:         effortAuto,
+		}, "q", "")
+		if _, has := gotFallback["permission_mode"]; has {
+			t.Errorf("invalid permission_mode must be omitted: %v", gotFallback)
+		}
+		if gotFallback["effort"] != "high" {
+			t.Errorf("valid fallback effort = %v, want high", gotFallback["effort"])
+		}
+
+		// Conversation-level AppEffort survives a model switch while stale ModelEffort is dropped.
+		n.state.put("s-app-effort", sessionState{Cwd: "/w/ae", Model: "gpt-old", AppEffort: "medium", ModelEffort: "ultra"})
+		gotAppEffort := n.sideStartParams(proto.Session{
+			SessionID: "s-app-effort",
+			Agent:     "codex",
+			Model:     "gpt-new",
+		}, "q", "")
+		if gotAppEffort["effort"] != "medium" {
+			t.Errorf("conversation-level AppEffort = %v, want medium across model switch", gotAppEffort["effort"])
+		}
+
+		// Invalid AppEffort must not shadow a valid matching ModelEffort.
+		n.state.put("s-invalid-app-effort", sessionState{Cwd: "/w/iae", Model: "opus", AppEffort: "ultra", ModelEffort: "high"})
+		gotInvalidApp := n.sideStartParams(proto.Session{
+			SessionID: "s-invalid-app-effort",
+			Agent:     "claude",
+			Model:     "opus",
+		}, "q", "")
+		if gotInvalidApp["effort"] != "high" {
+			t.Errorf("valid ModelEffort fallback = %v, want high when AppEffort is engine-invalid", gotInvalidApp["effort"])
+		}
 	})
 }

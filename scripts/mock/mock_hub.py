@@ -503,6 +503,7 @@ if RESUME_TERMINAL:  # the Mac mini (#5521)
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # python3 -I leaves the script's folder out
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import machine_alerts  # noqa: E402
+import ws_auth  # noqa: E402  the web's WebSocket sign-in subprotocol (#27877)
 import text_lookup_mock  # noqa: E402  the dictionary a tapped word asks (#10977)
 import code_intel_mock  # noqa: E402  the file viewer's semantic navigation (code_intelligence)
 import add_computer_mock  # noqa: E402
@@ -27414,6 +27415,15 @@ class H(BaseHTTPRequestHandler):
         it opens everything until traded once on POST /api/v1/auth/tokens, then for MOCK_PAIR_GRACE seconds (default 10,
         the hub's 2 minutes made short); the device tokens it was traded for keep working (#2766)."""
         u = urlparse(self.path)
+        # The web's WebSocket carries its credential only in the persona-auth
+        # subprotocol since #27877 (browsers cannot set Authorization on an
+        # upgrade); the gate must accept it before the /api/v1/ws handler or a
+        # pair-token smoke hub 401s the upgrade first (#28192). Same precedence
+        # as the WS handler below: Authorization, then subprotocol, then query.
+        def presented_token():
+            return (self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+                    or ws_auth.token(self.headers)
+                    or (parse_qs(u.query).get("token") or [""])[0])
         if NET["reject_until"] > time.time() and u.path.startswith("/api/"):
             self.send_json({"error": "invalid token"}, 401)
             return True
@@ -27436,7 +27446,7 @@ class H(BaseHTTPRequestHandler):
                     self.end_headers()
                 return True
         if MOCK_PAIR_TOKEN and u.path.startswith("/api/") and u.path != "/api/v1/health":
-            got = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or (parse_qs(u.query).get("token") or [""])[0]
+            got = presented_token()
             ok = got in PAIR_DEVICE_TOKENS or (got == MOCK_PAIR_TOKEN and (PAIR_TRADED[0] is None or time.time() < PAIR_TRADED[0] + MOCK_PAIR_GRACE))
             if ok: return False
             print("mock: 401 %s %s (%s)" % (self.command, u.path, "pairing token" if got == MOCK_PAIR_TOKEN else "unknown token"), flush=True)
@@ -27444,7 +27454,7 @@ class H(BaseHTTPRequestHandler):
             return True
         want = os.environ.get("MOCK_DEVICE_TOKEN")
         if not want or not u.path.startswith("/api/"): return False
-        got = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or (parse_qs(u.query).get("token") or [""])[0]
+        got = presented_token()
         if got == want: return False
         self.send_json({"error": "invalid token"}, 401)
         return True
@@ -30744,6 +30754,7 @@ class H(BaseHTTPRequestHandler):
         key = self.headers.get("Sec-WebSocket-Key", "")
         accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101, "Switching Protocols")
+        ws_auth.answer(self)  # the web's `persona` subprotocol (#27877)
         self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers(); self.wfile.flush()
         lock = threading.Lock()
@@ -30813,7 +30824,7 @@ class H(BaseHTTPRequestHandler):
         # and stays in asked for the opt-in events a hub sends on either declaration (todo_view_mock.py)
         client = {"send": send, "features": {"managers"} if "managers" in asked else set(), "asked": set(asked),
                   "close": close_going_away}
-        ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or ws_auth.token(self.headers)
         if not ws_token:
             ws_token = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
         # A legacy fixture socket has no credential and keeps the mock's full-role default.

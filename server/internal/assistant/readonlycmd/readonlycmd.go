@@ -267,7 +267,11 @@ func safeReadonlyGit(args []string, cwd string) bool {
 		return safeReadonlyGitRemote(args[i+1:], curCwd)
 	case "stash":
 		return safeReadonlyGitStash(args[i+1:], curCwd)
-	case "show", "diff", "diff-tree", "diff-index", "diff-files", "log", "status", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "grep", "blame", "describe", "shortlog", "show-ref", "name-rev", "for-each-ref":
+	case "worktree":
+		return safeReadonlyGitWorktree(args[i+1:])
+	case "reflog":
+		return safeReadonlyGitReflog(args[i+1:], curCwd)
+	case "show", "diff", "diff-tree", "diff-index", "diff-files", "log", "status", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "grep", "blame", "describe", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry":
 	default:
 		return false
 	}
@@ -504,19 +508,21 @@ func safeReadonlyGitBranch(args []string, curCwd string) bool {
 				"--color", "--no-color", "--abbrev", "--no-abbrev",
 				"--column", "--no-column", "--ignore-case", "--omit-empty":
 			case "--merged", "--no-merged":
+				hasList = true
 				if inline && val != "" && !safeReadonlyGitArg(val, curCwd) {
 					return false
 				}
 			case "--contains", "--no-contains", "--points-at":
-				if !inline {
-					if i+1 >= len(args) {
+				hasList = true
+				if inline {
+					if val != "" && !safeReadonlyGitArg(val, curCwd) {
 						return false
 					}
+				} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 					i++
-					val = args[i]
-				}
-				if !safeReadonlyGitArg(val, curCwd) {
-					return false
+					if !safeReadonlyGitArg(args[i], curCwd) {
+						return false
+					}
 				}
 			case "--sort", "--format":
 				if !inline {
@@ -555,6 +561,7 @@ func safeReadonlyGitTag(args []string, curCwd string) bool {
 		return true
 	}
 	hasList := false
+	posCount := 0
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -572,19 +579,21 @@ func safeReadonlyGitTag(args []string, curCwd string) bool {
 				hasList = true
 			case "--color", "--no-color", "--column", "--no-column", "--ignore-case":
 			case "--merged", "--no-merged":
+				hasList = true
 				if inline && val != "" && !safeReadonlyGitArg(val, curCwd) {
 					return false
 				}
 			case "--contains", "--no-contains", "--points-at":
-				if !inline {
-					if i+1 >= len(args) {
+				hasList = true
+				if inline {
+					if val != "" && !safeReadonlyGitArg(val, curCwd) {
 						return false
 					}
+				} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 					i++
-					val = args[i]
-				}
-				if !safeReadonlyGitArg(val, curCwd) {
-					return false
+					if !safeReadonlyGitArg(args[i], curCwd) {
+						return false
+					}
 				}
 			case "--sort", "--format":
 				if !inline {
@@ -605,6 +614,12 @@ func safeReadonlyGitTag(args []string, curCwd string) bool {
 					hasList = true
 				case 'i':
 				case 'n':
+					for k := j + 1; k < len(arg); k++ {
+						if arg[k] < '0' || arg[k] > '9' {
+							return false
+						}
+					}
+					hasList = true
 					j = len(arg)
 				default:
 					return false
@@ -615,8 +630,9 @@ func safeReadonlyGitTag(args []string, curCwd string) bool {
 		if !safeReadonlyGitArg(arg, curCwd) {
 			return false
 		}
+		posCount++
 	}
-	return hasList
+	return posCount == 0 || hasList
 }
 
 func safeReadonlyGitSymbolicRef(args []string, curCwd string) bool {
@@ -689,6 +705,37 @@ func safeReadonlyGitStash(args []string, curCwd string) bool {
 	default:
 		return false
 	}
+}
+
+func safeReadonlyGitWorktree(args []string) bool {
+	if len(args) == 0 || args[0] != "list" {
+		return false
+	}
+	for _, arg := range args[1:] {
+		switch arg {
+		case "-v", "--verbose", "--porcelain", "-z":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func safeReadonlyGitReflog(args []string, curCwd string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "list":
+		return len(args) == 1
+	case "exists":
+		return len(args) == 2 && !strings.HasPrefix(args[1], "-") && safeReadonlyGitArg(args[1], curCwd)
+	case "expire", "delete", "drop", "write":
+		return false
+	case "show":
+		args = args[1:]
+	}
+	return safeReadonlyGit(append([]string{"log"}, args...), curCwd)
 }
 
 func gitArgEmbeddedPaths(arg string) []string {
@@ -792,16 +839,56 @@ func ghShortValueFlags(cmd, sub string) string {
 		return "RqtAalLSsm"
 	case "repo view":
 		return "qtb"
+	case "repo list":
+		return "qlLt"
+	case "label list":
+		return "RqLSt"
+	case "search code", "search commits", "search issues", "search repos":
+		return "RqLt"
+	case "search prs":
+		return "RqLBHt"
 	case "run view":
 		return "Rqtaj"
 	case "run list":
 		return "RqtbceLsuw"
+	case "release list":
+		return "RqtLO"
+	case "release view":
+		return "Rqt"
+	case "workflow list":
+		return "RqtL"
+	case "workflow view":
+		return "Rr"
 	default:
 		return ""
 	}
 }
 
+func safeReadonlyGHStatus(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-e" || a == "-o" || a == "--exclude" || a == "--org":
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(a, "--exclude=") || strings.HasPrefix(a, "--org="):
+		case (strings.HasPrefix(a, "-e") || strings.HasPrefix(a, "-o")) && len(a) > 2:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func safeReadonlyGH(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "status" {
+		return safeReadonlyGHStatus(args[1:])
+	}
 	if len(args) < 2 {
 		return false
 	}
@@ -819,10 +906,22 @@ func safeReadonlyGH(args []string) bool {
 			return false
 		}
 	case "repo":
-		if args[1] != "view" {
+		switch args[1] {
+		case "view", "list":
+		default:
 			return false
 		}
-	case "run":
+	case "label":
+		if args[1] != "list" {
+			return false
+		}
+	case "search":
+		switch args[1] {
+		case "code", "commits", "issues", "prs", "repos":
+		default:
+			return false
+		}
+	case "run", "release", "workflow":
 		switch args[1] {
 		case "view", "list":
 		default:
@@ -898,7 +997,7 @@ func safeReadonlySearch(args []string, cwd string, isRG bool) bool {
 			shortValueFlags[ch] = true
 		}
 	} else {
-		for _, f := range []string{"--include", "--exclude", "--exclude-dir"} {
+		for _, f := range []string{"--include", "--exclude", "--exclude-dir", "--devices"} {
 			valueFlags[f] = true
 		}
 		shortValueFlags['D'] = true

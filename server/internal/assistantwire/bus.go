@@ -600,7 +600,7 @@ var Routes = []string{
 	"GET /api/v1/kb/projects/{id}/lessons",
 	"PUT /api/v1/kb/projects/{id}/lessons/{lesson}",
 	"DELETE /api/v1/kb/projects/{id}/lessons/{lesson}",
-	// The assistant's chat search (search_routes.go there, docs/protocol/protocol.md "Assistant chat search", #6282).
+	// The assistant's chat search (searchindex there, docs/protocol/protocol.md "Assistant chat search", #6282).
 	"GET /api/v1/assistant/search",
 	"GET /api/v1/assistant/history",
 	"PUT /api/v1/assistant/history",
@@ -609,7 +609,7 @@ var Routes = []string{
 	"GET /api/v1/assistant/conversations/{id}/segments",
 	"POST /api/v1/assistant/conversations/{id}/switch",
 	"GET /api/v1/assistant/conversations/{id}/switch/{operation}",
-	// A batch of those switches (conversations_switch.go there, docs/assistant/assistant.md, #14222).
+	// A batch of those switches (internal/assistant/convswitch, docs/assistant/assistant.md, #14222).
 	"POST /api/v1/assistant/conversation-switches",
 	"GET /api/v1/assistant/conversation-switches/{batch}",
 	// The selection: what the knowledge base brings in and keeps (kb_selection.go there).
