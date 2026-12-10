@@ -459,17 +459,21 @@ func TestVoiceWithoutAHubJSONEntry(t *testing.T) {
 }
 
 // bearerService is a fake service on this machine: it notes the Authorization header of every GET of path and
-// answers it with body. Other requests (a local port prober's GET / among them) get 404 and are not noted.
+// answers it with body. Other requests (a local port prober's GET / among them) get 404; heard covers them too.
 type bearerService struct {
 	*httptest.Server
 	mu   sync.Mutex
-	seen []string
+	seen []string // GETs of path
+	all  []string // every request
 }
 
 func newBearerService(t *testing.T, path, body string) *bearerService {
 	t.Helper()
 	s := &bearerService{}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.all = append(s.all, r.Header.Get("Authorization"))
+		s.mu.Unlock()
 		if r.Method != http.MethodGet || r.URL.Path != path {
 			http.NotFound(w, r)
 			return
@@ -489,6 +493,13 @@ func (s *bearerService) got(authorization string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Contains(s.seen, authorization)
+}
+
+// heard says whether any request at all, to any path, brought authorization as its Authorization header.
+func (s *bearerService) heard(authorization string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.all, authorization)
 }
 
 // liveURL is the realtime address of a bearerService serving /v1/live/models.
@@ -828,14 +839,16 @@ func TestVoiceLinksQuotaGatewayConfig(t *testing.T) {
 
 // tts_key can be saved before tts_url, stays sealed and reaches the extension via PERSONA_EXTENSION_SECRETS; moving
 // tts_url to another origin or clearing it keeps tts_key, which the program then sends to the new tts_url only, and
-// the realtime url and its key change independently of both (#28946).
+// the realtime url and its key change independently of both. Neither key ever reaches the other's service (#28946).
 func TestVoiceTTSKeyOutlivesTTSURL(t *testing.T) {
 	onVoiceStores(t, []string{voiceExtensionID}, func(t *testing.T, store voiceTestStore) {
 		h := voiceHub(t, store)
 		mux, tok := h.routes(), h.cfg.Token
 		base := "/api/v1/extensions/voice/-/"
 		const voices = `{"voices": ["af_heart"]}`
+		const models = `{"models": [{"id": "gpt-live-1"}]}`
 		first, second, third := newBearerService(t, "/v1/audio/voices", voices), newBearerService(t, "/v1/audio/voices", voices), newBearerService(t, "/v1/audio/voices", voices)
+		live, live2 := newBearerService(t, "/v1/live/models", models), newBearerService(t, "/v1/live/models", models)
 		stored := func(name string) bool {
 			sealed, _ := store.ExtensionSecrets(context.Background(), voiceExtensionID)
 			return sealed[name] != ""
@@ -847,6 +860,15 @@ func TestVoiceTTSKeyOutlivesTTSURL(t *testing.T) {
 			waitLong(t, "tts_key at "+service.URL, func() bool {
 				call(t, mux, "GET", "/api/v1/extensions/voice/voices", tok, "")
 				return service.got("Bearer sk-tts-secret")
+			})
+		}
+		// keyTo waits for the program to send the realtime key to service: it asks for the models, which the program
+		// reads from the realtime service with its key (models left empty in the form).
+		keyTo := func(service *bearerService) {
+			t.Helper()
+			waitLong(t, "key at "+service.liveURL(), func() bool {
+				call(t, mux, "GET", "/api/v1/extensions/voice/models", tok, "")
+				return service.got("Bearer sk-live-voice")
 			})
 		}
 
@@ -865,7 +887,7 @@ func TestVoiceTTSKeyOutlivesTTSURL(t *testing.T) {
 		}
 
 		// Save tts_url + optional TTS fields, and the realtime service with its key.
-		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "wss://live.example.com/v1/live", "models": ["gpt-live-1"], "tts_url": "`+first.URL+`", "tts_model": "kokoro", "tts_sample_rate": 24000}}`)
+		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "`+live.liveURL()+`", "tts_url": "`+first.URL+`", "tts_model": "kokoro", "tts_sample_rate": 24000}}`)
 		if code != 200 || out["secrets_cleared"] != nil || !secretSet(out, voiceTTSSecretKey) {
 			t.Fatalf("save tts config: %d %v", code, out)
 		}
@@ -879,36 +901,51 @@ func TestVoiceTTSKeyOutlivesTTSURL(t *testing.T) {
 			t.Fatalf("PERSONA_EXTENSION_SECRETS = %q (%v)", env["PERSONA_EXTENSION_SECRETS"], err)
 		}
 		sentTo(first)
+		keyTo(live)
 
 		// Invalid config changes nothing.
-		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "wss://live.example.com/v1/live", "tts_url": "wss://bad.example.com"}}`)
+		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "`+live.liveURL()+`", "tts_url": "wss://bad.example.com"}}`)
 		if code != 400 || out["code"] != "invalid_config" || !stored(voiceTTSSecretKey) {
 			t.Fatalf("invalid config: %d %v", code, out)
 		}
 
 		// Another realtime host keeps both keys.
-		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "wss://live2.example.com/v1/live", "models": ["gpt-live-1"], "tts_url": "`+first.URL+`"}}`)
+		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "`+live2.liveURL()+`", "tts_url": "`+first.URL+`"}}`)
 		if code != 200 || !secretSet(out, voiceSecretKey) || !secretSet(out, voiceTTSSecretKey) || out["secrets_cleared"] != nil {
 			t.Fatalf("another realtime host: %d %v", code, out)
 		}
+		keyTo(live2)
 
 		// Another TTS origin keeps both keys, and tts_key goes to the new endpoint.
-		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "wss://live2.example.com/v1/live", "models": ["gpt-live-1"], "tts_url": "`+second.URL+`/v1/audio/speech"}}`)
+		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "`+live2.liveURL()+`", "tts_url": "`+second.URL+`/v1/audio/speech"}}`)
 		if code != 200 || !secretSet(out, voiceTTSSecretKey) || !secretSet(out, voiceSecretKey) || out["secrets_cleared"] != nil {
 			t.Fatalf("another tts origin: %d %v", code, out)
 		}
 		sentTo(second)
 
 		// Clearing tts_url (the realtime service's own voice) keeps tts_key for when it is set again.
-		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "wss://live2.example.com/v1/live", "models": ["gpt-live-1"]}}`)
+		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "`+live2.liveURL()+`"}}`)
 		if code != 200 || !secretSet(out, voiceTTSSecretKey) || !secretSet(out, voiceSecretKey) || out["secrets_cleared"] != nil || !stored(voiceTTSSecretKey) {
 			t.Fatalf("clearing tts_url: %d %v", code, out)
 		}
-		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "wss://live2.example.com/v1/live", "models": ["gpt-live-1"], "tts_url": "`+third.URL+`"}}`)
+		code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"url": "`+live2.liveURL()+`", "tts_url": "`+third.URL+`"}}`)
 		if code != 200 || !secretSet(out, voiceTTSSecretKey) || out["secrets_cleared"] != nil {
 			t.Fatalf("tts_url set again: %d %v", code, out)
 		}
 		sentTo(third)
+		keyTo(live2)
+
+		// Each key went to its own kind of endpoint only.
+		for _, service := range []*bearerService{live, live2} {
+			if service.heard("Bearer sk-tts-secret") {
+				t.Errorf("the realtime service %s was sent tts_key", service.URL)
+			}
+		}
+		for _, service := range []*bearerService{first, second, third} {
+			if service.heard("Bearer sk-live-voice") {
+				t.Errorf("the TTS endpoint %s was sent the realtime key", service.URL)
+			}
+		}
 	})
 }
 
