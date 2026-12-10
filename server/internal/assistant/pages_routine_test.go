@@ -273,7 +273,7 @@ func TestPageWatchDraftPreviewKeepAndRoutineLifecycle(t *testing.T) {
 	if _, _, err := database.RestoreAssistantPage(ctx, pageID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	s.pageRoutineRestored(ctx, pageID, rt.ID)
+	s.pageRoutine().Restored(ctx, pageID, rt.ID)
 	rt, _ = findTaskByPage(t, s, pageID)
 	if !rt.Enabled {
 		t.Fatal("routine should be back on after restore")
@@ -321,12 +321,12 @@ func TestPageWatchDraftPreviewKeepAndRoutineLifecycle(t *testing.T) {
 	if _, _, err := database.RemoveAssistantPage(ctx, pageID, db.AssistantPageRemovedByOwner, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	s.pageRoutineRemoved(ctx, pageID, rt2.ID)
+	s.pageRoutine().Removed(ctx, pageID, rt2.ID)
 	deleted, rid, err := database.DeleteAssistantPageWithRoutine(ctx, pageID)
 	if err != nil || !deleted || rid != rt2.ID {
 		t.Fatalf("DeleteAssistantPageWithRoutine: deleted=%v rid=%q err=%v", deleted, rid, err)
 	}
-	s.pageRoutineDeleted(ctx, pageID, rid)
+	s.pageRoutine().Deleted(ctx, pageID, rid)
 	if _, found := findTaskByPage(t, s, pageID); found {
 		t.Fatal("routine should be deleted after owner Delete now")
 	}
@@ -358,7 +358,7 @@ func TestPageWatchDraftPreviewKeepAndRoutineLifecycle(t *testing.T) {
 		t.Fatalf("purge: n=%d routines=%v err=%v", nPurged, purgedRoutines, err)
 	}
 	for _, r := range purgedRoutines {
-		s.pageRoutineDeleted(ctx, "", r)
+		s.pageRoutine().Deleted(ctx, "", r)
 	}
 	if _, found := findTaskByPage(t, s, page2); found {
 		t.Fatal("routine should be deleted after purge")
@@ -439,7 +439,7 @@ func TestPageWatchDraftDiscardAndOrphanCleanup(t *testing.T) {
 	}
 	sc.Mu.Unlock()
 
-	s.cleanOrphanPageRoutines(ctx)
+	s.pageRoutine().CleanOrphans(ctx)
 	if _, found := findTaskByPage(t, s, orphanPageID); found {
 		t.Fatal("cleanOrphanPageRoutines did not delete orphan routine")
 	}
@@ -907,7 +907,7 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	if _, _, err := database.PauseAssistantPage(ctx, pageID, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	header, skipErr := s.preparePageRoutineRun(ctx, rt)
+	header, skipErr := s.pageRoutine().PrepareRun(ctx, rt)
 	if skipErr != nil {
 		t.Fatalf("preparePageRoutineRun on active page: %v", skipErr)
 	}
