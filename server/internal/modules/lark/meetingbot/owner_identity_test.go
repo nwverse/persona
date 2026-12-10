@@ -574,6 +574,9 @@ func TestCaptionsAskOnlyAsParticipant(t *testing.T) {
 	sess.heard.names = []string{defaultPersonaName} // no client to read the bot's name from: the guard is what is tested
 	sess.captions = append(sess.captions, captionEntry{sentenceID: "c1", speaker: "Sam", text: "Persona, are you there?", seenAt: time.Now()})
 	sess.askAddressedCaptions(t.Context())
+	if err := svc.Wait(t.Context()); err != nil { // any question it started has been asked
+		t.Fatal(err)
+	}
 	if n := len(capPort.asks()); n != 0 {
 		t.Fatalf("a listener asked %d questions from captions", n)
 	}
