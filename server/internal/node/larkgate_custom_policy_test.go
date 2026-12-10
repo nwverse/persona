@@ -143,6 +143,90 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 	})
 
+	t.Run("e2e_allow_blocks_static_write_redirs_and_tightening_catches_PATH_symlink_aliases", func(t *testing.T) {
+		// 1. Static write redirections must not ride allow rules (executable, executables, prefix, regex).
+		allowCases := []struct {
+			name   string
+			policy proto.CommandGatePolicy
+		}{
+			{"executable", proto.CommandGatePolicy{Rules: []proto.CommandGateRule{{Name: "a1", Executable: "git", Action: proto.CommandGateActionAllow}}}},
+			{"executables", proto.CommandGatePolicy{Rules: []proto.CommandGateRule{{Name: "a2", Executables: []string{"git", "go"}, Action: proto.CommandGateActionAllow}}}},
+			{"prefix", proto.CommandGatePolicy{Rules: []proto.CommandGateRule{{Name: "a3", Prefix: []string{"git", "status"}, Action: proto.CommandGateActionAllow}}}},
+			{"regex", proto.CommandGatePolicy{Rules: []proto.CommandGateRule{{Name: "a4", Regex: `^git\b`, Action: proto.CommandGateActionAllow}}}},
+		}
+		for _, ac := range allowCases {
+			nDef, fhDef, homeDef, workDef := newBypassScriptPolicyTestNode(t, ac.policy, proto.ModeDefault, false)
+			sshDir := filepath.Join(homeDef, ".ssh")
+			if err := os.MkdirAll(sshDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			authKeys := filepath.Join(sshDir, "authorized_keys")
+			if err := os.WriteFile(authKeys, []byte("ssh-ed25519 AAAA\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sshLink := filepath.Join(workDef, "auth-link")
+			if err := os.Symlink(authKeys, sshLink); err != nil {
+				t.Fatal(err)
+			}
+			// Harmless 2>&1 and > /dev/null still pass with 0 cards.
+			for _, okCmd := range []string{`git status 2>&1`, `git status > /dev/null`} {
+				if res := autoApproveCheck(t, nDef, workDef, okCmd); res.decision != "allow" || len(fhDef.interactions()) != 0 {
+					t.Fatalf("%s (%q): decision=%q cards=%d, want allow/0", ac.name, okCmd, res.decision, len(fhDef.interactions()))
+				}
+			}
+			// Static write redirections must never be allowed by custom allow rules.
+			for _, badCmd := range []string{
+				`git status > ~/.ssh/authorized_keys`,
+				`git status >> /tmp/out.log`,
+				`git status > ` + sshLink,
+			} {
+				if res := autoApproveCheck(t, nDef, workDef, badCmd); res.decision == "allow" {
+					t.Fatalf("%s must not allow static write redir %q: decision=%q", ac.name, badCmd, res.decision)
+				}
+			}
+		}
+
+		// 2. Bare-name symlink alias on PATH and inline PATH= override caught by /bin/rm deny rule even in Full access.
+		aliasBase := t.TempDir()
+		realDir := filepath.Join(aliasBase, "realbin")
+		aliasDir := filepath.Join(aliasBase, "aliasbin")
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(aliasDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mockRm := filepath.Join(realDir, "rm")
+		if err := os.WriteFile(mockRm, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		delLink := filepath.Join(aliasDir, "del")
+		if err := os.Symlink(mockRm, delLink); err != nil {
+			t.Fatal(err)
+		}
+		denyRmPolicy := proto.CommandGatePolicy{
+			Rules: []proto.CommandGateRule{
+				{Name: "deny-bin-rm", Executable: "/bin/rm", Action: proto.CommandGateActionDeny, Reason: "rm blocked"},
+			},
+		}
+		nByp, fhByp, _, workByp := newBypassScriptPolicyTestNode(t, denyRmPolicy, proto.ModeBypass, false)
+		// Path-qualified and inline PATH= alias invocations blocked without mutating process PATH.
+		for _, cmd := range []string{
+			delLink + ` -f /tmp/demo`,
+			`PATH=` + aliasDir + ` del -f /tmp/demo`,
+			`env PATH=` + aliasDir + ` del -f /tmp/demo`,
+		} {
+			if res := autoApproveCheck(t, nByp, workByp, cmd); res.decision != "deny" || res.reason != "rm blocked" || len(fhByp.interactions()) != 0 {
+				t.Fatalf("full access symlink alias (%q): decision=%q reason=%q cards=%d, want deny/0", cmd, res.decision, res.reason, len(fhByp.interactions()))
+			}
+		}
+		// Ambient PATH bare-name alias blocked in Full access.
+		t.Setenv("PATH", aliasDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if res := autoApproveCheck(t, nByp, workByp, `del -f /tmp/demo`); res.decision != "deny" || res.reason != "rm blocked" || len(fhByp.interactions()) != 0 {
+			t.Fatalf("full access ambient PATH symlink alias: decision=%q reason=%q cards=%d, want deny/0", res.decision, res.reason, len(fhByp.interactions()))
+		}
+	})
+
 	t.Run("ineligible_allow_never_shadows_subsequent_deny_or_confirm", func(t *testing.T) {
 		// [allow(mycli), deny(lark-cli)] on `mycli ok && lark-cli ...` MUST hit deny even in Full access.
 		policyDeny := proto.CommandGatePolicy{

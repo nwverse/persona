@@ -454,6 +454,194 @@ func TestCommandGateRulesASTAntiBypass(t *testing.T) {
 		}
 	})
 
+	t.Run("allow_rules_reject_static_write_redirections_and_sensitive_targets", func(t *testing.T) {
+		base := t.TempDir()
+		home := filepath.Join(base, "home")
+		sshDir := filepath.Join(home, ".ssh")
+		allowedDir := filepath.Join(base, "allowed")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(allowedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		authKeys := filepath.Join(sshDir, "authorized_keys")
+		if err := os.WriteFile(authKeys, []byte("ssh-ed25519 AAAA\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		safeIn := filepath.Join(allowedDir, "input.txt")
+		if err := os.WriteFile(safeIn, []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sshLink := filepath.Join(allowedDir, "out-link")
+		if err := os.Symlink(authKeys, sshLink); err != nil {
+			t.Fatal(err)
+		}
+
+		// Test all 4 allow matcher types without path_glob: executable, executables, prefix, regex.
+		ruleSets := []struct {
+			name  string
+			rules []proto.CommandGateRule
+			cmd   string
+		}{
+			{"executable", []proto.CommandGateRule{{Name: "a-exec", Executable: "git", Action: proto.CommandGateActionAllow}}, "git status"},
+			{"executables", []proto.CommandGateRule{{Name: "a-execs", Executables: []string{"git", "go"}, Action: proto.CommandGateActionAllow}}, "git status"},
+			{"prefix", []proto.CommandGateRule{{Name: "a-prefix", Prefix: []string{"git", "status"}, Action: proto.CommandGateActionAllow}}, "git status"},
+			{"regex", []proto.CommandGateRule{{Name: "a-regex", Regex: `^git\b`, Action: proto.CommandGateActionAllow}}, "git status"},
+		}
+		for _, rs := range ruleSets {
+			t.Run(rs.name, func(t *testing.T) {
+				// Harmless redirections (2>&1, > /dev/null, read-only < safe file) must still pass.
+				for _, okSuffix := range []string{
+					" 2>&1",
+					" > /dev/null",
+					" > /dev/null 2>&1",
+					" < " + safeIn,
+				} {
+					got, ok := matchCommandGateRules(rs.rules, commandGateRuleRequest{
+						rawCommand:     rs.cmd + okSuffix,
+						cwd:            allowedDir,
+						home:           home,
+						permissionMode: proto.ModeDefault,
+						allowEligible:  true,
+					})
+					if !ok || got.action != proto.CommandGateActionAllow {
+						t.Fatalf("%s harmless redir (%q): got (%+v, %v), want allow", rs.name, okSuffix, got, ok)
+					}
+				}
+				// Static write/append/read-write redirections and sensitive reads must NEVER ride allow.
+				for _, badSuffix := range []string{
+					" > ~/.ssh/authorized_keys",
+					" >> /etc/hosts",
+					" > /tmp/out.txt",
+					" >> /tmp/out.txt",
+					" >| /tmp/out.txt",
+					" <> /tmp/out.txt",
+					" &> /tmp/out.txt",
+					" &>> /tmp/out.txt",
+					" > " + sshLink,
+					" < ~/.ssh/authorized_keys",
+				} {
+					if got, ok := matchCommandGateRules(rs.rules, commandGateRuleRequest{
+						rawCommand:     rs.cmd + badSuffix,
+						cwd:            allowedDir,
+						home:           home,
+						permissionMode: proto.ModeDefault,
+						allowEligible:  true,
+					}); ok {
+						t.Fatalf("%s must reject redir (%q), got %+v", rs.name, badSuffix, got)
+					}
+				}
+			})
+		}
+
+		// Even with an explicit broad path_glob, write redirections to sensitive targets or symlink escapes fail closed.
+		broadGlobRules := []proto.CommandGateRule{
+			{Name: "allow-broad", Executable: "git", PathGlob: filepath.ToSlash(base) + "/**", Action: proto.CommandGateActionAllow},
+		}
+		if got, ok := matchCommandGateRules(broadGlobRules, commandGateRuleRequest{
+			rawCommand:     "git status > " + filepath.Join(allowedDir, "ok.log"),
+			cwd:            allowedDir,
+			home:           home,
+			permissionMode: proto.ModeDefault,
+			allowEligible:  true,
+		}); !ok || got.action != proto.CommandGateActionAllow {
+			t.Fatalf("path_glob allow should permit non-sensitive write inside glob, got (%+v, %v)", got, ok)
+		}
+		for _, sensTarget := range []string{
+			authKeys,
+			sshLink,
+			filepath.Join(home, ".bashrc"),
+			filepath.Join(allowedDir, ".env"),
+		} {
+			if got, ok := matchCommandGateRules(broadGlobRules, commandGateRuleRequest{
+				rawCommand:     "git status > " + sensTarget,
+				cwd:            allowedDir,
+				home:           home,
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); ok {
+				t.Fatalf("path_glob allow must reject sensitive write target %q, got %+v", sensTarget, got)
+			}
+		}
+	})
+
+	t.Run("tightening_rules_resolve_bare_name_symlink_aliases_via_PATH", func(t *testing.T) {
+		base := t.TempDir()
+		realBinDir := filepath.Join(base, "realbin")
+		aliasDir := filepath.Join(base, "aliasbin")
+		if err := os.MkdirAll(realBinDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(aliasDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mockRm := filepath.Join(realBinDir, "rm")
+		if err := os.WriteFile(mockRm, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		delLink := filepath.Join(aliasDir, "del")
+		if err := os.Symlink(mockRm, delLink); err != nil {
+			t.Fatal(err)
+		}
+		rules := []proto.CommandGateRule{
+			{Name: "deny-bin-rm-f", Prefix: []string{"/bin/rm", "-f"}, Action: proto.CommandGateActionDeny, Reason: "rm -f blocked"},
+			{Name: "deny-bin-rm", Executable: "/bin/rm", Action: proto.CommandGateActionDeny, Reason: "rm blocked"},
+		}
+		ambientWithAlias := aliasDir + string(os.PathListSeparator) + os.Getenv("PATH")
+
+		cases := []struct {
+			name     string
+			pathEnv  string
+			cmd      string
+			wantRule string
+			wantAct  proto.CommandGateAction
+		}{
+			{"bare_alias_in_ambient_PATH_prefix", ambientWithAlias, `del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"bare_alias_in_ambient_PATH_exec", ambientWithAlias, `del -rf /tmp/x`, "deny-bin-rm", proto.CommandGateActionDeny},
+			{"path_qualified_alias", "", delLink + ` -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"inline_PATH_override", "", `PATH=` + aliasDir + ` del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"inline_PATH_prepend_ambient", "", `PATH=` + aliasDir + `:$PATH del -rf /tmp/x`, "deny-bin-rm", proto.CommandGateActionDeny},
+			{"export_PATH_override", "", `export PATH=` + aliasDir + `:$PATH; del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"env_PATH_override", "", `env PATH=` + aliasDir + ` del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"dynamic_PATH_conservative_confirm", "", `PATH="$EVIL_DIR" del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionConfirm},
+			{"benign_echo_in_alias_PATH", ambientWithAlias, `echo hello`, "", ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := matchCommandGateRules(rules, commandGateRuleRequest{
+					rawCommand:     tc.cmd,
+					cwd:            base,
+					pathEnv:        tc.pathEnv,
+					permissionMode: proto.ModeBypass,
+					allowEligible:  true,
+				})
+				if tc.wantRule == "" {
+					if ok {
+						t.Fatalf("cmd=%q: expected no match, got %+v", tc.cmd, got)
+					}
+					return
+				}
+				if !ok || got.rule.Name != tc.wantRule || got.action != tc.wantAct {
+					t.Fatalf("cmd=%q: got (%+v, %v), want (rule=%q, action=%q)", tc.cmd, got, ok, tc.wantRule, tc.wantAct)
+				}
+			})
+		}
+
+		// Prefix-only tightening rule with dynamic PATH must not false-positive when static prefix arg contradicts.
+		prefixOnly := []proto.CommandGateRule{
+			{Name: "deny-rm-f", Prefix: []string{"/bin/rm", "-f"}, Action: proto.CommandGateActionDeny},
+		}
+		if got, ok := matchCommandGateRules(prefixOnly, commandGateRuleRequest{
+			rawCommand:     `PATH="$EVIL_DIR" ls -la`,
+			cwd:            base,
+			permissionMode: proto.ModeBypass,
+			allowEligible:  true,
+		}); ok {
+			t.Fatalf("dynamic PATH with contradicting prefix arg should not match, got %+v", got)
+		}
+	})
+
 	t.Run("ineligible_allow_never_shadows_later_deny_or_confirm", func(t *testing.T) {
 		rulesDeny := []proto.CommandGateRule{
 			{Name: "allow-mycli", Regex: `mycli`, Action: proto.CommandGateActionAllow},

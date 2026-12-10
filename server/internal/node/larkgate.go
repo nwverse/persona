@@ -193,8 +193,10 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 				rawCommand:      command,
 				analysisCommand: analysisCommand,
 				cwd:             cwd,
+				home:            n.home,
 				permissionMode:  mode,
 				allowEligible:   allowEligible,
+				secretCheck:     n.inboxSecretPathDeniedIn,
 			})
 		}
 		return customVerdict, customRuleOK

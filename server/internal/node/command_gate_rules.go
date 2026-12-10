@@ -96,10 +96,14 @@ type commandGateRuleRequest struct {
 	rawCommand      string
 	analysisCommand string
 	cwd             string
+	home            string
+	pathEnv         string
 	permissionMode  string
 	// allowEligible reports whether the surrounding gate permits any custom allow rule to apply:
 	// non-plan mode, no unknown/dynamic/unparsed/unsure classification, and no gated connector touch.
 	allowEligible bool
+	// secretCheck optionally flags sensitive/credential paths (e.g. Node.inboxSecretPathDeniedIn).
+	secretCheck func(rawPath, cwd string) bool
 }
 
 type customRuleVerdict struct {
@@ -244,9 +248,13 @@ type customRuleInvocation struct {
 	tightDynamic      []bool
 	tightStaticPrefix []string
 	tightDynamicExec  bool
+	// Effective PATH for tightening bare-name symlink resolution (resolved from ambient PATH + inline/top-level PATH overrides).
+	tightPathEnv     string
+	tightPathDynamic bool
 }
 
 type customRuleRedir struct {
+	writesFile   bool
 	target       string
 	dynamic      bool
 	staticPrefix string
@@ -271,9 +279,14 @@ func isCustomRuleExecEnvName(name string) bool {
 	return name != "" && (larkExecutableEnv[name] || strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_"))
 }
 
-func extractCustomRuleInvocations(command string) customRuleASTSummary {
+const pathStateVarKey = "\x00PATH"
+
+func extractCustomRuleInvocations(command, ambientPath string) customRuleASTSummary {
 	summary := customRuleASTSummary{astOK: true}
-	extractInvocationsRecursive(command, 0, nil, &summary)
+	initVars := map[string]constShellVar{
+		pathStateVarKey: {known: true, value: ambientPath},
+	}
+	extractInvocationsRecursive(command, 0, initVars, &summary)
 	return summary
 }
 
@@ -405,10 +418,16 @@ func taintModifiedVars(node syntax.Node, vars map[string]constShellVar) {
 		case *syntax.Assign:
 			if x.Name != nil && x.Name.Value != "" {
 				vars[x.Name.Value] = constShellVar{known: false}
+				if x.Name.Value == "PATH" {
+					vars[pathStateVarKey] = constShellVar{known: false}
+				}
 			}
 		case *syntax.WordIter:
 			if x.Name != nil && x.Name.Value != "" {
 				vars[x.Name.Value] = constShellVar{known: false}
+				if x.Name.Value == "PATH" {
+					vars[pathStateVarKey] = constShellVar{known: false}
+				}
 			}
 		case *syntax.CallExpr:
 			if len(x.Args) > 0 {
@@ -419,6 +438,9 @@ func taintModifiedVars(node syntax.Node, vars map[string]constShellVar) {
 						name, dyn := executionWord(arg)
 						if !dyn && name != "" && !strings.HasPrefix(name, "-") {
 							vars[name] = constShellVar{known: false}
+							if name == "PATH" {
+								vars[pathStateVarKey] = constShellVar{known: false}
+							}
 						}
 					}
 				}
@@ -428,6 +450,15 @@ func taintModifiedVars(node syntax.Node, vars map[string]constShellVar) {
 	})
 }
 
+func resolveWordForPath(word *syntax.Word, vars map[string]constShellVar) (string, bool) {
+	pathVars := cloneConstVars(vars)
+	if pv, ok := vars[pathStateVarKey]; ok {
+		pathVars["PATH"] = pv
+	}
+	val, dyn, _ := resolveWordWithVars(word, pathVars)
+	return val, dyn
+}
+
 func applyVarAssignment(a *syntax.Assign, vars map[string]constShellVar, topLevel bool) {
 	if a == nil || a.Name == nil || a.Name.Value == "" {
 		return
@@ -435,10 +466,25 @@ func applyVarAssignment(a *syntax.Assign, vars map[string]constShellVar, topLeve
 	name := a.Name.Value
 	if !topLevel || a.Append || a.Array != nil || a.Index != nil || a.Naked {
 		vars[name] = constShellVar{known: false}
+		if name == "PATH" {
+			vars[pathStateVarKey] = constShellVar{known: false}
+		}
 		return
 	}
 	if a.Value == nil {
 		vars[name] = constShellVar{known: true, value: ""}
+		if name == "PATH" {
+			vars[pathStateVarKey] = constShellVar{known: true, value: ""}
+		}
+		return
+	}
+	if name == "PATH" {
+		val, dyn := resolveWordForPath(a.Value, vars)
+		if dyn {
+			vars[pathStateVarKey] = constShellVar{known: false}
+		} else {
+			vars[pathStateVarKey] = constShellVar{known: true, value: val}
+		}
 		return
 	}
 	val, dyn, _ := resolveWordWithVars(a.Value, vars)
@@ -520,8 +566,34 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 			for i := 1; i < len(words); i++ {
 				if !dyn[i] && words[i] != "" && !strings.HasPrefix(words[i], "-") {
 					vars[words[i]] = constShellVar{known: false}
+					if words[i] == "PATH" {
+						vars[pathStateVarKey] = constShellVar{known: false}
+					}
 				}
 			}
+		}
+	}
+
+	// Compute effective PATH for this invocation (starting from current shell PATH, then inline
+	// call.Assigns, then wrapper assignments such as `env PATH=...`).
+	callPath := vars[pathStateVarKey]
+	for _, a := range call.Assigns {
+		if a.Name == nil || a.Name.Value != "PATH" {
+			continue
+		}
+		if a.Append || a.Array != nil || a.Index != nil || a.Naked {
+			callPath = constShellVar{known: false}
+			continue
+		}
+		if a.Value == nil {
+			callPath = constShellVar{known: true, value: ""}
+			continue
+		}
+		val, isDyn := resolveWordForPath(a.Value, vars)
+		if isDyn {
+			callPath = constShellVar{known: false}
+		} else {
+			callPath = constShellVar{known: true, value: val}
 		}
 	}
 
@@ -546,6 +618,17 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 
 	tightRest, tightParsed := unwrapCommand(tightWords)
 	tightOffset := len(tightWords) - len(tightRest)
+	// Also apply any wrapper PATH= assignment (e.g. `env PATH=/tmp/custom:$PATH del -f x`).
+	for j := 0; j < tightOffset && j < len(call.Args); j++ {
+		if k, _, ok := strings.Cut(words[j], "="); ok && k == "PATH" {
+			resolvedArg, isDyn := resolveWordForPath(call.Args[j], vars)
+			if isDyn {
+				callPath = constShellVar{known: false}
+			} else if _, pv, hasEq := strings.Cut(resolvedArg, "="); hasEq {
+				callPath = constShellVar{known: true, value: pv}
+			}
+		}
+	}
 
 	if !parsed || !tightParsed {
 		out.hasOpaque = true
@@ -560,6 +643,8 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 				tightDynamic:      tightDyn[tightOffset:],
 				tightStaticPrefix: tightPrefix[tightOffset:],
 				tightDynamicExec:  len(tightRest) == 0 || tightDyn[tightOffset] || dynamicCommandName(tightRest[0]),
+				tightPathEnv:      callPath.value,
+				tightPathDynamic:  !callPath.known,
 			})
 		}
 		return
@@ -585,6 +670,8 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 		tightDynamic:      tightDyn[tightOffset:],
 		tightStaticPrefix: tightPrefix[tightOffset:],
 		tightDynamicExec:  tightExecDyn,
+		tightPathEnv:      callPath.value,
+		tightPathDynamic:  !callPath.known,
 	})
 
 	if len(tightRest) == 0 {
@@ -641,6 +728,15 @@ func isFileRedirectOp(op syntax.RedirOperator) bool {
 	}
 }
 
+func isWriteRedirectOp(op syntax.RedirOperator) bool {
+	switch op {
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrInOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll:
+		return true
+	default:
+		return false
+	}
+}
+
 func recordRedir(rd *syntax.Redirect, vars map[string]constShellVar, out *customRuleASTSummary) {
 	if rd == nil || rd.Word == nil || !isFileRedirectOp(rd.Op) {
 		return
@@ -651,6 +747,7 @@ func recordRedir(rd *syntax.Redirect, vars map[string]constShellVar, out *custom
 		out.hasDynamicRedir = true
 	}
 	out.redirs = append(out.redirs, customRuleRedir{
+		writesFile:        isWriteRedirectOp(rd.Op),
 		target:            rawTarget,
 		dynamic:           rawDyn,
 		staticPrefix:      rawPrefix,
@@ -774,11 +871,16 @@ func matchCommandGateRules(rules []proto.CommandGateRule, req commandGateRuleReq
 	if err != nil || compiled == nil {
 		return customRuleVerdict{}, false
 	}
-	inv := extractCustomRuleInvocations(req.rawCommand)
+	ambientPath := req.pathEnv
+	if ambientPath == "" {
+		ambientPath = os.Getenv("PATH")
+	}
+	inv := extractCustomRuleInvocations(req.rawCommand, ambientPath)
 	effectiveMode := req.permissionMode
 	if effectiveMode == "" {
 		effectiveMode = proto.ModeDefault
 	}
+	pathCache := make(map[bareExecLookupKey]string)
 	var pendingConfirm *customRuleVerdict
 	for i := range compiled.rules {
 		cr := &compiled.rules[i]
@@ -789,7 +891,7 @@ func matchCommandGateRules(rules []proto.CommandGateRule, req commandGateRuleReq
 				continue
 			}
 		}
-		verdict, matched := cr.matchVerdict(req, effectiveMode, inv)
+		verdict, matched := cr.matchVerdict(req, effectiveMode, inv, pathCache)
 		if !matched {
 			continue
 		}
@@ -832,7 +934,7 @@ func combineCriteria(a, b criterionOutcome) criterionOutcome {
 	return criterionExact
 }
 
-func (cr *compiledCommandGateRule) matchVerdict(req commandGateRuleRequest, effectiveMode string, inv customRuleASTSummary) (customRuleVerdict, bool) {
+func (cr *compiledCommandGateRule) matchVerdict(req commandGateRuleRequest, effectiveMode string, inv customRuleASTSummary, pathCache map[bareExecLookupKey]string) (customRuleVerdict, bool) {
 	isAllow := cr.rule.Action == proto.CommandGateActionAllow
 	if len(cr.modes) > 0 && !cr.modes[effectiveMode] {
 		return customRuleVerdict{}, false
@@ -851,7 +953,7 @@ func (cr *compiledCommandGateRule) matchVerdict(req commandGateRuleRequest, effe
 		}
 	}
 	if cr.hasExecOrPrefix {
-		m := cr.matchTighteningExecAndPrefix(req, inv)
+		m := cr.matchTighteningExecAndPrefix(req, inv, pathCache)
 		overall = combineCriteria(overall, m)
 		if !overall.matched {
 			return customRuleVerdict{}, false
@@ -886,6 +988,24 @@ func (cr *compiledCommandGateRule) matchesAllow(req commandGateRuleRequest, effe
 	// no opaque shell wrappers, no unresolved dynamic redirections, and no executable-env overrides.
 	if !inv.astOK || inv.hasDynamicExec || inv.hasOpaque || inv.hasShellWrapper || inv.hasDynamicRedir || inv.hasExecEnv || len(inv.calls) == 0 {
 		return false
+	}
+	// Static file write/append/read-write redirections (>, >>, >|, <>, &>, &>>) must never piggyback
+	// on an allow rule unless path_glob explicitly constrains them, and sensitive/credential/system
+	// redirection targets are always rejected. Harmless '<', fd duplications (2>&1), and /dev/null stay allowed.
+	for _, rd := range inv.redirs {
+		if rd.dynamic {
+			return false
+		}
+		if isDevNullRedir(rd.target) {
+			continue
+		}
+		resolved := resolveExplicitFilePathWithHome(rd.target, req.cwd, req.home)
+		if resolved == "" || isSensitiveAllowRedirTarget(rd.target, resolved, req) {
+			return false
+		}
+		if rd.writesFile && cr.rule.PathGlob == "" {
+			return false
+		}
 	}
 	if cr.regex != nil {
 		if !cr.regex.MatchString(req.rawCommand) {
@@ -957,10 +1077,10 @@ func (cr *compiledCommandGateRule) invocationMatchesAllowExecAndPrefix(call cust
 	return true
 }
 
-func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateRuleRequest, inv customRuleASTSummary) criterionOutcome {
+func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateRuleRequest, inv customRuleASTSummary, pathCache map[bareExecLookupKey]string) criterionOutcome {
 	best := criterionNoMatch
 	for _, call := range inv.calls {
-		m := cr.invocationMatchesTighteningExecAndPrefix(call, req.cwd)
+		m := cr.invocationMatchesTighteningExecAndPrefix(call, req.cwd, pathCache)
 		if m.matched && !m.conservative {
 			return criterionExact
 		}
@@ -980,7 +1100,7 @@ func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateR
 	return criterionNoMatch
 }
 
-func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd string) criterionOutcome {
+func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd string, pathCache map[bareExecLookupKey]string) criterionOutcome {
 	rule := cr.rule
 	words := call.tightWords
 	dyn := call.tightDynamic
@@ -1025,23 +1145,45 @@ func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call
 		}
 		return criterionConservative
 	}
+	execMatched := true
 	if len(cr.execTargets) > 0 {
-		matchedAny := false
+		execMatched = false
 		for _, want := range cr.execTargets {
-			if executableTokenMatchesTightening(words[0], cwd, want) {
-				matchedAny = true
+			if executableTokenMatchesTightening(words[0], cwd, want, call.tightPathEnv, pathCache) {
+				execMatched = true
 				break
 			}
 		}
-		if !matchedAny {
-			return criterionNoMatch
+	}
+	if len(rule.Prefix) > 0 && execMatched {
+		execMatched = executableTokenMatchesTightening(words[0], cwd, rule.Prefix[0], call.tightPathEnv, pathCache)
+	}
+	if !execMatched {
+		// If a bare command runs under a dynamically modified PATH that cannot be statically resolved,
+		// conservatively require confirmation unless static prefix arguments already rule out this rule.
+		if call.tightPathDynamic && !strings.Contains(words[0], "/") {
+			for i := 1; i < len(rule.Prefix); i++ {
+				if i >= len(words) {
+					return criterionNoMatch
+				}
+				if !dyn[i] {
+					if words[i] != rule.Prefix[i] {
+						return criterionNoMatch
+					}
+					continue
+				}
+				sp := prefixes[i]
+				if sp != "" && !strings.HasPrefix(rule.Prefix[i], sp) {
+					return criterionNoMatch
+				}
+				return criterionConservative
+			}
+			return criterionConservative
 		}
+		return criterionNoMatch
 	}
 	if len(rule.Prefix) == 0 {
 		return criterionExact
-	}
-	if !executableTokenMatchesTightening(words[0], cwd, rule.Prefix[0]) {
-		return criterionNoMatch
 	}
 	// Check prefix words 1..len(prefix)-1; a dynamic word in any prefix position that cannot be ruled out
 	// triggers conservative confirmation rather than silently bypassing the tightening rule.
@@ -1064,6 +1206,53 @@ func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call
 		return criterionConservative
 	}
 	return criterionExact
+}
+
+type bareExecLookupKey struct {
+	name    string
+	pathEnv string
+	cwd     string
+}
+
+// resolveBareExecViaPath resolves a bare command name using pathEnv (falling back to os.Getenv("PATH")
+// if empty) and follows symlinks via filepath.EvalSymlinks so symlink aliases on PATH (e.g. del -> /bin/rm)
+// are caught by tightening rules. Results are memoized per evaluation in cache.
+func resolveBareExecViaPath(name, pathEnv, cwd string, cache map[bareExecLookupKey]string) string {
+	if name == "" || strings.Contains(name, "/") {
+		return ""
+	}
+	key := bareExecLookupKey{name: name, pathEnv: pathEnv, cwd: cwd}
+	if cache != nil {
+		if resolved, ok := cache[key]; ok {
+			return resolved
+		}
+	}
+	var resolved string
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = cwd
+			if dir == "" {
+				dir = "."
+			}
+		} else if !filepath.IsAbs(dir) && cwd != "" {
+			dir = filepath.Join(cwd, dir)
+		}
+		cand := filepath.Join(dir, name)
+		st, err := os.Stat(cand)
+		if err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+			continue
+		}
+		if real, err := filepath.EvalSymlinks(cand); err == nil && real != "" {
+			resolved = filepath.Clean(real)
+		} else {
+			resolved = resolvePathThroughExistingAncestors(cand)
+		}
+		break
+	}
+	if cache != nil {
+		cache[key] = resolved
+	}
+	return resolved
 }
 
 // executableTokenMatchesAllow compares argv0 against an allow rule's executable/prefix[0] strictly:
@@ -1093,8 +1282,8 @@ func executableTokenMatchesAllow(argv0, cwd, want string) bool {
 
 // executableTokenMatchesTightening compares argv0 against a deny/confirm rule's executable/prefix[0]
 // defensively so path-qualified rules (e.g. "/bin/rm") also catch normal PATH invocations ("rm",
-// "/usr/bin/rm", "./rm") and symlink aliases pointing to the restricted executable.
-func executableTokenMatchesTightening(argv0, cwd, want string) bool {
+// "/usr/bin/rm", "./rm") and symlink aliases (both path-qualified and bare names resolved via PATH).
+func executableTokenMatchesTightening(argv0, cwd, want, pathEnv string, pathCache map[bareExecLookupKey]string) bool {
 	if argv0 == "" || want == "" {
 		return false
 	}
@@ -1113,17 +1302,20 @@ func executableTokenMatchesTightening(argv0, cwd, want string) bool {
 			}
 		}
 	}
+	var resolvedArgv string
 	if strings.Contains(argv0, "/") {
-		resolvedArgv := resolvePathThroughExistingAncestors(resolveExplicitFilePath(argv0, cwd))
-		if resolvedArgv != "" {
-			if filepath.Base(resolvedArgv) == wantBase {
+		resolvedArgv = resolvePathThroughExistingAncestors(resolveExplicitFilePath(argv0, cwd))
+	} else {
+		resolvedArgv = resolveBareExecViaPath(argv0, pathEnv, cwd, pathCache)
+	}
+	if resolvedArgv != "" {
+		if filepath.Base(resolvedArgv) == wantBase {
+			return true
+		}
+		if strings.Contains(want, "/") {
+			resolvedWant := resolvePathThroughExistingAncestors(cleanWant)
+			if resolvedArgv == cleanWant || (resolvedWant != "" && resolvedArgv == resolvedWant) {
 				return true
-			}
-			if strings.Contains(want, "/") {
-				resolvedWant := resolvePathThroughExistingAncestors(cleanWant)
-				if resolvedArgv == cleanWant || (resolvedWant != "" && resolvedArgv == resolvedWant) {
-					return true
-				}
 			}
 		}
 	}
@@ -1157,16 +1349,16 @@ func allowCommandHeadMatchesRegex(call customRuleInvocation, re *regexp.Regexp) 
 }
 
 func pathGlobMatchesAllow(pattern string, req commandGateRuleRequest, inv customRuleASTSummary) bool {
-	// All file redirections (other than /dev/null) must stay strictly inside pattern.
+	// All file redirections (other than /dev/null) must stay strictly inside pattern and away from sensitive targets.
 	for _, rd := range inv.redirs {
 		if rd.dynamic {
 			return false
 		}
-		resolved := resolveExplicitFilePath(rd.target, req.cwd)
-		if resolved == "/dev/null" {
+		if isDevNullRedir(rd.target) {
 			continue
 		}
-		if resolved == "" || !strictPathMatchesGlob(pattern, resolved) {
+		resolved := resolveExplicitFilePathWithHome(rd.target, req.cwd, req.home)
+		if resolved == "" || !strictPathMatchesGlob(pattern, resolved) || isSensitiveAllowRedirTarget(rd.target, resolved, req) {
 			return false
 		}
 	}
@@ -1405,6 +1597,89 @@ func allowScriptPathOf(call customRuleInvocation, cwd string) string {
 		return resolveExplicitFilePath(call.words[1], cwd)
 	}
 	return ""
+}
+
+func isDevNullRedir(rawTarget string) bool {
+	if rawTarget == "" || filepath.Clean(rawTarget) != "/dev/null" {
+		return false
+	}
+	resolved, ok := resolvePathWithDanglingSymlinks("/dev/null")
+	return ok && (resolved == "" || resolved == "/dev/null")
+}
+
+func isSensitiveAllowRedirTarget(rawTarget, cleanTarget string, req commandGateRuleRequest) bool {
+	resolved, ok := resolvePathWithDanglingSymlinks(cleanTarget)
+	if !ok {
+		return true
+	}
+	if okSens, _ := classifyMachineSensitivePath(rawTarget, cleanTarget, resolved); okSens {
+		return true
+	}
+	if isRestrictedAllowRedirSystemOrHomePath(cleanTarget, req.home) ||
+		(resolved != "" && isRestrictedAllowRedirSystemOrHomePath(resolved, req.home)) {
+		return true
+	}
+	if req.secretCheck != nil {
+		if req.secretCheck(rawTarget, req.cwd) || req.secretCheck(cleanTarget, req.cwd) ||
+			(resolved != "" && req.secretCheck(resolved, req.cwd)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRestrictedAllowRedirSystemOrHomePath(p, home string) bool {
+	if p == "" {
+		return false
+	}
+	slashed := filepath.ToSlash(filepath.Clean(p))
+	for _, sysPrefix := range []string{"/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/proc", "/sys", "/dev", "/boot", "/root"} {
+		if slashed == sysPrefix || strings.HasPrefix(slashed, sysPrefix+"/") {
+			if slashed == "/dev/null" {
+				return false
+			}
+			return true
+		}
+	}
+	for _, marker := range []string{"/.lark-cli", "/.config/lark-cli", "/.persona", "/.claude", "/.gemini", "/.local/bin"} {
+		if strings.HasSuffix(slashed, marker) || strings.Contains(slashed, marker+"/") {
+			return true
+		}
+	}
+	h := home
+	if h == "" {
+		h, _ = os.UserHomeDir()
+	}
+	if h != "" {
+		cleanHome := filepath.ToSlash(filepath.Clean(h))
+		if strings.HasPrefix(slashed, cleanHome+"/") {
+			rel := strings.TrimPrefix(slashed, cleanHome+"/")
+			if !strings.Contains(rel, "/") && strings.HasPrefix(rel, ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveExplicitFilePathWithHome(word, cwd, home string) string {
+	if word == "" || strings.Contains(word, "://") {
+		return ""
+	}
+	if word == "~" || strings.HasPrefix(word, "~/") {
+		h := home
+		if h == "" {
+			h, _ = os.UserHomeDir()
+		}
+		if h != "" {
+			if word == "~" {
+				word = h
+			} else {
+				word = filepath.Join(h, strings.TrimPrefix(word, "~/"))
+			}
+		}
+	}
+	return resolveExplicitFilePath(word, cwd)
 }
 
 func resolveExplicitFilePath(word, cwd string) string {
