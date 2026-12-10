@@ -19,17 +19,49 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// modelRunErrHub counts the machine-list reads made with an expired context. The root's wrapper counted the hub's
+// devices.list calls, which every root reader of the machine list ends in; on the host those readers are Device,
+// Devices, MachineByName and a devices.list Call, so each counts.
 type modelRunErrHub struct {
 	*serviceHost
 	expiredDeviceCalls atomic.Int32
 }
 
+// expired counts a read made with an expired context.
+func (h *modelRunErrHub) expired(ctx context.Context) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	h.expiredDeviceCalls.Add(1)
+	return true
+}
+
 func (h *modelRunErrHub) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
-	if ctx.Err() != nil {
-		h.expiredDeviceCalls.Add(1)
+	if h.expired(ctx) {
 		return assistantwire.Device{}, false
 	}
 	return h.serviceHost.Device(ctx, id)
+}
+
+func (h *modelRunErrHub) Devices(ctx context.Context) []assistantwire.Device {
+	if h.expired(ctx) {
+		return nil
+	}
+	return h.serviceHost.Devices(ctx)
+}
+
+func (h *modelRunErrHub) MachineByName(ctx context.Context, id string) (assistantwire.Device, bool) {
+	if h.expired(ctx) {
+		return assistantwire.Device{}, false
+	}
+	return h.serviceHost.MachineByName(ctx, id)
+}
+
+func (h *modelRunErrHub) Call(ctx context.Context, device, method string, params, out any) error {
+	if device == assistantwire.DeviceAll && method == assistantwire.DeviceDevicesList && h.expired(ctx) {
+		return ctx.Err()
+	}
+	return h.serviceHost.Call(ctx, device, method, params, out)
 }
 
 // Formatting a model run failure must not make another RPC with the context whose expiry caused that failure.
