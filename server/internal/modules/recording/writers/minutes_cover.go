@@ -374,6 +374,32 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 	return merged, read, gaps
 }
 
+// joinParts is the parts' answers as one, for when the merging call's answer can't be used: their topics (one titled
+// as an earlier one joins it when the card is made), points, decisions, actions and open questions in the parts'
+// order, the first title, and the lines they read. It has no headline or conclusions, which only a merge writes.
+func joinParts(parts []partAnswer) (minutesAnswer, []minutesLine) {
+	var a minutesAnswer
+	var read []minutesLine
+	for _, p := range parts {
+		read = append(read, p.lines...)
+		x := p.ans
+		a.Title = cmp.Or(a.Title, x.Title)
+		a.Where = cmp.Or(a.Where, x.Where)
+		for _, n := range x.Attendees {
+			if !slices.Contains(a.Attendees, n) {
+				a.Attendees = append(a.Attendees, n)
+			}
+		}
+		a.Topics = append(a.Topics, x.Topics...)
+		a.Points = append(a.Points, x.Points...)
+		a.Decisions = append(a.Decisions, x.Decisions...)
+		a.Actions = append(a.Actions, x.Actions...)
+		a.Open = append(a.Open, x.Open...)
+		a.Debates = append(a.Debates, x.Debates...)
+	}
+	return a, read
+}
+
 func coverSlot(sec float64) int { return int(sec / minutesCoverWindow) }
 
 // gapsText is gaps for the log: "HH:MM–HH:MM (n items)" each, in the user's zone.

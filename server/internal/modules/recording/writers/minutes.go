@@ -688,6 +688,13 @@ func (e *engine) writeMinutes(ctx context.Context, id string) error {
 			merged = minutesAnswer{}
 			err = call(prompts.RenderKBMinutesMerge(owner), prompts.RenderKBMinutesMergeInput(merge), &merged)
 		}
+		if err != nil && unusableAnswer(err) {
+			// A merging call whose answer can't be used even with fewer notes (too long for its output, not JSON):
+			// the parts' own answers are the minutes rather than none (#28751).
+			e.logf("recording %s: minutes: merging %d parts: %v; the parts' own notes are the minutes", id, len(collected), err)
+			merged, mergedRead = joinParts(collected)
+			return merged, mergedRead, nil
+		}
 		if err != nil {
 			return minutesAnswer{}, nil, fmt.Errorf("merging %d parts: %w", len(collected), err)
 		}

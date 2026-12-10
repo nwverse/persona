@@ -76,10 +76,13 @@ func TestMinutesLongMeetingLive(t *testing.T) {
 	for run := range runs {
 		answers := &liveAnswers{Model: kb.NewModel(cfg)}
 		e := goldenEngine(t, answers)
+		e.Logf = func(format string, args ...any) { t.Logf("run %d: "+format, append([]any{run + 1}, args...)...) }
 		u, _ := liveLongMeeting(start)
 		putRecording(t, e, recID, u, start.Add(2*time.Hour))
 		if n := e.WriteMinutes(context.Background(), 1); n != 1 {
-			t.Fatalf("run %d: wrote %d", run, n)
+			rows = append(rows, fmt.Sprintf("run %d: no minutes (the log above says why)", run+1))
+			t.Errorf("run %d: no minutes", run+1)
+			continue
 		}
 		m, err := e.Store.ReadMinutes(recID)
 		if err != nil {

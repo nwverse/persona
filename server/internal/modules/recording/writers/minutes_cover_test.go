@@ -3,6 +3,7 @@ package writers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	ai "github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -577,6 +579,53 @@ func TestMinutesOneCallStoppedEarly(t *testing.T) {
 		}
 		if got := len(m.Actions) == 1 && m.Actions[0].Who == "Cleo"; got == mergeFails {
 			t.Errorf("merge fails %v: actions %+v", mergeFails, m.Actions)
+		}
+	}
+}
+
+// A merging call whose answer can't be used even with fewer notes (cut off at its output limit) leaves the minutes
+// to the parts' own answers instead of none (#28751), their topics on the card when they fit; a merge that can't be
+// reached (an HTTP error) still leaves the minutes pending.
+func TestMinutesMergeUnusableKeepsTheParts(t *testing.T) {
+	for _, mergeErr := range []error{fmt.Errorf("%w (max_tokens 6000)", ai.ErrTruncated), errors.New("ai: HTTP 503: overloaded")} {
+		var merges int
+		model := &funcModel{f: func(n int, system, user string) (string, error) {
+			if strings.Contains(system, "已经分段整理过") { // i18n-ignore: the merging prompt's words
+				merges++
+				return "", mergeErr
+			}
+			return partReply(user, 0), nil
+		}}
+		e := goldenEngine(t, model)
+		var logs []string
+		e.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+		start := time.Date(2026, 11, 10, 19, 30, 0, 0, goldenZone)
+		u := longMeeting(start)
+		putRecording(t, e, recID, u, start.Add(2*time.Hour))
+		wrote := e.WriteMinutes(context.Background(), 1)
+		if !errors.Is(mergeErr, ai.ErrTruncated) {
+			if wrote != 0 || recordingNow(t, e, recID).MinutesState != MinutesPending {
+				t.Errorf("%v: wrote %d", mergeErr, wrote)
+			}
+			continue
+		}
+		if wrote != 1 || merges != 2 {
+			t.Fatalf("wrote %d after %d merges", wrote, merges)
+		}
+		m, err := e.Store.ReadMinutes(recID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := 0.0
+		for _, p := range m.Points {
+			last = max(last, p.At)
+		}
+		// 15 topics are more than the card takes: the minutes are the lists, as before the card (#6563).
+		if last < u.Segments[len(u.Segments)-1].Start-5*60 || len(m.Decisions) != 1 || len(m.Actions) != 1 || m.Overview != nil {
+			t.Errorf("last point at %.0f s, decisions %+v, actions %+v, card %v", last, m.Decisions, m.Actions, m.Overview != nil)
+		}
+		if !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "the parts' own notes are the minutes") }) {
+			t.Errorf("logs %q", logs)
 		}
 	}
 }
