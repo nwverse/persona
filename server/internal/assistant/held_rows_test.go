@@ -30,7 +30,7 @@ func heldFleet(t *testing.T) (*fleetTest, proto.UndeliveredMessage, proto.Undeli
 		{SessionID: "agent1", MachineID: "mac", Agent: "claude", Cwd: "/home/u/project", Status: proto.StatusUnknown},
 		{SessionID: "agent2", MachineID: "mac", Agent: "codex", Cwd: "/home/u/other", Status: proto.StatusUnknown},
 	})
-	kept, err := ft.s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "mac", SessionID: "conv9",
+	kept, err := ft.s.keptMessages().KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "mac", SessionID: "conv9",
 		Params: map[string]any{"text": "hello", "client_msg_id": "msg-9"}})
 	if err != nil {
 		t.Fatal(err)
