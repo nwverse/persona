@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,6 +49,14 @@ type searchCursor struct {
 	afterSeq int
 }
 
+// searchRetry is a conversation's wait; delay and key track its failure class and logged throttles refusal messages.
+type searchRetry struct {
+	at     time.Time
+	delay  time.Duration
+	key    string
+	logged time.Time
+}
+
 // searchPage is a session.items answer read after a seq.
 type searchPage struct {
 	Items          []proto.Item `json:"items"`
@@ -63,7 +72,7 @@ type searchIndex struct {
 	cursors map[searchKey]searchCursor
 	readRev map[searchKey]int64                           // each conversation's searchVersion when it was last read through
 	readAt  map[searchKey]time.Time                       // when it was last read
-	retry   map[searchKey]time.Time                       // a failed read waits until then
+	retry   map[searchKey]searchRetry                     // a failed read waits until then
 	gone    map[searchKey]time.Time                       // since when it has been missing from the list
 	book    conversationhistory.Book[deletedConversation] // the manager's own past the live list's week (#25046)
 	wake    chan struct{}
@@ -75,7 +84,7 @@ type searchIndex struct {
 func (x *searchIndex) init() {
 	if x.cursors == nil {
 		x.cursors, x.readRev, x.readAt = map[searchKey]searchCursor{}, map[searchKey]int64{}, map[searchKey]time.Time{}
-		x.retry, x.gone = map[searchKey]time.Time{}, map[searchKey]time.Time{}
+		x.retry, x.gone = map[searchKey]searchRetry{}, map[searchKey]time.Time{}
 	}
 	if x.wake == nil {
 		x.wake = make(chan struct{}, 1)
@@ -218,8 +227,8 @@ func (s *Service) searchSweep(ctx context.Context) time.Duration {
 		if read && s.search.readRev[k] == searchVersion(c) {
 			continue
 		}
-		if at, ok := s.search.retry[k]; ok && now.Before(at) {
-			next = min(next, at.Sub(now))
+		if r, ok := s.search.retry[k]; ok && now.Before(r.at) {
+			next = min(next, r.at.Sub(now))
 			continue
 		}
 		if c.Status == proto.StatusWorking {
@@ -292,16 +301,35 @@ func (s *Service) searchSweep(ctx context.Context) time.Duration {
 		if cur != d.cur {
 			s.search.cursors[k] = cur
 		}
-		if conversationhistory.Missing(err) { // no transcript to read: not again until it changes
-			s.search.cursors[k], s.search.readRev[k] = cur, searchVersion(d.c)
-		} else if err != nil {
-			s.search.retry[k] = time.Now().Add(searchRetryAfter)
-			s.logf("assistant: search index: read a conversation on %s: %v", d.c.MachineID, err)
-		} else {
+		if err == nil {
 			delete(s.search.retry, k)
 			s.search.readAt[k] = time.Now()
 			if done {
 				s.search.readRev[k] = searchVersion(d.c)
+			}
+		} else {
+			class, refusal := conversationhistory.ClassifyReadFailure(err)
+			switch class {
+			case conversationhistory.ReadFailureMissing: // no transcript: not again until it changes
+				s.search.cursors[k], s.search.readRev[k] = cur, searchVersion(d.c)
+				delete(s.search.retry, k)
+			case conversationhistory.ReadFailurePermanent:
+				r := s.search.retry[k]
+				if r.key != refusal {
+					r.key, r.logged, r.delay = refusal, time.Time{}, 0
+				}
+				r.delay = conversationhistory.PermanentReadRetryAfter(r.delay)
+				now := time.Now()
+				if conversationhistory.PermanentReadLogDue(r.logged, now) {
+					r.logged = now
+					s.logf("assistant: search index: read a conversation on %s: %v (deterministic refusal; next attempt in %s)",
+						d.c.MachineID, err, r.delay)
+				}
+				r.at = now.Add(r.delay)
+				s.search.retry[k] = r
+			default: // offline, timeout, moved history and other transient failures keep the ordinary retry
+				s.search.retry[k] = searchRetry{at: time.Now().Add(searchRetryAfter), delay: searchRetryAfter}
+				s.logf("assistant: search index: read a conversation on %s: %v", d.c.MachineID, err)
 			}
 		}
 		s.search.mu.Unlock()
@@ -320,28 +348,10 @@ func (s *Service) deletedSearchKeys(ctx context.Context, keys []searchKey) map[s
 		return nil
 	}
 	rows, err := s.deletedConversationsSnapshot(ctx)
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return nil
 	}
-	aliasesByMachine := map[string][]string{}
-	var deleted map[searchKey]bool
-	for _, k := range keys {
-		aliases, ok := aliasesByMachine[k.machine]
-		if !ok {
-			aliases = s.physicalAliases(k.machine)
-			aliasesByMachine[k.machine] = aliases
-		}
-		for _, alias := range aliases {
-			if _, found := lookupRuntimeListID(rows, alias, k.session); found {
-				if deleted == nil {
-					deleted = map[searchKey]bool{}
-				}
-				deleted[k] = true
-				break
-			}
-		}
-	}
-	return deleted
+	return archiveread.DeletedKeys(rows, keys, func(k searchKey) (string, string) { return k.machine, k.session }, s.physicalAliases)
 }
 
 // searchRead reads a conversation's messages after its cursor into the index, page by page; done: it reached the end.

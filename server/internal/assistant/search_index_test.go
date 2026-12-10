@@ -372,7 +372,7 @@ func TestSearchIndexKeepsUp(t *testing.T) {
 		t.Fatalf("read %v right after a failure", feed.reads)
 	}
 	s.search.mu.Lock()
-	s.search.retry[searchKey{"server", "trip"}] = time.Now().Add(-time.Second)
+	s.search.retry[searchKey{"server", "trip"}] = searchRetry{at: time.Now().Add(-time.Second)}
 	s.search.mu.Unlock()
 	s.searchSweep(ctx)
 	if !slices.Equal(feed.reads, []string{"trip 1"}) {
@@ -403,7 +403,7 @@ func TestSearchIndexStartsOverWhenTheHistoryMovedUnderARead(t *testing.T) {
 	}
 	retryNow := func() {
 		s.search.mu.Lock()
-		s.search.retry[trip] = time.Now().Add(-time.Second)
+		s.search.retry[trip] = searchRetry{at: time.Now().Add(-time.Second)}
 		s.search.mu.Unlock()
 	}
 	feed.history["trip"] = "h0"
