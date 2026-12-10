@@ -8292,6 +8292,12 @@ the current Manager cannot serve the contract.
   `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.
   A success returns a `UIPlacementReceipt` with the committed layout and emits `ui_placements_changed`.
   A 409 `UIPlacementRejection` directs the client to reread. An absent row also needs a GET before a PATCH can succeed.
+- The private region `core/composer.saved-prompts` recommends `saved-prompt/fill_draft/<prompt-id>` for each prompt in the
+  source Manager's library, in saved order. The Web composer binding defaults to More. Its only action is to fill an
+  editable draft. Sending takes a separate user action. The layout stores placement preferences keyed by prompt ID,
+  and the composer gets names and text from `/api/v1/assistant/saved-prompts` with that Manager's ID in `X-Persona-Manager`.
+  Removed IDs keep their saved placement preferences and are omitted from the effective layout until the same IDs return.
+  On `assistant_saved_prompts`, reread the source Manager's private recommendation along with its prompt library.
 - Start page, sidebar arrangement, Overview arrangement and phone tabs still use `/api/v1/navigation`.
   The compatibility adapter freezes the shipped Web conversation action's default on first read, outside the old
   setting. The original Overview and sidebar discovery feeds exclude entries annotated as default-hidden. Read
@@ -8315,6 +8321,10 @@ the current Manager cannot serve the contract.
 
 The web composer writes the reference's display name at its position in the prose. Files and folders keep the native
 `@path` spelling. Workspace, repository, session and skill selections use the existing leading context blocks.
+An Assistant direction pick (#29051) uses the session reference block with the friendly name as `title` and the
+resolved session as `url`. Its attributes carry `direction_id`, `machine_id`, `session_id`, `conversation_id` for
+an Assistant target, and `manager` when known. The body can carry the session's available excerpt. The message
+still goes to the current chat, regardless of where its direction chip appears in the text.
 Scheduled file selections also lead the prompt, with `path`, `machine`, `cwd`, `launcher` and `runtime` as before.
 A live chat places each picked file's `kind="file"` display block after the prose. The server only executes scoped
 file selections from the leading envelope of a scheduled prompt.
