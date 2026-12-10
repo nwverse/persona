@@ -32,6 +32,11 @@ type componentInfo struct {
 	UIEntries    []ComponentUIEntry `json:"ui_entries"`
 }
 
+// componentsResponse is the reply to GET /api/v1/components: the online peer components.
+type componentsResponse struct {
+	Components []componentInfo `json:"components"`
+}
+
 func (h *Hub) componentHello(ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
 	info := componentInfo{Prefixes: []string{}, WSEvents: []string{}, Capabilities: []string{}, UIEntries: []ComponentUIEntry{}}
 	if err := json.Unmarshal(params, &info); err != nil {
@@ -108,7 +113,7 @@ func (h *Hub) componentRoutes(api *http.ServeMux) {
 				components = append(components, *p.component)
 			}
 		}
-		writeJSON(w, map[string]any{"components": components})
+		writeJSON(w, componentsResponse{Components: components})
 	})
 }
 
