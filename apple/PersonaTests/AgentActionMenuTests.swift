@@ -68,7 +68,10 @@ import PersonaWire
         let s = try session()
         let normal = AgentActionFacts(session: s, terminalResume: .available)
         let hidden = AgentActionFacts(session: s, terminalResume: .available, showsTerminal: false)
-        #expect(hidden.items.map(\.id) == normal.items.map(\.id).filter { $0 != .terminal })
+        let normalIDs = normal.items.map(\.id)
+        let hiddenIDs = hidden.items.map(\.id)
+        let expected = normalIDs.filter { $0 != .terminal }
+        #expect(hiddenIDs == expected)
         #expect(hidden.layout.more.contains { $0.id == .resume })
         #expect(hidden != normal)
     }

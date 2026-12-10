@@ -19,6 +19,10 @@ import Testing
         await reader.invalidate(fixture.expected.invalidation)?.value
         #expect(reads == 1)
         #expect(reader.projection == nil) // a malformed answer uses the native fallback
+
+        let cold = makeReader()
+        await cold.hello(try authenticatedHello(fixture.input.layout.owner)) { throw ReadError.status(503) }?.value
+        #expect(cold.projection == nil)
     }
 
     @Test func rereadsOnlyThePublicOwnerAndKeepsItsLastGoodAnswerOnFailures() async throws {
