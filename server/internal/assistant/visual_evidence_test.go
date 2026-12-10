@@ -1998,3 +1998,76 @@ func TestVisualEvidenceTransientFailureIsNotPermanentlyMarked(t *testing.T) {
 		t.Fatalf("transient failures must not produce the rejection notice: %s", notice)
 	}
 }
+
+// TestAskConclusionForBriefingClassifiesRejectedScreenshots reproduces the live #28548 E2E gap:
+// a can_wait decision is stored as ForBriefing and postAsk short-circuits before card preparation,
+// so without classification the persisted ask kept an image_url that can only 404 and the client
+// view lacked unavailable. The rejection must be classified (read-only, no upload) before the
+// briefing ask is saved.
+func TestAskConclusionForBriefingClassifiesRejectedScreenshots(t *testing.T) {
+	s, _, todo, _, _ := conclusionService(t, true)
+	ctx := context.Background()
+	pngBytes := visualTestPNG(t)
+
+	root := t.TempDir()
+	s.decisionScratchRoot = root
+	allowed := filepath.Join(root, "allowed.png")
+	if err := os.WriteFile(allowed, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.png")
+	if err := os.WriteFile(outside, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hubMachine := strings.TrimSpace(s.settings(ctx).MachineID)
+	if hubMachine == "" {
+		t.Fatal("fixture requires a host machine id")
+	}
+
+	s.askConclusion(ctx, todo, conclusionInput{
+		Outcome:     outcomeDecide,
+		Headline:    "Briefing visual check",
+		Reason:      "can_wait path",
+		Recommend:   "Approve",
+		ForBriefing: true,
+		Decision: reviewDecision{
+			WhyOwner:      whyPriority,
+			Recommend:     "Approve",
+			CostOfWaiting: "later",
+			Options:       []DecisionOption{{Label: "Approve", LeadsTo: "go"}, {Label: "Hold", LeadsTo: "wait"}},
+		},
+		VisualEvidence: &visualEvidence{Screenshots: []visualScreenshot{
+			{Label: "Allowed chart", Path: allowed, MachineID: hubMachine},
+			{Label: "Outside scratch", Path: outside, MachineID: hubMachine},
+		}},
+	})
+
+	a := askOf(s, todo.ID)
+	if a == nil || a.VisualEvidence == nil {
+		t.Fatalf("briefing ask missing visual evidence: %+v", a)
+	}
+	if len(a.VisualEvidence.Screenshots) != 2 {
+		t.Fatalf("screenshots = %d, want 2", len(a.VisualEvidence.Screenshots))
+	}
+	good := a.VisualEvidence.Screenshots[0]
+	bad := a.VisualEvidence.Screenshots[1]
+	if code := visualScreenshotRejectCode(bad); code != "invalid_path" {
+		t.Fatalf("outside shot reject code = %q, want invalid_path (shot=%+v)", code, bad)
+	}
+	if visualScreenshotRejectCode(good) != "" {
+		t.Fatalf("allowed shot must not be rejected: %+v", good)
+	}
+	view := a.VisualEvidence.ToTodoView()
+	if len(view.Screenshots) != 2 {
+		t.Fatalf("view shots = %d, want 2", len(view.Screenshots))
+	}
+	if !view.Screenshots[1].Unavailable {
+		t.Fatalf("outside shot view must be unavailable: %+v", view.Screenshots[1])
+	}
+	if view.Screenshots[1].FileIndex != 0 {
+		t.Fatalf("outside shot must not get an image FileIndex: %+v", view.Screenshots[1])
+	}
+	if view.Screenshots[0].Unavailable {
+		t.Fatalf("allowed shot must stay available: %+v", view.Screenshots[0])
+	}
+}

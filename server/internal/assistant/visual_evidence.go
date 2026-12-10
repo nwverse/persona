@@ -207,41 +207,40 @@ func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t Todo, f
 	if n := visualEvidenceRejectionNotice(ve); n != "" {
 		return n
 	}
-	// Nothing rejected in the prepared copy. Prepare already touched every path screenshot it
-	// handled (img_key set or UploadError set, including transient timeout/upload_failed); only a
-	// path screenshot with no outcome at all was never prepared (can_wait hold, bot unavailable),
-	// so classify those read-only now without uploading or mutating the stored ask.
-	unresolved := false
-	for i, ss := range ve.Screenshots {
-		if i >= visualEvidenceMaxScreenshots {
-			break
-		}
-		if !botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) && strings.TrimSpace(ss.Path) != "" &&
-			strings.TrimSpace(ss.UploadError) == "" {
-			unresolved = true
-			break
-		}
+	// Nothing rejected in the stored copy. The card-ready branch already touched every path shot;
+	// only a path screenshot with no outcome was never prepared (can_wait hold, bot unavailable).
+	// Classify a clone read-only for the tool result; the helper applies the same gate/timeouts and
+	// leaves the stored ask untouched (postAsk itself classifies and persists the same codes).
+	probe := ve.Clone()
+	s.classifyUnresolvedVisualEvidence(ctx, t, probe)
+	return visualEvidenceRejectionNotice(probe)
+}
+
+// classifyUnresolvedVisualEvidence runs the same bounded, read-only root/type/size checks the
+// upload path uses on path screenshots that have no outcome yet (no img_key and no UploadError),
+// writing the deterministic rejection code onto them. It never uploads or mutates bytes. It is used
+// for asks whose card is not prepared before persistence (can_wait/ForBriefing, low-distraction
+// hold, bot unavailable), so the stored view marks rejected shots unavailable instead of handing
+// clients an image_url that can only 404 (#28548). It returns false without classifying when the
+// privacy/isolation gate blocks the evidence, matching prepareVisualEvidence.
+func (s *Service) classifyUnresolvedVisualEvidence(ctx context.Context, t Todo, ve *visualEvidence) bool {
+	if ve == nil || len(ve.Screenshots) == 0 {
+		return false
 	}
-	if !unresolved {
-		return ""
-	}
-	gateAsk := prepared
-	if gateAsk == nil {
-		gateAsk = &acceptAsk{VisualEvidence: ve}
-	}
+	gateAsk := &acceptAsk{VisualEvidence: ve}
 	if s.askPolicyBlocked(ctx, t, gateAsk) {
-		return ""
+		return false
 	}
-	// The probe is read-only classification for the tool result; bound it like the card preparation.
 	probeCtx, cancel := context.WithTimeout(ctx, visualEvidenceTotalTimeout)
 	defer cancel()
-	probe := ve.Clone()
-	for i := range probe.Screenshots {
+	changed := false
+	for i := range ve.Screenshots {
 		if i >= visualEvidenceMaxScreenshots {
 			break
 		}
-		ss := &probe.Screenshots[i]
-		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || strings.TrimSpace(ss.Path) == "" {
+		ss := &ve.Screenshots[i]
+		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || strings.TrimSpace(ss.Path) == "" ||
+			strings.TrimSpace(ss.UploadError) != "" {
 			continue
 		}
 		imgCtx, imgCancel := context.WithTimeout(probeCtx, visualEvidencePerImageTimeout)
@@ -249,9 +248,10 @@ func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t Todo, f
 		imgCancel()
 		if err != nil && code != "" {
 			ss.UploadError = code
+			changed = true
 		}
 	}
-	return visualEvidenceRejectionNotice(probe)
+	return changed
 }
 
 // HasAny reports whether ve carries at least one screenshot, metric comparison row, or valid link.
