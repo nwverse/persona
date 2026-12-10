@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,9 +19,6 @@ import (
 // Extension visibility for assistant conversations and feeds (#10941, #12216): GET /api/v1/assistant filters
 // conversations by category-based policy (extensionViewConversations), feeds answer 404 when hidden
 // (feedHiddenFromExtension), and visible feeds/briefs/Today cards filter items fail-closed by todo/session visibility.
-
-// errNoSuchConversation is the feed's 404 to an extension's token, as /sessions answers it for a chat it is not shown.
-var errNoSuchConversation = i18n.Err("hub-deleted_sessions.unknown")
 
 // todoFeedKinds are the feed's kinds about one to-do, by its id in ref (tasks.go). feedAnswered is one too, never shown.
 var todoFeedKinds = []string{feedTask, feedReceipt, feedRouted, feedReport, feedReview, feedStartRemedy}
@@ -56,7 +52,7 @@ func (s *Service) feedHiddenFromExtension(ctx context.Context, id string) bool {
 					return true
 				}
 				if s.isAssistantRow(c) && !(s.isLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
-					s.spaceMachineAllowed(ctx, s.settings(ctx), m, id) {
+					s.feedMachineAllowed(ctx, m, id) {
 					return false
 				}
 			}
@@ -101,10 +97,12 @@ type extBriefBody struct {
 	PRFollowups         []modapi.BriefPRFollowup          `json:"pr_followups,omitempty"`
 }
 
-// extensionFeed is what of a feed's items and of the plans they name (feedPlans) an extension's token is shown, and
+// extensionFeedOf is what of a feed's items and of the plans they name (feedPlans) an extension's token is shown, and
 // which of the task cards worked out from them (above). One read (todosHidden) decides every to-do the items, their
-// message cards, the plans and the digest rows name; a plan is judged as it is now and as its item keeps it.
-func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map[string]*TaskPlan) ([]FeedItem, map[string]*TaskPlan, func(TaskCard) bool) {
+// message cards, the plans and the digest rows name; a plan is judged as it is now and as its item keeps it. P is a
+// plan as the caller keeps it, which a plan card's body decodes into, and tasks reads a plan's tasks: their to-dos and
+// directories, false for no plan.
+func extensionFeedOf[P any](s *Service, ctx context.Context, items []FeedItem, plans map[string]P, tasks func(P) (todos, dirs []string, ok bool)) ([]FeedItem, map[string]P, func(TaskCard) bool) {
 	aboutTodo := func(it FeedItem) bool {
 		return slices.Contains(todoFeedKinds, it.Kind) || it.Kind == feedNotice && it.Ref != ""
 	}
@@ -113,18 +111,17 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 		_ = json.Unmarshal(it.Body, &c)
 		return c.TodoID
 	}
-	itemPlan := func(it FeedItem) *TaskPlan {
+	itemPlan := func(it FeedItem) P {
 		var b struct {
-			Plan *TaskPlan `json:"plan"`
+			Plan P `json:"plan"`
 		}
 		_ = json.Unmarshal(it.Body, &b)
 		return b.Plan
 	}
 	var ids []string
-	planTodos := func(p *TaskPlan) {
-		for _, t := range p.Tasks {
-			ids = append(ids, t.TodoID)
-		}
+	planTodos := func(p P) {
+		todos, _, _ := tasks(p)
+		ids = append(ids, todos...)
 	}
 
 	var f *extFeedDigestFilter
@@ -154,9 +151,7 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 		case it.Kind == feedMessage:
 			ids = append(ids, messageTodo(it))
 		case it.Kind == feedPlan:
-			if p := itemPlan(it); p != nil {
-				planTodos(p)
-			}
+			planTodos(itemPlan(it))
 		case it.Kind == feedToday:
 			var b todayBody
 			if len(it.Body) > 0 && json.Unmarshal(it.Body, &b) == nil {
@@ -191,7 +186,7 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 	ids = slices.Compact(ids)
 	hidden := map[string]bool{} // none judged when the to-dos cannot be read: none shown
 	if len(ids) > 0 && todosLoaded {
-		hidden = s.todosHidden(ctx, ids, nil)
+		hidden = s.feedTodosHidden(ctx, ids)
 	}
 	todoShown := func(id string) bool {
 		h, judged := hidden[id]
@@ -200,13 +195,17 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 	if f != nil {
 		f.todoShown = todoShown
 	}
-	planShown := func(p *TaskPlan) bool {
-		return p != nil && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool {
-			return t.TodoID != "" && !todoShown(t.TodoID) || s.extensionHides(ctx, identity.SpaceAt(t.Cwd))
-		})
+	planShown := func(p P) bool {
+		todos, dirs, ok := tasks(p)
+		for i, id := range todos {
+			if id != "" && !todoShown(id) || s.extensionHides(ctx, identity.SpaceAt(dirs[i])) {
+				return false
+			}
+		}
+		return ok
 	}
 
-	shownPlans := make(map[string]*TaskPlan, len(plans))
+	shownPlans := make(map[string]P, len(plans))
 	for id, p := range plans {
 		if planShown(p) {
 			shownPlans[id] = p
@@ -381,17 +380,10 @@ func (f *extFeedDigestFilter) collectSessionHolders(ids *[]string) {
 	for _, ref := range f.sessionRefs {
 		want[ref] = true
 	}
-	f.s.todos.mu.RLock()
-	for id, t := range f.s.todos.todos {
-		for _, a := range t.Agents {
-			ref := [2]string{a.MachineID, a.SessionID}
-			if want[ref] {
-				f.sessionTodos[ref] = append(f.sessionTodos[ref], id)
-				*ids = append(*ids, id)
-			}
-		}
+	for ref, held := range f.s.feedSessionTodos(want) {
+		f.sessionTodos[ref] = held
+		*ids = append(*ids, held...)
 	}
-	f.s.todos.mu.RUnlock()
 }
 
 func (f *extFeedDigestFilter) ensureLaterLoaded() {
@@ -399,19 +391,7 @@ func (f *extFeedDigestFilter) ensureLaterLoaded() {
 		return
 	}
 	f.laterLoaded = true
-	f.laterTodo = map[string]string{}
-	b := &f.s.later
-	b.mu.Lock()
-	err := f.s.loadLaterLocked(f.ctx)
-	if err == nil {
-		f.laterOK = true
-		for _, a := range b.asks {
-			if a.ID != "" && a.TodoID != "" {
-				f.laterTodo[a.ID] = a.TodoID
-			}
-		}
-	}
-	b.mu.Unlock()
+	f.laterTodo, f.laterOK = f.s.feedLaterTodos(f.ctx)
 }
 
 func (f *extFeedDigestFilter) ensureScheduleLoaded() {
@@ -419,16 +399,7 @@ func (f *extFeedDigestFilter) ensureScheduleLoaded() {
 		return
 	}
 	f.scheduleLoaded = true
-	f.routineSessions = map[string]string{}
-	sc, err := f.s.schedule().LockedSchedule(f.ctx)
-	if err != nil {
-		return
-	}
-	f.scheduleOK = true
-	for _, t := range sc.Tasks {
-		f.routineSessions[t.ID] = t.SessionID
-	}
-	sc.Mu.Unlock()
+	f.routineSessions, f.scheduleOK = f.s.feedRoutineSessions(f.ctx)
 }
 
 func (f *extFeedDigestFilter) lookupInteraction(id string) *db.InteractionRecord {
