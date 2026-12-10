@@ -1,41 +1,53 @@
-// @vitest-environment jsdom
-// A translucent black scrim wraps a light bg-surface dialog. The removed [class*="bg-black"] wildcard used to
-// invert selection inside that panel; this pins the ancestor scope so the panel keeps the global selection pair.
+// Regression for #28556 round 2: the inverted-selection treatment must not leak into the light panels wrapped by
+// translucent black scrims. Instead of a hand-written DOM, this checks the real Dialog / Palette / Mermaid sources
+// so re-adding a broad bg-black selector or marking a scrim/panel fails the test.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-const INVERTED_ANCESTOR = ".selection-inverted, .bg-tooltip-bg";
+const root = new URL("../../", import.meta.url);
+const read = (p: string) => readFileSync(new URL(p, root), "utf8");
 
-describe("scrim panels keep normal selection scope", () => {
-  it("a bg-surface panel inside a bg-black/20 scrim has no inverted ancestor", () => {
-    document.body.innerHTML = `
-      <div class="fixed inset-0 bg-black/20 backdrop-blur-[2px]">
-        <div role="dialog" class="bg-surface rounded-card">Selected words</div>
-      </div>`;
-    const panel = document.querySelector('[role="dialog"]');
-    expect(panel?.closest(INVERTED_ANCESTOR)).toBeNull();
+const css = read("src/styles.css");
+const atoms = read("src/ui/atoms.tsx");
+const palette = read("src/views/Palette.tsx");
+const mermaid = read("src/ui/MermaidViewer.tsx");
+
+/** Every static className="…" attribute value in a source file (the reviewed scrims/panels use plain strings). */
+function staticClassNames(src: string): string[] {
+  return [...src.matchAll(/className="([^"]*)"/g)].map((m) => m[1]);
+}
+
+describe("scrims keep normal selection scope (real sources)", () => {
+  it("styles.css has no substring wildcard over bg-black classes", () => {
+    expect(css).not.toContain('[class*="bg-black"]');
+    // The inverted rule is limited to the two explicit surfaces.
+    expect(css).toMatch(/\.selection-inverted::selection/);
+    expect(css).toMatch(/\.bg-tooltip-bg::selection/);
   });
 
-  it("the Dialog's bg-black/25 scrim and bg-surface panel are not inverted", () => {
-    document.body.innerHTML = `
-      <div class="bg-black/25 dark:bg-black/45">
-        <div class="bg-surface shadow-overlay">Dialog text</div>
-      </div>`;
-    expect(document.querySelector(".bg-surface")?.closest(INVERTED_ANCESTOR)).toBeNull();
+  it("the Dialog bg-black/25 backdrop is not marked inverted", () => {
+    const scrims = staticClassNames(atoms).filter((c) => c.includes("bg-black/25"));
+    expect(scrims.length).toBeGreaterThan(0);
+    for (const c of scrims) expect(c).not.toContain("selection-inverted");
   });
 
-  it("a bg-black/55 viewer scrim around a bg-surface card is not inverted", () => {
-    document.body.innerHTML = `
-      <div class="bg-black/55">
-        <div class="border-line bg-surface">Mermaid</div>
-      </div>`;
-    expect(document.querySelector(".bg-surface")?.closest(INVERTED_ANCESTOR)).toBeNull();
+  it("the Palette bg-black/20 backdrop is not marked inverted", () => {
+    const scrims = staticClassNames(palette).filter((c) => c.includes("bg-black/20"));
+    expect(scrims.length).toBeGreaterThan(0);
+    for (const c of scrims) expect(c).not.toContain("selection-inverted");
   });
 
-  it("the explicit inverted surfaces still match the scope", () => {
-    document.body.innerHTML = `
-      <div class="bg-tooltip-bg"><span>tip</span></div>
-      <span class="selection-inverted bg-black/55 text-white">+3</span>`;
-    expect(document.querySelector(".bg-tooltip-bg span")?.closest(".bg-tooltip-bg")).not.toBeNull();
-    expect(document.querySelector(".selection-inverted")?.closest(".selection-inverted")).not.toBeNull();
+  it("the Mermaid bg-black/55 viewer is not marked inverted", () => {
+    const scrims = staticClassNames(mermaid).filter((c) => c.includes("bg-black/55"));
+    expect(scrims.length).toBeGreaterThan(0);
+    for (const c of scrims) expect(c).not.toContain("selection-inverted");
+  });
+
+  it("no bg-surface panel in these three overlays is itself marked inverted", () => {
+    for (const src of [atoms, palette, mermaid]) {
+      const panels = staticClassNames(src).filter((c) => c.includes("bg-surface"));
+      expect(panels.length).toBeGreaterThan(0);
+      for (const c of panels) expect(c).not.toContain("selection-inverted");
+    }
   });
 });

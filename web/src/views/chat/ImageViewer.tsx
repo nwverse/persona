@@ -475,7 +475,7 @@ export function ImageViewer({
         }}
       >
         {failed ? (
-          <span className="text-[13px] text-white/70">{t("chat-imageviewer.unreadable")}</span>
+          <span className="selection-inverted text-[13px] text-white/70">{t("chat-imageviewer.unreadable")}</span>
         ) : (!isHubApiURL(previewSrc) || signedPreviewSrc) ? (
           <img
             key={`${cur.id}:${usingFallback}`}
@@ -610,7 +610,7 @@ function BarButton({ ref, icon, label, onClick, disabled, compact }: { ref?: Ref
       disabled={disabled}
       title={compact ? label : undefined}
       className={cx(
-        "touch-hit flex h-9 items-center gap-1.5 rounded-full bg-white/15 px-4 text-[13px] font-medium whitespace-nowrap transition-[background-color,transform] hover:bg-white/25 active:scale-[0.97] disabled:opacity-40",
+        "selection-inverted touch-hit flex h-9 items-center gap-1.5 rounded-full bg-white/15 px-4 text-[13px] font-medium whitespace-nowrap transition-[background-color,transform] hover:bg-white/25 active:scale-[0.97] disabled:opacity-40",
         compact && "max-sm:size-11 max-sm:justify-center max-sm:px-0",
       )}
     >
