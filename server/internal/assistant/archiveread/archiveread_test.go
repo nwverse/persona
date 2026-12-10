@@ -10,30 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestDeletedKeysUsesMachineAliasesOnce(t *testing.T) {
-	type key struct{ machine, session string }
-	rows := map[string]bool{
-		RuntimeListID("canonical", "gone"): true,
-		RuntimeListID("other", "kept"):     true,
-	}
-	calls := map[string]int{}
-	aliases := func(machine string) []string {
-		calls[machine]++
-		if machine == "physical" {
-			return []string{machine, "canonical"}
-		}
-		return []string{machine}
-	}
-	keys := []key{{"physical", "gone"}, {"physical", "kept"}, {"empty", "gone"}}
-	got := DeletedKeys(rows, keys, func(k key) (string, string) { return k.machine, k.session }, aliases)
-	if !got[key{"physical", "gone"}] || got[key{"physical", "kept"}] || got[key{"empty", "gone"}] {
-		t.Fatalf("DeletedKeys = %v", got)
-	}
-	if calls["physical"] != 1 || calls["empty"] != 1 {
-		t.Fatalf("alias lookups were not cached per machine: %v", calls)
-	}
-}
-
 func TestSettleClearsUnreadMarkersWithoutMutatingSharedWork(t *testing.T) {
 	sharedWork := &proto.WorkState{Phase: proto.WorkDone, JustFinished: true, Line: "Done"}
 	row := proto.Session{

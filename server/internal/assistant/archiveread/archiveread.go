@@ -13,34 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// DeletedKeys returns the keys whose physical identity (through any machine alias) appears in the deletion ledger.
-// aliases is called once per machine. An empty ledger or key set returns nil.
-func DeletedKeys[K comparable, V any](rows map[string]V, keys []K, identity func(K) (machine, session string), aliases func(string) []string) map[K]bool {
-	if len(rows) == 0 || len(keys) == 0 {
-		return nil
-	}
-	aliasesByMachine := map[string][]string{}
-	var deleted map[K]bool
-	for _, key := range keys {
-		machine, session := identity(key)
-		machineAliases, ok := aliasesByMachine[machine]
-		if !ok {
-			machineAliases = aliases(machine)
-			aliasesByMachine[machine] = machineAliases
-		}
-		for _, alias := range machineAliases {
-			if _, found := LookupRuntimeListID(rows, alias, session); found {
-				if deleted == nil {
-					deleted = map[K]bool{}
-				}
-				deleted[key] = true
-				break
-			}
-		}
-	}
-	return deleted
-}
-
 // Settle enforces that an archived session row is at least read: never unread, never carrying an unseen-result cue,
 // never awaiting a reply, and never marked "Just finished".
 func Settle(row *proto.Session) {
