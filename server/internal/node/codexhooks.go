@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -33,25 +32,8 @@ var codexHookHomes codexHomeIndex
 
 func codexHookBinary(path string) bool {
 	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
-	return name == "persona-node" || name == "personad"
-}
-
-func codexHookCommandLine(dir, bin string) string {
-	name := "persona-node"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	resolved := filepath.Join(dir, "bin", name)
-	if st, err := os.Stat(resolved); err != nil || !st.Mode().IsRegular() {
-		resolved = bin // selfProgram supplies the stable spelling of monolithic installs too.
-	}
-	quote := shellQuote
-	prefix := "exec " // Keep Codex as the hook's parent when its command shell is POSIX.
-	if runtime.GOOS == "windows" {
-		quote = func(arg string) string { return `"` + arg + `"` } // Codex uses cmd.exe /C on Windows.
-		prefix = ""
-	}
-	return prefix + quote(resolved) + " " + CodexHookCommand + " " + nodeclient.HomeFlag + " " + quote(dir)
+	name = strings.TrimSuffix(name, ".cmd")
+	return name == "persona-node" || name == "personad" || name == codexHookLauncherBase
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {
@@ -61,7 +43,14 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	if !codexHookBinary(n.bin) {
 		return
 	}
-	command := codexHookCommandLine(n.dir, n.bin)
+	command, err := codexHookCommandLine(n.home, n.dir, n.bin)
+	if err != nil {
+		n.logf("codex hook launcher: %v", err)
+		return
+	}
+	if command == "" {
+		return
+	}
 	install := func(home string) []string {
 		path := filepath.Join(home, "hooks.json")
 		if real, err := filepath.EvalSymlinks(path); err == nil {
