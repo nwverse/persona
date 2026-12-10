@@ -294,7 +294,8 @@ extension ForwardTargets {
                       Section(id: "recent", title: String(localized: "Recent"), sessions: chats.recent)],
             rest: chats.rest,
             agents: AgentListSections.now(model).map { Section(id: $0.id, title: $0.title, sessions: $0.sessions) },
-            machines: model.scopedMachines().filter { $0.group == group }.map { (ref: $0.ref, name: $0.title) },
+            // every computer of the hub: an Agent the list leaves out may run on one another assistant has
+            machines: model.machines.filter { $0.group == group }.map { (ref: $0.ref, name: $0.title) },
             ordered: { order.ordered($0) },
             title: { s in s.assistant ? (names[s.sessionID].flatMap { $0.isEmpty ? nil : $0 } ?? s.displayTitle) : s.displayTitle })
     }
