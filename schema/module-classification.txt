@@ -65,6 +65,7 @@ go sdk/go/ext core
 go sdk/go/exttest core
 go sdk/go/wire core
 go server/cmd/password-wasm core
+go server/cmd/persona-carrier core
 go server/cmd/persona-hub core
 go server/cmd/persona-link core
 go server/cmd/persona-manager core
@@ -101,6 +102,7 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentnaming core
 go server/internal/assistant/answerlang core
+go server/internal/assistant/approvaldurable core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/agentwait core
@@ -180,6 +182,7 @@ go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
+go server/internal/assistant/inboxvisibility core
 go server/internal/assistant/infotagwait core
 go server/internal/assistant/instprep core
 go server/internal/assistant/inturn core
@@ -319,6 +322,7 @@ go server/internal/assistant/tonecardstore core
 go server/internal/assistant/tonecards core
 go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
+go server/internal/assistant/trackdispatch core
 go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
@@ -345,6 +349,7 @@ go server/internal/builtinext core
 go server/internal/bus core
 go server/internal/buswire core
 go server/internal/cachewarm core
+go server/internal/carrier core
 go server/internal/changelogwire core
 go server/internal/channel core
 go server/internal/channel/conformance core
@@ -358,6 +363,7 @@ go server/internal/collabwire core
 go server/internal/collab core
 go server/internal/compat core
 go server/internal/compatprobe core
+go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
 go server/internal/connector/conformance core
@@ -516,6 +522,7 @@ go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
 go server/internal/settingscatalog core
+go server/internal/settingshape core
 go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
