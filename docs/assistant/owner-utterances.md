@@ -138,8 +138,14 @@ input, never a rule.
   triage off, scheduled and progress-triggered rounds skip the lease, model and task creation. The queue keeps its
   pending lines under the existing retention rules.
 - When enabled, the loop checks the queue every minute. A round starts when 20 lines are pending, or when any line is
-  pending and the last round was 5 minutes ago. A round holds the manager's background lease `owner-words-triage`
-  (`manager_background_leases`), so no two rounds sort the same lines.
+  pending and the last round was the owner's interval ago: the module setting
+  `assistant.owner_words_triage_every_minutes`, whole minutes from 5 to 240, 15 by default (#28876; it was a fixed 5
+  minutes), changed through `persona_settings` with the owner's approval, `null` restoring the default. Each round is a
+  model call that carries the open tasks whatever the number of lines, so a longer wait sorts more lines a call: on one
+  owner's real arrival times (576 and 429 lines a day), 5 minutes made about 139 calls a day at 3.4 lines each, 15
+  minutes about 62 with a line waiting 7 minutes typically (13 at the 90th percentile), 30 minutes about 44. A round
+  holds the manager's background lease `owner-words-triage` (`manager_background_leases`), so no two rounds sort the
+  same lines.
 - **What a round takes**: the newest pending lines that arrived in the last 48 hours and that the owner has not sorted
   themselves, in at most 3 batches of 20, one model call each. Older lines stay pending. Turning automatic triage on
   sorts the last two days' backlog, newest first, 60 lines a round.
@@ -190,6 +196,14 @@ input, never a rule.
   a batch of 20 lines in seconds. A call that fails as the same call may not (`ai.Transient`: a stream that
   stopped partway, a reset connection, an upstream's 5xx) is made again, three times at most, 5 and then 10 seconds
   apart (#24292). A failed call (no answer) leaves the batch pending for the next round.
+- **A bound on each call's input** (#28875): a batch whose user message would be over 160 KiB (`inputMax`) is sorted
+  in halves instead, the earlier lines first, each half its own call with the same tasks and split again while it is
+  over; a batch under the bound is one call as before. A Persona conversation's lines bring the turns around them: on
+  one hub a day of long replies gave 20-line batches a median of 174 KB and at most 252 KB, the 80 tasks about 62 KB of
+  it, while a later stretch of 64 batches stayed under 155 KB. A provider may cut a long message without an error (the
+  Antigravity CLI keeps about its first 192 KB), and the model then never sees what came after the cut: in a dry run of
+  that day's hour it named the cut in 12 of 17 reasons and left those lines not sure. A half whose call fails ends the
+  batch: its lines and those of the half after it stay pending (the dry run says how many).
 - **New work is a suggestion** (#25296): the triage never creates a task. A line the model calls new work keeps
   `suggest:<title>`, and a line about the same matter `joins:<the suggesting line>`; neither is on any task. A pending
   suggestion (of the last 7 days, or of a window run's window) is offered to later batches as a task with
