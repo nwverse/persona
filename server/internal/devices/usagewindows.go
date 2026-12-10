@@ -668,6 +668,9 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		var sources, machines []string
 		var machineIDs []wireids.MachineID
 		for i, m := range members {
+			if !claudeDetails && acct.AccountLabel == "" {
+				acct.AccountLabel = m.AccountLabel
+			}
 			if acct.CodexAccountKey == "" && m.CodexAccountKey != "" {
 				acct.CodexAccountKey = m.CodexAccountKey
 			}
@@ -1568,6 +1571,9 @@ func usageAccountDetails(accounts []proto.UsageAccount) []proto.UsageAccount {
 			if canonicalUsageProvider(out[i].Provider) == "claude" && len(out[i].Sources) == 0 {
 				out[i].Plan = d.Plan
 				words := strings.Fields(d.Plan)
+				if len(words) > 0 && strings.EqualFold(words[0], "claude") {
+					words = words[1:]
+				}
 				for j, word := range words {
 					r, size := utf8.DecodeRuneInString(word)
 					words[j] = string(unicode.ToUpper(r)) + word[size:]
